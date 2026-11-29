@@ -46,3 +46,28 @@ def test_rebuild_gives_no_engine_state_to_user_trades():
     trade = _rec(5, item_type="user_trade", status=UserTradeStatus.ACTIVATED)
     svc._apply_new_index({KEY: [trade]})
     assert svc.strategy_engine._state == {}
+
+
+def test_same_id_entry_change_reseeds_instead_of_carrying_old_high():
+    """Reviewer probe: pending rec entry 100 edited to 90, rebuild, then ACTIVE tick 91/90."""
+    svc = _svc()
+    pend = _rec(5, status=RecommendationStatus.PENDING)
+    svc._apply_new_index({KEY: [pend]})
+    assert svc.strategy_engine._state[5].highest == Decimal("100")
+    edited = _rec(5, status=RecommendationStatus.PENDING, entry=Decimal("90"), stop_loss=Decimal("85"))
+    svc._apply_new_index({KEY: [edited]})
+    active = _rec(5, entry=Decimal("90"), stop_loss=Decimal("85"))
+    svc._apply_new_index({KEY: [active]})
+    assert svc.strategy_engine._state[5].highest == Decimal("90")
+    actions = asyncio.run(svc.strategy_engine.evaluate(active, {"high": "91", "low": "90", "close": "90", "ts": 1}))
+    assert [a.new_sl for a in actions] == [Decimal("86.45")], [getattr(a, "new_sl", a) for a in actions]
+
+
+def test_same_id_changed_side_asset_or_trailing_value_reseeds_only_that_id():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_rec(5), _rec(6)]})
+    asyncio.run(svc.strategy_engine.evaluate(_rec(5), {"high": "130", "low": "128", "close": "129", "ts": 1}))
+    asyncio.run(svc.strategy_engine.evaluate(_rec(6), {"high": "140", "low": "138", "close": "139", "ts": 1}))
+    svc._apply_new_index({KEY: [_rec(5, profit_stop_trailing_value=Decimal("3")), _rec(6)]})
+    assert svc.strategy_engine._state[5].highest == Decimal("100")  # trailing value changed: re-seeded
+    assert svc.strategy_engine._state[6].highest == Decimal("140")  # unchanged: kept

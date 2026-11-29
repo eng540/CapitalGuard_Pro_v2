@@ -102,6 +102,15 @@ class _EngineStateItem:
 
 
 # --- Strategy Engine ---
+def _seed_of(rec: Dict[str, Any]) -> tuple:
+    """What a state item was derived from. A mark carried across a rebuild is only valid while all of
+    these are unchanged for the same id (entry seeds highest/lowest; side, asset, mode and trailing value
+    define what the mark means)."""
+    def n(v):
+        return "" if v is None else str(getattr(v, "value", v))
+    return tuple(n(rec.get(k)) for k in ("entry", "side", "asset", "profit_stop_mode", "profit_stop_trailing_value"))
+
+
 def _status_text(status: Any) -> str:
     """Status as upper-case text. Accepts a string or an Enum member. Production triggers carry
     Enum members, and str(member) is 'Class.NAME', which never matched the gate."""
@@ -212,6 +221,7 @@ class StrategyEngine:
         entry = rec_dict.get("entry", "0")
         ts = rec_dict.get("created_at") or int(time.time())
         self._state[rec_id] = _EngineStateItem(rec_id, Decimal(str(entry)), ts=ts)
+        self._state[rec_id].seed = _seed_of(rec_dict)
         logger.debug("Initialized state for rec #%d", rec_id)
         self._emit_hook("on_state_changed", rec_id, self._state[rec_id].to_serializable())
 
@@ -230,18 +240,20 @@ class StrategyEngine:
         """Align engine state with the given recommendation triggers WITHOUT resetting trailing
         high-water marks: ids still present keep their state, new ids are initialized, removed ids drop."""
         recs = list(recs)
-        wanted = []
+        wanted = set()
         for rec in recs:
             try:
-                wanted.append(int(rec["id"]))
+                wanted.add(int(rec["id"]))
             except Exception as _e:
                 logger.error("Skipping trigger without usable id in sync (%s)", type(_e).__name__)
-        for rec_id in [i for i in self._state if i not in set(wanted)]:
+        for rec_id in [i for i in self._state if i not in wanted]:
             self.clear_state(rec_id)
         for rec in recs:
             try:
-                if int(rec["id"]) not in self._state:
-                    self.initialize_state_for_recommendation(rec)
+                rec_id = int(rec["id"])
+                kept = self._state.get(rec_id)
+                if kept is None or getattr(kept, "seed", None) != _seed_of(rec):
+                    self.initialize_state_for_recommendation(rec)  # new id, or its seed changed: re-seed only this id
             except Exception as _e:
                 logger.error("Failed to initialize state for rec in sync (%s)", type(_e).__name__)
 
