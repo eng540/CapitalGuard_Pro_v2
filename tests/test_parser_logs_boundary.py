@@ -1,0 +1,25 @@
+import logging
+from decimal import Decimal
+from unittest.mock import patch
+
+from capitalguard.interfaces.telegram import parsers
+
+SECRET = "s3cr3t-parser-DO-NOT-LEAK-77"
+
+
+def test_parser_invalid_tokens_do_not_log_user_text(caplog):
+    with caplog.at_level(logging.DEBUG):
+        assert parsers.parse_number(SECRET) is None
+        assert parsers.parse_targets_list([f"{SECRET}@50", "0@10"]) == []
+        with patch.object(parsers, "parse_number", side_effect=ValueError(SECRET)):
+            assert parsers.parse_targets_list([f"{SECRET}"]) == []
+    assert caplog.records
+    for r in caplog.records:
+        assert SECRET not in r.getMessage()
+        assert r.exc_info is None
+
+
+def test_parser_behavior_preserved():
+    assert parsers.parse_number("1.5K") == Decimal("1500")
+    t = parsers.parse_targets_list(["60000@50", "62000"])
+    assert [x["price"] for x in t] == [Decimal("60000"), Decimal("62000")]

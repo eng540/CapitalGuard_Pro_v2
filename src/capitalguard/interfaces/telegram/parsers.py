@@ -54,7 +54,7 @@ def parse_number(token: str) -> Optional[Decimal]:
         return result if result.is_finite() and result >= 0 else None
         
     except (InvalidOperation, TypeError, ValueError) as e:
-        log.debug(f"Failed to parse number: '{token}', error: {e}")
+        log.debug("Failed to parse number (%s)", type(e).__name__)
         return None
 
 def parse_targets_list(tokens: List[str]) -> List[Dict[str, Any]]:
@@ -89,10 +89,10 @@ def parse_targets_list(tokens: List[str]) -> List[Dict[str, Any]]:
                     "close_percent": float(close_pct)
                 })
             elif price is None or price <= 0:
-                 log.warning(f"Ignoring invalid target price: {price_str}")
+                 log.warning("Ignoring invalid target price")
                 
         except Exception as e:
-            log.warning(f"Failed to parse target token: '{token}', error: {e}")
+            log.warning("Failed to parse target token (%s)", type(e).__name__)
             continue
 
     if parsed_targets and all(t["close_percent"] == 0.0 for t in parsed_targets):
