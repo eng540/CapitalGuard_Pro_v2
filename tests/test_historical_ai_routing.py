@@ -150,7 +150,7 @@ def test_overall_deadline_bounds_a_slow_drip_call_and_is_a_provider_failure():
         d = await r.route_text(PARSER.parse(NOISE), NOISE, slow, deadline_seconds=0.1)
         return d, asyncio.get_event_loop().time() - t0
 
-    d, elapsed = asyncio.run(main())
+    d, elapsed = asyncio.run(asyncio.wait_for(main(), 5))  # outer bound: a broken deadline fails instead of hanging CI
     assert (d.outcome, d.stage, d.failure_class) == (r.PROVIDER_FAILURE, False, "AI_DEADLINE") and elapsed < 1.0
 
 
@@ -201,7 +201,7 @@ def test_image_deadline_and_cancellation():
         while True:
             await asyncio.sleep(0.01)
 
-    d = asyncio.run(r.route_image(slow, deadline_seconds=0.1))
+    d = asyncio.run(asyncio.wait_for(r.route_image(slow, deadline_seconds=0.1), 5))
     assert (d.outcome, d.failure_class) == (r.PROVIDER_FAILURE, "AI_DEADLINE")
 
     async def main():

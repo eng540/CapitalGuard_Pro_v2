@@ -128,3 +128,25 @@ async def test_llm_returning_nothing_stays_an_uncoded_no_signal(monkeypatch):
     monkeypatch.setattr(regex_parser, "parse_with_regex", lambda t, u: None)
     reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
     assert reply.status == "error" and reply.error_code is None
+
+
+@pytest.mark.asyncio
+async def test_regex_stage_exception_logs_type_only_no_secret_no_exc_info(monkeypatch, caplog):
+    import logging
+
+    from main import ParseRequest, parse_trade_text
+    from services import llm_parser, regex_parser
+
+    def boom(text, uid):
+        raise RuntimeError("postgresql://user:SECRET-DB-PASSWORD@host/db")
+
+    async def nothing(text):
+        return None
+
+    monkeypatch.setattr(regex_parser, "parse_with_regex", boom)
+    monkeypatch.setattr(llm_parser, "parse_with_llm", nothing)
+    caplog.set_level(logging.DEBUG)
+    await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert "SECRET-DB-PASSWORD" not in caplog.text
+    assert all(rec.exc_info is None for rec in caplog.records if rec.name.endswith("parsing_manager"))
+    assert any("RuntimeError" in rec.getMessage() for rec in caplog.records)

@@ -150,3 +150,48 @@ def test_photo_with_non_signal_caption_is_judged_by_the_image_not_the_caption(mo
     e = Env(monkeypatch, NOISE, media=PHOTO, image=IMG_OK)
     e.run()
     assert e.discovered == [1] and e.materialized == [IMG_OK]
+
+
+def _real_materialize_env(monkeypatch, parse_calls):
+    class Img:
+        async def parse_image_from_file_id(self, uid, fid):
+            parse_calls.append(fid)
+            return {"status": "success", "data": {"asset": "X"}}
+
+    class Fwd:
+        def __init__(self):
+            self.message_foundation_service = SimpleNamespace(record_receipt=lambda s, receipt: SimpleNamespace(id=1))
+
+    class Sem:
+        def materialize_revision(self, session, **k):
+            self.k = k
+            return {"ok": True}
+
+    seen = {}
+
+    class SemSpy(Sem):
+        def materialize_revision(self, session, **k):
+            seen.update(k)
+            return {"ok": True}
+
+    monkeypatch.setattr(h, "ImageParsingService", Img)
+    monkeypatch.setattr(h, "HistoricalForwardingService", Fwd)
+    monkeypatch.setattr(h, "HistoricalSemanticMaterializationService", SemSpy)
+    receipt = SimpleNamespace(validation_status="STAGED", id=1, metadata_json={"media": {"file_id": "F1"}, "intake_mode": "DIRECT_AUTO"}, source_message_id=1, source_chat_id=-1)
+    session = SimpleNamespace(flush=lambda: None)
+    return receipt, session, seen
+
+
+def test_real_materialize_does_not_call_the_image_service_again_when_a_result_is_supplied(monkeypatch):
+    calls = []
+    receipt, session, seen = _real_materialize_env(monkeypatch, calls)
+    supplied = {"status": "success", "data": {"asset": "SUPPLIED"}}
+    asyncio.run(h._materialize_historical_content(session, SimpleNamespace(id=3), receipt, image_result=supplied))
+    assert calls == [] and seen["image_result"] is supplied
+
+
+def test_real_materialize_calls_the_image_service_once_when_no_result_is_supplied(monkeypatch):
+    calls = []
+    receipt, session, seen = _real_materialize_env(monkeypatch, calls)
+    asyncio.run(h._materialize_historical_content(session, SimpleNamespace(id=3), receipt))
+    assert calls == ["F1"] and seen["image_result"]["data"]["asset"] == "X"
