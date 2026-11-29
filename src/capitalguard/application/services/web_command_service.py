@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 import hashlib
 import json
 import re
@@ -19,9 +21,35 @@ from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, Hist
 from capitalguard.infrastructure.db.repository import UserRepository
 
 
+logger = logging.getLogger(__name__)
+
+
 class WebCommandError(ValueError):
     """Raised when a privileged Web command violates the Core command boundary."""
 
+
+
+def _wrap_command_error(exc: ValueError) -> "WebCommandError":
+    """Wrap an inner ValueError for the Web command boundary.
+
+    Only proven safe exception classes pass their text through (constructors
+    traced: static strings, internal constants, or the caller's own submitted
+    values). Plain ValueErrors from deeper chains become a static message;
+    the inner type is logged for operators.
+    """
+    from capitalguard.application.services.historical_signal_materialization_service import (
+        HistoricalSignalMaterializationBlocked,
+    )
+    from capitalguard.application.services.historical_web_intake_service import (
+        HistoricalWebIntakeError,
+    )
+
+    if isinstance(exc, WebCommandError):
+        return exc
+    if isinstance(exc, (HistoricalWebIntakeError, HistoricalSignalMaterializationBlocked)):
+        return WebCommandError(str(exc))
+    logger.warning("Web command inner ValueError wrapped as static (%s)", type(exc).__name__)
+    return WebCommandError("Command rejected: invalid command parameters")
 
 class WebCommandService:
     _IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$")
@@ -219,7 +247,7 @@ class WebCommandService:
         try:
             signal = HistoricalSignalMaterializationService().materialize(session, draft_id=draft_id)
         except ValueError as exc:
-            raise WebCommandError(str(exc)) from exc
+            raise _wrap_command_error(exc) from exc
         response = {
             "ok": True,
             "draft_id": draft_id,
@@ -301,7 +329,7 @@ class WebCommandService:
         try:
             result = HistoricalMarketReplayService().retry_g6(session, receipt_id=receipt_id)
         except ValueError as exc:
-            raise WebCommandError(str(exc)) from exc
+            raise _wrap_command_error(exc) from exc
         run = result["run"]
         response = {"ok": result["status"] != "FAILED", "receipt_id": receipt_id, "signal_id": run.signal_id, "materialization_id": run.materialization_id, "replay_run_id": run.id, "replay_run_ref": run.run_ref, "status": result["status"], "event_count": len(result.get("events") or []), "coverage_status": run.coverage_status, "coverage_ratio": run.coverage_ratio, "actual_start": run.actual_start.isoformat() if run.actual_start else None, "actual_end": run.actual_end.isoformat() if run.actual_end else None, "quality_status": run.quality_status, "ambiguity_status": run.ambiguity_status, "commercial_enabled": False}
         self._record(session, idempotency_key=idempotency_key, command_type="G6_HISTORICAL_REPLAY_RETRY", actor_user_id=owner.id, target_type="HISTORICAL_FORWARD_RECEIPT", target_id=receipt_id, request_hash=request_hash, response=response, status="FAILED" if result["status"] == "FAILED" else "COMPLETED")
@@ -356,7 +384,7 @@ class WebCommandService:
                 limit=limit,
             )
         except ValueError as exc:
-            raise WebCommandError(str(exc)) from exc
+            raise _wrap_command_error(exc) from exc
         run = result["run"]
         response = {
             "ok": result["status"] != "FAILED",
@@ -685,7 +713,7 @@ class WebCommandService:
                 session,
             )
         except ValueError as exc:
-            raise WebCommandError(str(exc)) from exc
+            raise _wrap_command_error(exc) from exc
         if activated_trade is None:
             raise WebCommandError("Continuum UserTrade activation failed")
         response = {
