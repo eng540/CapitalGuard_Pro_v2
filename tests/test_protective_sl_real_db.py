@@ -455,3 +455,36 @@ def test_pg_protective_that_is_tighter_than_the_committed_manual_stop_applies_af
     assert chk.query(RecommendationEvent).filter_by(recommendation_id=rec_id, event_type="SL_UPDATED").count() == 1
     chk.close()
     a.close()
+
+
+@pytest.mark.parametrize("mode", ["TRAILING", "BREAK_EVEN", "FIXED", None, "manual", "SOMETHING"])
+def test_every_automatic_mode_label_gets_follower_no_loosen_and_equal_gets_no_event(db_session, env, mode):
+    f_user = UserRepository(db_session).find_or_create(telegram_id=7100, first_name="F")
+    rec = _mk(db_session, env)
+    loose = _follower(db_session, rec, f_user, "90")
+    tight = _follower(db_session, rec, f_user, "117")
+    equal = _follower(db_session, rec, f_user, "114")
+    asyncio.run(_life().update_protective_sl_async(rec.id, str(env.telegram_user_id), Decimal("114"), mode, db_session))
+    for t in (loose, tight, equal):
+        db_session.refresh(t)
+    assert (loose.stop_loss, tight.stop_loss, equal.stop_loss) == (Decimal("114"), Decimal("117"), Decimal("114"))
+    ev = lambda t: db_session.query(UserTradeEvent).filter_by(user_trade_id=t.id, event_type="SOURCE_SL_UPDATED").count()
+    assert (ev(loose), ev(tight), ev(equal)) == (1, 0, 0)
+    # a caller-supplied label can never select the manual (overwrite) mirror policy
+    rec_ev = db_session.query(RecommendationEvent).filter_by(recommendation_id=rec.id, event_type="SL_UPDATED").one()
+    assert rec_ev.event_data["mode"] in {"TRAILING", "BREAK_EVEN", "FIXED", "PROTECTIVE"}
+
+
+@pytest.mark.parametrize("mode", ["TRAILING", "BREAK_EVEN", "FIXED", None])
+def test_short_follower_equal_stop_gets_no_event_and_tighter_is_kept(db_session, env, mode):
+    f_user = UserRepository(db_session).find_or_create(telegram_id=7101, first_name="F")
+    rec = _mk(db_session, env, side="SHORT", stop="105")
+    loose = _follower(db_session, rec, f_user, "110", side="SHORT")
+    equal = _follower(db_session, rec, f_user, "84", side="SHORT")
+    tight = _follower(db_session, rec, f_user, "80", side="SHORT")
+    asyncio.run(_life().update_protective_sl_async(rec.id, str(env.telegram_user_id), Decimal("84"), mode, db_session))
+    for t in (loose, equal, tight):
+        db_session.refresh(t)
+    assert (loose.stop_loss, equal.stop_loss, tight.stop_loss) == (Decimal("84"), Decimal("84"), Decimal("80"))
+    ev = lambda t: db_session.query(UserTradeEvent).filter_by(user_trade_id=t.id, event_type="SOURCE_SL_UPDATED").count()
+    assert (ev(loose), ev(equal), ev(tight)) == (1, 0, 0)
