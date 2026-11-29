@@ -42,6 +42,11 @@ from capitalguard.infrastructure.db.models import ParsingAttempt
 from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
+
+def _h(value) -> str:
+    """Escape a value for Telegram HTML parse mode."""
+    return html.escape(str(value), quote=True)
+
 log = logging.getLogger(__name__)
 loge = logging.getLogger("capitalguard.errors")
 
@@ -179,7 +184,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         if origin_chat:
             channel_info = {"id": getattr(origin_chat, "id", None), "title": getattr(origin_chat, "title", "Unknown Channel")}
     if not original_published_at:
-        await message.reply_text("❌ **Error:** Please **forward** the original message, not a copy-paste.")
+        await message.reply_html("❌ <b>Error:</b> Please <b>forward</b> the original message, not a copy-paste.")
         clean_parsing_conversation_state(context)
         return ConversationHandler.END
 
@@ -287,9 +292,9 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         keyboard = build_editable_review_card(hydrated_data, channel_name=channel_name)
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"📊 **Review Parsed Data**\n*Source:* `{channel_name}`\n\nPlease verify the data and choose an action:",
+            text=f"📊 <b>Review Parsed Data</b>\n<b>Source:</b> <code>{_h(channel_name)}</code>\n\nPlease verify the data and choose an action:",
             reply_markup=keyboard,
-            parse_mode=ParseMode.MARKDOWN_V2
+            parse_mode=ParseMode.HTML
         )
     else:
         # --- مسار الفشل (الانحدار التدريجي) ---
@@ -310,11 +315,11 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         context.user_data[CURRENT_EDIT_DATA_KEY] = blank_draft.copy()
         
         keyboard = build_editable_review_card(blank_draft, channel_name=channel_name)
-        escaped_error = html.escape(final_error_message)
+        escaped_error = _h(final_error_message)
         
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"❌ **Analysis Failed:** `{escaped_error}`\n\n👇 **Please enter the data manually:**",
+            text=f"❌ <b>Analysis Failed:</b> <code>{escaped_error}</code>\n\n👇 <b>Please enter the data manually:</b>",
             reply_markup=keyboard,
             parse_mode=ParseMode.HTML
         )
@@ -350,7 +355,7 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
         if origin_chat:
             channel_info = {"id": getattr(origin_chat, "id", None), "title": getattr(origin_chat, "title", "Unknown Channel")}
     if not original_published_at:
-        await message.reply_html("❌ **Error:** Please **forward** the original message, not a copy-paste.")
+        await message.reply_html("❌ <b>Error:</b> Please <b>forward</b> the original message, not a copy-paste.")
         clean_parsing_conversation_state(context)
         return ConversationHandler.END
         
@@ -449,9 +454,9 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
         keyboard = build_editable_review_card(hydrated_data, channel_name=channel_name)
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"📊 **Review Parsed Image Data**\n*Source:* `{channel_name}`\n\nPlease verify the data and choose an action:",
+            text=f"📊 <b>Review Parsed Image Data</b>\n<b>Source:</b> <code>{_h(channel_name)}</code>\n\nPlease verify the data and choose an action:",
             reply_markup=keyboard,
-            parse_mode=ParseMode.MARKDOWN_V2
+            parse_mode=ParseMode.HTML
         )
     else:
         # --- مسار الفشل (الانحدار التدريجي) ---
@@ -471,11 +476,11 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
         context.user_data[CURRENT_EDIT_DATA_KEY] = blank_draft.copy()
         
         keyboard = build_editable_review_card(blank_draft, channel_name=channel_name)
-        escaped_error = html.escape(final_error_message)
+        escaped_error = _h(final_error_message)
         
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"❌ **Image Analysis Failed:** `{escaped_error}`\n\n👇 **Please enter the data manually:**",
+            text=f"❌ <b>Image Analysis Failed:</b> <code>{escaped_error}</code>\n\n👇 <b>Please enter the data manually:</b>",
             reply_markup=keyboard,
             parse_mode=ParseMode.HTML
         )
@@ -602,7 +607,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 targets=current_data['targets']
             )
         except ValueError as e:
-            error_text = f"❌ **Error saving trade:** {html.escape(str(e))}"
+            error_text = f"❌ <b>Error saving trade:</b> {_h(e)}"
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id,
                                text=error_text, reply_markup=None, parse_mode=ParseMode.HTML)
             return AWAIT_REVIEW
@@ -631,7 +636,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await _record_correction_local(db_session, attempt_id, current_data, original_data)
         
         if result.get('success'):
-            success_msg = f"✅ **Trade #{result['trade_id']}** for **{result['asset']}** {action_verb} successfully!"
+            success_msg = f"✅ <b>Trade #{_h(result['trade_id'])}</b> for <b>{_h(result['asset'])}</b> {_h(action_verb)} successfully!"
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id, text=success_msg, reply_markup=None)
             
             template_used_initially = False
@@ -661,7 +666,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             clean_parsing_conversation_state(context)
             return ConversationHandler.END
         else:
-            error_text = f"❌ **Error saving trade:** {html.escape(result.get('error', 'Unknown'))}"
+            error_text = f"❌ <b>Error saving trade:</b> {_h(result.get('error', 'Unknown'))}"
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id, text=error_text, reply_markup=None, parse_mode=ParseMode.HTML)
             clean_parsing_conversation_state(context)
             return ConversationHandler.END
@@ -685,7 +690,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         input_keyboard = InlineKeyboardMarkup([[cancel_edit_button]])
         await smart_safe_edit(
             context.bot, query.message.chat.id, original_message_id,
-            text=f"📝 **Editing Field: {field_to_edit.replace('_',' ').title()}**\n\n{prompt_text}",
+            text=f"📝 <b>Editing Field: {_h(field_to_edit.replace('_',' ').title())}</b>\n\n{prompt_text}",
             reply_markup=input_keyboard
         )
         return AWAIT_CORRECTION_VALUE
@@ -763,9 +768,9 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             keyboard = build_editable_review_card(current_data, channel_name=channel_name)
             await smart_safe_edit(
                 context.bot, update.effective_chat.id, original_message_id,
-                text=f"✅ Value updated.\nPlease review again:\n*Source:* `{channel_name}`",
+                text=f"✅ Value updated.\nPlease review again:\n<b>Source:</b> <code>{_h(channel_name)}</code>",
                 reply_markup=keyboard,
-                parse_mode=ParseMode.MARKDOWN_V2
+                parse_mode=ParseMode.HTML
             )
             return AWAIT_REVIEW
         else:
@@ -775,7 +780,7 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
         )
-        error_text = f"⚠️ **Invalid Input:** {html.escape(str(e))}\nPlease try again for **{_EDIT_FIELD_LABELS.get(field_to_edit, 'this field')}** or cancel:"
+        error_text = f"⚠️ <b>Invalid Input:</b> {_h(e)}\nPlease try again for <b>{_h(_EDIT_FIELD_LABELS.get(field_to_edit, 'this field'))}</b> or cancel:"
         await smart_safe_edit(
             context.bot, update.effective_chat.id, original_message_id,
             text=error_text,

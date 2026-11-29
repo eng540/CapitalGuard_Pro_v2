@@ -7,6 +7,7 @@
 #    4. COMPLETE: All management conversations restored
 #    5. STABILITY: Proper timeout handling and session management
 
+import html
 import logging
 import uuid
 import time
@@ -47,6 +48,11 @@ from capitalguard.infrastructure.db.repository import ChannelRepository
 from capitalguard.domain.entities import UserTradeStatus
 from capitalguard.infrastructure.db.models import UserType as UserTypeEntity
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
+
+def _h(value) -> str:
+    """Escape a value for Telegram HTML parse mode."""
+    return html.escape(str(value), quote=True)
 
 log = logging.getLogger(__name__)
 loge = logging.getLogger("capitalguard.errors")
@@ -784,7 +790,7 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             cancel_button = InlineKeyboardButton("❌ Cancel Input", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", item_id))
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=message_id,
-                text=f"⚠️ **Invalid Input:** {e}\n\nPlease try again or cancel.",
+                text=f"⚠️ <b>Invalid Input:</b> {_h(e)}\n\nPlease try again or cancel.",
                 reply_markup=InlineKeyboardMarkup([[cancel_button]]),
                 parse_mode=ParseMode.HTML
             )
@@ -899,7 +905,7 @@ async def partial_close_percent_received(update: Update, context: ContextTypes.D
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", rec_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ **Invalid Percentage:** {e}\n\n<b>💰 Send Percentage to close (e.g., 30):</b>",
+            text=f"⚠️ <b>Invalid Percentage:</b> {_h(e)}\n\n<b>💰 Send Percentage to close (e.g., 30):</b>",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )
@@ -956,7 +962,7 @@ async def partial_close_price_received(update: Update, context: ContextTypes.DEF
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", rec_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ **Error:** {e}\n\n<b>✍️ Send the custom Exit Price:</b>\n(or send '<b>market</b>' to use live price)",
+            text=f"⚠️ <b>Error:</b> {_h(e)}\n\n<b>✍️ Send the custom Exit Price:</b>\n(or send '<b>market</b>' to use live price)",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )
@@ -1068,7 +1074,7 @@ async def user_trade_close_price_received(update: Update, context: ContextTypes.
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", trade_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ **Error:** {e}\n\n<b>✍️ Send the final Exit Price:</b>",
+            text=f"⚠️ <b>Error:</b> {_h(e)}\n\n<b>✍️ Send the final Exit Price:</b>",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )
