@@ -86,6 +86,10 @@ class CallbackAction(Enum):
     TOGGLE = "toggle"
     ACTIVATE_TRADE = "activate_trade"
 
+class CallbackDataTooLongError(ValueError):
+    """Fixed-text error; never carries the callback content."""
+
+
 class CallbackBuilder:
     @staticmethod
     def create(namespace: Union[CallbackNamespace, str], action: Union[CallbackAction, str], *params) -> str:
@@ -100,10 +104,10 @@ class CallbackBuilder:
 
         encoded = base.encode('utf-8')
         if len(encoded) > MAX_CALLBACK_DATA_LENGTH:
-            # Telegram's limit is in BYTES. Cut on bytes and drop any partial trailing character.
-            # Log sizes only: callback data can carry ids and user text.
-            logger.warning("Callback data is %d bytes, over the %d byte limit; truncating", len(encoded), MAX_CALLBACK_DATA_LENGTH)
-            base = encoded[:MAX_CALLBACK_DATA_LENGTH].decode('utf-8', errors='ignore')
+            # Telegram's limit is in BYTES. Cutting would silently change an id or action
+            # (wrong target or collision), so fail closed. Log sizes only: data can carry ids/user text.
+            logger.error("Callback data is %d bytes, over the %d byte limit; refusing to build", len(encoded), MAX_CALLBACK_DATA_LENGTH)
+            raise CallbackDataTooLongError("Callback data exceeds the Telegram 64 byte limit.")
         return base
 
     @staticmethod
