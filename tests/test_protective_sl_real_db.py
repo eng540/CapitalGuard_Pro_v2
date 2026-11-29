@@ -381,7 +381,17 @@ def pg_two(request):
     rec = _mk(setup, user)
     ids = (user.id, str(user.telegram_user_id), rec.id)
     setup.close()
-    yield F, ids
+    opened = []
+
+    def tracked():
+        sess = F()
+        opened.append(sess)
+        return sess
+
+    yield tracked, ids
+    for sess in opened:  # a failed assertion must not leave a row lock that blocks the next test's TRUNCATE
+        sess.rollback()
+        sess.close()
 
 
 def test_pg_protective_waits_on_manual_row_lock_then_sees_the_committed_tighter_stop(pg_two):
