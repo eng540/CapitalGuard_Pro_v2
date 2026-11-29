@@ -94,8 +94,8 @@ def test_pure_check_refuses_nonfinite_or_nonpositive_price_as_unavailable(bad):
 
 def test_snapshot_helper_returns_asset_and_binance_price():
     life = _life(_PS(101))
-    assert asyncio.run(life.snapshot_breakeven_price_async("SOLUSDT")) == ("SOLUSDT", D("101"))
-    assert asyncio.run(_life(None).snapshot_breakeven_price_async("SOLUSDT")) == ("SOLUSDT", None)
+    assert asyncio.run(life.snapshot_breakeven_price_async("SOLUSDT")) == (("SOLUSDT", "Futures"), D("101"))
+    assert asyncio.run(_life(None).snapshot_breakeven_price_async("SOLUSDT")) == (("SOLUSDT", "Futures"), None)
 
 
 def test_missing_price_refuses():

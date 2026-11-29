@@ -628,20 +628,119 @@ async def test_user_trade_be_with_caller_snapshot_uses_it_and_never_fetches_unde
     trade_service_real_db.alert_service.price_service.get_binance_live_price = fetch
     with pytest.raises(ValueError, match="beyond the breakeven"):
         await trade_service_real_db.lifecycle_service.move_user_trade_stop_to_breakeven_async(
-            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=("SOLUSDT", Decimal("99")))
+            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=(("SOLUSDT", "Futures"), Decimal("99")))
     assert fetch.await_count == 0
     # asset in the snapshot differs from the locked row: refuse as unavailable, stop unchanged
     with pytest.raises(ValueError, match="unavailable"):
         await trade_service_real_db.lifecycle_service.move_user_trade_stop_to_breakeven_async(
-            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=("ETHUSDT", Decimal("150")))
+            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=(("ETHUSDT", "Futures"), Decimal("150")))
     # a missing snapshot price refuses
     with pytest.raises(ValueError, match="unavailable"):
         await trade_service_real_db.lifecycle_service.move_user_trade_stop_to_breakeven_async(
-            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=("SOLUSDT", None))
+            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=(("SOLUSDT", "Futures"), None))
     db_session.refresh(trade)
     assert trade.stop_loss == Decimal("95") and fetch.await_count == 0
     # a safe snapshot succeeds
     await trade_service_real_db.lifecycle_service.move_user_trade_stop_to_breakeven_async(
-        str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=("SOLUSDT", Decimal("105")))
+        str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=(("SOLUSDT", "Futures"), Decimal("105")))
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("100")
+
+
+def _be_trade_with_source(db_session, tg_id, market, source_type="TRACKED_RECOMMENDATION", link=True):
+    user = UserRepository(db_session).find_or_create(telegram_id=tg_id, first_name=f"BeMkt{tg_id}")
+    rec_id = None
+    if link:
+        rec = Recommendation(analyst_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"),
+                             stop_loss=Decimal("95"), targets=[], status=RecommendationStatusEnum.ACTIVE, market=market)
+        db_session.add(rec)
+        db_session.flush()
+        rec_id = rec.id
+    trade = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"), stop_loss=Decimal("95"),
+                      targets=[], status=UserTradeStatus.ACTIVATED, source_recommendation_id=rec_id, source_type=source_type)
+    db_session.add(trade)
+    db_session.commit()
+    return user, trade
+
+
+async def test_user_trade_be_uses_source_recommendation_market_spot_vs_futures(trade_service_real_db: TradeService, db_session):
+    for tg, market, expected in ((5601, "Spot", "Spot"), (5602, "futures", "Futures")):
+        user, trade = _be_trade_with_source(db_session, tg, market)
+        calls = []
+
+        async def fetch(symbol, mkt="Futures", _c=calls):
+            _c.append((symbol, mkt))
+            return 105.0
+        trade_service_real_db.alert_service.price_service.get_binance_live_price = fetch
+        await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+            user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+        assert calls == [("SOLUSDT", expected)]
+        db_session.refresh(trade)
+        assert trade.stop_loss == Decimal("100")
+
+
+@pytest.mark.parametrize("tg,market,source_type,link", [
+    (5603, None, "TRACKED_RECOMMENDATION", True),      # source market NULL
+    (5604, "Margin", "TRACKED_RECOMMENDATION", True),  # unknown market value
+    (5605, None, "TRACKED_RECOMMENDATION", False),     # tracked but source link gone
+])
+async def test_user_trade_be_refuses_when_source_market_is_ambiguous(trade_service_real_db: TradeService, db_session, tg, market, source_type, link):
+    user, trade = _be_trade_with_source(db_session, tg, market, source_type, link)
+    if link:  # the ORM default turns None into Futures on insert, so force the NULL/unknown value afterwards
+        db_session.query(Recommendation).filter(Recommendation.id == trade.source_recommendation_id).update({"market": market})
+        db_session.commit()
+    fetch = AsyncMock(return_value=105.0)
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = fetch
+    with pytest.raises(ValueError, match="unavailable"):
+        await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+            user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    assert fetch.await_count == 0
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("95")
+
+
+async def test_user_trade_be_manual_without_source_keeps_documented_futures_assumption(trade_service_real_db: TradeService, db_session):
+    user, trade = _be_trade_with_source(db_session, 5606, None, source_type="FORWARD", link=False)
+    calls = []
+
+    async def fetch(symbol, mkt="Futures"):
+        calls.append(mkt)
+        return 105.0
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = fetch
+    await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+        user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    assert calls == ["Futures"]
+
+
+async def test_user_trade_be_refuses_when_source_market_changes_between_fetch_and_lock(trade_service_real_db: TradeService, db_session):
+    user, trade = _be_trade_with_source(db_session, 5607, "Spot")
+
+    async def fetch_then_flip(symbol, mkt="Futures"):
+        db_session.query(Recommendation).filter(Recommendation.id == trade.source_recommendation_id).update({"market": "Futures"})
+        db_session.flush()
+        return 105.0
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = fetch_then_flip
+    with pytest.raises(ValueError, match="unavailable"):
+        await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+            user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("95")
+
+
+async def test_web_be_snapshot_uses_source_market_with_real_lifecycle(trade_service_real_db: TradeService, db_session):
+    from capitalguard.application.services.web_command_service import WebCommandService
+    user, trade = _be_trade_with_source(db_session, 5608, "Spot")
+    trade.public_ref = "USR-005608/T-0001"
+    db_session.commit()
+    calls = []
+
+    async def fetch(symbol, mkt="Futures"):
+        calls.append(mkt)
+        return 105.0
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = fetch
+    await WebCommandService().move_user_trade_stop_to_breakeven(
+        db_session, actor_telegram_id=5608, public_ref=trade.public_ref,
+        idempotency_key="be-spot-web", lifecycle_service=trade_service_real_db.lifecycle_service)
+    assert calls == ["Spot"]
     db_session.refresh(trade)
     assert trade.stop_loss == Decimal("100")

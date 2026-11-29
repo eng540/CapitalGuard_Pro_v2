@@ -973,11 +973,15 @@ class WebCommandService:
         be_snapshot = None
         snapshot_fn = getattr(lifecycle_service, "snapshot_breakeven_price_async", None)
         if snapshot_fn is not None:
-            pre_asset = session.query(UserTrade.asset).filter(
-                UserTrade.user_id == actor.id,
-                UserTrade.public_ref == normalized_ref,
-            ).scalar()
-            be_snapshot = await snapshot_fn(pre_asset)
+            identity_fn = getattr(lifecycle_service, "user_trade_be_identity", None)
+            if identity_fn is not None:
+                pre_identity = identity_fn(session, UserTrade.user_id == actor.id, UserTrade.public_ref == normalized_ref)
+            else:
+                pre_identity = session.query(UserTrade.asset).filter(
+                    UserTrade.user_id == actor.id,
+                    UserTrade.public_ref == normalized_ref,
+                ).scalar()
+            be_snapshot = await snapshot_fn(pre_identity)
         trade = session.query(UserTrade).filter(
             UserTrade.user_id == actor.id,
             UserTrade.public_ref == normalized_ref,

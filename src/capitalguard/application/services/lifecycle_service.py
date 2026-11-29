@@ -706,10 +706,41 @@ class LifecycleService:
             return None
         return price
 
-    async def snapshot_breakeven_price_async(self, asset: Any, market: Any = "Futures") -> tuple:
-        """(asset, Binance price or None) fetched with no row lock held. A caller that has to lock the row
-        before calling the BE move (the web command) takes this first and passes it as be_price_snapshot."""
-        return (asset, await self._fetch_breakeven_price(asset, market))
+    @staticmethod
+    def _normalize_market(raw: Any) -> Optional[str]:
+        """Exactly Spot or Futures (case-insensitive), else None (ambiguous: callers refuse)."""
+        text = str(getattr(raw, "value", raw) or "").strip().lower()
+        return {"spot": "Spot", "futures": "Futures"}.get(text)
+
+    def _user_trade_identity(self, db_session: Session, asset: Any, source_recommendation_id: Any, source_type: Any) -> tuple:
+        """(asset, market) used for the BE price. UserTrade has no market column.
+        Tracked from a recommendation: the source recommendation's market (missing source or unknown value -> None, refuse).
+        No source recommendation: legacy/manual rows are treated as Futures, which is what repository.py hardcodes today;
+        that is an unverified assumption for manual/forwarded trades, not proven market truth."""
+        if source_recommendation_id is not None:
+            raw = db_session.query(Recommendation.market).filter(Recommendation.id == source_recommendation_id).scalar()
+            return (asset, self._normalize_market(raw))
+        if str(source_type or "").upper() == "TRACKED_RECOMMENDATION":
+            return (asset, None)  # tracked but the source link is gone (FK SET NULL): ambiguous
+        return (asset, "Futures")
+
+    def user_trade_be_identity(self, db_session: Session, *filters: Any) -> tuple:
+        """Plain-column pre-read (no row lock, no network) of the (asset, market) identity for a UserTrade."""
+        row = db_session.query(UserTrade.asset, UserTrade.source_recommendation_id, UserTrade.source_type).filter(*filters).first()
+        if row is None:
+            return (None, None)
+        return self._user_trade_identity(db_session, row[0], row[1], row[2])
+
+    async def snapshot_breakeven_price_async(self, identity: Any, market: Any = None) -> tuple:
+        """(identity, Binance price or None) fetched with no row lock held. identity is (asset, market) from
+        user_trade_be_identity. A caller that has to lock the row before calling the BE move (the web command)
+        takes this first and passes it as be_price_snapshot."""
+        if isinstance(identity, tuple):
+            asset, mkt = identity
+        else:
+            asset, mkt = identity, (market if market is not None else "Futures")
+        price = await self._fetch_breakeven_price(asset, mkt) if mkt else None
+        return ((asset, mkt), price)
 
     def _refuse_breakeven_if_market_through(self, side: Any, price: Optional[Decimal], new_stop: Decimal) -> None:
         """Pure check, run under the row lock with the price fetched earlier.
@@ -1197,10 +1228,8 @@ class LifecycleService:
         if be_price_snapshot is not None:
             pre_asset, be_price = be_price_snapshot  # taken by the caller before it locked the row
         else:
-            pre_asset = db_session.query(UserTrade.asset).filter(
-                UserTrade.id == trade_id, UserTrade.user_id == user.id,
-            ).scalar()
-            be_price = await self._fetch_breakeven_price(pre_asset)
+            pre_asset = self.user_trade_be_identity(db_session, UserTrade.id == trade_id, UserTrade.user_id == user.id)
+            be_price = await self._fetch_breakeven_price(*pre_asset) if pre_asset[1] else None
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id,
             UserTrade.user_id == user.id,
@@ -1224,8 +1253,8 @@ class LifecycleService:
         else:
             raise ValueError("UserTrade side is invalid")
 
-        if trade.asset != pre_asset:
-            be_price = None  # the row changed between the price fetch and the lock: refuse
+        if self._user_trade_identity(db_session, trade.asset, trade.source_recommendation_id, trade.source_type) != tuple(pre_asset):
+            be_price = None  # the row (asset or source market) changed between the price fetch and the lock: refuse
         self._refuse_breakeven_if_market_through(side, be_price, entry)
         trade.stop_loss = entry
         previous_stop_loss = format(current_stop.normalize(), "f")
