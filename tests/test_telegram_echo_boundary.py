@@ -99,5 +99,34 @@ async def test_forged_edit_field_not_echoed(monkeypatch):
         fh.FORWARD_AUDIT_DATA_KEY: {"channel_info": {}},
     })
     await _unwrap(fh.correction_value_handler)(update, context, db_session=None, db_user=None)
-    assert sent and all(SECRET not in (t or "") for t in sent)
-    assert "Invalid Input" in sent[0]
+    assert sent and all(SECRET.lower() not in (t or "").lower() for t in sent)
+    assert all("<b>" not in (t or "").lower() for t in sent)
+    assert "Invalid Input" in sent[0] and "this field" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_known_field_label_is_static(monkeypatch):
+    from capitalguard.interfaces.telegram import forward_parsing_handler as fh
+
+    class _M(_Msg):
+        text = "not-a-price"
+
+        async def delete(self):
+            return None
+
+    sent = []
+
+    async def fake_edit(bot, chat_id, mid, text=None, **k):
+        sent.append(text)
+
+    monkeypatch.setattr(fh, "smart_safe_edit", fake_edit)
+    update = types.SimpleNamespace(
+        message=_M(), effective_user=types.SimpleNamespace(id=1), effective_chat=types.SimpleNamespace(id=2))
+    context = types.SimpleNamespace(bot=None, user_data={
+        fh.EDITING_FIELD_KEY: "stop_loss",
+        fh.CURRENT_EDIT_DATA_KEY: {"asset": "X"},
+        fh.ORIGINAL_MESSAGE_ID_KEY: 5,
+        fh.FORWARD_AUDIT_DATA_KEY: {"channel_info": {}},
+    })
+    await _unwrap(fh.correction_value_handler)(update, context, db_session=None, db_user=None)
+    assert "Stop Loss" in sent[0]

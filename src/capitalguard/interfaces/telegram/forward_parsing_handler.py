@@ -698,6 +698,15 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     log.warning(f"Unhandled callback action in review state: {action} from data: {query.data}")
     return AWAIT_REVIEW
 
+# Static labels only: field_to_edit comes from callback data and is never echoed.
+_EDIT_FIELD_LABELS = {
+    "asset": "Asset",
+    "side": "Side",
+    "entry": "Entry",
+    "stop_loss": "Stop Loss",
+    "targets": "Targets",
+}
+
 # --- Correction Value Handler ---
 @uow_transaction
 @require_active_user
@@ -766,7 +775,7 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
         )
-        error_text = f"⚠️ **Invalid Input:** {html.escape(str(e))}\nPlease try again for **{field_to_edit.replace('_',' ').title()}** or cancel:"
+        error_text = f"⚠️ **Invalid Input:** {html.escape(str(e))}\nPlease try again for **{_EDIT_FIELD_LABELS.get(field_to_edit, 'this field')}** or cancel:"
         await smart_safe_edit(
             context.bot, update.effective_chat.id, original_message_id,
             text=error_text,
