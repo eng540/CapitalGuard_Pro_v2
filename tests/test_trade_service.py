@@ -771,3 +771,17 @@ async def test_web_be_ambiguous_source_market_is_refused_with_real_lifecycle(tra
     assert trade.stop_loss == Decimal("95")
     assert db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == trade.id).count() == events_before
     assert db_session.query(WebCommandAudit).filter(WebCommandAudit.idempotency_key == f"be-ambiguous-{tg}").count() == 0
+
+
+def test_real_trigger_builder_flags_close_fill_by_source_venue(db_session):
+    cases = [(5621, "Spot", "TRACKED_RECOMMENDATION", True, False), (5622, "Futures", "TRACKED_RECOMMENDATION", True, True),
+             (5623, None, "TRACKED_RECOMMENDATION", False, False), (5624, None, "FORWARD", False, True)]
+    ids = {}
+    for tg, market, st, link, _ in cases:
+        user, trade = _be_trade_with_source(db_session, tg, market, st, link)
+        trade.targets = [{"price": "110", "close_percent": 100}]
+        db_session.commit()
+        ids[trade.id] = tg
+    got = {t["id"]: t["close_fill_ok"] for t in RecommendationRepository().list_all_active_triggers_data(db_session)
+           if t.get("item_type") == "user_trade" and t["id"] in ids}
+    assert {ids[k]: v for k, v in got.items()} == {tg: exp for tg, _, _, _, exp in cases}

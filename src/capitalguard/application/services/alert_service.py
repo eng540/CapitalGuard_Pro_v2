@@ -43,7 +43,7 @@ import time
 from datetime import datetime, timezone
 
 from capitalguard.infrastructure.db.uow import session_scope
-from capitalguard.infrastructure.db.repository import RecommendationRepository
+from capitalguard.infrastructure.db.repository import RecommendationRepository, user_trade_close_fill_ok
 from capitalguard.infrastructure.db.models import (
     Recommendation,
     UserTrade,
@@ -716,6 +716,10 @@ class AlertService:
                     "status": trade.status,
                     "order_type": OrderTypeEnum.LIMIT,
                     "market": "Futures",
+                    # The tick stream is Futures-only. A close-based paper stop fill is allowed only when the
+                    # trade's venue is Futures: source rec market Futures, or an untracked manual/forward trade
+                    # (legacy Futures assumption, unverified). Spot, unknown or source-gone keep the stop fill.
+                    "close_fill_ok": user_trade_close_fill_ok(trade),
                     "processed_events": {
                         e.event_type for e in (getattr(trade, "events", []) or [])
                     },
@@ -997,7 +1001,8 @@ class AlertService:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            await self.lifecycle_service.process_user_trade_sl_hit_event(item_id, self._paper_stop_fill(side, sl_price, close_price))
+                            await self.lifecycle_service.process_user_trade_sl_hit_event(
+                                item_id, self._paper_stop_fill(side, sl_price, close_price if trigger.get("close_fill_ok", False) else None))
                             return actions
 
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):

@@ -88,7 +88,7 @@ def test_no_stop_touch_no_close_and_tp_path_unchanged():
 def test_user_trade_sl_uses_same_fill():
     s = _svc()
     t = {"id": 7, "item_type": "user_trade", "status": __import__("capitalguard.infrastructure.db.models", fromlist=["x"]).UserTradeStatusEnum.ACTIVATED,
-         "side": "LONG", "entry": D("100"), "stop_loss": D("95"), "targets": [], "processed_events": set()}
+         "side": "LONG", "entry": D("100"), "stop_loss": D("95"), "targets": [], "processed_events": set(), "close_fill_ok": True}
     asyncio.run(s._evaluate_core_triggers(t, D("101"), D("90"), D("92")))
     assert s.lifecycle_service.sl == [(7, D("92"))]
 
@@ -137,7 +137,7 @@ def _t(kind, side, sl):
             "processed_events": set(), "market": "Futures"}
     if kind == "rec":
         return {**base, "item_type": "recommendation", "status": R.ACTIVE}
-    return {**base, "item_type": "user_trade", "status": UT.ACTIVATED}
+    return {**base, "item_type": "user_trade", "status": UT.ACTIVATED, "close_fill_ok": True}
 
 
 def _price(kind, life, got):
@@ -210,3 +210,32 @@ def _tick_seen(payload):
 def test_strategy_tick_close_is_high_when_absent_and_real_close_when_present(payload, expected_close):
     tick = _tick_seen(payload)
     assert tick["close"] == expected_close and tick["high"] == D("101") and tick["low"] == D("96")
+
+
+def _ut(close_fill_ok):
+    t = {"id": 7, "item_type": "user_trade", "status": UT.ACTIVATED, "side": "LONG", "entry": D("100"),
+         "stop_loss": D("95"), "targets": [], "processed_events": set()}
+    if close_fill_ok is not None:
+        t["close_fill_ok"] = close_fill_ok
+    return t
+
+
+@pytest.mark.parametrize("flag,expected", [(True, D("92")), (False, D("95")), (None, D("95"))])
+def test_user_trade_close_fill_only_when_futures_venue_flag(flag, expected):
+    s = _svc()
+    asyncio.run(s._evaluate_core_triggers(_ut(flag), D("101"), D("90"), D("92")))
+    assert s.lifecycle_service.sl == [(7, expected)]
+
+
+def test_user_trade_close_fill_ok_resolution():
+    from types import SimpleNamespace as N
+    from capitalguard.infrastructure.db.repository import user_trade_close_fill_ok as ok
+    assert ok(N(source_recommendation=N(market="Futures"), source_recommendation_id=1, source_type="TRACKED_RECOMMENDATION")) is True
+    assert ok(N(source_recommendation=N(market="futures"), source_recommendation_id=1, source_type="TRACKED_RECOMMENDATION")) is True
+    assert ok(N(source_recommendation=N(market="Spot"), source_recommendation_id=1, source_type="TRACKED_RECOMMENDATION")) is False
+    assert ok(N(source_recommendation=N(market=None), source_recommendation_id=1, source_type="TRACKED_RECOMMENDATION")) is False
+    assert ok(N(source_recommendation=N(market="Margin"), source_recommendation_id=1, source_type="TRACKED_RECOMMENDATION")) is False
+    assert ok(N(source_recommendation=None, source_recommendation_id=1, source_type="TRACKED_RECOMMENDATION")) is False
+    assert ok(N(source_recommendation=None, source_recommendation_id=None, source_type="TRACKED_RECOMMENDATION")) is False
+    assert ok(N(source_recommendation=None, source_recommendation_id=None, source_type="FORWARD")) is True  # legacy manual: unverified Futures
+    assert ok(N(source_recommendation=None, source_recommendation_id=None, source_type="DIRECT_INPUT")) is True

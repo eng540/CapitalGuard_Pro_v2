@@ -41,6 +41,19 @@ logger = logging.getLogger(__name__)
 # ==========================================================
 # USER REPOSITORY
 # ==========================================================
+
+def user_trade_close_fill_ok(trade) -> bool:
+    """True only when a user trade resolves to the Futures venue, the only venue the tick stream carries.
+    Source recommendation market Futures, or an untracked manual/forward trade (legacy Futures assumption,
+    unverified). Spot, NULL/unknown market, or a tracked trade whose source is gone: False (stop fill is kept)."""
+    src = getattr(trade, "source_recommendation", None)
+    if src is not None:
+        raw = getattr(src, "market", None)
+        return str(getattr(raw, "value", raw) or "").strip().lower() == "futures"
+    if getattr(trade, "source_recommendation_id", None) is not None:
+        return False
+    return str(getattr(trade, "source_type", "") or "").upper() != "TRACKED_RECOMMENDATION"
+
 class UserRepository:
     """Repository for User entities."""
     def __init__(self, session: Session):
@@ -481,6 +494,7 @@ class RecommendationRepository:
                     "processed_events": {e.event_type for e in trade.events},
                     "profit_stop_mode": "NONE", "profit_stop_price": None, "profit_stop_trailing_value": None, "profit_stop_active": False,
                     "original_published_at": trade.original_published_at,
+                    "close_fill_ok": user_trade_close_fill_ok(trade),
                 }
                 trigger_data.append(data)
             except Exception as e: logger.error("Trigger data error Trade %s: error_type=%s", trade.id, type(e).__name__)
