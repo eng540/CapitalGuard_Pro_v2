@@ -500,9 +500,10 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     try:
         window_days = int(filters["days"]) if filters.get("days") else None
         if window_days is not None and not 1 <= window_days <= 3650:
-            raise ValueError("days يجب أن تكون بين 1 و3650")
-    except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {html.escape(str(exc))}")
+            raise ValueError("days range")
+    except ValueError:
+        # Static text only: int() errors echo the user's raw token.
+        await update.message.reply_html("⚠️ days يجب أن تكون رقمًا بين 1 و3650")
         return
     channel_codes = [filters["channel"]] if filters.get("channel") else None
     rows = AnalystComparisonService(minimum_sample_size=5).compare_channels(

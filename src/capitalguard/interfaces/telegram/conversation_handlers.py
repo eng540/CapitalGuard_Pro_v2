@@ -471,8 +471,13 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await show_review_card(update, context)
         return AWAITING_REVIEW
 
-    except (ValueError, InvalidOperation, TypeError) as e:
+    except ValueError as e:
         await update.message.reply_text(f"⚠️ {str(e)}\nيرجى المحاولة مرة أخرى.")
+        return AWAITING_PRICES
+    except (InvalidOperation, TypeError) as e:
+        # Builtin/Decimal messages are not constructor-bounded: fixed text only.
+        log.warning("prices_handler rejected input (%s)", type(e).__name__)
+        await update.message.reply_text("⚠️ مدخلات الأسعار غير صالحة.\nيرجى المحاولة مرة أخرى.")
         return AWAITING_PRICES
 
 async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
