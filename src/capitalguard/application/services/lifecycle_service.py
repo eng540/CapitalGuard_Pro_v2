@@ -683,31 +683,48 @@ class LifecycleService:
         await self._commit_and_dispatch(session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
 
-    async def _refuse_breakeven_if_market_through(self, side: Any, asset: Any, market: Any, new_stop: Decimal) -> None:
-        """Prospective BE guard: a breakeven stop is only set while a freshly fetched price is on the safe side.
-        LONG needs price > stop, SHORT needs price < stop. A missing or unusable price refuses (fail closed).
-        Without an alert/price service wired (tests, offline tools) the guard is skipped."""
+    _BE_PRICE_TIMEOUT_SECONDS = 6.0
+    _BE_UNAVAILABLE = "Cannot move to BE: live price unavailable, try again."
+    _BE_BEYOND = "Cannot move to BE: price is already beyond the breakeven level."
+
+    async def _fetch_breakeven_price(self, asset: Any, market: Any = "Futures") -> Optional[Decimal]:
+        """Binance-only live price for the BE guard, fetched BEFORE any row lock and time-bounded.
+        Uses PriceService.get_binance_live_price: no cache layers and no CoinGecko fallback.
+        Any failure, timeout or unusable value returns None (the caller refuses)."""
         svc = getattr(self, "alert_service", None)
         price_service = getattr(svc, "price_service", None) if svc is not None else None
-        if price_service is None:
-            return
+        fetch = getattr(price_service, "get_binance_live_price", None)
+        if fetch is None or asset is None:
+            return None
         try:
-            raw = await price_service.get_cached_price(str(getattr(asset, "value", asset)), market, force_refresh=True)
+            raw = await asyncio.wait_for(fetch(str(getattr(asset, "value", asset)), market), self._BE_PRICE_TIMEOUT_SECONDS)
             price = Decimal(str(raw)) if raw is not None else None
         except Exception as exc:
             _log_swallowed(logger, "lifecycle_service:be_guard", exc, level=logging.WARNING)
-            price = None
+            return None
         if price is None or not price.is_finite() or price <= 0:
-            raise ValueError("Cannot move to BE: live price unavailable, try again.")
+            return None
+        return price
+
+    def _refuse_breakeven_if_market_through(self, side: Any, price: Optional[Decimal], new_stop: Decimal) -> None:
+        """Pure check, run under the row lock with the price fetched earlier.
+        LONG needs price > stop, SHORT needs price < stop. A missing price refuses (never fails open)."""
+        if price is None:
+            raise ValueError(self._BE_UNAVAILABLE)
         s = str(getattr(side, "value", side)).upper()
         if (s == "LONG" and price <= new_stop) or (s == "SHORT" and price >= new_stop):
-            raise ValueError("Cannot move to BE: price is already beyond the breakeven level.")
+            raise ValueError(self._BE_BEYOND)
 
     async def move_sl_to_breakeven_async(self, rec_id: int, db_session: Optional[Session] = None):
         if db_session is None: 
             with session_scope() as s: 
                 return await self.move_sl_to_breakeven_async(rec_id, s)
         
+        # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
+        pre = db_session.query(Recommendation.asset, Recommendation.market).filter(Recommendation.id == rec_id).first()
+        pre_asset, pre_market = (pre[0], pre[1]) if pre else (None, None)
+        be_price = await self._fetch_breakeven_price(pre_asset, pre_market or "Futures")
+
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec or rec.status != RecommendationStatusEnum.ACTIVE: 
             raise ValueError("Only ACTIVE trades.")
@@ -729,7 +746,9 @@ class LifecycleService:
         except ValueError as e:
             raise ValueError(f"Cannot move to BE: {e}")
 
-        await self._refuse_breakeven_if_market_through(rec.side, rec.asset, getattr(rec, "market", "Futures"), new_sl)
+        if rec.asset != pre_asset or rec.market != pre_market:
+            be_price = None  # the row changed between the price fetch and the lock: refuse
+        self._refuse_breakeven_if_market_through(rec.side, be_price, new_sl)
         rec.stop_loss = new_sl
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id, 
@@ -1168,6 +1187,11 @@ class LifecycleService:
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user:
             raise ValueError("User not found.")
+        # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
+        pre_asset = db_session.query(UserTrade.asset).filter(
+            UserTrade.id == trade_id, UserTrade.user_id == user.id,
+        ).scalar()
+        be_price = await self._fetch_breakeven_price(pre_asset)
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id,
             UserTrade.user_id == user.id,
@@ -1191,7 +1215,9 @@ class LifecycleService:
         else:
             raise ValueError("UserTrade side is invalid")
 
-        await self._refuse_breakeven_if_market_through(side, trade.asset, getattr(trade, "market", "Futures"), entry)
+        if trade.asset != pre_asset:
+            be_price = None  # the row changed between the price fetch and the lock: refuse
+        self._refuse_breakeven_if_market_through(side, be_price, entry)
         trade.stop_loss = entry
         previous_stop_loss = format(current_stop.normalize(), "f")
         breakeven_stop_loss = format(entry.normalize(), "f")

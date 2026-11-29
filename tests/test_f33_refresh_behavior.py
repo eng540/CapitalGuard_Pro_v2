@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 class _PS:
     """Fresh safe-side price for the BE guard (entry 100 LONG fixtures)."""
-    async def get_cached_price(self, symbol, market, force_refresh=False):
+    async def get_binance_live_price(self, symbol, market="Futures"):
         return 105.0
 import pytest
 from capitalguard.application.services import alert_service as als

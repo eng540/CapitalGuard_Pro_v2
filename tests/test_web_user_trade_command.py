@@ -347,3 +347,38 @@ async def test_pending_entry_update_rejects_activated_or_invalid_entry_before_li
     with pytest.raises(WebCommandError, match="positive finite"):
         await service.update_pending_user_trade_entry(db_session, actor_telegram_id=83015, public_ref=pending.public_ref, entry=Decimal("0"), idempotency_key="entry-zero", lifecycle_service=lifecycle)
     assert lifecycle.update_pending_user_trade_entry_async.await_count == 0
+
+
+@pytest.mark.parametrize("message", [
+    "Cannot move to BE: live price unavailable, try again.",
+    "Cannot move to BE: price is already beyond the breakeven level.",
+])
+async def test_breakeven_guard_refusal_is_a_webcommanderror_and_leaves_no_idempotency_record(db_session, message):
+    trade = _trade(db_session, 83014, "USR-083014/T-0001")
+    lifecycle = _lifecycle(trade)
+    lifecycle.move_user_trade_stop_to_breakeven_async = AsyncMock(side_effect=ValueError(message))
+    service = WebCommandService()
+    kw = dict(actor_telegram_id=83014, public_ref=trade.public_ref, idempotency_key="breakeven-guard-key", lifecycle_service=lifecycle)
+
+    with pytest.raises(WebCommandError) as first:
+        await service.move_user_trade_stop_to_breakeven(db_session, **kw)
+    assert str(first.value) == message
+
+    # Not recorded, so the same key can succeed once the price is safe.
+    async def ok(_t, _i, _s):
+        trade.stop_loss = trade.entry
+        return trade
+    lifecycle.move_user_trade_stop_to_breakeven_async = AsyncMock(side_effect=ok)
+    done = await service.move_user_trade_stop_to_breakeven(db_session, **kw)
+    assert done["ok"] is True and done["replayed"] is False
+
+
+async def test_breakeven_other_valueerror_is_not_swallowed_or_remapped(db_session):
+    trade = _trade(db_session, 83015, "USR-083015/T-0001")
+    lifecycle = _lifecycle(trade)
+    lifecycle.move_user_trade_stop_to_breakeven_async = AsyncMock(side_effect=ValueError("some other upstream text"))
+    with pytest.raises(ValueError) as e:
+        await WebCommandService().move_user_trade_stop_to_breakeven(
+            db_session, actor_telegram_id=83015, public_ref=trade.public_ref,
+            idempotency_key="breakeven-other", lifecycle_service=lifecycle)
+    assert type(e.value) is ValueError and str(e.value) == "some other upstream text"

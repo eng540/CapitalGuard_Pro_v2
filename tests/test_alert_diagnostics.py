@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 class _PS:
     """Fresh safe-side price for the BE guard (entry 1668 LONG fixture)."""
-    async def get_cached_price(self, symbol, market, force_refresh=False):
+    async def get_binance_live_price(self, symbol, market="Futures"):
         return 1700.0
 
 import pytest

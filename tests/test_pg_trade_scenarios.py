@@ -49,6 +49,11 @@ class _Harness:
         self.alert = AlertService(self.life, None, RecommendationRepository(), engine_)
         self.alert._triggers_lock = asyncio.Lock()
         self.life.alert_service = self.alert
+
+        class _SafePrice:  # fresh safe-side price for the BE guard (entry 100 LONG scenarios)
+            async def get_binance_live_price(self, symbol, market="Futures"):
+                return 105.0
+        self.alert.price_service = _SafePrice()
         outer = self
 
         async def fake_send(user, text):

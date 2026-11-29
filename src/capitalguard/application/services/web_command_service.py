@@ -24,6 +24,12 @@ from capitalguard.infrastructure.db.repository import UserRepository
 logger = logging.getLogger(__name__)
 
 
+_BE_GUARD_REFUSALS = frozenset({
+    "Cannot move to BE: live price unavailable, try again.",
+    "Cannot move to BE: price is already beyond the breakeven level.",
+})
+
+
 class WebCommandError(ValueError):
     """Raised when a privileged Web command violates the Core command boundary."""
 
@@ -985,9 +991,15 @@ class WebCommandService:
             raise WebCommandError("UserTrade is already cancelled")
         if trade.status != UserTradeStatusEnum.ACTIVATED:
             raise WebCommandError("Only an activated UserTrade can move its stop to breakeven")
-        updated_trade = await lifecycle_service.move_user_trade_stop_to_breakeven_async(
-            str(actor_telegram_id), trade.id, session,
-        )
+        try:
+            updated_trade = await lifecycle_service.move_user_trade_stop_to_breakeven_async(
+                str(actor_telegram_id), trade.id, session,
+            )
+        except ValueError as exc:
+            # Only the BE price guard's two static refusals are surfaced; any other ValueError keeps propagating.
+            if str(exc) in _BE_GUARD_REFUSALS:
+                raise WebCommandError(str(exc)) from exc
+            raise
         response = {
             "ok": True,
             "entity_type": "USER_TRADE",

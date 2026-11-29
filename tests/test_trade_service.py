@@ -84,7 +84,7 @@ def trade_service_real_db(
     creation_service.alert_service = service.alert_service
     creation_service.lifecycle_service = lifecycle_service
     lifecycle_service.alert_service = service.alert_service
-    service.alert_service.price_service.get_cached_price = AsyncMock(return_value=105.0)  # fresh safe-side price for the BE guard
+    service.alert_service.price_service.get_binance_live_price = AsyncMock(return_value=105.0)  # fresh safe-side price for the BE guard
     return service
 
 # --- Test Cases ---
@@ -582,15 +582,37 @@ async def test_user_trade_be_move_refused_when_price_beyond_breakeven_and_stop_u
                       stop_loss=Decimal("95"), targets=[], status=UserTradeStatus.ACTIVATED)
     db_session.add(trade)
     db_session.commit()
-    trade_service_real_db.alert_service.price_service.get_cached_price = AsyncMock(return_value=99.0)
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = AsyncMock(return_value=99.0)
     with pytest.raises(ValueError, match="beyond the breakeven"):
         await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
             user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
     db_session.refresh(trade)
     assert trade.stop_loss == Decimal("95")
-    trade_service_real_db.alert_service.price_service.get_cached_price = AsyncMock(return_value=None)
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = AsyncMock(return_value=None)
     with pytest.raises(ValueError, match="unavailable"):
         await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
             user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("95")
+
+
+async def test_user_trade_be_refuses_when_row_changes_between_price_fetch_and_lock(trade_service_real_db: TradeService, db_session):
+    user = UserRepository(db_session).find_or_create(telegram_id=5594, first_name="BeRace")
+    trade = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"),
+                      stop_loss=Decimal("95"), targets=[], status=UserTradeStatus.ACTIVATED)
+    db_session.add(trade)
+    db_session.commit()
+    order = []
+
+    async def price_then_change_asset(symbol, market="Futures"):
+        order.append(("fetch", symbol, market))
+        db_session.query(UserTrade).filter(UserTrade.id == trade.id).update({"asset": "ETHUSDT"})
+        db_session.flush()
+        return 105.0
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = price_then_change_asset
+    with pytest.raises(ValueError, match="unavailable"):
+        await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+            user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    assert order == [("fetch", "SOLUSDT", "Futures")]
     db_session.refresh(trade)
     assert trade.stop_loss == Decimal("95")
