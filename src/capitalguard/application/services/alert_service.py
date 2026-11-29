@@ -474,7 +474,7 @@ class AlertService:
                 if isinstance(payload, (list, tuple)):
                     if len(payload) == 4:
                         symbol, market, low_raw, high_raw = payload
-                        close_raw = high_raw
+                        close_raw = None  # no close in a 4-tuple: the stop fill falls back to the stop level
                     elif len(payload) >= 5:
                         symbol, market, low_raw, high_raw, close_raw = payload[:5]
                     else:
@@ -485,7 +485,7 @@ class AlertService:
                     market    = payload.get("market", "Futures")
                     low_raw   = payload.get("low")
                     high_raw  = payload.get("high")
-                    close_raw = payload.get("close", high_raw)
+                    close_raw = payload.get("close")  # absent -> None, never a manufactured high
                 else:
                     queue.task_done()
                     continue
@@ -493,7 +493,7 @@ class AlertService:
                 try:
                     low_price   = Decimal(str(low_raw))
                     high_price  = Decimal(str(high_raw))
-                    close_price = Decimal(str(close_raw))
+                    close_price = Decimal(str(close_raw)) if close_raw is not None else None
                 except Exception:
                     queue.task_done()
                     continue
@@ -501,7 +501,7 @@ class AlertService:
                 tick = {
                     "high":  high_price,
                     "low":   low_price,
-                    "close": close_price,
+                    "close": close_price if close_price is not None else high_price,
                     "ts":    int(time.time()),
                 }
 

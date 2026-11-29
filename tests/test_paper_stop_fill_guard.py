@@ -91,3 +91,83 @@ def test_user_trade_sl_uses_same_fill():
          "side": "LONG", "entry": D("100"), "stop_loss": D("95"), "targets": [], "processed_events": set()}
     asyncio.run(s._evaluate_core_triggers(t, D("101"), D("90"), D("92")))
     assert s.lifecycle_service.sl == [(7, D("92"))]
+
+
+# ---- through the real _symbol_worker ingress: payload shapes and sides ----
+from capitalguard.infrastructure.db.models import UserTradeStatusEnum as UT
+
+
+class _WLife:
+    def __init__(self):
+        self.sl = []
+
+    async def process_user_trade_sl_hit_event(self, item_id, price):
+        self.sl.append((item_id, price))
+
+
+def _worker(trigger, payload):
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    async def go():
+        life = _WLife()
+        svc = AlertService(life, None, None, StrategyEngine(lifecycle_service=None))
+        svc._triggers_lock = asyncio.Lock()
+        key = "%s:Futures" % trigger["asset"].upper()
+        svc.active_triggers[key] = [trigger]
+        got = []
+
+        async def _spy(actions, triggers):
+            got.extend(actions)
+        svc._dispatch_actions = _spy
+        q = asyncio.Queue()
+        q.put_nowait(payload)
+        task = asyncio.ensure_future(svc._symbol_worker(key, q))
+        await asyncio.wait_for(q.join(), 5)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return life, got
+    return asyncio.run(go())
+
+
+def _t(kind, side, sl):
+    base = {"id": 3, "asset": "SOLUSDT", "side": side, "entry": D("100"), "stop_loss": D(sl), "targets": [],
+            "processed_events": set(), "market": "Futures"}
+    if kind == "rec":
+        return {**base, "item_type": "recommendation", "status": R.ACTIVE}
+    return {**base, "item_type": "user_trade", "status": UT.ACTIVATED}
+
+
+def _price(kind, life, got):
+    return got[0].price if kind == "rec" else life.sl[0][1]
+
+
+@pytest.mark.parametrize("kind", ["rec", "trade"])
+@pytest.mark.parametrize("side,sl,low,high,shape_missing", [
+    ("LONG", "95", "90", "101", "dict"),
+    ("LONG", "95", "90", "101", "tuple4"),
+    ("SHORT", "105", "99", "110", "dict"),
+    ("SHORT", "105", "99", "110", "tuple4"),
+])
+def test_worker_missing_close_falls_back_to_stop_not_manufactured_high(kind, side, sl, low, high, shape_missing):
+    payload = ({"symbol": "SOLUSDT", "market": "Futures", "low": low, "high": high} if shape_missing == "dict"
+               else ("SOLUSDT", "Futures", low, high))
+    life, got = _worker(_t(kind, side, sl), payload)
+    assert _price(kind, life, got) == D(sl)
+
+
+@pytest.mark.parametrize("kind", ["rec", "trade"])
+@pytest.mark.parametrize("side,sl,low,high,close,exp", [
+    ("LONG", "95", "90", "101", "92", "92"),
+    ("LONG", "95", "90", "101", "98", "95"),
+    ("SHORT", "105", "99", "110", "108", "108"),
+    ("SHORT", "105", "99", "110", "102", "105"),
+])
+@pytest.mark.parametrize("shape", ["dict", "tuple5"])
+def test_worker_real_close_applied_both_shapes_both_sides(kind, side, sl, low, high, close, exp, shape):
+    payload = ({"symbol": "SOLUSDT", "market": "Futures", "low": low, "high": high, "close": close} if shape == "dict"
+               else ("SOLUSDT", "Futures", low, high, close))
+    life, got = _worker(_t(kind, side, sl), payload)
+    assert _price(kind, life, got) == D(exp)
