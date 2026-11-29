@@ -141,6 +141,18 @@ class AlertService:
         self._bg_thread: Optional[threading.Thread] = None
         self._bg_loop: Optional[asyncio.AbstractEventLoop] = None
         self.streamer: Optional[PriceStreamer] = None
+        self._last_tick_at: Optional[float] = None  # time.monotonic() of last routed tick
+
+    # ── Health surface (B3 / F-11) ────────────────────────────────────────
+    def is_running(self) -> bool:
+        """True while the background monitoring thread is alive."""
+        return self._bg_thread is not None and self._bg_thread.is_alive()
+
+    def last_tick_age_seconds(self) -> Optional[float]:
+        """Seconds since the last routed price tick; None if no tick yet."""
+        if self._last_tick_at is None:
+            return None
+        return time.monotonic() - self._last_tick_at
 
     # ─────────────────────────────────────────────────────────────────────────
     # Background runner
@@ -236,6 +248,7 @@ class AlertService:
         while True:
             try:
                 payload = await self.price_queue.get()
+                self._last_tick_at = time.monotonic()
 
                 # ── استخراج الرمز ──────────────────────────────────────
                 if isinstance(payload, dict):
