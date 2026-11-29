@@ -96,19 +96,27 @@ def test_retryable_exhaustion_raises_typed(monkeypatch, caplog):
         assert rec.exc_info is None
 
 
-def test_connection_error_raises_type_only(monkeypatch):
+def test_connection_error_raises_type_only(monkeypatch, caplog):
     start, end = _window()
 
     def boom(*a, **k):
         raise requests.ConnectionError(SECRET)
 
     monkeypatch.setattr(binance_client.requests, "get", boom)
-    with pytest.raises(binance_client.HistoricalMarketProviderError) as ei:
-        _client().get_historical_ohlcv(
-            symbol="BTCUSDT", interval="1m", start=start, end=end, max_retries=0
-        )
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(binance_client.HistoricalMarketProviderError) as ei:
+            _client().get_historical_ohlcv(
+                symbol="BTCUSDT", interval="1m", start=start, end=end, max_retries=0
+            )
     assert SECRET not in str(ei.value)
     assert "ConnectionError" in str(ei.value)
+    assert caplog.records, "the failure must be logged"
+    assert any("ConnectionError" in rec.getMessage() for rec in caplog.records), (
+        "log must carry the exception type name"
+    )
+    for rec in caplog.records:
+        assert SECRET not in rec.getMessage()
+        assert rec.exc_info is None
 
 
 def test_retry_then_success_unchanged(monkeypatch):
