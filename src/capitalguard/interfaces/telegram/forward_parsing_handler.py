@@ -262,7 +262,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
                     final_error_message = "Failed to process valid response from AI."
                     hydrated_data = None
             else:
-                final_error_message = json_data.get("error", "Unknown analysis error.")
+                final_error_message = "Analysis failed: the service reported an error."  # provider text is never shown, logged or stored
 
     except httpx.RequestError as e:
         latency_ms = int((time.monotonic() - start_time) * 1000)
@@ -428,7 +428,7 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
                 final_error_message = "Failed to process valid response from AI."
                 hydrated_data = None
         else:
-            final_error_message = parsing_result_json.get("error", "Unknown image analysis error.")
+            final_error_message = "Image analysis failed: the service reported an error."  # provider text is never shown, logged or stored
 
     except Exception as e:
         latency_ms = int((time.monotonic() - start_time) * 1000)
@@ -682,7 +682,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             "stop_loss": "🛑 Send the correct Stop Loss price:",
             "targets": "🎯 Send the correct Targets (e.g., 61k 62k@50):",
         }
-        prompt_text = prompts.get(field_to_edit, f"Send the new value for '{field_to_edit}':")
+        prompt_text = prompts.get(field_to_edit, f"Send the new value for '{_h(field_to_edit)}':")
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
