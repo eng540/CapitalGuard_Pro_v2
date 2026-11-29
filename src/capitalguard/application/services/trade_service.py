@@ -223,8 +223,8 @@ class TradeService:
         for i, channel_id in enumerate(channel_map.keys()):
             result = results[i]
             if isinstance(result, Exception):
-                logger.exception(f"Failed publish Rec {rec_entity.id} channel {channel_id}: {result}")
-                report["failed"].append({"channel_id": channel_id, "reason": str(result)})
+                logger.error(f"Failed publish Rec {rec_entity.id} channel {channel_id} ({type(result).__name__})")
+                report["failed"].append({"channel_id": channel_id, "reason": type(result).__name__})
             elif isinstance(result, tuple) and len(result) == 2:
                 session.add(PublishedMessage(recommendation_id=rec_entity.id, telegram_channel_id=result[0], telegram_message_id=result[1]))
                 report["success"].append({"channel_id": channel_id, "message_id": result[1]})

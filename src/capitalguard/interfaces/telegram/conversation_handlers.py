@@ -573,8 +573,8 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             return ConversationHandler.END
 
     except Exception as e:
-        log.exception("Review handler error")
-        await safe_edit_message(query, text=f"❌ خطأ غير متوقع: {str(e)}")
+        log.error("Review handler error (%s)", type(e).__name__)
+        await safe_edit_message(query, text="❌ خطأ غير متوقع. يرجى المحاولة مرة أخرى.")
         clean_creation_state(context)
         return ConversationHandler.END
 
@@ -662,8 +662,8 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             return AWAITING_CHANNELS
 
     except Exception as e:
-        log.error(f"Error in channel picker: {e}", exc_info=True)
-        await safe_edit_message(query, text=f"❌ حدث خطأ: {str(e)}")
+        log.error("Error in channel picker (%s)", type(e).__name__)
+        await safe_edit_message(query, text="❌ حدث خطأ. يرجى المحاولة مرة أخرى.")
         return AWAITING_CHANNELS
 
 async def cancel_creation_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
