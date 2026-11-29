@@ -1,13 +1,22 @@
-# 12 - Development Roadmap
-> اقتراح مرتب بالمخاطر. لا تقديرات زمنية موثوقة (غير معروف حجم الفريق): الأحجام نسبية فقط (S/M/L) استناداً إلى حجم الكود المتأثر الذي قرأته. كل بند يعتمد على قرار المالك حيث ذُكر.
-| المرحلة | البند | يعتمد على | حجم | نتائج |
-|---|---|---|---|---|
-| 0 قرارات | تعريف pnl_percentage (آخر خروج/موزون)، قاعدة تفعيل الدخول، دعم STOP_MARKET، إعادة فتح C-04 | المالك | - | 14 |
-| 1 سلامة الأرقام | إصلاح مفتاح لوحة Telegram (`total_pnl_pct`)؛ تنفيذ تعريف PnL؛ قيد مجموع close_percent؛ اختبارات partial→final | قرار 0 | S-M | F-19, F-22, F-24 |
-| 1 سلامة الأرقام | توجيه/إيقاف `replay_from_binance`؛ تمرير التغطية إلى `replay_candles`؛ إصلاح coverage_ratio | - | S-M | F-02, F-02b, F-26 |
-| 2 أمان | auth_date، initData في Authorization، حماية/تصنيف `/signal/{id}` و`/price`، إخفاء `str(e)` | - | S | F-03, F-04, F-15, F-17 |
-| 3 موثوقية | فصل العاملين، SKIP LOCKED واسترداد PROCESSING، صحة الثريد في `/ready` | - | M | F-11, F-16, F-20 |
-| 4 اختبار | اختبار differential (حي/Replay)، اختبار Postgres حقيقي لـ `with_for_update` والـ migrations (CI فيه job fresh-postgres) | - | M | F-01, F-06 |
-| 5 تنظيف | إزالة/ربط وحدات G7 الميتة، `_StaticCandleProvider`، توحيد التحققات المكررة، فهرسة ~115 .md | قرار | S-M | F-07, F-12, F-25, F-14 |
-| 6 منتج | نموذج تجاري وتسعير وربط الاستحقاقات (حالياً لا يحجب شيئاً) والامتثال | المالك + قانوني | L | F-23 |
-المخاطر: بنود PnL تمس C-04 الذي وُصف في وثائق التصميم السابقة بأنه مجمّد؛ هذا تاريخ تصميم وليس سلطة، لكن أي تنفيذ يحتاج قرار المالك. لا يُقترح أي تغيير إنتاجي قبل مراجعة المالك.
+# 12 - Development Roadmap (rebuilt in the doc 19 review)
+
+> Proposal, ordered by dependency, not by severity. No time estimates (team size unknown); sizes are relative (S/M/L) from the code read. Nothing here is authorized: this audit changed no application code. Ids, severities, tiers and decisions come from `evidence/central_findings_registry.csv`. The earlier version of this doc omitted the whole monitoring chain (F-33, F-44, F-49, F-54, F-56, F-57, F-75) and ran the differential test (F-01) before the entry-rule decision.
+
+Rules: (1) nothing that depends on an open owner decision (D1..D12, doc 14) starts before the decision. (2) A chain is accepted as a group with one test. (3) Every fix ships with its repro from `repro/` turned into a regression test; `repro/run_all.py` is the acceptance checklist. (4) Severity does not order the work: a LOW defect that hides failures in a chain goes first.
+
+| Phase | Work | Needs | Size | Findings | Acceptance test |
+|---|---|---|---|---|---|
+| 0 Decisions and test base | Owner answers D1..D12. PostgreSQL CI job that runs the pytest suite (conftest is SQLite today). A fake price feed + fake Telegram harness. Add `run_all.py` to CI. | Owner | M | F-06 (CI shows it), all | `run_all.py` passes; Postgres job green |
+| 1 Make failures visible (MON, first) | Replace silent `except: pass` on the monitoring path with logged, counted errors. Stop logging the Redis URL prefix. `/ready` reports the watcher thread and feed state. | D6 (is Redis/feed the monitoring path) | S-M | F-10, F-81, F-11 | kill the watcher in a test: `/ready` turns not-ready and a metric increments |
+| 2 Data safety that needs no decision | initData `auth_date` + constant-time compare. Outbox claim with `FOR UPDATE SKIP LOCKED` plus a lease for stale PROCESSING. Set `is_shadow=False` in the creation transaction. | - | S-M | F-03, F-16, F-41, F-44 | outbox race test: 2 workers, 1 send; PROCESSING row recovered; published rec is monitored |
+| 3 Trigger freshness (MON, one change) | One update path for the trigger index used by every edit (breakeven, pending edit, partial close, rebuild). Rebuild must keep profit-stop settings and write None, not 0. Fix the user-id lookup when a rec id equals a user-trade id. | D7 for inheritance of profit protection; the 0/None part needs none | M | F-33, F-57, F-75, F-54 | fake-feed test: edit then tick; rebuild then tick; id collision |
+| 4 Feed correctness (MON) | Subscribe to the market each trigger needs; do not label Spot ticks "Futures"; keep subscriptions for symbols added after a rebuild. | D6 | M | F-49, F-56 | two markets, new symbol after a rebuild, restart |
+| 5 Entry and order semantics | One pure rule module used by live and replay, per order type and side; then the differential test. | D1 (entry rule), D4 (MARKET without price) | M | F-01, F-05, F-55, F-27, F-64, F-51 | differential test: same candles into both engines, same events |
+| 6 Numbers and metrics (NUM) | Define pnl_percentage, then store exits, then fix the panel key and the other number defects. | D2 | M | F-19, F-22, F-24, F-31, F-36, F-50, F-82, F-83 | partial-exit cases give the defined value; panel shows it |
+| 7 Access | Authenticate or label the read routes; remove `str(e)` from responses; ownership checks on the mutating handlers (F-32 lists them); admin gates by user id and private chat. initData out of query strings (frontend change). | D3, D8, D9 | M | F-15, F-04, F-17, F-32, F-42, F-43, F-46, F-47, F-74 | unauthenticated GET returns 401/403 (or the documented public fields only); non-owner mutation rejected |
+| 8 Historical and replay | Pass coverage into `replay_candles` and mark UNVERIFIABLE across a gap before a terminal event; fix coverage_ratio; route or stop the legacy replay path. Only if enabled: history connector pagination, Continuum approval path, backup loop. | D5 for the conditional items | S-M | F-02, F-02b, F-26, F-67, F-68, F-73, F-69, F-45, F-61, F-58 | gap test: no VERIFIED terminal event across a gap |
+| 9 Parsing and validation | Word-boundary labels, NER fallback, correction check, event-relation matching, dedup window, recovery of targets. | - | M | F-59, F-62, F-66, F-77, F-71, F-65, F-60, F-52, F-70 | the repro cases as unit tests |
+| 10 Cleanup | Remove or wire G7 modules, stale models, AnalyticsService, duplicate validators; index the root .md files. | D11, D12 | S-M | F-07, F-12, F-13, F-14, F-25, F-37, F-38, F-39, F-78, F-79 (F-20 with phase 2: move the Telegram send out of the row-locked transaction) | import-all test |
+| 11 Product | Commercial model, pricing, entitlements enforcement, compliance review. | D10, legal | L | F-23 | owner-defined |
+
+Risks: PnL changes touch the frozen C-04 design history (a design record, not authority; the owner decides). No production change is proposed before the owner reviews each phase.
