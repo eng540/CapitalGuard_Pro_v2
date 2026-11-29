@@ -62,3 +62,39 @@ def test_message_is_user_visible_not_generic_in_both_handler_allowlists():
 def test_stored_legacy_rows_over_100_still_load():
     # Reads must never raise: the check lives in creation/edit validation, not in the value object.
     assert len(Targets(_t(80, 80)).values) == 2
+
+
+# ---- the Telegram edit-targets path (LifecycleService.update_targets_for_user_async) ----
+import asyncio as _asyncio
+from decimal import Decimal as _D
+from unittest.mock import MagicMock as _MM
+
+from capitalguard.application.services.lifecycle_service import LifecycleService as _LS
+from capitalguard.domain.entities import RecommendationStatus as _RS
+
+
+def _life_with(targets):
+    repo = _MM()
+    rec = _MM()
+    rec.id, rec.status, rec.side = 5, _RS.ACTIVE, "LONG"
+    rec.entry, rec.stop_loss, rec.targets = _D("100"), _D("95"), targets
+    repo.get_for_update.return_value = rec
+    return _LS(repo=repo, notifier=_MM()), rec
+
+
+def test_edit_targets_rejects_total_over_100_and_writes_nothing():
+    life, rec = _life_with([{"price": "110", "close_percent": 100}])
+    before = rec.targets
+    s = _MM()
+    with pytest.raises(ValueError) as ei:
+        _asyncio.run(life.update_targets_for_user_async(5, "1", [{"price": "110", "close_percent": 80}, {"price": "120", "close_percent": 80}], s))
+    assert str(ei.value) == "Invalid Targets: Targets close percentages must total at most 100."
+    assert rec.targets is before
+    s.add.assert_not_called()
+
+
+def test_edit_guard_does_not_touch_sl_or_breakeven_over_legacy_stored_targets():
+    from capitalguard.application.services.lifecycle_service import _validate_recommendation_data
+    legacy = [{"price": _D("110"), "close_percent": 80}, {"price": _D("120"), "close_percent": 80}]
+    _validate_recommendation_data("LONG", _D("100"), _D("95"), legacy)
+    _validate_recommendation_data("LONG", _D("100"), _D("100"), legacy, is_breakeven_move=True)

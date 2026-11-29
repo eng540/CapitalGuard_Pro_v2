@@ -33,6 +33,7 @@ from capitalguard.infrastructure.db.models import (
     UserTradeEvent
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+from capitalguard.domain.value_objects import close_percent_total_is_valid
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
@@ -582,6 +583,10 @@ class LifecycleService:
                 rec.side, _to_decimal(rec.entry), 
                 _to_decimal(rec.stop_loss), targets_validated
             )
+            # F-24: only a target EDIT is capped at 100 total. The shared validator is also used by SL and
+            # breakeven moves over stored targets, so it must not reject legacy rows that total more.
+            if not close_percent_total_is_valid(targets_validated):
+                raise ValueError("Targets close percentages must total at most 100.")
         except ValueError as e:
             raise ValueError(f"Invalid Targets: {e}")
              
