@@ -96,14 +96,14 @@ class FakeParsingRepo:
         FakeParsingRepo.attempts = kw
 
 
-def _install_common_fakes(monkeypatch, ai_response=None, ai_raises=None):
+def _install_common_fakes(monkeypatch, ai_response=None, ai_raises=None, ai_status=200, ai_text="{}"):
     monkeypatch.setattr(fph, "AI_SERVICE_URL", "http://ai.test/parse")
     monkeypatch.setattr(fph, "ParsingRepository", FakeParsingRepo)
     monkeypatch.setattr(fph, "build_editable_review_card", lambda *a, **k: None)
 
     class FakeResp:
-        status_code = 200
-        text = "{}"
+        status_code = ai_status
+        text = ai_text
 
         def json(self):
             return ai_response
@@ -165,4 +165,162 @@ async def test_forward_unexpected_error_is_static_everywhere(monkeypatch, caplog
     assert SECRET not in stored
     edited = " ".join(str(c.get("text")) for c in bot.calls)
     assert SECRET not in edited
+    _assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
+async def test_forward_ai_http_error_drops_response_body(monkeypatch, caplog):
+    """The status>=400 log must carry the status only; a mutation restoring
+    response.text must fail this test via the SECRET assertions."""
+    bot = FakeBot()
+    update, context, _ = _make_update_and_context(bot)
+    _install_common_fakes(monkeypatch, ai_response={}, ai_status=500, ai_text=SECRET)
+    handler = fph.forwarded_message_handler.__wrapped__.__wrapped__
+    with caplog.at_level(logging.DEBUG):
+        await handler(update, context, db_session=types.SimpleNamespace(commit=lambda: None),
+                      db_user=types.SimpleNamespace(id=1))
+    assert any("HTTP 500" in rec.getMessage() for rec in caplog.records)
+    stored = FakeParsingRepo.attempts["result_data"]["error"]
+    assert stored == "Error 500: Analysis service failed."
+    _assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
+async def test_smart_safe_edit_telegram_error_exhaustion_typed(caplog, monkeypatch):
+    from telegram.error import TelegramError
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(fph.asyncio, "sleep", no_sleep)
+    bot = FakeBot(failures=[TelegramError(SECRET)] * 3)
+    with caplog.at_level(logging.DEBUG):
+        ok = await fph.smart_safe_edit(bot, 1, 2, text="x", parse_mode="HTML")
+    assert ok is False and len(bot.calls) == 3
+    err_records = [r for r in caplog.records if r.name == "capitalguard.errors"]
+    assert err_records, "loge receiver must record the exhaustion"
+    _assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
+async def test_template_suggestion_failure_static_reply(monkeypatch, caplog):
+    replies = []
+
+    async def reply_text(text, **kw):
+        replies.append(text)
+
+    query = types.SimpleNamespace(
+        answer=_async_noop,
+        data="cb",
+        message=types.SimpleNamespace(chat=types.SimpleNamespace(id=1), message_id=2,
+                                      text_html="t", reply_text=reply_text),
+    )
+    update = types.SimpleNamespace(callback_query=query)
+    context = types.SimpleNamespace(user_data={}, bot=FakeBot())
+    monkeypatch.setattr(fph.CallbackBuilder, "parse",
+                        staticmethod(lambda _d: {"action": fph.CallbackAction.CONFIRM.value, "params": ["7"]}))
+
+    def boom_repo(session):
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(fph, "ParsingRepository", boom_repo)
+    rolled = {"n": 0}
+
+    def rollback():
+        rolled["n"] += 1
+
+    handler = fph.save_template_confirm_handler.__wrapped__.__wrapped__
+    with caplog.at_level(logging.DEBUG):
+        await handler(update, context, db_session=types.SimpleNamespace(rollback=rollback),
+                      db_user=types.SimpleNamespace(id=1))
+    assert replies == ["❌ Error submitting template suggestion. Please try again."]
+    assert rolled["n"] == 1
+    _assert_logs_clean(caplog)
+
+
+async def _async_noop(*a, **k):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_image_handler_critical_error_static_reply(monkeypatch, caplog):
+    """The image forward path must reply with static text on a critical parse
+    error; a mutation restoring f"{e}" in the log must fail via SECRET checks."""
+    bot = FakeBot()
+    chat = types.SimpleNamespace(id=10)
+    origin = types.SimpleNamespace(
+        date=datetime.now(timezone.utc),
+        chat=types.SimpleNamespace(id=99, title="Chan"),
+    )
+    replies = []
+
+    async def reply_text(text, **kw):
+        replies.append(text)
+        return types.SimpleNamespace(message_id=len(replies), chat=chat)
+
+    message = types.SimpleNamespace(
+        photo=[types.SimpleNamespace(file_id="fid")],
+        forward_origin=origin,
+        reply_text=reply_text,
+        reply_html=_async_noop,
+    )
+    update = types.SimpleNamespace(message=message)
+    context = types.SimpleNamespace(user_data={}, bot=bot)
+    _install_common_fakes(monkeypatch)
+
+    class BoomImgService:
+        async def parse_image_from_file_id(self, user_id, file_id):
+            raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(fph, "get_service", lambda *a, **k: BoomImgService())
+    handler = fph.forwarded_photo_handler.__wrapped__.__wrapped__
+    with caplog.at_level(logging.DEBUG):
+        await handler(update, context, db_session=types.SimpleNamespace(commit=lambda: None),
+                      db_user=types.SimpleNamespace(id=1))
+    edited = " ".join(str(c.get("text")) for c in bot.calls)
+    assert "An unexpected error occurred. Please try again." in edited
+    assert SECRET not in edited
+    _assert_logs_clean(caplog)
+
+
+class _BoomServices:
+    def get(self, _k):
+        raise RuntimeError(SECRET)
+
+
+def _fake_request():
+    return types.SimpleNamespace(
+        app=types.SimpleNamespace(state=types.SimpleNamespace(services=_BoomServices()))
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint,args", [
+    ("get_analyst_channels", ("init",)),
+    ("get_user_portfolio", ("init", None)),
+    ("get_user_performance", ("init", None)),
+    ("get_user_funnel", ("init", None)),
+])
+async def test_webapp_endpoints_return_typed_errors(endpoint, args, monkeypatch, caplog):
+    from capitalguard.interfaces.api.routers import webapp
+
+    def boom_validate(*a, **k):
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(webapp, "validate_telegram_data", boom_validate)
+    fn = getattr(webapp, endpoint)
+    real_args = tuple(_fake_request() if a is None else a for a in args)
+    with caplog.at_level(logging.DEBUG):
+        res = await fn(*real_args)
+    assert res == {"ok": False, "error": "Internal error (RuntimeError)"}
+    _assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
+async def test_webapp_signal_details_returns_typed_error(caplog):
+    from capitalguard.interfaces.api.routers import webapp
+
+    with caplog.at_level(logging.DEBUG):
+        res = await webapp.get_signal_details(1, _fake_request())
+    assert res == {"ok": False, "error": "Internal error (RuntimeError)"}
     _assert_logs_clean(caplog)
