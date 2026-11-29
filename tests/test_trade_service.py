@@ -493,3 +493,82 @@ async def test_pending_entry_edit_refreshes_trigger_index(trade_service_real_db:
     await trade_service_real_db.update_pending_user_trade_entry_async(
         user_id=str(user.telegram_user_id), trade_id=trade.id, new_entry=Decimal("101"), db_session=db_session)
     assert alert.schedule_rebuild_index.call_count == 1
+
+
+# --- F-33/F-57: tick vs rebuild outcome with real Enum triggers ---------------------------
+
+class _TickLife:
+    def __init__(self):
+        self.calls = []
+
+    async def process_user_trade_sl_hit_event(self, item_id, price):
+        self.calls.append(("sl_hit", item_id, price))
+
+    async def process_user_trade_activation_event(self, item_id):
+        self.calls.append(("activated", item_id))
+
+    async def process_user_trade_invalidation_event(self, item_id, price):
+        self.calls.append(("invalidated", item_id, price))
+
+
+async def _tick_outcome(trigger, low, high):
+    import asyncio
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    life = _TickLife()
+    svc = AlertService(life, None, None, StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    key = "%s:Futures" % trigger["asset"].upper()
+    svc.active_triggers[key] = [trigger]
+    q = asyncio.Queue()
+    q.put_nowait({"symbol": trigger["asset"], "market": "Futures", "low": str(low), "high": str(high), "close": str(low)})
+    task = asyncio.ensure_future(svc._symbol_worker(key, q))
+    await asyncio.wait_for(q.join(), 5)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    return life.calls
+
+
+def _trigger_for(db_session, trade_id):
+    got = [t for t in RecommendationRepository().list_all_active_triggers_data(db_session)
+           if t.get("item_type") == "user_trade" and t.get("id") == trade_id]
+    assert len(got) == 1
+    return got[0]
+
+
+async def test_breakeven_stale_trigger_vs_rebuilt_trigger_tick_outcome(trade_service_real_db: TradeService, db_session):
+    user = UserRepository(db_session).find_or_create(telegram_id=5592, first_name="BeTick")
+    trade = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"),
+                      stop_loss=Decimal("95"), targets=[{"price": "110", "close_percent": 100}], status=UserTradeStatus.ACTIVATED)
+    db_session.add(trade)
+    db_session.commit()
+    stale = _trigger_for(db_session, trade.id)
+    assert isinstance(stale["status"], UserTradeStatus)  # real Enum, as in production
+    await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+        user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    rebuilt = _trigger_for(db_session, trade.id)
+    assert stale["stop_loss"] == Decimal("95") and rebuilt["stop_loss"] == Decimal("100")
+    # A dip to 99 hits the new breakeven stop, not the old one. Only the rebuilt trigger sees it.
+    assert await _tick_outcome(stale, 99, 101) == []
+    assert await _tick_outcome(rebuilt, 99, 101) == [("sl_hit", trade.id, Decimal("100"))]
+
+
+async def test_pending_entry_stale_trigger_vs_rebuilt_trigger_tick_outcome(trade_service_real_db: TradeService, db_session):
+    user = UserRepository(db_session).find_or_create(telegram_id=5622, first_name="PeTick")
+    trade = UserTrade(user_id=user.id, asset="BTCUSDT", side="LONG", entry=Decimal("100"),
+                      stop_loss=Decimal("95"), targets=[{"price": "110", "close_percent": 100}],
+                      status=UserTradeStatus.PENDING_ACTIVATION)
+    db_session.add(trade)
+    db_session.commit()
+    stale = _trigger_for(db_session, trade.id)
+    assert isinstance(stale["status"], UserTradeStatus)
+    await trade_service_real_db.update_pending_user_trade_entry_async(
+        user_id=str(user.telegram_user_id), trade_id=trade.id, new_entry=Decimal("101"), db_session=db_session)
+    rebuilt = _trigger_for(db_session, trade.id)
+    assert stale["entry"] == Decimal("100") and rebuilt["entry"] == Decimal("101")
+    # A tick reaching 100.5 activates at the new entry 101, not the old 100.
+    assert await _tick_outcome(stale, 100.5, 103) == []
+    assert await _tick_outcome(rebuilt, 100.5, 103) == [("activated", trade.id)]
