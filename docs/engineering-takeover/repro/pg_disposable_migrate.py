@@ -9,7 +9,7 @@ for cmd in (sys.argv[1:] or [['alembic','upgrade','head']]):
     pass
 steps=[['alembic','upgrade','head'],['python','scripts/verify_fresh_postgres_migration.py']]
 for c in steps:
-    c[0]=os.path.join('/tmp/venv311/bin',c[0])
+    c[0]=os.path.join(os.path.dirname(sys.executable),c[0])
     r=subprocess.run(c,env=env,capture_output=True,text=True)
     print('$',' '.join(c[1:]),'-> rc',r.returncode); print((r.stdout+r.stderr)[-1800:])
     if r.returncode: break
