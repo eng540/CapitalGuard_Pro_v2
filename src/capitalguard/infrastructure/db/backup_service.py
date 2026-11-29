@@ -88,7 +88,14 @@ def _get_pg_url() -> str:
 
 
 class BackupError(Exception):
-    """Fixed-text backup failure. Never carries DB URL, host, stderr or tool output."""
+    """Fixed-text backup failure. Never carries DB URL, host, stderr or tool output.
+
+    ``returncode`` is the tool exit code (an int) when the failure came from pg_dump/psql.
+    """
+
+    def __init__(self, message: str, returncode: Optional[int] = None):
+        super().__init__(message)
+        self.returncode = returncode
 
 
 _SAFE_QUERY_ENV = {
@@ -131,6 +138,19 @@ def _parse_pg_url(url: str) -> Dict[str, str]:
         raise BackupError("invalid database configuration") from None
 
 
+# Exact names plus locale prefixes the child needs to run. Everything else in the
+# bot environment (tokens, API keys, PG* overrides, service files) is NOT inherited.
+_CHILD_ENV_KEEP = ("PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR")
+
+
+def _minimal_child_env() -> Dict[str, str]:
+    env: Dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _CHILD_ENV_KEEP or k.startswith("LC_"):
+            env[k] = v
+    return env
+
+
 @contextlib.contextmanager
 def _libpq_env(url: str) -> Iterator[Dict[str, str]]:
     """Yield a subprocess environment carrying the connection WITHOUT any argv secret.
@@ -142,9 +162,7 @@ def _libpq_env(url: str) -> Iterator[Dict[str, str]]:
     tmpdir = tempfile.mkdtemp(prefix="cg_pg_")
     try:
         os.chmod(tmpdir, 0o700)
-        env = dict(os.environ)
-        for k in ("PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE", "DATABASE_URL"):
-            env.pop(k, None)
+        env = _minimal_child_env()
         env["PGHOST"] = info["host"]
         env["PGPORT"] = info["port"]
         env["PGDATABASE"] = info["dbname"]
@@ -234,7 +252,7 @@ class BackupService:
                 backup_path.unlink()
             except OSError as unlink_exc:
                 logger.warning("partial backup cleanup failed (%s)", type(unlink_exc).__name__)
-            raise BackupError("pg_dump failed")
+            raise BackupError("pg_dump failed", process.returncode)
 
         file_size = backup_path.stat().st_size
         logger.info(
@@ -278,7 +296,7 @@ class BackupService:
 
         if process.returncode != 0:
             logger.error("psql restore failed (code %s)", process.returncode)
-            raise BackupError("psql restore failed")
+            raise BackupError("psql restore failed", process.returncode)
 
         logger.info("✅ Database restored successfully.")
 

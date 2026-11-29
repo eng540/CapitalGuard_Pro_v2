@@ -97,6 +97,7 @@ async def test_create_backup_secret_not_in_argv_and_passfile_safe(setup, monkeyp
     assert "-d" not in argv
     env = cap["env"]
     assert "PGPASSWORD" not in env and "DATABASE_URL" not in env
+    assert env["PATH"] == os.environ["PATH"]
     assert env["PGHOST"] == HOST_MARK and env["PGUSER"] == "cguser" and env["PGSSLMODE"] == "require"
     assert cap["pf_exists"] and cap["pf_mode"] == 0o600 and cap["pf_dir_mode"] == 0o700
     # libpq passfile format: host:port:db:user:password with ':' and '\' escaped
@@ -194,3 +195,121 @@ async def test_cmd_backup_reply_and_log_do_not_echo_exception(monkeypatch, caplo
     assert SECRET not in caplog.text and HOST_MARK not in caplog.text and "Traceback" not in caplog.text
     assert "cmd_backup failed (Exception)" in caplog.text
     assert len(msg.reply_text.await_args_list) == 2  # progress + fixed failure text
+
+
+def test_child_env_is_minimal_and_explicit(monkeypatch):
+    junk = {
+        "PGHOSTADDR": "10.9.9.9", "PGOPTIONS": "-c x=y", "PGSERVICE": "svc", "PGSERVICEFILE": "/x",
+        "PGSYSCONFDIR": "/y", "PGPASSWORD": "pw", "PGPASSFILE": "/z", "PGUSER": "evil", "PGHOST": "evil",
+        "PGSSLMODE": "disable", "PGCONNECT_TIMEOUT": "99", "PGSSLCERT": "/c",
+        "TELEGRAM_BOT_TOKEN": "123:TOK", "NVIDIA_API_KEY": "nv-key", "ALERT_DIAG_KEY": "dk", "DATABASE_URL": URL,
+        "REDIS_URL": "redis://:rpw@h/0", "HOME": "/root", "LD_PRELOAD": "/evil.so",
+    }
+    for k, v in junk.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    monkeypatch.setenv("LANG", "C.UTF-8")
+    with bs._libpq_env("postgresql://u:p@h:5432/d") as env:
+        # nothing from the junk set survives except what libpq setup then writes itself
+        assert env["PGHOST"] == "h" and env["PGUSER"] == "u" and env["PGDATABASE"] == "d"
+        assert env["PGPORT"] == "5432"
+        for k in ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR", "PGPASSWORD",
+                  "PGSSLMODE", "PGCONNECT_TIMEOUT", "PGSSLCERT", "TELEGRAM_BOT_TOKEN", "NVIDIA_API_KEY",
+                  "ALERT_DIAG_KEY", "DATABASE_URL", "REDIS_URL", "HOME", "LD_PRELOAD"):
+            assert k not in env, k
+        assert env["PATH"] == os.environ["PATH"] and env["LC_ALL"] == "C.UTF-8" and env["LANG"] == "C.UTF-8"
+        allowed = {"PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSFILE"}
+        assert all(k in allowed or k.startswith("LC_") for k in env), sorted(env)
+
+
+def test_url_sslmode_still_forwarded_with_minimal_env(monkeypatch):
+    monkeypatch.setenv("PGSSLMODE", "disable")
+    with bs._libpq_env("postgresql://u:p@h/d?sslmode=verify-full&sslrootcert=/ca.pem&connect_timeout=7") as env:
+        assert env["PGSSLMODE"] == "verify-full" and env["PGSSLROOTCERT"] == "/ca.pem"
+        assert env["PGCONNECT_TIMEOUT"] == "7"
+
+
+def test_safe_failure_label_generic_and_type_code_only():
+    assert ac._safe_failure_label(bs.BackupError("pg_dump failed", 1)) == "BackupError: pg_dump failed (code 1)"
+    assert ac._safe_failure_label(bs.BackupError("invalid database configuration")) == (
+        "BackupError: invalid database configuration"
+    )
+    leak = Exception(f"postgresql://cguser:{SECRET}@{HOST_MARK}/cgdb")
+    assert ac._safe_failure_label(leak) == "Exception"  # type only, never the message
+
+
+@pytest.mark.asyncio
+async def test_cmd_backup_reply_shows_type_and_code_for_backup_error(monkeypatch):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "7", raising=False)
+    monkeypatch.setattr(ac.BackupService, "create_backup", AsyncMock(side_effect=bs.BackupError("pg_dump failed", 1)))
+    upd, msg = _upd()
+    await ac.cmd_backup(upd, SimpleNamespace())
+    last = msg.reply_text.await_args_list[-1]
+    assert "BackupError: pg_dump failed (code 1)" in last.args[0]
+    assert "server logs" not in last.args[0] and "سجلات" not in last.args[0]
+
+
+@pytest.mark.asyncio
+async def test_restore_download_failure_reply_and_log_do_not_echo(monkeypatch, caplog):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "7", raising=False)
+    leak = f"https://api.telegram.org/file/bot123:TOKEN-SECRET/{SECRET}"
+    doc = SimpleNamespace(file_name="r.sql", file_id="f")
+    msg = SimpleNamespace(reply_text=AsyncMock(), document=doc)
+    upd = SimpleNamespace(effective_chat=SimpleNamespace(id=7), message=msg)
+    ctx = SimpleNamespace(bot=SimpleNamespace(get_file=AsyncMock(side_effect=Exception(leak))), user_data={})
+    caplog.set_level(logging.DEBUG)
+    await ac.handle_restore_document(upd, ctx)
+    sent = " ".join(str(c) for c in msg.reply_text.await_args_list)
+    assert "TOKEN-SECRET" not in sent and SECRET not in sent
+    assert "TOKEN-SECRET" not in caplog.text and SECRET not in caplog.text and "Traceback" not in caplog.text
+    assert "download failed (Exception)" in caplog.text
+    assert msg.reply_text.await_args_list[-1].args[0] == "❌ فشل تنزيل الملف."
+    assert "pending_restore_path" not in ctx.user_data
+
+
+@pytest.mark.asyncio
+async def test_restore_confirmation_failure_reply_label_only(monkeypatch, caplog):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "7", raising=False)
+    leak = f"postgresql://cguser:{SECRET}@{HOST_MARK}/cgdb"
+    monkeypatch.setattr(ac.BackupService, "restore_backup", AsyncMock(side_effect=Exception(leak)))
+    q = SimpleNamespace(
+        answer=AsyncMock(), edit_message_text=AsyncMock(), data=ac._CB_CONFIRM_RESTORE,
+        from_user=SimpleNamespace(id=7), message=SimpleNamespace(reply_text=AsyncMock()),
+    )
+    ctx = SimpleNamespace(user_data={"pending_restore_path": "/tmp/x.sql", "pending_restore_file": "x.sql"})
+    caplog.set_level(logging.DEBUG)
+    await ac.handle_restore_confirmation(SimpleNamespace(callback_query=q), ctx)
+    sent = " ".join(str(c) for c in q.message.reply_text.await_args_list)
+    assert SECRET not in sent and HOST_MARK not in sent and "<code>Exception</code>" in sent
+    assert SECRET not in caplog.text and "Traceback" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_type, expected", [
+    (ValueError, "⚠️ Invalid Alpha grant. Check the arguments."),
+    (RuntimeError, "❌ تعذر تسجيل منح Alpha. لم يتم تحصيل أي مبلغ."),
+])
+async def test_grant_alpha_replies_never_echo_exception(monkeypatch, caplog, exc_type, expected):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "7", raising=False)
+    leak = f"postgresql://cguser:{SECRET}@{HOST_MARK}/cgdb"
+    repo = SimpleNamespace(find_by_telegram_id=lambda tid: SimpleNamespace(id=1))
+    monkeypatch.setattr(ac, "UserRepository", lambda s: repo)
+
+    class Ent:
+        def __init__(self, **k):
+            pass
+
+        def grant_alpha(self, *a, **k):
+            raise exc_type(leak)
+
+    monkeypatch.setattr(ac, "EntitlementService", Ent)
+    msg = SimpleNamespace(reply_text=AsyncMock())
+    upd = SimpleNamespace(effective_chat=SimpleNamespace(id=7), effective_user=SimpleNamespace(id=7), message=msg)
+    ctx = SimpleNamespace(args=["5", "F1"])
+    caplog.set_level(logging.DEBUG)
+    fn = getattr(ac.grant_alpha_cmd, "__wrapped__", ac.grant_alpha_cmd)
+    await fn(upd, ctx, object())
+    sent = " ".join(str(c) for c in msg.reply_text.await_args_list)
+    assert SECRET not in sent and HOST_MARK not in sent
+    assert msg.reply_text.await_args_list[-1].args[0] == expected
+    assert SECRET not in caplog.text and HOST_MARK not in caplog.text and "Traceback" not in caplog.text

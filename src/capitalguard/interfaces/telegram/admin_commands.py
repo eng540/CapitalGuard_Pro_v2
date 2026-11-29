@@ -19,6 +19,7 @@
 #
 # Reviewed-by: Guardian Protocol v1 — 2026-03-15
 
+import html
 import logging
 import os
 
@@ -36,7 +37,7 @@ from capitalguard.infrastructure.db.uow import uow_transaction
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.models import UserType
 from capitalguard.application.services.entitlement_service import EntitlementService
-from capitalguard.infrastructure.db.backup_service import BackupService
+from capitalguard.infrastructure.db.backup_service import BackupError, BackupService
 from capitalguard.config import settings
 
 log = logging.getLogger(__name__)
@@ -246,6 +247,14 @@ def _is_admin(chat_id) -> bool:
     return str(chat_id) == str(admin_id)
 
 
+def _safe_failure_label(exc: BaseException) -> str:
+    """Generic, secret-free failure label: exception type, plus the fixed BackupError text and exit code."""
+    if isinstance(exc, BackupError):
+        code = f" (code {exc.returncode})" if isinstance(exc.returncode, int) else ""
+        return f"BackupError: {exc}{code}"
+    return type(exc).__name__
+
+
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Admin Command: /backup — إنشاء نسخة احتياطية يدوية وإرسالها.
@@ -288,7 +297,8 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     except Exception as e:
         log.error("cmd_backup failed (%s)", type(e).__name__)
         await update.message.reply_text(
-            "❌ فشل إنشاء النسخة الاحتياطية. راجع سجلات الخادم."
+            f"❌ فشل إنشاء النسخة الاحتياطية.\n<code>{html.escape(_safe_failure_label(e))}</code>",
+            parse_mode="HTML",
         )
 
 
@@ -400,7 +410,7 @@ async def handle_restore_confirmation(
         except Exception as e:
             log.error("handle_restore_confirmation: restore failed (%s)", type(e).__name__)
             await query.message.reply_text(
-                "❌ <b>فشل الاسترجاع.</b> راجع سجلات الخادم.",
+                f"❌ <b>فشل الاسترجاع.</b>\n<code>{html.escape(_safe_failure_label(e))}</code>",
                 parse_mode="HTML",
             )
 
