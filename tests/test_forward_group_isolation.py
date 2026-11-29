@@ -453,3 +453,115 @@ def test_uow_mark_only_after_a_successful_notice(monkeypatch):
     with pytest.raises(_Boom) as ei:
         asyncio.run(failing(update, SimpleNamespace()))
     assert not getattr(ei.value, "cg_user_notified", False)
+
+
+# ---- channel linking and historical command replies carry no exception text ----------------------------------
+
+def test_link_permission_check_unexpected_error_reply_has_no_exception_text():
+    from capitalguard.interfaces.telegram import channel_linking_handler as link
+    bot = SimpleNamespace()
+
+    async def send_message(**k):
+        raise _Boom(f"https://api.telegram.org/bot{SECRET}/sendMessage {DBURL}")
+    bot.send_message = send_message
+    ok, msg = asyncio.run(link._bot_has_required_rights(SimpleNamespace(bot=bot), -100123))
+    assert ok is False and SECRET not in msg and "SECRETPASS" not in msg and "api.telegram.org" not in msg
+
+
+def test_link_failure_reply_has_no_exception_text_and_the_log_is_type_only(monkeypatch, caplog):
+    from capitalguard.interfaces.telegram import channel_linking_handler as link
+    raw = link.received_channel_forward
+    while hasattr(raw, "__wrapped__"):
+        raw = raw.__wrapped__
+    replies = []
+
+    class Msg:
+        forward_origin = SimpleNamespace(chat=SimpleNamespace(id=-100777, title="T", username=None))
+        async def reply_html(s, text, **k):
+            replies.append(text)
+
+    class Repo:
+        def __init__(s, session): pass
+        def find_by_telegram_id_and_analyst(s, **k):
+            return None
+        def add(s, **k):
+            raise _Boom(f"{DBURL} {SECRET}")
+
+    async def no_timeout(update, context):
+        return False
+
+    monkeypatch.setattr(link, "ChannelRepository", Repo)
+    monkeypatch.setattr(link, "handle_linking_timeout", no_timeout)
+    monkeypatch.setattr(link, "update_linking_activity", lambda c: None)
+
+    async def rights_ok(context, channel_id):
+        return True, "ok"
+
+    monkeypatch.setattr(link, "_bot_has_required_rights", rights_ok)
+    with caplog.at_level(logging.DEBUG):
+        state = asyncio.run(raw(SimpleNamespace(message=Msg()), SimpleNamespace(user_data={}), db_session=object(), db_user=SimpleNamespace(id=1)))
+    joined = " ".join(replies)
+    assert state == link.AWAITING_CHANNEL_FORWARD and any("فشل ربط القناة" in r for r in replies)
+    assert SECRET not in joined and "SECRETPASS" not in joined and "SECRETPASS" not in caplog.text and SECRET not in caplog.text
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_historical_rejection_text_allows_only_controlled_short_messages():
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+    from capitalguard.application.services.historical_owner_review_service import HistoricalOwnerReviewError
+    from capitalguard.application.services.historical_evidence_ingestion_service import HistoricalEvidenceIngestionError
+    f = hist._safe_rejection_text
+    assert f(HistoricalSignalValidationError("Forwarding batch does not exist")) == "Forwarding batch does not exist"
+    assert f(HistoricalOwnerReviewError("Owner approval note is required")) == "Owner approval note is required"
+    assert f(HistoricalEvidenceIngestionError("Only VALIDATED forwarding batches can ingest evidence")).startswith("Only VALIDATED")
+    # a bare ValueError (parse/driver text) and any message with URL/DSN/colon/newline get the fixed fallback
+    for bad in (ValueError("invalid literal for int(): 'x'"),
+                ValueError(f"{DBURL}"),
+                HistoricalSignalValidationError(f"driver said {DBURL}"),
+                HistoricalSignalValidationError(f"https://api.telegram.org/bot{SECRET}/x"),
+                HistoricalSignalValidationError("line1\nline2"),
+                HistoricalSignalValidationError("x" * 101),
+                _Boom("Forwarding batch does not exist")):
+        out = f(bad)
+        assert out == hist._REJECTED_FALLBACK and SECRET not in out and "SECRETPASS" not in out, out
+    class Sub(HistoricalSignalValidationError):
+        pass
+    assert f(Sub("Forwarding batch does not exist")) == hist._REJECTED_FALLBACK  # exact types only
+
+
+def _ingest_cmd_reply(monkeypatch, error):
+    raw = hist.historical_forward_ingest_cmd
+    while hasattr(raw, "__wrapped__"):
+        raw = raw.__wrapped__
+    replies = []
+
+    class Msg:
+        async def reply_text(s, t, **k):
+            replies.append(t)
+
+    class Svc:
+        def ingest_reviewed_batch(s, *a, **k):
+            raise error
+
+    monkeypatch.setattr(hist, "_is_admin", lambda chat_id: True)
+    monkeypatch.setattr(hist, "HistoricalEvidenceIngestionService", Svc)
+    update = SimpleNamespace(message=Msg(), effective_chat=SimpleNamespace(id=1))
+    asyncio.run(raw(update, SimpleNamespace(args=["5"]), db_session=object(), db_user=SimpleNamespace(id=1)))
+    return replies
+
+
+def test_ingest_command_rejection_reply_has_no_driver_text(monkeypatch):
+    replies = _ingest_cmd_reply(monkeypatch, ValueError(f"{DBURL} {SECRET}"))
+    assert replies == [f"⚠️ Evidence ingestion rejected: {hist._REJECTED_FALLBACK}"], replies
+
+
+def test_ingest_command_rejection_keeps_a_controlled_message(monkeypatch):
+    from capitalguard.application.services.historical_evidence_ingestion_service import HistoricalEvidenceIngestionError
+    replies = _ingest_cmd_reply(monkeypatch, HistoricalEvidenceIngestionError("Only VALIDATED forwarding batches can ingest evidence"))
+    assert replies == ["⚠️ Evidence ingestion rejected: Only VALIDATED forwarding batches can ingest evidence"], replies
+
+
+def test_database_engine_init_log_has_no_database_url_fragment():
+    import ast, pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "src/capitalguard/infrastructure/db/uow.py").read_text(encoding="utf-8")
+    assert "DATABASE_URL[-" not in src

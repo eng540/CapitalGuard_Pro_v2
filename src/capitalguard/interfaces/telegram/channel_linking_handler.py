@@ -117,7 +117,7 @@ async def _bot_has_required_rights(context: ContextTypes.DEFAULT_TYPE, channel_i
         elif "bot was blocked" in error_msg:
             return False, "❌ البوت محظور في القناة"
         else:
-            return False, f"❌ خطأ غير متوقع: {e}"
+            return False, "❌ تعذّر التحقق من الصلاحيات الآن. حاول مرة أخرى لاحقًا."
 
 # --- Linking Flow ---
 @uow_transaction
@@ -210,7 +210,7 @@ async def received_channel_forward(update: Update, context: ContextTypes.DEFAULT
         log.error("Failed to link channel %s: error_type=%s", chat_id, type(e).__name__)
         await msg.reply_html(
             f"❌ <b>فشل ربط القناة</b>\n\n"
-            f"حدث خطأ غير متوقع: {str(e)}\n"
+            "حدث خطأ غير متوقع. حاول مرة أخرى لاحقًا.\n"
             f"يرجى المحاولة مرة أخرى أو التواصل مع الدعم."
         )
         return AWAITING_CHANNEL_FORWARD
@@ -327,7 +327,7 @@ async def confirm_unlink_channel(update: Update, context: ContextTypes.DEFAULT_T
         log.error("Failed to unlink channel %s: error_type=%s", channel_id, type(e).__name__)
         await query.edit_message_text(
             f"❌ <b>فشل فك الربط</b>\n\n"
-            f"حدث خطأ غير متوقع: {str(e)}"
+            "حدث خطأ غير متوقع. حاول مرة أخرى لاحقًا."
         )
         return ConversationHandler.END
 

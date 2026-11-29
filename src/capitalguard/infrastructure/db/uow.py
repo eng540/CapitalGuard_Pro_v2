@@ -39,7 +39,7 @@ def _mark_user_notified(exc: BaseException) -> None:
 # --- Database Engine & Session Setup ---
 
 try:
-    log.info(f"Initializing database engine for URL: ...{settings.DATABASE_URL[-20:]}")
+    log.info("Initializing database engine.")
     engine = create_engine(
         settings.DATABASE_URL,
         pool_pre_ping=True,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -516,6 +517,25 @@ async def _reject_unstaged(message, outcome: str) -> None:
         await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.")
 
 
+_CONTROLLED_ERRORS = (HistoricalSignalValidationError, HistoricalOwnerReviewError, HistoricalEvidenceIngestionError)
+_SAFE_MESSAGE = re.compile(r"[A-Za-z0-9_ .,'()-]{1,100}")
+_REJECTED_FALLBACK = "تعذّر تنفيذ الطلب. تحقق من المدخلات وحاول مرة أخرى."
+
+
+def _safe_rejection_text(exc: BaseException) -> str:
+    """User-facing text for a rejected historical command.
+
+    Only the exact controlled domain error types may show their own message, and only when it is a short plain
+    sentence (no URL, colon, slash, at-sign or newline, which excludes tokens, DSNs and driver text). A bare
+    ValueError (parse or driver errors) and every other message get the fixed fallback.
+    """
+    if type(exc) in _CONTROLLED_ERRORS:
+        message = str(exc)
+        if _SAFE_MESSAGE.fullmatch(message):
+            return message
+    return _REJECTED_FALLBACK
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -641,7 +661,7 @@ async def historical_preview_decision_callback(update: Update, context: ContextT
         await query.message.reply_text(f"{messages[action]}\nbatch_id={batch.id}\nstatus={batch.status}")
     except (ValueError, HistoricalSignalValidationError) as exc:
         await query.answer("تعذر تطبيق القرار", show_alert=True)
-        await query.message.reply_text(f"⚠️ Historical decision rejected: {exc}")
+        await query.message.reply_text(f"⚠️ Historical decision rejected: {_safe_rejection_text(exc)}")
 
 
 def _allowed(db_user, chat_id: int) -> bool:
@@ -984,7 +1004,7 @@ async def historical_forward_review_cmd(update: Update, context: ContextTypes.DE
             "Evidence ingestion remains a separate controlled step."
         )
     except (ValueError, HistoricalOwnerReviewError) as exc:
-        await update.message.reply_text(f"⚠️ Historical review rejected: {exc}")
+        await update.message.reply_text(f"⚠️ Historical review rejected: {_safe_rejection_text(exc)}")
 
 
 @uow_transaction
@@ -1014,7 +1034,7 @@ async def historical_forward_ingest_cmd(update: Update, context: ContextTypes.DE
             "No live recommendation or trader position was created."
         )
     except (ValueError, HistoricalEvidenceIngestionError) as exc:
-        await update.message.reply_text(f"⚠️ Evidence ingestion rejected: {exc}")
+        await update.message.reply_text(f"⚠️ Evidence ingestion rejected: {_safe_rejection_text(exc)}")
 
 
 async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
