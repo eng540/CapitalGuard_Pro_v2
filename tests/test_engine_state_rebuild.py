@@ -29,7 +29,8 @@ def test_rebuild_keeps_trailing_high_water_mark():
     svc._apply_new_index({KEY: [_rec()]})  # an edit-triggered or periodic rebuild
     assert svc.strategy_engine._state[5].highest == Decimal("130")
     # Trailing value 5 is a percent: the kept mark 130 gives 123.50. A reset mark (tick high 126) would
-    # give 119.70, a LOOSER stop than the one already earned.
+    # give 119.70. (The rec dict here carries the stale stop 95; with the real stored stop 123.50 the engine's
+    # own better-than-current guard would suppress 119.70, see the monotonic test below.)
     actions = asyncio.run(svc.strategy_engine.evaluate(_rec(), {"high": "126", "low": "125", "close": "125", "ts": 2}))
     assert [a.new_sl for a in actions] == [Decimal("123.50")], [getattr(a, "new_sl", a) for a in actions]
 
@@ -82,3 +83,15 @@ def test_numerically_equal_decimal_representations_keep_the_mark():
     assert svc.strategy_engine._state[5].highest == Decimal("130")
     svc._apply_new_index({KEY: [_rec(5, entry=Decimal("100.5"))]})
     assert svc.strategy_engine._state[5].highest == Decimal("100.5")
+
+
+def test_engine_never_emits_a_stop_looser_than_the_stored_stop():
+    """Monotonic guard, with a stored stop that is valid for the protection policy (below entry for LONG)."""
+    svc = _svc()
+    stored = _rec(5, stop_loss=Decimal("99"))
+    svc._apply_new_index({KEY: [stored]})
+    # candidate 101 * 0.95 = 95.95 is looser than the stored 99, so nothing is emitted
+    assert asyncio.run(svc.strategy_engine.evaluate(stored, {"high": "101", "low": "100", "close": "100", "ts": 1})) == []
+    # 110 * 0.95 = 104.5 is better than 99, so it is emitted
+    actions = asyncio.run(svc.strategy_engine.evaluate(stored, {"high": "110", "low": "109", "close": "109", "ts": 2}))
+    assert [a.new_sl for a in actions] == [Decimal("104.50")]
