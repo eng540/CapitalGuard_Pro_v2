@@ -20,7 +20,7 @@ class _Boom:
         raise OSError("blocked")
 
 
-def test_blocked_endpoint_backs_off_and_logs_sparsely(monkeypatch, caplog):
+def test_blocked_endpoint_backs_off_and_logs_sparsely(monkeypatch):
     delays = []
     client = wc.BinanceWSClient()
     client._running = True
@@ -32,12 +32,19 @@ def test_blocked_endpoint_backs_off_and_logs_sparsely(monkeypatch, caplog):
 
     monkeypatch.setattr(wc.websockets, "connect", _Boom)
     monkeypatch.setattr(wc.asyncio, "sleep", fake_sleep)
-    with caplog.at_level(logging.INFO, logger=wc.log.name):
-        asyncio.run(client._listen_loop())
+    records = []
+
+    class _Spy:
+        def __getattr__(self, name):
+            level = getattr(logging, name.upper())
+            return lambda msg, *a, **k: records.append((level, msg % a if a else msg))
+
+    monkeypatch.setattr(wc, "log", _Spy())
+    asyncio.run(client._listen_loop())
     assert delays[:8] == [5, 10, 20, 40, 80, 160, 300, 300] and set(delays[8:]) == {300}
-    errors = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    errors = [m for lvl, m in records if lvl >= logging.WARNING]
     assert len(errors) == 4  # failures 1, 2, 3 and 10 of 12
-    assert all("blocked" not in r.getMessage() for r in errors)
+    assert all("blocked" not in m for m in errors)
 
 
 def test_successful_connect_resets_backoff(monkeypatch):
