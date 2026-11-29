@@ -42,7 +42,7 @@ class TelegramNotifier:
             else:
                 loop.run_until_complete(self._init_bot_info())
         except Exception as e:
-            log.warning(f"Async init deferred: {e}")
+            log.warning("Async init deferred (%s)", type(e).__name__)
 
     async def _init_bot_info(self):
         try:
@@ -50,7 +50,7 @@ class TelegramNotifier:
             self._bot_username = me.username
             log.info(f"TelegramNotifier ready: @{self._bot_username}")
         except Exception as e:
-            log.error(f"Failed to get bot info: {e}")
+            log.error("Failed to get bot info (%s)", type(e).__name__)
 
     def set_ptb_app(self, ptb_app: Any):
         self.ptb_app = ptb_app
@@ -76,17 +76,18 @@ class TelegramNotifier:
             )
             return (msg.chat.id, msg.message_id)
         except RetryAfter as e:
-            log.warning(f"Flood limit. Sleeping {e.retry_after}s")
+            retry_delay = e.retry_after
+            log.warning(f"Flood limit. Sleeping {retry_delay}s")
             await asyncio.sleep(e.retry_after)
             return await self._send_text(chat_id, text, keyboard, retries)
         except (TimedOut, NetworkError) as e:
             if retries > 0:
                 await asyncio.sleep(1)
                 return await self._send_text(chat_id, text, keyboard, retries - 1)
-            log.error(f"Network failed for {chat_id}: {e}")
+            log.error("Network failed for %s (%s)", chat_id, type(e).__name__)
             return None
         except Exception as e:
-            log.error(f"Send failed for {chat_id}: {e}")
+            log.error("Send failed for %s (%s)", chat_id, type(e).__name__)
             return None
 
     async def _edit_text(self, chat_id: Union[int, str], message_id: int, 
@@ -103,7 +104,7 @@ class TelegramNotifier:
             return True
         except Exception as e:
             if "message is not modified" in str(e).lower(): return True
-            log.warning(f"Edit failed {chat_id}/{message_id}: {e}")
+            log.warning("Edit failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
             return False
 
     # --- Public API ---
@@ -149,5 +150,5 @@ class TelegramNotifier:
                 allow_sending_without_reply=True
             )
         except Exception as e:
-            log.error(f"Reply failed {chat_id}/{message_id}: {e}")
+            log.error("Reply failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

@@ -254,7 +254,7 @@ class ParsingService:
                 return None
             return parsed
         except Exception as e:
-            log.warning(f"Error applying regex template snapshot {template_snapshot.get('id')}: {e}")
+            log.warning("Error applying regex template snapshot %s (%s)", template_snapshot.get('id'), type(e).__name__)
             return None
 
     def _apply_ner_fallback(self, text: str) -> Optional[Dict[str, Any]]:
@@ -282,7 +282,7 @@ class ParsingService:
                 return None
             return parsed
         except Exception as e:
-            log.debug(f"NER fallback error: {e}")
+            log.debug("NER fallback error (%s)", type(e).__name__)
             return None
 
     # ---------------- Repo / DB helpers ----------------
@@ -366,7 +366,7 @@ class ParsingService:
                     session.flush()
                     attempt_id = pa.id
         except Exception as e:
-            log.error("DB error creating attempt record: %s", e, exc_info=True)
+            log.error("DB error creating attempt record (%s)", type(e).__name__)
             return ParsingResult(
                 success=False,
                 error_message="Database error during initialization.",
@@ -427,7 +427,7 @@ class ParsingService:
                         ]
                     }
                 except Exception as e:
-                    log.error("Result serialization error: %s", e, exc_info=True)
+                    log.error("Result serialization error (%s)", type(e).__name__)
                     success = False
                     result_json = None
                     error_message = "Internal serialization error."
@@ -458,7 +458,7 @@ class ParsingService:
                                 setattr(pa, k, v)
                             session.flush()
             except Exception as e:
-                log.error("Failed to update attempt record: %s", e, exc_info=True)
+                log.error("Failed to update attempt record (%s)", type(e).__name__)
 
             return ParsingResult(
                 success=success,
@@ -472,7 +472,7 @@ class ParsingService:
             )
 
         except Exception as e:
-            log.exception("Unexpected parsing error: %s", e)
+            log.error("Unexpected parsing error (%s)", type(e).__name__)
             latency_ms = int((time.monotonic() - start) * 1000)
             try:
                 with session_scope() as session:
@@ -533,7 +533,7 @@ class ParsingService:
                         session.flush()
             log.info("Recorded correction for attempt %s", attempt_id)
         except Exception as e:
-            log.error("Failed to record correction: %s", e, exc_info=True)
+            log.error("Failed to record correction (%s)", type(e).__name__)
 
     async def suggest_template_save(self, attempt_id: int) -> Optional[Dict[str, Any]]:
         if not attempt_id:
@@ -562,7 +562,7 @@ class ParsingService:
                     "corrections_diff": corrections_diff
                 }
         except Exception as e:
-            log.error("Error suggesting template: %s", e, exc_info=True)
+            log.error("Error suggesting template (%s)", type(e).__name__)
         return None
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/application/services/parsing_service.py ---

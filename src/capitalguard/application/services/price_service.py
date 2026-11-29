@@ -116,7 +116,7 @@ class PriceService:
                 return float(price)
 
         except Exception as e:
-            log.debug("WS cache lookup failed for %s: %s", symbol, e)
+            log.debug("WS cache lookup failed for %s (%s)", symbol, type(e).__name__)
         return None
 
     async def _write_back_cache(
@@ -206,7 +206,7 @@ class PriceService:
                 # ✅ async مباشرة — BinancePricing.get_price أصبحت async
                 live_price = await BinancePricing.get_price(normalized, is_spot)
             except Exception as e:
-                log.warning("Binance REST failed for %s: %s", normalized, e)
+                log.warning("Binance REST failed for %s (%s)", normalized, type(e).__name__)
                 live_price = None
 
         # ── L3: CoinGecko (fallback نهائي) ─────────────────────────
@@ -225,7 +225,7 @@ class PriceService:
                         "CoinGecko price for %s: %s", normalized, live_price
                     )
             except Exception as e:
-                log.error("CoinGecko failed for %s: %s", normalized, e)
+                log.error("CoinGecko failed for %s (%s)", normalized, type(e).__name__)
                 live_price = None
 
         # ── Write-back: حفظ في L0 وL1 ─────────────────────────────

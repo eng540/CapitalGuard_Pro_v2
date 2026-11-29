@@ -114,7 +114,7 @@ class AdvancedCacheSystem:
             log.info("core_cache: Redis client created for loop %s", loop_id)
             return client
         except Exception as e:
-            log.warning("core_cache: Redis client creation failed: %s", e)
+            log.warning("core_cache: Redis client creation failed (%s)", type(e).__name__)
             return None
 
     # ─────────────────────────────────────────────────────────────
@@ -143,7 +143,7 @@ class AdvancedCacheSystem:
                     self.l1_ttl[key] = time.time() + 10
                     return decoded
             except Exception as e:
-                log.warning("Redis get error: %s", e)
+                log.warning("Redis get error (%s)", type(e).__name__)
 
         self.stats.misses += 1
         return None
@@ -158,7 +158,7 @@ class AdvancedCacheSystem:
             try:
                 await r.setex(key, ttl, json.dumps(value, default=str))
             except Exception as e:
-                log.warning("Redis set error: %s", e)
+                log.warning("Redis set error (%s)", type(e).__name__)
 
     async def delete(self, key: str) -> None:
         self.l1_cache.pop(key, None)

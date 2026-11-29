@@ -147,7 +147,7 @@ class StrategyEngine:
             try:
                 fn(*args, **kwargs)
             except Exception as e:
-                logger.exception("Hook %s raised: %s", name, e)
+                logger.error("Hook %s raised (%s)", name, type(e).__name__)
 
     # --- Lock helpers ---
     def _get_lock(self, rec_id: int) -> asyncio.Lock:
@@ -171,8 +171,8 @@ class StrategyEngine:
             try:
                 obj = _EngineStateItem.from_serializable(item_data)
                 self._state[int(rec_id_str)] = obj
-            except Exception:
-                logger.exception("Failed to restore state for rec %s", rec_id_str)
+            except Exception as _e:
+                logger.error("Failed to restore state for rec %s (%s)", rec_id_str, type(_e).__name__)
         logger.info("State restored: %d items", len(self._state))
 
     async def persist_state(self, key: str) -> None:
@@ -183,8 +183,8 @@ class StrategyEngine:
             blob = self.serialize_state()
             self.storage.set(key, json.dumps(blob))
             logger.debug("Persisted engine state to storage key=%s", key)
-        except Exception:
-            logger.exception("Failed to persist engine state")
+        except Exception as _e:
+            logger.error("Failed to persist engine state (%s)", type(_e).__name__)
 
     async def load_persisted_state(self, key: str) -> None:
         """Load persisted state from storage if present."""
@@ -197,8 +197,8 @@ class StrategyEngine:
             blob = json.loads(raw)
             self.restore_state(blob)
             logger.info("Loaded persisted state from key=%s", key)
-        except Exception:
-            logger.exception("Failed to load persisted engine state")
+        except Exception as _e:
+            logger.error("Failed to load persisted engine state (%s)", type(_e).__name__)
 
     # --- Public state operations ---
     def initialize_state_for_recommendation(self, rec_dict: Dict[str, Any]) -> None:
@@ -228,8 +228,8 @@ class StrategyEngine:
                 status = str(rec.get("status", "")).upper()
                 if status in {"ACTIVE", "ACTIVATED"}:
                     self.initialize_state_for_recommendation(rec)
-            except Exception:
-                logger.exception("Failed to initialize state for rec in rebuild: %s", rec.get("id"))
+            except Exception as _e:
+                logger.error("Failed to initialize state for rec in rebuild: %s (%s)", rec.get("id"), type(_e).__name__)
         logger.info("Rebuild index completed. states=%d", len(self._state))
 
     # --- Evaluation API ---
@@ -304,7 +304,7 @@ class StrategyEngine:
             policy = ProtectionPolicy.from_record(rec)
             policy.validate()
         except ProtectionPolicyError as exc:
-            logger.warning("Skipping invalid protection policy for rec #%d: %s", rec_id, exc)
+            logger.warning("Skipping invalid protection policy for rec #%d (%s)", rec_id, type(exc).__name__)
             return actions
         # ensure state exists
         if rec_id not in self._state:
@@ -505,7 +505,7 @@ class StrategyEngine:
                 key = self.config.get("persistence_key", "strategy_engine_state_v4")
                 self.storage.set(key, json.dumps(self.serialize_state()))
                 logger.debug("Persisted state on shutdown to key=%s", key)
-        except Exception:
-            logger.exception("Failed to persist state on shutdown")
+        except Exception as _e:
+            logger.error("Failed to persist state on shutdown (%s)", type(_e).__name__)
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/application/strategy/engine.py ---

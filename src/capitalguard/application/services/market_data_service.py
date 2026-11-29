@@ -102,23 +102,25 @@ class MarketDataService:
 
         except httpx.HTTPStatusError as e:
             if e.response.status_code in BINANCE_BLOCKED_CODES:
+                blocked_status = e.response.status_code
                 log.warning(
                     f"Binance blocked for {market} "
-                    f"(HTTP {e.response.status_code}). "
+                    f"(HTTP {blocked_status}). "
                     f"Activating Circuit Breaker."
                 )
                 self.binance_blocked = True
                 self.binance_retry_after = time.time() + self.retry_delay_seconds
             else:
+                failed_status = e.response.status_code
                 log.error(
                     f"Failed to fetch symbols for {market}: "
-                    f"{e.response.status_code}"
+                    f"{failed_status}"
                 )
             return market, []
 
         except Exception as e:
             log.error(
-                f"Unexpected error fetching symbols for {market}: {e}"
+                "Unexpected error fetching symbols for %s (%s)", market, type(e).__name__
             )
             return market, []
 
@@ -250,7 +252,7 @@ class MarketDataService:
                         f"Next retry in {self.retry_delay_seconds}s."
                     )
             except Exception as e:
-                log.error(f"Auto-refresh retry failed: {e}")
+                log.error("Auto-refresh retry failed (%s)", type(e).__name__)
 
     def is_valid_symbol(self, symbol: str, market: str) -> bool:
         """

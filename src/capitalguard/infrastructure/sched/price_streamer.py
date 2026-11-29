@@ -144,7 +144,7 @@ class PriceStreamer:
                     )
                 )
             except Exception as e:
-                log.warning("PriceStreamer.stop: %s", e)
+                log.warning("PriceStreamer.stop (%s)", type(e).__name__)
         else:
             log.warning("PriceStreamer.stop: bg loop not running.")
 
@@ -221,7 +221,7 @@ class PriceStreamer:
                 log.info("PriceStreamer: no active symbols at startup.")
 
         except Exception as e:
-            log.error("PriceStreamer: initial load failed: %s", e)
+            log.error("PriceStreamer: initial load failed (%s)", type(e).__name__)
 
     # ─────────────────────────────────────────────────────────────
     # Redis Pub/Sub listener — event-driven
@@ -298,7 +298,7 @@ class PriceStreamer:
                 break
             except Exception as e:
                 log.error(
-                    "PriceStreamer: Pub/Sub error: %s — retrying in 30s.", e
+                    "PriceStreamer: Pub/Sub error (%s) — retrying in 30s.", type(e).__name__
                 )
                 await asyncio.sleep(30)
 
@@ -358,7 +358,7 @@ class PriceStreamer:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                log.error("PriceStreamer: Safety Sweep error: %s", e)
+                log.error("PriceStreamer: Safety Sweep error (%s)", type(e).__name__)
 
     # ─────────────────────────────────────────────────────────────
     # Price handler — بدون تغيير

@@ -31,7 +31,7 @@ class ThreadSafeQueue:
         except asyncio.TimeoutError:
             return None
         except Exception as e:
-            log.error("Error getting from queue: %s", e) # ✅ Added logging
+            log.error("Error getting from queue (%s)", type(e).__name__)
             return None
             
     def get_nowait(self):
@@ -41,7 +41,7 @@ class ThreadSafeQueue:
         except asyncio.QueueEmpty:
             return None
         except Exception as e:
-            log.error("Error getting from queue without wait: %s", e) # ✅ Added logging
+            log.error("Error getting from queue without wait (%s)", type(e).__name__)
             return None
             
     def qsize(self):

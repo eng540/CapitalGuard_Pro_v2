@@ -99,7 +99,7 @@ class BinanceWSClient:
                     "id": 1,
                 }))
             except Exception as e:
-                log.warning(f"SUBSCRIBE send failed: {e}")
+                log.warning("SUBSCRIBE send failed (%s)", type(e).__name__)
 
         # إرسال UNSUBSCRIBE للعملات المنتهية
         if to_remove:
@@ -112,7 +112,7 @@ class BinanceWSClient:
                     "id": 2,
                 }))
             except Exception as e:
-                log.warning(f"UNSUBSCRIBE send failed: {e}")
+                log.warning("UNSUBSCRIBE send failed (%s)", type(e).__name__)
 
         self.current_symbols = new_symbols
 
@@ -175,12 +175,12 @@ class BinanceWSClient:
                             await self.handler(symbol, low, high, close)
 
             except websockets.exceptions.ConnectionClosed as e:
-                log.warning(f"BinanceWSClient: connection dropped ({e}). Reconnecting in 5s...")
+                log.warning("BinanceWSClient: connection dropped (%s). Reconnecting in 5s...", type(e).__name__)
             except asyncio.CancelledError:
                 log.info("BinanceWSClient: listen loop cancelled.")
                 break
             except Exception as e:
-                log.error(f"BinanceWSClient: unexpected error ({e}). Restarting in 5s...")
+                log.error("BinanceWSClient: unexpected error (%s). Restarting in 5s...", type(e).__name__)
             finally:
                 # ✅ BUG-W1 FIX: نمسح _connected عند أي انقطاع
                 self._connected = False
