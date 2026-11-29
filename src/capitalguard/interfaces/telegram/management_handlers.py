@@ -11,6 +11,7 @@
 
 import html
 import logging
+import re
 from decimal import Decimal
 from typing import Optional
 
@@ -83,16 +84,78 @@ _LIST_HEADER_TITLES = {
 }
 
 
-def _user_error_text(exc: BaseException) -> str:
-    """User-facing text for a failed management action.
+# Static validation messages the lifecycle raises as plain ValueError (hand-written constants). Only these
+# exact strings, and the fixed-shape patterns below, are shown to the user.
+_SAFE_VALIDATION_MESSAGES = frozenset({
+    'Access Denied',
+    'Activation price must be a positive finite Decimal',
+    'Closed',
+    'Entry and SL must be positive finite Decimals.',
+    'Entry condition has not been reached',
+    'Entry must be positive',
+    'Entry only editable PENDING.',
+    'Exit price invalid.',
+    'Invalid targets',
+    'LONG SL must be < Entry.',
+    'LONG entry must remain above stop loss and below all targets',
+    'LONG targets must be > Entry.',
+    'No valid target prices found.',
+    'Not found',
+    'Only ACTIVE trades.',
+    'Only a non-activated UserTrade entry can be amended',
+    'Only a pending UserTrade can be cancelled',
+    'Only a pending UserTrade can be explicitly activated',
+    'Only an activated UserTrade can be closed at a market price',
+    'Only an activated UserTrade can be partially closed at a market price',
+    'Only an activated UserTrade can move its stop to breakeven',
+    'Partial close percentage must be less than the remaining open size; use full close',
+    'Partial close percentage must be positive',
+    'Rec not found',
+    'SHORT SL must be > Entry.',
+    'SHORT entry must remain below stop loss and above all targets',
+    'SHORT targets must be < Entry.',
+    'Targets must be a non-empty list.',
+    'Trusted market price is unavailable',
+    'User not found.',
+    'UserTrade entry and stop loss must be positive',
+    'UserTrade entry is already set to this value',
+    'UserTrade has no remaining open size',
+    'UserTrade side is invalid',
+    'UserTrade stop loss is already at or beyond breakeven',
+    'UserTrade targets must be positive',
+})
+_SAFE_VALIDATION_PATTERNS = (
+    re.compile(r"Trade #\d{1,18} not found"),
+    re.compile(r"Cannot close\. Status is [A-Z_]{1,20}"),
+    re.compile(r"Target \d{1,3} price invalid\."),
+    re.compile(r"(LONG|SHORT) breakeven SL cannot be more than [0-9.]{1,12}% (above|below) entry\."),
+)
+# Wrapped validator errors: the inner text is dropped, a fixed line is shown instead.
+_WRAPPED_VALIDATION_PREFIXES = (
+    ("Invalid SL:", "❌ Error: Invalid stop loss."),
+    ("Invalid Targets:", "❌ Error: Invalid targets."),
+    ("Cannot move to BE:", "❌ Error: Cannot move stop to breakeven."),
+)
+_GENERIC_ERROR_TEXT = "❌ Unexpected error. Please try again."
 
-    Only a plain ValueError (the lifecycle's hand-written validation messages) is shown, cut to 150 chars.
-    Any other exception, including ValueError subclasses and driver/DB errors, gets a generic line so
-    internals never reach the chat. Operator diagnostics keep the exception type only, via the swallow log.
+
+def _user_error_text(exc: BaseException) -> str:
+    """User-facing text for a failed management action, built only from static text.
+
+    A plain ValueError whose message is a known static validation message (or matches a fixed pattern) is
+    shown as is. Wrapped validator errors map to a fixed line without the inner text. Everything else
+    (other ValueErrors, subclasses, DB or driver errors) gets a generic line. Operator diagnostics keep
+    the exception type only, via the swallow log.
     """
-    if type(exc) is ValueError:
-        return f"❌ Error: {str(exc)[:150]}"
-    return "❌ Unexpected error. Please try again."
+    if type(exc) is not ValueError:
+        return _GENERIC_ERROR_TEXT
+    msg = str(exc)
+    if msg in _SAFE_VALIDATION_MESSAGES or any(p.fullmatch(msg) for p in _SAFE_VALIDATION_PATTERNS):
+        return f"❌ Error: {msg}"
+    for prefix, fixed in _WRAPPED_VALIDATION_PREFIXES:
+        if msg.startswith(prefix):
+            return fixed
+    return _GENERIC_ERROR_TEXT
 
 
 def _list_header(list_type: str) -> str:
