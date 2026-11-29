@@ -17,6 +17,57 @@ from capitalguard.infrastructure.db.models import Recommendation, Recommendation
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 
 
+import os
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+_PG = os.environ.get("CG_TEST_PG_URL", "")
+
+
+@pytest.fixture(scope="module")
+def _pg_engine():
+    """Real PostgreSQL (disposable cg_test* cluster only; identity checked before any TRUNCATE)."""
+    from tests.test_pg_migrations_roundtrip import _parse, _is_local
+    from capitalguard.infrastructure.db.models.base import Base
+    import capitalguard.infrastructure.db.models  # noqa: F401
+
+    name, host = _parse(_PG)
+    if not (_PG.startswith("postgresql") and name.startswith("cg_test") and _is_local(host)):
+        pytest.skip("set CG_TEST_PG_URL to a local cg_test* PostgreSQL database")
+    eng = create_engine(_PG, pool_size=5)
+    with eng.connect() as c:
+        actual = str(c.execute(text("select system_identifier from pg_control_system()")).scalar())
+    if actual != os.environ.get("CG_TEST_PG_CLUSTER_ID", ""):
+        eng.dispose()
+        pytest.skip("CG_TEST_PG_CLUSTER_ID does not match the disposable cluster (refusing to TRUNCATE)")
+    Base.metadata.create_all(eng)
+    yield eng
+    eng.dispose()
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def db_session(request):
+    """Every test here runs on SQLite and, when configured, on real PostgreSQL (row locks, real commits)."""
+    if request.param == "sqlite":
+        eng = request.getfixturevalue("db_engine")
+        conn = eng.connect()
+        tx = conn.begin()
+        sess = sessionmaker(bind=conn)()
+        yield sess
+        sess.close()
+        if tx.is_active:
+            tx.rollback()
+        conn.close()
+        return
+    eng = request.getfixturevalue("_pg_engine")
+    with eng.begin() as c:
+        c.execute(text("TRUNCATE users CASCADE"))
+    sess = sessionmaker(bind=eng, expire_on_commit=False)()
+    yield sess
+    sess.close()
+
+
 def _mk(db_session, user, side="LONG", entry="100", stop="95", mode="TRAILING", status=RecommendationStatus.ACTIVE,
         active=True, asset="BTCUSDT", **kw):
     rec = Recommendation(
@@ -216,18 +267,33 @@ def test_manual_update_still_uses_the_initial_sl_rule(db_session, env):
     assert rec.stop_loss == Decimal("95")
 
 
-def test_rejected_dispatch_logs_type_only(db_session, env, caplog):
+def test_rejected_dispatch_logs_type_only(db_session, env):
     rec = _mk(db_session, env)
-    caplog.set_level(logging.DEBUG)
+    records = []
+
+    class H(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    h = H(level=logging.DEBUG)
+    als.log.addHandler(h)
+    old = (als.log.level, als.log.disabled)
+    als.log.setLevel(logging.DEBUG)
+    als.log.disabled = False
     # a stored DB stop already tighter than the engine's candidate: dispatch is rejected
     repo = RecommendationRepository()
     svc, life, _ = _worker_run(db_session, [])
     rec.stop_loss = Decimal("118")
     db_session.commit()
     from capitalguard.application.strategy.engine import MoveSLAction
-    asyncio.run(svc._dispatch_actions([MoveSLAction(rec_id=rec.id, new_sl=Decimal("114"), metadata={"mode": "TRAILING"})],
-                                      [{"item_type": "recommendation", "id": rec.id, "user_id": str(env.telegram_user_id)}]))
-    msgs = " ".join(r.getMessage() for r in caplog.records)
+    try:
+        asyncio.run(svc._dispatch_actions([MoveSLAction(rec_id=rec.id, new_sl=Decimal("114"), metadata={"mode": "TRAILING"})],
+                                          [{"item_type": "recommendation", "id": rec.id, "user_id": str(env.telegram_user_id)}]))
+    finally:
+        als.log.removeHandler(h)
+        als.log.setLevel(old[0])
+        als.log.disabled = old[1]
+    msgs = " ".join(r.getMessage() for r in records)
     assert "ValueError" in msgs and "tighten" not in msgs
     db_session.refresh(rec)
     assert rec.stop_loss == Decimal("118")
