@@ -183,3 +183,37 @@ def test_router_permanently_isolates_credential_and_route_failures(monkeypatch):
 
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---
+
+
+def _nvidia_routes(monkeypatch, url, provider="nvidia", allow=None):
+    monkeypatch.setenv("NV_TEST_KEY", "k-test")
+    monkeypatch.setenv("AI_MODEL_ROUTES", json.dumps([{
+        "name": "n", "provider": provider, "model": "m", "api_url": url,
+        "api_key_env": "NV_TEST_KEY", "protocol": "openai", "capabilities": ["text"],
+    }]))
+    if allow is None:
+        monkeypatch.delenv("AI_ALLOW_CUSTOM_PROVIDER_URLS", raising=False)
+    else:
+        monkeypatch.setenv("AI_ALLOW_CUSTOM_PROVIDER_URLS", allow)
+    from services.provider_router import _routes_from_json_env
+    return _routes_from_json_env()
+
+
+def test_nvidia_route_allowed_only_for_exact_https_host(monkeypatch):
+    ok = _nvidia_routes(monkeypatch, "https://integrate.api.nvidia.com/v1/chat/completions")
+    assert [r.provider for r in ok] == ["nvidia"]
+    for bad in (
+        "http://integrate.api.nvidia.com/v1/chat/completions",
+        "https://integrate.api.nvidia.com.evil.example/v1/chat/completions",
+        "https://evil.example/integrate.api.nvidia.com/v1",
+        "https://api.nvidia.com/v1/chat/completions",
+        "https://integrate.api.nvidia.com:8443/v1/chat/completions",
+        "https://user@integrate.api.nvidia.com@evil.example/v1",
+    ):
+        assert _nvidia_routes(monkeypatch, bad) == [], bad
+
+
+def test_nvidia_allowlist_does_not_open_other_hosts_or_labels(monkeypatch):
+    # another provider label pointing at the NVIDIA host, and nvidia pointing elsewhere, stay rejected
+    assert _nvidia_routes(monkeypatch, "https://integrate.api.nvidia.com/v1/chat/completions", provider="custom") == []
+    assert _nvidia_routes(monkeypatch, "https://example.com/v1/chat/completions", provider="nvidia") == []
