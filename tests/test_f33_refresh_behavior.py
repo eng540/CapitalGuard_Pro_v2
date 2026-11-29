@@ -64,17 +64,17 @@ async def test_breakeven_edit_then_tick_equals_rebuild_then_tick(db_session, mon
 
 
 async def test_pending_entry_edit_then_tick_equals_rebuild_then_tick(db_session, monkeypatch):
-    """Pending entry 100 edited to 99: a tick low 98 / high 99 activates only at the new entry."""
+    """Pending entry 100 edited to 97: a tick low 98 / high 99 must NOT activate at the new entry (stale 100 would)."""
     user, t, svc, life, rec, pending = await _setup(db_session, monkeypatch)
     t.status = UserTradeStatus.PENDING_ACTIVATION
     db_session.commit()
     await svc.build_triggers_index()
-    await life.update_pending_user_trade_entry_async(str(user.telegram_user_id), t.id, Decimal("99"), db_session)
+    await life.update_pending_user_trade_entry_async(str(user.telegram_user_id), t.id, Decimal("97"), db_session)
     if pending:
         await svc.build_triggers_index()
     await _tick(svc)
     edit_then_tick = list(rec.calls)
     rec.calls.clear(); svc._symbol_queues.clear(); svc._symbol_workers.clear()
     await svc.build_triggers_index(); await _tick(svc)
-    assert edit_then_tick == rec.calls, (edit_then_tick, rec.calls)
-    assert svc.active_triggers["SOLUSDT:Futures"][0]["entry"] == Decimal("99")
+    assert edit_then_tick == rec.calls == [], (edit_then_tick, rec.calls)
+    assert svc.active_triggers["SOLUSDT:Futures"][0]["entry"] == Decimal("97")
