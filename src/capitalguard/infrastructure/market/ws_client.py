@@ -24,6 +24,20 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 log = logging.getLogger(__name__)
 
+_RECONNECT_BASE_S = 5.0
+_RECONNECT_MAX_S = 300.0
+
+
+def reconnect_delay(consecutive_failures: int) -> float:
+    """5s, 10s, 20s ... capped at 300s. Resets to 5s after a successful connect."""
+    n = max(1, int(consecutive_failures))
+    return min(_RECONNECT_BASE_S * (2 ** (n - 1)), _RECONNECT_MAX_S)
+
+
+def _should_log_failure(consecutive_failures: int) -> bool:
+    """Log the first 3 failures, then every 10th, so a blocked endpoint is not noise."""
+    return consecutive_failures <= 3 or consecutive_failures % 10 == 0
+
 
 class BinanceWSClient:
     """
@@ -121,9 +135,11 @@ class BinanceWSClient:
         حلقة الاستماع الدائمة مع إعادة الاتصال التلقائي.
         تُعيد الاشتراك بالعملات المعروفة بعد كل انقطاع.
         """
+        failures = 0
         while self._running:
             try:
-                log.info("BinanceWSClient: connecting to Binance persistent WS...")
+                if failures == 0:
+                    log.info("BinanceWSClient: connecting to Binance persistent WS...")
 
                 async with websockets.connect(
                     self.BASE,
@@ -133,6 +149,7 @@ class BinanceWSClient:
                     self.ws = ws
                     # ✅ BUG-W1 FIX: نضبط _connected عند نجاح الاتصال
                     self._connected = True
+                    failures = 0
                     log.info("✅ BinanceWSClient: connected successfully.")
 
                     # إعادة الاشتراك بالعملات المعروفة بعد إعادة الاتصال
@@ -175,17 +192,21 @@ class BinanceWSClient:
                             await self.handler(symbol, low, high, close)
 
             except websockets.exceptions.ConnectionClosed as e:
-                log.warning("BinanceWSClient: connection dropped (%s). Reconnecting in 5s...", type(e).__name__)
+                failures += 1
+                if _should_log_failure(failures):
+                    log.warning("BinanceWSClient: connection dropped (%s). Reconnecting in %.0fs (failure #%d)...", type(e).__name__, reconnect_delay(failures), failures)
             except asyncio.CancelledError:
                 log.info("BinanceWSClient: listen loop cancelled.")
                 break
             except Exception as e:
-                log.error("BinanceWSClient: unexpected error (%s). Restarting in 5s...", type(e).__name__)
+                failures += 1
+                if _should_log_failure(failures):
+                    log.error("BinanceWSClient: unexpected error (%s). Restarting in %.0fs (failure #%d)...", type(e).__name__, reconnect_delay(failures), failures)
             finally:
                 # ✅ BUG-W1 FIX: نمسح _connected عند أي انقطاع
                 self._connected = False
                 self.ws = None
 
             if self._running:
-                await asyncio.sleep(5)
+                await asyncio.sleep(reconnect_delay(failures) if failures else _RECONNECT_BASE_S)
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/market/ws_client.py ---
