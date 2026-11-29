@@ -71,6 +71,10 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
     except (TypeError, ValueError, AttributeError):
         return None
 
+def _json_safe(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Event payloads go into JSON columns: Decimal values are stored as strings."""
+    return {k: (str(v) if isinstance(v, Decimal) else v) for k, v in data.items()}
+
 # --- ENHANCED VALIDATION WITH BREAKEVEN SUPPORT ---
 def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal, targets: List[Dict[str, Any]], 
                                  is_breakeven_move: bool = False):
@@ -340,8 +344,12 @@ class LifecycleService:
         event_data: Optional[Dict[str, Any]] = None,
         mode: str = "AUTO",
         title: str = "🔄 Source Recommendation Updated",
+        tighten_only: bool = False,
     ):
-        """Mirror source lifecycle changes into open tracked UserTrade rows."""
+        """Mirror source lifecycle changes into open tracked UserTrade rows.
+        tighten_only (automatic protective stops only): a follower whose own stored stop is already at
+        or tighter than the new stop is left untouched (no write, no event, no notice). Manual mirroring
+        (tighten_only False) is unchanged."""
         event_data = event_data or {}
         followers = session.query(UserTrade).options(
             selectinload(UserTrade.events),
@@ -353,6 +361,13 @@ class LifecycleService:
             UserTrade.status != UserTradeStatusEnum.CLOSED,
         ).with_for_update().all()
         for trade in followers:
+            if tighten_only and "stop_loss" in event_data:
+                cur = _to_decimal(trade.stop_loss)
+                new = _to_decimal(event_data["stop_loss"])
+                side = str(trade.side).upper()
+                if cur.is_finite() and cur > 0:
+                    if (side == "LONG" and not new > cur) or (side == "SHORT" and not new < cur) or side not in ("LONG", "SHORT"):
+                        continue
             if event_type == "SOURCE_CLOSED":
                 pnl = float(price_return_pct(trade.entry, event_data.get("price"), trade.side)) if trade.activated_at else 0.0
                 trade.status = UserTradeStatusEnum.CLOSED
@@ -382,7 +397,7 @@ class LifecycleService:
             session.add(UserTradeEvent(
                 user_trade_id=trade.id,
                 event_type=event_type,
-                event_data={"source_recommendation_id": recommendation.id, "mode": mode, **event_data},
+                event_data={"source_recommendation_id": recommendation.id, "mode": mode, **_json_safe(event_data)},
             ))
             await self._notify_trade_event(session, trade, notification_title, detail, mode=mode)
 
@@ -554,6 +569,7 @@ class LifecycleService:
             "SOURCE_SL_UPDATED",
             {"stop_loss": new_sl, **sl_event_data},
             mode=mode,
+            tighten_only=(mode != "MANUAL"),
         )
         await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)

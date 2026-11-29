@@ -28,6 +28,8 @@ _PG = os.environ.get("CG_TEST_PG_URL", "")
 @pytest.fixture(scope="module")
 def _pg_engine():
     """Real PostgreSQL (disposable cg_test* cluster only; identity checked before any TRUNCATE)."""
+    if not _PG.startswith("postgresql"):  # skip before importing the PG helper module
+        pytest.skip("set CG_TEST_PG_URL to a local cg_test* PostgreSQL database")
     from tests.test_pg_migrations_roundtrip import _parse, _is_local
     from capitalguard.infrastructure.db.models.base import Base
     import capitalguard.infrastructure.db.models  # noqa: F401
@@ -312,3 +314,134 @@ def test_both_trigger_builders_carry_break_even_fields_for_recommendations(db_se
         assert src[rec.id]["break_even_buffer"] == Decimal("0.5")
         assert src[plain.id]["break_even_after_profit_pct"] is None
         assert src[plain.id]["break_even_buffer"] == Decimal("0")
+
+
+# ---------------- followers: automatic protective mirroring never loosens a follower's own stop ----------------
+from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent
+from capitalguard.domain.entities import UserTradeStatus  # noqa: E402
+
+
+def _follower(db_session, rec, user, stop, side="LONG", status=UserTradeStatus.ACTIVATED):
+    t = UserTrade(user_id=user.id, source_recommendation_id=rec.id, source_type="TRACKED_RECOMMENDATION",
+                  asset=rec.asset, side=side, entry=Decimal("100"), stop_loss=Decimal(stop),
+                  targets=[{"price": "200" if side == "LONG" else "10", "close_percent": 100}], status=status,
+                  open_size_percent=Decimal("100"))
+    db_session.add(t)
+    db_session.commit()
+    return t
+
+
+def test_automatic_protective_move_tightens_loose_followers_but_never_loosens_a_tighter_personal_stop(db_session, env):
+    f_user = UserRepository(db_session).find_or_create(telegram_id=7001, first_name="F")
+    rec = _mk(db_session, env)
+    loose = _follower(db_session, rec, f_user, "90")
+    tight = _follower(db_session, rec, f_user, "117")   # personal stop already tighter than 114
+    equal = _follower(db_session, rec, f_user, "114")
+    asyncio.run(_life().update_protective_sl_async(rec.id, str(env.telegram_user_id), Decimal("114"), "TRAILING", db_session))
+    for t in (loose, tight, equal):
+        db_session.refresh(t)
+    assert (loose.stop_loss, tight.stop_loss, equal.stop_loss) == (Decimal("114"), Decimal("117"), Decimal("114"))
+    ev = lambda t: db_session.query(UserTradeEvent).filter_by(user_trade_id=t.id, event_type="SOURCE_SL_UPDATED").count()
+    assert (ev(loose), ev(tight), ev(equal)) == (1, 0, 0)  # untouched followers get no event either
+
+
+def test_short_follower_tighter_personal_stop_is_kept(db_session, env):
+    f_user = UserRepository(db_session).find_or_create(telegram_id=7002, first_name="F")
+    rec = _mk(db_session, env, side="SHORT", stop="105")
+    loose = _follower(db_session, rec, f_user, "110", side="SHORT")
+    tight = _follower(db_session, rec, f_user, "83", side="SHORT")
+    asyncio.run(_life().update_protective_sl_async(rec.id, str(env.telegram_user_id), Decimal("84"), "TRAILING", db_session))
+    db_session.refresh(loose)
+    db_session.refresh(tight)
+    assert (loose.stop_loss, tight.stop_loss) == (Decimal("84"), Decimal("83"))
+
+
+def test_manual_mirroring_policy_is_unchanged_followers_follow_the_manual_stop_exactly(db_session, env):
+    f_user = UserRepository(db_session).find_or_create(telegram_id=7003, first_name="F")
+    rec = _mk(db_session, env)
+    tight = _follower(db_session, rec, f_user, "94.5")
+    asyncio.run(_life().update_sl_for_user_async(rec.id, str(env.telegram_user_id), Decimal("94"), db_session))
+    db_session.refresh(tight)
+    assert tight.stop_loss == Decimal("94")  # manual mirror still overwrites (looser) as before; policy untouched
+
+
+# ---------------- REAL PostgreSQL: two sessions, manual vs protective row-lock serialization ----------------
+import threading
+import time
+
+
+@pytest.fixture
+def pg_two(request):
+    eng = request.getfixturevalue("_pg_engine")
+    with eng.begin() as c:
+        c.execute(text("TRUNCATE users CASCADE"))
+    F = sessionmaker(bind=eng, expire_on_commit=False)
+    setup = F()
+    user = UserRepository(setup).find_or_create(telegram_id=8821, first_name="An")
+    rec = _mk(setup, user)
+    ids = (user.id, str(user.telegram_user_id), rec.id)
+    setup.close()
+    yield F, ids
+
+
+def test_pg_protective_waits_on_manual_row_lock_then_sees_the_committed_tighter_stop(pg_two):
+    F, (uid, tg, rec_id) = pg_two
+    a = F()
+    # session A: manual edit holds the row lock (SELECT ... FOR UPDATE) and tightens to 118, not yet committed
+    rA = RecommendationRepository().get_for_update(a, rec_id)
+    rA.stop_loss = Decimal("118")
+    result = {}
+
+    def protective():
+        b = F()
+        try:
+            asyncio.run(_life().update_protective_sl_async(rec_id, tg, Decimal("114"), "TRAILING", b))
+            result["r"] = "ok"
+        except Exception as e:  # noqa: BLE001
+            result["r"] = (type(e).__name__, str(e))
+        finally:
+            b.close()
+
+    th = threading.Thread(target=protective)
+    th.start()
+    time.sleep(1.0)
+    assert th.is_alive() and "r" not in result, "protective update did not block on the manual row lock"
+    a.commit()  # release: B now reads the committed 118 and must reject 114
+    th.join(10)
+    assert result["r"] == ("ValueError", "Invalid protective SL: must tighten the current stop.")
+    chk = F()
+    assert chk.get(Recommendation, rec_id).stop_loss == Decimal("118")
+    assert chk.query(RecommendationEvent).filter_by(recommendation_id=rec_id, event_type="SL_UPDATED").count() == 0
+    chk.close()
+    a.close()
+
+
+def test_pg_protective_that_is_tighter_than_the_committed_manual_stop_applies_after_the_wait(pg_two):
+    F, (uid, tg, rec_id) = pg_two
+    a = F()
+    rA = RecommendationRepository().get_for_update(a, rec_id)
+    rA.stop_loss = Decimal("96")
+    result = {}
+
+    def protective():
+        b = F()
+        try:
+            asyncio.run(_life().update_protective_sl_async(rec_id, tg, Decimal("114"), "TRAILING", b))
+            result["r"] = "ok"
+        except Exception as e:  # noqa: BLE001
+            result["r"] = (type(e).__name__, str(e))
+        finally:
+            b.close()
+
+    th = threading.Thread(target=protective)
+    th.start()
+    time.sleep(1.0)
+    assert th.is_alive() and "r" not in result
+    a.commit()
+    th.join(10)
+    assert result["r"] == "ok"
+    chk = F()
+    assert chk.get(Recommendation, rec_id).stop_loss == Decimal("114")
+    assert chk.query(RecommendationEvent).filter_by(recommendation_id=rec_id, event_type="SL_UPDATED").count() == 1
+    chk.close()
+    a.close()
