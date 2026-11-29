@@ -27,8 +27,11 @@ def test_parser_behavior_preserved():
 
 def test_rec_and_editor_command_logs_do_not_echo_text(caplog):
     with caplog.at_level(logging.DEBUG):
-        parsers.parse_rec_command(f"/rec {SECRET}")
-        parsers.parse_editor_command(f"asset: {SECRET}\nentry: {SECRET}")
+        with patch.object(parsers, "parse_number", side_effect=ValueError(SECRET)):
+            parsers.parse_rec_command(f"X LONG {SECRET} {SECRET} 1")
+            parsers.parse_editor_command(f"entry: {SECRET}")
+    warn = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warn) == 2, [r.getMessage() for r in caplog.records]
     for r in caplog.records:
         assert SECRET not in r.getMessage()
         assert r.exc_info is None
