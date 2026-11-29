@@ -423,25 +423,7 @@ class AlertService:
                     return
 
                 # ── Evaluation ────────────────────────────────────────
-                rec_triggers   = [t for t in triggers_for_key if t.get("item_type") == "recommendation"]
-                other_triggers = [t for t in triggers_for_key if t.get("item_type") != "recommendation"]
-
-                strategy_actions: List[BaseAction] = []
-                if rec_triggers:
-                    try:
-                        batch = await self.strategy_engine.evaluate_batch(rec_triggers, tick)
-                        if batch:
-                            strategy_actions.extend(batch)
-                    except Exception as _e:
-                        log.error("evaluate_batch failed key=%s (%s)", key, type(_e).__name__)
-
-                for trig in other_triggers:
-                    try:
-                        acts = await self.strategy_engine.evaluate(trig, tick)
-                        if acts:
-                            strategy_actions.extend(acts)
-                    except Exception as _e:
-                        log.error("evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
+                strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
 
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
@@ -458,53 +440,7 @@ class AlertService:
                     queue.task_done()
                     continue
 
-                # ── تنفيذ Actions ─────────────────────────────────────
-                close_action = next(
-                    (a for a in all_actions if isinstance(a, CloseAction)), None
-                )
-                if close_action:
-                    try:
-                        await self.lifecycle_service.close_recommendation_async(
-                            rec_id=close_action.rec_id,
-                            user_id=self._find_user_id_for_rec(
-                                close_action.rec_id, triggers_for_key
-                            ),
-                            exit_price=close_action.price,
-                            reason=getattr(close_action, "reason", "CLOSE"),
-                            rebuild_alerts=False,
-                        )
-                    except Exception as _e:
-                        log.error("close_recommendation_async failed rec=%s (%s)", close_action.rec_id, type(_e).__name__)
-                    try:
-                        self.strategy_engine.clear_state(close_action.rec_id)
-                    except Exception as _exc:
-                        _log_swallowed(log, "alert_service:430", _exc, level=logging.WARNING)
-                    queue.task_done()
-                    continue
-
-                for act in all_actions:
-                    try:
-                        if isinstance(act, MoveSLAction):
-                            await self.lifecycle_service.update_sl_for_user_async(
-                                rec_id=act.rec_id,
-                                user_id=self._find_user_id_for_rec(
-                                    act.rec_id, triggers_for_key
-                                ),
-                                new_sl=act.new_sl,
-                            )
-                        elif isinstance(act, AlertAction):
-                            if hasattr(self.lifecycle_service, "send_alert_async"):
-                                try:
-                                    await self.lifecycle_service.send_alert_async(
-                                        rec_id=act.rec_id,
-                                        level=getattr(act, "level", "info"),
-                                        message=getattr(act, "message", ""),
-                                        metadata=getattr(act, "metadata", None),
-                                    )
-                                except Exception as _exc:
-                                    _log_swallowed(log, "alert_service:454", _exc, level=logging.WARNING)
-                    except Exception as _e:
-                        log.error("Action %s failed rec=%s (%s)", type(act), getattr(act, "rec_id", None), type(_e).__name__)
+                await self._dispatch_actions(all_actions, triggers_for_key)
 
                 queue.task_done()
 
@@ -513,6 +449,77 @@ class AlertService:
                 break
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
+
+    async def _dispatch_actions(self, all_actions: List[BaseAction], triggers_for_key: List[Dict[str, Any]]) -> None:
+        """Run strategy/core actions. Every action targets a RECOMMENDATION id: an action whose
+        id has no recommendation trigger (e.g. a user-trade id) is never applied (F-54)."""
+        all_actions = [
+            a for a in all_actions
+            if self._find_user_id_for_rec(a.rec_id, triggers_for_key, _present_only=True)
+        ]
+        if not all_actions:
+            return
+        close_action = next(
+            (a for a in all_actions if isinstance(a, CloseAction)), None
+        )
+        if close_action:
+            try:
+                await self.lifecycle_service.close_recommendation_async(
+                    rec_id=close_action.rec_id,
+                    user_id=self._find_user_id_for_rec(
+                        close_action.rec_id, triggers_for_key
+                    ),
+                    exit_price=close_action.price,
+                    reason=getattr(close_action, "reason", "CLOSE"),
+                    rebuild_alerts=False,
+                )
+            except Exception as _e:
+                log.error("close_recommendation_async failed rec=%s (%s)", close_action.rec_id, type(_e).__name__)
+            try:
+                self.strategy_engine.clear_state(close_action.rec_id)
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:430", _exc, level=logging.WARNING)
+            return
+
+        for act in all_actions:
+            try:
+                if isinstance(act, MoveSLAction):
+                    await self.lifecycle_service.update_sl_for_user_async(
+                        rec_id=act.rec_id,
+                        user_id=self._find_user_id_for_rec(
+                            act.rec_id, triggers_for_key
+                        ),
+                        new_sl=act.new_sl,
+                    )
+                elif isinstance(act, AlertAction):
+                    if hasattr(self.lifecycle_service, "send_alert_async"):
+                        try:
+                            await self.lifecycle_service.send_alert_async(
+                                rec_id=act.rec_id,
+                                level=getattr(act, "level", "info"),
+                                message=getattr(act, "message", ""),
+                                metadata=getattr(act, "metadata", None),
+                            )
+                        except Exception as _exc:
+                            _log_swallowed(log, "alert_service:454", _exc, level=logging.WARNING)
+            except Exception as _e:
+                log.error("Action %s failed rec=%s (%s)", type(act), getattr(act, "rec_id", None), type(_e).__name__)
+
+    async def _evaluate_strategy_actions(self, key: str, triggers_for_key: List[Dict[str, Any]], tick: Dict[str, Any]) -> List[BaseAction]:
+        """Strategy-engine actions. Engine state/locks are keyed by bare id, and its
+        actions are applied through recommendation-only lifecycle methods, so only
+        recommendation triggers are evaluated here. UserTrade protection stays
+        unevaluated until B8/D7 defines its own action path (F-54)."""
+        rec_triggers = [t for t in triggers_for_key if t.get("item_type") == "recommendation"]
+        strategy_actions: List[BaseAction] = []
+        if rec_triggers:
+            try:
+                batch = await self.strategy_engine.evaluate_batch(rec_triggers, tick)
+                if batch:
+                    strategy_actions.extend(batch)
+            except Exception as _e:
+                log.error("evaluate_batch failed key=%s (%s)", key, type(_e).__name__)
+        return strategy_actions
 
     async def _cleanup_worker(self, key: str) -> None:
         """يُزيل worker رمز ليس له triggers نشطة."""
@@ -863,11 +870,14 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _find_user_id_for_rec(
-        self, rec_id: int, trig_list: List[Dict[str, Any]]
+        self, rec_id: int, trig_list: List[Dict[str, Any]], _present_only: bool = False
     ) -> Optional[str]:
+        """Owner of the RECOMMENDATION trigger with this id. A user-trade trigger with the
+        same number is a different item and never matches (F-54). _present_only returns
+        a truthy marker when a recommendation trigger exists (even without a user_id)."""
         for t in trig_list:
-            if t.get("id") == rec_id:
-                return t.get("user_id")
+            if t.get("item_type") == "recommendation" and t.get("id") == rec_id:
+                return (t.get("user_id") or "present") if _present_only else t.get("user_id")
         return None
 
     def stop(self) -> None:
