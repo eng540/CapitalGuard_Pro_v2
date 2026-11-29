@@ -465,3 +465,31 @@ async def test_trader_history_includes_closed_user_trade(trade_service_real_db: 
     assert item.unified_status == "CLOSED"
     assert item.exit_price == 105.0
     assert item.final_pnl_percentage == 5.0
+
+
+async def test_breakeven_move_refreshes_trigger_index(trade_service_real_db: TradeService, db_session):
+    """F-33/F-57: the in-memory trigger keeps the old SL unless the index is refreshed."""
+    user = UserRepository(db_session).find_or_create(telegram_id=5591, first_name="BeIdx")
+    trade = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"),
+                      stop_loss=Decimal("95"), targets=[], status=UserTradeStatus.ACTIVATED)
+    db_session.add(trade)
+    db_session.commit()
+    alert = trade_service_real_db.alert_service
+    alert.schedule_rebuild_index.reset_mock()
+    await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+        user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    assert alert.schedule_rebuild_index.call_count == 1
+
+
+async def test_pending_entry_edit_refreshes_trigger_index(trade_service_real_db: TradeService, db_session):
+    user = UserRepository(db_session).find_or_create(telegram_id=5621, first_name="PeIdx")
+    trade = UserTrade(user_id=user.id, asset="BTCUSDT", side="LONG", entry=Decimal("100"),
+                      stop_loss=Decimal("95"), targets=[{"price": "110", "close_percent": 100}],
+                      status=UserTradeStatus.PENDING_ACTIVATION)
+    db_session.add(trade)
+    db_session.commit()
+    alert = trade_service_real_db.alert_service
+    alert.schedule_rebuild_index.reset_mock()
+    await trade_service_real_db.update_pending_user_trade_entry_async(
+        user_id=str(user.telegram_user_id), trade_id=trade.id, new_entry=Decimal("101"), db_session=db_session)
+    assert alert.schedule_rebuild_index.call_count == 1

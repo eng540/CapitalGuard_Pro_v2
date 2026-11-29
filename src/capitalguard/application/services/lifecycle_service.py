@@ -1172,7 +1172,7 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · Stop: <code>{_format_price(entry)}</code> · Entry protected.",
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         return trade
 
     async def update_pending_user_trade_entry_async(
@@ -1232,7 +1232,7 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · Entry: <code>{_format_price(entry)}</code> · Awaiting activation.",
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         return trade
 
     async def cancel_pending_user_trade_async(self, user_id: str, trade_id: int, db_session: Session) -> Optional[UserTrade]:
