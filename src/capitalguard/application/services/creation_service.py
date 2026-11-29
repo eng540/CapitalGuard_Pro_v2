@@ -242,7 +242,7 @@ class CreationService:
                     ))
                     report["success"].append({"channel_id": ch.telegram_channel_id})
                 else:
-                    report["failed"].append({"channel_id": ch.telegram_channel_id, "error": str(res)})
+                    report["failed"].append({"channel_id": ch.telegram_channel_id, "error": type(res).__name__})
 
             session.flush()
             return rec_entity, report
