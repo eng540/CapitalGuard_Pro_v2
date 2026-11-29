@@ -85,6 +85,12 @@ def test_healthy_start_running_then_clean_stop():
     try:
         assert _wait_alive(svc), "thread did not start"
         deadline = time.monotonic() + 5.0
+        # svc.streamer is assigned inside the background thread (alert_service
+        # start path); on a slow host the main thread can reach this point
+        # before the assignment. Wait for it instead of dereferencing None.
+        while time.monotonic() < deadline and svc.streamer is None:
+            time.sleep(0.02)
+        assert svc.streamer is not None, "streamer never assigned by start()"
         while time.monotonic() < deadline and not svc.streamer.started:
             time.sleep(0.02)
         assert svc.streamer.started is True
