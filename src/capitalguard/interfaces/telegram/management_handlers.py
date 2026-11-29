@@ -44,6 +44,7 @@ from capitalguard.interfaces.telegram.keyboards import (
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text, PortfolioViews
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
 from capitalguard.infrastructure.db.models import User
+from capitalguard.domain.protection_policy import ProtectionPolicyError
 from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.price_service import PriceService
@@ -87,6 +88,15 @@ _LIST_HEADER_TITLES = {
 # Static validation messages the lifecycle raises as plain ValueError (hand-written constants). Only these
 # exact strings, and the fixed-shape patterns below, are shown to the user.
 _SAFE_VALIDATION_MESSAGES = frozenset({
+    'BREAK_EVEN requires a positive profit threshold',
+    'FIXED requires a positive profit stop price',
+    'LONG stop_loss must be below entry',
+    'SHORT stop_loss must be above entry',
+    'TRAILING requires a positive trailing value',
+    'break_even_buffer cannot be negative',
+    'entry must be positive for active protection',
+    'side must be LONG or SHORT',
+    'stop_loss must be positive for active protection',
     'Access Denied',
     'Activation price must be a positive finite Decimal',
     'Closed',
@@ -142,12 +152,12 @@ _GENERIC_ERROR_TEXT = "❌ Unexpected error. Please try again."
 def _user_error_text(exc: BaseException) -> str:
     """User-facing text for a failed management action, built only from static text.
 
-    A plain ValueError whose message is a known static validation message (or matches a fixed pattern) is
+    A plain ValueError or ProtectionPolicyError whose message is a known static validation message (or matches a fixed pattern) is
     shown as is. Wrapped validator errors map to a fixed line without the inner text. Everything else
     (other ValueErrors, subclasses, DB or driver errors) gets a generic line. Operator diagnostics keep
     the exception type only, via the swallow log.
     """
-    if type(exc) is not ValueError:
+    if type(exc) not in (ValueError, ProtectionPolicyError):
         return _GENERIC_ERROR_TEXT
     msg = str(exc)
     if msg in _SAFE_VALIDATION_MESSAGES or any(p.fullmatch(msg) for p in _SAFE_VALIDATION_PATTERNS):
