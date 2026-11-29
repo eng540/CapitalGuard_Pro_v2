@@ -155,3 +155,58 @@ def test_vision_success_clears_the_secondary_failure_history(monkeypatch):
         assert router._circuits["secondary"].failures == 1
     _run(monkeypatch, first_status=503, pre=pre)
     assert "secondary" not in _run.router._circuits
+
+
+def _router_only_env(monkeypatch):
+    """Production shape: AI_MODEL_ROUTES only, none of the legacy LLM_* variables."""
+    monkeypatch.setattr(image_parser, "LLM_API_KEY", "")
+    monkeypatch.setattr(image_parser, "LLM_API_URL", "")
+    monkeypatch.setattr(image_parser, "LLM_MODEL", "")
+
+
+
+
+def test_router_only_image_url_never_reaches_the_provider_payload(monkeypatch):
+    TOKEN_URL = "https://api.telegram.org/file/bot123456:SECRETTOKEN/photos/file_1.jpg"
+    payloads = []
+    monkeypatch.setenv("NV_K", "k-test")
+    monkeypatch.setenv("AI_MODEL_ROUTES", json.dumps([
+        {"name": "primary", "provider": "nvidia", "model": "m-primary", "api_url": URL, "api_key_env": "NV_K",
+         "protocol": "openai", "capabilities": ["vision"], "priority": 10}]))
+    router = ProviderRouter.from_env()
+
+    async def fake_post(url, headers, payload):
+        payloads.append(json.dumps(payload))
+        return True, GOOD, 200, ""
+
+    class _C(_Client):
+        async def get(self, url, *a, **k):
+            assert url == TOKEN_URL  # the token URL is used only for the download
+            return _Resp()
+
+    monkeypatch.setattr(image_parser, "get_provider_router", lambda: router)
+    monkeypatch.setattr(image_parser, "router_enabled", lambda: True)
+    monkeypatch.setattr(image_parser, "_post_with_retries", fake_post)
+    _router_only_env(monkeypatch)
+    monkeypatch.setattr(image_parser.httpx, "AsyncClient", lambda *a, **k: _C())
+    result = asyncio.run(image_parser.parse_with_vision(TOKEN_URL))
+    assert result is not None and result["asset"] == "ETHUSDT"
+    assert payloads and all("SECRETTOKEN" not in p and "telegram" not in p and "data:image/" in p for p in payloads)
+
+
+def test_download_failure_logs_no_token_url(monkeypatch):
+    TOKEN_URL = "https://api.telegram.org/file/bot123456:SECRETTOKEN/photos/file_1.jpg"
+    logged = []
+    monkeypatch.setattr(image_parser.log, "error", lambda *a, **k: logged.append(repr((a, k))))
+    monkeypatch.setattr(image_parser.log, "exception", lambda *a, **k: logged.append(repr((a, k))))
+    monkeypatch.setattr(image_parser.telemetry_log, "info", lambda *a, **k: logged.append(repr((a, k))))
+    monkeypatch.setattr(image_parser, "router_enabled", lambda: True)
+    _router_only_env(monkeypatch)
+
+    class _Boom(_Client):
+        async def get(self, url, *a, **k):
+            raise image_parser.httpx.ConnectError(f"cannot reach {url}")
+
+    monkeypatch.setattr(image_parser.httpx, "AsyncClient", lambda *a, **k: _Boom())
+    assert asyncio.run(image_parser.parse_with_vision(TOKEN_URL)) is None
+    assert logged and not any("SECRETTOKEN" in x for x in logged)

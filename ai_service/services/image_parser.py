@@ -145,7 +145,9 @@ def _build_openrouter_openai_style_payload(image_b64: str, mime: str) -> Dict[st
 
 async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     """ Downloads image, encodes, and calls provider endpoint(s). """
-    if not all([LLM_API_KEY, LLM_API_URL, LLM_MODEL]):
+    # Router-only deployments (AI_MODEL_ROUTES, no legacy LLM_* variables) must work: the legacy gate applies only
+    # when the router is not enabled.
+    if not router_enabled() and not all([LLM_API_KEY, LLM_API_URL, LLM_MODEL]):
         log.debug("Vision configuration incomplete; skipping vision parse.")
         return None
 
