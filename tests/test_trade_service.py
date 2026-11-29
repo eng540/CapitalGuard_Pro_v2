@@ -84,6 +84,7 @@ def trade_service_real_db(
     creation_service.alert_service = service.alert_service
     creation_service.lifecycle_service = lifecycle_service
     lifecycle_service.alert_service = service.alert_service
+    service.alert_service.price_service.get_cached_price = AsyncMock(return_value=105.0)  # fresh safe-side price for the BE guard
     return service
 
 # --- Test Cases ---
@@ -573,3 +574,23 @@ async def test_pending_entry_stale_trigger_vs_rebuilt_trigger_tick_outcome(trade
     # A tick reaching 100.5 activates at the new entry 101, not the old 100.
     assert await _tick_outcome(stale, 100.5, 103) == []
     assert await _tick_outcome(rebuilt, 100.5, 103) == [("activated", trade.id)]
+
+
+async def test_user_trade_be_move_refused_when_price_beyond_breakeven_and_stop_unchanged(trade_service_real_db: TradeService, db_session):
+    user = UserRepository(db_session).find_or_create(telegram_id=5593, first_name="BeGuard")
+    trade = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"),
+                      stop_loss=Decimal("95"), targets=[], status=UserTradeStatus.ACTIVATED)
+    db_session.add(trade)
+    db_session.commit()
+    trade_service_real_db.alert_service.price_service.get_cached_price = AsyncMock(return_value=99.0)
+    with pytest.raises(ValueError, match="beyond the breakeven"):
+        await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+            user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("95")
+    trade_service_real_db.alert_service.price_service.get_cached_price = AsyncMock(return_value=None)
+    with pytest.raises(ValueError, match="unavailable"):
+        await trade_service_real_db.move_user_trade_stop_to_breakeven_async(
+            user_id=str(user.telegram_user_id), trade_id=trade.id, db_session=db_session)
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("95")

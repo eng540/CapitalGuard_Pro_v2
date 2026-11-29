@@ -1,6 +1,11 @@
 import asyncio, contextlib
 from decimal import Decimal
 from unittest.mock import MagicMock
+
+class _PS:
+    """Fresh safe-side price for the BE guard (entry 100 LONG fixtures)."""
+    async def get_cached_price(self, symbol, market, force_refresh=False):
+        return 105.0
 import pytest
 from capitalguard.application.services import alert_service as als
 from capitalguard.application.services.alert_service import AlertService
@@ -34,6 +39,7 @@ async def _setup(db_session, monkeypatch, sl="95", targets=True):
     svc._triggers_lock = asyncio.Lock(); svc._workers_lock = asyncio.Lock()
     life = LifecycleService(repo=repo, notifier=MagicMock())
     life.alert_service = svc
+    svc.price_service = _PS()
     pending = []
     svc.schedule_rebuild_index = lambda: pending.append(1) or True
     await svc.build_triggers_index()

@@ -683,6 +683,26 @@ class LifecycleService:
         await self._commit_and_dispatch(session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
 
+    async def _refuse_breakeven_if_market_through(self, side: Any, asset: Any, market: Any, new_stop: Decimal) -> None:
+        """Prospective BE guard: a breakeven stop is only set while a freshly fetched price is on the safe side.
+        LONG needs price > stop, SHORT needs price < stop. A missing or unusable price refuses (fail closed).
+        Without an alert/price service wired (tests, offline tools) the guard is skipped."""
+        svc = getattr(self, "alert_service", None)
+        price_service = getattr(svc, "price_service", None) if svc is not None else None
+        if price_service is None:
+            return
+        try:
+            raw = await price_service.get_cached_price(str(getattr(asset, "value", asset)), market, force_refresh=True)
+            price = Decimal(str(raw)) if raw is not None else None
+        except Exception as exc:
+            _log_swallowed(logger, "lifecycle_service:be_guard", exc, level=logging.WARNING)
+            price = None
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError("Cannot move to BE: live price unavailable, try again.")
+        s = str(getattr(side, "value", side)).upper()
+        if (s == "LONG" and price <= new_stop) or (s == "SHORT" and price >= new_stop):
+            raise ValueError("Cannot move to BE: price is already beyond the breakeven level.")
+
     async def move_sl_to_breakeven_async(self, rec_id: int, db_session: Optional[Session] = None):
         if db_session is None: 
             with session_scope() as s: 
@@ -709,6 +729,7 @@ class LifecycleService:
         except ValueError as e:
             raise ValueError(f"Cannot move to BE: {e}")
 
+        await self._refuse_breakeven_if_market_through(rec.side, rec.asset, getattr(rec, "market", "Futures"), new_sl)
         rec.stop_loss = new_sl
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id, 
@@ -1170,6 +1191,7 @@ class LifecycleService:
         else:
             raise ValueError("UserTrade side is invalid")
 
+        await self._refuse_breakeven_if_market_through(side, trade.asset, getattr(trade, "market", "Futures"), entry)
         trade.stop_loss = entry
         previous_stop_loss = format(current_stop.normalize(), "f")
         breakeven_stop_loss = format(entry.normalize(), "f")
