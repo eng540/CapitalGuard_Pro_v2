@@ -37,13 +37,14 @@ for p in src:
     fx=0
     if p in cov:
         fx=sum(1 for n,f in cov[p].get('functions',{}).items() if n and f['summary']['num_statements']>=3 and f['summary']['percent_covered']>=50)
-    if fx>=1: lvl='Runtime Verified (synthetic/local only)'
+    if fx>=1: lvl='Runtime Verified (function-scoped, synthetic/local only)'
     elif cl>=40 or pct>=25: lvl='Detailed Static Review'
-    elif m>=1: lvl='Initial Read'
+    elif m>=1 and cl>=1: lvl='Initial Read'  # a doc cites specific line ranges of this file = read evidence
+    elif m>=1: lvl='Inventory Only'  # named in docs/census only: no read evidence
     else: lvl='Inventory Only'
     b=os.path.basename(p)
     if lvl=='Inventory Only' and '/db/models/' in p and b[:-3] in MODEL_COLUMN_LEVEL: lvl='Initial Read'
-    if lvl in ('Detailed Static Review','Runtime Verified (synthetic/local only)') and b in FLOW and cl>=40: lvl='Execution Flow Review (+ synthetic runs)'
+    if lvl in ('Detailed Static Review','Runtime Verified (function-scoped, synthetic/local only)') and b in FLOW and cl>=40: lvl='Execution Flow Review (+ synthetic runs)'
     if lvl=='Inventory Only' and any(p.endswith(x) for x in REVIEWED_IN_19): lvl='Initial Read'
-    if lvl=='Inventory Only' and b!='__init__.py': lvl='Not Reviewed (no evidence of reading)'
+    if lvl=='Inventory Only' and b!='__init__.py' and m==0: lvl='Not Reviewed (no evidence of reading)'
     w.writerow([p,loc[p],m,cl,pct,fx,lvl])
