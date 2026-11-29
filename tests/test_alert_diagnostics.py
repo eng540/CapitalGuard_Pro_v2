@@ -1,0 +1,354 @@
+"""Authenticated read-only alert diagnostics: aggregates + ONE recommendation's cached trigger / worker state."""
+import asyncio
+import contextlib
+import json
+import threading
+from decimal import Decimal
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from capitalguard.application.services import alert_service as als
+from capitalguard.application.services.alert_service import AlertService, RecommendationStatusEnum
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.strategy.engine import StrategyEngine
+from capitalguard.config import settings
+from capitalguard.infrastructure.db.models import Recommendation
+from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+from capitalguard.interfaces.api.main import app
+from capitalguard.interfaces.api.routers import diagnostics as diag_route
+
+KEY = "ETHUSDT:Futures"
+SERVICE_KEY = "diag-test-service-key"
+
+
+class _Life:
+    async def close_recommendation_async(self, **kw):
+        return None
+
+
+def _svc():
+    svc = AlertService(_Life(), None, None, StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    return svc
+
+
+def _trig(i=1, sl="1650", asset="ETHUSDT"):
+    return {"id": i, "item_type": "recommendation", "user_id": "111", "status": RecommendationStatusEnum.ACTIVE, "side": "LONG",
+            "entry": Decimal("1668"), "stop_loss": Decimal(sl), "targets": [{"price": Decimal("1673"), "close_percent": 100.0}],
+            "asset": asset, "market": "Futures", "processed_events": {"ACTIVATED"}, "profit_stop_mode": "NONE",
+            "profit_stop_active": False}
+
+
+async def _tick(svc, key=KEY, low="1667.7", high="1668.2", symbol="ETHUSDT"):
+    q = asyncio.Queue()
+    q.put_nowait({"symbol": symbol, "market": "Futures", "low": low, "high": high, "close": low})
+    t = asyncio.ensure_future(svc._symbol_worker(key, q))
+    svc._symbol_workers[key] = t
+    await asyncio.wait_for(q.join(), 5)
+    return t
+
+
+async def _stop(t):
+    t.cancel()
+    try:
+        await t
+    except asyncio.CancelledError:
+        pass
+
+
+def test_fresh_service_reports_nothing_built_and_a_stable_opaque_instance_id():
+    svc = _svc()
+    d = svc.diagnostics()
+    assert d["index_generation"] == 0 and d["index_age_seconds"] is None and d["ticked_stalest_age_seconds"] is None
+    assert len(d["instance_id"]) == 32 and d["instance_id"] == svc.diagnostics()["instance_id"]
+    assert d["instance_id"] != _svc().diagnostics()["instance_id"]
+    assert "process_id" not in d
+
+
+def test_rebuild_bumps_generation_resets_age_and_records_trigger_load():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_trig()]})
+    d1 = svc.diagnostics(1)
+    assert (d1["index_generation"], d1["index_recommendation_triggers"]) == (1, 1)
+    r1 = d1["recommendation"]
+    assert r1["trigger_loaded_generation"] == 1 and r1["trigger_loaded_via"] == "rebuild"
+    svc._index_built_at -= 100
+    assert svc.diagnostics()["index_age_seconds"] >= 100
+    svc._apply_new_index({KEY: [_trig(sl="1668.834")]})
+    d2 = svc.diagnostics(1)
+    assert d2["index_generation"] == 2 and d2["index_age_seconds"] < 5
+    assert d2["recommendation"]["cached_stop_loss"] == "1668.834" and d2["recommendation"]["trigger_loaded_generation"] == 2
+
+
+def test_add_trigger_marks_loaded_via_add():
+    svc = _svc()
+    asyncio.run(svc.add_trigger_data(_trig(7)))
+    r = svc.diagnostics(7)["recommendation"]
+    assert r["found"] and r["trigger_loaded_via"] == "add"
+
+
+def test_per_recommendation_view_carries_cached_values_and_evaluated_candle_and_ages():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_trig(sl="1668.834")]})
+
+    async def go():
+        t = await _tick(svc)
+        r = svc.diagnostics(1)["recommendation"]
+        await _stop(t)
+        return r, svc.diagnostics(1)["recommendation"]
+
+    live, dead = asyncio.run(go())
+    assert live["cached_entry"] == "1668" and live["cached_stop_loss"] == "1668.834" and live["cached_targets"] == ["1673"]
+    assert live["processed_events"] == ["ACTIVATED"] and live["status"] == "ACTIVE" and live["side"] == "LONG"
+    assert (live["last_candle_low"], live["last_candle_high"]) == ("1667.7", "1668.2")
+    assert live["ticks_processed"] == 1 and live["worker_state"] == "alive"
+    assert live["last_tick_started_age_seconds"] is not None and live["last_tick_finished_age_seconds"] is not None
+    assert dead["worker_state"] == "finished"
+
+
+def test_tick_finished_is_not_set_while_the_tick_is_still_being_dispatched():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_trig(sl="1668.834")]})
+    gate = asyncio.Event()
+
+    class _Slow(_Life):
+        async def close_recommendation_async(self, **kw):
+            await gate.wait()
+
+    svc.lifecycle_service = _Slow()
+
+    async def go():
+        q = asyncio.Queue()
+        q.put_nowait({"symbol": "ETHUSDT", "market": "Futures", "low": "1667.7", "high": "1668.2", "close": "1667.7"})
+        t = asyncio.ensure_future(svc._symbol_worker(KEY, q))
+        svc._symbol_workers[KEY] = t
+        await asyncio.sleep(0.05)
+        mid = svc.diagnostics(1)["recommendation"]
+        gate.set()
+        await asyncio.wait_for(q.join(), 5)
+        end = svc.diagnostics(1)["recommendation"]
+        await _stop(t)
+        return mid, end
+
+    mid, end = asyncio.run(go())
+    assert mid["last_tick_started_age_seconds"] is not None and mid["last_tick_finished_age_seconds"] is None
+    assert mid["ticks_processed"] == 0
+    assert end["last_tick_finished_age_seconds"] is not None and end["ticks_processed"] == 1
+
+
+def test_never_ticked_symbols_are_counted_apart_from_the_ticked_stalest_age():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_trig()], "BTCUSDT:Futures": [_trig(2, asset="BTCUSDT")]})
+    d = svc.diagnostics()
+    assert d["never_ticked_symbols"] == 2 and d["ticked_stalest_age_seconds"] is None and d["workers_missing_now"] == 2
+
+    async def go():
+        t = await _tick(svc)
+        d = svc.diagnostics()
+        await _stop(t)
+        return d
+
+    d = asyncio.run(go())
+    assert d["never_ticked_symbols"] == 1 and d["ticked_stalest_age_seconds"] is not None
+    svc._worker_stats[KEY]["tick_finished"] -= 300
+    assert svc.diagnostics()["ticked_stalest_age_seconds"] >= 300
+
+
+def test_worker_lifecycle_counters_and_cleanup():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_trig()]})
+
+    async def go():
+        await svc._dispatch_to_symbol(KEY, {"symbol": "ETHUSDT", "market": "Futures", "low": "1", "high": "2", "close": "1"})
+        await asyncio.sleep(0.05)
+        started = svc.diagnostics()["workers_started"]
+        await svc._cleanup_worker(KEY)
+        return started, svc.diagnostics()
+
+    started, after = asyncio.run(go())
+    assert started == 1 and after["workers_cleaned"] == 1
+
+
+def test_unknown_or_other_recommendations_are_never_described():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_trig(1), _trig(2, sl="1600")]})
+    assert svc.diagnostics(99)["recommendation"] == {"found": False}
+    text = json.dumps(svc.diagnostics(1))
+    assert "1600" not in text and '"id": 2' not in text
+
+
+def test_reading_does_not_mutate_state_or_block_writers():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_trig()]})
+    before = (svc._index_generation, dict(svc._worker_stats), dict(svc._trigger_loaded), svc._workers_started)
+    for _ in range(3):
+        svc.diagnostics(1)
+    assert before == (svc._index_generation, dict(svc._worker_stats), dict(svc._trigger_loaded), svc._workers_started)
+    assert svc._diag_lock.acquire(blocking=False)  # not left held
+    svc._diag_lock.release()
+
+
+# ---- route: service-key auth, public /ready unchanged ----
+
+@pytest.fixture()
+def route_state(monkeypatch):
+    svc = _svc()
+    svc._apply_new_index({KEY: [_trig(1, sl="1668.834")]})
+    saved = getattr(app.state, "services", None)
+    app.state.services = {"alert_service": svc}
+    monkeypatch.setattr(settings, "API_KEY", SERVICE_KEY)
+
+    @contextlib.contextmanager
+    def fake_scope():
+        s = MagicMock()
+        s.query.return_value.filter.return_value.first.return_value = (1,)
+        yield s
+    monkeypatch.setattr(diag_route, "session_scope", fake_scope)
+    yield svc
+    app.state.services = saved
+
+
+URL = "/internal/alert-diagnostics"
+
+
+def test_route_denies_without_or_with_wrong_key_and_503_when_unconfigured(route_state, monkeypatch):
+    c = TestClient(app)
+    assert c.get(URL).status_code == 401
+    assert c.get(URL, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert c.get(URL, headers={"X-API-Key": SERVICE_KEY}).status_code == 401  # only the Bearer scheme is accepted
+    monkeypatch.setattr(settings, "API_KEY", "")
+    assert c.get(URL, headers={"Authorization": f"Bearer {SERVICE_KEY}"}).status_code == 503
+
+
+def test_denied_responses_carry_no_state(route_state):
+    r = TestClient(app).get(URL, params={"ref": "REC-X"}, headers={"Authorization": "Bearer wrong"})
+    assert r.status_code == 403 and "index_generation" not in r.text and "cached" not in r.text
+
+
+def test_route_with_key_returns_aggregates_and_only_the_requested_ref(route_state):
+    c = TestClient(app)
+    h = {"Authorization": f"Bearer {SERVICE_KEY}"}
+    agg = c.get(URL, headers=h).json()
+    assert agg["index_generation"] == 1 and "recommendation" not in agg
+    one = c.get(URL, params={"ref": "REC-ABC"}, headers=h).json()
+    assert one["recommendation"]["cached_stop_loss"] == "1668.834"
+
+
+def test_route_unknown_ref_returns_found_false(route_state, monkeypatch):
+    @contextlib.contextmanager
+    def none_scope():
+        s = MagicMock()
+        s.query.return_value.filter.return_value.first.return_value = None
+        yield s
+    monkeypatch.setattr(diag_route, "session_scope", none_scope)
+    r = TestClient(app).get(URL, params={"ref": "REC-NOPE"}, headers={"Authorization": f"Bearer {SERVICE_KEY}"})
+    assert r.json()["recommendation"] == {"found": False}
+
+
+def test_public_ready_carries_no_alert_diagnostics(route_state):
+    route_state.is_running = lambda: True
+    saved = (app.state.ready, getattr(app.state, "ptb_app", None), getattr(app.state, "runtime_status", None))
+    try:
+        app.state.ready, app.state.ptb_app, app.state.runtime_status = True, object(), "ready"
+        app.state.degraded_tasks.clear()
+        body = TestClient(app).get("/ready").json()
+    finally:
+        app.state.ready, app.state.ptb_app, app.state.runtime_status = saved
+    assert "alert_diagnostics" not in body["checks"] and "index_generation" not in json.dumps(body)
+
+
+# ---- real wiring: breakeven move -> rebuild -> the cached stop is visible ----
+
+@pytest.mark.asyncio
+async def test_real_breakeven_move_then_rebuild_shows_cached_stop_matching_db(db_session, monkeypatch):
+    @contextlib.contextmanager
+    def sc():
+        yield db_session
+    monkeypatch.setattr(als, "session_scope", sc)
+    user = UserRepository(db_session).find_or_create(telegram_id=7703, first_name="A")
+    rec = Recommendation(analyst_id=user.id, asset="ETHUSDT", side="LONG", entry=Decimal("1668"), stop_loss=Decimal("1650"),
+                         targets=[{"price": "1673", "close_percent": 0}, {"price": "1678", "close_percent": 100}],
+                         status=RecommendationStatusEnum.ACTIVE, market="Futures")
+    db_session.add(rec)
+    db_session.commit()
+    repo = RecommendationRepository()
+    svc = AlertService(_Life(), MagicMock(), repo, StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    life = LifecycleService(repo=repo, notifier=MagicMock())
+    life.alert_service = svc
+
+    async def _no_reply(*a, **k):
+        return None
+    monkeypatch.setattr(life, "notify_reply", _no_reply)
+    pending = []
+    svc.schedule_rebuild_index = lambda: pending.append(1) or True
+    await svc.build_triggers_index()
+    assert svc.diagnostics(rec.id)["recommendation"]["cached_stop_loss"].startswith("1650")
+    await life.move_sl_to_breakeven_async(rec.id, db_session)
+    stale = svc.diagnostics(rec.id)["recommendation"]  # rebuild requested but not yet applied
+    assert pending and stale["cached_stop_loss"].startswith("1650")
+    await svc.build_triggers_index()
+    fresh = svc.diagnostics(rec.id)["recommendation"]
+    assert Decimal(fresh["cached_stop_loss"]) == Decimal(str(rec.stop_loss)) == Decimal("1668.834")
+    assert fresh["trigger_loaded_generation"] == 2
+
+
+def test_snapshot_blocks_concurrent_trigger_mutation_deterministic():
+    """A loop-thread add/remove that lands in the middle of the snapshot must wait for it (no live-dict iteration)."""
+    svc = _svc()
+    svc._add_trigger_unsafe("AAAUSDT:Futures", _trig(1), 1, "recommendation")
+    svc._add_trigger_unsafe("BBBUSDT:Futures", _trig(2), 2, "recommendation")
+    outcome = {}
+
+    class _Hooked(dict):
+        def items(self):
+            def gen():
+                it = iter(dict.items(self))
+                yield next(it)
+                # mid-iteration: a second thread tries to mutate the dict like the loop thread would
+                th = threading.Thread(target=lambda: svc._add_trigger_unsafe("CCCUSDT:Futures", _trig(3), 3, "recommendation"))
+                th.start()
+                th.join(0.3)
+                outcome["mutated_during_snapshot"] = "CCCUSDT:Futures" in self
+                outcome["thread"] = th
+                yield from it
+            return gen()
+
+    svc.active_triggers = _Hooked(svc.active_triggers)
+    snap = svc.diagnostics()
+    outcome["thread"].join(2)
+    assert outcome["mutated_during_snapshot"] is False
+    assert not outcome["thread"].is_alive()
+    assert "CCCUSDT:Futures" in svc.active_triggers
+
+
+def test_snapshot_survives_concurrent_trigger_add_remove():
+    """Stress companion: no RuntimeError from the snapshot while another thread adds and removes triggers."""
+    svc = _svc()
+    stop = threading.Event()
+    errors = []
+
+    def mutate():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            svc._add_trigger_unsafe(f"S{i % 7}USDT:Futures", _trig(i), i, "recommendation")
+            svc._remove_trigger_unsafe("recommendation", i)
+
+    t = threading.Thread(target=mutate)
+    t.start()
+    try:
+        for _ in range(4000):
+            try:
+                svc.diagnostics()
+            except RuntimeError as exc:
+                errors.append(type(exc).__name__)
+                break
+    finally:
+        stop.set()
+        t.join()
+    assert errors == []

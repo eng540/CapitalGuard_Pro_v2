@@ -35,8 +35,10 @@
 import logging
 import asyncio
 import threading
+import uuid
 from typing import List, Dict, Any, Optional, Union
 from decimal import Decimal, InvalidOperation
+import os
 import time
 from datetime import datetime, timezone
 
@@ -142,6 +144,16 @@ class AlertService:
         self._bg_loop: Optional[asyncio.AbstractEventLoop] = None
         self.streamer: Optional[PriceStreamer] = None
         self._last_tick_at: Optional[float] = None  # time.monotonic() of last routed tick
+        # Read-only diagnostics state (written by the background loop, copied under _diag_lock by readers).
+        self._diag_lock = threading.Lock()
+        self._instance_id: str = uuid.uuid4().hex
+        self._index_generation: int = 0
+        self._index_built_at: Optional[float] = None
+        self._index_counts: Dict[str, int] = {"symbols": 0, "recommendation": 0, "user_trade": 0}
+        self._worker_stats: Dict[str, Dict[str, Any]] = {}
+        self._trigger_loaded: Dict[Any, Any] = {}  # (item_type, id) -> (generation, via, monotonic)
+        self._workers_started: int = 0
+        self._workers_cleaned: int = 0
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -173,6 +185,85 @@ class AlertService:
         if self._last_tick_at is None:
             return None
         return time.monotonic() - self._last_tick_at
+
+    def _mark_tick_finished(self, key: str) -> None:
+        with self._diag_lock:
+            st = self._worker_stats.get(key)
+            if st is not None:
+                st["tick_finished"] = time.monotonic()
+                st["processed"] = st.get("processed", 0) + 1
+
+    def diagnostics(self, rec_id: Optional[int] = None) -> Dict[str, Any]:
+        """Read-only monitoring snapshot for the authenticated internal diagnostics route.
+
+        Never mutates loop/thread state: it copies plain dicts under a short lock. Aggregates carry no symbol or
+        item value. When rec_id is given, only that recommendation's cached trigger and its symbol worker are
+        described (cached stop/entry/targets as the evaluator holds them), so the caller can compare them with the DB.
+        """
+        now = time.monotonic()
+        with self._diag_lock:
+            index = {k: list(v) for k, v in self.active_triggers.items()}
+            stats = {k: dict(v) for k, v in self._worker_stats.items()}
+            loaded = dict(self._trigger_loaded)
+            started, cleaned = self._workers_started, self._workers_cleaned
+            generation, built_at, counts = self._index_generation, self._index_built_at, dict(self._index_counts)
+        workers = dict(self._symbol_workers)
+
+        def age(t):
+            return None if not t else round(now - t, 1)
+
+        trigger_keys = [k for k, v in index.items() if v]
+        ticked = [stats[k] for k in trigger_keys if stats.get(k, {}).get("processed")]
+        never_ticked = sum(1 for k in trigger_keys if not stats.get(k, {}).get("processed"))
+        out: Dict[str, Any] = {
+            "instance_id": self._instance_id,
+            "index_generation": generation,
+            "index_age_seconds": age(built_at),
+            "index_symbols": counts["symbols"],
+            "index_recommendation_triggers": counts["recommendation"],
+            "index_user_trade_triggers": counts["user_trade"],
+            "workers_started": started,
+            "workers_finished_now": sum(1 for k in trigger_keys if workers.get(k) is not None and workers[k].done()),
+            "workers_missing_now": sum(1 for k in trigger_keys if workers.get(k) is None),
+            "workers_cleaned": cleaned,
+            "never_ticked_symbols": never_ticked,
+            "ticked_stalest_age_seconds": (round(max(now - st["tick_finished"] for st in ticked), 1) if ticked else None),
+        }
+        if rec_id is not None:
+            out["recommendation"] = self._describe_recommendation(rec_id, index, stats, loaded, workers, now)
+        return out
+
+    def _describe_recommendation(self, rec_id, index, stats, loaded, workers, now) -> Dict[str, Any]:
+        for key, trigs in index.items():
+            for t in trigs:
+                if t.get("item_type") == "recommendation" and t.get("id") == rec_id:
+                    st = stats.get(key, {})
+                    w = workers.get(key)
+                    lg = loaded.get(("recommendation", rec_id))
+
+                    def age(x):
+                        return None if not x else round(now - x, 1)
+
+                    return {
+                        "found": True,
+                        "status": str(getattr(t.get("status"), "value", t.get("status"))),
+                        "side": t.get("side"),
+                        "cached_entry": str(t.get("entry")),
+                        "cached_stop_loss": str(t.get("stop_loss")),
+                        "cached_targets": [str(x.get("price")) for x in (t.get("targets") or [])],
+                        "processed_events": sorted(str(e) for e in (t.get("processed_events") or [])),
+                        "trigger_loaded_generation": lg[0] if lg else None,
+                        "trigger_loaded_via": lg[1] if lg else None,
+                        "trigger_loaded_age_seconds": age(lg[2]) if lg else None,
+                        "worker_state": "missing" if w is None else ("finished" if w.done() else "alive"),
+                        "ticks_processed": st.get("processed", 0),
+                        "last_candle_low": st.get("low"),
+                        "last_candle_high": st.get("high"),
+                        "last_tick_started_age_seconds": age(st.get("tick_started")),
+                        "last_tick_finished_age_seconds": age(st.get("tick_finished")),
+                        "last_evaluated_triggers": st.get("n_triggers"),
+                    }
+        return {"found": False}
 
     # ─────────────────────────────────────────────────────────────────────────
     # Background runner
@@ -349,6 +440,8 @@ class AlertService:
                 self._symbol_queues[key] = q
                 task = asyncio.ensure_future(self._symbol_worker(key, q))
                 self._symbol_workers[key] = task
+                with self._diag_lock:
+                    self._workers_started += 1
                 log.debug("AlertService: created worker for %s", key)
 
             q = self._symbol_queues[key]
@@ -422,6 +515,12 @@ class AlertService:
                     await self._cleanup_worker(key)
                     return
 
+                with self._diag_lock:
+                    st = self._worker_stats.setdefault(key, {"processed": 0})
+                    st["tick_started"] = time.monotonic()
+                    st["low"], st["high"] = str(low_price), str(high_price)
+                    st["n_triggers"] = len(triggers_for_key)
+
                 # ── Evaluation ────────────────────────────────────────
                 strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
 
@@ -437,10 +536,14 @@ class AlertService:
                 all_actions = strategy_actions + core_actions
 
                 if not all_actions:
+                    self._mark_tick_finished(key)
                     queue.task_done()
                     continue
 
-                await self._dispatch_actions(all_actions, triggers_for_key)
+                try:
+                    await self._dispatch_actions(all_actions, triggers_for_key)
+                finally:
+                    self._mark_tick_finished(key)
 
                 queue.task_done()
 
@@ -525,6 +628,8 @@ class AlertService:
         """يُزيل worker رمز ليس له triggers نشطة."""
         async with self._workers_lock:
             self._symbol_queues.pop(key, None)
+            with self._diag_lock:
+                self._workers_cleaned += 1
             task = self._symbol_workers.pop(key, None)
             if task and not task.done():
                 task.cancel()
@@ -651,9 +756,15 @@ class AlertService:
             log.error("add_trigger_data failed for %s (%s)", item_id, type(_e).__name__)
 
     def _add_trigger_unsafe(self, key, item_data, item_id, item_type):
-        lst = self.active_triggers.setdefault(key, [])
-        if not any(t["id"] == item_id and t["item_type"] == item_type for t in lst):
-            lst.append(item_data)
+        added = False
+        # In-place dict/list mutation is done under _diag_lock so the threadpool diagnostics snapshot never iterates a live dict.
+        with self._diag_lock:
+            lst = self.active_triggers.setdefault(key, [])
+            if not any(t["id"] == item_id and t["item_type"] == item_type for t in lst):
+                lst.append(item_data)
+                self._trigger_loaded[(item_type, item_id)] = (self._index_generation, "add", time.monotonic())
+                added = True
+        if added:
             if item_type == "recommendation":
                 self.strategy_engine.initialize_state_for_recommendation(item_data)
 
@@ -671,17 +782,18 @@ class AlertService:
             log.error("remove_single_trigger failed for %s:%s (%s)", item_type, item_id, type(_e).__name__)
 
     def _remove_trigger_unsafe(self, item_type, item_id):
-        for key in list(self.active_triggers.keys()):
-            lst = self.active_triggers.get(key, [])
-            obj = next(
-                (t for t in lst if t["id"] == item_id and t["item_type"] == item_type),
-                None,
-            )
-            if obj:
-                lst.remove(obj)
-                if not lst:
-                    del self.active_triggers[key]
-                break
+        with self._diag_lock:
+            for key in list(self.active_triggers.keys()):
+                lst = self.active_triggers.get(key, [])
+                obj = next(
+                    (t for t in lst if t["id"] == item_id and t["item_type"] == item_type),
+                    None,
+                )
+                if obj:
+                    lst.remove(obj)
+                    if not lst:
+                        del self.active_triggers[key]
+                    break
 
     def _schedule_on_background_loop(self, coroutine_factory, operation: str) -> bool:
         """Submit work to AlertService's loop without crossing event-loop ownership."""
@@ -749,6 +861,18 @@ class AlertService:
 
     def _apply_new_index(self, new_index: Dict) -> None:
         self.active_triggers = new_index
+        now = time.monotonic()
+        with self._diag_lock:
+            self._index_generation += 1
+            self._index_built_at = now
+            self._index_counts = {
+                "symbols": len(new_index),
+                "recommendation": sum(1 for v in new_index.values() for t in v if t.get("item_type") == "recommendation"),
+                "user_trade": sum(1 for v in new_index.values() for t in v if t.get("item_type") == "user_trade"),
+            }
+            gen = self._index_generation
+            self._trigger_loaded = {(t.get("item_type"), t.get("id")): (gen, "rebuild", now)
+                                    for v in new_index.values() for t in v}
         self.strategy_engine.clear_all_states()
         for triggers in new_index.values():
             for t in triggers:

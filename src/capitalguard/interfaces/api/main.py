@@ -469,6 +469,8 @@ app.include_router(auth_router.router)
 app.include_router(webapp_router.router)
 app.include_router(v1_router.router)
 app.include_router(metrics_router)
+from capitalguard.interfaces.api.routers import diagnostics as diagnostics_router  # noqa: E402
+app.include_router(diagnostics_router.router)
 app.include_router(tradingview_router)
 
 @app.get("/dash")
