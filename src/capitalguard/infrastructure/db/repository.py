@@ -393,7 +393,9 @@ class RecommendationRepository:
             safe_trade_status = RecommendationRepository.normalize_user_trade_status(trade.status)
 
             # Map UserTradeStatus to RecommendationStatus for display
-            if safe_trade_status == UserTradeStatusEnum.CLOSED:
+            if safe_trade_status in (UserTradeStatusEnum.CLOSED, UserTradeStatusEnum.CANCELLED):
+                # F-76: CANCELLED is terminal and never a live trigger. It stays on the non-trigger terminal domain
+                # state and is told apart by display_status below, never mapped to PENDING.
                 domain_status = RecommendationStatusEntity.CLOSED
             elif safe_trade_status == UserTradeStatusEnum.ACTIVATED:
                 domain_status = RecommendationStatusEntity.ACTIVE
@@ -433,6 +435,8 @@ class RecommendationRepository:
             trader = getattr(trade, 'user', None)
             trader_code = getattr(trader, 'user_code', None) or f'USR-{trade.user_id:06d}'
             setattr(trade_entity, 'is_user_trade', True)
+            if safe_trade_status == UserTradeStatusEnum.CANCELLED:
+                setattr(trade_entity, 'display_status', 'CANCELLED')
             setattr(trade_entity, 'record_id', trade.id)
             setattr(trade_entity, 'public_ref', getattr(trade, 'public_ref', None))
             setattr(trade_entity, 'scope_code', trader_code)
