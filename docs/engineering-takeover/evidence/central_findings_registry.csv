@@ -1,0 +1,85 @@
+id,title,severity,severity_note,verification,repro,tier,chain,owner_decision,status_note
+F-01,Live entry rule (LONG: low<=entry) is the opposite of replay rule (high>=entry),HIGH/STRATEGIC,,RUN-REAL,evidence/xpath_live_vs_g6_test.py,T2,HIST,D1,intent UNKNOWN; effect on published metrics not measured
+F-02,Legacy replay_from_binance writes VERIFIED events with no coverage class,MEDIUM-HIGH,was HIGH; trigger needs service key + owner chat id + reviewed evidence (not publicly exposed),STATIC+RUN-REAL,repro/test_f02b_chain.py,T2,HIST,,conditional on the legacy path being used
+F-02b,Missing candle hides a stop hit; VERIFIED events reach reputation (win 100%),MEDIUM-HIGH,"was HIGH; synthetic chain, owner-triggered",RUN-REAL,repro/test_f02b_chain.py; repro/test_gap_repro.py,T2,HIST,,reproduced again in doc 19 review
+F-03,"initData: no auth_date freshness check, non-constant-time compare",HIGH,,RUN-REAL,evidence/repro_auth_date.py,T1,ACC,,fix needs no owner decision
+F-04,initData travels in the query string on 4 GET routes,MEDIUM-HIGH,,STATIC,,T3,ACC,,
+F-05,STOP_MARKET can be created; live activation ignores order_type,MEDIUM-HIGH,was HIGH (F-05) and MEDIUM (F-55) for the same defect; unified,RUN-REAL,repro/repro_f55_entry_order_type.py,T2,HIST,D1,F-55 merged here
+F-06,Migration 20251104 swallows an error inside a transaction; fails without pg_trgm,MEDIUM,,RUN-PG,repro/pg_disposable_migrate.py,T4,,,"fails on pgserver builds, passes on builds with pg_trgm"
+F-07,G7 contract modules are not called by runtime,MEDIUM,,FACT,,T6,,D11,
+F-08,TradingView webhook has no idempotency; analyst id = admin chat id,MEDIUM,,STATIC,,T4,,,
+F-09,deps.require_api_key unused; server routes use require_core_service_key,LOW,,STATIC,,T5,ACC,,
+F-10,33 silent except:pass plus 3 silent continue,MEDIUM,,FACT,,T3,MON,,"bandit count. LOW-impact alone, but silent failures hide every other MON defect: raised to T3 as a chain member"
+F-11,Monitoring loop runs in a daemon thread; a crash stops it and /ready does not show it,MEDIUM,,STATIC,,T3,MON,D6,not simulated
+F-12,Modules with no importer,LOW,,FACT,evidence/module_census_ledger.csv,T6,,,
+F-13,Circular import when importing routers.webapp directly,LOW,,RUN-REAL,repro/repro_f13_circular_import.py,T6,,,
+F-14,115 root .md files without an index,LOW-MEDIUM,,FACT,,T6,,,
+F-15,GET /api/webapp/signal/{id} and /price need no credential; sequential ids; str(e) returned with HTTP 200,MEDIUM-HIGH,,RUN-REAL,repro/repro_f15_real_app.py,T2,ACC,D3,data exposure now shown on the real app object with a synthetic row; production exposure not tested
+F-16,Outbox PROCESSING rows are never recovered,MEDIUM,,RUN-PG,repro/run_f41_on_disposable_pg.py (part B),T1,OUT,,row table said STATIC; now run
+F-17,"get_signal_details: hardcoded leverage 20x, PnL before activation",LOW-MEDIUM,,STATIC,,T4,ACC,,
+F-18,ai_service has no auth and fetches image_url without host allowlist,LOW,,STATIC,,T5,ACC,,internal network only per compose
+F-19,"UserTrade.pnl_percentage is last-exit return, not size-weighted",HIGH,intent partly UNKNOWN,RUN-REAL,repro/repro_f19.py,T2,NUM,D2,fix gated by D2
+F-20,Telegram send awaited inside a DB transaction holding a row lock,MEDIUM,,STATIC,,T4,OUT,,
+F-21,Landing page shows fixed sample numbers without an example label,LOW,,RUN-REAL,evidence/ui-screenshots,T5,,,pixels on a synthetic fixture
+F-22,"Telegram portfolio panel reads total_pnl_pct, which does not exist: shows 0%",MEDIUM,,RUN-REAL,repro/repro_f19.py,T3,NUM,,key fix does not need D2; showing a correct number does
+F-23,No pricing or payment code; entitlements are recorded but enforce nothing,STRATEGIC,"product fact, not a defect",FACT,,T7,,D10,
+F-24,close_percent sum of targets is not limited to 100,MEDIUM,,RUN-REAL (domain object only),repro/repro_f24_targets_sum.py,T3,NUM,,
+F-25,Duplicated validation logic across 3 services,LOW,,STATIC,,T6,,,
+F-26,coverage_ratio inflated: start-instant candle counted,LOW,,RUN-REAL,repro/test_gap_repro.py,T4,HIST,,reproduced again in doc 19 review
+F-27,MARKET creation silently falls back to typed entry and labels it PRICE_OBSERVED,LOW-MEDIUM,,STATIC,,T4,NUM,D4,
+F-28,Correction: ai_service does check numeric consistency; residual prompt-injection test not run,LOW,correction of an earlier claim,STATIC,,T5,PAR,,residual only
+F-29,Provider circuit opens for all users on repeated 4xx or on 3 non-signal texts,MEDIUM,only if AI_ROUTER_ENABLED=1 (default 0),RUN-MOCK,repro/repro_f29_router.py,T2,PAR,,needs PYTHONPATH=ai_service
+F-30,JSON route host allowlist is good; legacy env route bypasses it,INFO,"positive note, not a defect",NOTE,,T6,,,
+F-31,Partial close with failed price fetch uses price 0: -100% event,MEDIUM,,RUN-REAL,repro/repro_f31.py; repro/repro_f31_handler.py,T3,NUM,,
+F-32,Five lifecycle mutators have no ownership check,LOW-MEDIUM,,RUN-REAL,repro/repro_f32_authz.py; repro/repro_f32_handler_payload.py; repro/repro_f42_authz.py,T2,ACC,D8,forged callback delivery from Telegram UNVERIFIED; repro_f32_authz close case is a mock gap (AttributeError)
+F-33,BE move and pending edits do not refresh the in-memory trigger index,MEDIUM,,RUN-REAL,repro/repro_f33_index.py,T1,MON,,stale until the 600 s safety net
+F-34,smartAnalyze is open to any authenticated user (cost/abuse),MEDIUM,,STATIC,,T4,ACC,,
+F-35,50 MB JSON body limit,LOW,,STATIC,,T5,ACC,,
+F-36,"Follower trades (CANCELLED, WATCHLIST, PENDING) are rewritten as CLOSED on source close",LOW-MEDIUM,,RUN-REAL,repro/repro_f36_follower.py,T4,NUM,,performance queries exclude activated_at IS NULL
+F-37,Comment/code mismatch in regex_parser,LOW,,STATIC,,T6,PAR,,
+F-38,AutoTrade/BinanceExec unwired and cannot run on the current model (F-53 merged here),LOW,,FACT,,T6,,D12,high stakes if wired
+F-39,Commits inside services conflict with the G7 transaction contract,LOW-MEDIUM,,STATIC,,T6,,,
+F-40,Desktop sidebar overlap on a fixture,LOW,,RUN-REAL,evidence/ui-screenshots,T5,,,cause and live occurrence unresolved
+F-41,Outbox can send the same delivery twice (no claim atomicity),MEDIUM,,RUN-PG,repro/run_f41_on_disposable_pg.py (part A),T1,OUT,,
+F-42,Channel linking proves only that the bot can post,MEDIUM,,STATIC,,T2,ACC,D8,
+F-43,Admin checks use chat id; review/ingest not limited to private chats,LOW-MEDIUM,conditional,STATIC,,T2,ACC,D8,
+F-44,Published recommendation can stay is_shadow forever: never monitored,MEDIUM,,RUN-REAL,repro/repro_f44_shadow.py,T1,MON,,consequence run; trigger of the loss static
+F-45,Any active user's forward starts the historical flow with no role gate or quota,LOW-MEDIUM,,STATIC,,T4,HIST,,
+F-46,/start track_<id> tracks any recommendation without ownership or visibility check,LOW-MEDIUM,,STATIC,,T4,ACC,D9,
+F-47,Admin gating by username; destructive restore takes a user file name,LOW,,STATIC,,T2,ACC,D8,grouped with admin gates in doc 18
+F-48,"Image review messages mix Markdown and HTML, unescaped title",LOW,,STATIC,,T5,,,
+F-49,Only live feed is Binance Spot; every tick labelled Futures,HIGH,only if the stream is the monitoring path and Spot/Futures signals are used live,STATIC+RUN-REAL (key repro),repro/repro_f49_spot_feed.py,T2,MON,D6,live feed not run
+F-50,Trailing-stop unit guessed by '<=10 means percent',MEDIUM,,RUN-REAL,repro/repro_f50_trailing_units.py,T3,NUM,,
+F-51,TIME_BASED protection cannot trigger for LONG,LOW,,RUN-REAL,repro/repro_f51_time_based.py,T5,,,
+F-52,Bare BTC and ETH are not expanded to a pair,LOW,,RUN-REAL,repro/repro_f52_normalize.py,T5,PAR,,
+F-53,RETIRED: merged into F-38,n/a,,NOTE,"repro/repro_f53b_alert_close.py is F-54 evidence, not F-53",n/a,,,number retired
+F-54,Auto SL close can use the wrong user id when rec id and user-trade id collide,MEDIUM,,RUN-REAL (helper) + CHAIN,repro/repro_f53b_alert_close.py,T3,MON,,file name carries the old number F-53b
+F-55,"MERGED into F-05 (same defect, run evidence)",MEDIUM-HIGH,unified with F-05,RUN-REAL,repro/repro_f55_entry_order_type.py,T2,HIST,D1,not counted separately
+F-56,Streamer safety sweep drops subscriptions for symbols added after the first index rebuild,HIGH,only if the stream is the monitoring path,RUN-REAL (fake WebSocket),repro/repro_f56_stale_trigger_ref.py,T2,MON,D6,
+F-57,"User-trade breakeven, pending edit, partial close do not refresh the trigger",MEDIUM,,STATIC,,T3,MON,,
+F-58,One zero-volume candle fails the whole OHLCV request,LOW-MEDIUM,,RUN-MOCK,repro/repro_f58_zero_volume.py,T4,HIST,,real exchange occurrence unverified
+F-59,"NER fallback drops 'tp1: x tp2: y' targets, can return BUY as asset",MEDIUM,,RUN-PURE,repro/repro_f59_parsing.py,T3,PAR,,reach into live Telegram flow not re-traced
+F-60,Review card never shows target close percent,LOW,,RUN-PURE,repro/repro_f60_card_percent.py,T5,PAR,,
+F-61,Web intake labels VERIFIED_PROVENANCE from user ids; silent truncation,LOW,,STATIC,,T4,HIST,,
+F-62,"Web user correction bypasses consistency check, ACCEPTED at confidence 1.0",MEDIUM,,STATIC,,T4,PAR,,
+F-63,session_scope inside a scoped task commits and closes the outer session,LOW-MEDIUM,,RUN-REAL (service level),repro/repro_f63_nested_session_scope.py,T4,OUT,,no harmful reachable path found
+F-64,G7 decision step has no effect; MARKET activates at typed entry without a live price,LOW-MEDIUM,,STATIC,,T4,NUM,D4,F-64b is only a label for the D4 decision
+F-65,Dedup uses fixed 5-minute buckets,LOW,,RUN-PURE,repro/repro_f65_dedup_window.py,T5,PAR,,
+F-66,Keyword matching classifies new signals as CLOSE/AMENDMENT,MEDIUM,,RUN-PURE,repro/repro_f66_event_relation.py,T4,PAR,,effect limited to intake routing
+F-67,History pagination stops after 2 pages; checkpoint never advances,MEDIUM,HIGH if history import is enabled,RUN-MOCK,repro/repro_f67_history_pagination.py,T2,HIST,D5,
+F-68,Replay-to-live handoff can never be approved by code in the checkout,MEDIUM,,STATIC,,T2,HIST,D5,
+F-69,Timeline reconcile crashes on mixed dated/undated; tolerance 0 ignored; PnL ignores leverage,MEDIUM-LOW,,RUN-REAL (service level),repro/repro_f69_timeline_reconcile.py,T4,HIST,,
+F-70,Analyst text put unescaped into HTML replies,MEDIUM-LOW,,STATIC+RUN-PURE,repro/repro_f70b_card_notes_unescaped.py,T4,PAR,,not sent to Telegram
+F-71,Review-session recovery can silently drop a target,LOW-MEDIUM,,RUN-PURE,repro/repro_f71_recover_targets.py,T4,PAR,,
+F-72,"CallbackBuilder truncates by characters, not bytes",LOW,latent,RUN-PURE,repro/repro_f72_callback_truncate.py,T5,,,
+F-73,Backup loop may never produce or deliver a backup; restore runs uploaded SQL as-is,MEDIUM-LOW,,STATIC,,T2,OUT,D5,
+F-74,Privileged commands gated by Telegram username only,MEDIUM-LOW,username premise unverified,STATIC,,T2,ACC,D8,
+F-75,Full trigger rebuild drops profit-stop of tracked user trades; writes 0 instead of None,MEDIUM,,RUN-REAL (divergence) + CHAIN (live effect),repro/repro_f75_rebuild_vs_incremental.py,T1,MON,D7,the 0-instead-of-None write needs no decision; whether tracked trades inherit profit protection needs D7
+F-76,CANCELLED user trade mapped to entity status PENDING; keyboards treat it as unknown,LOW,,RUN-PURE,repro/repro_f76_cancelled_normalize.py; repro/repro_f76b_cancelled_keyboard.py,T5,NUM,,
+F-77,Historical parser label regex has no word boundary ('Bitcoin' supplies entry),MEDIUM-LOW,,RUN-PURE,repro/repro_f77_hist_label_boundary.py,T4,PAR,,the 'SL in a word' case in the script shows no effect
+F-78,AnalyticsService calls a repo method that does not exist,LOW,latent,RUN-REAL,repro/repro_f78_analytics_missing_repo_method.py,T6,,,
+F-79,Three stale model modules redefine existing tables; import fails,LOW,latent,RUN-REAL,repro/repro_f79_duplicate_models.py,T6,,,doc 17 grouped it under Outbox; it is dead code
+F-80,Idempotent replay flag never set,LOW,,RUN-REAL (helper),repro/repro_f80_replayed_flag.py,T5,,,"script covers the L192 path only, not the batch-replay path claim (L287)"
+F-81,Redis URL prefix (30 chars) written to the log,LOW,severity stays LOW; tier raised because it is a credential in the monitoring/observability path,STATIC,(none; the old repro_f81_cancelled_keyboard.py was F-76 evidence),T3,MON,D6,
+F-82,TP1+TP2 then SL gets the same label as a clean stop-out,LOW,,RUN-REAL,repro/repro_f82_lifecycle_status_tp_then_sl.py,T5,NUM,,
+F-83,Open-positions list uses a wrong-market price and cuts PnL/Entry from the card,MEDIUM-LOW,,RUN-REAL,repro/repro_f83_open_recs_card.py,T4,NUM,,"60-char limit is the repo's own, Telegram display limit unverified"
