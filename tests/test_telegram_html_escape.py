@@ -1,0 +1,187 @@
+"""F-70: analyst/Telegram-controlled text interpolated into parse_mode=HTML replies is escaped."""
+import html
+import types
+
+import pytest
+
+P = '<b>ev"il</b> & <i>'
+E = html.escape(P)
+
+
+def _unwrap(fn):
+    while hasattr(fn, "__wrapped__"):
+        fn = fn.__wrapped__
+    return fn
+
+
+class _Msg:
+    def __init__(self):
+        self.sent = []
+
+    async def reply_html(self, text, **k):
+        self.sent.append(text)
+
+    async def reply_text(self, text, **k):
+        self.sent.append(text)
+
+
+def _assert_escaped(sent, expect_escaped=True):
+    assert sent, "handler did not reach reply_html"
+    text = "\n".join(sent)
+    assert P not in text and "<i>ev" not in text
+    if expect_escaped:
+        assert E in text
+
+
+@pytest.mark.asyncio
+async def test_channels_cmd_escapes_channel_title(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _CR:
+        def __init__(self, s):
+            pass
+
+        def list_by_analyst(self, uid, only_active=False):
+            return [types.SimpleNamespace(title=P, is_active=True)]
+
+    monkeypatch.setattr(c, "ChannelRepository", _CR)
+    msg = _Msg()
+    await _unwrap(c.channels_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]),
+                                  db_session=None, db_user=types.SimpleNamespace(id=1))
+    _assert_escaped(msg.sent)
+
+
+@pytest.mark.asyncio
+async def test_find_analysts_escapes_public_name_and_code(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    rec = {"public_name": P, "analyst_code": P, "eligible_for_ranking": True, "sample_size": 9, "minimum_sample_size": 5,
+           "win_rate_pct": 50.0, "total_pnl_pct": 1.0, "specialty_market": None, "strategy_style": None,
+           "max_drawdown_pct": 1.0, "risk_exposure_pct": 1.0, "active_recommendations": 0, "freshness_days": None}
+
+    class _S:
+        def __init__(self, **k):
+            pass
+
+        def find_analysts(self, *a, **k):
+            return [rec]
+
+    monkeypatch.setattr(c, "AnalystDiscoveryService", _S)
+    msg = _Msg()
+    await _unwrap(c.find_analysts_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]),
+                                       db_session=None, db_user=None)
+    _assert_escaped(msg.sent)
+
+
+@pytest.mark.asyncio
+async def test_compare_analyst_escapes_code_filters_and_channel_fields(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _Repo:
+        def __init__(self, s):
+            pass
+
+        def find_analyst_by_identity(self, ident):
+            return types.SimpleNamespace(id=1, analyst_code=P)
+
+    row = {"channel_code": P, "channel_title": P, "eligible_for_comparison": True, "sample_size": 9,
+           "minimum_sample_size": 5, "win_rate_pct": 1.0, "total_pnl_pct": 1.0, "max_drawdown_pct": 1.0}
+
+    class _Cmp:
+        def __init__(self, **k):
+            pass
+
+        def compare_channels(self, *a, **k):
+            return [row]
+
+    monkeypatch.setattr(c, "UserRepository", _Repo)
+    monkeypatch.setattr(c, "AnalystComparisonService", _Cmp)
+    msg = _Msg()
+    ctx = types.SimpleNamespace(args=["AN-1", f"market={P}", f"asset={P}"])
+    await _unwrap(c.compare_analyst_cmd)(types.SimpleNamespace(message=msg), ctx, db_session=None, db_user=None)
+    _assert_escaped(msg.sent)
+    text = "\n".join(msg.sent)
+    assert text.count(E) >= 5  # code, market, asset, channel_code, channel_title
+
+
+@pytest.mark.asyncio
+async def test_start_restricted_and_welcome_escape_first_name(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _UR:
+        def __init__(self, s):
+            pass
+
+        def find_or_create(self, **k):
+            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER)
+
+    async def no(*a, **k):
+        return False
+
+    async def yes(*a, **k):
+        return True
+
+    monkeypatch.setattr(c, "UserRepository", _UR)
+    user = types.SimpleNamespace(id=5, first_name=P, username="u")
+    for gate in (no, yes):
+        monkeypatch.setattr(c, "_check_channel_membership", gate)
+        msg = _Msg()
+        await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=user),
+                                   types.SimpleNamespace(args=[], user_data={}), db_session=None)
+        _assert_escaped(msg.sent)
+
+
+@pytest.mark.asyncio
+async def test_start_track_deeplink_escapes_service_labels(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _UR:
+        def __init__(self, s):
+            pass
+
+        def find_or_create(self, **k):
+            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER)
+
+    async def yes(*a, **k):
+        return True
+
+    class _TS:
+        async def create_trade_from_recommendation(self, *a, **k):
+            return {"success": True, "source_public_ref": P, "source_analyst_code": P, "channel_code": P,
+                    "status": P, "display_ref": P, "asset": P}
+
+    monkeypatch.setattr(c, "UserRepository", _UR)
+    monkeypatch.setattr(c, "_check_channel_membership", yes)
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: _TS())
+    msg = _Msg()
+    await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
+                               types.SimpleNamespace(args=["track_7"], user_data={}), db_session=None)
+    _assert_escaped(msg.sent)
+    assert "\n".join(msg.sent).count(E) >= 5
+
+
+@pytest.mark.asyncio
+async def test_start_track_deeplink_error_text_is_escaped(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _UR:
+        def __init__(self, s):
+            pass
+
+        def find_or_create(self, **k):
+            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER)
+
+    async def yes(*a, **k):
+        return True
+
+    class _TS:
+        async def create_trade_from_recommendation(self, *a, **k):
+            return {"success": False, "error": P}
+
+    monkeypatch.setattr(c, "UserRepository", _UR)
+    monkeypatch.setattr(c, "_check_channel_membership", yes)
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: _TS())
+    msg = _Msg()
+    await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
+                               types.SimpleNamespace(args=["track_7"], user_data={}), db_session=None)
+    _assert_escaped(msg.sent)

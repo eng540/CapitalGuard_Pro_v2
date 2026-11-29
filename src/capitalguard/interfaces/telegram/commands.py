@@ -109,6 +109,11 @@ async def _check_channel_membership(update: Update, context: ContextTypes.DEFAUL
         # Fail safe: If verified once before, assume yes to avoid UX block, else block.
         return context.user_data.get("is_verified_member", False)
 
+def _h(value) -> str:
+    """HTML-escape any interpolated text (analyst/Telegram-controlled) for parse_mode=HTML replies."""
+    return html.escape(str(value if value is not None else ""))
+
+
 # --- Commands ---
 
 @uow_transaction
@@ -132,7 +137,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
     if not is_subscribed:
         invite_link = settings.TELEGRAM_CHANNEL_INVITE_LINK or "https://t.me/YourChannel"
         msg = (
-            f"👋 Welcome, <b>{user.first_name}</b>!\n\n"
+            f"👋 Welcome, <b>{_h(user.first_name)}</b>!\n\n"
             "🔒 <b>Access Restricted</b>\n"
             "To use CapitalGuard, you must subscribe to our updates channel.\n"
         )
@@ -163,14 +168,14 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
                 status_label = result.get('status') or "WATCHLIST"
                 confirmation = (
                     "✅ <b>Tracking Started</b>\n"
-                    f"📡 <b>Source:</b> {source_label} · {channel_label}\n"
-                    f"🆔 <b>UserTrade:</b> <code>{result.get('display_ref') or result.get('public_ref')}</code>\n"
-                    f"🔗 <b>Recommendation:</b> <code>{source_ref}</code>\n"
-                    f"📌 <b>Asset:</b> #{result['asset']} · <b>Status:</b> {status_label}"
+                    f"📡 <b>Source:</b> {_h(source_label)} · {_h(channel_label)}\n"
+                    f"🆔 <b>UserTrade:</b> <code>{_h(result.get('display_ref') or result.get('public_ref'))}</code>\n"
+                    f"🔗 <b>Recommendation:</b> <code>{_h(source_ref)}</code>\n"
+                    f"📌 <b>Asset:</b> #{_h(result['asset'])} · <b>Status:</b> {_h(status_label)}"
                 )
                 await update.message.reply_html(confirmation, reply_markup=get_main_menu_keyboard(is_analyst))
             else:
-                await update.message.reply_html(f"⚠️ {result.get('error')}", reply_markup=get_main_menu_keyboard(is_analyst))
+                await update.message.reply_html(f"⚠️ {_h(result.get('error'))}", reply_markup=get_main_menu_keyboard(is_analyst))
         except Exception:
             await update.message.reply_html("❌ Invalid link.", reply_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         return
@@ -181,7 +186,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
     role_title = "Analyst 🎓" if is_analyst else "Trader 💼"
     welcome = (
         f"✅ <b>Access Granted</b>\n"
-        f"👤 Account: <b>{user.first_name}</b>\n"
+        f"👤 Account: <b>{_h(user.first_name)}</b>\n"
         f"🔰 Role: <b>{role_title}</b>\n\n"
         "Ready to manage your portfolio."
     )
@@ -322,7 +327,7 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         return
     lines = ["<b>📡 Linked Channels:</b>"]
     for ch in channels:
-        lines.append(f"• {ch.title} ({'Active' if ch.is_active else 'Inactive'})")
+        lines.append(f"• {_h(ch.title)} ({'Active' if ch.is_active else 'Inactive'})")
     await update.message.reply_html("\n".join(lines), reply_markup=get_main_menu_keyboard(True))
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
@@ -464,7 +469,7 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     for record in records:
         eligibility = "✅ مؤهل للمقارنة" if record["eligible_for_ranking"] else f"⚠️ عينة غير كافية ({record['sample_size']}/{record['minimum_sample_size']})"
         lines.extend([
-            f"<b>{record['public_name']}</b> · <code>{record['analyst_code']}</code>",
+            f"<b>{_h(record['public_name'])}</b> · <code>{_h(record['analyst_code'])}</code>",
             f"Sample: {record['sample_size']} | Win Rate: {record['win_rate_pct']:.2f}% | PnL: {record['total_pnl_pct']:.2f}%",
             f"Market: {html.escape(str(record.get('specialty_market') or 'غير محدد'))} | Style: {html.escape(str(record.get('strategy_style') or 'غير محدد'))}",
             f"Drawdown: {record['max_drawdown_pct']:.2f}% | Risk exposure: {record['risk_exposure_pct']:.2f}% | Active: {record['active_recommendations']}",
@@ -519,15 +524,15 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     lines = [
-        f"<b>📊 مقارنة قنوات {analyst.analyst_code}</b>",
-        f"<i>النطاق: days={filters.get('days', 'all')} · market={filters.get('market', 'all')} · asset={filters.get('asset', 'all')}</i>",
+        f"<b>📊 مقارنة قنوات {_h(analyst.analyst_code)}</b>",
+        f"<i>النطاق: days={_h(filters.get('days', 'all'))} · market={_h(filters.get('market', 'all'))} · asset={_h(filters.get('asset', 'all'))}</i>",
         "<i>المقارنة وصفية وليست توصية استثمارية؛ لا تُؤهل العينة الصغيرة للترتيب.</i>",
         "",
     ]
     for row in rows:
         eligibility = "✅ مؤهلة" if row["eligible_for_comparison"] else f"⚠️ غير كافية ({row['sample_size']}/{row['minimum_sample_size']})"
         lines.extend([
-            f"<b>{row['channel_code']}</b> · {row['channel_title'] or 'بدون عنوان'}",
+            f"<b>{_h(row['channel_code'])}</b> · {_h(row['channel_title'] or 'بدون عنوان')}",
             f"Sample: {row['sample_size']} | Win Rate: {row['win_rate_pct']:.2f}% | PnL: {row['total_pnl_pct']:.2f}%",
             f"Drawdown: {row['max_drawdown_pct']:.2f}% | {eligibility}",
             "",
