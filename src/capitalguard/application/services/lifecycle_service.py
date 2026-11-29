@@ -949,7 +949,12 @@ class LifecycleService:
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 
     async def process_user_trade_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
-         with session_scope() as s:
+        # Same contract as process_tp_hit_event / close guard: refuse a missing,
+        # non-finite or non-positive trigger price before any session is opened,
+        # so no event, close, PnL or notice is written for a bad stored target.
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError("Exit price invalid.")
+        with session_scope() as s:
             trade = s.query(UserTrade).options(selectinload(UserTrade.events)).filter(
                 UserTrade.id == item_id
             ).with_for_update().first()
