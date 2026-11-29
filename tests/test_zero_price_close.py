@@ -184,3 +184,115 @@ async def test_pg_partial_close_zero_price_refused_without_mutation():
     finally:
         session.close()
         eng.dispose()
+
+
+# ---- AUTO path: process_tp_hit_event with a bad stored target price ----
+import contextlib
+
+from capitalguard.application.services import lifecycle_service as ls_mod
+
+
+def _scope_for(session):
+    @contextlib.contextmanager
+    def scope():
+        try:
+            yield session
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+
+    return scope
+
+
+async def _auto_probe(session, tg_id, ref, monkeypatch, with_outbox, target_price):
+    user = UserRepository(session).find_or_create(telegram_id=tg_id, user_type=UserType.ANALYST, first_name="A")
+    rec = Recommendation(public_ref=ref, analyst_id=user.id, asset="BTCUSDT", side="LONG", entry=Decimal("100"),
+                         stop_loss=Decimal("95"), targets=[{"price": target_price, "close_percent": 50}, {"price": "120", "close_percent": 50}],
+                         status=RecommendationStatusEnum.ACTIVE, open_size_percent=Decimal("100"))
+    session.add(rec)
+    session.commit()
+    rec_id = rec.id
+    sent = []
+    outbox = SimpleNamespace(enqueue_operation=lambda *a, **k: sent.append(("outbox", a[3], k.get("payload")))) if with_outbox else None
+    life = LifecycleService(RecommendationRepository(), notifier=None, outbox_service=outbox) if outbox else \
+        LifecycleService(RecommendationRepository(), notifier=None)
+    life._sync_tracked_trades_from_recommendation = AsyncMock()
+    life._commit_and_dispatch = AsyncMock()
+    life._send_reply = AsyncMock(side_effect=lambda *a, **k: sent.append(("direct", a)))
+    monkeypatch.setattr(ls_mod, "session_scope", _scope_for(session))
+    err = None
+    try:
+        await life.process_tp_hit_event(rec_id, 1, Decimal(str(target_price)))
+    except Exception as e:  # noqa: BLE001
+        err = e
+    session.expire_all()
+    fresh = session.get(Recommendation, rec_id)
+    events = [e.event_type for e in session.query(RecommendationEvent).filter(RecommendationEvent.recommendation_id == rec_id)]
+    return err, str(fresh.open_size_percent), events, sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_outbox", [True, False])
+async def test_auto_tp_hit_with_bad_stored_target_price_is_fully_rolled_back(pg_session, monkeypatch, with_outbox):
+    err, size, events, sent = await _auto_probe(pg_session, 77200 + with_outbox, f"REC-7720{int(with_outbox)}/1", monkeypatch, with_outbox, "0")
+    print("PROBE", with_outbox, type(err).__name__, size, events, sent)
+    assert isinstance(err, ValueError)
+    assert Decimal(size) == Decimal("100")
+    assert "TP1_HIT" not in events
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_auto_tp_hit_with_valid_target_unchanged(pg_session, monkeypatch):
+    err, size, events, sent = await _auto_probe(pg_session, 77210, "REC-77210/1", monkeypatch, False, "110")
+    assert err is None
+    assert Decimal(size) == Decimal("50")
+    assert events.count("TP1_HIT") == 1 and events.count("PARTIAL") == 1
+
+
+@pytest.fixture
+def pg_session():
+    from tests.test_pg_migrations_roundtrip import _parse, _is_local
+    name, host = _parse(_PGURL)
+    if not (_PGURL.startswith("postgresql") and name.startswith("cg_test") and _is_local(host)):
+        pytest.skip("needs local cg_test* PostgreSQL")
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    import capitalguard.infrastructure.db.models  # noqa: F401
+    from capitalguard.infrastructure.db.models.base import Base
+    eng = create_engine(_PGURL)
+    with eng.connect() as c:
+        actual = str(c.execute(text("select system_identifier from pg_control_system()")).scalar())
+    if actual != os.environ.get("CG_TEST_PG_CLUSTER_ID", ""):
+        eng.dispose()
+        pytest.skip("cluster id mismatch")
+    Base.metadata.create_all(eng)
+    with eng.begin() as c:
+        c.execute(text("TRUNCATE users, scoped_identity_counters CASCADE"))
+    session = sessionmaker(bind=eng, expire_on_commit=False)()
+    yield session
+    session.close()
+    eng.dispose()
+
+
+def test_partial_close_none_price_is_exact_valueerror_before_mutation():
+    rec = _rec()
+    service = LifecycleService(_FakeRepo(rec), SimpleNamespace())
+    session = _FakeSession()
+    with pytest.raises(ValueError) as ei:
+        asyncio.run(service.partial_close_async(1, None, Decimal("50"), None, session, triggered_by="MANUAL"))
+    assert ei.value.args == ("Exit price invalid.",)
+    assert rec.open_size_percent == Decimal("100") and session.added == []
+
+
+@pytest.mark.asyncio
+async def test_alert_tp_hit_bad_trigger_price_raises_before_session_scope(monkeypatch):
+    """Trigger prices are refused before any session is opened, so nothing can commit."""
+    opened = []
+    monkeypatch.setattr(ls_mod, "session_scope", lambda: opened.append(1) or (_ for _ in ()).throw(AssertionError("opened")))
+    life = LifecycleService(_FakeRepo(_rec()), SimpleNamespace())
+    for bad in (Decimal("0"), Decimal("-5"), Decimal("NaN"), None):
+        with pytest.raises(ValueError, match="Exit price invalid."):
+            await life.process_tp_hit_event(1, 1, bad)
+    assert opened == []

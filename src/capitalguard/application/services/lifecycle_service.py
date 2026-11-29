@@ -719,6 +719,10 @@ class LifecycleService:
     # --- Event Processors (System) ---
 
     async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
+        # Refuse an unusable trigger price before any write: notify_reply commits the TP event and queues
+        # the notice, so a later refusal in partial_close_async would leave a recorded hit with no close.
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError("Exit price invalid.")
         with session_scope() as s:
             rec_orm = self.repo.get_for_update(s, item_id)
             if not rec_orm or rec_orm.status != RecommendationStatusEnum.ACTIVE: 
