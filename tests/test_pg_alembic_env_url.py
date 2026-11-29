@@ -32,9 +32,11 @@ def _run(monkeypatch, url_obj):
     command.current(_cfg())  # connects through env.py's online path; raises on a bad/garbled URL
 
 
-def test_env_accepts_percent_encoded_password(monkeypatch):
-    # trust-auth disposable cluster ignores the password; the point is that '%' survives env.py -> engine
-    u = make_url(URL.replace("psycopg2", "psycopg")).set(password="p%40ss%25w0rd")
+def test_env_accepts_percent_in_url_keeping_real_credentials(monkeypatch):
+    # Keep the fixture's real credentials (works under trust and scram) and add a percent-encoded query value;
+    # the rendered URL then contains "%25"/"%20", the shape that broke ini interpolation.
+    u = make_url(URL.replace("psycopg2", "psycopg")).update_query_dict({"application_name": "cg env%test"})
+    assert "%25" in u.render_as_string(hide_password=False)
     _run(monkeypatch, u)
 
 
@@ -47,8 +49,7 @@ def test_env_accepts_percent_encoded_socket_path(monkeypatch):
     _run(monkeypatch, u)
 
 
-def test_env_plain_url_without_percent_unchanged(monkeypatch):
-    s = URL.replace("psycopg2", "psycopg")
-    assert "%" not in s
-    monkeypatch.setenv("DATABASE_URL", s)
+def test_env_configured_url_as_given(monkeypatch):
+    # the fixture URL exactly as configured (may itself hold a percent-encoded password); must connect unchanged
+    monkeypatch.setenv("DATABASE_URL", URL.replace("psycopg2", "psycopg"))
     command.current(_cfg())
