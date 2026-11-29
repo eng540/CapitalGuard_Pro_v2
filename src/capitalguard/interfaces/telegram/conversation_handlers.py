@@ -9,6 +9,7 @@
 
 import html
 import logging
+import re
 import uuid
 import time
 import asyncio
@@ -53,6 +54,34 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 def _h(value) -> str:
     """Escape a value for Telegram HTML parse mode."""
     return html.escape(str(value), quote=True)
+
+_SAFE_USER_ERRORS = frozenset({
+    "Percentage must be between 0 and 100.",
+    "Recommendation not found.",
+    "Invalid price format. Send a number or 'market'.",
+    "Invalid price format. Send a valid number.",
+    "Invalid price format.",
+    "Invalid targets format.",
+    "Trade not found or access denied.",
+    "Validation passed but no value was stored.",
+})
+_SAFE_USER_ERROR_PATTERNS = (
+    re.compile(r"Could not fetch market price for [A-Za-z0-9_.\-]{1,30}\."),
+)
+_GENERIC_USER_ERROR = "The operation failed. Please try again."
+
+
+def _safe_user_error(exc) -> str:
+    """User-visible text for an exception: static allowlist only, else a fixed line.
+
+    Escaping is applied by the caller; class or ValueError alone is not an allowlist.
+    """
+    if type(exc) is ValueError and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        msg = exc.args[0]
+        if msg in _SAFE_USER_ERRORS or any(p.fullmatch(msg) for p in _SAFE_USER_ERROR_PATTERNS):
+            return msg
+    return _GENERIC_USER_ERROR
+
 
 log = logging.getLogger(__name__)
 loge = logging.getLogger("capitalguard.errors")
@@ -163,10 +192,10 @@ async def safe_edit_message(query: CallbackQuery, text=None, reply_markup=None, 
     except BadRequest as e:
         if "message is not modified" in str(e).lower():
             return True
-        log.warning(f"Handled BadRequest in safe_edit_message: {e}")
+        log.warning("Handled BadRequest in safe_edit_message (%s)", type(e).__name__)
         return False
     except Exception as e:
-        log.error(f"Error in safe_edit_message: {e}", exc_info=True)
+        log.error("Error in safe_edit_message (%s)", type(e).__name__)
         return False
 
 async def _preload_asset_prices(price_service: PriceService, assets: List[str]):
@@ -180,7 +209,7 @@ async def _preload_asset_prices(price_service: PriceService, assets: List[str]):
         await asyncio.gather(*tasks, return_exceptions=True)
         log.debug("[Pre-fetch]: Cache warming complete.")
     except Exception as e:
-        log.warning(f"[Pre-fetch]: Price pre-fetch task failed: {e}", exc_info=False)
+        log.warning("[Pre-fetch]: Price pre-fetch task failed (%s)", type(e).__name__)
 
 # ==============================================================================
 # 4. CREATION HANDLERS WITH UX ENHANCEMENTS (COMPLETE)
@@ -208,7 +237,7 @@ async def newrec_entrypoint(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         if recent_assets:
             asyncio.create_task(_preload_asset_prices(price_service, recent_assets))
     except Exception as e:
-        log.warning(f"Failed to launch price pre-fetch task: {e}", exc_info=False)
+        log.warning("Failed to launch price pre-fetch task (%s)", type(e).__name__)
 
     previous_chat_id, previous_message_id = previous_menu
     if previous_chat_id and previous_message_id:
@@ -790,7 +819,7 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             cancel_button = InlineKeyboardButton("❌ Cancel Input", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", item_id))
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=message_id,
-                text=f"⚠️ <b>Invalid Input:</b> {_h(e)}\n\nPlease try again or cancel.",
+                text=f"⚠️ <b>Invalid Input:</b> {_h(_safe_user_error(e))}\n\nPlease try again or cancel.",
                 reply_markup=InlineKeyboardMarkup([[cancel_button]]),
                 parse_mode=ParseMode.HTML
             )
@@ -905,7 +934,7 @@ async def partial_close_percent_received(update: Update, context: ContextTypes.D
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", rec_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ <b>Invalid Percentage:</b> {_h(e)}\n\n<b>💰 Send Percentage to close (e.g., 30):</b>",
+            text=f"⚠️ <b>Invalid Percentage:</b> {_h(_safe_user_error(e))}\n\n<b>💰 Send Percentage to close (e.g., 30):</b>",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )
@@ -958,11 +987,11 @@ async def partial_close_price_received(update: Update, context: ContextTypes.DEF
         )
 
     except (ValueError, Exception) as e:
-        loge.error(f"Error in custom partial close execution for rec #{rec_id}: {e}", exc_info=True)
+        loge.error("Error in custom partial close execution (%s)", type(e).__name__)
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", rec_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ <b>Error:</b> {_h(e)}\n\n<b>✍️ Send the custom Exit Price:</b>\n(or send '<b>market</b>' to use live price)",
+            text=f"⚠️ <b>Error:</b> {_h(_safe_user_error(e))}\n\n<b>✍️ Send the custom Exit Price:</b>\n(or send '<b>market</b>' to use live price)",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )
@@ -1070,11 +1099,11 @@ async def user_trade_close_price_received(update: Update, context: ContextTypes.
         )
 
     except (ValueError, Exception) as e:
-        loge.error(f"Error in user trade close execution for trade #{trade_id}: {e}", exc_info=True)
+        loge.error("Error in user trade close execution (%s)", type(e).__name__)
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", trade_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ <b>Error:</b> {_h(e)}\n\n<b>✍️ Send the final Exit Price:</b>",
+            text=f"⚠️ <b>Error:</b> {_h(_safe_user_error(e))}\n\n<b>✍️ Send the final Exit Price:</b>",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )

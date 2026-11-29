@@ -360,3 +360,91 @@ async def test_wizard_type_card_escapes_asset_and_forged_order_type(monkeypatch)
     t = captured[-1]
     assert "&lt;i&gt;y" in t.lower() and "&lt;i&gt;z" in t.lower() and "<i>" not in t.lower()
 
+
+
+# ---- management exception echo (conversation_handlers) ----
+from decimal import Decimal
+
+
+class _Bot:
+    def __init__(self):
+        self.edits = []
+
+    async def edit_message_text(self, **k):
+        self.edits.append(k)
+
+
+def _mgmt_update(text):
+    async def delete():
+        return None
+
+    return types.SimpleNamespace(message=types.SimpleNamespace(text=text, delete=delete),
+                                 effective_user=types.SimpleNamespace(id=1))
+
+
+def _mgmt_ctx(extra):
+    d = {ch.ORIGINAL_MESSAGE_CHAT_ID_KEY: 1, ch.ORIGINAL_MESSAGE_MESSAGE_ID_KEY: 2}
+    d.update(extra)
+    return types.SimpleNamespace(user_data=d, bot=_Bot())
+
+
+_U = types.SimpleNamespace(id=1, telegram_user_id=1)
+SECRET_EXC = "SECRET-<b>db</b>&"
+
+
+@pytest.mark.asyncio
+async def test_partial_close_price_exception_card_and_log_are_generic(monkeypatch, caplog):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+
+    async def boom(*a, **k):
+        raise RuntimeError(SECRET_EXC)
+
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(partial_close_async=boom))
+    ctx = _mgmt_ctx({ch.PARTIAL_CLOSE_REC_ID_KEY: 5, ch.PARTIAL_CLOSE_PERCENT_KEY: Decimal("10")})
+    with caplog.at_level(logging.DEBUG):
+        await _unwrap(ch.partial_close_price_received)(_mgmt_update("100"), ctx, None, _U)
+    t = ctx.bot.edits[-1]["text"]
+    assert "SECRET" not in t and ch._GENERIC_USER_ERROR in t and "SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_user_trade_close_exception_card_and_log_are_generic(monkeypatch, caplog):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+
+    async def boom(*a, **k):
+        raise RuntimeError(SECRET_EXC)
+
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(close_user_trade_async=boom))
+    ctx = _mgmt_ctx({ch.USER_TRADE_CLOSE_ID_KEY: 5})
+    with caplog.at_level(logging.DEBUG):
+        await _unwrap(ch.user_trade_close_price_received)(_mgmt_update("100"), ctx, None, _U)
+    t = ctx.bot.edits[-1]["text"]
+    assert "SECRET" not in t and ch._GENERIC_USER_ERROR in t and "SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_hostile_valueerror_from_service_is_not_shown(monkeypatch):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+
+    async def boom(*a, **k):
+        raise ValueError(SECRET_EXC)
+
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(close_user_trade_async=boom))
+    ctx = _mgmt_ctx({ch.USER_TRADE_CLOSE_ID_KEY: 5})
+    await _unwrap(ch.user_trade_close_price_received)(_mgmt_update("100"), ctx, None, _U)
+    assert "SECRET" not in ctx.bot.edits[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_partial_percent_static_validation_line_still_shown(monkeypatch):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+    ctx = _mgmt_ctx({ch.PARTIAL_CLOSE_REC_ID_KEY: 5})
+    await _unwrap(ch.partial_close_percent_received)(_mgmt_update("500"), ctx, None, _U)
+    assert "Percentage must be between 0 and 100." in ctx.bot.edits[-1]["text"]
+
+
+def test_safe_user_error_allowlist_semantics():
+    assert ch._safe_user_error(ValueError("Recommendation not found.")) == "Recommendation not found."
+    assert ch._safe_user_error(ValueError("Could not fetch market price for BTCUSDT.")) == "Could not fetch market price for BTCUSDT."
+    for bad in (ValueError("Could not fetch market price for <b>x</b>."), ValueError("a", "b"), RuntimeError("Recommendation not found."), KeyError("x")):
+        assert ch._safe_user_error(bad) == ch._GENERIC_USER_ERROR
