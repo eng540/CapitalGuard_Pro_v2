@@ -408,7 +408,9 @@ class PortfolioController:
             elif callback.action == ManagementAction.CLOSE_MARKET.value:
                 rec = lifecycle.repo.get(db_session, rec_id)
                 lp = await price_svc.get_cached_price(rec.asset, rec.market, True)
-                await lifecycle.close_recommendation_async(rec_id, str(db_user.telegram_user_id), Decimal(str(lp or 0)), db_session, "MANUAL")
+                if not lp or Decimal(str(lp)) <= 0:
+                    raise ValueError("Trusted market price is unavailable")
+                await lifecycle.close_recommendation_async(rec_id, str(db_user.telegram_user_id), Decimal(str(lp)), db_session, "MANUAL")
                 msg = "💰 Closed Market"
             if msg: await query.answer(msg, show_alert=True)
             await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
@@ -426,7 +428,9 @@ class PortfolioController:
         try:
             rec = lifecycle.repo.get(db_session, rec_id)
             lp = await price_svc.get_cached_price(rec.asset, rec.market, True)
-            await lifecycle.partial_close_async(rec_id, str(db_user.telegram_user_id), Decimal(pct), Decimal(str(lp or 0)), db_session, "MANUAL")
+            if not lp or Decimal(str(lp)) <= 0:
+                raise ValueError("Trusted market price is unavailable")
+            await lifecycle.partial_close_async(rec_id, str(db_user.telegram_user_id), Decimal(pct), Decimal(str(lp)), db_session, "MANUAL")
             await query.answer(f"✅ Closed {pct}%")
             await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
         except Exception as e:

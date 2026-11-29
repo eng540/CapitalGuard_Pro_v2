@@ -461,6 +461,10 @@ class LifecycleService:
         if rec.status != RecommendationStatusEnum.ACTIVE: 
             raise ValueError(f"Cannot close. Status is {rec.status.value}")
 
+        # Same guard as close_recommendation_async: an unusable price is refused before any mutation.
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError("Exit price invalid.")
+
         if user_id:
              user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
              if not user or rec.analyst_id != user.id: 
