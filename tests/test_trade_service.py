@@ -553,7 +553,8 @@ async def test_breakeven_stale_trigger_vs_rebuilt_trigger_tick_outcome(trade_ser
     assert stale["stop_loss"] == Decimal("95") and rebuilt["stop_loss"] == Decimal("100")
     # A dip to 99 hits the new breakeven stop, not the old one. Only the rebuilt trigger sees it.
     assert await _tick_outcome(stale, 99, 101) == []
-    assert await _tick_outcome(rebuilt, 99, 101) == [("sl_hit", trade.id, Decimal("100"))]
+    # Fill guard: the candle closes at 99 below the 100 stop, so the LONG fill is min(stop, observed)=99.
+    assert await _tick_outcome(rebuilt, 99, 101) == [("sl_hit", trade.id, Decimal("99"))]
 
 
 async def test_pending_entry_stale_trigger_vs_rebuilt_trigger_tick_outcome(trade_service_real_db: TradeService, db_session):

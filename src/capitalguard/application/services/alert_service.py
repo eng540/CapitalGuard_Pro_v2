@@ -527,7 +527,7 @@ class AlertService:
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
                     try:
-                        acts = await self._evaluate_core_triggers(trig, high_price, low_price)
+                        acts = await self._evaluate_core_triggers(trig, high_price, low_price, close_price)
                         if acts:
                             core_actions.extend(acts)
                     except Exception as _e:
@@ -912,11 +912,34 @@ class AlertService:
             if cond == "ENTRY":        return high_price >= target_price
         return False
 
+    @staticmethod
+    def _paper_stop_fill(side: Optional[str], stop: Any, observed: Optional[Decimal]) -> Any:
+        """Prospective paper stop fill: never better than the stop.
+        LONG sells: min(stop, observed). SHORT buys: max(stop, observed).
+        No observed price (None/non-finite) -> the stop level, as before.
+        Only called after the SL condition is met; TP and entry are unchanged."""
+        try:
+            stop_d = Decimal(str(stop))
+            if observed is None:
+                return stop
+            obs = Decimal(str(observed))
+            if not obs.is_finite() or obs <= 0:
+                return stop
+        except (InvalidOperation, ValueError, TypeError):
+            return stop
+        s = (side or "").upper()
+        if s == "LONG":
+            return min(stop_d, obs)
+        if s == "SHORT":
+            return max(stop_d, obs)
+        return stop
+
     async def _evaluate_core_triggers(
         self,
         trigger: Dict[str, Any],
         high_price: Decimal,
         low_price: Decimal,
+        close_price: Optional[Decimal] = None,
     ) -> List[BaseAction]:
         actions: List[BaseAction] = []
         item_id         = trigger.get("id")
@@ -943,7 +966,7 @@ class AlertService:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            actions.append(CloseAction(rec_id=item_id, price=sl_price, reason="SL_HIT"))
+                            actions.append(CloseAction(rec_id=item_id, price=self._paper_stop_fill(side, sl_price, close_price), reason="SL_HIT"))
                             return actions
 
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):
@@ -974,7 +997,7 @@ class AlertService:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            await self.lifecycle_service.process_user_trade_sl_hit_event(item_id, sl_price)
+                            await self.lifecycle_service.process_user_trade_sl_hit_event(item_id, self._paper_stop_fill(side, sl_price, close_price))
                             return actions
 
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):
