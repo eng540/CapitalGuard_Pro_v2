@@ -445,8 +445,8 @@ async def telegram_webhook(
             data = await request.json()
             update = Update.de_json(data, ptb_app.bot)
             await ptb_app.process_update(update)
-        except Exception:
-            log.exception("Error processing Telegram update in webhook.")
+        except Exception as _e:
+            log.error("Error processing Telegram update in webhook. (%s)", type(_e).__name__)
     return {"status": "ok"}
 
 @app.get("/")
