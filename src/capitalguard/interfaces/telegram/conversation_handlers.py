@@ -88,6 +88,7 @@ _SAFE_PRICES_ERRORS = frozenset({
     "SHORT targets must be < Entry.",
     "Side must be LONG or SHORT.",
     "Entry and SL cannot be equal.",
+    "Targets close percentages must total at most 100.",
 })
 _SAFE_PRICES_PATTERN = re.compile(r"Target \d{1,3} price invalid \(must be > 0\)\.")
 _GENERIC_PRICES_ERROR = "مدخلات الأسعار غير صالحة."

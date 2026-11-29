@@ -125,6 +125,7 @@ _SAFE_VALIDATION_MESSAGES = frozenset({
     'SHORT entry must remain below stop loss and above all targets',
     'SHORT targets must be < Entry.',
     'Targets must be a non-empty list.',
+    'Targets close percentages must total at most 100.',
     'Trusted market price is unavailable',
     'User not found.',
     'UserTrade entry and stop loss must be positive',

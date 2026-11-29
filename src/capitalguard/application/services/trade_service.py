@@ -37,7 +37,7 @@ from capitalguard.domain.entities import (
     RecommendationStatus as RecommendationStatusEntity,
     OrderType, ExitStrategy, UserType as UserTypeEntity
 )
-from capitalguard.domain.value_objects import Symbol, Side, Price, Targets
+from capitalguard.domain.value_objects import Symbol, Side, Price, Targets, close_percent_total_is_valid
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -195,6 +195,7 @@ class TradeService:
             if not price.is_finite() or price <= 0: raise ValueError(f"Target {i+1} price invalid.")
             target_prices.append(price)
         if not target_prices: raise ValueError("No valid target prices found.")
+        if not close_percent_total_is_valid(targets): raise ValueError("Targets close percentages must total at most 100.")
         if side_upper == "LONG" and stop_loss >= entry: raise ValueError("LONG SL must be < Entry.")
         if side_upper == "SHORT" and stop_loss <= entry: raise ValueError("SHORT SL must be > Entry.")
         if side_upper == "LONG" and any(p <= entry for p in target_prices): raise ValueError("LONG targets must be > Entry.")

@@ -33,6 +33,7 @@ from capitalguard.infrastructure.db.repository import (
     RecommendationRepository, ChannelRepository, UserRepository
 )
 from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.domain.value_objects import close_percent_total_is_valid
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
     UserType as UserTypeEntity
@@ -159,6 +160,8 @@ class CreationService:
             if price <= 0: 
                 raise RecommendationValidationError(f"Target {i+1} price invalid (must be > 0).")
             target_prices.append(price)
+        if not close_percent_total_is_valid(targets):
+            raise RecommendationValidationError("Targets close percentages must total at most 100.")
 
         # 2. التحقق من المنطق المالي (Long vs Short)
         if side_upper == "LONG":
