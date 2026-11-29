@@ -153,7 +153,7 @@ _T = lambda *p: [{"price": D(x), "close_percent": 100} for x in p]
     ("SHORT", D("10"), D("9"), _T("8")),              # SHORT SL <= entry
     ("SHORT", D("10"), D("11"), _T("11")),            # SHORT targets >= entry
     ("SIDEWAYS", D("10"), D("9"), _T("12")),          # bad side
-    ("LONG", D("10"), D("10"), _T("12")),             # entry == SL
+    ("LONG", D("10"), D("10"), _T("12")),             # entry == SL (hits LONG SL rule first; L175 branch is unreachable)
 ])
 def test_each_data_validator_branch_raises_domain_class(args):
     with pytest.raises(RecommendationValidationError):
