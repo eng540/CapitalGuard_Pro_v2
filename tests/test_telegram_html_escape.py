@@ -303,3 +303,27 @@ async def test_events_cmd_unexpected_error_logs_type_only(monkeypatch):
     assert records
     text = "\n".join(r.getMessage() + repr(r.args) + str(r.exc_info) for r in records)
     assert SECRET not in text and "RuntimeError" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_events_cmd_exact_budget_boundary(monkeypatch, extra):
+    """Freeze the 4000 budget and marker reservation: a line landing exactly on the budget is kept (output
+    is exactly 4000 units with the marker), one unit more is omitted."""
+    title_len = _u16("<b>📜 Recommendation #1 Events</b>")
+    marker_len = _u16("\n… (truncated)")
+    budget = 4000 - marker_len
+
+    def line_len(n):
+        return _u16(f"• <b>{'A' * n}</b> · SYSTEM · t")
+
+    n = 1
+    while title_len + 1 + line_len(n) < budget + extra:
+        n += 1
+    assert title_len + 1 + line_len(n) == budget + extra
+    ev = [{"type": "A" * n, "timestamp": "t", "data": {}}, {"type": "B", "timestamp": "t", "data": {}}]
+    out = (await _run_events(monkeypatch, ev))[0]
+    if extra == 0:
+        assert _u16(out) == 4000 and "A" * n in out and "B</b>" not in out and out.endswith("(truncated)")
+    else:
+        assert "A" * n not in out and "B</b>" in out and _u16(out) < 4000
