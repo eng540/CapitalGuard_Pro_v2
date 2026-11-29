@@ -33,6 +33,7 @@ import logging
 import json
 import os
 from typing import Any, Callable, Dict, Optional, TypeVar
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 try:
     import redis.asyncio as redis
@@ -110,10 +111,7 @@ class AdvancedCacheSystem:
         try:
             client = redis.from_url(url, decode_responses=False)
             self._redis_clients[loop_id] = client
-            log.info(
-                "core_cache: Redis client created for loop %s (url=%s...)",
-                loop_id, url[:30],
-            )
+            log.info("core_cache: Redis client created for loop %s", loop_id)
             return client
         except Exception as e:
             log.warning("core_cache: Redis client creation failed: %s", e)
@@ -169,8 +167,8 @@ class AdvancedCacheSystem:
         if r:
             try:
                 await r.delete(key)
-            except Exception:
-                pass
+            except Exception as _exc:
+                _log_swallowed(log, "core_engine:172", _exc, level=logging.WARNING)
 
 
 # ─────────────────────────────────────────────────────────────────

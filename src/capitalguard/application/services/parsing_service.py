@@ -27,6 +27,7 @@ from sqlalchemy import select, and_
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.db.models import ParsingTemplate, ParsingAttempt
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 # domain.value_objects may define Price/Target types; we keep Decimal usage here
 # from capitalguard.domain.value_objects import Price, Target, Targets
 
@@ -146,7 +147,8 @@ class ParsingService:
                         continue
                     if not marker_present or pct is None:
                         missing_indexes.append(len(parsed_targets) - 1)
-            except Exception:
+            except Exception as _exc:
+                _log_swallowed(log, "parsing_service:149", _exc, level=logging.DEBUG)
                 continue
 
         if not parsed_targets:

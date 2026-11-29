@@ -36,6 +36,7 @@ from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
 from capitalguard.infrastructure.market.symbol_catalog import SymbolCatalog
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/webapp", tags=["WebApp"])
@@ -1558,7 +1559,7 @@ async def get_signal_details(rec_id: int, request: Request):
             for e in rec.events:
                  if "TP" in e.event_type and "HIT" in e.event_type:
                      try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                     except: pass
+                     except BaseException as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
             
             for i, t in enumerate(rec.targets.values, 1):
                 t_price = _to_decimal(t.price.value)

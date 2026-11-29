@@ -46,6 +46,7 @@ from capitalguard.application.services.creation_service import CreationService
 from capitalguard.infrastructure.db.repository import ChannelRepository
 from capitalguard.domain.entities import UserTradeStatus
 from capitalguard.infrastructure.db.models import UserType as UserTypeEntity
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 loge = logging.getLogger("capitalguard.errors")
@@ -129,7 +130,7 @@ async def handle_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE, tim
         if update.callback_query:
             try:
                 await update.callback_query.answer("انتهت مدة الجلسة", show_alert=True)
-            except Exception: pass
+            except Exception as _exc: _log_swallowed(log, "conversation_handlers:132", _exc, level=logging.DEBUG)
             await safe_edit_message(update.callback_query, text=message)
         elif update.message:
             await update.message.reply_text(message)
@@ -869,7 +870,7 @@ async def partial_close_percent_received(update: Update, context: ContextTypes.D
     user_input = update.message.text.strip() if update.message.text else ""
 
     try: await update.message.delete()
-    except Exception: pass
+    except Exception as _exc: _log_swallowed(log, "conversation_handlers:872", _exc, level=logging.DEBUG)
     if not (rec_id and chat_id and message_id):
         clean_management_state(context)
         return ConversationHandler.END
@@ -914,7 +915,7 @@ async def partial_close_price_received(update: Update, context: ContextTypes.DEF
     user_input = update.message.text.strip() if update.message.text else ""
 
     try: await update.message.delete()
-    except Exception: pass
+    except Exception as _exc: _log_swallowed(log, "conversation_handlers:917", _exc, level=logging.DEBUG)
     if not (rec_id and percent_val and chat_id and message_id):
         clean_management_state(context)
         return ConversationHandler.END
@@ -968,13 +969,13 @@ async def cancel_management_conversation(update: Update, context: ContextTypes.D
 
     if update.callback_query:
         try: await update.callback_query.answer("Cancelled")
-        except Exception: pass
+        except Exception as _exc: _log_swallowed(log, "conversation_handlers:971", _exc, level=logging.DEBUG)
 
     if chat_id and message_id:
         try:
             await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text="❌ Operation cancelled.", reply_markup=None)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _log_swallowed(log, "conversation_handlers:976", _exc, level=logging.DEBUG)
     elif update.message:
         await update.message.reply_text("❌ Operation cancelled.", reply_markup=ReplyKeyboardRemove())
     
@@ -1030,7 +1031,7 @@ async def user_trade_close_price_received(update: Update, context: ContextTypes.
     user_input = update.message.text.strip() if update.message.text else ""
 
     try: await update.message.delete()
-    except Exception: pass
+    except Exception as _exc: _log_swallowed(log, "conversation_handlers:1033", _exc, level=logging.DEBUG)
     if not (trade_id and chat_id and message_id):
         clean_management_state(context)
         return ConversationHandler.END

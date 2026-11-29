@@ -49,6 +49,7 @@ from capitalguard.application.services.performance_service import PerformanceSer
 from capitalguard.application.services.lifecycle_service import LifecycleService
 # ✅ CENTRAL PARSERS INTEGRATION
 from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
@@ -93,7 +94,7 @@ class PortfolioController:
             if cached_view:
                 await PortfolioViews.render_hub(update, **cached_view)
                 return
-        except: pass
+        except BaseException as _exc: _log_swallowed(log, "management_handlers:96", _exc, level=logging.WARNING)
         perf = get_service(context, "performance_service", PerformanceService)
         trade = get_service(context, "trade_service", TradeService)
         try:
@@ -183,7 +184,7 @@ class PortfolioController:
             price_svc = get_service(context, "price_service", PriceService)
             lp = await price_svc.get_cached_price(pos.asset.value, pos.market, force_refresh=True)
             if lp: pos.live_price = lp
-        except: pass
+        except BaseException as _exc: _log_swallowed(log, "management_handlers:186", _exc, level=logging.WARNING)
         text = await build_trade_card_text(pos, context.bot.username)
         status = getattr(pos, "unified_status", "CLOSED")
         is_trade = getattr(pos, "is_user_trade", False)
@@ -290,7 +291,7 @@ class PortfolioController:
                 txt = await build_trade_card_text(ent, context.bot.username)
                 kb = analyst_control_panel_keyboard(ent)
                 await context.bot.edit_message_text(chat_id=state['chat_id'], message_id=state['message_id'], text=txt, reply_markup=kb, parse_mode=ParseMode.HTML)
-            except: pass
+            except BaseException as _exc: _log_swallowed(log, "management_handlers:293", _exc, level=logging.WARNING)
         except Exception as e:
             await update.message.reply_text(f"❌ Error: {e}")
 

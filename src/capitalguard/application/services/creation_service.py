@@ -37,6 +37,7 @@ from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
     UserType as UserTypeEntity
 )
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 # Type-only imports
 if TYPE_CHECKING:
     from .alert_service import AlertService
@@ -101,8 +102,8 @@ async def _publish_symbol_event(asset: str, market: str, action: str = "ADD") ->
         })
         await client.publish("cg:symbol_update", message)
         await client.aclose()
-    except Exception:
-        pass  # fire-and-forget — الـ Safety Sweep يُعوِّض أي فشل
+    except Exception as _exc:
+        _log_swallowed(logger, "creation_service:104", _exc, level=logging.WARNING)
 
 
 class CreationService:
@@ -251,7 +252,7 @@ class CreationService:
                 user = UserRepository(session).find_by_id(user_id)
                 if user: 
                     await self._call_notifier_maybe_async(self.notifier.send_private_text, chat_id=user.telegram_user_id, text=text)
-        except: pass
+        except BaseException as _exc: _log_swallowed(logger, "creation_service:254", _exc, level=logging.WARNING)
 
     async def preview_recommendation_async(self, user_id: str, db_session: Session, **kwargs) -> Dict[str, Any]:
         """Read-only Core preview contract for an analyst recommendation."""
@@ -464,7 +465,7 @@ class CreationService:
                     msg += "\n📤 تسليم القنوات تتم معالجته عبر Publication Outbox؛ حالة QUEUED ليست تأكيداً بالتسليم."
                     
                     await self._notify_user_trade_update(user_id=user_db_id, text=msg)
-                except: pass
+                except BaseException as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)
 
         except Exception as e:
             logger.error(f"[BG Rec {rec_id}]: UNHANDLED CRASH: {e}", exc_info=True)

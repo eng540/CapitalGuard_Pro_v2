@@ -15,3 +15,5 @@ httpx==0.27.2
 # مكتبة الذكاء الاصطناعي (مثال باستخدام OpenAI، يمكن تبديلها)
 openai==1.35.13
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/requirements.txt ---
+# عدّاد الأخطاء المبتلعة (F-10 / B2)
+prometheus-client==0.20.0

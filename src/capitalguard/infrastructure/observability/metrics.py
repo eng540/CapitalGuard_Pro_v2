@@ -27,3 +27,10 @@ OUTBOX_QUEUE_SIZE = Gauge(
     "cg_publication_outbox_queue_size",
     "Publication outbox records currently waiting for processing",
 )
+
+
+SWALLOWED_EXCEPTIONS_TOTAL = Counter(
+    "cg_swallowed_exceptions_total",
+    "Exceptions caught at sites that previously swallowed them silently (F-10)",
+    ["module", "site"],
+)

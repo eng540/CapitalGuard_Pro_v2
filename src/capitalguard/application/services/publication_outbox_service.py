@@ -20,6 +20,7 @@ from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_DELIVERIES_TOTAL,
     OUTBOX_QUEUE_SIZE,
 )
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 logger = logging.getLogger(__name__)
 
@@ -302,8 +303,8 @@ class PublicationOutboxService:
                 logger.exception("Publication outbox worker iteration failed")
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval_seconds)
-            except asyncio.TimeoutError:
-                pass
+            except asyncio.TimeoutError as _exc:
+                _log_swallowed(logger, "publication_outbox_service:305", _exc, level=logging.DEBUG)
 
     async def start(self, interval_seconds: float = 15.0) -> None:
         if self._worker_task is None or self._worker_task.done():

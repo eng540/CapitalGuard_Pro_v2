@@ -39,6 +39,7 @@ from capitalguard.domain.entities import (
 )
 from capitalguard.domain.value_objects import Symbol, Side, Price, Targets
 from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 # Type-only imports
 if False:
@@ -288,8 +289,8 @@ class TradeService:
                     user_id=user_db_id,
                     text=f"❌ **Publishing Failed!**\nSignal #{rec_id} failed during background processing. Please check admin logs."
                 )
-            except Exception:
-                pass
+            except Exception as _exc:
+                _log_swallowed(logger, "trade_service:291", _exc, level=logging.WARNING)
 
     # --- Read Utilities (FIXED for Postgres) ---
     def get_recent_assets_for_user(self, db_session: Session, user_telegram_id: str, limit: int = 5) -> List[str]:
