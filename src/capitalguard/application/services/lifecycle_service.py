@@ -157,7 +157,7 @@ class LifecycleService:
                 if entity: 
                     await self.notify_card_update(entity, session)
         except Exception as e:
-            logger.error(f"Commit dispatch failed: {e}", exc_info=True)
+            logger.error("Commit dispatch failed (%s)", type(e).__name__)
             session.rollback()
             # ✅ CRITICAL FIX: Re-raise to notify caller of failure
             raise
@@ -256,7 +256,7 @@ class LifecycleService:
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, self.notifier.post_notification_reply, ch, msg, text)
         except Exception as e:
-            logger.error(f"Failed to send reply to channel {ch}, message {msg}: {e}")
+            logger.error("Failed to send reply to channel %s, message %s (%s)", ch, msg, type(e).__name__)
 
     async def _notify_user_trade_update(self, user_id: int, text: str, session: Optional[Session] = None):
         try:
@@ -268,7 +268,7 @@ class LifecycleService:
                 user = UserRepository(owned_session).find_by_id(user_id)
                 await self._send_private_to_user(user, text)
         except Exception as e:
-            logger.error(f"Failed to notify user {user_id}: {e}", exc_info=True)
+            logger.error("Failed to notify user %s (%s)", user_id, type(e).__name__)
 
     async def _send_private_to_user(self, user: Optional[User], text: str):
         if not user:
