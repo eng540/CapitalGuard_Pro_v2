@@ -31,6 +31,7 @@ from capitalguard.application.services.historical_reputation_service import Hist
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
+from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct
@@ -40,6 +41,19 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/webapp", tags=["WebApp"])
+
+def _safe_validation_message(exc: BaseException) -> str:
+    """Only this service's own static validation texts reach the client.
+
+    A bare ValueError/KeyError/RuntimeError may carry upstream text and is not
+    an allowlist; it becomes a static message and a typed log.
+    """
+    if isinstance(exc, RecommendationValidationError):
+        return str(exc)
+    log.warning("Web validation error mapped to static (%s)", type(exc).__name__)
+    return "Invalid recommendation request"
+
+
 TRADER_RECOMMENDATION_SCHEMA_VERSION = "2026-08-21.2"
 ANALYST_ASSET_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")
 
@@ -518,7 +532,7 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
     except HTTPException:
         raise
     except (KeyError, ValueError, RuntimeError) as exc:
-        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
+        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
     except Exception as _e:
         log.error("Analyst recommendation preview failed (%s)", type(_e).__name__)
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to preview recommendation"}}
@@ -562,7 +576,7 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
-        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
+        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
     except Exception as _e:
         log.error("Analyst recommendation confirmation failed (%s)", type(_e).__name__)
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to confirm recommendation"}}
@@ -572,7 +586,7 @@ def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
     """Convert either Web create payload into the one canonical command payload."""
     targets = parse_targets_list(payload.targets_raw.split())
     if not targets:
-        raise ValueError("At least one valid target is required")
+        raise RecommendationValidationError("At least one valid target is required")
     return {
         "asset": payload.asset,
         "side": payload.side,
@@ -635,7 +649,7 @@ async def create_trade_webapp(
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
-        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
+        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
     except Exception as _e:
         log.error("Deprecated Web recommendation create adapter failed (%s)", type(_e).__name__)
         return {

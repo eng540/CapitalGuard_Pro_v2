@@ -49,6 +49,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+class RecommendationValidationError(ValueError):
+    """Static, user-safe validation text raised only by this service's own checks.
+
+    Constructors pass static strings or bounded ints (target index). The Web
+    boundary passes only this class (and WebCommandError) through to callers.
+    """
+
+
+
 # --- Helper Functions ---
 
 def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
@@ -73,11 +82,11 @@ def _validate_market_and_side(market: Any, side: Any) -> Tuple[str, str]:
     normalized_market = str(market or "Futures").strip().upper()
     normalized_side = str(side or "").strip().upper()
     if normalized_market not in {"SPOT", "FUTURES"}:
-        raise ValueError("Market must be Spot or Futures.")
+        raise RecommendationValidationError("Market must be Spot or Futures.")
     if normalized_side not in {"LONG", "SHORT"}:
-        raise ValueError("Side must be Long or Short.")
+        raise RecommendationValidationError("Side must be Long or Short.")
     if normalized_market == "SPOT" and normalized_side != "LONG":
-        raise ValueError("Spot recommendations support Long only.")
+        raise RecommendationValidationError("Spot recommendations support Long only.")
     return ("Spot" if normalized_market == "SPOT" else "Futures", normalized_side)
 
 # --- Service Class ---
@@ -139,31 +148,31 @@ class CreationService:
         
         # 1. التحقق من وجود الأرقام وصحتها
         if not all(v is not None and isinstance(v, Decimal) and v.is_finite() and v > 0 for v in [entry, stop_loss]):
-            raise ValueError("Entry and SL must be positive finite Decimals.")
+            raise RecommendationValidationError("Entry and SL must be positive finite Decimals.")
         
         if not targets: 
-            raise ValueError("Targets must be a non-empty list.")
+            raise RecommendationValidationError("Targets must be a non-empty list.")
         
         target_prices = []
         for i, t in enumerate(targets):
             price = _to_decimal(t.get('price'))
             if price <= 0: 
-                raise ValueError(f"Target {i+1} price invalid (must be > 0).")
+                raise RecommendationValidationError(f"Target {i+1} price invalid (must be > 0).")
             target_prices.append(price)
 
         # 2. التحقق من المنطق المالي (Long vs Short)
         if side_upper == "LONG":
-            if stop_loss >= entry: raise ValueError("LONG SL must be < Entry.")
-            if any(p <= entry for p in target_prices): raise ValueError("LONG targets must be > Entry.")
+            if stop_loss >= entry: raise RecommendationValidationError("LONG SL must be < Entry.")
+            if any(p <= entry for p in target_prices): raise RecommendationValidationError("LONG targets must be > Entry.")
         elif side_upper == "SHORT":
-            if stop_loss <= entry: raise ValueError("SHORT SL must be > Entry.")
-            if any(p >= entry for p in target_prices): raise ValueError("SHORT targets must be < Entry.")
+            if stop_loss <= entry: raise RecommendationValidationError("SHORT SL must be > Entry.")
+            if any(p >= entry for p in target_prices): raise RecommendationValidationError("SHORT targets must be < Entry.")
         else:
-            raise ValueError("Side must be LONG or SHORT.")
+            raise RecommendationValidationError("Side must be LONG or SHORT.")
         
         risk = abs(entry - stop_loss)
         if risk.is_zero():
-            raise ValueError("Entry and SL cannot be equal.")
+            raise RecommendationValidationError("Entry and SL cannot be equal.")
 
     def validate_recommendation_data(self, side: str, entry: Decimal, stop_loss: Decimal, targets: List[Dict[str, Any]]) -> None:
         """Public Core validation contract for analyst preview and confirmation."""
@@ -258,7 +267,7 @@ class CreationService:
         """Read-only Core preview contract for an analyst recommendation."""
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user or user.user_type != UserTypeEntity.ANALYST:
-            raise ValueError("Only analysts can preview recommendations.")
+            raise RecommendationValidationError("Only analysts can preview recommendations.")
 
         entry = _to_decimal(kwargs["entry"])
         stop_loss = _to_decimal(kwargs["stop_loss"])
@@ -287,7 +296,7 @@ class CreationService:
             if not selected_channels or channel.telegram_channel_id in selected_channels
         ]
         if selected_channels and len(eligible_channels) != len(selected_channels):
-            raise ValueError("One or more selected channels are not active for this analyst.")
+            raise RecommendationValidationError("One or more selected channels are not active for this analyst.")
 
         return {
             "schema_version": 1,
@@ -311,7 +320,7 @@ class CreationService:
         """
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user or user.user_type != UserTypeEntity.ANALYST:
-            raise ValueError("Only analysts can create recommendations.")
+            raise RecommendationValidationError("Only analysts can create recommendations.")
         
         # تحضير البيانات
         entry = _to_decimal(kwargs['entry'])
@@ -327,7 +336,7 @@ class CreationService:
                 for channel in ChannelRepository(db_session).list_by_analyst(user.id, only_active=True)
             }
             if not target_channel_ids.issubset(active_channel_ids):
-                raise ValueError("One or more selected channels are not active for this analyst.")
+                raise RecommendationValidationError("One or more selected channels are not active for this analyst.")
         
         # منطق تحديد الحالة الأولية (Status Logic)
         if order_type == OrderTypeEnum.MARKET:
