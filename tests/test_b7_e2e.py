@@ -15,6 +15,9 @@ class _Life:
     async def close_recommendation_async(self, **kw):
         self.calls.append(("close_recommendation", kw["rec_id"], kw["user_id"], kw.get("exit_price")))
 
+    async def process_user_trade_sl_hit_event(self, item_id, price):
+        self.calls.append(("user_trade_sl_hit", item_id, price))
+
     async def update_sl_for_user_async(self, **kw):
         self.calls.append(("update_sl_recommendation", kw["rec_id"], kw["user_id"], kw["new_sl"]))
 
@@ -90,3 +93,17 @@ def test_user_trade_on_other_asset_does_not_corrupt_recommendation_engine_state(
     assert [c for c in life.calls if c[0] == "update_sl_recommendation" and c[1] == 5 and c[2] == "111"] == [
         ("update_sl_recommendation", 5, "111", Decimal("114.00"))
     ], life.calls
+
+
+def test_recommendation_protection_still_works_through_worker():
+    rec = dict(REC, profit_stop_active=True, profit_stop_mode="TRAILING",
+               profit_stop_trailing_value=Decimal("5"))
+    calls, _ = _run([rec])
+    assert calls == [("update_sl_recommendation", 5, "111", Decimal("114.00"))]
+
+
+def test_user_trade_core_event_path_is_unchanged():
+    """Follower trades keep their own core SL/TP event path (not the strategy engine)."""
+    trade = dict(TRADE, stop_loss=Decimal("119"))  # low 118 <= SL 119 -> SL hit for LONG
+    calls, _ = _run([trade])
+    assert calls == [("user_trade_sl_hit", 5, Decimal("119"))]
