@@ -245,6 +245,17 @@ class HistoricalSemanticMaterializationService:
         grouped: dict[str, list[HistoricalFinancialCandidate]] = {}
         for item in candidates:
             grouped.setdefault(item.field_type, []).append(item)
+        asset_source_issue = None
+        if image_payload is not None:
+            image_rows = [r for rows in grouped.values() for r in rows if (r.provenance_json or {}).get("modality") == "IMAGE"]
+            image_has_asset = any(r.field_type == "ASSET" for r in image_rows)
+            # The image claims a signal when it carried any financial field or an asset string (even an unusable one).
+            image_claims_signal = any(r.field_type != "ASSET" for r in image_rows) or bool(str(image_payload.get("asset") or "").strip())
+            if image_claims_signal and not image_has_asset:
+                # A caption/header word must not stand in for the asset of an image-derived signal.
+                # A decorative/non-signal photo (no financial fields, no asset) leaves a complete text signal untouched.
+                grouped["ASSET"] = []
+                asset_source_issue = "IMAGE_ASSET_MISSING_OR_INVALID"
         canonical: dict[str, Any] = {}
         evidence: dict[str, list[dict[str, Any]]] = {}
         conflicts: list[str] = []
@@ -323,6 +334,7 @@ class HistoricalSemanticMaterializationService:
             "missing_fields": missing,
             "conflicting_fields": conflicts,
             "market_resolution": market_resolution,
+            **({"asset_source_issue": asset_source_issue} if asset_source_issue else {}),
         }
 
     def materialize_revision(
