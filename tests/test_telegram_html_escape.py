@@ -264,6 +264,18 @@ async def test_events_cmd_entities_and_oversize_first_line_stay_whole_and_non_em
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("huge", ["A" * 9000, "\u4e2d" * 5000, "\U0001F600" * 3000, "&" * 3000, "<" * 3000])
+async def test_events_cmd_single_huge_event_is_omitted_whole_never_oversize(monkeypatch, huge):
+    ev = [{"type": huge, "timestamp": "t", "data": {}}, {"type": "SMALL", "timestamp": "t", "data": {}}]
+    out = (await _run_events(monkeypatch, ev))[0]
+    assert _u16(out) <= 4000
+    assert out.startswith("<b>") and "SMALL" in out and out.endswith("(truncated)")
+    assert huge[:20] not in out and "<<" not in out
+    import re
+    assert not re.search(r"&(?!amp;|lt;|gt;|quot;|#)", out)
+
+
+@pytest.mark.asyncio
 async def test_events_cmd_unexpected_error_logs_type_only(monkeypatch):
     import logging
 

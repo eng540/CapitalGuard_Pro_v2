@@ -430,14 +430,16 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         # never code points; leave room for the truncation marker.
         marker = "\n… (truncated)"
         budget = 4000 - _utf16_len(marker)
+        # lines[0] is the static title. An event that does not fit (even one huge event) is omitted whole;
+        # later shorter events may still fit. Any omission is announced by the marker.
         out = lines[0]
-        shown = 0
+        omitted = False
         for line in lines[1:]:
             if _utf16_len(out) + 1 + _utf16_len(line) > budget:
-                break
+                omitted = True
+                continue
             out += "\n" + line
-            shown += 1
-        if shown < len(lines) - 1:
+        if omitted:
             out += marker
         await update.message.reply_html(out)
     except ValueError as exc:
