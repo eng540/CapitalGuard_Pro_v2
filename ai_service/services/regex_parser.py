@@ -17,6 +17,7 @@ getcontext().prec = 18
 
 # Import shared SSoT utilities
 from services.parsing_utils import parse_decimal_token, normalize_targets, _financial_consistency_check
+from services.observability import log_swallowed as _log_swallowed
 
 # ✅ THE FIX (v4.0.1): Use __name__ for the logger
 log = logging.getLogger(__name__)
@@ -144,7 +145,8 @@ def _extract_targets_from_string(targets_raw: str, source_text: str="") -> List[
                 price = _to_decimal(tok)
             if price:
                 results.append({"price": price, "close_percent": pct})
-        except Exception:
+        except Exception as _exc:
+            _log_swallowed(log, "regex_parser:147", _exc, level=logging.DEBUG)
             continue
 
     # apply last-target-100% rule if all close_percent == 0
@@ -210,8 +212,8 @@ def _score_candidate(cand: Dict[str, Any], base_confidence: int) -> int:
             score += 10
         if isinstance(cand.get("stop_loss"), Decimal):
             score += 10
-    except Exception:
-        pass
+    except Exception as _exc:
+        _log_swallowed(log, "regex_parser:213", _exc, level=logging.DEBUG)
     # targets quality
     t = cand.get("targets") or []
     if isinstance(t, list) and t:
@@ -225,8 +227,8 @@ def _score_candidate(cand: Dict[str, Any], base_confidence: int) -> int:
                 # small sanity check
                 if entry == sl:
                     score -= 20
-        except Exception:
-            pass
+        except Exception as _exc:
+            _log_swallowed(log, "regex_parser:228", _exc, level=logging.DEBUG)
     return max(0, min(score, 100))
 
 def _auto_repair_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:

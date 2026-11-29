@@ -57,6 +57,7 @@ from capitalguard.application.strategy.engine import (
     AlertAction,
 )
 from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 if False:
     from .lifecycle_service import LifecycleService
@@ -140,6 +141,38 @@ class AlertService:
         self._bg_thread: Optional[threading.Thread] = None
         self._bg_loop: Optional[asyncio.AbstractEventLoop] = None
         self.streamer: Optional[PriceStreamer] = None
+        self._last_tick_at: Optional[float] = None  # time.monotonic() of last routed tick
+
+    # ── Health surface (B3 / F-11) ────────────────────────────────────────
+    def is_running(self) -> bool:
+        """True while the background monitoring thread is alive."""
+        return self._bg_thread is not None and self._bg_thread.is_alive()
+
+    def _on_critical_task_done(self, task: "asyncio.Task") -> None:
+        """B3b: stop the bg loop when a critical task dies unexpectedly.
+
+        Runs inside the bg loop as a task done-callback. Cancellation is
+        normal shutdown; an exception means monitoring is silently dead, so
+        stop the loop: the thread exits and is_running()//ready go red.
+        """
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error(
+                "AlertService: critical task %s died (%s).",
+                task.get_name(),
+                type(exc).__name__,
+            )
+            loop = self._bg_loop
+            if loop is not None and loop.is_running():
+                loop.stop()
+
+    def last_tick_age_seconds(self) -> Optional[float]:
+        """Seconds since the last routed price tick; None if no tick yet."""
+        if self._last_tick_at is None:
+            return None
+        return time.monotonic() - self._last_tick_at
 
     # ─────────────────────────────────────────────────────────────────────────
     # Background runner
@@ -178,6 +211,9 @@ class AlertService:
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
                 self._routing_task   = loop.create_task(self._route_ticks())
                 self._index_sync_task = loop.create_task(self._run_index_sync())
+                # B3b: a dead router means no tick ever reaches a worker.
+                # Make it fail-visible instead of leaving /ready green.
+                self._routing_task.add_done_callback(self._on_critical_task_done)
 
                 # ── PriceStreamer start ────────────────────────────────────
                 try:
@@ -186,7 +222,15 @@ class AlertService:
                 except TypeError:
                     self.streamer.start()
                 except Exception as e:
-                    log.error("AlertService: PriceStreamer start failed: %s", e)
+                    # B3b: monitoring is dead without the streamer. Crash the
+                    # runner so is_running() and /ready report the failure.
+                    # Type-only metadata: exception messages can carry secrets
+                    # (connection URLs); never log str(e) or a traceback here.
+                    log.error(
+                        "AlertService: PriceStreamer start failed (%s).",
+                        type(e).__name__,
+                    )
+                    raise
 
                 # ── نقل triggers مُحمَّلة مسبقاً ──────────────────────────
                 if self.active_triggers:
@@ -206,14 +250,19 @@ class AlertService:
                 )
                 loop.run_forever()
 
-            except Exception:
-                log.exception("AlertService background runner crashed.")
+            except Exception as e:
+                # Type-only metadata: the exception text/traceback may carry
+                # secrets; the crash is still fully visible via thread death.
+                log.error(
+                    "AlertService background runner stopped (%s).",
+                    type(e).__name__,
+                )
             finally:
                 try:
                     if self._bg_loop and self._bg_loop.is_running():
                         self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:215", _exc, level=logging.DEBUG)
 
         self._bg_thread = threading.Thread(
             target=_bg_runner, name="alertservice-bg", daemon=True
@@ -235,6 +284,7 @@ class AlertService:
         while True:
             try:
                 payload = await self.price_queue.get()
+                self._last_tick_at = time.monotonic()
 
                 # ── استخراج الرمز ──────────────────────────────────────
                 if isinstance(payload, dict):
@@ -263,8 +313,8 @@ class AlertService:
                         await core_cache.set(
                             f"price:SPOT:{symbol}", float(close_raw), ttl=60
                         )
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:266", _exc, level=logging.WARNING)
 
                 # ── تحقق من وجود triggers لهذا الرمز ─────────────────
                 async with self._triggers_lock:
@@ -283,8 +333,8 @@ class AlertService:
             except asyncio.CancelledError:
                 log.info("AlertService: Tick Router cancelled.")
                 break
-            except Exception:
-                log.exception("AlertService: Router unexpected error.")
+            except Exception as _e:
+                log.error("AlertService: Router unexpected error. (%s)", type(_e).__name__)
 
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
         """
@@ -382,16 +432,16 @@ class AlertService:
                         batch = await self.strategy_engine.evaluate_batch(rec_triggers, tick)
                         if batch:
                             strategy_actions.extend(batch)
-                    except Exception:
-                        log.exception("evaluate_batch failed key=%s", key)
+                    except Exception as _e:
+                        log.error("evaluate_batch failed key=%s (%s)", key, type(_e).__name__)
 
                 for trig in other_triggers:
                     try:
                         acts = await self.strategy_engine.evaluate(trig, tick)
                         if acts:
                             strategy_actions.extend(acts)
-                    except Exception:
-                        log.exception("evaluate failed id=%s", trig.get("id"))
+                    except Exception as _e:
+                        log.error("evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
 
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
@@ -399,8 +449,8 @@ class AlertService:
                         acts = await self._evaluate_core_triggers(trig, high_price, low_price)
                         if acts:
                             core_actions.extend(acts)
-                    except Exception:
-                        log.exception("core_evaluate failed id=%s", trig.get("id"))
+                    except Exception as _e:
+                        log.error("core_evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
 
                 all_actions = strategy_actions + core_actions
 
@@ -423,12 +473,12 @@ class AlertService:
                             reason=getattr(close_action, "reason", "CLOSE"),
                             rebuild_alerts=False,
                         )
-                    except Exception:
-                        log.exception("close_recommendation_async failed rec=%s", close_action.rec_id)
+                    except Exception as _e:
+                        log.error("close_recommendation_async failed rec=%s (%s)", close_action.rec_id, type(_e).__name__)
                     try:
                         self.strategy_engine.clear_state(close_action.rec_id)
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _log_swallowed(log, "alert_service:430", _exc, level=logging.WARNING)
                     queue.task_done()
                     continue
 
@@ -451,18 +501,18 @@ class AlertService:
                                         message=getattr(act, "message", ""),
                                         metadata=getattr(act, "metadata", None),
                                     )
-                                except Exception:
-                                    pass
-                    except Exception:
-                        log.exception("Action %s failed rec=%s", type(act), getattr(act, "rec_id", None))
+                                except Exception as _exc:
+                                    _log_swallowed(log, "alert_service:454", _exc, level=logging.WARNING)
+                    except Exception as _e:
+                        log.error("Action %s failed rec=%s (%s)", type(act), getattr(act, "rec_id", None), type(_e).__name__)
 
                 queue.task_done()
 
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
                 break
-            except Exception:
-                log.exception("AlertService: unexpected error in worker for %s", key)
+            except Exception as _e:
+                log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
 
     async def _cleanup_worker(self, key: str) -> None:
         """يُزيل worker رمز ليس له triggers نشطة."""
@@ -568,8 +618,8 @@ class AlertService:
                     "break_even_buffer": getattr(getattr(trade, "source_recommendation", None), "break_even_buffer", "0"),
                     "original_published_at": trade.original_published_at,
                 }
-        except Exception:
-            log.exception("Failed to build trigger data from ORM.")
+        except Exception as _e:
+            log.error("Failed to build trigger data from ORM. (%s)", type(_e).__name__)
         return None
 
     async def add_trigger_data(self, item_data: Dict[str, Any]) -> None:
@@ -590,8 +640,8 @@ class AlertService:
             else:
                 with self._sync_lock:
                     self._add_trigger_unsafe(key, item_data, item_id, item_type)
-        except Exception:
-            log.exception("add_trigger_data failed for %s", item_id)
+        except Exception as _e:
+            log.error("add_trigger_data failed for %s (%s)", item_id, type(_e).__name__)
 
     def _add_trigger_unsafe(self, key, item_data, item_id, item_type):
         lst = self.active_triggers.setdefault(key, [])
@@ -610,8 +660,8 @@ class AlertService:
                     self._remove_trigger_unsafe(item_type, item_id)
             if item_type == "recommendation":
                 self.strategy_engine.clear_state(item_id)
-        except Exception:
-            log.exception("remove_single_trigger failed for %s:%s", item_type, item_id)
+        except Exception as _e:
+            log.error("remove_single_trigger failed for %s:%s (%s)", item_type, item_id, type(_e).__name__)
 
     def _remove_trigger_unsafe(self, item_type, item_id):
         for key in list(self.active_triggers.keys()):
@@ -637,8 +687,8 @@ class AlertService:
         def _report_failure(done_future):
             try:
                 done_future.result()
-            except Exception:
-                log.exception("Scheduled AlertService operation failed: %s", operation)
+            except Exception as _e:
+                log.error("Scheduled AlertService operation failed: %s (%s)", operation, type(_e).__name__)
 
         future.add_done_callback(_report_failure)
         return True
@@ -660,8 +710,8 @@ class AlertService:
         try:
             with session_scope() as session:
                 items = self.repo.list_all_active_triggers_data(session)
-        except Exception:
-            log.exception("Failed reading triggers from DB.")
+        except Exception as _e:
+            log.error("Failed reading triggers from DB. (%s)", type(_e).__name__)
             return
 
         new_index: Dict[str, List[Dict[str, Any]]] = {}
@@ -674,8 +724,8 @@ class AlertService:
                     continue
                 key = f"{asset.upper()}:{d.get('market', 'Futures')}"
                 new_index.setdefault(key, []).append(d)
-            except Exception:
-                log.exception("Failed to process trigger item: %s", d.get("id"))
+            except Exception as _e:
+                log.error("Failed to process trigger item: %s (%s)", d.get("id"), type(_e).__name__)
 
         if self._triggers_lock is not None:
             async with self._triggers_lock:
@@ -704,8 +754,8 @@ class AlertService:
             await asyncio.sleep(interval_seconds)
             try:
                 await self.build_triggers_index()
-            except Exception:
-                log.exception("Index sync iteration failed.")
+            except Exception as _e:
+                log.error("Index sync iteration failed. (%s)", type(_e).__name__)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Core evaluation helpers (بدون تغيير)
@@ -803,8 +853,8 @@ class AlertService:
                         if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
                             await self.lifecycle_service.process_user_trade_tp_hit_event(item_id, i, tp_price)
 
-        except Exception:
-            log.exception("Error evaluating trigger for %s id=%s", item_type, item_id)
+        except Exception as _e:
+            log.error("Error evaluating trigger for %s id=%s (%s)", item_type, item_id, type(_e).__name__)
 
         return actions
 
@@ -837,7 +887,7 @@ class AlertService:
                 self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
             if self._bg_thread:
                 self._bg_thread.join(timeout=5.0)
-        except Exception:
-            log.exception("Error stopping AlertService.")
+        except Exception as _e:
+            log.error("Error stopping AlertService. (%s)", type(_e).__name__)
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

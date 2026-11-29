@@ -64,6 +64,8 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "telegram": False,
             "services": False,
             "background_tasks": [],
+            "alert_service_thread": False,
+            "alert_last_tick_age_seconds": None,
         },
     }
 

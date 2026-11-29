@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import requests
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 BASE = "https://api.binance.com/api/v3"
 SPOT_KLINES = f"{BASE}/klines"
@@ -83,8 +84,8 @@ class BinanceClient:
         if retry_after:
             try:
                 return min(30.0, max(0.0, float(retry_after)))
-            except ValueError:
-                pass
+            except ValueError as _exc:
+                _log_swallowed(logger, "binance_client:86", _exc, level=logging.DEBUG)
         return min(30.0, (0.5 * (2**attempt)) + random.uniform(0.0, 0.25))
 
     def _fetch_vision_agg_trades(self, *, symbol: str, start: datetime, end: datetime, market: str) -> list[dict]:
@@ -116,7 +117,8 @@ class BinanceClient:
                             continue
                         try:
                             timestamp = datetime.fromtimestamp(int(row[5]) / 1000, tz=timezone.utc)
-                        except (ValueError, TypeError, OverflowError):
+                        except (ValueError, TypeError, OverflowError) as _exc:
+                            _log_swallowed(logger, "binance_client:119", _exc, level=logging.DEBUG)
                             continue
                         if timestamp < start:
                             continue
@@ -124,7 +126,8 @@ class BinanceClient:
                             break
                         try:
                             rows.append({"timestamp": timestamp, "price": self._positive_decimal(row[1]), "trade_id": int(row[0])})
-                        except (ValueError, TypeError, OverflowError):
+                        except (ValueError, TypeError, OverflowError) as _exc:
+                            _log_swallowed(logger, "binance_client:127", _exc, level=logging.DEBUG)
                             continue
                 finally:
                     stream.close()

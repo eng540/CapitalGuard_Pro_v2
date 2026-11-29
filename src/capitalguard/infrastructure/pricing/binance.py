@@ -21,6 +21,7 @@ import logging
 from typing import Optional, Dict, ClassVar
 
 import httpx
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
@@ -112,7 +113,8 @@ class BinancePricing:
                     price = item.get("price")
                     if sym and price is not None:
                         price_map[sym] = float(price)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError) as _exc:
+                    _log_swallowed(log, "binance:115", _exc, level=logging.DEBUG)
                     continue
             return price_map
         except httpx.TimeoutException:

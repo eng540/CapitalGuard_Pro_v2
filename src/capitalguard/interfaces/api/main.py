@@ -400,14 +400,28 @@ def liveness_check():
 
 @app.get("/ready", status_code=200, tags=["System"])
 def readiness_check():
-    """Dependency readiness with explicit degraded background-task reporting."""
+    """Dependency readiness with explicit degraded background-task reporting.
+
+    B3 / F-11: also fails when the AlertService monitoring thread has died -
+    it runs in a daemon thread inside this process, so a crash there used to
+    leave /ready green while price monitoring was silently down. /health is
+    intentionally unchanged (Railway healthcheck): a transient thread state
+    must not trigger a restart loop.
+    """
+    alert_service: AlertService | None = (
+        app.state.services.get("alert_service") if app.state.services else None
+    )
+    alert_thread_alive = bool(alert_service and alert_service.is_running())
+    tick_age = alert_service.last_tick_age_seconds() if alert_service else None
     checks = {
         "startup_complete": bool(app.state.ready),
         "telegram": bool(app.state.ptb_app),
         "services": bool(app.state.services),
         "background_tasks": sorted(app.state.degraded_tasks),
+        "alert_service_thread": alert_thread_alive,
+        "alert_last_tick_age_seconds": (round(tick_age, 1) if tick_age is not None else None),
     }
-    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks:
+    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}
 
@@ -431,8 +445,8 @@ async def telegram_webhook(
             data = await request.json()
             update = Update.de_json(data, ptb_app.bot)
             await ptb_app.process_update(update)
-        except Exception:
-            log.exception("Error processing Telegram update in webhook.")
+        except Exception as _e:
+            log.error("Error processing Telegram update in webhook. (%s)", type(_e).__name__)
     return {"status": "ok"}
 
 @app.get("/")

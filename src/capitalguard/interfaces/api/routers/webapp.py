@@ -36,6 +36,7 @@ from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
 from capitalguard.infrastructure.market.symbol_catalog import SymbolCatalog
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/webapp", tags=["WebApp"])
@@ -191,10 +192,10 @@ def validate_telegram_data(init_data: str, bot_token: str) -> dict:
         data_check_string = "\n".join(f"{k}={v[0]}" for k, v in sorted(parsed_data.items()))
         secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
         calc_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-        if calc_hash != hash_value: raise ValueError("Invalid hash")
+        if not hmac.compare_digest(calc_hash, hash_value): raise ValueError("Invalid hash")
         return json.loads(parsed_data['user'][0])
     except Exception as e:
-        log.warning(f"Auth Error: {e}")
+        log.warning("Auth Error (%s)", type(e).__name__)
         raise HTTPException(status_code=403, detail="Authentication Failed")
 
 
@@ -517,8 +518,8 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         raise
     except (KeyError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
-    except Exception:
-        log.exception("Analyst recommendation preview failed")
+    except Exception as _e:
+        log.error("Analyst recommendation preview failed (%s)", type(_e).__name__)
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to preview recommendation"}}
 
 
@@ -561,8 +562,8 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
-    except Exception:
-        log.exception("Analyst recommendation confirmation failed")
+    except Exception as _e:
+        log.error("Analyst recommendation confirmation failed (%s)", type(_e).__name__)
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to confirm recommendation"}}
 
 
@@ -634,8 +635,8 @@ async def create_trade_webapp(
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
-    except Exception:
-        log.exception("Deprecated Web recommendation create adapter failed")
+    except Exception as _e:
+        log.error("Deprecated Web recommendation create adapter failed (%s)", type(_e).__name__)
         return {
             "ok": False,
             "error": {
@@ -689,7 +690,7 @@ async def get_user_portfolio(initData: str, request: Request):
                 })
             return {"ok": True, "portfolio": {"items": out_items}}
     except Exception as e:
-        log.error(f"Portfolio Error: {e}")
+        log.error("Portfolio Error (%s)", type(e).__name__)
         return {"ok": False, "error": str(e)}
 
 
@@ -1357,7 +1358,7 @@ async def get_user_performance(initData: str, request: Request):
             report = service.get_trader_performance_report(session, user.id)
             return {"ok": "error" not in report, "report": report}
     except Exception as e:
-        log.error(f"Performance Error: {e}", exc_info=True)
+        log.error("Performance Error (%s)", type(e).__name__)
         return {"ok": False, "error": str(e)}
 
 
@@ -1376,7 +1377,7 @@ async def get_user_funnel(initData: str, request: Request):
             metrics = service.get_trader_funnel_metrics(session, user.id)
             return {"ok": "error" not in metrics, "metrics": metrics}
     except Exception as e:
-        log.error(f"Funnel Error: {e}", exc_info=True)
+        log.error("Funnel Error (%s)", type(e).__name__)
         return {"ok": False, "error": str(e)}
 
 
@@ -1558,7 +1559,7 @@ async def get_signal_details(rec_id: int, request: Request):
             for e in rec.events:
                  if "TP" in e.event_type and "HIT" in e.event_type:
                      try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                     except: pass
+                     except BaseException as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
             
             for i, t in enumerate(rec.targets.values, 1):
                 t_price = _to_decimal(t.price.value)
@@ -1600,7 +1601,7 @@ async def get_signal_details(rec_id: int, request: Request):
             return {"ok": True, "signal": signal_data}
 
     except Exception as e:
-        log.error(f"Signal Detail Error: {e}", exc_info=True)
+        log.error("Signal Detail Error (%s)", type(e).__name__)
         return {"ok": False, "error": str(e)}
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/routers/webapp.py ---

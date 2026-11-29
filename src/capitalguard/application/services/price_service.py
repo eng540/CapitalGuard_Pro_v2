@@ -49,6 +49,7 @@ from typing import Optional
 from capitalguard.infrastructure.cache import InMemoryCache
 from capitalguard.infrastructure.pricing.binance import BinancePricing
 from capitalguard.infrastructure.pricing.coingecko_client import CoinGeckoClient
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
@@ -129,8 +130,8 @@ class PriceService:
         try:
             cache_key = self._l0_key(symbol, market)
             price_cache.set(cache_key, price, ttl_seconds=60)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _log_swallowed(log, "price_service:132", _exc, level=logging.WARNING)
 
         # L1 — async، قد يفشل في بعض الـ loop contexts
         try:
@@ -142,8 +143,8 @@ class PriceService:
                 else f"price:FUTURES:{symbol}"
             )
             await core_cache.set(ws_key, price, ttl=60)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _log_swallowed(log, "price_service:145", _exc, level=logging.WARNING)
 
     # ─────────────────────────────────────────────────────────────
     # Public API
@@ -173,8 +174,8 @@ class PriceService:
                 cached = price_cache.get(self._l0_key(normalized, market))
                 if cached is not None:
                     return cached
-            except Exception:
-                pass
+            except Exception as _exc:
+                _log_swallowed(log, "price_service:176", _exc, level=logging.WARNING)
 
         # ── L1: WebSocket core_cache ───────────────────────────────
         if not force_refresh:
@@ -191,8 +192,8 @@ class PriceService:
                         ws_price,
                         ttl_seconds=60,
                     )
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _log_swallowed(log, "price_service:194", _exc, level=logging.WARNING)
                 return ws_price
 
         # ── L2: Binance REST ────────────────────────────────────────

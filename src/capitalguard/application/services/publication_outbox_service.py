@@ -4,6 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
@@ -20,6 +21,7 @@ from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_DELIVERIES_TOTAL,
     OUTBOX_QUEUE_SIZE,
 )
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 logger = logging.getLogger(__name__)
 
@@ -121,21 +123,60 @@ class PublicationOutboxService:
             if delivery.status == PublicationDeliveryStatus.SENT.value:
                 report["skipped"].append({"channel_id": delivery.telegram_channel_id, "reason": "Already sent"})
                 continue
-            result = await self._deliver_one(delivery.id, recommendation_entity)
+            result = await self._deliver_one(
+                delivery.id, recommendation_entity, allow_failed_retry=True
+            )
             report[result["bucket"]].append(result["item"])
         return report
 
-    async def _deliver_one(self, delivery_id: int, recommendation_entity: Any) -> Dict[str, Any]:
+    async def _deliver_one(
+        self,
+        delivery_id: int,
+        recommendation_entity: Any,
+        allow_failed_retry: bool = False,
+    ) -> Dict[str, Any]:
+        # allow_failed_retry preserves the pre-B5 behavior of the explicit publish path
+        # (publish_for_recommendation re-attempts a FAILED row). The background sweep never
+        # selects FAILED rows and never passes this flag.
         with session_scope() as session:
-            delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().first()
+            delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
             if not delivery:
                 return {"bucket": "failed", "item": {"delivery_id": delivery_id, "error": "Delivery not found"}}
             if delivery.status == PublicationDeliveryStatus.SENT.value:
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="SKIPPED").inc()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Already sent"}}
-            delivery.status = PublicationDeliveryStatus.PROCESSING.value
-            delivery.attempts = int(delivery.attempts or 0) + 1
+            # Atomic compare-and-set claim: only one worker can move the row from
+            # PENDING/RETRY to PROCESSING. A loser (rowcount != 1) must not send.
+            claimable = [
+                PublicationDeliveryStatus.PENDING.value,
+                PublicationDeliveryStatus.RETRY.value,
+            ]
+            if allow_failed_retry:
+                claimable.append(PublicationDeliveryStatus.FAILED.value)
+            claimed = session.query(PublicationDelivery).filter(
+                PublicationDelivery.id == delivery_id,
+                PublicationDelivery.status.in_(claimable),
+            ).update(
+                {
+                    PublicationDelivery.status: PublicationDeliveryStatus.PROCESSING.value,
+                    PublicationDelivery.attempts: func.coalesce(PublicationDelivery.attempts, 0) + 1,
+                },
+                synchronize_session=False,
+            )
             session.commit()
+            if claimed != 1:
+                session.expire_all()
+                current = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
+                current_status = current.status if current is not None else None
+                reason = {
+                    PublicationDeliveryStatus.SENT.value: "Already sent",
+                    PublicationDeliveryStatus.PROCESSING.value: "Already claimed (PROCESSING)",
+                    PublicationDeliveryStatus.FAILED.value: "Terminal FAILED, not retried",
+                }.get(current_status, f"Not claimable (status={current_status})")
+                OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="SKIPPED").inc()
+                return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": reason}}
+            session.expire_all()
+            delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
             recommendation_id = delivery.recommendation_id
             channel_id = delivery.telegram_channel_id
             operation = delivery.operation
@@ -271,6 +312,34 @@ class PublicationOutboxService:
                 "item": {"channel_id": channel_id, "attempt": attempt, "error": str(exc)},
             }
 
+    @staticmethod
+    def queue_snapshot(session: Session, processing_older_than_seconds: Optional[float] = None) -> Dict[str, Any]:
+        """Read-only queue visibility. No lease/threshold policy is implied.
+
+        counts_by_status: rows per status. processing_oldest_updated_at: oldest updated_at among
+        PROCESSING rows (updated_at is bumped on every claim/update, but it is a row-touch time,
+        not a lease). When processing_older_than_seconds is given by the caller, also returns how
+        many PROCESSING rows have not been touched for longer than that.
+        """
+        rows = session.query(PublicationDelivery.status, func.count(PublicationDelivery.id)).group_by(
+            PublicationDelivery.status
+        ).all()
+        processing = PublicationDeliveryStatus.PROCESSING.value
+        oldest = session.query(func.min(PublicationDelivery.updated_at)).filter(
+            PublicationDelivery.status == processing
+        ).scalar()
+        snapshot: Dict[str, Any] = {
+            "counts_by_status": {status: int(count) for status, count in rows},
+            "processing_oldest_updated_at": oldest,
+        }
+        if processing_older_than_seconds is not None:
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=float(processing_older_than_seconds))
+            snapshot["processing_older_than_count"] = session.query(func.count(PublicationDelivery.id)).filter(
+                PublicationDelivery.status == processing,
+                PublicationDelivery.updated_at < cutoff,
+            ).scalar() or 0
+        return snapshot
+
     async def process_due_once(self, limit: int = 25) -> int:
         with session_scope() as session:
             now = datetime.now(timezone.utc)
@@ -280,7 +349,7 @@ class PublicationOutboxService:
                     PublicationDeliveryStatus.RETRY.value,
                 ]),
                 PublicationDelivery.next_attempt_at <= now,
-            ).order_by(PublicationDelivery.next_attempt_at.asc()).limit(limit).all()
+            ).order_by(PublicationDelivery.next_attempt_at.asc()).limit(limit).with_for_update(skip_locked=True).all()
             work = [(delivery.id, delivery.recommendation_id) for delivery in deliveries]
             OUTBOX_QUEUE_SIZE.set(len(work))
         processed = 0
@@ -302,8 +371,8 @@ class PublicationOutboxService:
                 logger.exception("Publication outbox worker iteration failed")
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval_seconds)
-            except asyncio.TimeoutError:
-                pass
+            except asyncio.TimeoutError as _exc:
+                _log_swallowed(logger, "publication_outbox_service:305", _exc, level=logging.DEBUG)
 
     async def start(self, interval_seconds: float = 15.0) -> None:
         if self._worker_task is None or self._worker_task.done():

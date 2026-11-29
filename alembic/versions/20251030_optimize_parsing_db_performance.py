@@ -21,25 +21,28 @@ branch_labels = None
 depends_on = None
 
 
-def _execute_safe(conn, sql: str):
-    """Helper: execute SQL with SQL text object to avoid quoting surprises."""
+def _execute_safe(conn, sql: str) -> bool:
+    """Best-effort step that is safe inside Alembic's transactional DDL.
+
+    Each step runs in its own SAVEPOINT. On PostgreSQL a failed statement aborts the
+    whole transaction, so without the savepoint one failing optional step (for
+    example CREATE EXTENSION pg_trgm on a server without contrib) poisons every
+    later statement and the alembic_version update. Returns True on success.
+    """
     try:
-        conn.execute(text(sql))
-    except Exception:
-        # Best-effort: log via DB (alembic uses stdout), but do not raise to avoid blocking migrations in restrictive environments.
-        # Real deployments should review logs and run failing steps manually if needed.
-        print(f"[migration] best-effort step failed: {sql}")
+        with conn.begin_nested():
+            conn.execute(text(sql))
+        return True
+    except Exception as exc:
+        print(f"[migration] best-effort step failed ({type(exc).__name__}): {sql.strip()[:80]}")
+        return False
 
 
 def upgrade() -> None:
     conn = op.get_bind()
 
     # 1) Ensure pg_trgm extension exists for trigram GIN indexing (best-effort)
-    try:
-        _execute_safe(conn, "CREATE EXTENSION IF NOT EXISTS pg_trgm;")
-    except Exception:
-        # If extension cannot be created (insufficient privileges), continue — index creation will fail later if required.
-        pass
+    _execute_safe(conn, "CREATE EXTENSION IF NOT EXISTS pg_trgm;")
 
     # 2) Compound index: (user_id, raw_content, created_at DESC)
     #    Speeds _find_recent_same_content_attempt lookups used for idempotency.

@@ -22,11 +22,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.alter_column(
-        'alembic_version',
-        'version_num',
-        type_=sa.String(length=32),
-        existing_type=sa.String(length=64),
-        existing_nullable=False
-    )
+    # Intentional no-op. Shrinking version_num back to VARCHAR(32) fails on PostgreSQL because the
+    # row for this very revision ('20251101_extend_alembic_version_length', 37 chars) and every later
+    # revision id is longer than 32. A wider column is harmless to older revisions.
+    pass
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: migrations/20251101_extend_alembic_version_length.py ---

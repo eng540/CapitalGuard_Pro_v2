@@ -24,7 +24,8 @@ db_url = (os.getenv("DATABASE_URL") or "").strip()
 if db_url.startswith("postgres://"):
     db_url = db_url.replace("postgres://", "postgresql+psycopg://", 1)
 if db_url:
-    config.set_section_option(config.config_ini_section, "sqlalchemy.url", db_url)
+    # ConfigParser interpolation treats "%" specially; escape so percent-encoded passwords/socket paths survive unchanged.
+    config.set_section_option(config.config_ini_section, "sqlalchemy.url", db_url.replace("%", "%%"))
 
 def run_migrations_offline() -> None:
     url = config.get_main_option("sqlalchemy.url")

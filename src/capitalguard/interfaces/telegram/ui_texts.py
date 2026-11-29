@@ -22,6 +22,7 @@ from telegram.error import BadRequest
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
@@ -263,7 +264,7 @@ def _build_targets_block(rec: Recommendation) -> str:
             for e in rec.events:
                  if "TP" in str(getattr(e, 'event_type', '')) and "HIT" in str(getattr(e, 'event_type', '')):
                     try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                    except: pass
+                    except BaseException as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
         
         lines = ["🎯 <b>TARGETS</b>"]
         for i, t in enumerate(t_list, 1):
@@ -452,7 +453,7 @@ class PortfolioViews:
                 await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
             else:
                 await update.effective_message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
-        except BadRequest: pass
+        except BadRequest as _exc: _log_swallowed(log, "ui_texts:455", _exc, level=logging.WARNING)
         except Exception as e: log.warning(f"Portfolio hub error: {e}")
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

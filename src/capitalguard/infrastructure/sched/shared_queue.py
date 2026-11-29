@@ -6,6 +6,7 @@ Thread-safe queue for communication between PriceStreamer and AlertService.
 import asyncio
 import logging
 from typing import Any, Tuple, Optional
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
@@ -55,5 +56,5 @@ class ThreadSafeQueue:
         """Mark task as done."""
         try:
             self._queue.task_done()
-        except ValueError:
-            pass
+        except ValueError as _exc:
+            _log_swallowed(log, "shared_queue:58", _exc, level=logging.WARNING)
