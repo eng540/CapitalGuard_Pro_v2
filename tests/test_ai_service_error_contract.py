@@ -66,3 +66,36 @@ async def test_ai_observability_endpoints_are_public_and_non_provider_dependent(
     assert await ai_main.health_check() == {"status": "ok"}
     assert await ai_main.liveness_check() == {"status": "ok", "service": "ai-parsing"}
     assert await ai_main.readiness_check() == {"status": "ok", "router_enabled": True}
+
+
+@pytest.mark.asyncio
+async def test_text_result_that_fails_response_validation_carries_validation_error_code(monkeypatch):
+    from main import ParseRequest, parse_trade_text
+
+    class FakeManager:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def analyze(self):
+            # a success whose data cannot build the response model
+            return {"status": "success", "data": {"asset": "X"}, "parser_path_used": "llm"}
+
+    monkeypatch.setattr(ai_main, "ParsingManager", FakeManager)
+    reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert reply.status == "error" and reply.error_code == "validation_error"
+
+
+@pytest.mark.asyncio
+async def test_text_no_signal_error_has_no_error_code(monkeypatch):
+    from main import ParseRequest, parse_trade_text
+
+    class FakeManager:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def analyze(self):
+            return {"status": "error", "error": "no signal", "parser_path_used": "failed"}
+
+    monkeypatch.setattr(ai_main, "ParsingManager", FakeManager)
+    reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert reply.status == "error" and reply.error_code is None

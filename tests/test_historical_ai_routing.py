@@ -130,3 +130,42 @@ def test_asset_and_side_words_without_any_price_field_are_not_kept_as_partial():
     for ai in (None, Spy({"status": "failed"})):
         d = go(text, ai)
         assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
+
+
+def test_http_200_error_with_validation_error_code_is_a_provider_failure_but_plain_error_is_no_signal():
+    for code in ("validation_error", "provider_unavailable", "provider_rate_limited"):
+        d = go(NOISE, Spy({"status": "error", "error": "x", "error_code": code}))
+        assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False), code
+    d = go(NOISE, Spy({"status": "error", "error": "x", "parser_path_used": "failed"}))
+    assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
+
+
+def test_overall_deadline_bounds_a_slow_drip_call_and_is_a_provider_failure():
+    async def slow(text):
+        while True:  # keeps "making progress" forever, as a slow-drip body would
+            await asyncio.sleep(0.01)
+
+    async def main():
+        t0 = asyncio.get_event_loop().time()
+        d = await r.route_text(PARSER.parse(NOISE), NOISE, slow, deadline_seconds=0.1)
+        return d, asyncio.get_event_loop().time() - t0
+
+    d, elapsed = asyncio.run(main())
+    assert (d.outcome, d.stage, d.failure_class) == (r.PROVIDER_FAILURE, False, "AI_DEADLINE") and elapsed < 1.0
+
+
+def test_cancellation_is_not_swallowed_by_the_router():
+    started = asyncio.Event()
+
+    async def hang(text):
+        started.set()
+        await asyncio.sleep(60)
+
+    async def main():
+        task = asyncio.ensure_future(r.route_text(PARSER.parse(NOISE), NOISE, hang))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())

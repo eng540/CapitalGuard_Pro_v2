@@ -13,6 +13,7 @@ Provider text is never returned, logged or stored; only the failure class is.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Optional
@@ -24,6 +25,14 @@ AI_PARSED = "AI_PARSED"
 LOCAL_KEPT = "LOCAL_KEPT"
 NON_SIGNAL = "NON_SIGNAL"
 PROVIDER_FAILURE = "PROVIDER_FAILURE"
+
+
+# Overall wall-clock bound for one AI call (connect + send + read + any slow-drip body). httpx timeouts are per phase,
+# so this is the real total. Cancellation of the surrounding task is NOT swallowed.
+AI_TOTAL_DEADLINE_SECONDS = 25.0
+# The AI service answers HTTP 200 with status "error" both for "no signal" and, with this error_code, for an internal
+# validation failure. Only the second is a provider failure.
+AI_FAILURE_ERROR_CODES = frozenset({"validation_error", "provider_rate_limited", "provider_unavailable"})
 
 
 class AiProviderError(Exception):
@@ -78,6 +87,7 @@ async def route_text(
     text: str,
     ai_call: Optional[Callable[[str], Awaitable[dict]]],
     consistency: FinancialConsistencyService | None = None,
+    deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS,
 ) -> RoutingDecision:
     """`local` is a HistoricalParseResult. `ai_call(text)` returns the service JSON or raises AiProviderError."""
     if local.parse_status == "PARSED":
@@ -95,12 +105,16 @@ async def route_text(
     if ai_call is None:
         return fallback("AI_NOT_CONFIGURED", False)
     try:
-        reply = await ai_call(text)
+        reply = await asyncio.wait_for(ai_call(text), timeout=deadline_seconds)
     except AiProviderError as exc:
         return fallback(type(exc).__name__, True)
+    except asyncio.TimeoutError:
+        return fallback("AI_DEADLINE", True)
     if not isinstance(reply, dict):
         return fallback("BAD_REPLY", True)
     if reply.get("status") != "success" or not reply.get("data"):
+        if reply.get("error_code") in AI_FAILURE_ERROR_CODES:
+            return fallback("AI_" + str(reply.get("error_code")).upper(), True)
         return fallback("AI_NO_SIGNAL", False)
     hydrated = _hydrate(reply.get("data"))
     if hydrated is None:
