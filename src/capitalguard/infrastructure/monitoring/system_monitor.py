@@ -54,7 +54,7 @@ class SystemMonitor:
             return health_info
             
         except Exception as e:
-            log.error("❌ System health check failed: %s", e)
+            log.error("System health check failed (%s)", type(e).__name__)
             return {'error': str(e)}
     
     async def _monitor_loop(self):
@@ -74,7 +74,7 @@ class SystemMonitor:
                 await asyncio.sleep(self.check_interval)
                 
             except Exception as e:
-                log.error("❌ Monitor loop error: %s", e)
+                log.error("Monitor loop error (%s)", type(e).__name__)
                 await asyncio.sleep(self.check_interval)
     
     def start(self):

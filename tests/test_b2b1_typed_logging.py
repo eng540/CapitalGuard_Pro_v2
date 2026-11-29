@@ -29,6 +29,22 @@ B2B1_CONVERTED = [
     "interfaces/webhook/tradingview.py",
 ]
 
+B2B3_CONVERTED = [
+    "application/services/market_data_service.py",
+    "application/services/parsing_service.py",
+    "application/services/price_service.py",
+    "application/strategy/engine.py",
+    "infrastructure/core_engine.py",
+    "infrastructure/execution/binance_exec.py",
+    "infrastructure/market/ws_client.py",
+    "infrastructure/monitoring/system_monitor.py",
+    "infrastructure/notify/telegram.py",
+    "infrastructure/pricing/binance.py",
+    "infrastructure/pricing/coingecko_client.py",
+    "infrastructure/sched/price_streamer.py",
+    "infrastructure/sched/shared_queue.py",
+]
+
 LOG_METHODS = {"exception", "error", "warning", "warn", "info", "debug", "critical"}
 
 
@@ -81,7 +97,7 @@ def _find_raw_exception_refs(call, bound):
     ]
 
 
-@pytest.mark.parametrize("rel", B2B1_CONVERTED)
+@pytest.mark.parametrize("rel", B2B1_CONVERTED + B2B3_CONVERTED)
 def test_no_raw_exception_logging_patterns(rel):
     tree = ast.parse((SRC / rel).read_text())
     for handler in _bound_exception_handlers(tree):
@@ -236,3 +252,35 @@ def test_tradingview_validation_failure_never_logs_exception_text(capsys, caplog
         assert "CANARYSECRET" not in blob
     assert all(r.exc_info is None for r in recs)
     assert any("ValueError" in r.getMessage() for r in recs)
+
+
+def test_redis_client_creation_failure_logs_type_only_fallback_kept(caplog):
+    """AdvancedCacheSystem._get_redis: when redis.from_url raises an error
+    whose message carries a secret URL, the log must carry the exception
+    type only, and the None fallback (memory-only cache) must be preserved."""
+    import asyncio
+    from unittest.mock import patch
+
+    from capitalguard.infrastructure import core_engine
+
+    if not core_engine.REDIS_AVAILABLE:
+        pytest.skip("redis package not installed")
+
+    canary = "CANARYSECRET-redis"
+    cache = core_engine.AdvancedCacheSystem(redis_url="redis://localhost:6379/0")
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("connect failed: redis://:" + canary + "@internal-host:6379/0")
+
+    async def _run():
+        with patch.object(core_engine.redis, "from_url", side_effect=_boom):
+            return cache._get_redis()
+
+    with caplog.at_level(logging.WARNING, logger="capitalguard.infrastructure.core_engine"):
+        result = asyncio.run(_run())
+
+    assert result is None, "fallback behavior changed"
+    logged = "\n".join(r.getMessage() for r in _canary_records(caplog))
+    assert "RuntimeError" in logged, "exception type missing from log"
+    assert canary not in caplog.text, "exception message (secret) leaked to logs"
+    assert "Traceback" not in caplog.text
