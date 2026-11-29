@@ -98,9 +98,12 @@ class CallbackBuilder:
         if param_str: 
             base = f"{base}:{param_str}"
 
-        if len(base.encode('utf-8')) > MAX_CALLBACK_DATA_LENGTH:
-            logger.warning(f"Callback data longer than {MAX_CALLBACK_DATA_LENGTH} bytes, truncating: {base}")
-            base = base[:MAX_CALLBACK_DATA_LENGTH]
+        encoded = base.encode('utf-8')
+        if len(encoded) > MAX_CALLBACK_DATA_LENGTH:
+            # Telegram's limit is in BYTES. Cut on bytes and drop any partial trailing character.
+            # Log sizes only: callback data can carry ids and user text.
+            logger.warning("Callback data is %d bytes, over the %d byte limit; truncating", len(encoded), MAX_CALLBACK_DATA_LENGTH)
+            base = encoded[:MAX_CALLBACK_DATA_LENGTH].decode('utf-8', errors='ignore')
         return base
 
     @staticmethod
