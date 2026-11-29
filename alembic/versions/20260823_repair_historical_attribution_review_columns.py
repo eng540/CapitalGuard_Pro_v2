@@ -23,9 +23,15 @@ def upgrade():
 
 
 def downgrade():
+    # Only undo what upgrade() itself created. On databases where the column came from an
+    # earlier migration, upgrade() was a no-op, so downgrade must be a no-op too. The named FK
+    # below is created only by upgrade(); it is the marker that this revision added the column.
     inspector = sa.inspect(op.get_bind())
-    columns = {column["name"] for column in inspector.get_columns("historical_signal_attributions")}
-    if "reviewed_by_user_id" in columns:
+    fk_names = {fk.get("name") for fk in inspector.get_foreign_keys("historical_signal_attributions")}
+    if "fk_historical_signal_attributions_reviewed_by_user" not in fk_names:
+        return
+    index_names = {ix["name"] for ix in inspector.get_indexes("historical_signal_attributions")}
+    if "ix_historical_signal_attributions_reviewed_by_user_id" in index_names:
         op.drop_index("ix_historical_signal_attributions_reviewed_by_user_id", table_name="historical_signal_attributions")
-        op.drop_constraint("fk_historical_signal_attributions_reviewed_by_user", "historical_signal_attributions", type_="foreignkey")
-        op.drop_column("historical_signal_attributions", "reviewed_by_user_id")
+    op.drop_constraint("fk_historical_signal_attributions_reviewed_by_user", "historical_signal_attributions", type_="foreignkey")
+    op.drop_column("historical_signal_attributions", "reviewed_by_user_id")

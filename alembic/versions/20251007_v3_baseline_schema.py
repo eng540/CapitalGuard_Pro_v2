@@ -164,6 +164,9 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     # ### Manually crafted, robust downgrade ###
+    # user_trade_events is created by a later revision whose own downgrade deliberately keeps the
+    # table; it has an FK to user_trades, so it must go before user_trades when reverting to base.
+    op.execute('DROP TABLE IF EXISTS user_trade_events')
     op.drop_index(op.f('ix_user_trades_user_id'), table_name='user_trades')
     op.drop_index(op.f('ix_user_trades_status'), table_name='user_trades')
     op.drop_index(op.f('ix_user_trades_source_recommendation_id'), table_name='user_trades')

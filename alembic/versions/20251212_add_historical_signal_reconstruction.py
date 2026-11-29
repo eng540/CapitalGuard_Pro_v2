@@ -155,7 +155,9 @@ def downgrade():
         "ix_historical_signal_attributions_attribution_kind",
         "ix_historical_signal_attributions_signal_id",
     ]:
-        op.drop_index(name, table_name="historical_signal_attributions")
+        # if_exists: on legacy databases that lacked reviewed_by_user_id when the later repair revisions ran,
+        # that revision's own downgrade has already removed this index.
+        op.drop_index(name, table_name="historical_signal_attributions", if_exists=True)
     op.drop_table("historical_signal_attributions")
     for name in [
         "ix_historical_signal_events_replay_status",
