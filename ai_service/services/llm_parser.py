@@ -9,7 +9,7 @@ import logging
 from typing import Optional, Dict, Any
 from services.parsing_utils import (
     normalize_targets, _financial_consistency_check,
-    _model_family, _headers_for_call, _post_with_retries,
+    _model_family, _headers_for_call, _post_with_retries, routed_call,
     configured_fallback_models, _safe_outer_json_extract, _extract_google_response, _extract_openai_response
 )
 from services.provider_router import get_provider_router, extract_text_response, router_enabled
@@ -100,13 +100,23 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             payload = {"prompt": SYSTEM_PROMPT_TEXT + "\\n\\nInput Text:\\n" + text}
         else:
             payload = _build_openai_payload(text, model=route.model)
-        success, body, status, _ = await _post_with_retries(route.api_url, route.headers(), payload)
+        with routed_call():
+            success, body, status, _ = await _post_with_retries(route.api_url, route.headers(), payload)
         if success:
-            parsed = _normalize_llm_output(extract_text_response(body))
+            raw_text = extract_text_response(body)
+            parsed = _normalize_llm_output(raw_text)
             if parsed:
                 router.record_success(route)
                 log.info("AI text route succeeded route=%s status=%s", route.route_name, status)
                 return parsed
+            if (raw_text or "").strip():
+                # Content-vs-provider rule: the provider answered with text but it is not a usable signal
+                # (declared error, plain prose, [], inconsistent numbers). That is a content verdict, not
+                # provider ill-health: keep the route healthy, no failover, honest no_signal status.
+                router.record_success(route)
+                log.info("AI text route returned no usable signal route=%s status=%s", route.route_name, status)
+                return {"__error_code__": "no_signal"}
+            # Empty/absent text in a 2xx envelope is a protocol failure: count it and fail over.
             router.record_failure(route, 200)
             log.warning("AI text route returned an unusable response route=%s status=%s", route.route_name, status)
         else:

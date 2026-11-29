@@ -1,3 +1,4 @@
+import contextlib
 #--- START OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/image_parser.py ---
 # File: ai_service/services/image_parser.py
 # Version: 5.1.0 (v5.1 Engine Refactor)
@@ -23,7 +24,7 @@ from services.parsing_utils import (
     _financial_consistency_check,
     _model_family,
     _headers_for_call,
-    _post_with_retries,
+    _post_with_retries, routed_call,
     _safe_outer_json_extract,
     _extract_claude_response,
     _extract_qwen_response,
@@ -251,7 +252,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
         }
         telemetry_log.info(json.dumps({**meta, "attempt": "primary"}))
         
-        success, resp_json, status, resp_text = await _post_with_retries(api_url, headers, payload)
+        with (routed_call() if active_route is not None else contextlib.nullcontext()):
+            success, resp_json, status, resp_text = await _post_with_retries(api_url, headers, payload)
         attempted.append({
             "route": active_route.route_name if active_route is not None else call_family,
             "provider": active_route.provider if active_route is not None else provider,
@@ -280,10 +282,15 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 continue
 
             json_block = _safe_outer_json_extract(raw_text)
+            if not (raw_text or "").strip():
+                if router is not None and active_route is not None:
+                    router.record_failure(active_route, 200)  # empty text in a 2xx envelope: protocol failure
+                final_errors.append(f"empty_text_family_{call_family}_status_{status}")
+                continue
             if not json_block:
                 final_errors.append(f"no_json_family_{call_family}_status_{status}")
                 if router is not None and active_route is not None:
-                    router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
+                    router.record_success(active_route)  # provider answered; content verdict, not ill-health
                 telemetry_log.info(json.dumps({**meta, "success": False, "error": "no_json"}))
                 continue
 
@@ -295,7 +302,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 log.error(f"JSON decode error after extraction: {e}. Snippet: {json_block[:200]}", exc_info=True)
                 final_errors.append(f"json_decode:{e}")
                 if router is not None and active_route is not None:
-                    router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
+                    router.record_success(active_route)  # provider answered; content verdict, not ill-health
                 continue
             
             # ✅ THE FIX (v5.0): Handle JSON Array response
@@ -317,7 +324,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 log.warning(f"Extracted JSON is not a list or dict. Type: {type(parsed_json)}")
                 final_errors.append("invalid_json_type")
                 if router is not None and active_route is not None:
-                    router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
+                    router.record_success(active_route)  # provider answered; content verdict, not ill-health
                 continue
             # --- End v5.0 Fix ---
 

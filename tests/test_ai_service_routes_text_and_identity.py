@@ -42,7 +42,7 @@ def _text(monkeypatch, router, first):
 
 
 @pytest.mark.parametrize("first", [(False, None, 429, ""), (False, None, 503, ""), (True, {"choices": []}, 200, ""),
-                                   (True, {"choices": [{"message": {"content": "no json"}}]}, 200, "")])
+                                   (True, {"choices": [{"message": {"content": ""}}]}, 200, "")])
 def test_text_primary_quota_outage_or_unusable_200_falls_over(monkeypatch, first):
     router = _routes(monkeypatch, [_entry("a", "m1", 10), _entry("b", "m2", 20)])
     out, calls = _text(monkeypatch, router, first)

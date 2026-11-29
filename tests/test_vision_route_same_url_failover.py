@@ -135,14 +135,18 @@ def test_vision_permanent_status_opens_primary_at_once(monkeypatch):
     assert _run.router._circuits["primary"].opened_until > 0.0
 
 
-def test_vision_non_json_200_counts_but_content_level_refusal_does_not(monkeypatch):
-    bad = {"choices": [{"message": {"content": "no json here"}}]}
-    _run(monkeypatch, first_status=200, first_body=bad, first_ok=True)
+@pytest.mark.parametrize("content", ["no trading signal here", "[]", json.dumps({"error": "no signal"}), "{not json"])
+def test_vision_content_level_non_signal_never_counts_as_provider_failure(monkeypatch, content):
+    body = {"choices": [{"message": {"content": content}}]}
+    for _ in range(4):  # more than the circuit threshold
+        _run(monkeypatch, first_status=200, first_body=body, first_ok=True)
+        assert "primary" not in _run.router._circuits
+
+
+@pytest.mark.parametrize("body", [{"choices": []}, {"choices": [{"message": {"content": ""}}]}, {"x": 1}])
+def test_vision_protocol_failure_empty_envelope_counts_once(monkeypatch, body):
+    _run(monkeypatch, first_status=200, first_body=body, first_ok=True)
     assert _run.router._circuits["primary"].failures == 1
-    refusal = {"choices": [{"message": {"content": json.dumps({"error": "no signal in image"})}}]}
-    _run(monkeypatch, first_status=200, first_body=refusal, first_ok=True)
-    # a model saying "no signal" is a content answer, not provider ill-health: no failure counted
-    assert "primary" not in _run.router._circuits
 
 
 def test_vision_success_clears_the_secondary_failure_history(monkeypatch):
