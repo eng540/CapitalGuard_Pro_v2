@@ -1,0 +1,135 @@
+"""Explicit routing contract for historical-intake TEXT: local parser first, AI service only when local is not PARSED.
+
+Outcomes are separate on purpose:
+- LOCAL_PARSED          local parser produced a complete consistent signal; AI is not called.
+- AI_PARSED             local was not PARSED; the AI service returned a complete, consistent signal.
+- LOCAL_KEPT            local was PARTIAL; AI said not-a-signal, returned unusable data or failed; the partial is staged
+                        for review as before (nothing is invented).
+- NON_SIGNAL            local was UNPARSED and the AI service (or local alone, when AI is not configured) found no
+                        signal. Nothing is staged.
+- PROVIDER_FAILURE      local was UNPARSED and the AI service failed (transport, HTTP error, unreadable or unusable
+                        reply). Nothing is staged. Never reported as "not a signal".
+Provider text is never returned, logged or stored; only the failure class is.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Any, Awaitable, Callable, Optional
+
+from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
+
+LOCAL_PARSED = "LOCAL_PARSED"
+AI_PARSED = "AI_PARSED"
+LOCAL_KEPT = "LOCAL_KEPT"
+NON_SIGNAL = "NON_SIGNAL"
+PROVIDER_FAILURE = "PROVIDER_FAILURE"
+
+
+class AiProviderError(Exception):
+    """The AI service could not give a usable reply (class only; no provider text)."""
+
+
+@dataclass(frozen=True)
+class RoutingDecision:
+    outcome: str
+    stage: bool
+    parse_status: str
+    parser_path: str
+    data: dict[str, Any]
+    failure_class: Optional[str] = None
+
+
+def _dec(value: Any) -> Optional[Decimal]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        d = Decimal(str(value).replace(",", "").strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() and d > 0 else None
+
+
+def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    asset = raw.get("asset")
+    side = str(raw.get("side") or "").upper()
+    entry, stop = _dec(raw.get("entry")), _dec(raw.get("stop_loss"))
+    targets = []
+    for t in raw.get("targets") or []:
+        if not isinstance(t, dict):
+            return None
+        price = _dec(t.get("price"))
+        if price is None:
+            return None
+        try:
+            pct = float(t.get("close_percent") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        targets.append({"price": price, "close_percent": pct})
+    if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or entry is None or stop is None or not targets:
+        return None
+    return {"asset": asset.strip().upper(), "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+
+
+async def route_text(
+    local: Any,
+    text: str,
+    ai_call: Optional[Callable[[str], Awaitable[dict]]],
+    consistency: FinancialConsistencyService | None = None,
+) -> RoutingDecision:
+    """`local` is a HistoricalParseResult. `ai_call(text)` returns the service JSON or raises AiProviderError."""
+    if local.parse_status == "PARSED":
+        return RoutingDecision(LOCAL_PARSED, True, "PARSED", local.parser_path, local.data)
+    keep = local.parse_status != "UNPARSED"  # PARTIAL: something real was found, stage it for review
+
+    def fallback(failure: Optional[str], provider_failed: bool) -> RoutingDecision:
+        if keep:
+            return RoutingDecision(LOCAL_KEPT, True, local.parse_status, local.parser_path, local.data, failure)
+        return RoutingDecision(PROVIDER_FAILURE if provider_failed else NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data, failure)
+
+    if ai_call is None:
+        return fallback("AI_NOT_CONFIGURED", False)
+    try:
+        reply = await ai_call(text)
+    except AiProviderError as exc:
+        return fallback(type(exc).__name__, True)
+    if not isinstance(reply, dict):
+        return fallback("BAD_REPLY", True)
+    if reply.get("status") != "success" or not reply.get("data"):
+        return fallback("AI_NO_SIGNAL", False)
+    hydrated = _hydrate(reply.get("data"))
+    if hydrated is None:
+        return fallback("AI_UNUSABLE_DATA", True)
+    report = (consistency or FinancialConsistencyService()).check(
+        side=hydrated["side"], entry=hydrated["entry"], stop_loss=hydrated["stop_loss"], targets=hydrated["targets"]
+    )
+    if not report.is_consistent:
+        return fallback("AI_INCONSISTENT_DATA", True)
+    merged = dict(local.data)
+    merged.update(hydrated)
+    merged["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
+    return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", merged)
+
+
+def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0) -> Callable[[str], Awaitable[dict]]:
+    import httpx
+
+    async def call(text: str) -> dict:
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(url, json={"text": text, "user_id": user_id}, timeout=timeout)
+        except httpx.RequestError as exc:
+            raise AiProviderError("transport") from None
+        if response.status_code >= 400:
+            raise AiProviderError("http_error")
+        try:
+            body = response.json()
+        except ValueError:
+            raise AiProviderError("bad_json") from None
+        if not isinstance(body, dict):
+            raise AiProviderError("bad_json")
+        return body
+
+    return call

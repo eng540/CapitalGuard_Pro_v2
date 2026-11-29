@@ -1,0 +1,113 @@
+import asyncio
+from decimal import Decimal
+
+import pytest
+
+from capitalguard.application.services import historical_ai_routing as r
+from capitalguard.application.services.historical_parser_service import HistoricalParseResult, HistoricalParserService
+from capitalguard.application.services.parsing_service import ParsingService
+from capitalguard.infrastructure.db.repository import ParsingRepository
+
+PARSER = HistoricalParserService(ParsingService(ParsingRepository))
+SIGNAL = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120"
+PARTIAL = "BTC long entry 100 sl 90"
+NOISE = "TEST ONLY: CG Test Lab private channel verification message. Not a signal."
+GOOD = {"status": "success", "data": {"asset": "ETHUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 50}, {"price": 120, "close_percent": 50}]}}
+
+
+class Spy:
+    def __init__(self, reply=None, exc=None):
+        self.calls, self.reply, self.exc = 0, reply, exc
+
+    async def __call__(self, text):
+        self.calls += 1
+        if self.exc:
+            raise self.exc
+        return self.reply
+
+
+def go(text, ai):
+    return asyncio.run(r.route_text(PARSER.parse(text), text, ai))
+
+
+def test_complete_local_signal_never_calls_ai():
+    s = Spy(GOOD)
+    d = go(SIGNAL, s)
+    assert (d.outcome, d.stage, s.calls, d.parser_path) == (r.LOCAL_PARSED, True, 0, "shared_normalization_regex")
+
+
+def test_unparsed_text_goes_to_ai_and_a_valid_reply_is_staged_as_ai_parsed():
+    s = Spy(GOOD)
+    d = go("ETH long, in at one hundred, stop ninety, targets 110 and 120", s)
+    assert s.calls == 1 and d.outcome == r.AI_PARSED and d.stage and d.parse_status == "PARSED" and d.parser_path == "ai_service"
+    assert d.data["asset"] == "ETHUSDT" and d.data["entry"] == Decimal("100") and len(d.data["targets"]) == 2
+    assert d.data["raw_text"].startswith("ETH long")
+
+
+def test_non_signal_is_rejected_and_not_staged_when_ai_says_no_signal():
+    d = go(NOISE, Spy({"status": "failed", "data": None}))
+    assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
+
+
+def test_non_signal_is_rejected_when_ai_is_not_configured():
+    d = go(NOISE, None)
+    assert (d.outcome, d.stage, d.failure_class) == (r.NON_SIGNAL, False, "AI_NOT_CONFIGURED")
+
+
+@pytest.mark.parametrize("exc", [r.AiProviderError("transport"), r.AiProviderError("http_error"), r.AiProviderError("bad_json")])
+def test_provider_failure_on_unparsed_is_its_own_outcome_not_non_signal(exc):
+    d = go(NOISE, Spy(exc=exc))
+    assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False) and d.failure_class == "AiProviderError"
+
+
+@pytest.mark.parametrize("bad", [
+    {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": 100, "stop_loss": 110, "targets": [{"price": 120}]}},  # stop above long entry
+    {"status": "success", "data": {"asset": "X", "side": "UP", "entry": 1, "stop_loss": 0.5, "targets": [{"price": 2}]}},
+    {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": "NaN", "stop_loss": 1, "targets": [{"price": 2}]}},
+    {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": 1, "stop_loss": 0.5, "targets": []}},
+    ["not a dict"],
+])
+def test_unusable_or_inconsistent_ai_data_is_a_provider_failure_never_staged(bad):
+    d = go(NOISE, Spy(bad))
+    assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
+
+
+def test_partial_local_is_kept_for_review_when_ai_fails_or_says_no_signal():
+    for ai in (Spy(exc=r.AiProviderError("transport")), Spy({"status": "failed"}), None):
+        d = go(PARTIAL, ai)
+        assert d.outcome == r.LOCAL_KEPT and d.stage and d.parse_status == "PARTIAL"
+
+
+def test_partial_local_is_completed_by_a_valid_ai_reply():
+    d = go(PARTIAL, Spy(GOOD))
+    assert d.outcome == r.AI_PARSED and d.parse_status == "PARSED"
+
+
+def test_http_caller_maps_failures_to_provider_error_without_provider_text(monkeypatch):
+    import httpx
+
+    class Resp:
+        def __init__(self, code, body, bad=False):
+            self.status_code, self._b, self._bad = code, body, bad
+
+        def json(self):
+            if self._bad:
+                raise ValueError("SECRET-PROVIDER-TEXT")
+            return self._b
+
+    def client(resp=None, exc=None):
+        class C:
+            async def __aenter__(s): return s
+            async def __aexit__(s, *a): return False
+            async def post(s, *a, **k):
+                if exc: raise exc
+                return resp
+        return C
+
+    for kw in ({"exc": httpx.ConnectError("SECRET-PROVIDER-TEXT")}, {"resp": Resp(500, {})}, {"resp": Resp(200, None, bad=True)}, {"resp": Resp(200, [1])}):
+        monkeypatch.setattr(httpx, "AsyncClient", client(**kw))
+        with pytest.raises(r.AiProviderError) as e:
+            asyncio.run(r.make_http_ai_call("http://x/ai/parse", 1)("t"))
+        assert "SECRET" not in repr(e.value) and e.value.__cause__ is None
+    monkeypatch.setattr(httpx, "AsyncClient", client(resp=Resp(200, GOOD)))
+    assert asyncio.run(r.make_http_ai_call("http://x/ai/parse", 1)("t")) == GOOD

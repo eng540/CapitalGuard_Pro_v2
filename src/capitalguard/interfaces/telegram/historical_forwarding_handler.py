@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -11,6 +12,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
+from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_text
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
@@ -522,6 +524,21 @@ async def direct_historical_forward_handler(
         return
 
     details = _origin_details(message)
+    forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
+    decision = None
+    if forwarded_input.raw_text:
+        # Routing contract (historical_ai_routing): local parser first, AI service only when local is not PARSED.
+        # Non-signal and provider failure are separate outcomes and are rejected BEFORE anything is staged.
+        ai_url = os.getenv("AI_SERVICE_URL")
+        local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
+        decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
+        log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
+        if not decision.stage:
+            if decision.outcome == PROVIDER_FAILURE:
+                await message.reply_text("⚠️ تعذّر تحليل الرسالة الآن (خدمة التحليل غير متاحة). لم يُحفظ شيء. حاول لاحقًا.")
+            else:
+                await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.")
+            return
     service = FrictionlessIngestionService()
     source = service.discover_source(
         db_session,
@@ -536,22 +553,19 @@ async def direct_historical_forward_handler(
         requested_by_user_id=db_user.id,
         existing_batch_id=context.user_data.get(AUTO_BATCH_KEY),
     )
-    forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
     parsed_payload = None
     current_price = None
     market_data_available = False
     market_snapshot_time = None
-    if forwarded_input.raw_text:
-        parser = HistoricalParserService(ParsingService(ParsingRepository))
-        parsed = parser.parse(forwarded_input.raw_text)
-        parsed_payload = parsed.data or {}
+    if decision is not None:
+        parsed_payload = decision.data or {}
         source_time = forwarded_input.source_message_timestamp
         age_seconds = (
             max(0, int((datetime.now(timezone.utc) - source_time).total_seconds()))
             if source_time
             else None
         )
-        if parsed.parse_status == "PARSED" and parsed_payload.get("asset") and age_seconds is not None and age_seconds <= 180:
+        if decision.parse_status == "PARSED" and parsed_payload.get("asset") and age_seconds is not None and age_seconds <= 180:
             current_price = await PriceService().get_cached_price(
                 str(parsed_payload["asset"]),
                 "Futures",
