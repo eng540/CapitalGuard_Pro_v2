@@ -785,3 +785,21 @@ def test_real_trigger_builder_flags_close_fill_by_source_venue(db_session):
     got = {t["id"]: t["close_fill_ok"] for t in RecommendationRepository().list_all_active_triggers_data(db_session)
            if t.get("item_type") == "user_trade" and t["id"] in ids}
     assert {ids[k]: v for k, v in got.items()} == {tg: exp for tg, _, _, _, exp in cases}
+
+
+def test_alert_service_builder_flags_close_fill_by_source_venue(db_session):
+    from capitalguard.application.services.alert_service import AlertService
+    svc = AlertService.__new__(AlertService)
+    cases = [(5631, "Spot", "TRACKED_RECOMMENDATION", True, False), (5632, "Futures", "TRACKED_RECOMMENDATION", True, True),
+             (5633, None, "TRACKED_RECOMMENDATION", False, False), (5634, None, "FORWARD", False, True),
+             (5635, "Margin", "TRACKED_RECOMMENDATION", True, False)]
+    for tg, market, st, link, expected in cases:
+        user, trade = _be_trade_with_source(db_session, tg, market, st, link)
+        if link:
+            db_session.query(Recommendation).filter(Recommendation.id == trade.source_recommendation_id).update({"market": market})
+        trade.targets = [{"price": "110", "close_percent": 100}]
+        db_session.commit()
+        db_session.refresh(trade)
+        data = svc.build_trigger_data_from_orm(trade)
+        assert data is not None and data["item_type"] == "user_trade"
+        assert data["close_fill_ok"] is expected, (tg, market, st, link)
