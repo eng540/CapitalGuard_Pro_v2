@@ -54,7 +54,7 @@ async def test_failed_delivery_persists_type_only(db_session, monkeypatch, caplo
         assert SECRET not in r.getMessage()
 
 
-@pytest.mark.parametrize("bad", [10**30, 10**5000, -7, 99, 600, 0])
+@pytest.mark.parametrize("bad", [10**30, 10**5000, -7, 99, 600, 0], ids=["1e30", "1e5000", "neg7", "99", "600", "0"])
 @pytest.mark.parametrize("attr", ["status_code", "status"])
 def test_safe_error_code_rejects_out_of_range_ints(bad, attr):
     e = RuntimeError(SECRET)
