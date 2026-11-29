@@ -706,10 +706,15 @@ class LifecycleService:
             return None
         return price
 
+    async def snapshot_breakeven_price_async(self, asset: Any, market: Any = "Futures") -> tuple:
+        """(asset, Binance price or None) fetched with no row lock held. A caller that has to lock the row
+        before calling the BE move (the web command) takes this first and passes it as be_price_snapshot."""
+        return (asset, await self._fetch_breakeven_price(asset, market))
+
     def _refuse_breakeven_if_market_through(self, side: Any, price: Optional[Decimal], new_stop: Decimal) -> None:
         """Pure check, run under the row lock with the price fetched earlier.
         LONG needs price > stop, SHORT needs price < stop. A missing price refuses (never fails open)."""
-        if price is None:
+        if price is None or not price.is_finite() or price <= 0:
             raise ValueError(self._BE_UNAVAILABLE)
         s = str(getattr(side, "value", side)).upper()
         if (s == "LONG" and price <= new_stop) or (s == "SHORT" and price >= new_stop):
@@ -1177,6 +1182,7 @@ class LifecycleService:
         user_id: str,
         trade_id: int,
         db_session: Session,
+        be_price_snapshot: Optional[tuple] = None,
     ) -> Optional[UserTrade]:
         """Move an owned activated UserTrade stop exactly to its stored entry.
 
@@ -1188,10 +1194,13 @@ class LifecycleService:
         if not user:
             raise ValueError("User not found.")
         # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
-        pre_asset = db_session.query(UserTrade.asset).filter(
-            UserTrade.id == trade_id, UserTrade.user_id == user.id,
-        ).scalar()
-        be_price = await self._fetch_breakeven_price(pre_asset)
+        if be_price_snapshot is not None:
+            pre_asset, be_price = be_price_snapshot  # taken by the caller before it locked the row
+        else:
+            pre_asset = db_session.query(UserTrade.asset).filter(
+                UserTrade.id == trade_id, UserTrade.user_id == user.id,
+            ).scalar()
+            be_price = await self._fetch_breakeven_price(pre_asset)
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id,
             UserTrade.user_id == user.id,

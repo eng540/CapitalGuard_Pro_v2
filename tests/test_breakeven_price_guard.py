@@ -84,6 +84,20 @@ def test_at_or_beyond_refuses(side, price):
     assert str(e.value) == BEYOND
 
 
+@pytest.mark.parametrize("bad", [D("NaN"), D("Infinity"), D("-Infinity"), D("0"), D("-1")])
+def test_pure_check_refuses_nonfinite_or_nonpositive_price_as_unavailable(bad):
+    for side in ("LONG", "SHORT"):
+        with pytest.raises(ValueError) as e:
+            _life(None)._refuse_breakeven_if_market_through(side, bad, D("100"))
+        assert str(e.value) == UNAVAILABLE
+
+
+def test_snapshot_helper_returns_asset_and_binance_price():
+    life = _life(_PS(101))
+    assert asyncio.run(life.snapshot_breakeven_price_async("SOLUSDT")) == ("SOLUSDT", D("101"))
+    assert asyncio.run(_life(None).snapshot_breakeven_price_async("SOLUSDT")) == ("SOLUSDT", None)
+
+
 def test_missing_price_refuses():
     with pytest.raises(ValueError) as e:
         _life(None)._refuse_breakeven_if_market_through("LONG", None, D("100"))

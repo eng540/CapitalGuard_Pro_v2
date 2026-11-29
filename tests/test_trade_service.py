@@ -616,3 +616,32 @@ async def test_user_trade_be_refuses_when_row_changes_between_price_fetch_and_lo
     assert order == [("fetch", "SOLUSDT", "Futures")]
     db_session.refresh(trade)
     assert trade.stop_loss == Decimal("95")
+
+
+async def test_user_trade_be_with_caller_snapshot_uses_it_and_never_fetches_under_the_lock(trade_service_real_db: TradeService, db_session):
+    user = UserRepository(db_session).find_or_create(telegram_id=5595, first_name="BeSnap")
+    trade = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"),
+                      stop_loss=Decimal("95"), targets=[], status=UserTradeStatus.ACTIVATED)
+    db_session.add(trade)
+    db_session.commit()
+    fetch = AsyncMock(return_value=150.0)  # would be safe: must not be consulted when a snapshot is supplied
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = fetch
+    with pytest.raises(ValueError, match="beyond the breakeven"):
+        await trade_service_real_db.lifecycle_service.move_user_trade_stop_to_breakeven_async(
+            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=("SOLUSDT", Decimal("99")))
+    assert fetch.await_count == 0
+    # asset in the snapshot differs from the locked row: refuse as unavailable, stop unchanged
+    with pytest.raises(ValueError, match="unavailable"):
+        await trade_service_real_db.lifecycle_service.move_user_trade_stop_to_breakeven_async(
+            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=("ETHUSDT", Decimal("150")))
+    # a missing snapshot price refuses
+    with pytest.raises(ValueError, match="unavailable"):
+        await trade_service_real_db.lifecycle_service.move_user_trade_stop_to_breakeven_async(
+            str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=("SOLUSDT", None))
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("95") and fetch.await_count == 0
+    # a safe snapshot succeeds
+    await trade_service_real_db.lifecycle_service.move_user_trade_stop_to_breakeven_async(
+        str(user.telegram_user_id), trade.id, db_session, be_price_snapshot=("SOLUSDT", Decimal("105")))
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("100")

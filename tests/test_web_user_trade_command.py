@@ -46,7 +46,7 @@ def _lifecycle(trade):
         trade.open_size_percent = Decimal(str(trade.open_size_percent)) - close_percent
         return trade
 
-    async def breakeven(_telegram_id, _trade_id, _session):
+    async def breakeven(_telegram_id, _trade_id, _session, **_kw):
         trade.stop_loss = trade.entry
         return trade
 
@@ -382,3 +382,39 @@ async def test_breakeven_other_valueerror_is_not_swallowed_or_remapped(db_sessio
             db_session, actor_telegram_id=83015, public_ref=trade.public_ref,
             idempotency_key="breakeven-other", lifecycle_service=lifecycle)
     assert type(e.value) is ValueError and str(e.value) == "some other upstream text"
+
+
+async def test_breakeven_web_price_snapshot_is_taken_before_the_row_lock_and_passed_to_lifecycle(db_session, monkeypatch):
+    from decimal import Decimal as _D
+    from sqlalchemy.orm import Query
+    trade = _trade(db_session, 83016, "USR-083016/T-0001")
+    lifecycle = _lifecycle(trade)
+    order = []
+
+    async def snapshot(asset, market="Futures"):
+        order.append(("snapshot", asset))
+        return (asset, _D("105"))
+    lifecycle.snapshot_breakeven_price_async = snapshot
+    real = Query.with_for_update
+
+    def spy(self, *a, **k):
+        order.append("lock")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Query, "with_for_update", spy)
+
+    await WebCommandService().move_user_trade_stop_to_breakeven(
+        db_session, actor_telegram_id=83016, public_ref=trade.public_ref,
+        idempotency_key="breakeven-order", lifecycle_service=lifecycle)
+
+    assert order[0] == ("snapshot", trade.asset) and "lock" in order and order.index("lock") > 0
+    kw = lifecycle.move_user_trade_stop_to_breakeven_async.await_args.kwargs
+    assert kw["be_price_snapshot"] == (trade.asset, _D("105"))
+
+
+async def test_breakeven_web_without_snapshot_support_still_calls_lifecycle_without_kwarg(db_session):
+    trade = _trade(db_session, 83017, "USR-083017/T-0001")
+    lifecycle = _lifecycle(trade)  # no snapshot method on this double
+    await WebCommandService().move_user_trade_stop_to_breakeven(
+        db_session, actor_telegram_id=83017, public_ref=trade.public_ref,
+        idempotency_key="breakeven-nosnap", lifecycle_service=lifecycle)
+    assert lifecycle.move_user_trade_stop_to_breakeven_async.await_args.kwargs == {}
