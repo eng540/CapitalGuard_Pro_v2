@@ -71,3 +71,33 @@ async def test_prices_handler_builtin_errors_are_fixed_text(monkeypatch, exc):
     state = await _unwrap(ch.prices_handler)(update, context)
     assert state == ch.AWAITING_PRICES
     assert msg.sent and all(SECRET not in t for t in msg.sent)
+
+
+@pytest.mark.asyncio
+async def test_forged_edit_field_not_echoed(monkeypatch):
+    from capitalguard.interfaces.telegram import forward_parsing_handler as fh
+
+    class _M(_Msg):
+        text = "123"
+
+        async def delete(self):
+            return None
+
+    sent = []
+
+    async def fake_edit(bot, chat_id, mid, text=None, **k):
+        sent.append(text)
+
+    monkeypatch.setattr(fh, "smart_safe_edit", fake_edit)
+    msg = _M()
+    update = types.SimpleNamespace(
+        message=msg, effective_user=types.SimpleNamespace(id=1), effective_chat=types.SimpleNamespace(id=2))
+    context = types.SimpleNamespace(bot=None, user_data={
+        fh.EDITING_FIELD_KEY: f"<b>{SECRET}</b>",
+        fh.CURRENT_EDIT_DATA_KEY: {"asset": "X"},
+        fh.ORIGINAL_MESSAGE_ID_KEY: 5,
+        fh.FORWARD_AUDIT_DATA_KEY: {"channel_info": {}},
+    })
+    await _unwrap(fh.correction_value_handler)(update, context, db_session=None, db_user=None)
+    assert sent and all(SECRET not in (t or "") for t in sent)
+    assert "Invalid Input" in sent[0]

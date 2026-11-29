@@ -760,7 +760,7 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             )
             return AWAIT_REVIEW
         else:
-            raise ValueError(f"Internal validation failed for field '{field_to_edit}'.")
+            raise ValueError("Internal validation failed for the edited field.")
     except ValueError as e:
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
