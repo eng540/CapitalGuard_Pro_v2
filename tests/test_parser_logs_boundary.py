@@ -23,3 +23,12 @@ def test_parser_behavior_preserved():
     assert parsers.parse_number("1.5K") == Decimal("1500")
     t = parsers.parse_targets_list(["60000@50", "62000"])
     assert [x["price"] for x in t] == [Decimal("60000"), Decimal("62000")]
+
+
+def test_rec_and_editor_command_logs_do_not_echo_text(caplog):
+    with caplog.at_level(logging.DEBUG):
+        parsers.parse_rec_command(f"/rec {SECRET}")
+        parsers.parse_editor_command(f"asset: {SECRET}\nentry: {SECRET}")
+    for r in caplog.records:
+        assert SECRET not in r.getMessage()
+        assert r.exc_info is None

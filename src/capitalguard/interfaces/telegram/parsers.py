@@ -156,7 +156,7 @@ def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
             "market": "Futures", "order_type": "LIMIT",
         }
     except (ValueError, IndexError, TypeError) as e:
-        log.error(f"Error parsing rec command: '{text}'. Error: {e}")
+        log.error("Error parsing rec command (%s)", type(e).__name__)
         return None
 
 def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
@@ -193,7 +193,7 @@ def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
                 else:
                     data[main_key] = value_str
         except (ValueError, IndexError) as e:
-            log.warning(f"Could not parse line in editor mode: '{raw_line}'. Error: {e}")
+            log.warning("Could not parse line in editor mode (%s)", type(e).__name__)
             continue
 
     required_keys = ["asset", "side", "entry", "stop_loss", "targets"]
