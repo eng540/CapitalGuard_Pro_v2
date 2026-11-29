@@ -52,3 +52,38 @@ async def test_failed_delivery_persists_type_only(db_session, monkeypatch, caplo
     assert SECRET not in str(result)
     for r in caplog.records:
         assert SECRET not in r.getMessage()
+
+
+@pytest.mark.parametrize("bad", [10**30, 10**5000, -7, 99, 600, 0])
+@pytest.mark.parametrize("attr", ["status_code", "status"])
+def test_safe_error_code_rejects_out_of_range_ints(bad, attr):
+    e = RuntimeError(SECRET)
+    setattr(e, attr, bad)
+    assert _safe_error_code(e) == "RuntimeError"
+
+
+@pytest.mark.parametrize("ok", [100, 429, 599])
+def test_safe_error_code_accepts_http_range(ok):
+    assert _safe_error_code(_HttpErr(SECRET, ok)) == f"_HttpErr:status_code={ok}"
+
+
+@pytest.mark.asyncio
+async def test_huge_status_attribute_does_not_break_retry_bookkeeping(db_session, monkeypatch):
+    recommendation = _recommendation(db_session)
+    repo = RecommendationRepository()
+    notifier = MagicMock()
+    notifier.bot_username = "TestBot"
+    notifier.post_to_channel = AsyncMock(side_effect=_HttpErr(SECRET, 10**5000))
+    service = PublicationOutboxService(repo, notifier, max_attempts=3)
+    delivery = service.enqueue_create_deliveries(db_session, recommendation.id, [-1002])[0]
+    db_session.flush()
+    monkeypatch.setattr(
+        "capitalguard.application.services.publication_outbox_service.session_scope",
+        lambda: _session_scope_for(db_session),
+    )
+    result = await service._deliver_one(delivery.id, repo._to_entity(recommendation))
+    saved = db_session.query(PublicationDelivery).filter_by(id=delivery.id).one()
+    assert result["bucket"] == "retry"
+    assert saved.status == "RETRY"
+    assert saved.last_error == "_HttpErr"
+    assert saved.next_attempt_at is not None

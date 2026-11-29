@@ -32,7 +32,7 @@ def _safe_error_code(exc: BaseException) -> str:
     code = type(exc).__name__
     for attr in ("status_code", "status"):
         value = getattr(exc, attr, None)
-        if isinstance(value, int) and not isinstance(value, bool):
+        if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
             return f"{code}:{attr}={value}"
     return code
 
