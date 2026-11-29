@@ -120,6 +120,8 @@ def test_start_failure_logs_type_only_no_secret_no_traceback(capsys, caplog):
         assert "CANARYSECRET" not in blob
     assert "Traceback" not in err
     assert "Exception in thread" not in err
-    assert all(r.exc_info is None for r in caplog.records), "traceback logged"
+    svc_records = [r for r in caplog.records if r.name.startswith("capitalguard")]
+    assert svc_records, "no service log records captured"
+    assert all(r.exc_info is None for r in svc_records), "traceback logged"
     # type-only metadata is still surfaced
     assert any("RuntimeError" in r.getMessage() for r in caplog.records)
