@@ -220,18 +220,47 @@ async def test_events_cmd_escapes_value_error_text(monkeypatch):
     _assert_escaped(msg.sent)
 
 
-@pytest.mark.asyncio
-async def test_events_cmd_long_list_is_cut_on_whole_lines_and_stays_within_limit(monkeypatch):
-    ev = [{"type": "EVENT_%03d" % i, "timestamp": "2026-11-29T10:00:00", "data": {"mode": "AUTO"}} for i in range(300)]
+def _u16(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+async def _run_events(monkeypatch, ev):
     c, msg, upd, ctx, audit = _events_update_ctx(ev)
     monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
     await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
                                 db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
-    assert msg.sent
-    out = msg.sent[0]
-    assert len(out) <= 4000 and out.count("<b>") == out.count("</b>")
-    assert all(line.endswith("</b>") or line.endswith("2026-11-29T10:00:00") for line in out.split("\n")[1:])
+    return msg.sent
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_long_list_is_cut_on_whole_lines_with_marker_within_utf16_bound(monkeypatch):
+    ev = [{"type": "EVENT_%03d" % i, "timestamp": "2026-11-29T10:00:00", "data": {"mode": "AUTO"}} for i in range(300)]
+    sent = await _run_events(monkeypatch, ev)
+    out = sent[0]
+    assert _u16(out) <= 4096 and out.endswith("(truncated)")
+    body = out.split("\n")[1:-1]
+    assert body and all(l.endswith("2026-11-29T10:00:00") for l in body)  # only complete lines
+    assert out.count("<b>") == out.count("</b>")
     assert "EVENT_000" in out and "EVENT_299" not in out
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_many_non_bmp_emoji_stay_within_utf16_bound(monkeypatch):
+    ev = [{"type": "😀" * 20, "timestamp": "2026-11-29T10:00:00", "data": {"mode": "😀" * 10}} for _ in range(300)]
+    out = (await _run_events(monkeypatch, ev))[0]
+    assert _u16(out) <= 4096 and len(out) < _u16(out)  # code points are fewer than UTF-16 units here
+    assert out.endswith("(truncated)")
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_entities_and_oversize_first_line_stay_whole_and_non_empty(monkeypatch):
+    ev = [{"type": "&" * 5000, "timestamp": "t", "data": {}}, {"type": "OK", "timestamp": "t", "data": {}}]
+    out = (await _run_events(monkeypatch, ev))[0]
+    assert out and "Events" in out and _u16(out) <= 4096 and out.endswith("(truncated)")
+    ev2 = [{"type": "&" * 700, "timestamp": "t", "data": {}} for _ in range(10)]
+    out2 = (await _run_events(monkeypatch, ev2))[0]
+    import re
+    assert not re.search(r"&(?!amp;)", out2) and _u16(out2) <= 4096
 
 
 @pytest.mark.asyncio

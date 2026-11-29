@@ -109,6 +109,11 @@ async def _check_channel_membership(update: Update, context: ContextTypes.DEFAUL
         # Fail safe: If verified once before, assume yes to avoid UX block, else block.
         return context.user_data.get("is_verified_member", False)
 
+def _utf16_len(text: str) -> int:
+    """Length in UTF-16 code units, the unit Telegram uses for message size."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _h(value) -> str:
     """HTML-escape any interpolated text (analyst/Telegram-controlled) for parse_mode=HTML replies."""
     return html.escape(str(value if value is not None else ""))
@@ -421,11 +426,19 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
             mode = (event.get("data") or {}).get("mode") or "SYSTEM"
             lines.append(f"• <b>{_h(event['type'])}</b> · {_h(mode)} · {_h(event['timestamp'])}")
         # Cut on whole lines: slicing the joined string can split a tag or entity and Telegram rejects it.
+        # Telegram bounds message text in UTF-16 code units (non-BMP emoji count 2), so measure that,
+        # never code points; leave room for the truncation marker.
+        marker = "\n… (truncated)"
+        budget = 4000 - _utf16_len(marker)
         out = lines[0]
+        shown = 0
         for line in lines[1:]:
-            if len(out) + 1 + len(line) > 4000:
+            if _utf16_len(out) + 1 + _utf16_len(line) > budget:
                 break
             out += "\n" + line
+            shown += 1
+        if shown < len(lines) - 1:
+            out += marker
         await update.message.reply_html(out)
     except ValueError as exc:
         await update.message.reply_html(f"⚠️ {_h(exc)}")
