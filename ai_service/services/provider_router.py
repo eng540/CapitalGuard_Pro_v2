@@ -164,9 +164,20 @@ def _is_allowed_route(provider: str, protocol: str, api_url: str) -> bool:
     if provider == "huggingface":
         return host == "router.huggingface.co" or host.endswith(".huggingface.co")
     if provider == "nvidia":
-        # Exact host, https only (the bearer key travels in the request). Trial terms: internal test/eval use only.
-        parsed = urlparse(api_url)
-        return parsed.scheme == "https" and host == "integrate.api.nvidia.com" and parsed.port in (None, 443)
+        # Exact host, https only, no userinfo (the bearer key travels in the request).
+        # Trial terms: internal test/eval use only. Never raise: one bad entry must not drop other routes.
+        try:
+            parsed = urlparse(api_url)
+            port = parsed.port
+        except ValueError:
+            return False
+        return (
+            parsed.scheme == "https"
+            and host == "integrate.api.nvidia.com"
+            and port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+        )
     return os.getenv("AI_ALLOW_CUSTOM_PROVIDER_URLS", "0").lower() in {"1", "true", "yes"}
 
 

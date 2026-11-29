@@ -217,3 +217,22 @@ def test_nvidia_allowlist_does_not_open_other_hosts_or_labels(monkeypatch):
     # another provider label pointing at the NVIDIA host, and nvidia pointing elsewhere, stay rejected
     assert _nvidia_routes(monkeypatch, "https://integrate.api.nvidia.com/v1/chat/completions", provider="custom") == []
     assert _nvidia_routes(monkeypatch, "https://example.com/v1/chat/completions", provider="nvidia") == []
+
+
+def test_nvidia_malformed_port_or_userinfo_is_ignored_and_valid_sibling_survives(monkeypatch):
+    monkeypatch.setenv("NV_TEST_KEY", "k-test")
+    monkeypatch.setenv("OR_TEST_KEY", "k-or")
+    monkeypatch.delenv("AI_ALLOW_CUSTOM_PROVIDER_URLS", raising=False)
+    def entry(provider, url, key):
+        return {"name": provider, "provider": provider, "model": "m", "api_url": url,
+                "api_key_env": key, "protocol": "openai", "capabilities": ["text"]}
+    for bad in ("https://integrate.api.nvidia.com:99999/v1/chat/completions",
+                "https://integrate.api.nvidia.com:abc/v1/chat/completions",
+                "https://u:p@integrate.api.nvidia.com/v1/chat/completions",
+                "https://u@integrate.api.nvidia.com/v1/chat/completions"):
+        monkeypatch.setenv("AI_MODEL_ROUTES", json.dumps([
+            entry("openrouter", "https://openrouter.ai/api/v1/chat/completions", "OR_TEST_KEY"),
+            entry("nvidia", bad, "NV_TEST_KEY"),
+        ]))
+        from services.provider_router import _routes_from_json_env
+        assert [r.provider for r in _routes_from_json_env()] == ["openrouter"], bad
