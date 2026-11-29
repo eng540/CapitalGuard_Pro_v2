@@ -171,3 +171,42 @@ def test_worker_real_close_applied_both_shapes_both_sides(kind, side, sl, low, h
                else ("SOLUSDT", "Futures", low, high, close))
     life, got = _worker(_t(kind, side, sl), payload)
     assert _price(kind, life, got) == D(exp)
+
+
+# ---- the strategy consumer keeps seeing tick["close"] = high when close is absent ----
+def _tick_seen(payload):
+    from capitalguard.application.strategy.engine import StrategyEngine
+    seen = []
+
+    async def go():
+        svc = AlertService(_WLife(), None, None, StrategyEngine(lifecycle_service=None))
+        svc._triggers_lock = asyncio.Lock()
+        trig = _t("rec", "LONG", "95")
+        svc.active_triggers["SOLUSDT:Futures"] = [trig]
+
+        async def _spy(key, triggers, tick):
+            seen.append(dict(tick))
+            return []
+        svc._evaluate_strategy_actions = _spy
+        q = asyncio.Queue()
+        q.put_nowait(payload)
+        task = asyncio.ensure_future(svc._symbol_worker("SOLUSDT:Futures", q))
+        await asyncio.wait_for(q.join(), 5)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(go())
+    return seen[0]
+
+
+@pytest.mark.parametrize("payload,expected_close", [
+    ({"symbol": "SOLUSDT", "market": "Futures", "low": "96", "high": "101"}, D("101")),
+    (("SOLUSDT", "Futures", "96", "101"), D("101")),
+    ({"symbol": "SOLUSDT", "market": "Futures", "low": "96", "high": "101", "close": "99"}, D("99")),
+    (("SOLUSDT", "Futures", "96", "101", "99"), D("99")),
+])
+def test_strategy_tick_close_is_high_when_absent_and_real_close_when_present(payload, expected_close):
+    tick = _tick_seen(payload)
+    assert tick["close"] == expected_close and tick["high"] == D("101") and tick["low"] == D("96")
