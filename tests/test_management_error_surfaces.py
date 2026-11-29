@@ -203,3 +203,30 @@ async def test_guest_redirect_failure_logs_type_only(monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG):
         await __import__("inspect").unwrap(mh.on_public_refresh_callback)(upd, _ctx(), None, db_user=types.SimpleNamespace(is_active=False))
     assert SECRET not in caplog.text and "RuntimeError" in caplog.text
+
+
+@pytest.mark.parametrize("msg", [
+    "Trade #" + SECRET + " not found",
+    "Trade #12a not found",
+    "Trade #" + "9" * 19 + " not found",
+    "LONG breakeven SL cannot be more than " + SECRET + "% above entry.",
+    "SHORT breakeven SL cannot be more than 1.5%x below entry.",
+    "LONG breakeven SL cannot be more than 0.5% above entry.\n" + SECRET,
+    "Target 1x price invalid.",
+    "Cannot close. Status is " + SECRET,
+    "note: Invalid SL: " + SECRET,
+    "x Invalid Targets: " + SECRET,
+    "\nCannot move to BE: " + SECRET,
+])
+def test_pattern_slots_and_wrapped_prefix_reject_smuggled_text(msg):
+    assert mh._user_error_text(ValueError(msg)) == "❌ Unexpected error. Please try again."
+
+
+@pytest.mark.parametrize("msg", [
+    "Trade #5 not found",
+    "LONG breakeven SL cannot be more than 0.5% above entry.",
+    "SHORT breakeven SL cannot be more than 1.5% below entry.",
+    "Target 2 price invalid.",
+])
+def test_pattern_shapes_still_shown(msg):
+    assert mh._user_error_text(ValueError(msg)) == f"❌ Error: {msg}"
