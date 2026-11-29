@@ -270,7 +270,7 @@ def _build_targets_block(rec: Recommendation) -> str:
             for e in rec.events:
                  if "TP" in str(getattr(e, 'event_type', '')) and "HIT" in str(getattr(e, 'event_type', '')):
                     try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                    except BaseException as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
+                    except ValueError as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
         
         lines = ["🎯 <b>TARGETS</b>"]
         for i, t in enumerate(t_list, 1):

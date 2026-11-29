@@ -261,7 +261,7 @@ class CreationService:
                 user = UserRepository(session).find_by_id(user_id)
                 if user: 
                     await self._call_notifier_maybe_async(self.notifier.send_private_text, chat_id=user.telegram_user_id, text=text)
-        except BaseException as _exc: _log_swallowed(logger, "creation_service:254", _exc, level=logging.WARNING)
+        except Exception as _exc: _log_swallowed(logger, "creation_service:254", _exc, level=logging.WARNING)
 
     async def preview_recommendation_async(self, user_id: str, db_session: Session, **kwargs) -> Dict[str, Any]:
         """Read-only Core preview contract for an analyst recommendation."""
@@ -474,7 +474,7 @@ class CreationService:
                     msg += "\n📤 تسليم القنوات تتم معالجته عبر Publication Outbox؛ حالة QUEUED ليست تأكيداً بالتسليم."
                     
                     await self._notify_user_trade_update(user_id=user_db_id, text=msg)
-                except BaseException as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)
+                except Exception as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)
 
         except Exception as e:
             logger.error(f"[BG Rec {rec_id}]: UNHANDLED CRASH ({type(e).__name__})")

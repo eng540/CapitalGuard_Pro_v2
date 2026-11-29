@@ -1574,7 +1574,7 @@ async def get_signal_details(rec_id: int, request: Request):
             for e in rec.events:
                  if "TP" in e.event_type and "HIT" in e.event_type:
                      try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                     except BaseException as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
+                     except ValueError as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
             
             for i, t in enumerate(rec.targets.values, 1):
                 t_price = _to_decimal(t.price.value)
