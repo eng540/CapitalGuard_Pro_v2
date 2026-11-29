@@ -11,9 +11,21 @@ import pytest
 from sqlalchemy import create_engine, inspect, text
 
 URL = os.environ.get("CG_TEST_PG_URL", "")
-DBNAME = URL.rsplit("/", 1)[-1].split("?")[0] if URL else ""
-_HOST = (URL.split("@")[-1].split("/")[0].split(":")[0]) if URL else ""
-_LOCAL = _HOST in ("127.0.0.1", "localhost", "::1", "")  # empty host = unix socket
+def _parse(url):
+    """(database, host) from the SQLAlchemy URL; host is the TCP host or the ?host= unix-socket directory ('' if none)."""
+    if not url:
+        return "", ""
+    from sqlalchemy.engine import make_url
+
+    u = make_url(url)
+    h = u.host or u.query.get("host") or ""
+    return u.database or "", str(h)
+
+
+def _is_local(host):
+    return host == "" or host.startswith("/") or host in ("127.0.0.1", "localhost", "::1")
+DBNAME, _HOST = _parse(URL)
+_LOCAL = _is_local(_HOST)
 pytestmark = pytest.mark.skipif(
     not (URL.startswith("postgresql") and DBNAME.startswith("cg_test") and _LOCAL),
     reason="set CG_TEST_PG_URL=postgresql+psycopg://.../cg_test_* to run PostgreSQL migration proofs",
@@ -190,7 +202,7 @@ def test_f06_upgrade_without_extension_privilege_and_with_it(cfg):
         conn.execute(text("DROP EXTENSION IF EXISTS pg_trgm"))
     from sqlalchemy.engine import make_url
 
-    os.environ["DATABASE_URL"] = make_url(URL.replace("psycopg2", "psycopg")).set(username="cg_test_noext").render_as_string(hide_password=False)
+    os.environ["DATABASE_URL"] = make_url(URL.replace("psycopg2", "psycopg")).set(username="cg_test_noext").render_as_string(hide_password=False).replace("%2F", "/")
     command.upgrade(c, "head")
     with eng.connect() as conn:
         assert conn.execute(text("select count(*) from pg_extension where extname='pg_trgm'")).scalar() == 0

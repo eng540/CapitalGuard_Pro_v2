@@ -73,17 +73,22 @@ def test_pg_dump_restore_preserves_schema_data_and_allows_further_migration(cfg,
     assert before["historical_signals"][0] == 2 and before["users"][0] == 2
 
     u = make_url(URL.replace("psycopg2", "psycopg"))
-    env = dict(os.environ, PGPASSWORD=u.password or "")
-    conn_args = ["-h", u.host or "localhost", "-p", str(u.port or 5432), "-U", u.username]
+
+    def libpq_uri(database):
+        # Derive the libpq connection from the fixture URL itself (TCP host/port, or unix socket via ?host=/dir),
+        # never from hardcoded defaults.
+        return u.set(drivername="postgresql", database=database).render_as_string(hide_password=False)
+
+    env = dict(os.environ)
     dump = tmp_path / "cg.dump"
-    subprocess.run([pg_dump, *conn_args, "-Fc", "-f", str(dump), DBNAME], check=True, env=env)
+    subprocess.run([pg_dump, "-Fc", "-f", str(dump), "-d", libpq_uri(DBNAME)], check=True, env=env)
     target = DBNAME + "_restored"
     admin = create_engine(u.set(database="postgres").render_as_string(hide_password=False), isolation_level="AUTOCOMMIT")
     try:
         with admin.connect() as a:
             a.execute(text(f'DROP DATABASE IF EXISTS "{target}"'))
             a.execute(text(f'CREATE DATABASE "{target}"'))
-        subprocess.run([pg_restore, *conn_args, "-d", target, "--no-owner", str(dump)], check=True, env=env)
+        subprocess.run([pg_restore, "-d", libpq_uri(target), "--no-owner", str(dump)], check=True, env=env)
         reng = create_engine(u.set(database=target).render_as_string(hide_password=False))
         try:
             assert _table_digests(reng) == before  # byte-identical row content per table
@@ -93,7 +98,7 @@ def test_pg_dump_restore_preserves_schema_data_and_allows_further_migration(cfg,
                 assert conn.execute(text("select version_num from alembic_version")).scalar() == \
                     eng.connect().execute(text("select version_num from alembic_version")).scalar()
             # a restored database can be migrated further (downgrade/upgrade the newest revisions)
-            os.environ["DATABASE_URL"] = u.set(database=target).render_as_string(hide_password=False)
+            os.environ["DATABASE_URL"] = u.set(database=target).render_as_string(hide_password=False).replace("%2F", "/")
             command.downgrade(c, "-2")
             command.upgrade(c, "head")
             assert _table_digests(reng)["historical_signals"] == before["historical_signals"]

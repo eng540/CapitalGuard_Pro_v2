@@ -11,10 +11,11 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 URL = os.environ.get("CG_TEST_PG_URL", "")
-DBNAME = URL.rsplit("/", 1)[-1].split("?")[0] if URL else ""
-_HOST = (URL.split("@")[-1].split("/")[0].split(":")[0]) if URL else ""
+from tests.test_pg_migrations_roundtrip import _parse, _is_local  # noqa: E402
+
+DBNAME, _HOST = _parse(URL)
 pytestmark = pytest.mark.skipif(
-    not (URL.startswith("postgresql") and DBNAME.startswith("cg_test") and _HOST in ("127.0.0.1", "localhost", "::1", "")),
+    not (URL.startswith("postgresql") and DBNAME.startswith("cg_test") and _is_local(_HOST)),
     reason="set CG_TEST_PG_URL to a local cg_test* PostgreSQL database",
 )
 
