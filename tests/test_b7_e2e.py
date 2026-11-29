@@ -2,7 +2,7 @@
 import asyncio
 from decimal import Decimal
 
-from capitalguard.application.services.alert_service import AlertService
+from capitalguard.application.services.alert_service import AlertService, UserTradeStatusEnum
 from capitalguard.application.strategy.engine import StrategyEngine
 
 KEY = "BTCUSDT:Futures"
@@ -104,6 +104,6 @@ def test_recommendation_protection_still_works_through_worker():
 
 def test_user_trade_core_event_path_is_unchanged():
     """Follower trades keep their own core SL/TP event path (not the strategy engine)."""
-    trade = dict(TRADE, stop_loss=Decimal("119"))  # low 118 <= SL 119 -> SL hit for LONG
+    trade = dict(TRADE, stop_loss=Decimal("119"), status=UserTradeStatusEnum.ACTIVATED)  # low 118 <= SL 119 -> SL hit for LONG
     calls, _ = _run([trade])
     assert calls == [("user_trade_sl_hit", 5, Decimal("119"))]
