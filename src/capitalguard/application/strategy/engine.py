@@ -107,7 +107,13 @@ def _seed_of(rec: Dict[str, Any]) -> tuple:
     these are unchanged for the same id (entry seeds highest/lowest; side, asset, mode and trailing value
     define what the mark means)."""
     def n(v):
-        return "" if v is None else str(getattr(v, "value", v))
+        if v is None:
+            return ""
+        v = getattr(v, "value", v)
+        try:
+            return str(Decimal(str(v)).normalize())  # 100 and 100.00000000 are the same seed
+        except Exception:
+            return str(v)
     return tuple(n(rec.get(k)) for k in ("entry", "side", "asset", "profit_stop_mode", "profit_stop_trailing_value"))
 
 

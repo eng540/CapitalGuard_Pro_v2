@@ -71,3 +71,14 @@ def test_same_id_changed_side_asset_or_trailing_value_reseeds_only_that_id():
     svc._apply_new_index({KEY: [_rec(5, profit_stop_trailing_value=Decimal("3")), _rec(6)]})
     assert svc.strategy_engine._state[5].highest == Decimal("100")  # trailing value changed: re-seeded
     assert svc.strategy_engine._state[6].highest == Decimal("140")  # unchanged: kept
+
+
+def test_numerically_equal_decimal_representations_keep_the_mark():
+    svc = _svc()
+    svc._apply_new_index({KEY: [_rec(5)]})
+    asyncio.run(svc.strategy_engine.evaluate(_rec(5), {"high": "130", "low": "128", "close": "129", "ts": 1}))
+    same = _rec(5, entry=Decimal("100.00000000"), profit_stop_trailing_value=Decimal("5.000"))
+    svc._apply_new_index({KEY: [same]})
+    assert svc.strategy_engine._state[5].highest == Decimal("130")
+    svc._apply_new_index({KEY: [_rec(5, entry=Decimal("100.5"))]})
+    assert svc.strategy_engine._state[5].highest == Decimal("100.5")
