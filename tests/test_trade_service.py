@@ -744,3 +744,30 @@ async def test_web_be_snapshot_uses_source_market_with_real_lifecycle(trade_serv
     assert calls == ["Spot"]
     db_session.refresh(trade)
     assert trade.stop_loss == Decimal("100")
+
+
+@pytest.mark.parametrize("tg,market,source_type,link", [
+    (5611, None, "TRACKED_RECOMMENDATION", True),
+    (5612, "Margin", "TRACKED_RECOMMENDATION", True),
+    (5613, None, "TRACKED_RECOMMENDATION", False),
+])
+async def test_web_be_ambiguous_source_market_is_refused_with_real_lifecycle(trade_service_real_db: TradeService, db_session, tg, market, source_type, link):
+    from capitalguard.application.services.web_command_service import WebCommandService, WebCommandError
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+    user, trade = _be_trade_with_source(db_session, tg, market, source_type, link)
+    if link:
+        db_session.query(Recommendation).filter(Recommendation.id == trade.source_recommendation_id).update({"market": market})
+    trade.public_ref = f"USR-{tg:06d}/T-0001"
+    db_session.commit()
+    events_before = db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == trade.id).count()
+    fetch = AsyncMock(return_value=105.0)  # a safe price: a fail-open mutant would move the stop
+    trade_service_real_db.alert_service.price_service.get_binance_live_price = fetch
+    with pytest.raises(WebCommandError, match="unavailable"):
+        await WebCommandService().move_user_trade_stop_to_breakeven(
+            db_session, actor_telegram_id=tg, public_ref=trade.public_ref,
+            idempotency_key=f"be-ambiguous-{tg}", lifecycle_service=trade_service_real_db.lifecycle_service)
+    assert fetch.await_count == 0
+    db_session.refresh(trade)
+    assert trade.stop_loss == Decimal("95")
+    assert db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == trade.id).count() == events_before
+    assert db_session.query(WebCommandAudit).filter(WebCommandAudit.idempotency_key == f"be-ambiguous-{tg}").count() == 0
