@@ -120,7 +120,7 @@ async def smart_safe_edit(
         except BadRequest as e:
             if "message is not modified" in str(e).lower(): return True
             if "can't parse entities" in str(e).lower() or "unsupported start tag" in str(e).lower():
-                log.warning(f"HTML/Markdown parse failed for msg {chat_id}:{message_id}. Retrying with parse_mode=None. Error: {e}")
+                log.warning(f"HTML/Markdown parse failed for msg {chat_id}:{message_id}. Retrying with parse_mode=None ({type(e).__name__}).")
                 try:
                     clean_text = re.sub(r'<[^>]+>', '', text or "")
                     await bot.edit_message_text(
@@ -129,21 +129,21 @@ async def smart_safe_edit(
                     )
                     return True
                 except Exception as e_retry:
-                    loge.error(f"Failed to edit message {chat_id}:{message_id} even after retry: {e_retry}", exc_info=True)
+                    loge.error(f"Failed to edit message {chat_id}:{message_id} even after retry ({type(e_retry).__name__}).")
                     return False
-            loge.warning(f"Handled BadRequest in smart_safe_edit: {e}")
+            loge.warning(f"Handled BadRequest in smart_safe_edit ({type(e).__name__}).")
             return False
         except TelegramError as e:
             if attempt < max_attempts - 1:
                 await asyncio.sleep(backoff_seconds[attempt])
                 continue
-            loge.error(f"TelegramError in smart_safe_edit {chat_id}:{message_id}: {e}")
+            loge.error(f"TelegramError in smart_safe_edit {chat_id}:{message_id} ({type(e).__name__}).")
             return False
         except Exception as e_other:
             if attempt < max_attempts - 1:
                 await asyncio.sleep(backoff_seconds[attempt])
                 continue
-            loge.exception(f"Unexpected error in smart_safe_edit {chat_id}:{message_id}: {e_other}")
+            loge.error(f"Unexpected error in smart_safe_edit {chat_id}:{message_id} ({type(e_other).__name__}).")
             return False
     return False
 
@@ -221,7 +221,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         latency_ms = json_data.get("latency_ms", int((time.monotonic() - start_time) * 1000))
         
         if response.status_code >= 400:
-            log.error(f"AI Service returned HTTP {response.status_code}: {response.text[:200]}")
+            log.error(f"AI Service returned HTTP {response.status_code}.")
             final_error_message = f"Error {response.status_code}: Analysis service failed."
         else:
             parser_path_used = json_data.get("parser_path_used", "ai_service")
@@ -249,11 +249,11 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
                     )
                     
                 except (ValueError, TypeError) as e:
-                    log.warning(f"AI Service returned invalid data for attempt {attempt_id}: {e}")
-                    final_error_message = f"Analysis Failed: {e}"
+                    log.warning(f"AI Service returned invalid data for attempt {attempt_id} ({type(e).__name__}).")
+                    final_error_message = "Analysis failed: the service returned unusable data."
                     hydrated_data = None
                 except Exception as e:
-                    log.error(f"Failed to re-hydrate JSON from AI service: {e}")
+                    log.error(f"Failed to re-hydrate JSON from AI service ({type(e).__name__}).")
                     final_error_message = "Failed to process valid response from AI."
                     hydrated_data = None
             else:
@@ -261,12 +261,12 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
 
     except httpx.RequestError as e:
         latency_ms = int((time.monotonic() - start_time) * 1000)
-        log.error(f"HTTP request to AI Service failed: {e}")
+        log.error(f"HTTP request to AI Service failed ({type(e).__name__}).")
         final_error_message = "Analysis service is unreachable. Please try again later."
     except Exception as e:
         latency_ms = int((time.monotonic() - start_time) * 1000)
-        log.error(f"Critical error during AI service call: {e}", exc_info=True)
-        final_error_message = f"An unexpected error occurred: {e}"
+        log.error(f"Critical error during AI service call ({type(e).__name__}).")
+        final_error_message = "An unexpected error occurred. Please try again."
 
     # --- Graceful Degradation ---
     channel_name = channel_info.get("title") if channel_info else "Unknown Channel"
@@ -415,11 +415,11 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
                 )
                 
             except (ValueError, TypeError) as e:
-                log.warning(f"AI Service (Image) returned invalid data for attempt {attempt_id}: {e}")
-                final_error_message = f"Analysis Failed: {e}"
+                log.warning(f"AI Service (Image) returned invalid data for attempt {attempt_id} ({type(e).__name__}).")
+                final_error_message = "Analysis failed: the service returned unusable data."
                 hydrated_data = None
             except Exception as e:
-                log.error(f"Failed to re-hydrate JSON from AI service (Image): {e}")
+                log.error(f"Failed to re-hydrate JSON from AI service (Image) ({type(e).__name__}).")
                 final_error_message = "Failed to process valid response from AI."
                 hydrated_data = None
         else:
@@ -427,8 +427,8 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
 
     except Exception as e:
         latency_ms = int((time.monotonic() - start_time) * 1000)
-        log.error(f"Critical error during image parsing: {e}", exc_info=True)
-        final_error_message = f"An unexpected error occurred: {e}"
+        log.error(f"Critical error during image parsing ({type(e).__name__}).")
+        final_error_message = "An unexpected error occurred. Please try again."
 
     # --- Graceful Degradation ---
     channel_name = channel_info.get("title") if channel_info else "Unknown Channel"
@@ -523,7 +523,7 @@ async def _record_correction_local(
         db_session.commit()
         log.info(f"Recorded correction locally for attempt {attempt_id}")
     except Exception as e:
-        log.error(f"Failed to record correction locally: {e}", exc_info=True)
+        log.error(f"Failed to record correction locally ({type(e).__name__}).")
         db_session.rollback()
 
 # --- Review Callback Handler ---
@@ -570,7 +570,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 else:
                     raise ValueError("Attempt not found or has no result data.")
             except Exception as e_recover:
-                log.error(f"Failed to recover session from DB for attempt {attempt_id}: {e_recover}")
+                log.error(f"Failed to recover session from DB for attempt {attempt_id} ({type(e_recover).__name__}).")
                 await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id,
                                       text="❌ Session expired or data lost. Please forward again.", reply_markup=None)
                 clean_parsing_conversation_state(context)
@@ -620,7 +620,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 channel_info=audit_data.get("channel_info") if audit_data else None
             )
         except Exception as e:
-            log.error(f"Error calling create_trade_from_forwarding_async: {e}", exc_info=True)
+            log.error(f"Error calling create_trade_from_forwarding_async ({type(e).__name__}).")
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id,
                                   text="❌ Error saving trade. Please try again later.", reply_markup=None)
             clean_parsing_conversation_state(context)
@@ -641,7 +641,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                     if attempt:
                         template_used_initially = bool(attempt.used_template_id)
                 except Exception as e:
-                    log.error(f"Error checking template usage for suggestion on attempt {attempt_id}: {e}")
+                    log.error(f"Error checking template usage for suggestion on attempt {attempt_id} ({type(e).__name__}).")
 
             if was_corrected and not template_used_initially:
                 try:
@@ -655,8 +655,8 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                         text="You corrected the parsed data.\nSave this message format as a personal template?",
                         reply_markup=confirm_kb
                     )
-                except Exception:
-                    log.exception("Failed to send template suggestion prompt")
+                except Exception as _e_tpl:
+                    log.error("Failed to send template suggestion prompt (%s)", type(_e_tpl).__name__)
             
             clean_parsing_conversation_state(context)
             return ConversationHandler.END
@@ -821,8 +821,8 @@ async def save_template_confirm_handler(update: Update, context: ContextTypes.DE
             db_session.commit()
             await query.message.reply_text(f"✅ Template suggestion (ID: {new_template.id}) submitted for review.")
         except Exception as e:
-            log.error(f"Error saving template suggestion from attempt {attempt_id}: {e}", exc_info=True)
-            await query.message.reply_text(f"❌ Error submitting template suggestion: {e}")
+            log.error(f"Error saving template suggestion from attempt {attempt_id} ({type(e).__name__}).")
+            await query.message.reply_text("❌ Error submitting template suggestion. Please try again.")
             db_session.rollback()
     else:
         await query.message.reply_text("ℹ️ Template suggestion discarded.")

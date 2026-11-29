@@ -368,7 +368,8 @@ async def get_analyst_channels(initData: str):
             channels = ChannelRepository(session).list_by_analyst(user.id, only_active=False)
             return {"ok": True, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        log.error("Analyst Channels Error (%s)", type(e).__name__)
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 
 @router.get("/recommendations/channels")
@@ -691,7 +692,7 @@ async def get_user_portfolio(initData: str, request: Request):
             return {"ok": True, "portfolio": {"items": out_items}}
     except Exception as e:
         log.error("Portfolio Error (%s)", type(e).__name__)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 
 @router.get("/read-models/trader/{telegram_id}")
@@ -1359,7 +1360,7 @@ async def get_user_performance(initData: str, request: Request):
             return {"ok": "error" not in report, "report": report}
     except Exception as e:
         log.error("Performance Error (%s)", type(e).__name__)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 
 @router.get("/funnel")
@@ -1378,7 +1379,7 @@ async def get_user_funnel(initData: str, request: Request):
             return {"ok": "error" not in metrics, "metrics": metrics}
     except Exception as e:
         log.error("Funnel Error (%s)", type(e).__name__)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 
 @router.post("/action", status_code=410)
@@ -1602,6 +1603,6 @@ async def get_signal_details(rec_id: int, request: Request):
 
     except Exception as e:
         log.error("Signal Detail Error (%s)", type(e).__name__)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/routers/webapp.py ---
