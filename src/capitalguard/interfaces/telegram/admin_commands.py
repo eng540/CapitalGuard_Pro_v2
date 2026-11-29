@@ -120,7 +120,7 @@ async def grant_access_cmd(
     except (ValueError, IndexError):
         await update.message.reply_text("Invalid User ID.")
     except Exception as e:
-        log.error(f"grant_access_cmd: {e}", exc_info=True)
+        log.error("grant_access_cmd failed (%s)", type(e).__name__)
         await update.message.reply_text("An error occurred.")
 
 
@@ -152,7 +152,7 @@ async def make_analyst_cmd(
     except (ValueError, IndexError):
         await update.message.reply_text("Invalid User ID.")
     except Exception as e:
-        log.error(f"make_analyst_cmd: {e}", exc_info=True)
+        log.error("make_analyst_cmd failed (%s)", type(e).__name__)
         await update.message.reply_text("An error occurred.")
 
 
@@ -184,7 +184,7 @@ async def revoke_access_cmd(
     except (ValueError, IndexError):
         await update.message.reply_text("Invalid User ID.")
     except Exception as e:
-        log.error(f"revoke_access_cmd: {e}", exc_info=True)
+        log.error("revoke_access_cmd failed (%s)", type(e).__name__)
         await update.message.reply_text("An error occurred.")
 
 
@@ -227,9 +227,10 @@ async def grant_alpha_cmd(
             f"✅ Alpha grant recorded (zero cost).\nFeatures: {', '.join(grant.feature_code for grant in grants)}"
         )
     except (ValueError, IndexError) as exc:
-        await update.message.reply_text(f"⚠️ Invalid Alpha grant: {exc}")
+        log.warning("grant_alpha_cmd invalid input (%s)", type(exc).__name__)
+        await update.message.reply_text("⚠️ Invalid Alpha grant. Check the arguments.")
     except Exception as exc:
-        log.error("grant_alpha_cmd failed", exc_info=True)
+        log.error("grant_alpha_cmd failed (%s)", type(exc).__name__)
         await update.message.reply_text("❌ تعذر تسجيل منح Alpha. لم يتم تحصيل أي مبلغ.")
 
 
@@ -285,10 +286,9 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
 
     except Exception as e:
-        log.error(f"cmd_backup failed: {e}", exc_info=True)
+        log.error("cmd_backup failed (%s)", type(e).__name__)
         await update.message.reply_text(
-            f"❌ فشل إنشاء النسخة الاحتياطية:\n<code>{str(e)[:200]}</code>",
-            parse_mode="HTML",
+            "❌ فشل إنشاء النسخة الاحتياطية. راجع سجلات الخادم."
         )
 
 
@@ -320,8 +320,8 @@ async def handle_restore_document(
         download_path = f"backups/restore_{doc.file_name}"
         await file.download_to_drive(download_path)
     except Exception as e:
-        log.error(f"handle_restore_document: download failed: {e}")
-        await update.message.reply_text(f"❌ فشل تنزيل الملف: {e}")
+        log.error("handle_restore_document: download failed (%s)", type(e).__name__)
+        await update.message.reply_text("❌ فشل تنزيل الملف.")
         return
 
     # ✅ BUG-R1 FIX: حفظ المسار في user_data لاستخدامه عند التأكيد
@@ -398,9 +398,9 @@ async def handle_restore_confirmation(
             )
             log.info(f"Admin completed restore from: {download_path}")
         except Exception as e:
-            log.error(f"handle_restore_confirmation: restore failed: {e}", exc_info=True)
+            log.error("handle_restore_confirmation: restore failed (%s)", type(e).__name__)
             await query.message.reply_text(
-                f"❌ <b>فشل الاسترجاع:</b>\n<code>{str(e)[:300]}</code>",
+                "❌ <b>فشل الاسترجاع.</b> راجع سجلات الخادم.",
                 parse_mode="HTML",
             )
 

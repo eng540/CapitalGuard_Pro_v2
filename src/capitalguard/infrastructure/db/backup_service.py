@@ -30,8 +30,12 @@ import os
 import asyncio
 import datetime
 import logging
+import shutil
+import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Iterator, Optional
+from urllib.parse import parse_qsl, unquote, urlsplit
+import contextlib
 
 import httpx
 
@@ -67,9 +71,9 @@ def _cleanup_old_backups() -> None:
                 old_file.unlink()
                 logger.info(f"🗑️  Deleted old backup: {old_file.name}")
             except Exception as e:
-                logger.warning(f"Could not delete old backup {old_file}: {e}")
+                logger.warning("Could not delete old backup (%s)", type(e).__name__)
     except Exception as e:
-        logger.warning(f"Cleanup error: {e}")
+        logger.warning("Cleanup error (%s)", type(e).__name__)
 
 
 def _get_pg_url() -> str:
@@ -81,6 +85,91 @@ def _get_pg_url() -> str:
     for prefix in ("+psycopg", "+asyncpg", "+psycopg2"):
         url = url.replace(prefix, "")
     return url
+
+
+class BackupError(Exception):
+    """Fixed-text backup failure. Never carries DB URL, host, stderr or tool output."""
+
+
+_SAFE_QUERY_ENV = {
+    "sslmode": "PGSSLMODE",
+    "sslrootcert": "PGSSLROOTCERT",
+    "sslcert": "PGSSLCERT",
+    "sslkey": "PGSSLKEY",
+    "connect_timeout": "PGCONNECT_TIMEOUT",
+}
+
+
+def _passfile_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace(":", "\\:")
+
+
+def _parse_pg_url(url: str) -> Dict[str, str]:
+    """Split a postgres URL into libpq parts. Raises BackupError (fixed text) when unusable."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("postgresql", "postgres"):
+            raise ValueError
+        db = unquote(parts.path.lstrip("/"))
+        if not parts.hostname or not db:
+            raise ValueError
+        out: Dict[str, str] = {
+            "host": parts.hostname,
+            "port": str(parts.port or 5432),
+            "dbname": db,
+        }
+        if parts.username:
+            out["user"] = unquote(parts.username)
+        if parts.password:
+            out["password"] = unquote(parts.password)
+        for k, v in parse_qsl(parts.query):
+            env = _SAFE_QUERY_ENV.get(k)
+            if env:
+                out["env:" + env] = v
+        return out
+    except Exception:
+        raise BackupError("invalid database configuration") from None
+
+
+@contextlib.contextmanager
+def _libpq_env(url: str) -> Iterator[Dict[str, str]]:
+    """Yield a subprocess environment carrying the connection WITHOUT any argv secret.
+
+    Host, port, user, db go in PG* variables. The password goes in a 0600 passfile
+    inside a 0700 temp dir that is removed on exit (never in argv, never in logs).
+    """
+    info = _parse_pg_url(url)
+    tmpdir = tempfile.mkdtemp(prefix="cg_pg_")
+    try:
+        os.chmod(tmpdir, 0o700)
+        env = dict(os.environ)
+        for k in ("PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE", "DATABASE_URL"):
+            env.pop(k, None)
+        env["PGHOST"] = info["host"]
+        env["PGPORT"] = info["port"]
+        env["PGDATABASE"] = info["dbname"]
+        if "user" in info:
+            env["PGUSER"] = info["user"]
+        for k, v in info.items():
+            if k.startswith("env:"):
+                env[k[4:]] = v
+        if "password" in info:
+            passfile = os.path.join(tmpdir, "pgpass")
+            fd = os.open(passfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(
+                    ":".join(
+                        [
+                            "*", "*", "*", "*",
+                            _passfile_escape(info["password"]),
+                        ]
+                    )
+                    + "\n"
+                )
+            env["PGPASSFILE"] = passfile
+        yield env
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 async def _read_file_bytes(path: str) -> bytes:
@@ -113,6 +202,7 @@ class BackupService:
         # ✅ BUG-B1 FIX: إنشاء المجلد عند الحاجة فقط
         backup_dir = _ensure_backup_dir()
         connection = _get_pg_url()
+        _parse_pg_url(connection)  # fail early, fixed-text error
 
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = backup_dir / f"backup_pg_{timestamp}.sql"
@@ -120,7 +210,6 @@ class BackupService:
         # ✅ BUG-B3 FIX: إضافة -d flag الصريح قبل الـ connection string
         cmd = [
             "pg_dump",
-            "-d", connection,           # ← -d flag صريح (آمن مع كل الإصدارات)
             "-f", str(backup_path),
             "-c",                       # clean (DROP قبل CREATE)
             "--no-owner",               # متوافق مع Supabase
@@ -130,17 +219,22 @@ class BackupService:
 
         logger.info(f"Starting pg_dump → {backup_path.name}")
 
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await process.communicate()
+        with _libpq_env(connection) as env:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+            await process.communicate()
 
         if process.returncode != 0:
-            error_msg = stderr.decode("utf-8", errors="replace").strip()
-            logger.error(f"pg_dump failed (code {process.returncode}): {error_msg}")
-            raise Exception(f"فشل pg_dump: {error_msg[:300]}")
+            logger.error("pg_dump failed (code %s)", process.returncode)
+            try:
+                backup_path.unlink()
+            except OSError as unlink_exc:
+                logger.warning("partial backup cleanup failed (%s)", type(unlink_exc).__name__)
+            raise BackupError("pg_dump failed")
 
         file_size = backup_path.stat().st_size
         logger.info(
@@ -163,28 +257,28 @@ class BackupService:
             Exception: عند فشل psql مع تفاصيل الخطأ.
         """
         connection = _get_pg_url()
+        _parse_pg_url(connection)
 
-        # ✅ BUG-B3 FIX: -d flag صريح في psql أيضاً
         cmd = [
             "psql",
-            "-d", connection,
             "-f", backup_file_path,
             "-v", "ON_ERROR_STOP=0",    # استمر رغم الأخطاء البسيطة (صلاحيات Supabase)
         ]
 
-        logger.info(f"Starting psql restore ← {backup_file_path}")
+        logger.info("Starting psql restore")
 
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await process.communicate()
+        with _libpq_env(connection) as env:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+            await process.communicate()
 
         if process.returncode != 0:
-            error_msg = stderr.decode("utf-8", errors="replace").strip()
-            logger.error(f"psql restore failed (code {process.returncode}): {error_msg}")
-            raise Exception(f"فشل psql: {error_msg[:300]}")
+            logger.error("psql restore failed (code %s)", process.returncode)
+            raise BackupError("psql restore failed")
 
         logger.info("✅ Database restored successfully.")
 
@@ -233,14 +327,11 @@ class BackupService:
                 logger.info(f"✅ Backup sent to Telegram admin (chat_id={admin_id})")
                 return True
             else:
-                logger.error(
-                    f"Telegram send failed: HTTP {response.status_code} — "
-                    f"{response.text[:200]}"
-                )
+                logger.error("Telegram send failed: HTTP %s", response.status_code)
                 return False
 
         except httpx.RequestError as e:
-            logger.error(f"Telegram HTTP error: {e}")
+            logger.error("Telegram HTTP error (%s)", type(e).__name__)
             return False
 
 
@@ -288,4 +379,4 @@ async def auto_backup_loop() -> None:
                 )
 
         except Exception as e:
-            logger.error(f"auto_backup_loop: Error — {e}", exc_info=True)
+            logger.error("auto_backup_loop: error (%s)", type(e).__name__)
