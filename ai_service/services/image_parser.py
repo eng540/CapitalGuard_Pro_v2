@@ -143,6 +143,15 @@ def _build_openrouter_openai_style_payload(image_b64: str, mime: str) -> Dict[st
 # Main function: parse_with_vision
 # ------------------------
 
+def _image_host_only(url: Any) -> str:
+    try:
+        from urllib.parse import urlsplit
+        host = urlsplit(str(url)).hostname or ""
+        return f"host:{host}" if host else "host:unknown"
+    except Exception:
+        return "host:unknown"
+
+
 def _classify_reported_error(text: Any) -> str:
     """Model-declared error text is untrusted model output: log a fixed label, never the text."""
     t = str(text or "").strip().lower()
@@ -192,7 +201,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
 
     family = _model_family(LLM_MODEL)
     provider = (LLM_PROVIDER or "").lower()
-    safe_image_url = redact_sensitive_url(image_url)
+    safe_image_url = _image_host_only(image_url)  # logs carry the host only: path/query can hold bot tokens
     log_meta_base = {"event": "vision_parse", "provider": provider, "model": LLM_MODEL, "family": family, "image_url": safe_image_url}
     attempted: List[Dict[str, Any]] = []
     final_errors: List[str] = []
@@ -481,6 +490,6 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
         if verdict:
             return {"__error_code__": verdict}
         return {"__error_code__": "provider_unavailable"}
-    log.warning("Vision parse failed for image source=%s. Attempts=%s Errors=%s", safe_image_url.split("/file/")[0], len(attempted), final_errors)
+    log.warning("Vision parse failed for image source=%s. Attempts=%s Errors=%s", safe_image_url, len(attempted), final_errors)
     return None
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/image_parser.py ---

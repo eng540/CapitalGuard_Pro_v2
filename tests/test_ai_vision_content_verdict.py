@@ -179,3 +179,55 @@ def test_content_answer_resets_earlier_transient_failure_count(monkeypatch):
         assert router._circuits[r.route_name].failures == 1
     assert _run() == {"__error_code__": "no_signal"}
     assert router._circuits == {}
+
+
+TOKEN = "123456789:AAFAKETOKENFAKETOKENFAKETOKEN12345"
+DSN = "postgresql://user:pw-SECRETPW@db.internal:5432/app"
+
+
+def test_no_token_dsn_url_or_model_text_reaches_any_log_across_paths(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    leaky = f"model saw {TOKEN} and {DSN}"
+    boom = RuntimeError(f"{DSN} {TOKEN}")
+    variants = [
+        (True, _body({"error": leaky}), 200, ""),
+        (True, _body({"asset": "X", "side": "LONG", "entry": leaky, "stop_loss": "9", "targets": [1]}), 200, ""),
+        (True, _body([{"note": leaky}]), 200, ""),
+        (True, {"choices": [{"message": {"content": "{" + leaky}}]}, 200, ""),
+        (True, _body(leaky), 200, ""),
+    ]
+    for reply in variants:
+        _setup(monkeypatch, [reply, reply])
+        asyncio.run(image_parser.parse_with_vision(f"https://api.telegram.org/file/bot{TOKEN}/photos/a.jpg?token={TOKEN}"))
+    monkeypatch.setattr(image_parser, "normalize_targets", lambda *a, **k: (_ for _ in ()).throw(boom))
+    _setup(monkeypatch, [GOOD, GOOD])
+    asyncio.run(image_parser.parse_with_vision(f"https://api.telegram.org/file/bot{TOKEN}/photos/a.jpg"))
+    text = caplog.text
+    for needle in (TOKEN, "AAFAKETOKEN", "SECRETPW", "db.internal", "model saw"):
+        assert needle not in text, needle
+    assert "Traceback" not in text
+
+
+def test_truncated_json_is_explicitly_no_signal_not_invalid(monkeypatch):
+    """Documented semantics: undecodable 2xx model text is a content verdict (no_signal), never invalid_signal."""
+    garbled = (True, {"choices": [{"message": {"content": '{"asset": "ETHUSDT", "side"'}}]}, 200, "")
+    _setup(monkeypatch, [garbled, garbled])
+    assert _run() == {"__error_code__": "no_signal"}
+
+
+def test_extractor_exception_and_json_decode_errors_carry_no_text(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    leaky = f"{TOKEN} {DSN}"
+    # extractor raises with private text in its message
+    _setup(monkeypatch, [GOOD, GOOD])
+    monkeypatch.setattr(image_parser, "extract_text_response", lambda *a, **k: (_ for _ in ()).throw(ValueError(leaky)))
+    assert _run() == {"__error_code__": "provider_unavailable"}  # extractor failure is provider-side
+    # outer-JSON block found but json.loads rejects it, with private text in the message
+    _setup(monkeypatch, [GOOD, GOOD])
+    monkeypatch.setattr(image_parser, "extract_text_response", lambda *a, **k: '{"a": 1}')
+    monkeypatch.setattr(image_parser.json, "loads", lambda *a, **k: (_ for _ in ()).throw(ValueError(leaky)))
+    _run()
+    for needle in (TOKEN, "SECRETPW", "db.internal"):
+        assert needle not in caplog.text, needle
