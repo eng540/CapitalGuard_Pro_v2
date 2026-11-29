@@ -57,6 +57,7 @@ from capitalguard.application.strategy.engine import (
     AlertAction,
 )
 from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 if False:
     from .lifecycle_service import LifecycleService
@@ -212,8 +213,8 @@ class AlertService:
                 try:
                     if self._bg_loop and self._bg_loop.is_running():
                         self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:215", _exc, level=logging.DEBUG)
 
         self._bg_thread = threading.Thread(
             target=_bg_runner, name="alertservice-bg", daemon=True
@@ -263,8 +264,8 @@ class AlertService:
                         await core_cache.set(
                             f"price:SPOT:{symbol}", float(close_raw), ttl=60
                         )
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:266", _exc, level=logging.WARNING)
 
                 # ── تحقق من وجود triggers لهذا الرمز ─────────────────
                 async with self._triggers_lock:
@@ -427,8 +428,8 @@ class AlertService:
                         log.exception("close_recommendation_async failed rec=%s", close_action.rec_id)
                     try:
                         self.strategy_engine.clear_state(close_action.rec_id)
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _log_swallowed(log, "alert_service:430", _exc, level=logging.WARNING)
                     queue.task_done()
                     continue
 
@@ -451,8 +452,8 @@ class AlertService:
                                         message=getattr(act, "message", ""),
                                         metadata=getattr(act, "metadata", None),
                                     )
-                                except Exception:
-                                    pass
+                                except Exception as _exc:
+                                    _log_swallowed(log, "alert_service:454", _exc, level=logging.WARNING)
                     except Exception:
                         log.exception("Action %s failed rec=%s", type(act), getattr(act, "rec_id", None))
 

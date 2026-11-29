@@ -40,6 +40,7 @@ from capitalguard.interfaces.telegram.keyboards import (
 from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list
 from capitalguard.infrastructure.db.models import ParsingAttempt
 from capitalguard.infrastructure.db.repository import ParsingRepository
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 loge = logging.getLogger("capitalguard.errors")
@@ -707,7 +708,7 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
     audit_data = context.user_data.get(FORWARD_AUDIT_DATA_KEY)
     user_input = update.message.text.strip() if update.message and update.message.text else ""
     try: await update.message.delete()
-    except Exception: pass
+    except Exception as _exc: _log_swallowed(log, "forward_parsing_handler:710", _exc, level=logging.DEBUG)
     if not (field_to_edit and current_data and original_message_id and audit_data):
         log.warning(f"Correction value handler called with invalid state for user {update.effective_user.id}.")
         clean_parsing_conversation_state(context)
@@ -789,7 +790,7 @@ async def save_template_confirm_handler(update: Update, context: ContextTypes.DE
     attempt_id = int(params[0]) if params and isinstance(params[0], str) and params[0].isdigit() else None
     try:
         await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id, text=query.message.text_html, reply_markup=None)
-    except Exception: pass
+    except Exception as _exc: _log_swallowed(log, "forward_parsing_handler:792", _exc, level=logging.DEBUG)
     if action == CallbackAction.CONFIRM.value and attempt_id:
         log.debug(f"User confirmed saving template for attempt {attempt_id}. Saving locally.")
         try:

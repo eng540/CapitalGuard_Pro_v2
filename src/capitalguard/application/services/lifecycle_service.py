@@ -39,6 +39,7 @@ from capitalguard.domain.entities import (
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.protection_policy import ProtectionPolicy
 from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 # Type-only imports
 if False:
@@ -145,8 +146,8 @@ class LifecycleService:
             # ✅ ADDED FROM v200: Prevent DetachedInstanceError
             try: 
                 session.refresh(obj) 
-            except Exception: 
-                pass  # Object might be deleted or state invalid, safe to ignore
+            except Exception as _exc:
+                _log_swallowed(logger, "lifecycle_service:148", _exc, level=logging.WARNING)
             
             if rebuild_alerts and self.alert_service:
                 self.alert_service.schedule_rebuild_index()
@@ -170,8 +171,8 @@ class LifecycleService:
                 lp = await self.alert_service.price_service.get_cached_price(rec_entity.asset.value, rec_entity.market)
                 if lp: 
                     rec_entity.live_price = lp
-            except Exception:
-                pass
+            except Exception as _exc:
+                _log_swallowed(logger, "lifecycle_service:173", _exc, level=logging.WARNING)
 
         msgs = self.repo.get_published_messages(session, rec_entity.id)
         if not msgs: 

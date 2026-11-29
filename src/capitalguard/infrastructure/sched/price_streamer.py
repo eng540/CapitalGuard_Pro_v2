@@ -53,6 +53,7 @@ from capitalguard.infrastructure.db.models import (
     UserTrade,
 )
 from capitalguard.infrastructure.core_engine import core_cache
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
@@ -132,8 +133,8 @@ class PriceStreamer:
             if task:
                 try:
                     task.cancel()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _log_swallowed(log, "price_streamer:135", _exc, level=logging.DEBUG)
 
         if self._loop and self._loop.is_running():
             try:
@@ -269,7 +270,8 @@ class PriceStreamer:
 
                         try:
                             data = json.loads(message.get("data", "{}"))
-                        except (json.JSONDecodeError, TypeError):
+                        except (json.JSONDecodeError, TypeError) as _exc:
+                            _log_swallowed(log, "price_streamer:272", _exc, level=logging.DEBUG)
                             continue
 
                         action = data.get("action")

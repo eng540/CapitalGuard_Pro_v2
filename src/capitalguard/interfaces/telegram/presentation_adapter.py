@@ -15,6 +15,10 @@ from typing import Any, Callable, Mapping, Sequence
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .financial_timeline import format_financial_replay_result
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+import logging
+
+log = logging.getLogger(__name__)
 
 
 class VisualCardState(str, Enum):
@@ -135,8 +139,8 @@ def _state_for(
             return visual_state
         try:
             return VisualCardState(str(visual_state).upper())
-        except ValueError:
-            pass
+        except ValueError as _exc:
+            _log_swallowed(log, "presentation_adapter:138", _exc, level=logging.DEBUG)
     status = " ".join(str(item or "") for item in (internal_status, substatus)).upper()
     if any(token in status for token in ("INCOMPLETE", "PARTIAL", "CONFLICT", "REVIEW_REQUIRED")):
         return VisualCardState.INCOMPLETE

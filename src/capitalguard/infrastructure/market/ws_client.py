@@ -20,6 +20,7 @@ import json
 import logging
 from typing import List, Callable, Any, Set
 import websockets
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
@@ -57,13 +58,13 @@ class BinanceWSClient:
             self._listen_task.cancel()
             try:
                 await self._listen_task
-            except asyncio.CancelledError:
-                pass
+            except asyncio.CancelledError as _exc:
+                _log_swallowed(log, "ws_client:60", _exc, level=logging.DEBUG)
         if self.ws:
             try:
                 await self.ws.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _log_swallowed(log, "ws_client:65", _exc, level=logging.WARNING)
             self.ws = None
         log.info("BinanceWSClient: stopped.")
 
@@ -166,7 +167,8 @@ class BinanceWSClient:
                             low   = float(k.get("l", 0))
                             high  = float(k.get("h", 0))
                             close = float(k.get("c", 0))
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError) as _exc:
+                            _log_swallowed(log, "ws_client:169", _exc, level=logging.DEBUG)
                             continue
 
                         if self.handler and low and high and close:

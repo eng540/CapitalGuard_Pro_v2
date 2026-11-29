@@ -30,6 +30,7 @@ from .auth import require_active_user
 from .helpers import get_service
 from .keyboards import CallbackBuilder
 from .parsers import parse_editor_command, parse_rec_command
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
@@ -136,8 +137,8 @@ async def _accept_log_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     }
     try:
         await update.message.delete()
-    except Exception:
-        pass
+    except Exception as _exc:
+        _log_swallowed(log, "log_handler:139", _exc, level=logging.DEBUG)
     return await _show_log_review(update, context)
 
 

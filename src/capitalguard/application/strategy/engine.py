@@ -28,6 +28,7 @@ from dataclasses import dataclass, asdict, field
 from typing import Dict, Any, List, Optional, Callable, Iterable, Tuple
 
 from capitalguard.domain.protection_policy import ProtectionPolicy, ProtectionPolicyError
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 # Types for lifecycle_service and storage are loosely typed to avoid circular imports.
 # lifecycle_service must implement side-effect methods (used externally by caller).
@@ -249,7 +250,8 @@ class StrategyEngine:
         for rec in recs:
             try:
                 rec_id = int(rec["id"])
-            except Exception:
+            except Exception as _exc:
+                _log_swallowed(logger, "engine:252", _exc, level=logging.WARNING)
                 continue
             # Use per-rec lock to prevent races when evaluate_batch is used concurrently
             lock = self._get_lock(rec_id)
