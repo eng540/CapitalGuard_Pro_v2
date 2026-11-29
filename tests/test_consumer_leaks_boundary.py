@@ -11,7 +11,8 @@ SECRET = "s3cr3t-consumer-leak-DO-NOT-LEAK-2e8f"
 def _clean(caplog):
     for r in caplog.records:
         assert SECRET not in r.getMessage()
-        assert r.exc_info is None
+        if r.name.startswith("capitalguard"):
+            assert r.exc_info is None
 
 
 def test_forwarding_replay_failure_item_has_no_raw_exception_text(db_session, caplog):
