@@ -6,11 +6,6 @@ import threading
 from decimal import Decimal
 from unittest.mock import MagicMock
 
-class _PS:
-    """Fresh safe-side price for the BE guard (entry 1668 LONG fixture)."""
-    async def get_binance_live_price(self, symbol, market="Futures"):
-        return 1700.0
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -287,7 +282,6 @@ async def test_real_breakeven_move_then_rebuild_shows_cached_stop_matching_db(db
     svc._workers_lock = asyncio.Lock()
     life = LifecycleService(repo=repo, notifier=MagicMock())
     life.alert_service = svc
-    svc.price_service = _PS()
 
     async def _no_reply(*a, **k):
         return None

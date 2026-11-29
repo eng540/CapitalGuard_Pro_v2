@@ -240,19 +240,6 @@ class PriceService:
         log.error("All price providers failed for %s", normalized)
         return None
 
-    async def get_binance_live_price(self, symbol: str, market: str = "Futures") -> Optional[float]:
-        """Binance REST price for the given market (Futures or Spot) only: no cache layer, no CoinGecko fallback, no write-back.
-        Returns None on any failure. Used by the breakeven guard, where the price must come from the
-        same venue the stop is evaluated against."""
-        if not symbol:
-            return None
-        try:
-            is_spot = str(market or "Futures").lower().startswith("spot")
-            return await BinancePricing.get_price(self._normalize_symbol(symbol), is_spot)
-        except Exception as exc:
-            _log_swallowed(log, "price_service:binance_live", exc, level=logging.WARNING)
-            return None
-
     # backward-compatible alias
     async def get_preview_price(
         self, symbol: str, market: str, force_refresh: bool = False

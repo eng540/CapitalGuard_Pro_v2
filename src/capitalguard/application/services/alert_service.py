@@ -43,7 +43,7 @@ import time
 from datetime import datetime, timezone
 
 from capitalguard.infrastructure.db.uow import session_scope
-from capitalguard.infrastructure.db.repository import RecommendationRepository, user_trade_close_fill_ok
+from capitalguard.infrastructure.db.repository import RecommendationRepository
 from capitalguard.infrastructure.db.models import (
     Recommendation,
     UserTrade,
@@ -474,7 +474,7 @@ class AlertService:
                 if isinstance(payload, (list, tuple)):
                     if len(payload) == 4:
                         symbol, market, low_raw, high_raw = payload
-                        close_raw = None  # no close in a 4-tuple: the stop fill falls back to the stop level
+                        close_raw = high_raw
                     elif len(payload) >= 5:
                         symbol, market, low_raw, high_raw, close_raw = payload[:5]
                     else:
@@ -485,7 +485,7 @@ class AlertService:
                     market    = payload.get("market", "Futures")
                     low_raw   = payload.get("low")
                     high_raw  = payload.get("high")
-                    close_raw = payload.get("close")  # absent -> None, never a manufactured high
+                    close_raw = payload.get("close", high_raw)
                 else:
                     queue.task_done()
                     continue
@@ -493,7 +493,7 @@ class AlertService:
                 try:
                     low_price   = Decimal(str(low_raw))
                     high_price  = Decimal(str(high_raw))
-                    close_price = Decimal(str(close_raw)) if close_raw is not None else None
+                    close_price = Decimal(str(close_raw))
                 except Exception:
                     queue.task_done()
                     continue
@@ -501,7 +501,7 @@ class AlertService:
                 tick = {
                     "high":  high_price,
                     "low":   low_price,
-                    "close": close_price if close_price is not None else high_price,
+                    "close": close_price,
                     "ts":    int(time.time()),
                 }
 
@@ -527,7 +527,7 @@ class AlertService:
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
                     try:
-                        acts = await self._evaluate_core_triggers(trig, high_price, low_price, close_price)
+                        acts = await self._evaluate_core_triggers(trig, high_price, low_price)
                         if acts:
                             core_actions.extend(acts)
                     except Exception as _e:
@@ -716,10 +716,6 @@ class AlertService:
                     "status": trade.status,
                     "order_type": OrderTypeEnum.LIMIT,
                     "market": "Futures",
-                    # The tick stream is Futures-only. A close-based paper stop fill is allowed only when the
-                    # trade's venue is Futures: source rec market Futures, or an untracked manual/forward trade
-                    # (legacy Futures assumption, unverified). Spot, unknown or source-gone keep the stop fill.
-                    "close_fill_ok": user_trade_close_fill_ok(trade),
                     "processed_events": {
                         e.event_type for e in (getattr(trade, "events", []) or [])
                     },
@@ -916,34 +912,11 @@ class AlertService:
             if cond == "ENTRY":        return high_price >= target_price
         return False
 
-    @staticmethod
-    def _paper_stop_fill(side: Optional[str], stop: Any, observed: Optional[Decimal]) -> Any:
-        """Prospective paper stop fill: never better than the stop.
-        LONG sells: min(stop, observed). SHORT buys: max(stop, observed).
-        No observed price (None/non-finite) -> the stop level, as before.
-        Only called after the SL condition is met; TP and entry are unchanged."""
-        try:
-            stop_d = Decimal(str(stop))
-            if observed is None:
-                return stop
-            obs = Decimal(str(observed))
-            if not obs.is_finite() or obs <= 0:
-                return stop
-        except (InvalidOperation, ValueError, TypeError):
-            return stop
-        s = (side or "").upper()
-        if s == "LONG":
-            return min(stop_d, obs)
-        if s == "SHORT":
-            return max(stop_d, obs)
-        return stop
-
     async def _evaluate_core_triggers(
         self,
         trigger: Dict[str, Any],
         high_price: Decimal,
         low_price: Decimal,
-        close_price: Optional[Decimal] = None,
     ) -> List[BaseAction]:
         actions: List[BaseAction] = []
         item_id         = trigger.get("id")
@@ -970,7 +943,7 @@ class AlertService:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            actions.append(CloseAction(rec_id=item_id, price=self._paper_stop_fill(side, sl_price, close_price), reason="SL_HIT"))
+                            actions.append(CloseAction(rec_id=item_id, price=sl_price, reason="SL_HIT"))
                             return actions
 
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):
@@ -1001,8 +974,7 @@ class AlertService:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            await self.lifecycle_service.process_user_trade_sl_hit_event(
-                                item_id, self._paper_stop_fill(side, sl_price, close_price if trigger.get("close_fill_ok", False) else None))
+                            await self.lifecycle_service.process_user_trade_sl_hit_event(item_id, sl_price)
                             return actions
 
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):

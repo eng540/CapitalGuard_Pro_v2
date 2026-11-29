@@ -46,7 +46,7 @@ def _lifecycle(trade):
         trade.open_size_percent = Decimal(str(trade.open_size_percent)) - close_percent
         return trade
 
-    async def breakeven(_telegram_id, _trade_id, _session, **_kw):
+    async def breakeven(_telegram_id, _trade_id, _session):
         trade.stop_loss = trade.entry
         return trade
 
@@ -347,74 +347,3 @@ async def test_pending_entry_update_rejects_activated_or_invalid_entry_before_li
     with pytest.raises(WebCommandError, match="positive finite"):
         await service.update_pending_user_trade_entry(db_session, actor_telegram_id=83015, public_ref=pending.public_ref, entry=Decimal("0"), idempotency_key="entry-zero", lifecycle_service=lifecycle)
     assert lifecycle.update_pending_user_trade_entry_async.await_count == 0
-
-
-@pytest.mark.parametrize("message", [
-    "Cannot move to BE: live price unavailable, try again.",
-    "Cannot move to BE: price is already beyond the breakeven level.",
-])
-async def test_breakeven_guard_refusal_is_a_webcommanderror_and_leaves_no_idempotency_record(db_session, message):
-    trade = _trade(db_session, 83014, "USR-083014/T-0001")
-    lifecycle = _lifecycle(trade)
-    lifecycle.move_user_trade_stop_to_breakeven_async = AsyncMock(side_effect=ValueError(message))
-    service = WebCommandService()
-    kw = dict(actor_telegram_id=83014, public_ref=trade.public_ref, idempotency_key="breakeven-guard-key", lifecycle_service=lifecycle)
-
-    with pytest.raises(WebCommandError) as first:
-        await service.move_user_trade_stop_to_breakeven(db_session, **kw)
-    assert str(first.value) == message
-
-    # Not recorded, so the same key can succeed once the price is safe.
-    async def ok(_t, _i, _s):
-        trade.stop_loss = trade.entry
-        return trade
-    lifecycle.move_user_trade_stop_to_breakeven_async = AsyncMock(side_effect=ok)
-    done = await service.move_user_trade_stop_to_breakeven(db_session, **kw)
-    assert done["ok"] is True and done["replayed"] is False
-
-
-async def test_breakeven_other_valueerror_is_not_swallowed_or_remapped(db_session):
-    trade = _trade(db_session, 83015, "USR-083015/T-0001")
-    lifecycle = _lifecycle(trade)
-    lifecycle.move_user_trade_stop_to_breakeven_async = AsyncMock(side_effect=ValueError("some other upstream text"))
-    with pytest.raises(ValueError) as e:
-        await WebCommandService().move_user_trade_stop_to_breakeven(
-            db_session, actor_telegram_id=83015, public_ref=trade.public_ref,
-            idempotency_key="breakeven-other", lifecycle_service=lifecycle)
-    assert type(e.value) is ValueError and str(e.value) == "some other upstream text"
-
-
-async def test_breakeven_web_price_snapshot_is_taken_before_the_row_lock_and_passed_to_lifecycle(db_session, monkeypatch):
-    from decimal import Decimal as _D
-    from sqlalchemy.orm import Query
-    trade = _trade(db_session, 83016, "USR-083016/T-0001")
-    lifecycle = _lifecycle(trade)
-    order = []
-
-    async def snapshot(asset, market="Futures"):
-        order.append(("snapshot", asset))
-        return (asset, _D("105"))
-    lifecycle.snapshot_breakeven_price_async = snapshot
-    real = Query.with_for_update
-
-    def spy(self, *a, **k):
-        order.append("lock")
-        return real(self, *a, **k)
-    monkeypatch.setattr(Query, "with_for_update", spy)
-
-    await WebCommandService().move_user_trade_stop_to_breakeven(
-        db_session, actor_telegram_id=83016, public_ref=trade.public_ref,
-        idempotency_key="breakeven-order", lifecycle_service=lifecycle)
-
-    assert order[0] == ("snapshot", trade.asset) and "lock" in order and order.index("lock") > 0
-    kw = lifecycle.move_user_trade_stop_to_breakeven_async.await_args.kwargs
-    assert kw["be_price_snapshot"] == (trade.asset, _D("105"))
-
-
-async def test_breakeven_web_without_snapshot_support_still_calls_lifecycle_without_kwarg(db_session):
-    trade = _trade(db_session, 83017, "USR-083017/T-0001")
-    lifecycle = _lifecycle(trade)  # no snapshot method on this double
-    await WebCommandService().move_user_trade_stop_to_breakeven(
-        db_session, actor_telegram_id=83017, public_ref=trade.public_ref,
-        idempotency_key="breakeven-nosnap", lifecycle_service=lifecycle)
-    assert lifecycle.move_user_trade_stop_to_breakeven_async.await_args.kwargs == {}

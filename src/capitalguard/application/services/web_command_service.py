@@ -24,12 +24,6 @@ from capitalguard.infrastructure.db.repository import UserRepository
 logger = logging.getLogger(__name__)
 
 
-_BE_GUARD_REFUSALS = frozenset({
-    "Cannot move to BE: live price unavailable, try again.",
-    "Cannot move to BE: price is already beyond the breakeven level.",
-})
-
-
 class WebCommandError(ValueError):
     """Raised when a privileged Web command violates the Core command boundary."""
 
@@ -969,19 +963,6 @@ class WebCommandService:
         normalized_ref = public_ref.strip()
         if not normalized_ref:
             raise WebCommandError("UserTrade public reference is required")
-        # BE price guard: the external price fetch happens BEFORE the row lock below (plain column read, no lock).
-        be_snapshot = None
-        snapshot_fn = getattr(lifecycle_service, "snapshot_breakeven_price_async", None)
-        if snapshot_fn is not None:
-            identity_fn = getattr(lifecycle_service, "user_trade_be_identity", None)
-            if identity_fn is not None:
-                pre_identity = identity_fn(session, UserTrade.user_id == actor.id, UserTrade.public_ref == normalized_ref)
-            else:
-                pre_identity = session.query(UserTrade.asset).filter(
-                    UserTrade.user_id == actor.id,
-                    UserTrade.public_ref == normalized_ref,
-                ).scalar()
-            be_snapshot = await snapshot_fn(pre_identity)
         trade = session.query(UserTrade).filter(
             UserTrade.user_id == actor.id,
             UserTrade.public_ref == normalized_ref,
@@ -1004,16 +985,9 @@ class WebCommandService:
             raise WebCommandError("UserTrade is already cancelled")
         if trade.status != UserTradeStatusEnum.ACTIVATED:
             raise WebCommandError("Only an activated UserTrade can move its stop to breakeven")
-        try:
-            snapshot_kw = {"be_price_snapshot": be_snapshot} if be_snapshot is not None else {}
-            updated_trade = await lifecycle_service.move_user_trade_stop_to_breakeven_async(
-                str(actor_telegram_id), trade.id, session, **snapshot_kw,
-            )
-        except ValueError as exc:
-            # Only the BE price guard's two static refusals are surfaced; any other ValueError keeps propagating.
-            if str(exc) in _BE_GUARD_REFUSALS:
-                raise WebCommandError(str(exc)) from exc
-            raise
+        updated_trade = await lifecycle_service.move_user_trade_stop_to_breakeven_async(
+            str(actor_telegram_id), trade.id, session,
+        )
         response = {
             "ok": True,
             "entity_type": "USER_TRADE",

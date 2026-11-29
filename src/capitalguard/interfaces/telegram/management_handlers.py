@@ -88,8 +88,6 @@ _LIST_HEADER_TITLES = {
 # Static validation messages the lifecycle raises as plain ValueError (hand-written constants). Only these
 # exact strings, and the fixed-shape patterns below, are shown to the user.
 _SAFE_VALIDATION_MESSAGES = frozenset({
-    'Cannot move to BE: live price unavailable, try again.',
-    'Cannot move to BE: price is already beyond the breakeven level.',
     'BREAK_EVEN requires a positive profit threshold',
     'FIXED requires a positive profit stop price',
     'LONG stop_loss must be below entry',
