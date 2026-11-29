@@ -44,28 +44,101 @@ def _iter_log_calls(tree):
             yield node
 
 
+def _bound_exception_handlers(tree):
+    """Every ExceptHandler with its bound exception name (None if unbound)."""
+    return [h for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler)]
+
+
+def _is_type_name_only(node, bound):
+    """True only for exactly type(<bound>).__name__ ."""
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "__name__"
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "type"
+        and len(node.value.args) == 1
+        and isinstance(node.value.args[0], ast.Name)
+        and node.value.args[0].id == bound
+    )
+
+
+def _walk_skipping_allowed(node, bound):
+    """Depth-first walk that does not descend into type(<bound>).__name__."""
+    if _is_type_name_only(node, bound):
+        return
+    yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _walk_skipping_allowed(child, bound)
+
+
+def _find_raw_exception_refs(call, bound):
+    """Lines where the bound exception appears outside type(name).__name__."""
+    return [
+        sub.lineno
+        for sub in _walk_skipping_allowed(call, bound)
+        if isinstance(sub, ast.Name) and sub.id == bound
+    ]
+
+
 @pytest.mark.parametrize("rel", B2B1_CONVERTED)
 def test_no_raw_exception_logging_patterns(rel):
     tree = ast.parse((SRC / rel).read_text())
-    for call in _iter_log_calls(tree):
-        assert call.func.attr != "exception", f"{rel}: log.exception remains"
-        for kw in call.keywords:
-            assert not (
-                kw.arg == "exc_info"
-                and isinstance(kw.value, ast.Constant)
-                and kw.value.value is True
-            ), f"{rel}: exc_info=True remains"
-        for arg in call.args:
-            if isinstance(arg, ast.JoinedStr):
-                names = {
-                    v.value.id
-                    for v in ast.walk(arg)
-                    if isinstance(v, ast.FormattedValue)
-                    and isinstance(v.value, ast.Name)
-                }
-                assert not names & {"e", "ex", "exc", "err"}, (
-                    f"{rel}: f-string exception interpolation remains: {names}"
-                )
+    for handler in _bound_exception_handlers(tree):
+        bound = handler.name  # None when the handler binds no name
+        for node in ast.walk(handler):
+            if isinstance(node, ast.ExceptHandler) and node is not handler:
+                continue  # nested handlers checked on their own
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in LOG_METHODS
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in {"log", "logger", "logging"}
+            ):
+                assert node.func.attr != "exception", f"{rel}: log.exception remains"
+                for kw in node.keywords:
+                    assert not (
+                        kw.arg == "exc_info"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                    ), f"{rel}: exc_info=True remains"
+                if bound:
+                    bad = _find_raw_exception_refs(node, bound)
+                    assert not bad, f"{rel}: raw exception reference in log call (lines {bad})"
+            # traceback module helpers must not appear in handlers at all
+            if isinstance(node, ast.Name) and node.id == "traceback":
+                pytest.fail(f"{rel}: traceback helper reference (line {node.lineno})")
+        # nested handler rebinding the same name would NameError an outer use
+        if bound:
+            for nested in ast.walk(handler):
+                if (
+                    isinstance(nested, ast.ExceptHandler)
+                    and nested is not handler
+                    and nested.name == bound
+                ):
+                    pytest.fail(
+                        f"{rel}: nested handler rebinds {bound!r} (line {nested.lineno})"
+                    )
+
+
+def test_guard_catches_raw_reference_mutation(tmp_path):
+    """Self-test: the guard must fail on raw uses of the bound exception."""
+    src = """
+def f():
+    try:
+        g()
+    except Exception as boom:
+        log.error("failed %s", boom)
+"""
+    tree = ast.parse(src)
+    handler = _bound_exception_handlers(tree)[0]
+    calls = [
+        n
+        for n in ast.walk(handler)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+    ]
+    assert _find_raw_exception_refs(calls[0], handler.name), "guard missed a raw reference"
 
 
 def _canary_records(caplog):
