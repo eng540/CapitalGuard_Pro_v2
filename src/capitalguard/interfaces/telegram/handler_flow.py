@@ -6,6 +6,7 @@ after a group-0 handler (channel linking, historical intake) already answered it
 update calls `consumes_update` so the update has exactly one outcome.
 """
 import functools
+import logging
 
 from telegram.ext import ApplicationHandlerStop
 
@@ -33,3 +34,41 @@ def consumes_update(callback):
         raise ApplicationHandlerStop(state)
 
     return _consumer
+
+
+log = logging.getLogger(__name__)
+
+SAFE_FAILURE_TEXT = "⚠️ تعذّر إكمال العملية بسبب خطأ غير متوقع. حاول مرة أخرى لاحقًا."
+USER_NOTIFIED_ATTR = "cg_user_notified"
+
+
+def mark_user_notified(exc: BaseException) -> None:
+    """Record that the user already received a failure reply for this exception (best effort)."""
+    try:
+        setattr(exc, USER_NOTIFIED_ATTR, True)
+    except Exception as attr_error:  # exception types that refuse attributes
+        log.debug("Could not mark exception as notified: error_type=%s", type(attr_error).__name__)
+
+
+async def safe_update_error_handler(update, context) -> None:
+    """Application error handler: type-only log, one fixed safe reply, never raises.
+
+    No exc_info, no str(exc), no traceback and no update content: exception text can carry a bot token, a
+    database URL or a provider response. A reply is sent once, only when the update has a message to answer and
+    no earlier layer (the UoW decorator) already told the user.
+    """
+    error = getattr(context, "error", None)
+    log.error(
+        "Update handler failed: error_type=%s update_type=%s",
+        type(error).__name__,
+        type(update).__name__,
+    )
+    if error is not None and getattr(error, USER_NOTIFIED_ATTR, False):
+        return
+    message = getattr(update, "effective_message", None)
+    if message is None:
+        return
+    try:
+        await message.reply_text(SAFE_FAILURE_TEXT)
+    except Exception as notify_error:  # a failing notice must not raise out of the error handler
+        log.error("Failure notice not sent: error_type=%s", type(notify_error).__name__)

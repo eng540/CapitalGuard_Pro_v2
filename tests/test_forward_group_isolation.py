@@ -4,6 +4,7 @@ PTB runs one handler per group; group 1 still runs after a group-0 handler unles
 These tests drive Application.process_update with real Update objects and the real registration order.
 """
 import asyncio
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 import pytest
@@ -186,3 +187,150 @@ def test_inactive_user_return_is_consumed_and_gets_the_access_denied_reply_once(
     asyncio.run(_run(app, _update(app, "TEST ONLY: verification message. Not a signal.")))
     assert CALLS == [], CALLS
     assert len(replies) == 1 and "Access Denied" in replies[0], replies
+
+
+# ---- real application error handler (interfaces/api/main.py) -------------------------------------------------
+
+import logging
+
+SECRET = "123456:SECRET-TOKEN-SHOULD-NEVER-APPEAR"
+DBURL = "postgresql://user:SECRETPASS@db.internal/prod"
+
+
+class _Boom(Exception):
+    pass
+
+
+def _real_error_handler():
+    from capitalguard.interfaces.api import main as api_main
+    return api_main.error_handler
+
+
+def _ctx(error):
+    return SimpleNamespace(error=error, application=None)
+
+
+def _upd(replies, fail=False):
+    async def reply_text(text, **k):
+        if fail:
+            raise ConnectionError(f"send failed {SECRET}")
+        replies.append(text)
+    return SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply_text))
+
+
+
+def _chained():
+    try:
+        try:
+            raise ConnectionError(f"https://api.telegram.org/bot{SECRET}/getFile {DBURL}")
+        except ConnectionError as inner:
+            raise _Boom(f"wrapped {SECRET}") from inner
+    except _Boom as e:
+        return e
+
+
+def test_real_error_handler_logs_type_only_and_replies_once_with_the_safe_text(caplog):
+    replies = []
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_real_error_handler()(_upd(replies), _ctx(_chained())))
+    text = caplog.text
+    assert SECRET not in text and "SECRETPASS" not in text and "api.telegram.org" not in text
+    assert all(r.exc_info is None for r in caplog.records)
+    assert "error_type=_Boom" in text
+    from capitalguard.interfaces.telegram.handler_flow import SAFE_FAILURE_TEXT
+    assert replies == [SAFE_FAILURE_TEXT]
+    assert SECRET not in replies[0]
+
+
+def test_real_error_handler_does_not_raise_or_recurse_when_the_notice_fails(caplog):
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_real_error_handler()(_upd([], fail=True), _ctx(_chained())))
+    assert SECRET not in caplog.text and all(r.exc_info is None for r in caplog.records)
+    assert "Failure notice not sent: error_type=ConnectionError" in caplog.text
+
+
+def test_real_error_handler_without_a_reply_target_only_logs(caplog):
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_real_error_handler()(SimpleNamespace(effective_message=None), _ctx(_chained())))
+    assert "error_type=_Boom" in caplog.text
+
+
+def test_real_error_handler_skips_the_reply_when_the_uow_already_notified():
+    from capitalguard.interfaces.telegram.handler_flow import mark_user_notified
+    replies, e = [], _chained()
+    mark_user_notified(e)
+    asyncio.run(_real_error_handler()(_upd(replies), _ctx(e)))
+    assert replies == []
+
+
+def test_uow_rollback_log_is_type_only_and_marks_the_exception_notified(monkeypatch, caplog):
+    from capitalguard.infrastructure.db import uow
+
+    class Sess:
+        def commit(self): pass
+        def rollback(self): pass
+    monkeypatch.setattr(uow, "SessionScoped", type("S", (), {"__new__": lambda cls: Sess(), "remove": staticmethod(lambda: None)}))
+    monkeypatch.setattr(uow, "UserRepository", lambda s: SimpleNamespace(find_by_telegram_id=lambda i: None))
+    replies = []
+
+    async def reply_text(text, **k):
+        replies.append(text)
+
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=9), effective_message=SimpleNamespace(reply_text=reply_text))
+
+    @uow.uow_transaction
+    async def failing(update, context, db_session, db_user):
+        raise _Boom(f"x {SECRET} {DBURL}")
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(_Boom) as ei:
+            asyncio.run(failing(update, SimpleNamespace()))
+    assert SECRET not in caplog.text and "SECRETPASS" not in caplog.text
+    assert all(r.exc_info is None for r in caplog.records)
+    assert getattr(ei.value, "cg_user_notified", False) is True
+    assert len(replies) == 1
+
+
+def test_uow_notify_failure_is_logged_type_only(monkeypatch, caplog):
+    from capitalguard.infrastructure.db import uow
+
+    class Sess:
+        def commit(self): pass
+        def rollback(self): pass
+    monkeypatch.setattr(uow, "SessionScoped", type("S", (), {"__new__": lambda cls: Sess(), "remove": staticmethod(lambda: None)}))
+    monkeypatch.setattr(uow, "UserRepository", lambda s: SimpleNamespace(find_by_telegram_id=lambda i: None))
+
+    async def reply_text(text, **k):
+        raise ConnectionError(f"send failed {SECRET}")
+
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=9), effective_message=SimpleNamespace(reply_text=reply_text))
+
+    @uow.uow_transaction
+    async def failing(update, context, db_session, db_user):
+        raise _Boom("x")
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(_Boom) as ei:
+            asyncio.run(failing(update, SimpleNamespace()))
+    assert SECRET not in caplog.text
+    assert "Failed to notify user of handler error: error_type=ConnectionError" in caplog.text
+    assert not getattr(ei.value, "cg_user_notified", False)
+
+
+def test_consumer_failure_through_the_real_error_handler_gives_one_reply_and_never_the_legacy_card(monkeypatch, caplog):
+    replies = []
+    app = _mk_app(monkeypatch, "raise")
+    app.add_error_handler(_real_error_handler())
+    upd = _update(app, "TEST ONLY: verification message. Not a signal.")
+    from telegram import Message
+
+    async def reply_text(self, text, **k):
+        replies.append(text)
+
+    monkeypatch.setattr(Message, "reply_text", reply_text)
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run(app, upd))
+    from capitalguard.interfaces.telegram.handler_flow import SAFE_FAILURE_TEXT
+    assert CALLS == ["direct_historical"], CALLS
+    assert replies == [SAFE_FAILURE_TEXT], replies
+    assert all(r.exc_info is None for r in caplog.records)

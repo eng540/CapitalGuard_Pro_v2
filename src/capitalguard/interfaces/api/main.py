@@ -25,6 +25,7 @@ from telegram.ext import Application, ContextTypes, BasePersistence
 from capitalguard.config import settings, validate_r5_noncommercial_controls
 from capitalguard.boot import bootstrap_app, build_services
 from capitalguard.interfaces.telegram.handlers import register_all_handlers
+from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
 from capitalguard.interfaces.api.routers import v1 as v1_router
@@ -256,7 +257,8 @@ async def observe_http_request(request: Request, call_next):
     return response
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    log.error("Exception while handling an update:", exc_info=context.error)
+    # Type-only log and one fixed safe reply: exception text/tracebacks can carry the bot token or DB URL.
+    await safe_update_error_handler(update, context)
 
 @app.on_event("startup")
 async def on_startup():

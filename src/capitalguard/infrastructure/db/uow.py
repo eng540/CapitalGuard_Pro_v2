@@ -22,6 +22,14 @@ from .repository import UserRepository
 
 log = logging.getLogger(__name__)
 
+
+def _mark_user_notified(exc: BaseException) -> None:
+    """Tell the application error handler this failure already got a user-facing reply (best effort)."""
+    try:
+        setattr(exc, "cg_user_notified", True)
+    except Exception as attr_error:
+        log.debug("Could not mark exception as notified: error_type=%s", type(attr_error).__name__)
+
 # --- Database Engine & Session Setup ---
 
 try:
@@ -129,7 +137,8 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
             return result
         
         except Exception as e:
-            log.error(f"UoW Decorator: Session {id(session)} rollback for handler {func.__name__} due to: {e}", exc_info=True)
+            # Type-only: exception text/tracebacks can carry the bot token or DB URL.
+            log.error("UoW Decorator: rollback for handler %s error_type=%s", func.__name__, type(e).__name__)
             session.rollback()
             
             # Try to inform the user of the error
@@ -138,8 +147,9 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
                     "An unexpected error occurred. The operation was cancelled. "
                     "The admin has been notified."
                 )
+                _mark_user_notified(e)
             except Exception as notify_e:
-                log.error(f"Failed to notify user of handler error: {notify_e}")
+                log.error("Failed to notify user of handler error: error_type=%s", type(notify_e).__name__)
                 
             # (Rethrow the exception so PTB's error handler can log it)
             raise
