@@ -25,12 +25,16 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 log = logging.getLogger(__name__)
 
 _RECONNECT_BASE_S = 5.0
-_RECONNECT_MAX_S = 300.0
+_RECONNECT_MAX_S = 60.0
 
 
 def reconnect_delay(consecutive_failures: int) -> float:
-    """5s, 10s, 20s ... capped at 300s. Resets to 5s after a successful connect."""
-    n = max(1, int(consecutive_failures))
+    """5s, 10s, 20s, 40s, then 60s. Resets to 5s after a successful connect.
+
+    Triggers depend on this feed, so the cap is short (a restored feed is picked up within a minute).
+    The exponent is bounded so a very long outage cannot overflow.
+    """
+    n = min(max(1, int(consecutive_failures)), 16)
     return min(_RECONNECT_BASE_S * (2 ** (n - 1)), _RECONNECT_MAX_S)
 
 

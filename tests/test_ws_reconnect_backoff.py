@@ -7,7 +7,9 @@ from capitalguard.infrastructure.market import ws_client as wc
 
 
 def test_delay_doubles_and_caps():
-    assert [wc.reconnect_delay(n) for n in (1, 2, 3, 4, 7, 8, 50)] == [5, 10, 20, 40, 300, 300, 300]
+    assert [wc.reconnect_delay(n) for n in (1, 2, 3, 4, 5, 8, 50)] == [5, 10, 20, 40, 60, 60, 60]
+    for n in (0, -3, 1024, 1025, 10**6):
+        assert 5 <= wc.reconnect_delay(n) <= 60
 
 
 def test_failure_logging_is_sparse():
@@ -41,7 +43,7 @@ def test_blocked_endpoint_backs_off_and_logs_sparsely(monkeypatch):
 
     monkeypatch.setattr(wc, "log", _Spy())
     asyncio.run(client._listen_loop())
-    assert delays[:8] == [5, 10, 20, 40, 80, 160, 300, 300] and set(delays[8:]) == {300}
+    assert delays[:8] == [5, 10, 20, 40, 60, 60, 60, 60] and set(delays[8:]) == {60}
     errors = [m for lvl, m in records if lvl >= logging.WARNING]
     assert len(errors) == 4  # failures 1, 2, 3 and 10 of 12
     assert all("blocked" not in m for m in errors)
