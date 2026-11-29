@@ -143,8 +143,25 @@ def _build_openrouter_openai_style_payload(image_b64: str, mime: str) -> Dict[st
 # Main function: parse_with_vision
 # ------------------------
 
+def _classify_reported_error(text: Any) -> str:
+    """Model-declared error text is untrusted model output: log a fixed label, never the text."""
+    t = str(text or "").strip().lower()
+    if t.startswith("financial"):
+        return "financial_validation"
+    if t.startswith("missing"):
+        return "missing_fields"
+    return "other"
+
+
+def _credit_content_answer(router: Any, route: Any) -> None:
+    """A 2xx answer whose content is not a usable signal is a content verdict, not provider ill-health
+    (same rule as the text path). Called only where a non-empty, parsed answer was received."""
+    if router is not None and route is not None:
+        router.record_success(route)
+
+
 _PROVIDER_SIDE_ERRORS = ("empty_text", "extractor_exception", "postprocess_exception", "google_direct")
-_INVALID_ERRORS = ("financial_consistency_failed", "entry_sl_parse_error", "llm_reported:Financial")
+_INVALID_ERRORS = ("financial_consistency_failed", "entry_sl_parse_error", "llm_reported:financial_validation")
 
 
 def _content_verdict(attempted: List[Dict[str, Any]], final_errors: List[str]) -> Optional[str]:
@@ -299,8 +316,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 else: # Default to OpenAI
                     raw_text = _extract_openai_response(resp_json)
             except Exception as e:
-                log.exception(f"Extractor error: {e}")
-                final_errors.append(f"extractor_exception:{e}")
+                log.error("Extractor error (%s)", type(e).__name__)
+                final_errors.append(f"extractor_exception:{type(e).__name__}")
                 if router is not None and active_route is not None:
                     router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
                 continue
@@ -323,8 +340,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 if isinstance(parsed_json, str) and parsed_json.strip().startswith(('{', '[')):
                     parsed_json = json.loads(parsed_json)
             except Exception as e:
-                log.error(f"JSON decode error after extraction: {e}. Snippet: {json_block[:200]}", exc_info=True)
-                final_errors.append(f"json_decode:{e}")
+                log.error("JSON decode error after extraction (%s)", type(e).__name__)
+                final_errors.append(f"json_decode:{type(e).__name__}")
                 if router is not None and active_route is not None:
                     router.record_success(active_route)  # provider answered; content verdict, not ill-health
                 continue
@@ -336,11 +353,12 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 selected_signal = _smart_signal_selector(parsed_json)
                 if selected_signal:
                     parsed_object = selected_signal
-                    log.info(f"Selected signal: {parsed_object.get('asset')}")
+                    log.info("Selected one signal from an array response")
                 else:
                     log.warning("JSON array received, but no valid/complete signals found.")
                     final_errors.append("no_valid_signal_in_array")
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "no_valid_signal_in_array"}))
+                    _credit_content_answer(router, active_route)
                     continue # Try next candidate
             elif isinstance(parsed_json, dict):
                 parsed_object = parsed_json
@@ -353,13 +371,16 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
             # --- End v5.0 Fix ---
 
             if parsed_object.get("error"):
-                final_errors.append(f"llm_reported:{parsed_object.get('error')}")
-                telemetry_log.info(json.dumps({**meta, "success": False, "error": "llm_reported", "detail": parsed_object.get('error')}))
+                reported = _classify_reported_error(parsed_object.get("error"))
+                final_errors.append(f"llm_reported:{reported}")
+                telemetry_log.info(json.dumps({**meta, "success": False, "error": "llm_reported", "detail": reported}))
+                _credit_content_answer(router, active_route)
                 continue
 
             required = ["asset", "side", "entry", "stop_loss", "targets"]
             if not all(k in parsed_object for k in required):
                 final_errors.append(f"missing_keys_family_{call_family}")
+                _credit_content_answer(router, active_route)
                 telemetry_log.info(json.dumps({**meta, "success": False, "error": "missing_keys", "missing": [k for k in required if k not in parsed_object]}))
                 continue
 
@@ -370,6 +391,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 sl_val = parse_decimal_token(str(parsed_object["stop_loss"]))
                 if entry_val is None or sl_val is None:
                     final_errors.append("entry_sl_parse_error")
+                    _credit_content_answer(router, active_route)
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "entry_sl_parse"}))
                     continue
                 parsed_object["entry"] = entry_val # Return Decimal
@@ -377,6 +399,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 
                 if not _financial_consistency_check(parsed_object):
                     final_errors.append("financial_consistency_failed")
+                    _credit_content_answer(router, active_route)
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "financial_check"}))
                     continue
 
@@ -390,8 +413,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 return parsed_object  # ✅ SUCCESS (Returns dict with Decimals)
 
             except Exception as e:
-                log.exception(f"Postprocess error: {e}")
-                final_errors.append(f"postprocess_exception:{e}")
+                log.error("Postprocess error (%s)", type(e).__name__)
+                final_errors.append(f"postprocess_exception:{type(e).__name__}")
                 continue
         
         else: # Primary call failed
@@ -445,8 +468,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                             return parsed2 # ✅ SUCCESS (on fallback)
                             
                     except Exception as e:
-                        log.exception(f"google_direct_fallback postprocess error: {e}")
-                        final_errors.append(f"google_direct_postprocess:{e}")
+                        log.error("google_direct_fallback postprocess error (%s)", type(e).__name__)
+                        final_errors.append(f"google_direct_postprocess:{type(e).__name__}")
                         continue
 
     # nothing succeeded

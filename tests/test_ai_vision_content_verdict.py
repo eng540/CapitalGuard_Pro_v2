@@ -96,3 +96,86 @@ def test_manager_surfaces_the_honest_message_and_code(monkeypatch):
     out = asyncio.run(parsing_manager.ParsingManager(1, image_url="https://example.invalid/s.png").analyze_image())
     assert out["status"] == "error" and out["error_code"] == "no_signal"
     assert "unavailable" not in out["error"]
+
+
+# --- circuit health: content verdicts credit the route like the text path; provider failures still open it ---
+
+def _routes_for(monkeypatch, replies):
+    _setup(monkeypatch, replies)
+    return image_parser.get_provider_router()
+
+
+def test_repeated_no_signal_images_never_open_the_circuit(monkeypatch):
+    router = _routes_for(monkeypatch, [MISSING, MISSING])
+    for _ in range(6):
+        assert _run() == {"__error_code__": "no_signal"}
+    assert router._circuits == {}
+    assert [r.name for r in router.routes_for("vision")] == ["r0", "r1"]
+
+
+def test_repeated_invalid_numbers_do_not_open_the_circuit(monkeypatch):
+    router = _routes_for(monkeypatch, [INVALID, INVALID])
+    for _ in range(6):
+        assert _run() == {"__error_code__": "invalid_signal"}
+    assert router._circuits == {}
+
+
+def test_provider_failures_still_open_the_circuit(monkeypatch):
+    router = _routes_for(monkeypatch, [DOWN, DOWN])
+    for _ in range(4):
+        _run()
+    assert [r.name for r in router.routes_for("vision")] == []
+
+
+def test_a_postprocess_exception_is_not_credited_as_healthy(monkeypatch):
+    bad = (True, _body({"asset": "ETHUSDT", "side": "LONG", "entry": "x1", "stop_loss": "90", "targets": 5}), 200, "")
+    router = _routes_for(monkeypatch, [bad, bad])
+    seen = []
+    real = router.record_success
+    monkeypatch.setattr(router, "record_success", lambda route: (seen.append(route.name), real(route)))
+    _run()
+    # entry parse failure is a content verdict (credited); an exception inside post-processing is not
+    monkeypatch.setattr(image_parser, "normalize_targets", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    seen.clear()
+    _setup(monkeypatch, [GOOD, GOOD])
+    r2 = image_parser.get_provider_router()
+    monkeypatch.setattr(r2, "record_success", lambda route: seen.append(route.name))
+    assert _run() == {"__error_code__": "provider_unavailable"}
+    assert seen == []
+
+
+# --- logs: model output and exception text never reach the log (negative control with a marker) ---
+
+SECRET = "SECRETMARK-9f3a"
+
+
+def test_model_declared_error_text_is_not_logged(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    reply = (True, _body({"error": f"Missing required fields {SECRET}"}), 200, "")
+    _setup(monkeypatch, [reply, reply])
+    assert _run() == {"__error_code__": "no_signal"}
+    assert SECRET not in caplog.text
+
+
+def test_exception_and_undecodable_model_text_are_not_logged(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    garbled = (True, {"choices": [{"message": {"content": "{" + SECRET + " not json"}}]}, 200, "")
+    _setup(monkeypatch, [garbled, garbled])
+    _run()
+    assert SECRET not in caplog.text
+    monkeypatch.setattr(image_parser, "normalize_targets", lambda *a, **k: (_ for _ in ()).throw(RuntimeError(SECRET)))
+    _setup(monkeypatch, [GOOD, GOOD])
+    _run()
+    assert SECRET not in caplog.text
+
+
+def test_content_answer_resets_earlier_transient_failure_count(monkeypatch):
+    """A 200 content verdict must credit the route (clear its failure streak), like the text path."""
+    router = _routes_for(monkeypatch, [MISSING, MISSING])
+    for r in router.routes_for("vision"):
+        router.record_failure(r, 503)
+        assert router._circuits[r.route_name].failures == 1
+    assert _run() == {"__error_code__": "no_signal"}
+    assert router._circuits == {}

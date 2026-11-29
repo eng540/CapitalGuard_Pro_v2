@@ -161,7 +161,7 @@ class ParsingManager:
                 self.parser_path_used = "failed"
                 self.parsed_data = None
         except Exception as e:
-            log.error(f"Vision parser failed unexpectedly: {e}", exc_info=True)
+            log.error("Vision parser failed unexpectedly (%s)", type(e).__name__)
             self.parser_path_used = "failed"
             self.parsed_data = None
 
