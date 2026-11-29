@@ -35,3 +35,12 @@ def test_rec_and_editor_command_logs_do_not_echo_text(caplog):
     for r in caplog.records:
         assert SECRET not in r.getMessage()
         assert r.exc_info is None
+
+
+def test_parse_number_except_log_is_type_only(caplog):
+    with caplog.at_level(logging.DEBUG):
+        with patch.object(parsers, "_normalize_text", side_effect=ValueError(SECRET)):
+            assert parsers.parse_number(SECRET) is None
+    recs = [r for r in caplog.records if r.name == parsers.log.name]
+    assert len(recs) == 1
+    assert SECRET not in recs[0].getMessage() and recs[0].exc_info is None
