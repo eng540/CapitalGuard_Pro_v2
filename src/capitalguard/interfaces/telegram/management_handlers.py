@@ -9,6 +9,7 @@
 #    5. SMART GATING: Only registered active users can refresh prices in channels.
 #    6. DEEP LINK TRACKING: Tracks subscription source for analytics.
 
+import html
 import logging
 from decimal import Decimal
 from typing import Optional
@@ -72,6 +73,21 @@ async def safe_edit_message(
     except Exception as e:
         log.warning(f"Failed to edit message {chat_id}:{message_id}: {e}", exc_info=True)
         return False
+
+_LIST_HEADER_TITLES = {
+    "activated": "🚀 Active Trades",
+    "watchlist": "👁️ Watchlist",
+    "history": "📜 Closed History",
+    "direct": "📝 My Trader Logs",
+    "tracked": "📡 Tracked Analyst Signals",
+}
+
+
+def _list_header(list_type: str) -> str:
+    """HTML header for a list view. An unknown list_type (callback data) is escaped, never raw HTML."""
+    title = _LIST_HEADER_TITLES.get(list_type) or html.escape(str(list_type).title(), quote=True)
+    return f"📋 <b>{title}</b>"
+
 
 class PortfolioController:
     
@@ -161,14 +177,7 @@ class PortfolioController:
                     )
                 ]
         kb = await build_open_recs_keyboard(filtered, page, price_svc, list_type)
-        header_titles = {
-            "activated": "🚀 Active Trades",
-            "watchlist": "👁️ Watchlist",
-            "history": "📜 Closed History",
-            "direct": "📝 My Trader Logs",
-            "tracked": "📡 Tracked Analyst Signals",
-        }
-        header = f"📋 <b>{header_titles.get(list_type, list_type.title())}</b>"
+        header = _list_header(list_type)
         await safe_edit_message(context.bot, update.callback_query.message.chat_id, update.callback_query.message.message_id, header, kb)
 
     @staticmethod
