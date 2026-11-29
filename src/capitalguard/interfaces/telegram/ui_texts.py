@@ -382,7 +382,7 @@ async def build_trade_card_text(rec: Recommendation, bot_username: str, is_initi
         
         return "\n".join(parts)
     except Exception as e:
-        log.error(f"Card Error: {e}", exc_info=True)
+        log.error("Card Error: error_type=%s", type(e).__name__)
         return "📊 <b>SIGNAL ERROR</b>"
 
 # --- Review Function ---
@@ -460,6 +460,6 @@ class PortfolioViews:
             else:
                 await update.effective_message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
         except BadRequest as _exc: _log_swallowed(log, "ui_texts:455", _exc, level=logging.WARNING)
-        except Exception as e: log.warning(f"Portfolio hub error: {e}")
+        except Exception as e: log.warning("Portfolio hub error: error_type=%s", type(e).__name__)
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

@@ -380,8 +380,8 @@ class PublicationOutboxService:
         while not self._stop_event.is_set():
             try:
                 await self.process_due_once()
-            except Exception:
-                logger.exception("Publication outbox worker iteration failed")
+            except Exception as exc:
+                logger.error("Publication outbox worker iteration failed: error_type=%s", type(exc).__name__)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval_seconds)
             except asyncio.TimeoutError as _exc:

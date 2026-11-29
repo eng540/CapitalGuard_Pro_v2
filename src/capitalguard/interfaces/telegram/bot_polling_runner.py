@@ -55,7 +55,7 @@ async def main() -> None:
         await ptb_app.run_polling()
 
     except Exception as e:
-        logging.critical(f"Bot polling failed: {e}", exc_info=True)
+        logging.critical("Bot polling failed: error_type=%s", type(e).__name__)
         raise
     finally:
         logging.info("Shutting down bot...")

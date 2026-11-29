@@ -157,8 +157,8 @@ async def _materialize_historical_content(db_session, db_user, receipt: Historic
         receipt.metadata_json = receipt_metadata
         db_session.flush()
         return projection
-    except Exception:
-        log.exception("Historical semantic materialization failed for receipt %s", receipt.id)
+    except Exception as exc:
+        log.error("Historical semantic materialization failed for receipt %s: error_type=%s", receipt.id, type(exc).__name__)
         metadata = dict(receipt.metadata_json or {})
         metadata["semantic_materialization"] = {
             "status": "FAILED",
@@ -487,8 +487,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             edited = False
         if not edited:
             await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
-    except Exception:
-        log.exception("Automatic historical batch finalization failed for batch %s", batch_id)
+    except Exception as exc:
+        log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
         error_text = "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."
         progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
         if progress_message_id:

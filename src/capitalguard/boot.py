@@ -162,7 +162,7 @@ def build_services(ptb_app: Optional[Application] = None) -> Dict[str, Any]:
         return services
 
     except Exception as e:
-        log.critical("Service building failed: %s", e, exc_info=True)
+        log.critical("Service building failed: error_type=%s", type(e).__name__)
         raise
 
 
@@ -191,6 +191,6 @@ def bootstrap_app(persistence: Optional[BasePersistence] = None) -> Optional[App
         return ptb_app
 
     except Exception as e:
-        log.critical("Application bootstrap failed: %s", e, exc_info=True)
+        log.critical("Application bootstrap failed: error_type=%s", type(e).__name__)
         raise
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/boot.py ---

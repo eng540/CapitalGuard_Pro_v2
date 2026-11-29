@@ -104,7 +104,7 @@ async def _check_channel_membership(update: Update, context: ContextTypes.DEFAUL
             context.user_data["is_verified_member"] = False
             return False
     except Exception as e:
-        log.warning(f"Membership check failed (User {user_id}): {e}")
+        log.warning("Membership check failed (User %s): error_type=%s", user_id, type(e).__name__)
         # If bot is not admin or channel is private/hidden, we might fail.
         # Fail safe: If verified once before, assume yes to avoid UX block, else block.
         return context.user_data.get("is_verified_member", False)
@@ -603,7 +603,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         await status_msg.delete()
 
     except Exception as e:
-        log.error(f"Export failed: {e}", exc_info=True)
+        log.error("Export failed: error_type=%s", type(e).__name__)
         await status_msg.edit_text("❌ Export failed. Please try again later.")
 
 def register_commands(app: Application):

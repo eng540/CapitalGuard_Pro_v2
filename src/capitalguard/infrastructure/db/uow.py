@@ -23,6 +23,12 @@ from .repository import UserRepository
 log = logging.getLogger(__name__)
 
 
+# Fixed user-facing failure text (no exception content, no claim that anyone was notified). Kept equal to
+# interfaces.telegram.handler_flow.SAFE_FAILURE_TEXT (a test pins the equality); the infrastructure layer
+# must not import from the interface layer.
+SAFE_FAILURE_TEXT = "⚠️ تعذّر إكمال العملية بسبب خطأ غير متوقع. حاول مرة أخرى لاحقًا."
+
+
 def _mark_user_notified(exc: BaseException) -> None:
     """Tell the application error handler this failure already got a user-facing reply (best effort)."""
     try:
@@ -62,7 +68,7 @@ try:
     log.info("Database engine and scoped session factory initialized successfully.")
 
 except Exception as e:
-    log.critical(f"Failed to initialize database engine: {e}", exc_info=True)
+    log.critical("Failed to initialize database engine: error_type=%s", type(e).__name__)
     # This is a fatal error, the application cannot run.
     raise
 
@@ -73,7 +79,7 @@ def create_tables():
         Base.metadata.create_all(engine)
         log.info("Database tables checked/created successfully.")
     except Exception as e:
-        log.critical(f"Failed to create database tables: {e}", exc_info=True)
+        log.critical("Failed to create database tables: error_type=%s", type(e).__name__)
         raise
 
 # --- Unit of Work (UoW) Context Manager ---
@@ -91,7 +97,7 @@ def session_scope() -> Generator[Session, None, None]:
         session.commit()
         log.debug(f"Session {id(session)} committed.")
     except Exception as e:
-        log.error(f"Session {id(session)} rollback due to exception: {e}", exc_info=True)
+        log.error("Session rollback due to exception: error_type=%s", type(e).__name__)
         session.rollback()
         raise
     finally:
@@ -118,7 +124,7 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
             try:
                 db_user = UserRepository(session).find_by_telegram_id(update.effective_user.id)
             except Exception as e:
-                log.error(f"UoW: Failed to fetch db_user {update.effective_user.id}: {e}", exc_info=True)
+                log.error("UoW: Failed to fetch db_user user_id=%s error_type=%s", update.effective_user.id, type(e).__name__)
                 # Don't fail the handler, just pass None
         
         try:
@@ -143,10 +149,7 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
             
             # Try to inform the user of the error
             try:
-                await update.effective_message.reply_text(
-                    "An unexpected error occurred. The operation was cancelled. "
-                    "The admin has been notified."
-                )
+                await update.effective_message.reply_text(SAFE_FAILURE_TEXT)
                 _mark_user_notified(e)
             except Exception as notify_e:
                 log.error("Failed to notify user of handler error: error_type=%s", type(notify_e).__name__)

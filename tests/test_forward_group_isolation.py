@@ -334,3 +334,122 @@ def test_consumer_failure_through_the_real_error_handler_gives_one_reply_and_nev
     assert CALLS == ["direct_historical"], CALLS
     assert replies == [SAFE_FAILURE_TEXT], replies
     assert all(r.exc_info is None for r in caplog.records)
+
+
+# ---- UoW: session_scope, user fetch, notice text, cancellation ------------------------------------------------
+
+def _fake_uow(monkeypatch, uow, repo=None, events=None):
+    events = events if events is not None else []
+
+    class Sess:
+        def commit(self): events.append("commit")
+        def rollback(self): events.append("rollback")
+
+    monkeypatch.setattr(uow, "SessionScoped", type("S", (), {"__new__": lambda cls: Sess(), "remove": staticmethod(lambda: events.append("remove"))}))
+    monkeypatch.setattr(uow, "UserRepository", repo or (lambda s: SimpleNamespace(find_by_telegram_id=lambda i: None)))
+    return events
+
+
+def test_session_scope_failure_logs_type_only_rolls_back_and_closes(monkeypatch, caplog):
+    from capitalguard.infrastructure.db import uow
+    events = _fake_uow(monkeypatch, uow)
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(_Boom):
+            with uow.session_scope():
+                raise _Boom(f"{DBURL} {SECRET}")
+    assert events == ["rollback", "remove"], events
+    assert SECRET not in caplog.text and "SECRETPASS" not in caplog.text
+    assert all(r.exc_info is None for r in caplog.records)
+    assert "error_type=_Boom" in caplog.text
+
+
+def test_session_scope_cancellation_is_not_swallowed_and_never_commits(monkeypatch):
+    from capitalguard.infrastructure.db import uow
+    events = _fake_uow(monkeypatch, uow)
+    with pytest.raises(asyncio.CancelledError):
+        with uow.session_scope():
+            raise asyncio.CancelledError()
+    assert "commit" not in events and events[-1] == "remove", events
+
+
+def test_uow_user_fetch_failure_logs_type_only_and_the_handler_still_runs(monkeypatch, caplog):
+    from capitalguard.infrastructure.db import uow
+
+    def broken_repo(session):
+        def find(i):
+            raise _Boom(f"{DBURL} {SECRET}")
+        return SimpleNamespace(find_by_telegram_id=find)
+
+    events = _fake_uow(monkeypatch, uow, repo=broken_repo)
+    seen = {}
+
+    @uow.uow_transaction
+    async def ok(update, context, db_session, db_user):
+        seen["db_user"] = db_user
+        return "done"
+
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=9), effective_message=None)
+    with caplog.at_level(logging.DEBUG):
+        assert asyncio.run(ok(update, SimpleNamespace())) == "done"
+    assert seen == {"db_user": None} and events == ["commit", "remove"], (seen, events)
+    assert SECRET not in caplog.text and "SECRETPASS" not in caplog.text
+    assert all(r.exc_info is None for r in caplog.records)
+    assert "error_type=_Boom" in caplog.text and "user_id=9" in caplog.text
+
+
+def test_uow_notice_is_the_fixed_arabic_text_with_no_admin_claim_exactly_once(monkeypatch):
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.interfaces.telegram.handler_flow import SAFE_FAILURE_TEXT
+    assert uow.SAFE_FAILURE_TEXT == SAFE_FAILURE_TEXT
+    _fake_uow(monkeypatch, uow)
+    replies = []
+
+    async def reply_text(text, **k):
+        replies.append(text)
+
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=9), effective_message=SimpleNamespace(reply_text=reply_text))
+
+    @uow.uow_transaction
+    async def failing(update, context, db_session, db_user):
+        raise _Boom(SECRET)
+
+    with pytest.raises(_Boom):
+        asyncio.run(failing(update, SimpleNamespace()))
+    assert replies == [SAFE_FAILURE_TEXT] and "admin" not in replies[0].lower() and SECRET not in replies[0]
+
+
+def test_uow_handler_cancellation_no_reply_no_commit_session_closed(monkeypatch):
+    from capitalguard.infrastructure.db import uow
+    events = _fake_uow(monkeypatch, uow)
+    replies = []
+
+    async def reply_text(text, **k):
+        replies.append(text)
+
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=9), effective_message=SimpleNamespace(reply_text=reply_text))
+
+    @uow.uow_transaction
+    async def cancelled(update, context, db_session, db_user):
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(cancelled(update, SimpleNamespace()))
+    assert replies == [] and "commit" not in events and events[-1] == "remove", (replies, events)
+
+
+def test_uow_mark_only_after_a_successful_notice(monkeypatch):
+    from capitalguard.infrastructure.db import uow
+    _fake_uow(monkeypatch, uow)
+
+    async def bad_reply(text, **k):
+        raise ConnectionError("x")
+
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=9), effective_message=SimpleNamespace(reply_text=bad_reply))
+
+    @uow.uow_transaction
+    async def failing(update, context, db_session, db_user):
+        raise _Boom("x")
+
+    with pytest.raises(_Boom) as ei:
+        asyncio.run(failing(update, SimpleNamespace()))
+    assert not getattr(ei.value, "cg_user_notified", False)

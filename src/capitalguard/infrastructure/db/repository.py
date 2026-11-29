@@ -338,7 +338,7 @@ class RecommendationRepository:
                  setattr(entity, 'profit_stop_trailing_value', RecommendationRepository._to_decimal(row.profit_stop_trailing_value) if row.profit_stop_trailing_value is not None else None)
             return entity
         except Exception as e:
-            logger.error(f"Error translating ORM Recommendation ID {getattr(row, 'id', 'N/A')}: {e}", exc_info=True)
+            logger.error("Error translating ORM Recommendation ID %s: error_type=%s", getattr(row, 'id', 'N/A'), type(e).__name__)
             return None
 
     @staticmethod
@@ -417,7 +417,7 @@ class RecommendationRepository:
             
             return trade_entity
         except Exception as e:
-            logger.error(f"Error translating ORM UserTrade ID {getattr(trade, 'id', 'N/A')}: {e}", exc_info=True)
+            logger.error("Error translating ORM UserTrade ID %s: error_type=%s", getattr(trade, 'id', 'N/A'), type(e).__name__)
             return None
 
     def get(self, session: Session, rec_id: int) -> Optional[Recommendation]:
@@ -458,7 +458,7 @@ class RecommendationRepository:
                     "original_published_at": None,
                 }
                 trigger_data.append(data)
-            except Exception as e: logger.error(f"Trigger data error Rec {rec.id}: {e}")
+            except Exception as e: logger.error("Trigger data error Rec %s: error_type=%s", rec.id, type(e).__name__)
 
         # 2. UserTrades
         active_trades = session.query(UserTrade).options(joinedload(UserTrade.user), selectinload(UserTrade.events)).filter(
@@ -483,7 +483,7 @@ class RecommendationRepository:
                     "original_published_at": trade.original_published_at,
                 }
                 trigger_data.append(data)
-            except Exception as e: logger.error(f"Trigger data error Trade {trade.id}: {e}")
+            except Exception as e: logger.error("Trigger data error Trade %s: error_type=%s", trade.id, type(e).__name__)
 
         return trigger_data
 
@@ -539,6 +539,6 @@ class RecommendationRepository:
             if direct_input_count > 0: summary_list.append({"id": "direct", "title": "Direct Input", "count": direct_input_count})
             return summary_list
         except Exception as e:
-            logger.error(f"Error fetching watched channels summary: {e}", exc_info=True)
+            logger.error("Error fetching watched channels summary: error_type=%s", type(e).__name__)
             return []
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/db/repository.py ---

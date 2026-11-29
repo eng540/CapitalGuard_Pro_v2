@@ -207,7 +207,7 @@ async def received_channel_forward(update: Update, context: ContextTypes.DEFAULT
         return ConversationHandler.END
         
     except Exception as e:
-        log.error(f"Failed to link channel {chat_id}: {e}")
+        log.error("Failed to link channel %s: error_type=%s", chat_id, type(e).__name__)
         await msg.reply_html(
             f"❌ <b>فشل ربط القناة</b>\n\n"
             f"حدث خطأ غير متوقع: {str(e)}\n"
@@ -324,7 +324,7 @@ async def confirm_unlink_channel(update: Update, context: ContextTypes.DEFAULT_T
         return ConversationHandler.END
         
     except Exception as e:
-        log.error(f"Failed to unlink channel {channel_id}: {e}")
+        log.error("Failed to unlink channel %s: error_type=%s", channel_id, type(e).__name__)
         await query.edit_message_text(
             f"❌ <b>فشل فك الربط</b>\n\n"
             f"حدث خطأ غير متوقع: {str(e)}"
