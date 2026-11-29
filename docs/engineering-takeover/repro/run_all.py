@@ -7,6 +7,7 @@ A FAIL means the code or the claim changed, not that the script is broken.
 
 Usage, from the repo root, Python 3.11+ with requirements.txt installed (pytest only for the 2 pytest repros):
     python docs/engineering-takeover/repro/run_all.py
+Counts (doc 19 section 11): 45 checks = 41 repro scripts + evidence/repro_auth_date.py + 3 pytest files (2 in repro/, 1 in evidence/). repro/ has 48 scripts plus this runner; the 5 in SKIPPED are not run here.
 Synthetic data only. No network. No production. Scripts that need extra setup are listed in SKIPPED.
 """
 import os, subprocess, sys, shutil, tempfile, pathlib
