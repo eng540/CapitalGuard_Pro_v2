@@ -185,3 +185,80 @@ async def test_start_track_deeplink_error_text_is_escaped(monkeypatch):
     await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
                                types.SimpleNamespace(args=["track_7"], user_data={}), db_session=None)
     _assert_escaped(msg.sent)
+
+
+def _events_update_ctx(events=None, exc=None):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _Audit:
+        def get_recommendation_events_for_user(self, rid, uid):
+            if exc:
+                raise exc
+            return events
+
+    msg = _Msg()
+    return c, msg, types.SimpleNamespace(message=msg), types.SimpleNamespace(args=["5"]), _Audit()
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_escapes_type_mode_timestamp(monkeypatch):
+    ev = [{"type": P, "timestamp": P, "data": {"mode": P}}]
+    c, msg, upd, ctx, audit = _events_update_ctx(ev)
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
+    await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
+                                db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
+    _assert_escaped(msg.sent)
+    assert "\n".join(msg.sent).count(E) == 3
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_escapes_value_error_text(monkeypatch):
+    c, msg, upd, ctx, audit = _events_update_ctx(exc=ValueError(P))
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
+    await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
+                                db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
+    _assert_escaped(msg.sent)
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_long_list_is_cut_on_whole_lines_and_stays_within_limit(monkeypatch):
+    ev = [{"type": "EVENT_%03d" % i, "timestamp": "2026-11-29T10:00:00", "data": {"mode": "AUTO"}} for i in range(300)]
+    c, msg, upd, ctx, audit = _events_update_ctx(ev)
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
+    await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
+                                db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
+    assert msg.sent
+    out = msg.sent[0]
+    assert len(out) <= 4000 and out.count("<b>") == out.count("</b>")
+    assert all(line.endswith("</b>") or line.endswith("2026-11-29T10:00:00") for line in out.split("\n")[1:])
+    assert "EVENT_000" in out and "EVENT_299" not in out
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_unexpected_error_logs_type_only(monkeypatch):
+    import logging
+
+    SECRET = "SECRET-ev-ABC"
+    c, msg, upd, ctx, audit = _events_update_ctx(exc=RuntimeError(SECRET))
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
+    records = []
+
+    class H(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    h = H(level=logging.DEBUG)
+    c.log.addHandler(h)
+    old = (c.log.level, c.log.disabled)
+    c.log.setLevel(logging.DEBUG)
+    c.log.disabled = False
+    try:
+        await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
+                                    db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
+    finally:
+        c.log.removeHandler(h)
+        c.log.setLevel(old[0])
+        c.log.disabled = old[1]
+    assert records
+    text = "\n".join(r.getMessage() + repr(r.args) + str(r.exc_info) for r in records)
+    assert SECRET not in text and "RuntimeError" in text

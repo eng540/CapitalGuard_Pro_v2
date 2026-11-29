@@ -419,12 +419,18 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         lines = [f"<b>{title}</b>"]
         for event in events:
             mode = (event.get("data") or {}).get("mode") or "SYSTEM"
-            lines.append(f"• <b>{event['type']}</b> · {mode} · {event['timestamp']}")
-        await update.message.reply_html("\n".join(lines)[:4000])
+            lines.append(f"• <b>{_h(event['type'])}</b> · {_h(mode)} · {_h(event['timestamp'])}")
+        # Cut on whole lines: slicing the joined string can split a tag or entity and Telegram rejects it.
+        out = lines[0]
+        for line in lines[1:]:
+            if len(out) + 1 + len(line) > 4000:
+                break
+            out += "\n" + line
+        await update.message.reply_html(out)
     except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {exc}")
-    except Exception:
-        log.exception("Events command failed for user %s", db_user.id)
+        await update.message.reply_html(f"⚠️ {_h(exc)}")
+    except Exception as exc:
+        log.error("Events command failed for user %s (%s)", db_user.id, type(exc).__name__)
         await update.message.reply_html("⚠️ تعذر تحميل سجل الأحداث الآن. حاول مرة أخرى بعد لحظات.")
 
 # ✅ IMPLEMENTED: Real CSV Export
