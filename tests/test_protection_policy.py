@@ -55,12 +55,34 @@ def test_engine_skips_invalid_policy_without_emitting_action():
         "status": "ACTIVATED",
         "side": "LONG",
         "entry": "100",
-        "stop_loss": "101",
+        "stop_loss": "95",
         "profit_stop_active": True,
         "profit_stop_mode": "TRAILING",
-        "profit_stop_trailing_value": "5",
+        "profit_stop_trailing_value": "0",
     }, {"high": "120", "low": "118", "close": "119", "ts": 1}))
     assert actions == []
+
+
+def test_engine_continues_trailing_when_stored_stop_is_already_a_profit_stop():
+    # a stored stop at/above entry is a protective stop, not an invalid initial stop
+    for side, stop, hi, lo, expect in (("LONG", "101", "120", "118", "114"), ("SHORT", "99", "82", "80", "84")):
+        engine = StrategyEngine(lifecycle_service=None)
+        actions = asyncio.run(engine.evaluate({
+            "id": 905, "status": "ACTIVATED", "side": side, "entry": "100", "stop_loss": stop,
+            "profit_stop_active": True, "profit_stop_mode": "TRAILING", "profit_stop_trailing_value": "5",
+        }, {"high": hi, "low": lo, "close": lo, "ts": 1}))
+        assert [Decimal(str(a.new_sl)) for a in actions] == [Decimal(expect)]
+
+
+def test_policy_creation_path_still_rejects_stop_at_or_beyond_entry():
+    from capitalguard.domain.protection_policy import ProtectionPolicy, ProtectionPolicyError
+    import pytest
+    for side, stop in (("LONG", "100"), ("LONG", "101"), ("SHORT", "100"), ("SHORT", "99")):
+        pol = ProtectionPolicy.from_record({"profit_stop_mode": "TRAILING", "profit_stop_active": True, "side": side,
+                                            "entry": "100", "stop_loss": stop, "profit_stop_trailing_value": "5"})
+        with pytest.raises(ProtectionPolicyError):
+            pol.validate()
+        pol.validate(allow_protective_stop=True)
 
 
 def test_engine_uses_policy_for_short_trailing():

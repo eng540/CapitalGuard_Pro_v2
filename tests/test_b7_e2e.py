@@ -18,7 +18,7 @@ class _Life:
     async def process_user_trade_sl_hit_event(self, item_id, price):
         self.calls.append(("user_trade_sl_hit", item_id, price))
 
-    async def update_sl_for_user_async(self, **kw):
+    async def update_protective_sl_async(self, **kw):
         self.calls.append(("update_sl_recommendation", kw["rec_id"], kw["user_id"], kw["new_sl"]))
 
 

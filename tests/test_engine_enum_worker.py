@@ -13,7 +13,7 @@ class _Life:
     def __init__(self):
         self.calls = []
 
-    async def update_sl_for_user_async(self, **kw):
+    async def update_protective_sl_async(self, **kw):
         self.calls.append(("update_sl", kw["rec_id"], kw["user_id"], kw["new_sl"]))
 
     async def close_recommendation_async(self, **kw):

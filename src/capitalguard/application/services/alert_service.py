@@ -580,6 +580,9 @@ class AlertService:
                         getattr(rec, "profit_stop_trailing_value", None)
                     ) if getattr(rec, "profit_stop_trailing_value", None) is not None else None,
                     "profit_stop_active": getattr(rec, "profit_stop_active", False),
+                    "break_even_after_profit_pct": _to_decimal(getattr(rec, "break_even_after_profit_pct", None))
+                    if getattr(rec, "break_even_after_profit_pct", None) is not None else None,
+                    "break_even_buffer": _to_decimal(getattr(rec, "break_even_buffer", None) or 0),
                     "original_published_at": None,
                 }
 

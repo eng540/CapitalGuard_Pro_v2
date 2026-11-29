@@ -455,6 +455,8 @@ class RecommendationRepository:
                     "profit_stop_price": self._to_decimal(getattr(rec, 'profit_stop_price', None)),
                     "profit_stop_trailing_value": self._to_decimal(getattr(rec, 'profit_stop_trailing_value', None)),
                     "profit_stop_active": getattr(rec, 'profit_stop_active', False),
+                    "break_even_after_profit_pct": self._to_decimal(rec.break_even_after_profit_pct) if getattr(rec, 'break_even_after_profit_pct', None) is not None else None,
+                    "break_even_buffer": self._to_decimal(getattr(rec, 'break_even_buffer', None)) or Decimal("0"),
                     "original_published_at": None,
                 }
                 trigger_data.append(data)
