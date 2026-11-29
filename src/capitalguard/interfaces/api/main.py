@@ -423,6 +423,13 @@ def readiness_check():
         "alert_service_thread": alert_thread_alive,
         "alert_last_tick_age_seconds": (round(tick_age, 1) if tick_age is not None else None),
     }
+    if alert_service is not None and hasattr(alert_service, "diagnostics"):
+        try:
+            diag = alert_service.diagnostics()
+            if isinstance(diag, dict):
+                checks["alert_diagnostics"] = diag
+        except Exception as _exc:
+            checks["alert_diagnostics"] = {"error": type(_exc).__name__}
     if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}

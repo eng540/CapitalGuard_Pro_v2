@@ -37,6 +37,7 @@ import asyncio
 import threading
 from typing import List, Dict, Any, Optional, Union
 from decimal import Decimal, InvalidOperation
+import os
 import time
 from datetime import datetime, timezone
 
@@ -142,6 +143,11 @@ class AlertService:
         self._bg_loop: Optional[asyncio.AbstractEventLoop] = None
         self.streamer: Optional[PriceStreamer] = None
         self._last_tick_at: Optional[float] = None  # time.monotonic() of last routed tick
+        # Read-only readiness diagnostics (aggregate numbers only: no symbols, ids, prices or accounts).
+        self._index_generation: int = 0
+        self._index_built_at: Optional[float] = None
+        self._index_counts: Dict[str, int] = {"symbols": 0, "recommendation": 0, "user_trade": 0}
+        self._worker_stats: Dict[str, List[Any]] = {}  # key -> [processed_count, last_processed_monotonic]
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -173,6 +179,40 @@ class AlertService:
         if self._last_tick_at is None:
             return None
         return time.monotonic() - self._last_tick_at
+
+    def diagnostics(self) -> Dict[str, Any]:
+        """Aggregate monitoring state for /ready. No symbol, item id, price or account value is exposed.
+
+        index_generation increments on every applied rebuild and index_age_seconds resets, so a rebuild after a
+        stop change is visible. worker_stalest_age_seconds is the longest time since ANY symbol that has triggers
+        last had a tick processed by its own worker (None until each has one); symbols_without_live_worker counts
+        trigger symbols whose worker is missing or finished."""
+        now = time.monotonic()
+        index = dict(self.active_triggers)
+        workers = dict(self._symbol_workers)
+        stats = {k: list(v) for k, v in list(self._worker_stats.items())}
+        ages = []
+        missing = 0
+        for key, trigs in index.items():
+            if not trigs:
+                continue
+            w = workers.get(key)
+            if w is None or w.done():
+                missing += 1
+            st = stats.get(key)
+            ages.append(None if not st else now - st[1])
+        stalest = None if (not ages or any(a is None for a in ages)) else round(max(ages), 1)
+        return {
+            "process_id": os.getpid(),
+            "index_generation": self._index_generation,
+            "index_age_seconds": None if self._index_built_at is None else round(now - self._index_built_at, 1),
+            "index_symbols": self._index_counts["symbols"],
+            "index_recommendation_triggers": self._index_counts["recommendation"],
+            "index_user_trade_triggers": self._index_counts["user_trade"],
+            "worker_processed_ticks_total": sum(v[0] for v in stats.values()),
+            "worker_stalest_age_seconds": stalest,
+            "symbols_without_live_worker": missing,
+        }
 
     # ─────────────────────────────────────────────────────────────────────────
     # Background runner
@@ -421,6 +461,10 @@ class AlertService:
                     queue.task_done()
                     await self._cleanup_worker(key)
                     return
+
+                st = self._worker_stats.setdefault(key, [0, 0.0])
+                st[0] += 1
+                st[1] = time.monotonic()
 
                 # ── Evaluation ────────────────────────────────────────
                 strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
@@ -749,6 +793,13 @@ class AlertService:
 
     def _apply_new_index(self, new_index: Dict) -> None:
         self.active_triggers = new_index
+        self._index_generation += 1
+        self._index_built_at = time.monotonic()
+        self._index_counts = {
+            "symbols": len(new_index),
+            "recommendation": sum(1 for v in new_index.values() for t in v if t.get("item_type") == "recommendation"),
+            "user_trade": sum(1 for v in new_index.values() for t in v if t.get("item_type") == "user_trade"),
+        }
         self.strategy_engine.clear_all_states()
         for triggers in new_index.values():
             for t in triggers:
