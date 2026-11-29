@@ -80,4 +80,4 @@ async def test_partial_percent_error_card_escapes_and_has_no_markdown(monkeypatc
     await __import__("inspect").unwrap(ch.partial_close_percent_received)(upd, ctx, None, None)
     t = sent[-1]["text"]
     assert sent[-1]["parse_mode"] == "HTML"
-    assert "**" not in t and "<i>" not in t and "&lt;i&gt;bad&lt;/i&gt;&amp;" in t and t.startswith("⚠️ <b>Invalid Percentage:</b>")
+    assert "**" not in t and "<i>" not in t and "bad" not in t and ch._GENERIC_USER_ERROR in t and t.startswith("⚠️ <b>Invalid Percentage:</b>")
