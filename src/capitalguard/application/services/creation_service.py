@@ -492,7 +492,14 @@ class CreationService:
             entry_dec = trade_data['entry']
             sl_dec = trade_data['stop_loss']
             targets_list_validated = trade_data['targets']
-            self._validate_recommendation_data(trade_data['side'], entry_dec, sl_dec, targets_list_validated)
+            try:
+                self._validate_recommendation_data(trade_data['side'], entry_dec, sl_dec, targets_list_validated)
+            except ValueError as validation_exc:
+                # User-facing contract: only our own static domain validation
+                # texts from _validate_recommendation_data pass through.
+                logger.warning(f"Validation fail forward trade user {user_id} ({type(validation_exc).__name__})")
+                db_session.rollback()
+                return {'success': False, 'error': str(validation_exc)}
             targets_for_db = [{'price': str(t['price']), 'close_percent': t.get('close_percent', 0.0)} for t in targets_list_validated]
 
             source_channel_id = int((channel_info or {}).get('id') or 0)
@@ -605,9 +612,11 @@ class CreationService:
             }
 
         except ValueError as e:
-            logger.warning(f"Validation fail forward trade user {user_id} ({type(e).__name__})")
+            # Deep ValueErrors (dedup/int/identity construction) are internal:
+            # static user text, typed log only.
+            logger.warning(f"Invalid data on forward trade user {user_id} ({type(e).__name__})")
             db_session.rollback()
-            return {'success': False, 'error': str(e)}
+            return {'success': False, 'error': 'Invalid data creating trade.'}
         except Exception as e:
             logger.error(f"Error create trade forward user {user_id} ({type(e).__name__})")
             db_session.rollback()
