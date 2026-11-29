@@ -186,7 +186,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     # 2) Build candidate calls
     candidates: List[Tuple[str, Dict[str, str], Dict[str, Any], str]] = []
     router = None
-    route_by_candidate: Dict[Tuple[str, str], Any] = {}
+    route_by_candidate: Dict[Tuple[str, str, str], Any] = {}
     try:
         if router_enabled():
             router = get_provider_router()
@@ -203,12 +203,12 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                         "temperature": 0.0,
                     }
                     candidates.append((route.api_url, route.headers(), payload, "fal"))
-                    route_by_candidate[(route.api_url, "fal")] = route
+                    route_by_candidate[(route.api_url, "fal", route.model)] = route
                 else:
                     payload = _build_openai_vision_payload(image_b64, mime)
                     payload["model"] = route.model
                     candidates.append((route.api_url, route.headers(), payload, "openai"))
-                    route_by_candidate[(route.api_url, "openai")] = route
+                    route_by_candidate[(route.api_url, "openai", route.model)] = route
             if not candidates:
                 log.error("AI router is enabled but no healthy vision routes are configured.")
                 return {"__error_code__": "provider_unavailable"}
@@ -240,7 +240,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
 
     # 3) Iterate candidates and apply fallback logic
     for api_url, headers, payload, call_family in candidates:
-        active_route = route_by_candidate.get((api_url, call_family))
+        active_route = route_by_candidate.get((api_url, call_family, payload.get("model")))
         meta = {
             **log_meta_base,
             "provider": active_route.provider if active_route is not None else provider,
