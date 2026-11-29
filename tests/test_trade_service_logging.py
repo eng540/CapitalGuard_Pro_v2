@@ -13,6 +13,37 @@ from capitalguard.infrastructure.db.models import Recommendation, UserTrade
 SECRET = "SECRET-bot-token-123456:ABCDEF"
 
 
+class _Cap:
+    """Handler attached straight to the module logger, so other tests' logging config cannot hide records."""
+    def __init__(self):
+        self.records = []
+
+    @property
+    def text(self):
+        return "\n".join(r.getMessage() for r in self.records)
+
+
+@pytest.fixture
+def caplog():
+    cap = _Cap()
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            cap.records.append(record)
+
+    h = _H(level=logging.DEBUG)
+    lg = ts.logger
+    old = (lg.level, lg.disabled, lg.propagate)
+    lg.addHandler(h)
+    lg.setLevel(logging.DEBUG)
+    lg.disabled = False
+    cap.at_level = lambda level: contextlib.nullcontext()
+    yield cap
+    lg.removeHandler(h)
+    lg.setLevel(old[0])
+    lg.disabled = old[1]
+
+
 def _svc():
     s = TradeService(repo=MagicMock(), notifier=MagicMock(), market_data_service=MagicMock(),
                      price_service=MagicMock(), creation_service=MagicMock(), lifecycle_service=MagicMock())
@@ -23,6 +54,7 @@ def _svc():
 def _clean(caplog, type_name):
     assert SECRET not in caplog.text
     assert type_name in caplog.text
+    assert caplog.records
     assert all(r.exc_info is None and not r.exc_text for r in caplog.records)
 
 
