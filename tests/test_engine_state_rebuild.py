@@ -28,10 +28,10 @@ def test_rebuild_keeps_trailing_high_water_mark():
     assert svc.strategy_engine._state[5].highest == Decimal("130")
     svc._apply_new_index({KEY: [_rec()]})  # an edit-triggered or periodic rebuild
     assert svc.strategy_engine._state[5].highest == Decimal("130")
-    # With the kept mark (130, stop already at 125) a lower tick must not move the stop. A reset mark
-    # would propose a LOOSER stop (121) after the rebuild.
+    # Trailing value 5 is a percent: the kept mark 130 gives 123.50. A reset mark (tick high 126) would
+    # give 119.70, a LOOSER stop than the one already earned.
     actions = asyncio.run(svc.strategy_engine.evaluate(_rec(), {"high": "126", "low": "125", "close": "125", "ts": 2}))
-    assert actions == [], [getattr(a, "new_sl", a) for a in actions]
+    assert [a.new_sl for a in actions] == [Decimal("123.50")], [getattr(a, "new_sl", a) for a in actions]
 
 
 def test_rebuild_prunes_removed_and_initializes_new_recommendations():
