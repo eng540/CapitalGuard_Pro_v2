@@ -48,7 +48,7 @@ async def _drive(monkeypatch, list_type):
 async def test_handler_hostile_list_type_reaches_edit_escaped(monkeypatch):
     sent = await _drive(monkeypatch, "<b>x</b>&<i>")
     assert len(sent) == 1
-    assert "<i>" not in sent[0] and "<b>x</b>" not in sent[0] and "&lt;b&gt;" in sent[0]
+    assert "<i>" not in sent[0].lower() and "<b>x</b>" not in sent[0].lower() and "&lt;b&gt;" in sent[0].lower()
     assert sent[0].startswith("📋 <b>") and sent[0].endswith("</b>") and sent[0].count("<b>") == 1
 
 
