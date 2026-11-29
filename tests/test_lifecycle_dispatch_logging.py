@@ -10,11 +10,48 @@ from capitalguard.application.services.lifecycle_service import LifecycleService
 SECRET = "SECRET-bot-token-123456:ABCDEF"
 
 
+import contextlib
+
+from capitalguard.application.services import lifecycle_service as _ls
+
+
+class _Cap:
+    def __init__(self):
+        self.records = []
+
+    @property
+    def text(self):
+        return "\n".join(r.getMessage() for r in self.records)
+
+
+@pytest.fixture
+def caplog():
+    """Handler attached to the module logger: other tests' logging config cannot hide records."""
+    cap = _Cap()
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            cap.records.append(record)
+
+    h = _H(level=logging.DEBUG)
+    lg = _ls.logger
+    old = (lg.level, lg.disabled)
+    lg.addHandler(h)
+    lg.setLevel(logging.DEBUG)
+    lg.disabled = False
+    cap.at_level = lambda level: contextlib.nullcontext()
+    yield cap
+    lg.removeHandler(h)
+    lg.setLevel(old[0])
+    lg.disabled = old[1]
+
+
 def _life():
     return LifecycleService(repo=MagicMock(), notifier=MagicMock())
 
 
 def _assert_clean(caplog, type_name):
+    assert caplog.records
     text = caplog.text
     assert SECRET not in text
     assert type_name in text
