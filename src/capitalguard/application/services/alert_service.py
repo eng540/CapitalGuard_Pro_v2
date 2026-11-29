@@ -148,6 +148,26 @@ class AlertService:
         """True while the background monitoring thread is alive."""
         return self._bg_thread is not None and self._bg_thread.is_alive()
 
+    def _on_critical_task_done(self, task: "asyncio.Task") -> None:
+        """B3b: stop the bg loop when a critical task dies unexpectedly.
+
+        Runs inside the bg loop as a task done-callback. Cancellation is
+        normal shutdown; an exception means monitoring is silently dead, so
+        stop the loop: the thread exits and is_running()//ready go red.
+        """
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error(
+                "AlertService: critical task %s died (%s).",
+                task.get_name(),
+                type(exc).__name__,
+            )
+            loop = self._bg_loop
+            if loop is not None and loop.is_running():
+                loop.stop()
+
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
         if self._last_tick_at is None:
@@ -191,6 +211,9 @@ class AlertService:
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
                 self._routing_task   = loop.create_task(self._route_ticks())
                 self._index_sync_task = loop.create_task(self._run_index_sync())
+                # B3b: a dead router means no tick ever reaches a worker.
+                # Make it fail-visible instead of leaving /ready green.
+                self._routing_task.add_done_callback(self._on_critical_task_done)
 
                 # ── PriceStreamer start ────────────────────────────────────
                 try:
@@ -199,7 +222,15 @@ class AlertService:
                 except TypeError:
                     self.streamer.start()
                 except Exception as e:
-                    log.error("AlertService: PriceStreamer start failed: %s", e)
+                    # B3b: monitoring is dead without the streamer. Crash the
+                    # runner so is_running() and /ready report the failure.
+                    # Type-only metadata: exception messages can carry secrets
+                    # (connection URLs); never log str(e) or a traceback here.
+                    log.error(
+                        "AlertService: PriceStreamer start failed (%s).",
+                        type(e).__name__,
+                    )
+                    raise
 
                 # ── نقل triggers مُحمَّلة مسبقاً ──────────────────────────
                 if self.active_triggers:
@@ -219,8 +250,13 @@ class AlertService:
                 )
                 loop.run_forever()
 
-            except Exception:
-                log.exception("AlertService background runner crashed.")
+            except Exception as e:
+                # Type-only metadata: the exception text/traceback may carry
+                # secrets; the crash is still fully visible via thread death.
+                log.error(
+                    "AlertService background runner stopped (%s).",
+                    type(e).__name__,
+                )
             finally:
                 try:
                     if self._bg_loop and self._bg_loop.is_running():
