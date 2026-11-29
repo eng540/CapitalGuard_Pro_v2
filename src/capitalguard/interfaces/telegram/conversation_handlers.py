@@ -64,6 +64,8 @@ _SAFE_USER_ERRORS = frozenset({
     "Invalid targets format.",
     "Trade not found or access denied.",
     "Validation passed but no value was stored.",
+    "Position not found or closed.",
+    "Could not parse position entity.",
 })
 _SAFE_USER_ERROR_PATTERNS = (
     re.compile(r"Could not fetch market price for [A-Za-z0-9_.\-]{1,30}\."),
@@ -778,9 +780,9 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                     if price is None: raise ValueError("Invalid price format.")
                     
                     validated_value = price
-                    if action == "edit_sl": change_description = f"Update Stop Loss to {_get_attr(price, 'g')}"
-                    elif action == "edit_entry": change_description = f"Update Entry Price to {_get_attr(price, 'g')}"
-                    elif action == "close_manual": change_description = f"Manually Close Position at {_get_attr(price, 'g')}"
+                    if action == "edit_sl": change_description = f"Update Stop Loss to {price:g}"
+                    elif action == "edit_entry": change_description = f"Update Entry Price to {price:g}"
+                    elif action == "close_manual": change_description = f"Manually Close Position at {price:g}"
 
                 elif action == "edit_tp":
                     targets_list_dict = parse_targets_list(user_input.split())

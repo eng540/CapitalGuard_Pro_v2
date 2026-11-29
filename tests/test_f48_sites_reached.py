@@ -448,3 +448,50 @@ def test_safe_user_error_allowlist_semantics():
     assert ch._safe_user_error(ValueError("Could not fetch market price for BTCUSDT.")) == "Could not fetch market price for BTCUSDT."
     for bad in (ValueError("Could not fetch market price for <b>x</b>."), ValueError("a", "b"), RuntimeError("Recommendation not found."), KeyError("x")):
         assert ch._safe_user_error(bad) == ch._GENERIC_USER_ERROR
+
+
+# ---- master_reply_handler management branch ----
+from capitalguard.domain.entities import UserType as _UT  # noqa: E402
+
+
+def _master_ctx():
+    st = {"original_message_chat_id": 1, "original_message_message_id": 2, "namespace": ch.CallbackNamespace.RECOMMENDATION.value,
+          "action": "edit_sl", "item_id": 5, "item_type": "rec"}
+    return types.SimpleNamespace(user_data={ch.AWAITING_INPUT_KEY: st}, bot=_Bot())
+
+
+async def _master(monkeypatch, ctx, text="x"):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(repo=types.SimpleNamespace(get=lambda *a, **k: object(), _to_entity=lambda x: object())))
+    user = types.SimpleNamespace(id=1, telegram_user_id=1, user_type=ch.UserTypeEntity.ANALYST)
+    await _unwrap(ch.master_reply_handler)(_mgmt_update(text), ctx, None, user)
+
+
+@pytest.mark.asyncio
+async def test_master_reply_invalid_input_hostile_validator_text_not_shown(monkeypatch, caplog):
+    def boom(tok):
+        raise ValueError(SECRET_EXC)
+
+    monkeypatch.setattr(ch, "parse_number", boom)
+    ctx = _master_ctx()
+    with caplog.at_level(logging.DEBUG):
+        await _master(monkeypatch, ctx)
+    t = ctx.bot.edits[-1]["text"]
+    assert t.startswith("⚠️ <b>Invalid Input:</b> ") and "SECRET" not in t and ch._GENERIC_USER_ERROR in t
+    assert "SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_master_reply_real_bad_input_shows_static_line_without_echo(monkeypatch):
+    ctx = _master_ctx()
+    await _master(monkeypatch, ctx, text="<b>SECRET</b>")
+    t = ctx.bot.edits[-1]["text"]
+    assert "Invalid price format." in t and "SECRET" not in t
+
+
+@pytest.mark.asyncio
+async def test_master_reply_confirm_card_is_static_plus_number(monkeypatch):
+    ctx = _master_ctx()
+    await _master(monkeypatch, ctx, text="1.5")
+    t = ctx.bot.edits[-1]["text"]
+    assert "Confirm Action" in t and "Update Stop Loss to 1.5" in t
