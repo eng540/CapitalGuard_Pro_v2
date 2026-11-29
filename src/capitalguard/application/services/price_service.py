@@ -76,6 +76,10 @@ class PriceService:
     def _normalize_symbol(self, symbol: str) -> str:
         """يُطبِّع الرمز إلى صيغة زوج التداول الكاملة (BTC → BTCUSDT)."""
         symbol_upper = (symbol or "").strip().upper()
+        # A bare BTC/ETH is a base asset, not a pair: the substring test below
+        # would return it unchanged and the lookup would query an invalid pair.
+        if symbol_upper in ("BTC", "ETH"):
+            return f"{symbol_upper}USDT"
         if any(pair in symbol_upper for pair in
                ("USDT", "PERP", "BTC", "ETH", "BUSD", "USDC")):
             return symbol_upper
