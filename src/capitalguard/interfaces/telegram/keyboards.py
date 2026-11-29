@@ -122,7 +122,8 @@ class CallbackBuilder:
                 'params': parts[2:] if len(parts) > 2 else []
             }
         except Exception as e:
-            logger.error(f"Failed to parse callback data: {callback_data}, error: {e}")
+            # type only: callback data and exception text can carry ids or user text
+            logger.error("Failed to parse callback data (%s)", type(e).__name__)
             return {'raw': callback_data, 'error': 'Parsing failed'}
 
 def parse_cq_parts(callback_data: str) -> List[str]:
