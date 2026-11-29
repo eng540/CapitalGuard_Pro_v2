@@ -192,7 +192,7 @@ def validate_telegram_data(init_data: str, bot_token: str) -> dict:
         data_check_string = "\n".join(f"{k}={v[0]}" for k, v in sorted(parsed_data.items()))
         secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
         calc_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-        if calc_hash != hash_value: raise ValueError("Invalid hash")
+        if not hmac.compare_digest(calc_hash, hash_value): raise ValueError("Invalid hash")
         return json.loads(parsed_data['user'][0])
     except Exception as e:
         log.warning(f"Auth Error: {e}")
