@@ -130,7 +130,8 @@ async def parse_trade_text(request: ParseRequest):
             return ParseResponse(
                 status="error",
                 error=result_dict.get("error", "Unknown error"),
-                parser_path_used=result_dict.get("parser_path_used")
+                parser_path_used=result_dict.get("parser_path_used"),
+                error_code=result_dict.get("error_code"),
             )
 
     except HTTPException:
@@ -182,7 +183,8 @@ async def parse_trade_image(request: ImageParseRequest):
             return ParseResponse(
                 status="error",
                 error=result_dict.get("error", "Unknown error"),
-                parser_path_used=result_dict.get("parser_path_used")
+                parser_path_used=result_dict.get("parser_path_used"),
+                error_code=result_dict.get("error_code"),
             )
 
     except HTTPException:

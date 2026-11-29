@@ -32,7 +32,11 @@ PROVIDER_FAILURE = "PROVIDER_FAILURE"
 AI_TOTAL_DEADLINE_SECONDS = 25.0
 # The AI service answers HTTP 200 with status "error" both for "no signal" and, with this error_code, for an internal
 # validation failure. Only the second is a provider failure.
-AI_FAILURE_ERROR_CODES = frozenset({"validation_error", "provider_rate_limited", "provider_unavailable"})
+AI_FAILURE_ERROR_CODES = frozenset({
+    "validation_error", "provider_rate_limited", "provider_unavailable", "llm_unexpected",
+    # set by ImageParsingService for its own transport and relay failures
+    "image_service_not_configured", "telegram_file_unavailable", "ai_http_error", "ai_unreachable", "ai_unexpected",
+})
 
 
 class AiProviderError(Exception):
@@ -150,3 +154,38 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0) -> Callable
         return body
 
     return call
+
+
+@dataclass(frozen=True)
+class ImageDecision:
+    outcome: str  # AI_PARSED (usable data returned), NON_SIGNAL, PROVIDER_FAILURE
+    stage: bool
+    image_result: Optional[dict]
+    failure_class: Optional[str] = None
+
+
+async def route_image(
+    image_call: Callable[[], Awaitable[dict]],
+    deadline_seconds: float = 60.0,
+) -> ImageDecision:
+    """Classify one image parse BEFORE anything is staged. `image_call()` returns the service JSON (it never raises
+    for service failures; failures carry an error_code). Whole-call deadline; cancellation propagates."""
+    try:
+        reply = await asyncio.wait_for(image_call(), timeout=deadline_seconds)
+    except AiProviderError as exc:
+        return ImageDecision(PROVIDER_FAILURE, False, None, type(exc).__name__)
+    except asyncio.TimeoutError:
+        return ImageDecision(PROVIDER_FAILURE, False, None, "AI_DEADLINE")
+    except Exception as exc:  # type only
+        return ImageDecision(PROVIDER_FAILURE, False, None, type(exc).__name__)
+    if not isinstance(reply, dict):
+        return ImageDecision(PROVIDER_FAILURE, False, None, "BAD_REPLY")
+    if reply.get("status") == "success":
+        data = reply.get("data")
+        if isinstance(data, dict) and any(data.get(k) not in (None, "", [], {}) for k in ("asset", "side", "entry", "stop_loss", "targets")):
+            return ImageDecision(AI_PARSED, True, reply)
+        return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
+    code = reply.get("error_code")
+    if code in AI_FAILURE_ERROR_CODES:
+        return ImageDecision(PROVIDER_FAILURE, False, None, "AI_" + str(code).upper())
+    return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")

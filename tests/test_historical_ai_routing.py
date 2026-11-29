@@ -169,3 +169,65 @@ def test_cancellation_is_not_swallowed_by_the_router():
             await task
 
     asyncio.run(main())
+
+
+def _img(reply=None, exc=None):
+    async def call():
+        if exc:
+            raise exc
+        return reply
+    return call
+
+
+@pytest.mark.parametrize("reply,outcome", [
+    (IMG := {"status": "success", "data": {"asset": "ETHUSDT", "entry": "1"}}, r.AI_PARSED),
+    ({"status": "success", "data": {}}, r.NON_SIGNAL),
+    ({"status": "success", "data": None}, r.NON_SIGNAL),
+    ({"status": "error", "error": "no signal", "parser_path_used": "failed"}, r.NON_SIGNAL),
+    ({"status": "error", "error_code": "ai_unreachable"}, r.PROVIDER_FAILURE),
+    ({"status": "error", "error_code": "telegram_file_unavailable"}, r.PROVIDER_FAILURE),
+    ({"status": "error", "error_code": "ai_http_error"}, r.PROVIDER_FAILURE),
+    ({"status": "error", "error_code": "validation_error"}, r.PROVIDER_FAILURE),
+    ({"status": "error", "error_code": "provider_rate_limited"}, r.PROVIDER_FAILURE),
+    ("junk", r.PROVIDER_FAILURE),
+])
+def test_image_reply_classification(reply, outcome):
+    d = asyncio.run(r.route_image(_img(reply)))
+    assert d.outcome == outcome and d.stage == (outcome == r.AI_PARSED)
+
+
+def test_image_deadline_and_cancellation():
+    async def slow():
+        while True:
+            await asyncio.sleep(0.01)
+
+    d = asyncio.run(r.route_image(slow, deadline_seconds=0.1))
+    assert (d.outcome, d.failure_class) == (r.PROVIDER_FAILURE, "AI_DEADLINE")
+
+    async def main():
+        t = asyncio.ensure_future(r.route_image(slow))
+        await asyncio.sleep(0.05)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+    asyncio.run(main())
+
+
+def test_image_exception_is_a_provider_failure_with_type_only():
+    d = asyncio.run(r.route_image(_img(exc=RuntimeError("SECRET-TOKEN-IN-URL"))))
+    assert d.outcome == r.PROVIDER_FAILURE and d.failure_class == "RuntimeError" and "SECRET" not in repr(d)
+
+
+def test_unlabeled_price_text_is_rejected_unless_the_ai_rescues_it_deliberate_product_choice():
+    text = "BTC long 100"
+    local = PARSER.parse(text)
+    assert local.parse_status == "PARTIAL" and local.data["entry"] is None  # no label, so no entry/stop/target field
+    assert go(text, None).outcome == r.NON_SIGNAL
+    assert go(text, Spy({"status": "error", "error": "x"})).outcome == r.NON_SIGNAL
+    assert go(text, Spy(GOOD)).outcome == r.AI_PARSED
+
+
+def test_llm_unexpected_error_code_is_a_provider_failure():
+    d = go(NOISE, Spy({"status": "error", "error_code": "llm_unexpected"}))
+    assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)

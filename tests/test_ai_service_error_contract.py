@@ -99,3 +99,32 @@ async def test_text_no_signal_error_has_no_error_code(monkeypatch):
     monkeypatch.setattr(ai_main, "ParsingManager", FakeManager)
     reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
     assert reply.status == "error" and reply.error_code is None
+
+
+@pytest.mark.asyncio
+async def test_unexpected_llm_exception_is_a_coded_failure_not_a_silent_no_signal(monkeypatch, caplog):
+    from main import ParseRequest, parse_trade_text
+    from services import llm_parser, regex_parser
+
+    async def boom(text):
+        raise RuntimeError("SECRET-PROVIDER-TEXT")
+
+    monkeypatch.setattr(llm_parser, "parse_with_llm", boom)
+    monkeypatch.setattr(regex_parser, "parse_with_regex", lambda t, u: None)
+    reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert reply.status == "error" and reply.error_code == "llm_unexpected"
+    assert "SECRET-PROVIDER-TEXT" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_llm_returning_nothing_stays_an_uncoded_no_signal(monkeypatch):
+    from main import ParseRequest, parse_trade_text
+    from services import llm_parser, regex_parser
+
+    async def nothing(text):
+        return None
+
+    monkeypatch.setattr(llm_parser, "parse_with_llm", nothing)
+    monkeypatch.setattr(regex_parser, "parse_with_regex", lambda t, u: None)
+    reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert reply.status == "error" and reply.error_code is None

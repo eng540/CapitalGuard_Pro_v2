@@ -12,7 +12,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
-from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_text
+from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_image, route_text
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
@@ -115,15 +115,14 @@ def _forwarded_input(message, *, user_id: int, details: dict) -> ForwardedMessag
     )
 
 
-async def _materialize_historical_content(db_session, db_user, receipt: HistoricalForwardReceipt):
+async def _materialize_historical_content(db_session, db_user, receipt: HistoricalForwardReceipt, image_result=None):
     """Materialize staged text and, when present, image through existing contracts."""
     if receipt.validation_status != "STAGED":
         return None
     media = (receipt.metadata_json or {}).get("media") or {}
     file_id = media.get("file_id")
-    image_result = None
     try:
-        if file_id:
+        if file_id and image_result is None:
             image_result = await ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id))
         forwarding = HistoricalForwardingService()
         revision = forwarding.message_foundation_service.record_receipt(db_session, receipt=receipt)
@@ -509,6 +508,13 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop(AUTO_PROGRESS_MESSAGE_KEY, None)
 
 
+async def _reject_unstaged(message, outcome: str) -> None:
+    if outcome == PROVIDER_FAILURE:
+        await message.reply_text("⚠️ تعذّر تحليل الرسالة الآن (خدمة التحليل غير متاحة). لم يُحفظ شيء. حاول لاحقًا.")
+    else:
+        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.")
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -533,12 +539,19 @@ async def direct_historical_forward_handler(
         local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
         decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
-        if not decision.stage:
-            if decision.outcome == PROVIDER_FAILURE:
-                await message.reply_text("⚠️ تعذّر تحليل الرسالة الآن (خدمة التحليل غير متاحة). لم يُحفظ شيء. حاول لاحقًا.")
-            else:
-                await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.")
+        if not decision.stage and not (forwarded_input.metadata or {}).get("media"):
+            await _reject_unstaged(message, decision.outcome)
             return
+    image_result = None
+    file_id = ((forwarded_input.metadata or {}).get("media") or {}).get("file_id")
+    if file_id and (decision is None or not decision.stage):
+        # Photo whose text (if any) did not carry the signal: classify the image BEFORE staging.
+        image_decision = await route_image(lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)))
+        log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
+        if not image_decision.stage:
+            await _reject_unstaged(message, image_decision.outcome)
+            return
+        image_result = image_decision.image_result
     service = FrictionlessIngestionService()
     source = service.discover_source(
         db_session,
@@ -582,7 +595,7 @@ async def direct_historical_forward_handler(
         market_data_available=market_data_available,
         market_snapshot_time=market_snapshot_time,
     )
-    await _materialize_historical_content(db_session, db_user, receipt)
+    await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     context.user_data[AUTO_BATCH_KEY] = batch.id
 
     if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):

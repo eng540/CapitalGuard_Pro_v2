@@ -17,7 +17,7 @@ GOOD = {"status": "success", "data": {"asset": "ETHUSDT", "side": "LONG", "entry
 
 
 class Env:
-    def __init__(self, monkeypatch, text, ai=None):
+    def __init__(self, monkeypatch, text, ai=None, media=None, image=None):
         self.replies, self.staged, self.discovered = [], [], []
         env = self
 
@@ -46,10 +46,24 @@ class Env:
 
         monkeypatch.setattr(h, "FrictionlessIngestionService", Svc)
         monkeypatch.setattr(h, "_origin_details", lambda m: {"source_chat_id": -100, "source_title": "T", "source_username": None})
-        monkeypatch.setattr(h, "_forwarded_input", lambda m, user_id, details: SimpleNamespace(raw_text=text, source_message_timestamp=None))
+        monkeypatch.setattr(h, "_forwarded_input", lambda m, user_id, details: SimpleNamespace(raw_text=text, source_message_timestamp=None, metadata={"media": media}))
 
-        async def mat(*a, **k):
-            return None
+        self.materialized = []
+
+        async def mat(session, user, receipt, image_result=None):
+            env.materialized.append(image_result)
+
+        class Img:
+            calls = 0
+
+            async def parse_image_from_file_id(s, uid, fid):
+                Img.calls += 1
+                if isinstance(image, Exception):
+                    raise image
+                return image
+
+        self.img = Img
+        monkeypatch.setattr(h, "ImageParsingService", Img)
 
         monkeypatch.setattr(h, "_materialize_historical_content", mat)
         if ai is None:
@@ -99,3 +113,40 @@ def test_complete_local_signal_is_staged_without_calling_ai(monkeypatch):
     e = Env(monkeypatch, "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120", ai=ai)
     e.run()
     assert calls == [] and len(e.staged) == 1 and e.staged[0]["asset"] == "BTCUSDT"
+
+
+PHOTO = {"media_type": "PHOTO", "file_id": "F1"}
+IMG_OK = {"status": "success", "data": {"asset": "ETHUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}]}}
+
+
+def test_photo_without_signal_is_rejected_before_staging(monkeypatch):
+    e = Env(monkeypatch, "", media=PHOTO, image={"status": "error", "error": "no"})
+    e.run()
+    assert e.staged == [] and e.discovered == [] and e.context.user_data == {} and e.img.calls == 1 and len(e.replies) == 1
+
+
+def test_photo_provider_failure_has_its_own_message_and_nothing_is_staged(monkeypatch):
+    a = Env(monkeypatch, "", media=PHOTO, image={"status": "error", "error": "no"})
+    a.run()
+    for bad in ({"status": "error", "error_code": "ai_unreachable", "error": "x"}, {"status": "error", "error_code": "validation_error"}, RuntimeError("SECRET")):
+        b = Env(monkeypatch, "", media=PHOTO, image=bad)
+        b.run()
+        assert b.staged == [] and b.discovered == [] and len(b.replies) == 1 and b.replies != a.replies
+
+
+def test_photo_with_usable_data_is_staged_and_the_same_result_is_reused_for_materialization(monkeypatch):
+    e = Env(monkeypatch, "", media=PHOTO, image=IMG_OK)
+    e.run()
+    assert e.discovered == [1] and e.img.calls == 1 and e.materialized == [IMG_OK]
+
+
+def test_photo_whose_caption_is_a_complete_signal_does_not_need_the_image_call_before_staging(monkeypatch):
+    e = Env(monkeypatch, "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120", media=PHOTO, image=IMG_OK)
+    e.run()
+    assert e.discovered == [1] and e.img.calls == 0 and e.materialized == [None]
+
+
+def test_photo_with_non_signal_caption_is_judged_by_the_image_not_the_caption(monkeypatch):
+    e = Env(monkeypatch, NOISE, media=PHOTO, image=IMG_OK)
+    e.run()
+    assert e.discovered == [1] and e.materialized == [IMG_OK]
