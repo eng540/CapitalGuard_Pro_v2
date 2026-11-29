@@ -55,7 +55,7 @@ class SystemMonitor:
             
         except Exception as e:
             log.error("System health check failed (%s)", type(e).__name__)
-            return {'error': str(e)}
+            return {'error': type(e).__name__}
     
     async def _monitor_loop(self):
         """حلقة المراقبة"""

@@ -481,7 +481,7 @@ class ParsingService:
                         repo.update_attempt(attempt_id=attempt_id, was_successful=False, parser_path_used="error", latency_ms=latency_ms)
             except Exception:
                 log.debug("Failed to mark attempt as errored.")
-            return ParsingResult(success=False, error_message=str(e), latency_ms=latency_ms, attempt_id=attempt_id, idempotency_hint=hint_hash)
+            return ParsingResult(success=False, error_message=type(e).__name__, latency_ms=latency_ms, attempt_id=attempt_id, idempotency_hint=hint_hash)
 
     # ---------------- Corrections / Template suggestion ----------------
     async def record_correction(self, attempt_id: int, corrected_data: Dict[str, Any], original_data: Optional[Dict[str, Any]]):

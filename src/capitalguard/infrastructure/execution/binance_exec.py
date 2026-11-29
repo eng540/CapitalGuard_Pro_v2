@@ -125,9 +125,17 @@ class BinanceExec:
             response = await self._post(path, params, signed=True)
             if response.status_code == 200:
                 return OrderResult(ok=True, payload=response.json())
-            return OrderResult(ok=False, payload={}, message=response.text)
+            err_code = None
+            try:
+                body = response.json()
+                if isinstance(body, dict) and isinstance(body.get("code"), int):
+                    err_code = body["code"]
+            except Exception:
+                err_code = None
+            msg = f"binance HTTP {response.status_code}" + (f" code {err_code}" if err_code is not None else "")
+            return OrderResult(ok=False, payload={}, message=msg)
         except Exception as e:
             log.error("Failed to place order for %s (%s)", symbol, type(e).__name__)
-            return OrderResult(ok=False, payload={}, message=str(e))
+            return OrderResult(ok=False, payload={}, message=f"exception: {type(e).__name__}")
 
 # --- END OF FINAL, CONFIRMED AND PRODUCTION-READY FILE (Version 8.1.4) ---
