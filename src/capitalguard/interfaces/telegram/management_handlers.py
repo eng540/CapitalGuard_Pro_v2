@@ -71,7 +71,7 @@ async def safe_edit_message(
         if "message is not modified" in str(e).lower() or "not found" in str(e).lower(): return True
         return False
     except Exception as e:
-        log.warning(f"Failed to edit message {chat_id}:{message_id}: {e}", exc_info=True)
+        _log_swallowed(log, "management_handlers:safe_edit_message", e, level=logging.WARNING)
         return False
 
 _LIST_HEADER_TITLES = {
@@ -81,6 +81,18 @@ _LIST_HEADER_TITLES = {
     "direct": "📝 My Trader Logs",
     "tracked": "📡 Tracked Analyst Signals",
 }
+
+
+def _user_error_text(exc: BaseException) -> str:
+    """User-facing text for a failed management action.
+
+    Only a plain ValueError (the lifecycle's hand-written validation messages) is shown, cut to 150 chars.
+    Any other exception, including ValueError subclasses and driver/DB errors, gets a generic line so
+    internals never reach the chat. Operator diagnostics keep the exception type only, via the swallow log.
+    """
+    if type(exc) is ValueError:
+        return f"❌ Error: {str(exc)[:150]}"
+    return "❌ Unexpected error. Please try again."
 
 
 def _list_header(list_type: str) -> str:
@@ -134,7 +146,7 @@ class PortfolioController:
             await PortfolioViews.render_hub(update, **data)
             await core_cache.set(cache_key, data, ttl=30)
         except Exception as e:
-            log.error(f"Hub error: {e}", exc_info=True)
+            _log_swallowed(log, "management_handlers:hub", e, level=logging.ERROR)
             await update.effective_message.reply_text("⚠️ Error loading portfolio.")
 
     @staticmethod
@@ -302,7 +314,8 @@ class PortfolioController:
                 await context.bot.edit_message_text(chat_id=state['chat_id'], message_id=state['message_id'], text=txt, reply_markup=kb, parse_mode=ParseMode.HTML)
             except BaseException as _exc: _log_swallowed(log, "management_handlers:293", _exc, level=logging.WARNING)
         except Exception as e:
-            await update.message.reply_text(f"❌ Error: {e}")
+            _log_swallowed(log, "management_handlers:text_input", e, level=logging.WARNING)
+            await update.message.reply_text(_user_error_text(e))
 
     @staticmethod
     async def handle_immediate_action(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
@@ -327,7 +340,8 @@ class PortfolioController:
             if msg: await query.answer(msg, show_alert=True)
             await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
         except Exception as e:
-            await query.answer(f"❌ Error: {e}", show_alert=True)
+            _log_swallowed(log, "management_handlers:action", e, level=logging.WARNING)
+            await query.answer(_user_error_text(e), show_alert=True)
 
     @staticmethod
     async def handle_partial_close_fixed(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
@@ -343,7 +357,8 @@ class PortfolioController:
             await query.answer(f"✅ Closed {pct}%")
             await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
         except Exception as e:
-            await query.answer(f"❌ Error: {e}", show_alert=True)
+            _log_swallowed(log, "management_handlers:action", e, level=logging.WARNING)
+            await query.answer(_user_error_text(e), show_alert=True)
 
     # --- ✅ MODIFIED: REFRESH HANDLER (SUBSCRIPTION GATE) ---
     @staticmethod
@@ -396,7 +411,7 @@ class PortfolioController:
             await query.answer("✅ Prices Updated")
             
         except Exception as e:
-            log.error(f"Public Refresh Failed: {e}")
+            _log_swallowed(log, "management_handlers:public_refresh", e, level=logging.ERROR)
             await query.answer("⚠️ Update Failed")
 
 class ActionRouter:
@@ -472,7 +487,7 @@ async def on_public_refresh_callback(update: Update, context: ContextTypes.DEFAU
                 url=deep_link    # ينقل المستخدم للبوت عند الضغط على "موافق" أو الزر
             )
         except Exception as e:
-            log.error(f"Failed to redirect guest user: {e}")
+            _log_swallowed(log, "management_handlers:guest_redirect", e, level=logging.ERROR)
         return
 
     # إذا كان مسجلاً، نتابع عملية التحديث الطبيعية
