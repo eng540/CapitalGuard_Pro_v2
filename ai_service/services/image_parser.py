@@ -143,6 +143,28 @@ def _build_openrouter_openai_style_payload(image_b64: str, mime: str) -> Dict[st
 # Main function: parse_with_vision
 # ------------------------
 
+_PROVIDER_SIDE_ERRORS = ("empty_text", "extractor_exception", "postprocess_exception", "google_direct")
+_INVALID_ERRORS = ("financial_consistency_failed", "entry_sl_parse_error", "llm_reported:Financial")
+
+
+def _content_verdict(attempted: List[Dict[str, Any]], final_errors: List[str]) -> Optional[str]:
+    """Content verdict only when EVERY attempted route answered (2xx) and none failed on the provider side.
+
+    A mixed result (one route answered "no signal", another returned 5xx or an unusable body) stays
+    unavailable: the failed route might have produced a valid signal. Returns "no_signal" when the models
+    found no complete signal, "invalid_signal" when at least one declared the numbers inconsistent."""
+    if not attempted or not final_errors:
+        return None
+    if any(not (200 <= int(item.get("status") or 0) < 300) for item in attempted):
+        return None
+    if any(str(e).startswith(_PROVIDER_SIDE_ERRORS) for e in final_errors):
+        return None
+    if any(str(e).startswith(_INVALID_ERRORS) for e in final_errors):
+        return "invalid_signal"
+    return "no_signal"
+
+
+
 async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     """ Downloads image, encodes, and calls provider endpoint(s). """
     # Router-only deployments (AI_MODEL_ROUTES, no legacy LLM_* variables) must work: the legacy gate applies only
@@ -432,6 +454,9 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     if any(item.get("status") == 429 for item in attempted):
         return {"__error_code__": "provider_rate_limited"}
     if router is not None and attempted:
+        verdict = _content_verdict(attempted, final_errors)
+        if verdict:
+            return {"__error_code__": verdict}
         return {"__error_code__": "provider_unavailable"}
     log.warning("Vision parse failed for image source=%s. Attempts=%s Errors=%s", safe_image_url.split("/file/")[0], len(attempted), final_errors)
     return None
