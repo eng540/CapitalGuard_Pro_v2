@@ -275,11 +275,15 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
             except Exception as e:
                 log.exception(f"Extractor error: {e}")
                 final_errors.append(f"extractor_exception:{e}")
+                if router is not None and active_route is not None:
+                    router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
                 continue
 
             json_block = _safe_outer_json_extract(raw_text)
             if not json_block:
                 final_errors.append(f"no_json_family_{call_family}_status_{status}")
+                if router is not None and active_route is not None:
+                    router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
                 telemetry_log.info(json.dumps({**meta, "success": False, "error": "no_json"}))
                 continue
 
@@ -290,6 +294,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
             except Exception as e:
                 log.error(f"JSON decode error after extraction: {e}. Snippet: {json_block[:200]}", exc_info=True)
                 final_errors.append(f"json_decode:{e}")
+                if router is not None and active_route is not None:
+                    router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
                 continue
             
             # ✅ THE FIX (v5.0): Handle JSON Array response
@@ -310,6 +316,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
             else:
                 log.warning(f"Extracted JSON is not a list or dict. Type: {type(parsed_json)}")
                 final_errors.append("invalid_json_type")
+                if router is not None and active_route is not None:
+                    router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
                 continue
             # --- End v5.0 Fix ---
 

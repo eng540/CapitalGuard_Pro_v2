@@ -35,7 +35,7 @@ class _Client:
         return _Resp()
 
 
-def _run(monkeypatch, first_status, first_body=None, first_ok=False):
+def _run(monkeypatch, first_status, first_body=None, first_ok=False, pre=None):
     monkeypatch.setenv("NV_K", "k-test")
     monkeypatch.setenv("AI_MODEL_ROUTES", json.dumps([
         {"name": n, "provider": "nvidia", "model": m, "api_url": URL, "api_key_env": "NV_K",
@@ -43,6 +43,8 @@ def _run(monkeypatch, first_status, first_body=None, first_ok=False):
         for n, m, p in (("primary", "m-primary", 10), ("secondary", "m-secondary", 20))]))
     router = ProviderRouter.from_env()
     assert len(router.routes) == 2
+    if pre:
+        pre(router)
     calls = []
 
     async def fake_post(url, headers, payload):
@@ -60,6 +62,7 @@ def _run(monkeypatch, first_status, first_body=None, first_ok=False):
     monkeypatch.setattr(image_parser.httpx, "AsyncClient", lambda *a, **k: _Client())
     result = asyncio.run(image_parser.parse_with_vision("https://example.invalid/synthetic.png"))
     status = {s["model"]: s["circuit_open"] for s in router.public_status()}
+    _run.router = router
     return result, calls, status
 
 
@@ -110,3 +113,41 @@ def test_all_routes_failing_returns_none_and_opens_both_circuits_on_permanent_er
     out = asyncio.run(image_parser.parse_with_vision("https://example.invalid/synthetic.png"))
     assert not (isinstance(out, dict) and out.get("asset"))
     assert {s["model"]: s["circuit_open"] for s in router.public_status()} == {"m-primary": True, "m-secondary": True}
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_vision_transient_failure_counts_once_and_does_not_open_primary(monkeypatch, status):
+    _run(monkeypatch, first_status=status)
+    router = _run.router
+    primary = router._circuits["primary"]
+    assert primary.failures == 1 and primary.opened_until == 0.0
+    assert "secondary" not in router._circuits  # success credited to the secondary
+
+
+def test_vision_unusable_200_counts_as_one_transient_failure(monkeypatch):
+    _run(monkeypatch, first_status=200, first_body={"choices": []}, first_ok=True)
+    primary = _run.router._circuits["primary"]
+    assert primary.failures == 1 and primary.opened_until == 0.0
+
+
+def test_vision_permanent_status_opens_primary_at_once(monkeypatch):
+    _run(monkeypatch, first_status=403)
+    assert _run.router._circuits["primary"].opened_until > 0.0
+
+
+def test_vision_non_json_200_counts_but_content_level_refusal_does_not(monkeypatch):
+    bad = {"choices": [{"message": {"content": "no json here"}}]}
+    _run(monkeypatch, first_status=200, first_body=bad, first_ok=True)
+    assert _run.router._circuits["primary"].failures == 1
+    refusal = {"choices": [{"message": {"content": json.dumps({"error": "no signal in image"})}}]}
+    _run(monkeypatch, first_status=200, first_body=refusal, first_ok=True)
+    # a model saying "no signal" is a content answer, not provider ill-health: no failure counted
+    assert "primary" not in _run.router._circuits
+
+
+def test_vision_success_clears_the_secondary_failure_history(monkeypatch):
+    def pre(router):
+        router.record_failure(router.routes[1], 503)
+        assert router._circuits["secondary"].failures == 1
+    _run(monkeypatch, first_status=503, pre=pre)
+    assert "secondary" not in _run.router._circuits

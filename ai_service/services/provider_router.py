@@ -149,7 +149,12 @@ def _routes_from_json_env() -> List[ProviderRoute]:
         except (TypeError, ValueError):
             priority = index * 10 + 10
         if provider and model and api_url and api_key and _is_allowed_route(provider, protocol, api_url):
-            routes.append(ProviderRoute(provider, model, api_url, api_key, protocol, capabilities, priority, str(entry.get("name", ""))))
+            route = ProviderRoute(provider, model, api_url, api_key, protocol, capabilities, priority, str(entry.get("name", "")))
+            if any(existing.route_name == route.route_name for existing in routes):
+                # Circuits are keyed by route_name; a duplicate would share health state with the first route.
+                log.error("Ignoring AI route with duplicate route name at index=%s", index)
+                continue
+            routes.append(route)
         elif provider and api_url and not _is_allowed_route(provider, protocol, api_url):
             log.error("Ignoring disallowed AI route provider=%s url=%s", provider, redact_sensitive_text(api_url))
     return routes
