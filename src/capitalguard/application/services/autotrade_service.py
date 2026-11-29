@@ -58,8 +58,8 @@ class AutoTradeService:
                 maybe_awaitable = self.notifier.send_admin_alert(text)
                 if asyncio.iscoroutine(maybe_awaitable):
                     await maybe_awaitable
-        except Exception:
-            log.exception("Autotrade failed to send notification.")
+        except Exception as _e:
+            log.error("Autotrade failed to send notification (%s)", type(_e).__name__)
 
     # ✅ UoW FIX: The execute method now requires a session.
     async def execute_for_rec_async(self, session: Session, rec_id: int, *, override_risk_pct: Optional[float] = None) -> Dict[str, Any]:
@@ -87,7 +87,7 @@ class AutoTradeService:
         try:
             balance = await exec_client.account_balance()
         except Exception as e:
-            log.exception("Failed fetching balance for rec=%s: %s", rec_id, e)
+            log.error("Failed fetching balance for rec=%s (%s)", rec_id, type(e).__name__)
             return {"ok": False, "msg": "Failed to fetch account balance"}
 
         if balance is None or balance <= 0:
@@ -104,7 +104,7 @@ class AutoTradeService:
             order_type = rec.order_type.value
             if entry <= 0 or sl <= 0: raise ValueError("Entry/SL must be positive")
         except Exception as e:
-            msg = f"Invalid data in recommendation: {e}"
+            msg = f"Invalid data in recommendation ({type(e).__name__})"
             await self._notify_async(f"Autotrade error: {msg} (rec={rec_id})")
             return {"ok": False, "msg": msg}
 
@@ -114,7 +114,7 @@ class AutoTradeService:
                 account_usdt=balance, risk_pct=risk_pct, entry=entry, sl=sl
             )
         except ValueError as e:
-            msg = f"Risk calculation error: {e}"
+            msg = f"Risk calculation error ({type(e).__name__})"
             await self._notify_async(f"Autotrade error: {msg} (rec={rec_id})")
             return {"ok": False, "msg": msg}
 
@@ -138,10 +138,10 @@ class AutoTradeService:
                 quantity=sz.qty, price=sz.entry if _is_limit_order(order_type) else None,
             )
         except Exception as e:
-            log.exception("Order request failed for rec=%s: %s", rec_id, e)
-            self.repo.update_with_event(session, rec, "ORDER_FAILED", {"error": str(e)})
-            await self._notify_async(f"❌ Order Request Exception: {e} (rec={rec_id})")
-            return {"ok": False, "msg": "Order request failed", "error": str(e)}
+            log.error("Order request failed for rec=%s (%s)", rec_id, type(e).__name__)
+            self.repo.update_with_event(session, rec, "ORDER_FAILED", {"error": type(e).__name__})
+            await self._notify_async(f"❌ Order Request Exception ({type(e).__name__}) (rec={rec_id})")
+            return {"ok": False, "msg": "Order request failed", "error": type(e).__name__}
 
         if res.ok:
             event_data = {"payload": res.payload, "qty": sz.qty, "entry": sz.entry}

@@ -43,6 +43,7 @@ B2B3_CONVERTED = [
     "infrastructure/pricing/coingecko_client.py",
     "infrastructure/sched/price_streamer.py",
     "infrastructure/sched/shared_queue.py",
+    "application/services/autotrade_service.py",
 ]
 
 LOG_METHODS = {"exception", "error", "warning", "warn", "info", "debug", "critical"}
