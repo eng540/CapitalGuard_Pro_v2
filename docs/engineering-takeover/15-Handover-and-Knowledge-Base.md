@@ -20,7 +20,7 @@
 تشغيل: `repro_f31_handler.py` (مسار معالج الإغلاق الجزئي الثابت بخدمات مُحاكاة). قُرئ أيضاً: price_service.get_cached_price (L152-L235 تقريباً، سلسلة الاحتياط).
 
 **دفعة تاسعة (قُرئت)**: lifecycle_service L515-L715 (تحديثات SL/Targets/Entry/ExitStrategy/BE) ⇒ F-32؛ management_handlers L240-345. المتبقي غير مقروء: lifecycle L1116-1276، شاشات الواجهة، regex_parser (جسم)، ~115 .md. تشغيل: `repro_f32_authz.py`.
-قُرئ أيضاً: trade_service.get_position_details_for_user (L502-L522) وmanagement_handlers.show_position/handle_list_navigation؛ أُعيد تصنيف F-32 إلى LOW (دفاع بالعمق). مسارات webapp: فحوص الملكية على صفوف مرئية (analyst_id) عند L426 وL876 وما بعدها؛ لم تُراجع جميعها.
+قُرئ أيضاً: trade_service.get_position_details_for_user (L502-L522) وmanagement_handlers.show_position/handle_list_navigation؛ أُعيد تصنيف F-32 إلى LOW (دفاع بالعمق؛ ثم LOW-MEDIUM في السجل المركزي، وهو المرجع). مسارات webapp: فحوص الملكية على صفوف مرئية (analyst_id) عند L426 وL876 وما بعدها؛ لم تُراجع جميعها.
 
 **دفعة عاشرة (قُرئت)**: lifecycle_service L1116-L1276 كاملاً (UserTrade: breakeven/pending entry/cancel؛ نمط حديث: ملكية + with_for_update + تحقق صارم، بخلاف توصيات المحلل القديمة F-32)، alert_service L640-L710 (فهرس المشغّلات ودورة 600ث) وweb_command_service L955-L1040 ⇒ F-33. lifecycle_service الآن مقروء عملياً بالكامل ما عدا L1-120 و164-390 (إشعارات/مزامنة). غير مقروء: شاشات الواجهة، regex_parser (جسم)، ~115 .md.
 M1 منجز: `repro_f33_index.py` (F-33 على الخدمتين الحقيقيتين).
@@ -140,7 +140,7 @@ Read: binance_exec place_order, boot.py execution wiring grep, core_engine heade
 Read (static): alert_service `_symbol_worker` (L326-470), `_evaluate_core_triggers` (L734-810), `_find_user_id_for_rec`. New: F-54 (MEDIUM, helper repro repro_f53b_alert_close.py). Findings now F-01..F-54. Still unread: market_data_service, binance_client REST, core_engine body, alert_service index sync and trigger loading, presentation_adapter full read, wider doc 09 comparison.
 
 ## Batch 49 (01:41)
-Read (static): alert_service start sequence (L160-221), `_run_index_sync`, `_is_price_condition_met`. New: F-55 (MEDIUM, repro_f55_entry_order_type.py). Findings now F-01..F-55. Still unread: market_data_service, binance_client REST, core_engine body, alert_service `build_triggers_index` body, presentation_adapter full read, wider doc 09 comparison.
+Read (static): alert_service start sequence (L160-221), `_run_index_sync`, `_is_price_condition_met`. New: F-55 (MEDIUM at the time; now merged into F-05 at MEDIUM-HIGH, see the central registry; repro_f55_entry_order_type.py). Findings now F-01..F-55. Still unread: market_data_service, binance_client REST, core_engine body, alert_service `build_triggers_index` body, presentation_adapter full read, wider doc 09 comparison.
 
 ## Batch 50 (01:55)
 Read (static): market_data_service `is_valid_symbol`. F-53 merged into F-38 (duplicate). Docs 01 and 17 refreshed (F-01..F-55, 54 distinct). Still unread: binance_client REST, core_engine body, alert_service `build_triggers_index` body, presentation_adapter full read, ~140 other modules, wider doc 09 comparison, real Telegram/real-session UI and full-stack PG run (blocked by no-credentials limit).
