@@ -143,6 +143,16 @@ def _build_openrouter_openai_style_payload(image_b64: str, mime: str) -> Dict[st
 # Main function: parse_with_vision
 # ------------------------
 
+def _url_host_path(url: Any) -> str:
+    """Config URLs go to telemetry as host + path only: no query (?key=), userinfo or fragment."""
+    try:
+        from urllib.parse import urlsplit
+        p = urlsplit(str(url))
+        return f"{p.hostname or 'unknown'}{p.path}"
+    except Exception:
+        return "unknown"
+
+
 def _image_host_only(url: Any) -> str:
     try:
         from urllib.parse import urlsplit
@@ -296,7 +306,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
             **log_meta_base,
             "provider": active_route.provider if active_route is not None else provider,
             "model": active_route.model if active_route is not None else LLM_MODEL,
-            "api_url": api_url,
+            "api_url": _url_host_path(api_url),
             "attempt_family": call_family,
             "route": active_route.route_name if active_route is not None else call_family,
         }
@@ -437,7 +447,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 g_headers = _headers_for_call("google_direct", GOOGLE_API_KEY)
                 g_payload = _build_google_vision_payload(image_b64, mime)
                 
-                log_meta_fallback = {**log_meta_base, "attempt": "google_direct_fallback", "api_url": google_url}
+                log_meta_fallback = {**log_meta_base, "attempt": "google_direct_fallback", "api_url": _url_host_path(google_url)}
                 telemetry_log.info(json.dumps(log_meta_fallback))
                 
                 success2, resp_json2, status2, resp_text2 = await _post_with_retries(google_url, g_headers, g_payload)

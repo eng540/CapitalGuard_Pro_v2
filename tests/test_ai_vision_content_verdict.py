@@ -231,3 +231,50 @@ def test_extractor_exception_and_json_decode_errors_carry_no_text(monkeypatch, c
     _run()
     for needle in (TOKEN, "SECRETPW", "db.internal"):
         assert needle not in caplog.text, needle
+
+
+KEYMARK = "KEYMARK-7c1e"
+
+
+def _legacy_openrouter(monkeypatch, primary, google_reply):
+    """Legacy (router off) openrouter primary + google direct fallback, config URLs carrying credential markers."""
+    primary_url = f"https://user:{KEYMARK}@openrouter.example/v1/chat?api_key={KEYMARK}#{KEYMARK}"
+    google_url = f"https://google.example/v1beta/models/gemini-x:generateContent?key={KEYMARK}"
+    monkeypatch.setattr(image_parser, "router_enabled", lambda: False)
+    monkeypatch.setattr(image_parser, "LLM_PROVIDER", "openrouter")
+    monkeypatch.setattr(image_parser, "LLM_API_KEY", "k-test")
+    monkeypatch.setattr(image_parser, "LLM_API_URL", primary_url)
+    monkeypatch.setattr(image_parser, "LLM_MODEL", "m-test")
+    monkeypatch.setattr(image_parser, "GOOGLE_API_KEY", "g-test")
+    monkeypatch.setenv("GOOGLE_API_URL_FALLBACK", google_url)
+    monkeypatch.setattr(image_parser.httpx, "AsyncClient", lambda *a, **k: v._Client())
+
+    async def post(url, headers, payload):
+        return google_reply if "google.example" in url else primary
+
+    monkeypatch.setattr(image_parser, "_post_with_retries", post)
+
+
+def test_config_url_credentials_never_reach_telemetry_primary_and_google_fallback(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    _legacy_openrouter(monkeypatch, (True, _body({"error": "Missing required fields."}), 200, ""), None)
+    _run()
+    assert "openrouter.example/v1/chat" in caplog.text  # host + path still logged
+    _legacy_openrouter(monkeypatch, DOWN, (True, _body({"error": "Missing required fields."}), 200, ""))
+    _run()
+    assert "google.example/v1beta/models/gemini-x:generateContent" in caplog.text
+    assert KEYMARK not in caplog.text
+
+
+def test_google_fallback_postprocess_exception_text_is_not_logged(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    ok_google = (True, {"candidates": [{"content": {"parts": [{"text": json.dumps({"asset": "ETHUSDT", "side": "LONG",
+                 "entry": "100", "stop_loss": "90", "targets": [{"price": "110", "close_percent": 100}]})}]}}]}, 200, "")
+    _legacy_openrouter(monkeypatch, DOWN, ok_google)
+    monkeypatch.setattr(image_parser, "_extract_google_response", lambda *a, **k: (_ for _ in ()).throw(RuntimeError(f"{DSN} {KEYMARK}")))
+    _run()
+    assert "google_direct_fallback postprocess error (RuntimeError)" in caplog.text  # the fixed site was reached
+    for needle in (KEYMARK, "SECRETPW", "db.internal"):
+        assert needle not in caplog.text, needle
