@@ -102,6 +102,12 @@ class _EngineStateItem:
 
 
 # --- Strategy Engine ---
+def _status_text(status: Any) -> str:
+    """Status as upper-case text. Accepts a string or an Enum member. Production triggers carry
+    Enum members, and str(member) is 'Class.NAME', which never matched the gate."""
+    return str(getattr(status, "value", status) or "").upper()
+
+
 class StrategyEngine:
     """
     StrategyEngine (v4):
@@ -225,8 +231,7 @@ class StrategyEngine:
         self._state.clear()
         for rec in recs:
             try:
-                status = str(rec.get("status", "")).upper()
-                if status in {"ACTIVE", "ACTIVATED"}:
+                if _status_text(rec.get("status", "")) in {"ACTIVE", "ACTIVATED"}:
                     self.initialize_state_for_recommendation(rec)
             except Exception as _e:
                 logger.error("Failed to initialize state for rec in rebuild: %s (%s)", rec.get("id"), type(_e).__name__)
@@ -296,7 +301,7 @@ class StrategyEngine:
     def _evaluate_single_locked(self, rec: Dict[str, Any], high: Decimal, low: Decimal, close: Decimal, ts: int) -> List[Action]:
         actions: List[Action] = []
         # Basic validation and eligibility
-        if not rec or str(rec.get("status", "")).upper() not in {"ACTIVE", "ACTIVATED"} or not rec.get("profit_stop_active", False):
+        if not rec or _status_text(rec.get("status", "")) not in {"ACTIVE", "ACTIVATED"} or not rec.get("profit_stop_active", False):
             return actions
 
         rec_id = int(rec["id"])
