@@ -100,8 +100,9 @@ async def test_forged_edit_field_not_echoed(monkeypatch):
     })
     await _unwrap(fh.correction_value_handler)(update, context, db_session=None, db_user=None)
     assert sent and all(SECRET.lower() not in (t or "").lower() for t in sent)
-    assert all("<b>" not in (t or "").lower() for t in sent)
-    assert "Invalid Input" in sent[0] and "this field" in sent[0]
+    # only the two static <b> tags of the card itself (title and field label); no forged markup
+    assert all((t or "").lower().count("<b>") == 2 and "<b><b>" not in (t or "").lower() for t in sent)
+    assert "Invalid Input" in sent[0] and "<b>this field</b>" in sent[0]
 
 
 @pytest.mark.asyncio
