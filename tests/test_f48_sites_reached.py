@@ -171,3 +171,192 @@ async def test_text_analysis_failed_card_never_carries_provider_error(monkeypatc
     assert t.startswith("❌ <b>Analysis Failed:</b> <code>Analysis failed: the service reported an error.</code>")
     assert "SECRET" not in t and "SECRET" not in caplog.text
     assert all("SECRET" not in str(k) for k in _Repo.stored) and _Repo.stored[-1]["result_data"] == {"error": "Analysis failed: the service reported an error."}
+
+
+# ---- image path, correction handler, initial review cards ----
+def _photo_msg(replies, title="c"):
+    async def reply_text(t, **k):
+        replies.append(t)
+        return types.SimpleNamespace(chat=types.SimpleNamespace(id=1), message_id=5)
+
+    return types.SimpleNamespace(
+        photo=[types.SimpleNamespace(file_id="F")], reply_text=reply_text,
+        forward_origin=types.SimpleNamespace(date="2026-01-01", chat=types.SimpleNamespace(id=1, title=title)))
+
+
+class _DB:
+    def commit(self):
+        pass
+
+
+def _img_service(result):
+    async def parse(uid, fid):
+        return result
+
+    return types.SimpleNamespace(parse_image_from_file_id=parse)
+
+
+@pytest.mark.asyncio
+async def test_image_failed_card_never_carries_provider_error(monkeypatch, caplog):
+    cap = _Capture(monkeypatch)
+    _Repo.stored = []
+    monkeypatch.setattr(fph, "ParsingRepository", _Repo)
+    monkeypatch.setattr(fph, "build_editable_review_card", lambda *a, **k: None)
+    monkeypatch.setattr(fph, "get_service", lambda *a, **k: _img_service({"status": "error", "error": "SECRET-<b>prov</b>"}))
+    msg = _photo_msg([])
+    ctx = types.SimpleNamespace(user_data={}, bot=types.SimpleNamespace(username="b"))
+    with caplog.at_level(logging.DEBUG):
+        await _unwrap(fph.forwarded_photo_handler)(types.SimpleNamespace(message=msg), ctx, _DB(), types.SimpleNamespace(id=1, telegram_user_id=1))
+    t = cap.sent[-1]["text"]
+    static = "Image analysis failed: the service reported an error."
+    assert t.startswith("❌ <b>Image Analysis Failed:</b> <code>" + static + "</code>")
+    assert "SECRET" not in t and "SECRET" not in caplog.text
+    assert _Repo.stored[-1]["result_data"] == {"error": static}
+
+
+@pytest.mark.asyncio
+async def test_image_success_card_escapes_hostile_channel_title(monkeypatch):
+    cap = _Capture(monkeypatch)
+    monkeypatch.setattr(fph, "ParsingRepository", _Repo)
+    monkeypatch.setattr(fph, "build_editable_review_card", lambda *a, **k: None)
+    ok = {"status": "success", "data": {"asset": "BTC", "side": "LONG", "entry": "1", "stop_loss": "0.5",
+                                         "targets": [{"price": "2", "close_percent": 100}]}}
+    ts = types.SimpleNamespace(_validate_recommendation_data=lambda **k: None)
+    monkeypatch.setattr(fph, "get_service", lambda c, name, *a, **k: _img_service(ok) if name == "image_parsing_service" else ts)
+    ctx = types.SimpleNamespace(user_data={}, bot=types.SimpleNamespace(username="b"))
+    await _unwrap(fph.forwarded_photo_handler)(types.SimpleNamespace(message=_photo_msg([], HOSTILE)), ctx, _DB(), types.SimpleNamespace(id=1, telegram_user_id=1))
+    t = cap.sent[-1]["text"]
+    assert "Review Parsed Image Data" in t and ESC_B in t and "<i>" not in t
+
+
+@pytest.mark.asyncio
+async def test_text_success_card_escapes_hostile_channel_title(monkeypatch):
+    cap = _Capture(monkeypatch)
+    monkeypatch.setattr(fph, "AI_SERVICE_URL", "http://x")
+    ok = {"status": "success", "data": {"asset": "BTC", "side": "LONG", "entry": "1", "stop_loss": "0.5",
+                                         "targets": [{"price": "2", "close_percent": 100}]}}
+    monkeypatch.setattr(fph.httpx, "AsyncClient", _fake_httpx(ok))
+    monkeypatch.setattr(fph, "ParsingRepository", _Repo)
+    monkeypatch.setattr(fph, "build_editable_review_card", lambda *a, **k: None)
+    monkeypatch.setattr(fph, "get_service", lambda *a, **k: types.SimpleNamespace(_validate_recommendation_data=lambda **k: None))
+    replies = []
+
+    async def reply_text(t, **k):
+        replies.append(t)
+        return types.SimpleNamespace(chat=types.SimpleNamespace(id=1), message_id=5)
+
+    msg = types.SimpleNamespace(text="forwarded text long enough", reply_text=reply_text,
+                                forward_origin=types.SimpleNamespace(date="2026-01-01", chat=types.SimpleNamespace(id=1, title=HOSTILE)))
+    ctx = types.SimpleNamespace(user_data={}, bot=types.SimpleNamespace(username="b"))
+    await _unwrap(fph.forwarded_message_handler)(types.SimpleNamespace(message=msg), ctx, _DB(), types.SimpleNamespace(id=1, telegram_user_id=1))
+    t = cap.sent[-1]["text"]
+    assert ESC_B in t and "<i>" not in t
+
+
+async def _correct(monkeypatch, field, text, patch_parse=None):
+    cap = _Capture(monkeypatch)
+    if patch_parse:
+        monkeypatch.setattr(fph, "parse_number", patch_parse)
+
+    async def delete():
+        return None
+
+    msg = types.SimpleNamespace(text=text, delete=delete)
+    upd = types.SimpleNamespace(message=msg, effective_user=types.SimpleNamespace(id=1), effective_chat=types.SimpleNamespace(id=1))
+    ctx = _ctx({fph.EDITING_FIELD_KEY: field})
+    await _unwrap(fph.correction_value_handler)(upd, ctx, None, types.SimpleNamespace(id=1, telegram_user_id=1))
+    return cap.sent
+
+
+@pytest.mark.asyncio
+async def test_correction_invalid_input_card_escapes_hostile_validator_text(monkeypatch):
+    def boom(tok):
+        raise ValueError(HOSTILE)
+
+    sent = await _correct(monkeypatch, "entry", "1", patch_parse=boom)
+    t = sent[-1]["text"]
+    assert t.startswith("⚠️ <b>Invalid Input:</b> ") and ESC_B in t and "<i>" not in t and "**" not in t
+
+
+@pytest.mark.asyncio
+async def test_correction_invalid_input_real_path_is_static_and_does_not_echo(monkeypatch):
+    sent = await _correct(monkeypatch, "entry", "<b>SECRET</b>&")
+    t = sent[-1]["text"]
+    assert "Invalid price format" in t and "SECRET" not in t
+
+
+@pytest.mark.asyncio
+async def test_value_updated_card_escapes_hostile_channel_title(monkeypatch):
+    cap = _Capture(monkeypatch)
+    monkeypatch.setattr(fph, "build_editable_review_card", lambda *a, **k: None)
+    monkeypatch.setattr(fph, "get_service", lambda *a, **k: object())
+
+    async def delete():
+        return None
+
+    upd = types.SimpleNamespace(message=types.SimpleNamespace(text="LONG", delete=delete),
+                                effective_user=types.SimpleNamespace(id=1), effective_chat=types.SimpleNamespace(id=1))
+    ctx = _ctx({fph.EDITING_FIELD_KEY: "side"})
+    ctx.user_data[fph.FORWARD_AUDIT_DATA_KEY] = {"channel_info": {"title": HOSTILE}}
+    await _unwrap(fph.correction_value_handler)(upd, ctx, None, types.SimpleNamespace(id=1, telegram_user_id=1))
+    t = cap.sent[-1]["text"]
+    assert t.startswith("✅ Value updated.") and ESC_B in t and "<i>" not in t
+
+
+# ---- conversation_handlers (creation wizard) ----
+from capitalguard.interfaces.telegram import conversation_handlers as ch
+
+
+def _wiz_update(text=None, data=None):
+    sent = []
+
+    async def reply_html(m, **k):
+        sent.append(m)
+
+    async def answer(*a, **k):
+        return None
+
+    async def edit(*a, **k):
+        return None
+
+    msg = types.SimpleNamespace(text=text, reply_html=reply_html)
+    q = types.SimpleNamespace(data=data, answer=answer, edit_message_reply_markup=edit, message=msg) if data else None
+    return types.SimpleNamespace(message=None if q else msg, callback_query=q, effective_user=types.SimpleNamespace(id=1)), sent
+
+
+def _wiz_ctx(valid):
+    ms = types.SimpleNamespace(is_valid_symbol=lambda a, m: valid)
+    return types.SimpleNamespace(user_data={ch.DRAFT_KEY: {"market": "Futures", "asset": "<b>x</b>&<i>Y"}}, bot=types.SimpleNamespace(username="b"))
+
+
+async def _no_timeout(*a, **k):
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid", [False, True])
+async def test_wizard_asset_cards_escape_typed_asset(monkeypatch, valid):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(is_valid_symbol=lambda a, m: valid))
+    monkeypatch.setattr(ch, "side_market_keyboard", lambda m: None)
+    upd, sent = _wiz_update(text="<b>x</b>&<i>y")
+    await ch.asset_handler(upd, _wiz_ctx(valid))
+    t = sent[-1]
+    assert "&lt;i&gt;y" in t.lower() and "<i>" not in t.lower()
+
+
+@pytest.mark.asyncio
+async def test_wizard_type_card_escapes_asset_and_forged_order_type(monkeypatch):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+    captured = []
+
+    async def fake_edit(query, text=None, **k):
+        captured.append(text)
+
+    monkeypatch.setattr(ch, "safe_edit_message", fake_edit)
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(get_cached_price=None))
+    upd, _ = _wiz_update(data="type_<i>Z")
+    await ch.type_handler(upd, _wiz_ctx(True))
+    t = captured[-1]
+    assert "&lt;i&gt;y" in t.lower() and "&lt;i&gt;z" in t.lower() and "<i>" not in t.lower()
+

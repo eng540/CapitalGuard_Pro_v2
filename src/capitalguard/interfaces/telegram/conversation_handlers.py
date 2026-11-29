@@ -353,7 +353,7 @@ async def asset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     market_data_service = get_service(context, "market_data_service", MarketDataService)
     if not market_data_service.is_valid_symbol(asset, draft.get("market", "Futures")):
-        msg = f"❌ الرمز '<b>{asset}</b>' غير صالح. يرجى المحاولة مرة أخرى."
+        msg = f"❌ الرمز '<b>{_h(asset)}</b>' غير صالح. يرجى المحاولة مرة أخرى."
         if query: await safe_edit_message(query, text=msg)
         else: await update.message.reply_html(msg)
         return AWAITING_ASSET
@@ -361,7 +361,7 @@ async def asset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     draft['asset'] = asset
     draft.setdefault('market', 'Futures')
 
-    msg = f"✅ الأصل: <b>{asset}</b>\n\n<b>الخطوة 2/4: الاتجاه</b>\nاختر اتجاه التداول."
+    msg = f"✅ الأصل: <b>{_h(asset)}</b>\n\n<b>الخطوة 2/4: الاتجاه</b>\nاختر اتجاه التداول."
     markup = side_market_keyboard(draft['market'])
     if query: await safe_edit_message(query, text=msg, reply_markup=markup)
     else: await update.message.reply_html(msg, reply_markup=markup)
@@ -380,7 +380,7 @@ async def side_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
     if action in ("LONG", "SHORT"):
         draft['side'] = action
-        await safe_edit_message(query, text=f"✅ الاتجاه: <b>{action}</b>\n\n<b>الخطوة 3/4: نوع الطلب</b>", reply_markup=order_type_keyboard())
+        await safe_edit_message(query, text=f"✅ الاتجاه: <b>{_h(action)}</b>\n\n<b>الخطوة 3/4: نوع الطلب</b>", reply_markup=order_type_keyboard())
         return AWAITING_TYPE
     elif action == "menu":
         await query.edit_message_reply_markup(reply_markup=market_choice_keyboard())
@@ -431,7 +431,7 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
                 else:
                     live_price_str = f"— السعر الحالي: {lp_dec:.4f}".rstrip('0').rstrip('.')
         except Exception as e:
-            log.warning(f"Failed to fetch live price for {asset}: {e}")
+            log.warning("Failed to fetch live price (%s)", type(e).__name__)
 
     prompt = (
         "<b>الخطوة 4/4: الأسعار</b>\nأدخل: <code>وقف الخسارة الأهداف...</code>"
@@ -440,8 +440,8 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     )
 
     # ✅ UX ENHANCEMENT: Always show asset and live price
-    asset_display = f"<b>{asset}</b> " if asset else ""
-    msg = f"✅ الأصل: {asset_display}{live_price_str}\n✅ نوع الطلب: <b>{order_type}</b>\n\n{prompt}"
+    asset_display = f"<b>{_h(asset)}</b> " if asset else ""
+    msg = f"✅ الأصل: {asset_display}{live_price_str}\n✅ نوع الطلب: <b>{_h(order_type)}</b>\n\n{prompt}"
 
     await safe_edit_message(query, text=msg)
     return AWAITING_PRICES
@@ -786,7 +786,7 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise ValueError("Validation passed but no value was stored.")
 
         except ValueError as e:
-            log.warning(f"Invalid input during reply for {action} on {item_type} #{item_id}: {e}")
+            log.warning("Invalid input during reply (%s)", type(e).__name__)
             cancel_button = InlineKeyboardButton("❌ Cancel Input", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", item_id))
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=message_id,
@@ -796,7 +796,7 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             )
             return None # Stay in implicit state
         except Exception as e:
-            loge.error(f"Error processing reply for {action} on {item_type} #{item_id}: {e}", exc_info=True)
+            loge.error("Error processing reply (%s)", type(e).__name__)
             clean_management_state(context)
             # (Error message logic)
         
