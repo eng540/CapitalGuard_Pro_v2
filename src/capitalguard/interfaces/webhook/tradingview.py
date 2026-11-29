@@ -64,7 +64,7 @@ async def _run_tv_background_tasks(
             target_channel_ids=None # Publish to all linked channels
         )
     except Exception as e:
-        log.error(f"[BG Task TV Rec {rec_id}]: CRITICAL FAILURE: {e}", exc_info=True)
+        log.error("[BG Task TV Rec %s]: CRITICAL FAILURE (%s)", rec_id, type(e).__name__)
 
 
 @router.post("/tradingview")
@@ -142,9 +142,9 @@ async def tradingview_webhook(
         return {"ok": True, "id": rec_id, "message": "Recommendation accepted and processing in background."}
         
     except ValueError as e:
-        log.error(f"Validation error in TradingView webhook: {e}")
+        log.error("Validation error in TradingView webhook (%s)", type(e).__name__)
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        log.exception("An internal error occurred in the TradingView webhook")
+        log.error("An internal error occurred in the TradingView webhook (%s)", type(e).__name__)
         raise HTTPException(status_code=500, detail="An internal server error occurred.")
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---
