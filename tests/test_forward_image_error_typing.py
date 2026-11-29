@@ -324,3 +324,33 @@ async def test_webapp_signal_details_returns_typed_error(caplog):
         res = await webapp.get_signal_details(1, _fake_request())
     assert res == {"ok": False, "error": "Internal error (RuntimeError)"}
     _assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
+async def test_smart_safe_edit_badrequest_parse_retry_exhaustion_typed(caplog):
+    """BadRequest parse-failure path: inline retry fails too -> loge.error typed.
+    A mutation restoring raw {e_retry} must fail via the SECRET assertions."""
+    from telegram.error import BadRequest
+
+    bot = FakeBot(failures=[BadRequest("can't parse entities"), RuntimeError(SECRET)])
+    with caplog.at_level(logging.DEBUG):
+        ok = await fph.smart_safe_edit(bot, 1, 2, text="<b>x</b>", parse_mode="HTML")
+    assert ok is False and len(bot.calls) == 2
+    assert any(r.name == "capitalguard.errors" and "even after retry" in r.getMessage()
+               for r in caplog.records)
+    _assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
+async def test_smart_safe_edit_generic_badrequest_typed(caplog):
+    """Generic BadRequest: fail-fast, loge.warning typed. A mutation restoring
+    raw {e} must fail via the SECRET assertions."""
+    from telegram.error import BadRequest
+
+    bot = FakeBot(failures=[BadRequest(SECRET)])
+    with caplog.at_level(logging.DEBUG):
+        ok = await fph.smart_safe_edit(bot, 1, 2, text="x", parse_mode="HTML")
+    assert ok is False and len(bot.calls) == 1
+    assert any(r.name == "capitalguard.errors" and "Handled BadRequest" in r.getMessage()
+               for r in caplog.records)
+    _assert_logs_clean(caplog)

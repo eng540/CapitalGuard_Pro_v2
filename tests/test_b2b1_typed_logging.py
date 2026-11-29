@@ -58,7 +58,7 @@ def _iter_log_calls(tree):
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in LOG_METHODS
             and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in {"log", "logger", "logging"}
+            and node.func.value.id in {"log", "loge", "logger", "logging"}
         ):
             yield node
 
@@ -141,7 +141,7 @@ def test_no_raw_exception_logging_patterns(rel):
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr in LOG_METHODS
                 and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in {"log", "logger", "logging"}
+                and node.func.value.id in {"log", "loge", "logger", "logging"}
             ):
                 assert node.func.attr != "exception", f"{rel}: log.exception remains"
                 for kw in node.keywords:
