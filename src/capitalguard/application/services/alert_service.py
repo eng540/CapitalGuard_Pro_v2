@@ -749,11 +749,12 @@ class AlertService:
 
     def _apply_new_index(self, new_index: Dict) -> None:
         self.active_triggers = new_index
-        self.strategy_engine.clear_all_states()
-        for triggers in new_index.values():
-            for t in triggers:
-                if t.get("item_type") in {"recommendation", "user_trade"}:
-                    self.strategy_engine.initialize_state_for_recommendation(t)
+        # Engine state is keyed by bare id and only recommendation triggers are evaluated by the
+        # engine, so only those get state. A rebuild keeps trailing high-water marks.
+        self.strategy_engine.sync_states(
+            t for triggers in new_index.values() for t in triggers
+            if t.get("item_type") == "recommendation"
+        )
 
     async def _run_index_sync(self, interval_seconds: int = 600) -> None:
         """شبكة أمان — كل 10 دقائق فقط."""

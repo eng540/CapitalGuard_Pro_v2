@@ -226,6 +226,25 @@ class StrategyEngine:
         logger.debug("Cleared all engine states")
         self._emit_hook("on_state_changed", None, None)
 
+    def sync_states(self, recs: Iterable[Dict[str, Any]]) -> None:
+        """Align engine state with the given recommendation triggers WITHOUT resetting trailing
+        high-water marks: ids still present keep their state, new ids are initialized, removed ids drop."""
+        recs = list(recs)
+        wanted = []
+        for rec in recs:
+            try:
+                wanted.append(int(rec["id"]))
+            except Exception as _e:
+                logger.error("Skipping trigger without usable id in sync (%s)", type(_e).__name__)
+        for rec_id in [i for i in self._state if i not in set(wanted)]:
+            self.clear_state(rec_id)
+        for rec in recs:
+            try:
+                if int(rec["id"]) not in self._state:
+                    self.initialize_state_for_recommendation(rec)
+            except Exception as _e:
+                logger.error("Failed to initialize state for rec in sync (%s)", type(_e).__name__)
+
     def rebuild_index(self, recs: Iterable[Dict[str, Any]]) -> None:
         """Rebuilds internal state from an iterable of recommendation dicts."""
         self._state.clear()
