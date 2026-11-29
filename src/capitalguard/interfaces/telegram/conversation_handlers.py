@@ -29,6 +29,9 @@ from capitalguard.infrastructure.db.uow import uow_transaction
 
 # --- Helpers & UI ---
 from .helpers import get_service, _get_attr, _format_price
+from . import management_handlers as _mh
+from capitalguard.application.services.creation_service import RecommendationValidationError
+from capitalguard.domain.protection_policy import ProtectionPolicyError
 from .ui_texts import build_review_text_with_price
 from .keyboards import (
     main_creation_keyboard, asset_choice_keyboard, side_market_keyboard,
@@ -72,16 +75,52 @@ _SAFE_USER_ERROR_PATTERNS = (
 )
 _GENERIC_USER_ERROR = "The operation failed. Please try again."
 
+_SAFE_PRICES_ERRORS = frozenset({
+    "تنسيق السوق: وقف الخسارة ثم الأهداف...",
+    "تعذر جلب سعر السوق الحالي.",
+    "تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...",
+    "لم يتم تحليل أي أهداف صالحة.",
+    "Entry and SL must be positive finite Decimals.",
+    "Targets must be a non-empty list.",
+    "LONG SL must be < Entry.",
+    "LONG targets must be > Entry.",
+    "SHORT SL must be > Entry.",
+    "SHORT targets must be < Entry.",
+    "Side must be LONG or SHORT.",
+    "Entry and SL cannot be equal.",
+})
+_SAFE_PRICES_PATTERN = re.compile(r"Target \d{1,3} price invalid \(must be > 0\)\.")
+_GENERIC_PRICES_ERROR = "مدخلات الأسعار غير صالحة."
+
+
+def _safe_prices_error(exc) -> str:
+    """Static allowlist for the plain-text prices reply (exact ValueError or its validation subclass)."""
+    if type(exc) in (ValueError, RecommendationValidationError) \
+            and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        msg = exc.args[0]
+        if msg in _SAFE_PRICES_ERRORS or _SAFE_PRICES_PATTERN.fullmatch(msg):
+            return msg
+    return _GENERIC_PRICES_ERROR
+
 
 def _safe_user_error(exc) -> str:
     """User-visible text for an exception: static allowlist only, else a fixed line.
 
+    Exact type ValueError or ProtectionPolicyError, a single str argument, and either a message in
+    this module's static set, the lifecycle's static set (shared with management_handlers), or an
+    anchored fullmatch pattern. Wrapped validator errors map to a fixed line without the inner text.
     Escaping is applied by the caller; class or ValueError alone is not an allowlist.
     """
-    if type(exc) is ValueError and len(exc.args) == 1 and isinstance(exc.args[0], str):
-        msg = exc.args[0]
-        if msg in _SAFE_USER_ERRORS or any(p.fullmatch(msg) for p in _SAFE_USER_ERROR_PATTERNS):
-            return msg
+    if type(exc) not in (ValueError, ProtectionPolicyError) or len(exc.args) != 1 or not isinstance(exc.args[0], str):
+        return _GENERIC_USER_ERROR
+    msg = exc.args[0]
+    if msg in _SAFE_USER_ERRORS or msg in _mh._SAFE_VALIDATION_MESSAGES:
+        return msg
+    if any(p.fullmatch(msg) for p in _SAFE_USER_ERROR_PATTERNS + _mh._SAFE_VALIDATION_PATTERNS):
+        return msg
+    for prefix, fixed in _mh._WRAPPED_VALIDATION_PREFIXES:
+        if msg.startswith(prefix):
+            return fixed.removeprefix("❌ Error: ")
     return _GENERIC_USER_ERROR
 
 
@@ -509,7 +548,7 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return AWAITING_REVIEW
 
     except ValueError as e:
-        await update.message.reply_text(f"⚠️ {str(e)}\nيرجى المحاولة مرة أخرى.")
+        await update.message.reply_text(f"⚠️ {_safe_prices_error(e)}\nيرجى المحاولة مرة أخرى.")
         return AWAITING_PRICES
     except (InvalidOperation, TypeError) as e:
         # Builtin/Decimal messages are not constructor-bounded: fixed text only.

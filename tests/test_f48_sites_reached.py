@@ -495,3 +495,75 @@ async def test_master_reply_confirm_card_is_static_plus_number(monkeypatch):
     await _master(monkeypatch, ctx, text="1.5")
     t = ctx.bot.edits[-1]["text"]
     assert "Confirm Action" in t and "Update Stop Loss to 1.5" in t
+
+
+def test_safe_user_error_reuses_lifecycle_static_messages():
+    assert ch._safe_user_error(ValueError("Trusted market price is unavailable")) == "Trusted market price is unavailable"
+    assert ch._safe_user_error(ValueError("Trade #12 not found")) == "Trade #12 not found"
+    assert ch._safe_user_error(ValueError("Only an activated UserTrade can be partially closed at a market price"))
+    assert ch._safe_user_error(ValueError("Invalid SL: SECRET-<b>")) == "Invalid stop loss."
+    assert ch._safe_user_error(ValueError("Trade #12 not found; SECRET")) == ch._GENERIC_USER_ERROR
+    assert ch._safe_user_error(ValueError("Trade #<b>1</b> not found")) == ch._GENERIC_USER_ERROR
+
+
+@pytest.mark.asyncio
+async def test_partial_close_static_lifecycle_validation_is_preserved(monkeypatch):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+
+    async def boom(*a, **k):
+        raise ValueError("Partial close percentage must be positive")
+
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(partial_close_async=boom))
+    ctx = _mgmt_ctx({ch.PARTIAL_CLOSE_REC_ID_KEY: 5, ch.PARTIAL_CLOSE_PERCENT_KEY: Decimal("10")})
+    await _unwrap(ch.partial_close_price_received)(_mgmt_update("100"), ctx, None, _U)
+    assert "Partial close percentage must be positive" in ctx.bot.edits[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_user_trade_close_static_lifecycle_validation_is_preserved(monkeypatch):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+
+    async def boom(*a, **k):
+        raise ValueError("Only an activated UserTrade can be closed at a market price")
+
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(close_user_trade_async=boom))
+    ctx = _mgmt_ctx({ch.USER_TRADE_CLOSE_ID_KEY: 5})
+    await _unwrap(ch.user_trade_close_price_received)(_mgmt_update("100"), ctx, None, _U)
+    assert "Only an activated UserTrade can be closed at a market price" in ctx.bot.edits[-1]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raised,expect_secret", [
+    (ValueError("SECRET-<b>x</b>"), False),
+    (ValueError("لم يتم تحليل أي أهداف صالحة."), True),
+])
+async def test_prices_handler_plain_reply_uses_allowlist(monkeypatch, raised, expect_secret):
+    monkeypatch.setattr(ch, "handle_timeout", _no_timeout)
+
+    def bad(*a, **k):
+        raise raised
+
+    monkeypatch.setattr(ch, "get_service", lambda *a, **k: types.SimpleNamespace(_validate_recommendation_data=bad))
+    replies = []
+
+    async def reply_text(t, **k):
+        replies.append(t)
+
+    msg = types.SimpleNamespace(text="1 2 3", reply_text=reply_text)
+    ctx = types.SimpleNamespace(user_data={ch.DRAFT_KEY: {"order_type": "LIMIT", "side": "LONG", "asset": "A"}})
+    await ch.prices_handler(types.SimpleNamespace(message=msg), ctx)
+    assert ("أهداف" in replies[-1]) == expect_secret and "SECRET" not in replies[-1]
+
+
+def test_prices_error_pattern_and_types():
+    from capitalguard.application.services.creation_service import RecommendationValidationError as R
+    assert ch._safe_prices_error(R("Target 2 price invalid (must be > 0).")).startswith("Target 2")
+    assert ch._safe_prices_error(R("Target <b> price invalid (must be > 0).")) == ch._GENERIC_PRICES_ERROR
+    assert ch._safe_prices_error(R("Target 2 price invalid (must be > 0).", "x")) == ch._GENERIC_PRICES_ERROR
+
+
+def test_prices_error_rejects_unknown_valueerror_subclass():
+    class Sub(ValueError):
+        pass
+
+    assert ch._safe_prices_error(Sub("LONG SL must be < Entry.")) == ch._GENERIC_PRICES_ERROR
