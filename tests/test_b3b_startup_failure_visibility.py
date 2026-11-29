@@ -92,3 +92,34 @@ def test_healthy_start_running_then_clean_stop():
     finally:
         svc.stop()
     assert _wait_dead(svc), "thread did not exit on stop()"
+
+
+def test_start_failure_logs_type_only_no_secret_no_traceback(capsys, caplog):
+    """B2 rule end-to-end on the new fail-visible path: an exception whose
+    message carries a secret must not leak via logs, exc_info, or the
+    thread's stderr dump - while the thread still dies (fail-visible)."""
+    import logging
+
+    canary = "redis://:CANARYSECRET@internal-host:6379/0"
+
+    class _SecretStreamer:
+        def start(self, *args, **kwargs):
+            raise RuntimeError("connect failed: " + canary)
+
+        def stop(self):
+            pass
+
+    svc = _make_svc(_SecretStreamer())
+    with caplog.at_level(logging.DEBUG):
+        svc.start()
+    assert _wait_dead(svc), "thread stayed alive after streamer start failure"
+
+    out, err = capsys.readouterr()
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    for blob in (logged, out, err):
+        assert "CANARYSECRET" not in blob
+    assert "Traceback" not in err
+    assert "Exception in thread" not in err
+    assert all(r.exc_info is None for r in caplog.records), "traceback logged"
+    # type-only metadata is still surfaced
+    assert any("RuntimeError" in r.getMessage() for r in caplog.records)

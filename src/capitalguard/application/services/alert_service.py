@@ -221,10 +221,15 @@ class AlertService:
                     log.info("AlertService: PriceStreamer started.")
                 except TypeError:
                     self.streamer.start()
-                except Exception:
+                except Exception as e:
                     # B3b: monitoring is dead without the streamer. Crash the
                     # runner so is_running() and /ready report the failure.
-                    log.exception("AlertService: PriceStreamer start failed.")
+                    # Type-only metadata: exception messages can carry secrets
+                    # (connection URLs); never log str(e) or a traceback here.
+                    log.error(
+                        "AlertService: PriceStreamer start failed (%s).",
+                        type(e).__name__,
+                    )
                     raise
 
                 # ── نقل triggers مُحمَّلة مسبقاً ──────────────────────────
@@ -245,8 +250,13 @@ class AlertService:
                 )
                 loop.run_forever()
 
-            except Exception:
-                log.exception("AlertService background runner crashed.")
+            except Exception as e:
+                # Type-only metadata: the exception text/traceback may carry
+                # secrets; the crash is still fully visible via thread death.
+                log.error(
+                    "AlertService background runner stopped (%s).",
+                    type(e).__name__,
+                )
             finally:
                 try:
                     if self._bg_loop and self._bg_loop.is_running():
