@@ -44,7 +44,10 @@ class ProtectionPolicy:
             break_even_buffer=decimal("break_even_buffer", Decimal("0")) or Decimal("0"),
         )
 
-    def validate(self) -> None:
+    def validate(self, *, allow_protective_stop: bool = False) -> None:
+        """allow_protective_stop=True is for evaluating an already-running protection: once a
+        profit stop has moved the stored stop to or past entry, that stop is protective, not an
+        initial stop. Creation/edit paths keep the default (initial-stop rule)."""
         if self.mode not in {"NONE", "FIXED", "TRAILING", "BREAK_EVEN", "TIME_BASED"}:
             raise ProtectionPolicyError(f"Unsupported protection mode: {self.mode}")
         if self.side not in {"LONG", "SHORT"}:
@@ -55,9 +58,9 @@ class ProtectionPolicy:
             raise ProtectionPolicyError("entry must be positive for active protection")
         if self.stop_loss is None or self.stop_loss <= 0:
             raise ProtectionPolicyError("stop_loss must be positive for active protection")
-        if self.side == "LONG" and self.stop_loss >= self.entry:
+        if not allow_protective_stop and self.side == "LONG" and self.stop_loss >= self.entry:
             raise ProtectionPolicyError("LONG stop_loss must be below entry")
-        if self.side == "SHORT" and self.stop_loss <= self.entry:
+        if not allow_protective_stop and self.side == "SHORT" and self.stop_loss <= self.entry:
             raise ProtectionPolicyError("SHORT stop_loss must be above entry")
         if self.mode == "TRAILING":
             if self.trailing_value is None or self.trailing_value <= 0:

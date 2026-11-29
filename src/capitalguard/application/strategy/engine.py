@@ -344,7 +344,7 @@ class StrategyEngine:
         rec_id = int(rec["id"])
         try:
             policy = ProtectionPolicy.from_record(rec)
-            policy.validate()
+            policy.validate(allow_protective_stop=True)
         except ProtectionPolicyError as exc:
             logger.warning("Skipping invalid protection policy for rec #%d (%s)", rec_id, type(exc).__name__)
             return actions

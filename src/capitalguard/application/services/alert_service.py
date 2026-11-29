@@ -484,12 +484,13 @@ class AlertService:
         for act in all_actions:
             try:
                 if isinstance(act, MoveSLAction):
-                    await self.lifecycle_service.update_sl_for_user_async(
+                    await self.lifecycle_service.update_protective_sl_async(
                         rec_id=act.rec_id,
                         user_id=self._find_user_id_for_rec(
                             act.rec_id, triggers_for_key
                         ),
                         new_sl=act.new_sl,
+                        mode=(act.metadata or {}).get("mode"),
                     )
                 elif isinstance(act, AlertAction):
                     if hasattr(self.lifecycle_service, "send_alert_async"):

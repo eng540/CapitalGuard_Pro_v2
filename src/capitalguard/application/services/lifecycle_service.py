@@ -538,25 +538,67 @@ class LifecycleService:
         except ValueError as e:
             raise ValueError(f"Invalid SL: {e}")
 
+        return await self._apply_sl_change(db_session, rec, new_sl, "MANUAL")
+
+    async def _apply_sl_change(self, db_session: Session, rec, new_sl: Decimal, mode: str):
         rec.stop_loss = new_sl
         sl_event_data = {"new": str(new_sl)}
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id,
             event_type="SL_UPDATED",
-            event_data={**sl_event_data, "mode": "MANUAL"},
+            event_data={**sl_event_data, "mode": mode},
         ))
         await self._sync_tracked_trades_from_recommendation(
             db_session,
             rec,
             "SOURCE_SL_UPDATED",
             {"stop_loss": new_sl, **sl_event_data},
-            mode="MANUAL",
+            mode=mode,
         )
-        
-        # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
+
+    async def update_protective_sl_async(self, rec_id: int, user_id: Optional[str], new_sl: Decimal,
+                                         mode: Optional[str] = None, db_session: Optional[Session] = None):
+        """Dedicated path for the strategy engine's profit-protection stop moves. It is NOT the
+        manual/creation validator: a protective stop may sit at or past entry, but it may only
+        tighten the CURRENT stored stop (LONG up, SHORT down), on an ACTIVE recommendation owned
+        by user_id with an active profit stop. The stored DB stop is authoritative, so a stale
+        engine dict can never loosen a tighter manual stop."""
+        if db_session is None:
+            with session_scope() as s:
+                return await self.update_protective_sl_async(rec_id, user_id, new_sl, mode, s)
+
+        if not isinstance(new_sl, Decimal) or not new_sl.is_finite() or new_sl <= 0:
+            raise ValueError("Invalid protective SL: price must be positive and finite.")
+        user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id)) if user_id else None
+        if not user:
+            raise ValueError("Access Denied")
+        rec = self.repo.get_for_update(db_session, rec_id)
+        if not rec:
+            raise ValueError("Not found")
+        if rec.analyst_id != user.id:
+            raise ValueError("Access Denied")
+        if rec.status != RecommendationStatusEnum.ACTIVE:
+            raise ValueError("Invalid protective SL: recommendation is not active.")
+        if not rec.profit_stop_active or str(rec.profit_stop_mode or "NONE").upper() == "NONE":
+            raise ValueError("Invalid protective SL: no active profit stop.")
+        current = _to_decimal(rec.stop_loss)
+        entry = _to_decimal(rec.entry)
+        if not current.is_finite() or current <= 0 or not entry.is_finite() or entry <= 0:
+            raise ValueError("Invalid protective SL: stored prices invalid.")
+        side = str(rec.side).upper()
+        if side == "LONG":
+            tighter = new_sl > current
+        elif side == "SHORT":
+            tighter = new_sl < current
+        else:
+            raise ValueError("Invalid protective SL: unknown side.")
+        if not tighter:
+            raise ValueError("Invalid protective SL: must tighten the current stop.")
+        label = str(mode).upper() if str(mode).upper() in {"TRAILING", "BREAK_EVEN", "FIXED"} else "PROTECTIVE"
+        return await self._apply_sl_change(db_session, rec, new_sl, label)
 
     async def update_targets_for_user_async(self, rec_id: int, user_id: str, 
                                             new_targets: List[Dict], db_session: Session):
