@@ -3,7 +3,7 @@
 Outcomes are separate on purpose:
 - LOCAL_PARSED          local parser produced a complete consistent signal; AI is not called.
 - AI_PARSED             local was not PARSED; the AI service returned a complete, consistent signal.
-- LOCAL_KEPT            local was PARTIAL; AI said not-a-signal, returned unusable data or failed; the partial is staged
+- LOCAL_KEPT            local was PARTIAL with at least one real price field (entry, stop or target); AI said not-a-signal, returned unusable data or failed; the partial is staged
                         for review as before (nothing is invented).
 - NON_SIGNAL            local was UNPARSED and the AI service (or local alone, when AI is not configured) found no
                         signal. Nothing is staged.
@@ -82,7 +82,10 @@ async def route_text(
     """`local` is a HistoricalParseResult. `ai_call(text)` returns the service JSON or raises AiProviderError."""
     if local.parse_status == "PARSED":
         return RoutingDecision(LOCAL_PARSED, True, "PARSED", local.parser_path, local.data)
-    keep = local.parse_status != "UNPARSED"  # PARTIAL: something real was found, stage it for review
+    # PARTIAL is kept for review only when a real price field was found. An asset-like word plus a side word with no
+    # entry, stop or target (for example "TEST ... LONG") is noise, not a partial signal.
+    d = local.data or {}
+    keep = local.parse_status != "UNPARSED" and (d.get("entry") is not None or d.get("stop_loss") is not None or bool(d.get("targets")))
 
     def fallback(failure: Optional[str], provider_failed: bool) -> RoutingDecision:
         if keep:

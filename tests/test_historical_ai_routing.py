@@ -111,3 +111,22 @@ def test_http_caller_maps_failures_to_provider_error_without_provider_text(monke
         assert "SECRET" not in repr(e.value) and e.value.__cause__ is None
     monkeypatch.setattr(httpx, "AsyncClient", client(resp=Resp(200, GOOD)))
     assert asyncio.run(r.make_http_ai_call("http://x/ai/parse", 1)("t")) == GOOD
+
+
+EXACT_OBSERVED = "TEST ONLY: CG Test Lab private channel verification message. Not a signal."
+
+
+def test_exact_observed_verification_text_is_unparsed_by_the_real_parser_and_rejected():
+    assert PARSER.parse(EXACT_OBSERVED).parse_status == "UNPARSED"
+    for ai in (None, Spy({"status": "failed"}), Spy(exc=r.AiProviderError("transport"))):
+        d = go(EXACT_OBSERVED, ai)
+        assert d.stage is False and d.outcome in (r.NON_SIGNAL, r.PROVIDER_FAILURE)
+
+
+def test_asset_and_side_words_without_any_price_field_are_not_kept_as_partial():
+    text = EXACT_OBSERVED + " LONG"
+    local = PARSER.parse(text)
+    assert local.parse_status == "PARTIAL" and local.data["asset"] == "TEST" and local.data["side"] == "LONG"
+    for ai in (None, Spy({"status": "failed"})):
+        d = go(text, ai)
+        assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
