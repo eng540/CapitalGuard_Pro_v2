@@ -72,7 +72,7 @@ async def test_edit_field_default_prompt_escapes_forged_field(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_save_validation_error_card_is_escaped(monkeypatch):
+async def test_save_validation_error_card_does_not_echo_hostile_text(monkeypatch):
     def bad(**k):
         raise ValueError(HOSTILE)
 
@@ -80,7 +80,19 @@ async def test_save_validation_error_card_is_escaped(monkeypatch):
     data = CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CONFIRM)
     sent = await _review(monkeypatch, data, ts)
     t = sent[-1]["text"]
-    assert t.startswith("❌ <b>Error saving trade:</b> ") and ESC_B in t and "<i>" not in t and "**" not in t
+    assert t.startswith("❌ <b>Error saving trade:</b> ") and fph._GENERIC_FORWARD_ERROR in t
+    assert ESC_B not in t and "<i>" not in t and "**" not in t  # hostile validator text is no longer echoed at all
+
+
+@pytest.mark.asyncio
+async def test_save_validation_error_known_static_text_still_shown(monkeypatch):
+    def bad(**k):
+        raise ValueError("LONG SL must be < Entry.")
+
+    ts = types.SimpleNamespace(_validate_recommendation_data=bad)
+    data = CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CONFIRM)
+    sent = await _review(monkeypatch, data, ts)
+    assert "LONG SL must be &lt; Entry." in sent[-1]["text"]
 
 
 @pytest.mark.asyncio
@@ -269,13 +281,14 @@ async def _correct(monkeypatch, field, text, patch_parse=None):
 
 
 @pytest.mark.asyncio
-async def test_correction_invalid_input_card_escapes_hostile_validator_text(monkeypatch):
+async def test_correction_invalid_input_card_does_not_echo_hostile_validator_text(monkeypatch):
     def boom(tok):
         raise ValueError(HOSTILE)
 
     sent = await _correct(monkeypatch, "entry", "1", patch_parse=boom)
     t = sent[-1]["text"]
-    assert t.startswith("⚠️ <b>Invalid Input:</b> ") and ESC_B in t and "<i>" not in t and "**" not in t
+    assert t.startswith("⚠️ <b>Invalid Input:</b> ") and fph._GENERIC_FORWARD_ERROR in t
+    assert ESC_B not in t and "<i>" not in t and "**" not in t  # hostile validator text is no longer echoed at all
 
 
 @pytest.mark.asyncio
