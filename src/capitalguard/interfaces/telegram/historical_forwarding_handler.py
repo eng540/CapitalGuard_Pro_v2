@@ -44,6 +44,7 @@ from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.db.uow import session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin
 from capitalguard.interfaces.telegram.auth import require_active_user
+from capitalguard.interfaces.telegram.handler_flow import consumes_update
 from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary, build_single_result_card
 
 log = logging.getLogger(__name__)
@@ -1052,7 +1053,7 @@ def register_historical_forwarding_handlers(application: Application):
     application.add_handler(
         MessageHandler(
             filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE,
-            direct_historical_forward_handler,
+            consumes_update(direct_historical_forward_handler),
         ),
         group=0,
     )

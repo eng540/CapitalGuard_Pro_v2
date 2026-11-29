@@ -24,6 +24,7 @@ from telegram.ext import (
 
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user, require_analyst_user
+from .handler_flow import consumes_update
 from capitalguard.infrastructure.db.repository import ChannelRepository
 
 log = logging.getLogger(__name__)
@@ -359,7 +360,7 @@ def register_channel_linking_handler(app: Application):
         entry_points=[CommandHandler("link_channel", link_channel_entry)],
         states={
             AWAITING_CHANNEL_FORWARD: [
-                MessageHandler(filters.FORWARDED & filters.ChatType.PRIVATE, received_channel_forward)
+                MessageHandler(filters.FORWARDED & filters.ChatType.PRIVATE, consumes_update(received_channel_forward))
             ]
         },
         fallbacks=[CommandHandler("cancel", cancel_link_handler)],
