@@ -90,12 +90,12 @@ def test_cross_user_isolation(seed_matrix, db_session):
 def test_channel_attribution_is_stored_for_future_per_channel_reports(seed_matrix, db_session):
     """Attribution data exists (watched_channel_id on trades). A per-channel
     financial aggregate does NOT exist yet in PerformanceRepository or the
-    webapp routers - confirmed gap, reported not implemented."""
+    webapp routers - confirmed gap, recorded in the batch report and docs,
+    not asserted here so a future legitimate implementation is not blocked."""
     user, _, chan = seed_matrix
     trades = db_session.query(UserTrade).filter(UserTrade.user_id == user.id).all()
     attributed = [t for t in trades if t.watched_channel_id == chan.id]
     assert len(attributed) == 4
-    assert not hasattr(PerformanceRepository, "get_channel_portfolio_summary")
 
 
 def test_closed_activated_list_query_follows_same_contract(seed_matrix, db_session):
