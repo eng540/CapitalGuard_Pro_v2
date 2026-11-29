@@ -28,7 +28,7 @@ for d in docs:
 MODEL_COLUMN_LEVEL = {"recommendation","recommendation_event","user_trade_event","watched_channel","channel","dedup","auth","base","entitlement","identity","parsing","publication_delivery","historical_signal","historical_message","historical_replay_run","historical_forwarding","web_command_audit"}
 # Read directly by the doc 19 reviewer (2026-11-29).
 REVIEWED_IN_19 = {"interfaces/api/security/auth.py","interfaces/api/routers/auth.py"}
-# Chains whose end-to-end flow the audit traced and ran (findings F-44, F-54, F-56, F-33, F-75, F-41, F-02b and their repros).
+# HAND-CHOSEN allowlist (not derived from any trace): chains whose end-to-end flow the ORIGINAL auditor says it traced and ran. A file gets the Flow label only if it is on this list AND has >=40 cited lines AND is Detailed Static or Runtime Verified. The label records that claim; it is not a new review. (findings F-44, F-54, F-56, F-33, F-75, F-41, F-02b and their repros).
 FLOW = {"alert_service.py","price_streamer.py","engine.py","lifecycle_service.py","publication_outbox_service.py","historical_market_replay_service.py","web_command_service.py"}
 cov=json.load(open(a.cov))['files'] if a.cov else {}
 w=csv.writer(sys.stdout); w.writerow(['file','loc','doc_mention_sites','cited_lines','cited_pct','funcs_executed_in_repro','level'])
@@ -44,7 +44,7 @@ for p in src:
     else: lvl='Inventory Only'
     b=os.path.basename(p)
     if lvl=='Inventory Only' and '/db/models/' in p and b[:-3] in MODEL_COLUMN_LEVEL: lvl='Initial Read'
-    if lvl in ('Detailed Static Review','Runtime Verified (function-scoped, synthetic/local only)') and b in FLOW and cl>=40: lvl='Execution Flow Review (+ synthetic runs)'
+    if lvl in ('Detailed Static Review','Runtime Verified (function-scoped, synthetic/local only)') and b in FLOW and cl>=40: lvl='Flow Review - auditor claim (allowlist + citation gate; not re-reviewed)'
     if lvl=='Inventory Only' and any(p.endswith(x) for x in REVIEWED_IN_19): lvl='Initial Read'
     if lvl=='Inventory Only' and b!='__init__.py' and m==0: lvl='Not Reviewed (no evidence of reading)'
     w.writerow([p,loc[p],m,cl,pct,fx,lvl])

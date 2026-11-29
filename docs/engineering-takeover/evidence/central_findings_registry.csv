@@ -54,7 +54,7 @@ F-51,TIME_BASED protection cannot trigger for LONG,LOW,,RUN-REAL,repro/repro_f51
 F-52,Bare BTC and ETH are not expanded to a pair,LOW,,RUN-REAL,repro/repro_f52_normalize.py,T5,PAR,,
 F-53,RETIRED: merged into F-38,n/a,,NOTE,"repro/repro_f53b_alert_close.py is F-54 evidence, not F-53",n/a,,,number retired
 F-54,Auto SL close can use the wrong user id when rec id and user-trade id collide,MEDIUM,,RUN-REAL (helper) + CHAIN,repro/repro_f53b_alert_close.py,T3,MON,,file name carries the old number F-53b
-F-55,"MERGED into F-05 (same defect, run evidence)",MEDIUM-HIGH,unified with F-05,RUN-REAL,repro/repro_f55_entry_order_type.py,T2,HIST,D1,not counted separately
+F-55,"MERGED into F-05 (same defect, run evidence)",MEDIUM-HIGH,unified with F-05,RUN-REAL,repro/repro_f55_entry_order_type.py,n/a,HIST,D1,"merged into F-05; counted there, not a separate tier member"
 F-56,Streamer safety sweep drops subscriptions for symbols added after the first index rebuild,HIGH,only if the stream is the monitoring path,RUN-REAL (fake WebSocket),repro/repro_f56_stale_trigger_ref.py,T2,MON,D6,
 F-57,"User-trade breakeven, pending edit, partial close do not refresh the trigger",MEDIUM,,STATIC,,T3,MON,,
 F-58,One zero-volume candle fails the whole OHLCV request,LOW-MEDIUM,,RUN-MOCK,repro/repro_f58_zero_volume.py,T4,HIST,,real exchange occurrence unverified
