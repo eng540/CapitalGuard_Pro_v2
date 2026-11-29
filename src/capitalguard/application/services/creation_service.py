@@ -437,7 +437,7 @@ class CreationService:
                     logger.info(f"[BG Rec {rec_id}]: FORCE COMMITTED (is_shadow=False).")
                 
                 except Exception as e:
-                    logger.critical(f"[BG Rec {rec_id}]: FATAL DB ERROR during commit: {e}")
+                    logger.critical(f"[BG Rec {rec_id}]: FATAL DB ERROR during commit ({type(e).__name__})")
                     return # لا نرسل رسالة نجاح إذا فشل التثبيت
 
                 # 4. الفهرسة (Indexing) - بعد التأكد من التثبيت
@@ -456,7 +456,7 @@ class CreationService:
                                 trigger_data.get("market", "Futures"),
                             )
                     except Exception as e:
-                        logger.error(f"[BG Rec {rec_id}]: Indexing failed (Non-fatal): {e}")
+                        logger.error(f"[BG Rec {rec_id}]: Indexing failed (Non-fatal) ({type(e).__name__})")
 
                 # 5. إشعار المحلل (فقط إذا نجح التثبيت)
                 try:
@@ -468,7 +468,7 @@ class CreationService:
                 except BaseException as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)
 
         except Exception as e:
-            logger.error(f"[BG Rec {rec_id}]: UNHANDLED CRASH: {e}", exc_info=True)
+            logger.error(f"[BG Rec {rec_id}]: UNHANDLED CRASH ({type(e).__name__})")
 
     # --- Public API - Create Trade (Trader) ---
     async def create_trade_from_forwarding_async(
@@ -605,11 +605,11 @@ class CreationService:
             }
 
         except ValueError as e:
-            logger.warning(f"Validation fail forward trade user {user_id}: {e}")
+            logger.warning(f"Validation fail forward trade user {user_id} ({type(e).__name__})")
             db_session.rollback()
             return {'success': False, 'error': str(e)}
         except Exception as e:
-            logger.error(f"Error create trade forward user {user_id}: {e}", exc_info=True)
+            logger.error(f"Error create trade forward user {user_id} ({type(e).__name__})")
             db_session.rollback()
             return {'success': False, 'error': 'Internal error saving trade.'}
 
@@ -730,7 +730,7 @@ class CreationService:
             }
         
         except Exception as e:
-            logger.error(f"Error create trade from rec user {user_id}, rec {rec_id}: {e}", exc_info=True)
+            logger.error(f"Error create trade from rec user {user_id}, rec {rec_id} ({type(e).__name__})")
             db_session.rollback()
             return {'success': False, 'error': 'Internal error tracking signal.'}
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/application/services/creation_service.py ---
