@@ -20,7 +20,8 @@ from capitalguard.interfaces.api.main import app
 from capitalguard.interfaces.api.routers import diagnostics as diag_route
 
 KEY = "ETHUSDT:Futures"
-SERVICE_KEY = "diag-test-service-key"
+SERVICE_KEY = "diag-test-credential-0123456789abcdef-xyz"  # >= 32 chars
+LOCAL = ("127.0.0.1", 50123)
 
 
 class _Life:
@@ -199,7 +200,8 @@ def route_state(monkeypatch):
     svc._apply_new_index({KEY: [_trig(1, sl="1668.834")]})
     saved = getattr(app.state, "services", None)
     app.state.services = {"alert_service": svc}
-    monkeypatch.setattr(settings, "API_KEY", SERVICE_KEY)
+    monkeypatch.setattr(settings, "ALERT_DIAG_KEY", SERVICE_KEY)
+    monkeypatch.setattr(settings, "API_KEY", None)
 
     @contextlib.contextmanager
     def fake_scope():
@@ -215,21 +217,21 @@ URL = "/internal/alert-diagnostics"
 
 
 def test_route_denies_without_or_with_wrong_key_and_503_when_unconfigured(route_state, monkeypatch):
-    c = TestClient(app)
+    c = TestClient(app, client=LOCAL)
     assert c.get(URL).status_code == 401
     assert c.get(URL, headers={"Authorization": "Bearer wrong"}).status_code == 403
     assert c.get(URL, headers={"X-API-Key": SERVICE_KEY}).status_code == 401  # only the Bearer scheme is accepted
-    monkeypatch.setattr(settings, "API_KEY", "")
+    monkeypatch.setattr(settings, "ALERT_DIAG_KEY", "")
     assert c.get(URL, headers={"Authorization": f"Bearer {SERVICE_KEY}"}).status_code == 503
 
 
 def test_denied_responses_carry_no_state(route_state):
-    r = TestClient(app).get(URL, params={"ref": "REC-X"}, headers={"Authorization": "Bearer wrong"})
+    r = TestClient(app, client=LOCAL).get(URL, params={"ref": "REC-X"}, headers={"Authorization": "Bearer wrong"})
     assert r.status_code == 403 and "index_generation" not in r.text and "cached" not in r.text
 
 
 def test_route_with_key_returns_aggregates_and_only_the_requested_ref(route_state):
-    c = TestClient(app)
+    c = TestClient(app, client=LOCAL)
     h = {"Authorization": f"Bearer {SERVICE_KEY}"}
     agg = c.get(URL, headers=h).json()
     assert agg["index_generation"] == 1 and "recommendation" not in agg
@@ -244,7 +246,7 @@ def test_route_unknown_ref_returns_found_false(route_state, monkeypatch):
         s.query.return_value.filter.return_value.first.return_value = None
         yield s
     monkeypatch.setattr(diag_route, "session_scope", none_scope)
-    r = TestClient(app).get(URL, params={"ref": "REC-NOPE"}, headers={"Authorization": f"Bearer {SERVICE_KEY}"})
+    r = TestClient(app, client=LOCAL).get(URL, params={"ref": "REC-NOPE"}, headers={"Authorization": f"Bearer {SERVICE_KEY}"})
     assert r.json()["recommendation"] == {"found": False}
 
 
@@ -254,7 +256,7 @@ def test_public_ready_carries_no_alert_diagnostics(route_state):
     try:
         app.state.ready, app.state.ptb_app, app.state.runtime_status = True, object(), "ready"
         app.state.degraded_tasks.clear()
-        body = TestClient(app).get("/ready").json()
+        body = TestClient(app, client=LOCAL).get("/ready").json()
     finally:
         app.state.ready, app.state.ptb_app, app.state.runtime_status = saved
     assert "alert_diagnostics" not in body["checks"] and "index_generation" not in json.dumps(body)
@@ -352,3 +354,46 @@ def test_snapshot_survives_concurrent_trigger_add_remove():
         stop.set()
         t.join()
     assert errors == []
+
+
+H = {"Authorization": f"Bearer {SERVICE_KEY}"}
+
+
+def test_diag_key_too_short_is_treated_as_unconfigured(route_state, monkeypatch):
+    monkeypatch.setattr(settings, "ALERT_DIAG_KEY", "short-key")
+    assert TestClient(app, client=LOCAL).get(URL, headers={"Authorization": "Bearer short-key"}).status_code == 503
+
+
+def test_non_loopback_peer_is_denied_even_with_the_right_key(route_state):
+    for host in ("10.1.2.3", "203.0.113.9", "testclient"):
+        r = TestClient(app, client=(host, 40000)).get(URL, headers=H)
+        assert r.status_code == 403 and "index_generation" not in r.text
+
+
+@pytest.mark.parametrize("hdr", ["X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"])
+def test_forwarding_headers_deny_even_from_loopback_with_the_right_key(route_state, hdr):
+    r = TestClient(app, client=LOCAL).get(URL, headers={**H, hdr: "127.0.0.1"})
+    assert r.status_code == 403 and "index_generation" not in r.text
+
+
+def test_forged_forwarded_for_from_remote_peer_cannot_pass(route_state):
+    r = TestClient(app, client=("198.51.100.7", 1234)).get(URL, headers={**H, "X-Forwarded-For": "127.0.0.1"})
+    assert r.status_code == 403
+
+
+def test_api_key_does_not_unlock_diagnostics_and_diag_key_does_not_unlock_webapp(route_state, monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY", "a-completely-different-service-api-key-0000")
+    c = TestClient(app, client=LOCAL)
+    assert c.get(URL, headers={"Authorization": "Bearer a-completely-different-service-api-key-0000"}).status_code == 403
+    monkeypatch.setattr(settings, "API_KEY", None)
+    # webapp routes stay fail-closed (503) when only the diagnostics credential exists
+    from capitalguard.interfaces.api.routers.webapp import require_core_service_key
+    with pytest.raises(Exception) as ei:
+        require_core_service_key(f"Bearer {SERVICE_KEY}")
+    assert getattr(ei.value, "status_code", None) == 503
+
+
+def test_unset_diag_key_denies_everything_with_503_and_no_state(route_state, monkeypatch):
+    monkeypatch.setattr(settings, "ALERT_DIAG_KEY", None)
+    r = TestClient(app, client=LOCAL).get(URL, headers=H)
+    assert r.status_code == 503 and "index_generation" not in r.text
