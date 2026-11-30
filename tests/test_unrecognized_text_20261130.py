@@ -165,3 +165,54 @@ def test_typed_chat_without_numbers_still_gets_the_hint_and_never_the_reader(mon
     app, bot = _build()
     _run(app, _update(app, "صباح الخير يا شباب"), _update(app, "BTC 60000 maybe?"))
     assert calls == [] and bot._out == [ut.HINT_TEXT, ut.HINT_TEXT]
+
+
+@pytest.mark.parametrize("text", ["1 2 3 4", "60000 59500 60500 61000", "call me on 0555 123 4567 at 9"])
+def test_numbers_without_a_trade_word_never_reach_the_reader(text):
+    assert ut.looks_like_trade_text(text) is False
+
+
+@pytest.mark.parametrize("text", ["BTCUSDT LONG 60000 59500 60500 61000", "شراء BTCUSDT الدخول 60000 الوقف 59500 الهدف 61000", "ETH short 3000 stop 3100 tp 2900 2800"])
+def test_trade_words_with_numbers_pass_the_gate(text):
+    assert ut.looks_like_trade_text(text) is True
+
+
+def test_typed_reads_are_capped_per_user_per_minute_and_hour():
+    ut._RATE.clear()
+    assert [ut.typed_read_allowed(1, now=100.0 + i) for i in range(6)] == [True] * 5 + [False]
+    assert ut.typed_read_allowed(2, now=100.0) is True  # another user is not affected
+    assert ut.typed_read_allowed(1, now=100.0 + 61) is True  # the minute window moved on
+    ut._RATE.clear()
+    allowed = sum(ut.typed_read_allowed(3, now=1000.0 + i * 20) for i in range(100))  # 3 a minute: hour cap binds
+    assert allowed == 60
+    ut._RATE.clear()
+
+
+def test_a_rate_limited_typed_message_gets_the_hint_not_the_reader(monkeypatch):
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+
+    calls = []
+
+    async def reader(update, context):
+        calls.append(1)
+
+    monkeypatch.setattr(h, "direct_historical_forward_handler", reader)
+    monkeypatch.setattr(ut, "typed_read_allowed", lambda uid, now=None: False)
+    app, bot = _build()
+    _run(app, _update(app, "BTCUSDT LONG 60000 59500 60500 61000"))
+    assert calls == [] and bot._out == [ut.HINT_TEXT]
+
+
+def test_real_input_building_for_a_typed_message_has_no_source_and_no_timestamp():
+    """The real _forwarded_input / _origin_details on a typed (non-forwarded) message: unknown source, no source time
+    (so age is unknown and nothing becomes live-eligible), receiver ids kept for idempotency."""
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+
+    msg = SimpleNamespace(chat_id=5, message_id=42, text="BTCUSDT LONG 60000 59500 60500 61000", caption=None, photo=None,
+                          date=datetime(2026, 11, 30, 15, 0, tzinfo=timezone.utc), edit_date=None, reply_to_message=None, forward_origin=None)
+    details = h._origin_details(msg)
+    fi = h._forwarded_input(msg, user_id=9, details=details)
+    assert fi.source_chat_id is None and fi.source_message_timestamp is None and fi.source_origin_type == "UNKNOWN"
+    assert (fi.receiver_chat_id, fi.receiver_message_id) == (5, 42) and fi.metadata["media"] is None

@@ -12,6 +12,7 @@ Any failure while taking the snapshot means "treat as handled": the old silent b
 """
 import logging
 import re
+import time
 
 from telegram import Update
 from telegram.ext import Application, ContextTypes, MessageHandler, TypeHandler, filters
@@ -30,12 +31,33 @@ HINT_TEXT = (
 
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?\s*[kK]?")
+_TRADE_WORD = re.compile(
+    r"\b(?:long|short|buy|sell|entry|enter|stop|sl|tp\d*|target|targets|tgt)\b|شراء|بيع|لونج|شورت|دخول|الدخول|وقف|ستوب|هدف|الهدف|اهداف|أهداف",
+    re.IGNORECASE,
+)
+_RATE: dict = {}  # user id -> recent typed-read timestamps (in memory; per process)
+RATE_PER_MINUTE, RATE_PER_HOUR = 5, 60
 
 
 def looks_like_trade_text(text: str) -> bool:
-    """Cheap gate only (the readers decide for real): at least three numbers, so a greeting or a question never
-    reaches the AI. A typed message that passes is read exactly like a forwarded one."""
-    return len(_NUMBER.findall(text or "")) >= 3
+    """Cheap gate only (the readers decide for real): at least three numbers AND a trade word (side, entry, stop or
+    target). A greeting, a question or a list of numbers never reaches the AI."""
+    t = text or ""
+    return len(_NUMBER.findall(t)) >= 3 and bool(_TRADE_WORD.search(t))
+
+
+def typed_read_allowed(user_id, now: float | None = None) -> bool:
+    """Per-user cap on AI reads of typed text: 5 a minute, 60 an hour. Counts only reads that were allowed."""
+    now = time.monotonic() if now is None else now
+    hits = [t for t in _RATE.get(user_id, []) if now - t < 3600]
+    if len(hits) >= RATE_PER_HOUR or sum(1 for t in hits if now - t < 60) >= RATE_PER_MINUTE:
+        _RATE[user_id] = hits
+        return False
+    hits.append(now)
+    _RATE[user_id] = hits
+    if len(_RATE) > 5000:
+        _RATE.pop(next(iter(_RATE)))
+    return True
 
 
 def _is_private_text(update: Update) -> bool:
@@ -79,7 +101,7 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
         snap = context.chat_data.pop(SNAPSHOT_KEY, None)
         if snap is None or snap[0] != update.update_id or snap[1]:
             return
-        if looks_like_trade_text(update.message.text or ""):
+        if looks_like_trade_text(update.message.text or "") and typed_read_allowed(getattr(update.effective_user, "id", None)):
             from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
 
             await direct_historical_forward_handler(update, context)  # same reader, same staging, no channel (unverified source)

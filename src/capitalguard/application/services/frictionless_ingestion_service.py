@@ -22,9 +22,17 @@ from .temporal_normalizer import TemporalNormalizer
 
 
 
+_STOP_CTX = r"(?:stop(?:\s*loss)?|\bsl\b|invalid\w*|fails?|وقف|ستوب|الوقف|يفشل|ويفشل|فشل)"
+_CLOSE_TF = r"(?:يومي|اسبوعي|أسبوعي|شهري|اسبوع|أسبوع|يوم|شهر|4h)"
+_CLOSE_DIR = r"(?:فوق|أعلى|اعلى|تحت|أسفل|اسفل|بتحت|above|below|under|over)"
+# A close CONDITION inside a stop ("stop on a daily close below X", "وقف ... إغلاق يومي تحت X"). Narrow on purpose:
+# English only the noun "close" (never "closed") after a stop word; Arabic only with a stop word in the same clause or a
+# timeframe word. "تم إغلاق الصفقة ...", "Trade closed above entry" and similar stay real CLOSE events.
 _CONDITIONAL_CLOSE = re.compile(
-    r"(?:[إا]غلاق|يغلق|اغلق|إغلاق)\s*(?:\w+\s*){0,2}?(?:تحت|فوق|أعلى|اعلى|أسفل|اسفل|اسفل|بعد)"
-    r"|(?:daily|weekly|monthly|hourly|\d+\s*h|4h|candle)?\s*close[sd]?\s+(?:above|below|under|over|beyond)",
+    rf"{_STOP_CTX}[^.\n]{{0,30}}?(?:daily|weekly|monthly|4h)?\s*(?:candle\s*)?\bcloses?\b(?:\s*on\s*(?:a\s*)?(?:daily|weekly|monthly)\s*(?:candle\s*)?)?\s*{_CLOSE_DIR}"
+    rf"|{_STOP_CTX}[^.\n]{{0,30}}?[إا]غلاق\s*(?:{_CLOSE_TF}\s*)?{_CLOSE_DIR}"
+    rf"|[إا]غلاق\s*{_CLOSE_TF}\s*{_CLOSE_DIR}"
+    rf"|\b(?:daily|weekly|monthly|4h)\s*close\s*{_CLOSE_DIR}",
     re.IGNORECASE,
 )
 

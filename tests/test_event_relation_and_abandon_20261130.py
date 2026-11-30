@@ -47,3 +47,26 @@ def test_after_the_daily_tries_the_job_is_abandoned_with_payload_cleared_and_nev
 def test_http_error_is_not_transient_for_the_queue():
     from capitalguard.interfaces.telegram import historical_ai_retry as hr
     assert "AI_AI_HTTP_ERROR" not in hr.TRANSIENT_CLASSES and "AI_PROVIDER_UNAVAILABLE" in hr.TRANSIENT_CLASSES
+
+
+@pytest.mark.parametrize("text", [
+    "تم إغلاق الصفقة بعد تحقق الهدف",
+    "تم اغلاق الصفقة بعد ساعة",
+    "إغلاق الصفقة فوق الدخول",
+    "Trade closed above entry at 61000",
+    "position closed below entry",
+    "Trade closed under 59000 stop hit",
+    "closed above 100 for +5%",
+])
+def test_real_closes_that_mention_a_direction_stay_close_events(text):
+    assert F._event_relation(text)[0] == "CLOSE"
+
+
+@pytest.mark.parametrize("text", [
+    "Stop: a daily close below 59000",
+    "SL on weekly close above 78K",
+    "وقف الخسارة إغلاق يومي تحت 0.00975",
+    "ويفشل اذا اغلاق اسبوع اعلى 78K",
+])
+def test_stop_close_conditions_in_more_wordings(text):
+    assert F._event_relation(text)[0] == "INITIAL_SIGNAL"
