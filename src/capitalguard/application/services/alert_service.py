@@ -70,6 +70,23 @@ log = logging.getLogger(__name__)
 
 # ── Constants ──────────────────────────────────────────────────────────────
 # حجم الـ routing queue (الطبقة 1)
+def _created_after_venue_ts(trigger: Dict[str, Any], venue_ts_ms: Any) -> bool:
+    """True when the trigger was created AFTER the venue trade time (ms epoch):
+    such a trade must never activate or affect the trigger during replay."""
+    created = trigger.get("created_at")
+    if created is None:
+        return False
+    try:
+        ts_ms = int(float(venue_ts_ms))
+        if isinstance(created, datetime):
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            return created.timestamp() * 1000 > ts_ms
+    except (TypeError, ValueError, OSError):
+        return False
+    return False
+
+
 ROUTER_QUEUE_SIZE = 5_000
 
 # حجم كل symbol queue (الطبقة 2)
@@ -154,9 +171,12 @@ class AlertService:
         self._last_tick_at: Optional[float] = None  # time.monotonic() of last routed tick
         self._symbol_last_tick: Dict[str, float] = {}  # key -> monotonic of last tick for that symbol key
         # Symbols whose stream is degraded (gap/backfill failure/local saturation).
-        # Evaluation for them is suspended; never silently resumed: only an explicit
-        # resync_done/unsubscribed control clears a symbol here.
+        # Visibility mirror for /ready/diagnostics; evaluation gating itself is
+        # worker-local and ordered through the per-symbol queues (never racy).
+        # A symbol leaves this set only via a consumed resync_done/unsubscribed.
         self._degraded_symbols: set = set()
+        self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
+        self._replay_horizon_local: Dict[str, set] = {}  # fallback horizon map when no streamer is attached
         # Read-only diagnostics state (written by the background loop, copied under _diag_lock by readers).
         self._diag_lock = threading.Lock()
         self._instance_id: str = uuid.uuid4().hex
@@ -260,6 +280,10 @@ class AlertService:
             "workers_cleaned": cleaned,
             "never_ticked_symbols": never_ticked,
             "ticked_stalest_age_seconds": (round(max(now - st["tick_finished"] for st in ticked), 1) if ticked else None),
+            # Per-symbol stream health detail lives here (authenticated route
+            # only). /ready exposes aggregate counts, never symbol names.
+            "degraded_symbols": sorted(self._degraded_symbols),
+            "symbol_tick_age_seconds": self.symbol_tick_ages(),
         }
         if rec_id is not None:
             out["recommendation"] = self._describe_recommendation(rec_id, index, stats, loaded, workers, now)
@@ -412,23 +436,36 @@ class AlertService:
                 payload = await self.price_queue.get()
 
                 # ── Stream control messages (not ticks; never counted as liveness) ──
+                # Controls are dispatched INTO the per-symbol worker queues, in
+                # order with the ticks they delimit, so a resync_done can never
+                # overtake a queued replay tick. Only symbols with no worker at
+                # all are handled inline (nothing queued exists to race with).
                 if isinstance(payload, dict) and payload.get("control"):
                     ctrl = str(payload.get("control"))
                     sym = str(payload.get("symbol") or "").upper()
-                    if ctrl == "degraded" and sym:
+                    if ctrl == "resync_start" and sym:
+                        # Compute the per-id replay horizon NOW (FIFO point):
+                        # ids loaded into the index at or before the gap start.
+                        # Trigger created during the gap -> loaded after the gap
+                        # start -> outside the horizon (activation horizon).
+                        gap_mono = payload.get("gap_started_mono")
+                        async with self._triggers_lock:
+                            horizons = self._compute_symbol_horizon(sym, gap_mono)
+                        self._replay_snapshot_map().update(horizons)
                         self._degraded_symbols.add(sym)
                         log.critical(
-                            "AlertService: %s stream degraded — evaluation suspended until resync.",
+                            "AlertService: %s stream degraded — evaluation of live ticks suspended until resync.",
                             sym,
                         )
+                        for k in [k for k in list(self._symbol_queues) if k.split(":")[0] == sym]:
+                            await self._dispatch_to_symbol(k, payload)
                     elif ctrl in ("resync_done", "unsubscribed") and sym:
-                        self._degraded_symbols.discard(sym)
-                        if self.streamer is not None:
-                            for snap_key in [
-                                k for k in self.streamer.replay_snapshot
-                                if k.split(":")[0] == sym
-                            ]:
-                                self.streamer.replay_snapshot.pop(snap_key, None)
+                        keys = [k for k in list(self._symbol_queues) if k.split(":")[0] == sym]
+                        if keys:
+                            for k in keys:
+                                await self._dispatch_to_symbol(k, payload)
+                        else:
+                            self._clear_symbol_resync_state(sym)
                     self.price_queue.task_done()
                     continue
 
@@ -467,14 +504,8 @@ class AlertService:
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:266", _exc, level=logging.WARNING)
 
-                # ── Degraded symbols: cache is updated above, but evaluation
-                # stays suspended (fail-closed) until an explicit resync. ──
-                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
-                if symbol_upper in self._degraded_symbols and not is_replay:
-                    self.price_queue.task_done()
-                    continue
-
                 # ── تحقق من وجود triggers لهذا الرمز ─────────────────
+                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
                 async with self._triggers_lock:
                     has_triggers = bool(self.active_triggers.get(key))
 
@@ -505,6 +536,10 @@ class AlertService:
             if key not in self._symbol_queues:
                 q = asyncio.Queue(maxsize=SYMBOL_QUEUE_SIZE)
                 self._symbol_queues[key] = q
+                # A worker created mid-resync inherits the symbol's degraded
+                # state until the ordered resync_done reaches it.
+                if key.split(":")[0] in self._degraded_symbols:
+                    self._worker_degraded.add(key)
                 task = asyncio.ensure_future(self._symbol_worker(key, q))
                 self._symbol_workers[key] = task
                 with self._diag_lock:
@@ -513,16 +548,31 @@ class AlertService:
 
             q = self._symbol_queues[key]
 
+        # Controls are rare and delimit evaluation windows: they are NEVER
+        # dropped. A bounded blocking put is safe because workers always drain.
+        if isinstance(payload, dict) and payload.get("control"):
+            await q.put(payload)
+            return
+
         # لا تسقط الملاحظة بصمت عند saturation؛ اجعل الفشل مرئيًا للمشغل.
         try:
             q.put_nowait(payload)
         except asyncio.QueueFull:
-            # Fail-closed: the dropped tick is an unfilled evaluation gap, so
-            # the symbol is degraded (evaluation suspended, /ready goes red)
-            # instead of silently continuing.
-            self._degraded_symbols.add(key.split(":")[0])
+            # Fail-closed AND self-healing: the dropped tick is an unfilled
+            # evaluation gap — degrade the symbol (loud, /ready goes red) and
+            # ask the stream to resync from the dropped tick's id so the gap
+            # is backfilled and replayed instead of silently continuing.
+            symbol = key.split(":")[0]
+            self._degraded_symbols.add(symbol)
+            try:
+                agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
+                client = getattr(getattr(self, "streamer", None), "client", None)
+                if client is not None and agg_id is not None:
+                    client.request_resync(symbol, int(agg_id))
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
             log.critical(
-                "Financial observation queue saturated; symbol degraded",
+                "Financial observation queue saturated; symbol degraded and resync requested",
                 extra={"symbol": key, "queue_size": q.qsize(), "queue_capacity": q.maxsize},
             )
             raise
@@ -530,6 +580,45 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
     # Tier 2 — Per-Symbol Worker
     # ─────────────────────────────────────────────────────────────────────────
+
+    def _replay_snapshot_map(self) -> Dict[str, set]:
+        """The live per-key replay-horizon map (id sets), on the streamer when
+        one is attached, else a service-local fallback."""
+        if self.streamer is not None:
+            snap = getattr(self.streamer, "replay_snapshot", None)
+            if isinstance(snap, dict):
+                return snap
+            try:
+                self.streamer.replay_snapshot = {}
+                return self.streamer.replay_snapshot
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:replay_snapshot_map", _exc, level=logging.WARNING)
+        return self._replay_horizon_local
+
+    def _compute_symbol_horizon(self, symbol: str, gap_mono: Optional[float]) -> Dict[str, set]:
+        """Per-key SET OF TRIGGER IDS loaded into the index at or before the
+        gap start. Callers hold _triggers_lock. An id whose load time is
+        unknown is included (fail-open beats a silently skipped evaluation)."""
+        horizons: Dict[str, set] = {}
+        for k, trigs in self.active_triggers.items():
+            if k.split(":")[0] != symbol:
+                continue
+            ids = set()
+            for t in trigs:
+                loaded = self._trigger_loaded.get((t.get("item_type"), t.get("id")))
+                if gap_mono is not None and loaded is not None and loaded[2] > gap_mono:
+                    continue  # created/loaded during the gap: outside the horizon
+                ids.add(t.get("id"))
+            horizons[k] = ids
+        return horizons
+
+    def _clear_symbol_resync_state(self, symbol: str) -> None:
+        snap = self._replay_snapshot_map()
+        for k in [k for k in snap if k.split(":")[0] == symbol]:
+            snap.pop(k, None)
+        for k in [k for k in self._worker_degraded if k.split(":")[0] == symbol]:
+            self._worker_degraded.discard(k)
+        self._degraded_symbols.discard(symbol)
 
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
@@ -540,6 +629,22 @@ class AlertService:
         while True:
             try:
                 payload = await queue.get()
+
+                # ── Ordered stream controls (in FIFO with this key's ticks) ──
+                if isinstance(payload, dict) and payload.get("control"):
+                    ctrl = str(payload.get("control"))
+                    sym = key.split(":")[0]
+                    if ctrl == "resync_start":
+                        self._worker_degraded.add(key)
+                    elif ctrl == "resync_done":
+                        self._replay_snapshot_map().pop(key, None)
+                        self._worker_degraded.discard(key)
+                        if not any(k.split(":")[0] == sym for k in self._replay_snapshot_map()):
+                            self._degraded_symbols.discard(sym)
+                    elif ctrl == "unsubscribed":
+                        self._clear_symbol_resync_state(sym)
+                    queue.task_done()
+                    continue
 
                 # ── استخراج بيانات التيك ──────────────────────────────
                 if isinstance(payload, (list, tuple)):
@@ -582,21 +687,48 @@ class AlertService:
                 }
 
                 # ── snapshot triggers لهذا الرمز ──────────────────────
-                # Replay (backfill) ticks evaluate against the disconnect-time
-                # snapshot only — activation horizon: triggers created during
-                # the gap never see pre-creation trades.
+                # Replay (backfill) ticks evaluate the CURRENT committed index
+                # entries for the horizon id-set only — never stale copies — so
+                # an activation or edit committed during the gap is honoured,
+                # while triggers created during the gap stay outside.
                 is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
+
+                if not is_replay and key in self._worker_degraded:
+                    # Ordered gating: a non-replay tick behind a resync_start is
+                    # suspended until this worker consumes the resync_done.
+                    queue.task_done()
+                    continue
+
                 async with self._triggers_lock:
-                    if is_replay:
-                        snapshot = self.streamer.replay_snapshot if self.streamer is not None else {}
-                        triggers_for_key = list(snapshot.get(key, []))
+                    current = list(self.active_triggers.get(key, []))
+                if is_replay:
+                    snapshot = self._replay_snapshot_map()
+                    if key in snapshot:
+                        horizon_ids = {
+                            (e.get("id") if isinstance(e, dict) else e)
+                            for e in (snapshot.get(key) or set())
+                        }
+                        triggers_for_key = [t for t in current if t.get("id") in horizon_ids]
                     else:
-                        triggers_for_key = list(self.active_triggers.get(key, []))
+                        # No horizon information (out-of-band replay): never
+                        # silently drop — evaluate the current index.
+                        log.warning("AlertService: replay tick for %s without a horizon entry; evaluating current index.", key)
+                        triggers_for_key = current
+                    venue_ts = payload.get("venue_ts")
+                    if venue_ts is not None:
+                        # Per-id creation horizon: a trade that predates the
+                        # trigger's creation can never activate it.
+                        triggers_for_key = [
+                            t for t in triggers_for_key
+                            if not _created_after_venue_ts(t, venue_ts)
+                        ]
+                else:
+                    triggers_for_key = current
 
                 if not triggers_for_key:
                     queue.task_done()
                     if is_replay:
-                        continue  # replay tick with no snapshot entry: skip, keep the worker
+                        continue  # replay tick with an empty horizon: skip, keep the worker
                     # لا توصيات نشطة → نظّف الـ worker
                     await self._cleanup_worker(key)
                     return
@@ -811,6 +943,7 @@ class AlertService:
                     ) if getattr(rec, "profit_stop_trailing_value", None) is not None else None,
                     "profit_stop_active": getattr(rec, "profit_stop_active", False),
                     "original_published_at": None,
+                    "created_at": getattr(rec, "created_at", None),
                 }
 
             elif isinstance(item_orm, UserTrade):
@@ -859,6 +992,7 @@ class AlertService:
                     "break_even_after_profit_pct": getattr(getattr(trade, "source_recommendation", None), "break_even_after_profit_pct", None),
                     "break_even_buffer": getattr(getattr(trade, "source_recommendation", None), "break_even_buffer", "0"),
                     "original_published_at": trade.original_published_at,
+                    "created_at": getattr(trade, "created_at", None),
                 }
         except Exception as _e:
             log.error("Failed to build trigger data from ORM. (%s)", type(_e).__name__)

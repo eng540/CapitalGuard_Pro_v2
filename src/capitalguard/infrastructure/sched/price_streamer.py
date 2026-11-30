@@ -85,8 +85,12 @@ class PriceStreamer:
         # يُستخدم في Safety Sweep لمعرفة الرموز النشطة بدون DB
         self.active_triggers_ref: Optional[Dict] = None
 
-        # Trigger snapshot taken at WS disconnect (activation horizon for replay)
-        self.replay_snapshot: Dict[str, list] = {}
+        # Per-key replay horizon: the SET OF TRIGGER IDS that existed at gap
+        # start (populated by AlertService when a resync_start control arrives).
+        # Replay ticks evaluate the CURRENT index entries for these ids only —
+        # never stale copies — and a trigger created during a gap is outside
+        # the horizon (activation horizon). Cleared per key on resync_done.
+        self.replay_snapshot: Dict[str, set] = {}
 
         self._pubsub_task: Optional[asyncio.Task] = None
         self._sweep_task:  Optional[asyncio.Task] = None
@@ -117,11 +121,6 @@ class PriceStreamer:
                 self._loop = asyncio.get_running_loop()
             except RuntimeError:
                 self._loop = asyncio.get_event_loop()
-
-        # Disconnect hook: snapshot the trigger set so reconnect replay only
-        # evaluates against triggers that existed before the gap (activation
-        # horizon: triggers created during a gap are live-only).
-        self.client.on_disconnect = self._on_ws_disconnect
 
         if loop:
             loop.create_task(self.client.start(self._handle_price))
@@ -370,19 +369,6 @@ class PriceStreamer:
     # ─────────────────────────────────────────────────────────────
     # Price handler — بدون تغيير
     # ─────────────────────────────────────────────────────────────
-
-    def _on_ws_disconnect(self) -> None:
-        """Snapshot active triggers at disconnect time (sync hook, bg loop).
-
-        Replayed backfill ticks are evaluated against this snapshot only, so a
-        trigger created during the gap can never be activated by a trade that
-        predates it. Cleared per symbol when its resync completes.
-        """
-        if self.active_triggers_ref is not None:
-            self.replay_snapshot = {
-                key: list(triggers)
-                for key, triggers in self.active_triggers_ref.items()
-            }
 
     async def _handle_price(self, payload: dict) -> None:
         """Feed AlertService with a stream payload from BinanceWSClient.

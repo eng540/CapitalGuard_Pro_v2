@@ -7,7 +7,7 @@ and reachability, never a sizing bound.
 import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -140,7 +140,7 @@ async def test_gap_triggers_backfill_replay_then_resync_done():
     kinds = [("ctl" if "control" in p else ("replay" if p["replay"] else "live"), p.get("control") or p["agg_id"]) for p in seen.payloads]
     assert kinds == [
         ("live", 10),
-        ("ctl", "degraded"),
+        ("ctl", "resync_start"),
         ("replay", 11),
         ("replay", 12),
         ("replay", 13),   # buffered live tick: emitted after backfill, snapshot-bounded
@@ -162,9 +162,72 @@ async def test_backfill_failure_keeps_symbol_degraded_and_never_silently_resumes
     await _drain(client)
 
     assert "BTCUSDT" in client._degraded
-    assert [p.get("control") for p in seen.payloads if "control" in p] == ["degraded"]
+    assert [p.get("control") for p in seen.payloads if "control" in p] == ["resync_start"]
     assert not any(p.get("replay") for p in seen.payloads if "agg_id" in p)
     assert client._backfill_not_before.get("BTCUSDT", 0) > 0
+
+
+async def test_flush_verifies_continuity_not_pagination():
+    """A backfill whose rows do not reach the buffered live head must fail and
+    keep the symbol degraded — a short page is not proof of catching up."""
+    rest = AsyncMock(return_value=[{"a": 11, "p": "101", "T": 1001}])  # id 12 missing server-side
+    client = BinanceWSClient(rest_get=rest)
+    seen = _Collector()
+    client.handler = seen
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=13))  # buffer head 13; backfill stops at 11
+    await _drain(client)
+    assert "BTCUSDT" in client._degraded
+    assert not any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
+    assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11]
+
+
+async def test_concurrent_live_ticks_during_flush_leave_no_stuck_buffer():
+    rest = AsyncMock(return_value=[{"a": 11, "p": "1", "T": 1}])
+    client = BinanceWSClient(rest_get=rest)
+    seen = _Collector()
+
+    async def handler(payload):
+        seen.payloads.append(payload)
+        await asyncio.sleep(0)  # widen the interleaving window
+
+    client.handler = handler
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=12))  # gap -> backfill 11, buffer [12]
+
+    async def live():
+        for a in range(13, 40):
+            await client._route_tick(_tick(agg_id=a))
+            await asyncio.sleep(0)
+
+    await asyncio.gather(live(), *[t for t in list(client._backfill_tasks)])
+    await asyncio.sleep(0.1)
+    emitted = [p["agg_id"] for p in seen.payloads if "agg_id" in p]
+    assert emitted == list(range(10, 40))  # every tick, in chain order, once
+    assert "BTCUSDT" not in client._resync_buffers
+    assert "BTCUSDT" not in client._degraded
+
+
+async def test_retry_budget_is_bounded_and_single_timered():
+    calls = {"n": 0}
+
+    async def failing_rest(symbol, from_id, limit):
+        calls["n"] += 1
+        raise RuntimeError("down")
+
+    client = BinanceWSClient(rest_get=failing_rest)
+    client._BACKFILL_RETRY_SECONDS = 0.01
+    client.handler = _Collector()
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=12))
+    for _ in range(10):
+        await asyncio.sleep(0.03)
+        for a in range(13, 16):
+            await client._route_tick(_tick(agg_id=a))
+    assert calls["n"] <= BinanceWSClient._BACKFILL_MAX_FAILURES
+    assert len(client._retry_timers) <= 1
+    assert "BTCUSDT" in client._degraded
+    assert not any(p.get("control") == "resync_done" for p in client.handler.payloads if "control" in p)
 
 
 async def test_stop_cancels_listeners_and_backfill_tasks():
@@ -319,41 +382,66 @@ async def test_router_writes_single_venue_cache_key_with_short_ttl(monkeypatch):
 
 
 async def test_degraded_symbol_skips_evaluation_until_resync_done(monkeypatch):
+    """Ordered gating: resync_start/resync_done travel through the worker queue
+    in FIFO with the ticks they delimit; a live tick behind a resync_start is
+    suspended until the worker consumes resync_done."""
     monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
     svc = _svc()
     svc.active_triggers = {"BTCUSDT:Futures": [_trig()]}
     svc.streamer = SimpleNamespace(replay_snapshot={})
     tick = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
     await _run_router(svc, [
-        {"control": "degraded", "symbol": "BTCUSDT"},
-        dict(tick),  # suspended: evaluation must not run while degraded
+        dict(tick),  # creates the worker; evaluated
+        {"control": "resync_start", "symbol": "BTCUSDT", "gap_started_mono": 1.0},
+        dict(tick),  # suspended: behind resync_start in the worker queue
     ])
     assert svc.degraded_symbols() == ["BTCUSDT"]
-    assert svc.core_eval_calls == []
+    assert len(svc.core_eval_calls) == 1
+    assert svc.streamer.replay_snapshot.get("BTCUSDT:Futures") == {1}  # horizon id set
 
     await _run_router(svc, [
         {"control": "resync_done", "symbol": "BTCUSDT"},
         dict(tick),
     ])
     assert svc.degraded_symbols() == []
-    assert len(svc.core_eval_calls) == 1
+    assert svc.streamer.replay_snapshot == {}
+    assert len(svc.core_eval_calls) == 2
 
 
-async def test_replay_ticks_evaluate_against_disconnect_snapshot_only(monkeypatch):
+async def test_replay_evaluates_current_index_entries_for_horizon_ids(monkeypatch):
+    """The horizon is a set of ids; evaluation uses the CURRENT committed index
+    entry (stale copies would re-open the MON race the review caught)."""
     monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
     svc = _svc()
-    svc.active_triggers = {}  # trigger was created DURING the gap: live index has it not
-    svc.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": [_trig()]})
+    current_trig = _trig(1)
+    svc.active_triggers = {"BTCUSDT:Futures": [current_trig]}
+    stale_copy = dict(_trig(1))
+    stale_copy["status"] = "PENDING"  # pre-gap state, must NOT be evaluated
+    svc.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": [stale_copy]})
     replay_tick = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99,
                    "close": 99, "replay": True, "venue_ts": 123, "agg_id": 7}
     await _run_router(svc, [replay_tick])
-    assert len(svc.core_eval_calls) == 1  # evaluated against the snapshot
+    assert len(svc.core_eval_calls) == 1
+    evaluated_trig = svc.core_eval_calls[0][0]
+    assert evaluated_trig is current_trig  # current committed state, not the stale copy
 
+
+async def test_replay_outside_horizon_and_missing_horizon(monkeypatch):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    replay_tick = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99,
+                   "close": 99, "replay": True, "venue_ts": 123, "agg_id": 7}
+    # Trigger created during the gap: outside the horizon id set -> not evaluated
+    svc = _svc()
+    svc.active_triggers = {"BTCUSDT:Futures": [_trig(2)]}
+    svc.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": {1}})
+    await _run_router(svc, [replay_tick])
+    assert svc.core_eval_calls == []
+    # No horizon information at all (out-of-band replay): never silently drop
     svc2 = _svc()
-    svc2.active_triggers = {"BTCUSDT:Futures": [_trig(2)]}  # post-gap trigger, live only
-    svc2.streamer = SimpleNamespace(replay_snapshot={})  # no snapshot entry
+    svc2.active_triggers = {"BTCUSDT:Futures": [_trig(2)]}
+    svc2.streamer = SimpleNamespace(replay_snapshot={})
     await _run_router(svc2, [replay_tick])
-    assert svc2.core_eval_calls == []  # replay without snapshot entry evaluates nothing
+    assert len(svc2.core_eval_calls) == 1
 
 
 async def test_queue_saturation_marks_symbol_degraded():
@@ -365,6 +453,20 @@ async def test_queue_saturation_marks_symbol_degraded():
     with pytest.raises(asyncio.QueueFull):
         await svc._dispatch_to_symbol(key, {"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1})
     assert svc.degraded_symbols() == ["BTCUSDT"]
+
+
+async def test_queue_saturation_requests_stream_resync_from_dropped_id():
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    q = asyncio.Queue(maxsize=1)
+    q.put_nowait({"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1})
+    svc._symbol_queues[key] = q
+    client = SimpleNamespace(request_resync=MagicMock())
+    svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+    with pytest.raises(asyncio.QueueFull):
+        await svc._dispatch_to_symbol(key, {"symbol": "BTCUSDT", "market": "Futures", "low": 1,
+                                            "high": 1, "close": 1, "agg_id": 42})
+    client.request_resync.assert_called_once_with("BTCUSDT", 42)
 
 
 async def test_router_synthetic_burst_no_silent_drop(monkeypatch):

@@ -604,6 +604,7 @@ async def direct_historical_forward_handler(
                 str(parsed_payload["asset"]),
                 "Futures",
                 force_refresh=True,
+                allow_coingecko=False,  # persisted market snapshot must be venue-exact
             )
             market_data_available = current_price is not None
             market_snapshot_time = datetime.now(timezone.utc)

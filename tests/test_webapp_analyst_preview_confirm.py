@@ -94,7 +94,7 @@ async def test_preview_uses_core_market_price_and_rejects_invalid_financial_shap
     preview = await service.preview_recommendation_async(str(analyst.telegram_user_id), db_session, **market_payload)
     assert preview["entry"] == "102.5"
     assert preview["live_price"] == "102.5"
-    service.price_service.get_cached_price.assert_awaited_once_with("BTCUSDT", "Futures", True)
+    service.price_service.get_cached_price.assert_awaited_once_with("BTCUSDT", "Futures", True, allow_coingecko=False)
 
     invalid_payload = _recommendation_payload(channel.telegram_channel_id)
     invalid_payload["targets"] = [{"price": Decimal("99"), "close_percent": 100}]

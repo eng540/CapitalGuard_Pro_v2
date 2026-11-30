@@ -285,7 +285,7 @@ class CreationService:
         effective_entry = entry
         live_price = None
         if order_type == OrderTypeEnum.MARKET:
-            live_price = await self.price_service.get_cached_price(asset, market, True)
+            live_price = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
             effective_entry = _to_decimal(live_price) if live_price else entry
             if effective_entry <= 0:
                 raise RuntimeError("Invalid live price and no manual entry provided.")
@@ -344,7 +344,7 @@ class CreationService:
         # منطق تحديد الحالة الأولية (Status Logic)
         if order_type == OrderTypeEnum.MARKET:
             # في حالة الماركت، نجلب السعر الحالي ونفعلها فوراً
-            live = await self.price_service.get_cached_price(asset, market, True)
+            live = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
             status, final_entry = RecommendationStatusEnum.ACTIVE, _to_decimal(live) if live else None
             if not final_entry or final_entry <= 0: 
                 # إذا فشل جلب السعر، نستخدم السعر المدخل يدوياً كاحتياط، أو نرفض
