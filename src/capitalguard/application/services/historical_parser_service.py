@@ -50,6 +50,23 @@ class HistoricalParserService:
         )
         return self.parsing_service._parse_one_number(match.group(1)) if match else None
 
+    def _unbound_pct_tokens(self, text: str) -> list[float]:
+        """Bare percentage symbols ("30%") the target parser does not read. They are source evidence about
+        allocation that cannot be bound to a target by rule: recorded (values only, in text order) so routing can
+        accept a model allocation only when the source actually states it. Excluded: explicit `@ N` markers (read
+        by the target parser) and reported-result percentages (PNL/RESULT/PROFIT/LOSS labels)."""
+        scrubbed = re.sub(r"@\s*\S+", " ", text)
+        scrubbed = re.sub(
+            r"(?:RESULT|PNL|PROFIT|LOSS|النتيجة|الربح|الخسارة)[^%\n]*?[+-]?" + self._NUMBER + r"\s*%",
+            " ", scrubbed, flags=re.IGNORECASE,
+        )
+        out: list[float] = []
+        for m in re.finditer(r"(?<![\w.])([0-9٠-٩]+(?:\.[0-9٠-٩]+)?)\s*%", scrubbed):
+            val = self.parsing_service._parse_one_number(m.group(1))
+            if val is not None and Decimal("0") < val <= Decimal("100"):
+                out.append(float(val))
+        return out
+
     def _target_tokens(self, text: str) -> list[str]:
         # Consume a target index only when it is structurally separated from
         # the price (for example `TP1:78K` or `TP 1 78K`).  Without the
@@ -122,6 +139,7 @@ class HistoricalParserService:
                 "targets": targets,
                 "exit_price": exit_price,
                 "reported_pnl_pct": reported_pnl_pct,
+                "unbound_pct_tokens": self._unbound_pct_tokens(cleaned),
                 "financial_outcome": {
                     "status": outcome.status,
                     "derived_pnl_pct": str(outcome.derived_pnl_pct) if outcome and outcome.derived_pnl_pct is not None else None,

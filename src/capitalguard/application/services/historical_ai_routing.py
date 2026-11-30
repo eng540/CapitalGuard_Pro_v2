@@ -147,7 +147,34 @@ def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any]) ->
         if ai_t is not None and float(ai_t["close_percent"]) != pct:
             fields.append("close_percent")
             break
+    if "close_percent" not in fields and _unbound_allocation_conflict(local_data, local_targets, hydrated):
+        fields.append("close_percent_unbound")
     return fields
+
+
+def _unbound_allocation_conflict(local_data: dict[str, Any], local_targets: list, hydrated: dict[str, Any]) -> bool:
+    """Bare "30%" in the source is evidence the parser cannot bind to a target. When the source carries such
+    tokens, a model allocation on an unobserved target is accepted only if the source states it: each
+    allocation (zero included) must equal a bare token, except a final-remainder allocation (100 minus the others) when every
+    other allocation is source-stated. Anything else is a reviewable conflict, never a silent fill. Plain
+    comparison against source tokens: the model reports, code verifies."""
+    raw = local_data.get("unbound_pct_tokens")
+    if not raw:
+        return False
+    try:
+        tokens = {float(x) for x in raw}
+    except (TypeError, ValueError):
+        return True  # unreadable provenance is protected, never presumed safe
+    if not any(price is not None and not observed for price, _, observed in local_targets):
+        return False
+    allocs = [float(t["close_percent"]) for t in hydrated["targets"]]
+    stated = [a for a in allocs if a in tokens]
+    unstated = [a for a in allocs if a not in tokens]
+    if not unstated:
+        return False
+    if len(unstated) == 1 and allocs[-1] == unstated[0] and abs(sum(stated) + unstated[0] - 100.0) < 1e-9:
+        return False
+    return True
 
 
 async def route_text(

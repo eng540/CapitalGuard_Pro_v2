@@ -332,13 +332,16 @@ def test_explicit_at_30_70_disagreement_is_conflict_and_agreement_is_not():
     assert d2.outcome == r.AI_PARSED and d2.conflicts == ()
 
 
-def test_bare_percent_syntax_is_ignored_by_parser_and_stays_gap_fillable():
-    # Known parser boundary: bare "30%" (without "@") is NOT read; allocation stays unobserved, so the model
-    # fills it. The typed percentages are preserved only in raw_text; reprocessing is required to honor them.
+def test_bare_percent_tokens_are_recorded_and_model_5050_is_a_conflict_not_a_silent_fill():
+    # Phase 1 bare-% gate (replaces the r4 "ignored and gap-fillable" pin): bare "30%" is source evidence the
+    # parser cannot bind to a target. It is recorded as unbound_pct_tokens; a model allocation the source does
+    # not state is a reviewable conflict, never a silent fill.
     text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120 70%"
+    assert PARSER.parse(text).data["unbound_pct_tokens"] == [30.0, 70.0]
     d = go(text, Spy(_reply()))
-    assert d.outcome == r.AI_PARSED and "close_percent" not in d.conflicts
-    assert d.data["raw_text"] == text
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "close_percent_unbound" in d.conflicts
+    assert d.data["raw_text"] == text and d.ai_candidate["targets"][0]["close_percent"] == 50.0
 
 
 def test_unknown_provenance_is_conflict_protected_never_presumed_default():
@@ -408,3 +411,80 @@ def test_partial_local_side_conflict_blocks_cross_side_merge():
     assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
     assert "side" in d.conflicts
     assert d.data["side"] == "LONG"
+
+
+# --- Phase 1: bare-% gate (source-stated allocation only; model reports, code verifies) ---
+
+def _bare(model_pcts, text="BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120 70%"):
+    targets = [{"price": 110, "close_percent": model_pcts[0]}, {"price": 120, "close_percent": model_pcts[1]}]
+    return go(text, Spy(_reply(targets=targets)))
+
+
+def test_bare_pct_model_allocation_stated_in_source_is_accepted():
+    d = _bare([30, 70])
+    assert d.outcome == r.AI_PARSED and d.conflicts == ()
+    assert [t["close_percent"] for t in d.data["targets"]] == [30.0, 70.0]
+
+
+def test_bare_pct_order_swapped_allocation_is_still_source_stated():
+    # Values stated in the source, binding to targets is the model's reading; code checks the source states them.
+    d = _bare([70, 30])
+    assert d.outcome == r.AI_PARSED and d.conflicts == ()
+
+
+def test_bare_pct_unstated_value_is_conflict_even_if_one_value_matches():
+    d = _bare([30, 60])  # 60 is neither stated nor a valid remainder
+    assert d.outcome == r.LOCAL_KEPT and "close_percent_unbound" in d.conflicts
+
+
+def test_bare_pct_final_remainder_is_accepted_when_other_allocations_are_stated():
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120"
+    assert PARSER.parse(text).data["unbound_pct_tokens"] == [30.0]
+    d = _bare([30, 70], text)
+    assert d.outcome == r.AI_PARSED and d.conflicts == ()
+    d2 = _bare([40, 60], text)
+    assert d2.outcome == r.LOCAL_KEPT and "close_percent_unbound" in d2.conflicts
+
+
+def test_bare_pct_remainder_not_accepted_when_it_is_not_the_final_target():
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120 30%"
+    d = _bare([70, 30], text)
+    assert d.outcome == r.LOCAL_KEPT and "close_percent_unbound" in d.conflicts
+
+
+def test_at_marker_and_pnl_percentages_are_not_unbound_tokens():
+    p = PARSER.parse
+    assert p("BTCUSDT LONG entry 100 sl 90 tp1 110 @ 30% tp2 120 @ 70%").data["unbound_pct_tokens"] == []
+    assert p("BTCUSDT LONG entry 100 sl 90 tp1 110 tp2 120 PNL +5.2%").data["unbound_pct_tokens"] == []
+    assert p("BTCUSDT LONG entry 100 sl 90 tp1 110 tp2 120").data["unbound_pct_tokens"] == []
+
+
+def test_no_bare_tokens_leaves_existing_gap_fill_unchanged():
+    d = go(SIGNAL, Spy(_reply()))
+    assert d.outcome == r.AI_PARSED and "close_percent_unbound" not in d.conflicts
+
+
+def test_unreadable_unbound_provenance_is_protected():
+    data = dict(OBSERVED_5050, unbound_pct_tokens=["abc"])
+    data["targets"] = [dict(t, pct_observed=False) for t in OBSERVED_5050["targets"]]
+    d = asyncio.run(r.route_text_ai_first(_local("PARSED", data), "x", Spy(_reply())))
+    assert d.outcome == r.LOCAL_KEPT and "close_percent_unbound" in d.conflicts
+
+
+def test_observed_marker_conflict_still_reported_as_close_percent_not_unbound():
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 30\nTP2: 120 70%"
+    d = _bare([50, 50], text)
+    assert d.outcome == r.LOCAL_KEPT and "close_percent" in d.conflicts
+    assert "close_percent_unbound" not in d.conflicts
+
+
+def test_bare_pct_zero_allocation_is_not_stated_by_the_source():
+    d = _bare([0, 100])  # source states 30/70; a 0/100 reading is not source-stated
+    assert d.outcome == r.LOCAL_KEPT and "close_percent_unbound" in d.conflicts
+
+
+def test_gate_applies_only_to_unobserved_targets():
+    # Every local target carries an observed marker: the observed-allocation rule governs, not the unbound gate.
+    data = dict(OBSERVED_5050, unbound_pct_tokens=[30.0])
+    d = asyncio.run(r.route_text_ai_first(_local("PARSED", data), "x", Spy(_reply())))
+    assert d.outcome == r.AI_PARSED and d.conflicts == ()
