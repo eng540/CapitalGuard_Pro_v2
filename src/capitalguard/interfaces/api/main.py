@@ -415,6 +415,8 @@ def readiness_check():
     )
     alert_thread_alive = bool(alert_service and alert_service.is_running())
     tick_age = alert_service.last_tick_age_seconds() if alert_service else None
+    degraded_symbols = alert_service.degraded_symbols() if alert_service else []
+    symbol_ages = alert_service.symbol_tick_ages() if alert_service else {}
     checks = {
         "startup_complete": bool(app.state.ready),
         "telegram": bool(app.state.ptb_app),
@@ -422,8 +424,14 @@ def readiness_check():
         "background_tasks": sorted(app.state.degraded_tasks),
         "alert_service_thread": alert_thread_alive,
         "alert_last_tick_age_seconds": (round(tick_age, 1) if tick_age is not None else None),
+        # Feed provenance visibility: the stream identity, per-symbol liveness
+        # and degraded flags. Any-symbol tick age alone never proves a
+        # subscribed symbol is live, and a degraded symbol must go red.
+        "alert_stream": "binance-um-futures-aggtrade",
+        "alert_symbol_tick_age_seconds": symbol_ages,
+        "alert_degraded_symbols": degraded_symbols,
     }
-    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive:
+    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}
 

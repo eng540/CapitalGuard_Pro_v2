@@ -52,7 +52,6 @@ from capitalguard.infrastructure.db.models import (
     Recommendation,
     UserTrade,
 )
-from capitalguard.infrastructure.core_engine import core_cache
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -86,6 +85,9 @@ class PriceStreamer:
         # يُستخدم في Safety Sweep لمعرفة الرموز النشطة بدون DB
         self.active_triggers_ref: Optional[Dict] = None
 
+        # Trigger snapshot taken at WS disconnect (activation horizon for replay)
+        self.replay_snapshot: Dict[str, list] = {}
+
         self._pubsub_task: Optional[asyncio.Task] = None
         self._sweep_task:  Optional[asyncio.Task] = None
         self._running = False
@@ -115,6 +117,11 @@ class PriceStreamer:
                 self._loop = asyncio.get_running_loop()
             except RuntimeError:
                 self._loop = asyncio.get_event_loop()
+
+        # Disconnect hook: snapshot the trigger set so reconnect replay only
+        # evaluates against triggers that existed before the gap (activation
+        # horizon: triggers created during a gap are live-only).
+        self.client.on_disconnect = self._on_ws_disconnect
 
         if loop:
             loop.create_task(self.client.start(self._handle_price))
@@ -364,19 +371,42 @@ class PriceStreamer:
     # Price handler — بدون تغيير
     # ─────────────────────────────────────────────────────────────
 
-    async def _handle_price(
-        self, symbol: str, low: float, high: float, close: float
-    ) -> None:
-        """يُغذِّي AlertService بتيك السعر ويُحدِّث الكاش للـ WebApp."""
+    def _on_ws_disconnect(self) -> None:
+        """Snapshot active triggers at disconnect time (sync hook, bg loop).
+
+        Replayed backfill ticks are evaluated against this snapshot only, so a
+        trigger created during the gap can never be activated by a trade that
+        predates it. Cleared per symbol when its resync completes.
+        """
+        if self.active_triggers_ref is not None:
+            self.replay_snapshot = {
+                key: list(triggers)
+                for key, triggers in self.active_triggers_ref.items()
+            }
+
+    async def _handle_price(self, payload: dict) -> None:
+        """Feed AlertService with a stream payload from BinanceWSClient.
+
+        Tick payloads carry a point price (low == high == close) from the UM
+        Futures aggTrade stream plus venue provenance fields. Control payloads
+        (degraded / resync_done / unsubscribed) pass through untouched. The
+        venue-labelled cache write lives only in the AlertService router — a
+        single writer, never dual-written across venues.
+        """
+        if "control" in payload:
+            await self.price_queue.put(payload)
+            return
+        symbol = payload["symbol"]
+        price = payload["price"]
         await self.price_queue.put({
-            "symbol": symbol,
-            "market": "Futures",
-            "low":    low,
-            "high":   high,
-            "close":  close,
-            "ts":     int(asyncio.get_event_loop().time()),
+            "symbol":   symbol,
+            "market":   "Futures",
+            "low":      price,
+            "high":     price,
+            "close":    price,
+            "venue_ts": payload.get("venue_ts"),
+            "agg_id":   payload.get("agg_id"),
+            "replay":   bool(payload.get("replay")),
         })
-        await core_cache.set(f"price:FUTURES:{symbol}", close, ttl=60)
-        await core_cache.set(f"price:SPOT:{symbol}",    close, ttl=60)
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/sched/price_streamer.py ---

@@ -1,0 +1,398 @@
+"""Feed provenance union candidate: venue correctness, stream integrity, fail-closed execution.
+
+Synthetic loads only: no test here asserts anything about Binance's real message
+rates or peak capacity. The 10s deployed-host observation is evidence of schema
+and reachability, never a sizing bound.
+"""
+import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from capitalguard.application.services.alert_service import AlertService
+from capitalguard.application.services.price_service import PriceService
+from capitalguard.application.strategy.engine import StrategyEngine
+from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+from capitalguard.interfaces.telegram import ui_texts
+
+pytestmark = pytest.mark.asyncio
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _Collector:
+    def __init__(self):
+        self.payloads = []
+
+    async def __call__(self, payload):
+        self.payloads.append(payload)
+
+
+class _FakeCache:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+        self.set_calls = []
+
+    async def get(self, key):
+        return self.values.get(key)
+
+    async def set(self, key, value, ttl=None):
+        self.set_calls.append((key, value, ttl))
+        self.values[key] = value
+
+
+def _tick(symbol="BTCUSDT", price=100.0, agg_id=1, venue_ts=1000):
+    return {"symbol": symbol, "price": price, "venue_ts": venue_ts, "agg_id": agg_id}
+
+
+def _payload(symbol="BTCUSDT", agg_id=1, **kw):
+    d = {
+        "e": "aggTrade", "s": symbol, "a": agg_id, "p": "100.5", "q": "0.1",
+        "T": 1700000000000 + agg_id, "m": False, "f": 1, "l": 2,
+    }
+    d.update(kw)
+    return d
+
+
+async def _drain(client):
+    for _ in range(100):
+        if not client._backfill_tasks:
+            return
+        await asyncio.wait(client._backfill_tasks, timeout=1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ws_client: venue, parsing, dedupe, backfill
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def test_ws_base_is_um_futures_market_stream():
+    base = BinanceWSClient.BASE
+    assert base.startswith("wss://fstream.binance.com")
+    assert not base.startswith("wss://stream.binance.com")  # the old SPOT host is gone
+    assert base.endswith("/market/stream")
+
+
+async def test_parse_valid_aggtrade_with_and_without_optional_st():
+    client = BinanceWSClient(rest_get=AsyncMock())
+    with_st = client._parse_agg_trade(_payload(st=1))
+    without_st = client._parse_agg_trade(_payload())
+    for tick in (with_st, without_st):
+        assert tick == {"symbol": "BTCUSDT", "price": 100.5, "venue_ts": 1700000000001, "agg_id": 1}
+    assert client._rejects == {}
+
+
+@pytest.mark.parametrize("mutation", [
+    {"e": "trade"},          # wrong event type
+    {"a": None},             # missing aggregate id
+    {"T": None},             # missing trade time
+    {"p": "0"},              # non-positive price
+    {"p": "not-a-number"},   # unparseable price
+    {"s": ""},               # missing symbol
+])
+async def test_parse_rejects_are_counted_and_never_emitted(mutation):
+    client = BinanceWSClient(rest_get=AsyncMock())
+    assert client._parse_agg_trade(_payload(**mutation)) is None
+    assert sum(client._rejects.values()) == 1
+
+
+async def test_first_tick_is_live_only_no_backfill():
+    rest = AsyncMock(side_effect=AssertionError("backfill must not run for a new symbol"))
+    client = BinanceWSClient(rest_get=rest)
+    seen = _Collector()
+    client.handler = seen
+    await client._route_tick(_tick(agg_id=5))
+    assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [5]
+    assert seen.payloads[0]["replay"] is False
+    rest.assert_not_called()
+
+
+async def test_dedupe_and_out_of_order_dropped():
+    client = BinanceWSClient(rest_get=AsyncMock())
+    seen = _Collector()
+    client.handler = seen
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=10))  # duplicate
+    await client._route_tick(_tick(agg_id=9))   # out of order
+    await client._route_tick(_tick(agg_id=11))  # contiguous next
+    assert [p["agg_id"] for p in seen.payloads] == [10, 11]
+    assert client._last_agg_id["BTCUSDT"] == 11
+
+
+async def test_gap_triggers_backfill_replay_then_resync_done():
+    rows = [
+        {"a": 11, "p": "101", "T": 1001},
+        {"a": 12, "p": "102", "T": 1002},
+    ]
+    rest = AsyncMock(return_value=rows)
+    client = BinanceWSClient(rest_get=rest)
+    seen = _Collector()
+    client.handler = seen
+
+    await client._route_tick(_tick(agg_id=10))
+    # agg 13 arrives while 11-12 are missing: buffered, backfill fills the hole.
+    await client._route_tick(_tick(price=103.0, agg_id=13, venue_ts=1003))
+    await _drain(client)
+
+    kinds = [("ctl" if "control" in p else ("replay" if p["replay"] else "live"), p.get("control") or p["agg_id"]) for p in seen.payloads]
+    assert kinds == [
+        ("live", 10),
+        ("ctl", "degraded"),
+        ("replay", 11),
+        ("replay", 12),
+        ("replay", 13),   # buffered live tick: emitted after backfill, snapshot-bounded
+        ("ctl", "resync_done"),
+    ]
+    assert "BTCUSDT" not in client._degraded
+    assert client._last_agg_id["BTCUSDT"] == 13
+    rest.assert_awaited_once_with("BTCUSDT", 11, BinanceWSClient._BACKFILL_PAGE_LIMIT)
+
+
+async def test_backfill_failure_keeps_symbol_degraded_and_never_silently_resumes():
+    rest = AsyncMock(side_effect=RuntimeError("boom"))
+    client = BinanceWSClient(rest_get=rest)
+    seen = _Collector()
+    client.handler = seen
+
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=13))
+    await _drain(client)
+
+    assert "BTCUSDT" in client._degraded
+    assert [p.get("control") for p in seen.payloads if "control" in p] == ["degraded"]
+    assert not any(p.get("replay") for p in seen.payloads if "agg_id" in p)
+    assert client._backfill_not_before.get("BTCUSDT", 0) > 0
+
+
+async def test_stop_cancels_listeners_and_backfill_tasks():
+    started = asyncio.Event()
+
+    async def hanging_rest(symbol, from_id, limit):
+        started.set()
+        await asyncio.Event().wait()
+
+    client = BinanceWSClient(rest_get=hanging_rest)
+    client.handler = _Collector()
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=13))
+    await asyncio.wait_for(started.wait(), 2)
+    assert client._backfill_tasks
+    await client.stop()
+    assert not client._backfill_tasks
+
+
+async def test_unsubscribe_clears_symbol_state_and_emits_control():
+    client = BinanceWSClient(rest_get=AsyncMock())
+    seen = _Collector()
+    client.handler = seen
+    await client._route_tick(_tick(agg_id=10))
+    client.current_symbols = {"btcusdt"}
+    assert client._last_agg_id.get("BTCUSDT") == 10
+    await client.update_subscriptions([])  # not connected: queued path
+    assert "BTCUSDT" not in client._last_agg_id
+    assert {p.get("control") for p in seen.payloads if "control" in p} == {"unsubscribed"}
+
+
+async def test_subscriptions_use_aggtrade_streams():
+    client = BinanceWSClient(rest_get=AsyncMock())
+    client.handler = _Collector()
+    ws = AsyncMock()
+    client.ws = ws
+    client._connected = True
+    await client.update_subscriptions(["BTCUSDT"])
+    sent = ws.send.call_args_list[0].args[0]
+    assert "btcusdt@aggTrade" in sent
+    assert "kline" not in sent
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# price_service: single-venue reads, CG display-only, fail-closed execution
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def test_ws_cache_read_never_crosses_venue(monkeypatch):
+    fake = _FakeCache({"price:SPOT:BTCUSDT": 99.0})
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    svc = PriceService()
+    assert await svc._get_from_ws_cache("BTCUSDT", "Futures") is None  # no SPOT fallback
+    assert await svc._get_from_ws_cache("BTCUSDT", "Spot") == 99.0
+
+
+async def test_coingecko_price_never_written_to_venue_l1_key(monkeypatch):
+    fake = _FakeCache()
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    monkeypatch.setattr(
+        "capitalguard.application.services.price_service.BinancePricing.get_price",
+        AsyncMock(side_effect=RuntimeError("blocked")),
+    )
+    cg = SimpleNamespace(get_price=AsyncMock(return_value=123.0))
+    monkeypatch.setattr(
+        "capitalguard.application.services.price_service.CoinGeckoClient",
+        lambda: cg,
+    )
+    svc = PriceService()
+    price = await svc.get_cached_price("BTCUSDT", "Futures", force_refresh=True)
+    assert price == 123.0
+    # Display-only: L0 holds it; the L1 venue key must not.
+    assert not any(call[0].startswith("price:FUTURES:") for call in fake.set_calls)
+    assert svc._l0_key("BTCUSDT", "Futures") not in {c[0] for c in fake.set_calls}
+
+
+async def test_execution_path_is_fail_closed_without_coingecko(monkeypatch):
+    monkeypatch.setattr(
+        "capitalguard.application.services.price_service.BinancePricing.get_price",
+        AsyncMock(side_effect=RuntimeError("blocked")),
+    )
+    cg_cls = SimpleNamespace(side_effect=AssertionError("CoinGecko must not be consulted for execution"))
+    monkeypatch.setattr(
+        "capitalguard.application.services.price_service.CoinGeckoClient", cg_cls,
+    )
+    svc = PriceService()
+    price = await svc.get_cached_price("BTCUSDT", "Futures", force_refresh=True, allow_coingecko=False)
+    assert price is None
+
+
+async def test_binance_rest_write_back_marks_venue_l1(monkeypatch):
+    fake = _FakeCache()
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    monkeypatch.setattr(
+        "capitalguard.application.services.price_service.BinancePricing.get_price",
+        AsyncMock(return_value=64000.0),
+    )
+    svc = PriceService()
+    price = await svc.get_cached_price("BTCUSDT", "Futures", force_refresh=True)
+    assert price == 64000.0
+    assert ("price:FUTURES:BTCUSDT", 64000.0, 10) in fake.set_calls
+    assert not any(call[0].startswith("price:SPOT:") for call in fake.set_calls)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AlertService router: control messages, degraded gate, snapshot replay
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _Life:
+    async def close_recommendation_async(self, **kw):
+        return None
+
+
+def _svc():
+    svc = AlertService(_Life(), None, None, StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    svc.price_queue = asyncio.Queue()
+    svc.core_eval_calls = []
+    svc._evaluate_core_triggers = AsyncMock(side_effect=lambda *a, **k: svc.core_eval_calls.append(a) or [])
+    return svc
+
+
+def _trig(i=1):
+    return {"id": i, "item_type": "recommendation", "user_id": "111", "status": "ACTIVE",
+            "side": "LONG", "entry": Decimal("100"), "stop_loss": Decimal("95"),
+            "targets": [{"price": Decimal("105"), "close_percent": 100.0}],
+            "asset": "BTCUSDT", "market": "Futures", "processed_events": {"ACTIVATED"},
+            "profit_stop_mode": "NONE", "profit_stop_active": False}
+
+
+async def _run_router(svc, payloads, key="BTCUSDT:Futures", drain_workers=True):
+    task = asyncio.ensure_future(svc._route_ticks())
+    for p in payloads:
+        await svc.price_queue.put(p)
+    await asyncio.wait_for(svc.price_queue.join(), 5)
+    if drain_workers and key in svc._symbol_queues:
+        await asyncio.wait_for(svc._symbol_queues[key].join(), 5)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+async def test_router_writes_single_venue_cache_key_with_short_ttl(monkeypatch):
+    fake = _FakeCache()
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    svc = _svc()
+    await _run_router(svc, [{"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1}])
+    assert fake.set_calls == [("price:FUTURES:BTCUSDT", 1.0, 10)]
+    assert "BTCUSDT:Futures" in svc.symbol_tick_ages()
+
+
+async def test_degraded_symbol_skips_evaluation_until_resync_done(monkeypatch):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    svc.active_triggers = {"BTCUSDT:Futures": [_trig()]}
+    svc.streamer = SimpleNamespace(replay_snapshot={})
+    tick = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    await _run_router(svc, [
+        {"control": "degraded", "symbol": "BTCUSDT"},
+        dict(tick),  # suspended: evaluation must not run while degraded
+    ])
+    assert svc.degraded_symbols() == ["BTCUSDT"]
+    assert svc.core_eval_calls == []
+
+    await _run_router(svc, [
+        {"control": "resync_done", "symbol": "BTCUSDT"},
+        dict(tick),
+    ])
+    assert svc.degraded_symbols() == []
+    assert len(svc.core_eval_calls) == 1
+
+
+async def test_replay_ticks_evaluate_against_disconnect_snapshot_only(monkeypatch):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    svc.active_triggers = {}  # trigger was created DURING the gap: live index has it not
+    svc.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": [_trig()]})
+    replay_tick = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99,
+                   "close": 99, "replay": True, "venue_ts": 123, "agg_id": 7}
+    await _run_router(svc, [replay_tick])
+    assert len(svc.core_eval_calls) == 1  # evaluated against the snapshot
+
+    svc2 = _svc()
+    svc2.active_triggers = {"BTCUSDT:Futures": [_trig(2)]}  # post-gap trigger, live only
+    svc2.streamer = SimpleNamespace(replay_snapshot={})  # no snapshot entry
+    await _run_router(svc2, [replay_tick])
+    assert svc2.core_eval_calls == []  # replay without snapshot entry evaluates nothing
+
+
+async def test_queue_saturation_marks_symbol_degraded():
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    q = asyncio.Queue(maxsize=1)
+    q.put_nowait({"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1})
+    svc._symbol_queues[key] = q
+    with pytest.raises(asyncio.QueueFull):
+        await svc._dispatch_to_symbol(key, {"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1})
+    assert svc.degraded_symbols() == ["BTCUSDT"]
+
+
+async def test_router_synthetic_burst_no_silent_drop(monkeypatch):
+    """Synthetic burst load: every queued tick is consumed and accounted for.
+    This proves queue mechanics under a synthetic load only; it says nothing
+    about real Binance message rates."""
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()  # no triggers: every payload routed and dropped-by-design at the trigger check
+    n = 3000
+    task = asyncio.ensure_future(svc._route_ticks())
+    for i in range(n):
+        await svc.price_queue.put({"symbol": "BTCUSDT", "market": "Futures", "low": i, "high": i, "close": i})
+    await asyncio.wait_for(svc.price_queue.join(), 15)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert svc.price_queue.empty()
+    assert svc._symbol_last_tick["BTCUSDT:Futures"] > 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ui_texts: single-venue display reads
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def test_get_live_price_never_falls_back_across_venues(monkeypatch):
+    fake = _FakeCache({"price:SPOT:BTCUSDT": 55.0})
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
+    assert await ui_texts.get_live_price("BTCUSDT", "Futures") is None
+    assert await ui_texts.get_live_price("BTCUSDT", "Spot") == 55.0

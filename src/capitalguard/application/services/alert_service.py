@@ -152,6 +152,11 @@ class AlertService:
         self._bg_loop: Optional[asyncio.AbstractEventLoop] = None
         self.streamer: Optional[PriceStreamer] = None
         self._last_tick_at: Optional[float] = None  # time.monotonic() of last routed tick
+        self._symbol_last_tick: Dict[str, float] = {}  # key -> monotonic of last tick for that symbol key
+        # Symbols whose stream is degraded (gap/backfill failure/local saturation).
+        # Evaluation for them is suspended; never silently resumed: only an explicit
+        # resync_done/unsubscribed control clears a symbol here.
+        self._degraded_symbols: set = set()
         # Read-only diagnostics state (written by the background loop, copied under _diag_lock by readers).
         self._diag_lock = threading.Lock()
         self._instance_id: str = uuid.uuid4().hex
@@ -203,6 +208,15 @@ class AlertService:
         if self._last_tick_at is None:
             return None
         return time.monotonic() - self._last_tick_at
+
+    def degraded_symbols(self) -> List[str]:
+        """Symbols whose price stream is degraded (evaluation suspended)."""
+        return sorted(self._degraded_symbols)
+
+    def symbol_tick_ages(self) -> Dict[str, float]:
+        """Per-symbol-key seconds since the last routed tick (monotonic clock)."""
+        now = time.monotonic()
+        return {key: round(now - ts, 1) for key, ts in self._symbol_last_tick.items()}
 
     def _mark_tick_finished(self, key: str) -> None:
         with self._diag_lock:
@@ -396,6 +410,28 @@ class AlertService:
         while True:
             try:
                 payload = await self.price_queue.get()
+
+                # ── Stream control messages (not ticks; never counted as liveness) ──
+                if isinstance(payload, dict) and payload.get("control"):
+                    ctrl = str(payload.get("control"))
+                    sym = str(payload.get("symbol") or "").upper()
+                    if ctrl == "degraded" and sym:
+                        self._degraded_symbols.add(sym)
+                        log.critical(
+                            "AlertService: %s stream degraded — evaluation suspended until resync.",
+                            sym,
+                        )
+                    elif ctrl in ("resync_done", "unsubscribed") and sym:
+                        self._degraded_symbols.discard(sym)
+                        if self.streamer is not None:
+                            for snap_key in [
+                                k for k in self.streamer.replay_snapshot
+                                if k.split(":")[0] == sym
+                            ]:
+                                self.streamer.replay_snapshot.pop(snap_key, None)
+                    self.price_queue.task_done()
+                    continue
+
                 self._last_tick_at = time.monotonic()
 
                 # ── استخراج الرمز ──────────────────────────────────────
@@ -409,9 +445,13 @@ class AlertService:
                     self.price_queue.task_done()
                     continue
 
-                key = f"{(symbol or '').upper()}:{market}"
+                symbol_upper = (symbol or '').upper()
+                key = f"{symbol_upper}:{market}"
+                self._symbol_last_tick[key] = time.monotonic()
 
                 # ── تحديث cache للـ WebApp (هنا في Router لا في Worker) ──
+                # Single-writer, single-venue: the payload's own venue only,
+                # never dual-written into the other venue's key.
                 try:
                     from capitalguard.infrastructure.core_engine import core_cache
                     close_raw = (
@@ -420,19 +460,25 @@ class AlertService:
                     )
                     if close_raw:
                         await core_cache.set(
-                            f"price:FUTURES:{symbol}", float(close_raw), ttl=60
-                        )
-                        await core_cache.set(
-                            f"price:SPOT:{symbol}", float(close_raw), ttl=60
+                            f"price:{str(market).upper()}:{symbol_upper}",
+                            float(close_raw),
+                            ttl=10,
                         )
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:266", _exc, level=logging.WARNING)
+
+                # ── Degraded symbols: cache is updated above, but evaluation
+                # stays suspended (fail-closed) until an explicit resync. ──
+                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
+                if symbol_upper in self._degraded_symbols and not is_replay:
+                    self.price_queue.task_done()
+                    continue
 
                 # ── تحقق من وجود triggers لهذا الرمز ─────────────────
                 async with self._triggers_lock:
                     has_triggers = bool(self.active_triggers.get(key))
 
-                if not has_triggers:
+                if not has_triggers and not is_replay:
                     self.price_queue.task_done()
                     continue
 
@@ -471,8 +517,12 @@ class AlertService:
         try:
             q.put_nowait(payload)
         except asyncio.QueueFull:
+            # Fail-closed: the dropped tick is an unfilled evaluation gap, so
+            # the symbol is degraded (evaluation suspended, /ready goes red)
+            # instead of silently continuing.
+            self._degraded_symbols.add(key.split(":")[0])
             log.critical(
-                "Financial observation queue saturated",
+                "Financial observation queue saturated; symbol degraded",
                 extra={"symbol": key, "queue_size": q.qsize(), "queue_capacity": q.maxsize},
             )
             raise
@@ -523,16 +573,31 @@ class AlertService:
                     "high":  high_price,
                     "low":   low_price,
                     "close": close_price if close_price is not None else high_price,
+                    # Wall-clock routing time is the evaluation clock (strategy
+                    # engine last_tick_ts). The venue trade time travels
+                    # separately and never substitutes for it.
                     "ts":    int(time.time()),
+                    "venue_ts": payload.get("venue_ts") if isinstance(payload, dict) else None,
+                    "agg_id":   payload.get("agg_id") if isinstance(payload, dict) else None,
                 }
 
                 # ── snapshot triggers لهذا الرمز ──────────────────────
+                # Replay (backfill) ticks evaluate against the disconnect-time
+                # snapshot only — activation horizon: triggers created during
+                # the gap never see pre-creation trades.
+                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
                 async with self._triggers_lock:
-                    triggers_for_key = list(self.active_triggers.get(key, []))
+                    if is_replay:
+                        snapshot = self.streamer.replay_snapshot if self.streamer is not None else {}
+                        triggers_for_key = list(snapshot.get(key, []))
+                    else:
+                        triggers_for_key = list(self.active_triggers.get(key, []))
 
                 if not triggers_for_key:
-                    # لا توصيات نشطة → نظّف الـ worker
                     queue.task_done()
+                    if is_replay:
+                        continue  # replay tick with no snapshot entry: skip, keep the worker
+                    # لا توصيات نشطة → نظّف الـ worker
                     await self._cleanup_worker(key)
                     return
 

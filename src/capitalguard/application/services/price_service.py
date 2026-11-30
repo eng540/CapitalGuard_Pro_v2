@@ -55,7 +55,7 @@ log = logging.getLogger(__name__)
 
 # ✅ محفوظ: L0 cache — sync، بلا event loop، thread-safe
 # يُقلِّل الضغط على core_cache وREST calls
-price_cache = InMemoryCache(ttl_seconds=60)
+price_cache = InMemoryCache(ttl_seconds=10)
 
 
 @dataclass
@@ -104,18 +104,15 @@ class PriceService:
             from capitalguard.infrastructure.core_engine import core_cache
 
             market_upper = (market or "Futures").upper()
-            if "SPOT" in market_upper:
-                primary_key   = f"price:SPOT:{symbol}"
-                secondary_key = f"price:FUTURES:{symbol}"
-            else:
-                primary_key   = f"price:FUTURES:{symbol}"
-                secondary_key = f"price:SPOT:{symbol}"
-
-            price = await core_cache.get(primary_key)
-            if price is not None:
-                return float(price)
-
-            price = await core_cache.get(secondary_key)
+            # Single-venue read: a venue's price key is only ever served for
+            # that venue. No cross-market fallback — Spot and Futures prices
+            # are different instruments, not substitutes.
+            venue_key = (
+                f"price:SPOT:{symbol}"
+                if "SPOT" in market_upper
+                else f"price:FUTURES:{symbol}"
+            )
+            price = await core_cache.get(venue_key)
             if price is not None:
                 return float(price)
 
@@ -124,18 +121,24 @@ class PriceService:
         return None
 
     async def _write_back_cache(
-        self, symbol: str, market: str, price: float
+        self, symbol: str, market: str, price: float, source: str
     ) -> None:
         """
-        يُخزِّن السعر في L0 وL1 معاً لتوحيد المصدر.
-        يستفيد منه أي استدعاء لاحق قبل وصول تيك WS جديد.
+        Write-back with provenance discipline:
+          - Binance REST (venue-correct): L0 + L1 venue key.
+          - CoinGecko (aggregate, display-only): L0 only. NEVER the L1 venue
+            keys — those must contain only same-venue data so WS/display
+            readers never mistake an aggregate feed for the venue price.
         """
         # L0 — sync، لا يفشل
         try:
             cache_key = self._l0_key(symbol, market)
-            price_cache.set(cache_key, price, ttl_seconds=60)
+            price_cache.set(cache_key, price, ttl_seconds=10)
         except Exception as _exc:
             _log_swallowed(log, "price_service:132", _exc, level=logging.WARNING)
+
+        if source != "binance":
+            return
 
         # L1 — async، قد يفشل في بعض الـ loop contexts
         try:
@@ -146,7 +149,7 @@ class PriceService:
                 if "SPOT" in market_upper
                 else f"price:FUTURES:{symbol}"
             )
-            await core_cache.set(ws_key, price, ttl=60)
+            await core_cache.set(ws_key, price, ttl=10)
         except Exception as _exc:
             _log_swallowed(log, "price_service:145", _exc, level=logging.WARNING)
 
@@ -159,6 +162,7 @@ class PriceService:
         symbol: str,
         market: str,
         force_refresh: bool = False,
+        allow_coingecko: bool = True,
     ) -> Optional[float]:
         """
         يُعيد سعر الرمز عبر pipeline رباعي المراحل.
@@ -166,6 +170,11 @@ class PriceService:
         force_refresh=True:
           يتخطى L0 وL1 ويجلب مباشرة من L2/L3.
           يُستخدم لأوامر MARKET التي تحتاج السعر اللحظي الدقيق.
+
+        allow_coingecko=False:
+          fail-closed for execution paths — a CoinGecko aggregate price is a
+          display source, never a trusted execution price. Callers filling a
+          real close/partial must pass False; None means "no trusted price".
         """
         if not symbol:
             return None
@@ -194,7 +203,7 @@ class PriceService:
                     price_cache.set(
                         self._l0_key(normalized, market),
                         ws_price,
-                        ttl_seconds=60,
+                        ttl_seconds=10,
                     )
                 except Exception as _exc:
                     _log_swallowed(log, "price_service:194", _exc, level=logging.WARNING)
@@ -213,28 +222,30 @@ class PriceService:
                 log.warning("Binance REST failed for %s (%s)", normalized, type(e).__name__)
                 live_price = None
 
-        # ── L3: CoinGecko (fallback نهائي) ─────────────────────────
-        if live_price is None:
+        # ── L3: CoinGecko (display-only fallback) ──────────────────
+        source = "binance"
+        if live_price is None and allow_coingecko:
             if provider_env == "binance":
                 log.info(
                     "Binance REST unavailable for %s — "
-                    "falling back to CoinGecko.",
+                    "falling back to CoinGecko (display-only).",
                     normalized,
                 )
             try:
                 cg_client = CoinGeckoClient()
                 live_price = await cg_client.get_price(normalized)
                 if live_price:
+                    source = "coingecko"
                     log.info(
-                        "CoinGecko price for %s: %s", normalized, live_price
+                        "CoinGecko price for %s (display-only): %s", normalized, live_price
                     )
             except Exception as e:
                 log.error("CoinGecko failed for %s (%s)", normalized, type(e).__name__)
                 live_price = None
 
-        # ── Write-back: حفظ في L0 وL1 ─────────────────────────────
+        # ── Write-back: L0 always; L1 venue key for same-venue data only ──
         if live_price is not None:
-            await self._write_back_cache(normalized, market, live_price)
+            await self._write_back_cache(normalized, market, live_price, source)
             return live_price
 
         log.error("All price providers failed for %s", normalized)

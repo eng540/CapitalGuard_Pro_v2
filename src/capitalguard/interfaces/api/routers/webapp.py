@@ -366,8 +366,9 @@ def _serialize_historical_signal_read_model(signal: Any) -> dict[str, Any]:
 async def get_price(symbol: str, request: Request):
     price_svc = request.app.state.services.get("price_service")
     if not price_svc: return {"price": 0.0}
+    # Single-venue (Futures): no cross-venue fallback — a Spot price must
+    # never be served as a Futures price or vice versa.
     price = await price_svc.get_cached_price(symbol.upper(), "Futures", False)
-    if not price: price = await price_svc.get_cached_price(symbol.upper(), "Spot", False)
     return {"price": price or 0.0}
 
 @router.get("/channels")

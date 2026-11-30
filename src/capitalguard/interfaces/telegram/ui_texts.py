@@ -107,15 +107,12 @@ def _calculate_duration(rec: Recommendation) -> str:
 
 # --- CORE: Live Price Integration ---
 async def get_live_price(symbol: str, market: str = "Futures") -> Optional[float]:
+    # Single-venue read: a venue's price key is served only for that venue.
+    # No cross-market fallback — Spot and Futures are different instruments.
     try:
         from capitalguard.infrastructure.core_engine import core_cache
         cache_key = f"price:{market.upper()}:{symbol}"
         price = await core_cache.get(cache_key)
-        if price: return float(price)
-        
-        alt_market = "SPOT" if market == "Futures" else "Futures"
-        alt_key = f"price:{alt_market}:{symbol}"
-        price = await core_cache.get(alt_key)
         return float(price) if price else None
     except Exception: return None
 

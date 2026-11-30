@@ -1053,8 +1053,8 @@ async def partial_close_price_received(update: Update, context: ContextTypes.DEF
             price_service = get_service(context, "price_service", PriceService)
             position = lifecycle_service.repo.get(db_session, rec_id)
             if not position: raise ValueError("Recommendation not found.")
-            live_price = await price_service.get_cached_price(position.asset, position.market, force_refresh=True)
-            if not live_price: raise ValueError(f"Could not fetch market price for {position.asset}.")
+            live_price = await price_service.get_cached_price(position.asset, position.market, force_refresh=True, allow_coingecko=False)
+            if not live_price: raise ValueError(f"Could not fetch a trusted market price for {position.asset}.")
             exit_price = Decimal(str(live_price))
         else:
             price_val = parse_number(user_input)

@@ -465,7 +465,7 @@ class PortfolioController:
                 msg = "❌ Strategy Cancelled"
             elif callback.action == ManagementAction.CLOSE_MARKET.value:
                 rec = lifecycle.repo.get(db_session, rec_id)
-                lp = await price_svc.get_cached_price(rec.asset, rec.market, True)
+                lp = await price_svc.get_cached_price(rec.asset, rec.market, True, allow_coingecko=False)
                 if not lp or Decimal(str(lp)) <= 0:
                     raise ValueError("Trusted market price is unavailable")
                 await lifecycle.close_recommendation_async(rec_id, str(db_user.telegram_user_id), Decimal(str(lp)), db_session, "MANUAL")
@@ -489,7 +489,7 @@ class PortfolioController:
         price_svc = get_service(context, "price_service", PriceService)
         try:
             rec = lifecycle.repo.get(db_session, rec_id)
-            lp = await price_svc.get_cached_price(rec.asset, rec.market, True)
+            lp = await price_svc.get_cached_price(rec.asset, rec.market, True, allow_coingecko=False)
             if not lp or Decimal(str(lp)) <= 0:
                 raise ValueError("Trusted market price is unavailable")
             await lifecycle.partial_close_async(rec_id, str(db_user.telegram_user_id), Decimal(pct), Decimal(str(lp)), db_session, "MANUAL")
