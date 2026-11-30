@@ -87,3 +87,26 @@ def test_helper_allowlist_matches_real_service_message_shapes():
     for lit in ("User not found.", "Access denied. You do not own this recommendation.", "exceeds the {limit}-character limit",
                 "Only analysts can have an analyst profile"):
         assert lit in src
+
+
+# `$` matches before a trailing newline under re.match, so only fullmatch keeps these out: pin every allowlisted shape.
+_EVENT_OK = ["User not found.", "Recommendation #5 not found.", "UserTrade #12 not found.",
+             "Access denied. You do not own this recommendation."]
+_PROFILE_OK = ["bio exceeds the 500-character limit", "Only analysts can have an analyst profile",
+               "استخدم الحقول: name, bio, market, style, public", "public يجب أن تكون yes أو no"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["\n", "\r\n", " ", "\n" + SECRET])
+@pytest.mark.parametrize("msg", _EVENT_OK)
+async def test_events_allowlisted_message_with_trailing_whitespace_is_generic(monkeypatch, msg, suffix):
+    sent = await _events(monkeypatch, ValueError(msg + suffix))
+    assert sent == [f"⚠️ {GENERIC}"] and SECRET not in "".join(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["\n", "\r\n", " ", "\n" + SECRET])
+@pytest.mark.parametrize("msg", _PROFILE_OK)
+async def test_profile_allowlisted_message_with_trailing_whitespace_is_generic(monkeypatch, msg, suffix):
+    out = await _profile(monkeypatch, ["name=x"], ValueError(msg + suffix))
+    assert out == [f"⚠️ {GENERIC}"] and SECRET not in "".join(out)
