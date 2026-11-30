@@ -53,3 +53,9 @@ Effect on the correction plan: step (e) "decide whether AI-first becomes the liv
 
 ## Execution rule (owner, WhatsApp 2026-11-30 15:29:18 +03)
 The local parser is unreliable and the owner does not trust it. AI is the basis of the work: a rule and principle for execution. AI-first is the target and the build direction. The parser is a fallback only when AI is unavailable, only for cases it understands with confidence, recorded as such; unclear cases go to review. Switching the live path to AI-first is a production change: prepared on a branch behind the same single on/off setting, tested and independently reviewed, activated only on the owner's word.
+
+## Owner direction, 2026-11-30 15:54 (relayed by main)
+
+Be creative in solving gaps, obstacles, features and additions. The current flow is not binding where it is lacking or needs development, improvement, expansion, addition or change, as long as the change is for the better.
+
+Limits that still apply: new costs, real money, external publishing and deleting old data need the owner's word. Independent review before integration or live use still applies, as do the AI-role principle and the single activation setting (AI_FIRST stays OFF).
