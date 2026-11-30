@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
+import logging
 import re
 from typing import Any
 
@@ -94,6 +95,18 @@ class HistoricalSemanticMaterializationService:
         if "/" in normalized or "-" in normalized or not re.fullmatch(r"[A-Z0-9]{3,20}", normalized):
             return None
         return normalized
+
+    @staticmethod
+    def _title_caption_asset(image_asset: Any, raw_text: str | None) -> str | None:
+        """Exact agreement of two independent sources: the chart title read from the image (BASE/USDT-style) and the
+        caption hashtags/cashtags. Anything else (one source only, a different tag, several different tags) gives None."""
+        match = re.match(r"\s*([A-Z0-9]{2,15})\s*[/\-]?\s*(USDT|TETHERUS|TETHER)\b", str(image_asset or "").upper())
+        if not match:
+            return None
+        base = match.group(1)
+        tags = {t.upper() for t in re.findall(r"(?<![A-Za-z0-9])[#$]([A-Za-z][A-Za-z0-9]{1,14})", raw_text or "")}
+        tags = {t[:-4] if t.endswith("USDT") and len(t) > 4 else t for t in tags}
+        return base + "USDT" if tags == {base} else None
 
     def _candidate_value(self, field: str, value: Any) -> tuple[Any, str] | None:
         if field == "ASSET":
@@ -270,6 +283,7 @@ class HistoricalSemanticMaterializationService:
         for item in candidates:
             grouped.setdefault(item.field_type, []).append(item)
         asset_source_issue = None
+        asset_override = None
         if image_payload is not None:
             image_rows = [r for rows in grouped.values() for r in rows if (r.provenance_json or {}).get("modality") == "IMAGE"]
             image_has_asset = any(r.field_type == "ASSET" for r in image_rows)
@@ -280,6 +294,12 @@ class HistoricalSemanticMaterializationService:
                 # A decorative/non-signal photo (no financial fields, no asset) leaves a complete text signal untouched.
                 grouped["ASSET"] = []
                 asset_source_issue = "IMAGE_ASSET_MISSING_OR_INVALID"
+                asset_override = self._title_caption_asset(image_payload.get("asset"), raw_text)
+                logging.getLogger(__name__).warning(
+                    "image asset reading: present=%s length=%s title_caption_agree=%s",
+                    bool(str(image_payload.get("asset") or "").strip()), len(str(image_payload.get("asset") or "")), bool(asset_override))
+                if asset_override:
+                    asset_source_issue = None
         canonical: dict[str, Any] = {}
         evidence: dict[str, list[dict[str, Any]]] = {}
         conflicts: list[str] = []
@@ -315,6 +335,10 @@ class HistoricalSemanticMaterializationService:
                 }
                 for row in rows
             ]
+        if asset_override:
+            canonical["asset"] = asset_override
+            evidence["asset"] = [{"modality": "IMAGE_AND_CAPTION", "normalized_value": asset_override,
+                                  "verification": "IMAGE_TITLE_CAPTION_AGREE", "status": "CANDIDATE", "final_semantic_status": None}]
         target_rows = grouped.get("TARGET", [])
         if target_rows:
             target_values = self._distinct_values(target_rows)
@@ -322,6 +346,8 @@ class HistoricalSemanticMaterializationService:
         else:
             canonical["targets"] = []
         for field in required:
+            if field == "ASSET" and asset_override:
+                continue
             if not grouped.get(field):
                 missing.append(self._FIELD_MAP.get(field, field.lower()))
         if conflicts:

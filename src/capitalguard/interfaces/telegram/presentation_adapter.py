@@ -90,6 +90,8 @@ _INTERNAL_FIELDS = {
 }
 
 
+NO_ASSET_REPLAY_LINE = "لا محاكاة: الأصل غير مؤكد"
+
 def _value(source: Any, key: str, default: Any = None) -> Any:
     if isinstance(source, Mapping):
         return source.get(key, default)
@@ -409,8 +411,13 @@ def build_single_result_card(
             "PARTIAL_WINDOW": "⚠️ وصلت المحاكاة إلى G6، لكن التغطية التاريخية جزئية؛ لن يتم احتساب إغلاق أو ربح كامل دون تغطية زمنية كافية.",
             "PARTIAL": "المحاكاة التاريخية جزئية؛ تم حفظ ما توفر.",
         }.get(replay_status, "المحاكاة التاريخية لم تكتمل بعد؛ تم حفظ الاستخراج.")
+        if not _value(candidate, "asset") and replay_status != "ALREADY_REGISTERED":
+            # No signal can exist without a confirmed asset, so no replay was ever possible: say that, not "failed".
+            replay_message = NO_ASSET_REPLAY_LINE
         lines.append(replay_message)
-        if replay.get("failure_reason") and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE"}:
+        if not _value(candidate, "asset") and replay_status == "ALREADY_REGISTERED":
+            lines.append(NO_ASSET_REPLAY_LINE)
+        if replay.get("failure_reason") and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE"} and _value(candidate, "asset"):
             lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
         if replay_status == "PARTIAL_WINDOW":
             coverage_status = replay.get("coverage_status") or "PARTIAL_WINDOW"
