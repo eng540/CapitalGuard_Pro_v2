@@ -24,6 +24,8 @@ def ready_state():
     alert = MagicMock()
     alert.is_running.return_value = True
     alert.last_tick_age_seconds.return_value = 2.5
+    alert.symbol_tick_ages.return_value = {"BTCUSDT:Futures": 2.5}
+    alert.degraded_symbols.return_value = []
     app.state.ready = True
     app.state.ptb_app = MagicMock()
     app.state.services = {"alert_service": alert}

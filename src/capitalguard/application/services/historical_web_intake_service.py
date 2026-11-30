@@ -221,9 +221,13 @@ class HistoricalWebIntakeService:
         source = source_kind.strip().upper()
         mode = input_mode.strip().upper()
         if source not in self.ALLOWED_SOURCE_KINDS:
-            raise HistoricalWebIntakeError(f"Unsupported Web historical source kind: {source_kind}")
+            # Static text from internal constants only: the caller's raw value is
+            # unbounded input and must not be reflected into the API response.
+            allowed = ", ".join(sorted(self.ALLOWED_SOURCE_KINDS))
+            raise HistoricalWebIntakeError(f"Unsupported Web historical source kind (allowed: {allowed})")
         if mode not in self.ALLOWED_INPUT_MODES:
-            raise HistoricalWebIntakeError(f"Unsupported Web historical input mode: {input_mode}")
+            allowed = ", ".join(sorted(self.ALLOWED_INPUT_MODES))
+            raise HistoricalWebIntakeError(f"Unsupported Web historical input mode (allowed: {allowed})")
         if not requested_by_user_id:
             raise HistoricalWebIntakeError("requested_by_user_id is required")
         if not items or len(items) > self.MAX_ITEMS:

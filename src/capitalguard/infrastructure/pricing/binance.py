@@ -82,11 +82,11 @@ class BinancePricing:
             log.warning("Binance REST timeout for %s", symbol)
             return None
         except httpx.RequestError as e:
-            log.error("Binance REST request error for %s: %s", symbol, e)
+            log.error("Binance REST request error for %s (%s)", symbol, type(e).__name__)
             cls._client = None  # أعد الإنشاء في الطلب التالي
             return None
         except Exception as e:
-            log.warning("Binance REST unexpected error for %s: %s", symbol, e)
+            log.warning("Binance REST unexpected error for %s (%s)", symbol, type(e).__name__)
             return None
 
     @classmethod
@@ -121,10 +121,10 @@ class BinancePricing:
             log.warning("Binance REST bulk fetch timeout")
             return price_map
         except httpx.RequestError as e:
-            log.error("Binance REST bulk request error: %s", e)
+            log.error("Binance REST bulk request error (%s)", type(e).__name__)
             cls._client = None  # أعد الإنشاء في الطلب التالي
             return price_map
         except Exception as e:
-            log.error("Binance REST bulk unexpected error: %s", e, exc_info=True)
+            log.error("Binance REST bulk unexpected error (%s)", type(e).__name__)
             return price_map
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/pricing/binance.py ---

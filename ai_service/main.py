@@ -130,7 +130,8 @@ async def parse_trade_text(request: ParseRequest):
             return ParseResponse(
                 status="error",
                 error=result_dict.get("error", "Unknown error"),
-                parser_path_used=result_dict.get("parser_path_used")
+                parser_path_used=result_dict.get("parser_path_used"),
+                error_code=result_dict.get("error_code"),
             )
 
     except HTTPException:
@@ -140,7 +141,8 @@ async def parse_trade_text(request: ParseRequest):
         return ParseResponse(
             status="error",
             error="تعذر التحقق من نتيجة التحليل.",
-            parser_path_used="failed"
+            parser_path_used="failed",
+            error_code="validation_error"
         )
     except Exception as exc:
         log.error("Unexpected error in /ai/parse endpoint type=%s", type(exc).__name__)
@@ -181,7 +183,8 @@ async def parse_trade_image(request: ImageParseRequest):
             return ParseResponse(
                 status="error",
                 error=result_dict.get("error", "Unknown error"),
-                parser_path_used=result_dict.get("parser_path_used")
+                parser_path_used=result_dict.get("parser_path_used"),
+                error_code=result_dict.get("error_code"),
             )
 
     except HTTPException:
@@ -191,7 +194,8 @@ async def parse_trade_image(request: ImageParseRequest):
         return ParseResponse(
             status="error",
             error="تعذر التحقق من نتيجة تحليل الصورة.",
-            parser_path_used="failed"
+            parser_path_used="failed",
+            error_code="validation_error"
         )
     except Exception as exc:
         log.error("Unexpected error in /ai/parse_image endpoint type=%s", type(exc).__name__)

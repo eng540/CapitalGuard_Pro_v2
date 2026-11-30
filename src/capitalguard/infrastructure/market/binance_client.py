@@ -24,6 +24,17 @@ SUPPORTED_INTERVALS = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "
 MAX_KLINES_LIMIT = 1500
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]{5,20}$")
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+def _extract_binance_error_code(response) -> int | None:
+    """Integer Binance error code from a response body, nothing else."""
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    if isinstance(body, dict) and isinstance(body.get("code"), int):
+        return body["code"]
+    return None
+
 logger = logging.getLogger(__name__)
 
 
@@ -216,30 +227,29 @@ class BinanceClient:
                 except requests.HTTPError:
                     logger.error(
                         "Binance historical OHLCV HTTP error: status=%s symbol=%s interval=%s "
-                        "start_ms=%s end_ms=%s response=%s",
+                        "start_ms=%s end_ms=%s",
                         response.status_code, normalized_symbol, normalized_interval, params.get("startTime"),
-                        params.get("endTime"), (response.text or "")[:1000], exc_info=True,
+                        params.get("endTime"),
                     )
                     raise
                 rows = response.json()
                 break
             except requests.RequestException as exc:
                 status = getattr(response, "status_code", None)
-                raw_text = ""
-                try:
-                    raw_text = (response.text or "")[:1000] if response is not None else ""
-                except Exception:
-                    raw_text = ""
                 logger.error(
                     "Binance historical OHLCV request failed: status=%s symbol=%s interval=%s "
-                    "start_ms=%s end_ms=%s response=%s",
+                    "start_ms=%s end_ms=%s err_type=%s",
                     status, normalized_symbol, normalized_interval, params.get("startTime"),
-                    params.get("endTime"), raw_text, exc_info=True,
+                    params.get("endTime"), type(exc).__name__,
                 )
                 if attempt >= max_retries:
-                    detail = f"HTTP {status}: {raw_text}" if status is not None else str(exc)
+                    if status is not None:
+                        code = _extract_binance_error_code(response)
+                        detail = f"HTTP {status}" + (f" code {code}" if code is not None else "")
+                    else:
+                        detail = f"error type {type(exc).__name__}"
                     raise HistoricalMarketProviderError(
-                        f"Historical candle provider is unavailable ({detail[:700]})"
+                        f"Historical candle provider is unavailable ({detail})"
                     ) from exc
                 time.sleep(self._retry_delay(attempt))
             except ValueError as exc:

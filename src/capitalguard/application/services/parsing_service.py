@@ -119,7 +119,24 @@ class ParsingService:
         except Exception:
             return None
 
-    def _parse_targets_list(self, tokens: List[str]) -> List[Dict[str, Any]]:
+    def _parse_pct_marker(self, pct_str: str) -> Tuple[bool, float]:
+        """Parse an explicitly typed `@ N` percentage marker. _parse_one_number has price semantics and flattens
+        0 to None; a typed `@ 0`/`@ 0.0` is a real observed allocation and must not vanish. Returns
+        (typed, value): typed=False only when the text is not a finite number; values outside 0..100 keep the
+        established 0.0 sanitization. Suffixes (K/M/B) are NOT valid in percentages."""
+        try:
+            t = unicodedata.normalize("NFKC", str(pct_str)).strip().replace(",", "")
+            t = t.translate(self._AR_TO_EN_DIGITS)
+            if not t or not re.fullmatch(r"[+\-]?\d*\.?\d+", t):
+                return False, 0.0
+            val = Decimal(t)
+            if not val.is_finite():
+                return False, 0.0
+            return True, float(val) if Decimal("0") <= val <= Decimal("100") else 0.0
+        except Exception:
+            return False, 0.0
+
+    def _parse_targets_list(self, tokens: List[str], mark_observed: bool = False) -> List[Dict[str, Any]]:
         parsed_targets: List[Dict[str, Any]] = []
         if not tokens:
             return parsed_targets
@@ -137,15 +154,14 @@ class ParsingService:
                     price_str, pct_str = token.split("@", 1)
                     pct_str = pct_str.strip().replace("%", "")
                 price = self._parse_one_number(price_str.strip())
-                pct = self._parse_one_number(pct_str) if pct_str else None
-                pct_f = float(pct) if pct is not None and 0 <= pct <= 100 else 0.0
+                pct_f = 0.0
+                if marker_present and pct_str:
+                    _typed, pct_f = self._parse_pct_marker(pct_str)
                 if price is not None:
                     parsed_targets.append({"price": price, "close_percent": pct_f})
-                    if not pct_str and marker_present:
-                        # An explicit empty marker such as `50k@` means 0%,
-                        # not an implicit 100% final target.
-                        continue
-                    if not marker_present or pct is None:
+                    # Only bare targets (no `@` at all) are unobserved gaps. Any typed marker text - valid,
+                    # zero, out of range (sanitized to 0.0) or unparseable - is protected from silent filling.
+                    if not marker_present:
                         missing_indexes.append(len(parsed_targets) - 1)
             except Exception as _exc:
                 _log_swallowed(log, "parsing_service:149", _exc, level=logging.DEBUG)
@@ -178,6 +194,14 @@ class ParsingService:
             # Preserve the established convention for bare target lists:
             # the final target closes the remaining position.
             parsed_targets[-1]["close_percent"] = 100.0
+
+        if mark_observed:
+            # Allocation provenance for AI-first routing: only a target whose percentage came from an explicit
+            # `@ N` marker is observed; bare targets, fill-forward shares and the final-100 convention are
+            # parser-computed defaults, not readings from the source text. Typed but unparseable markers
+            # (e.g. `@ abc`) stay observed (value 0.0): never silently fillable.
+            for index, target in enumerate(parsed_targets):
+                target["pct_observed"] = index not in missing_indexes
 
         return parsed_targets
 
@@ -254,7 +278,7 @@ class ParsingService:
                 return None
             return parsed
         except Exception as e:
-            log.warning(f"Error applying regex template snapshot {template_snapshot.get('id')}: {e}")
+            log.warning("Error applying regex template snapshot %s (%s)", template_snapshot.get('id'), type(e).__name__)
             return None
 
     def _apply_ner_fallback(self, text: str) -> Optional[Dict[str, Any]]:
@@ -282,7 +306,7 @@ class ParsingService:
                 return None
             return parsed
         except Exception as e:
-            log.debug(f"NER fallback error: {e}")
+            log.debug("NER fallback error (%s)", type(e).__name__)
             return None
 
     # ---------------- Repo / DB helpers ----------------
@@ -366,7 +390,7 @@ class ParsingService:
                     session.flush()
                     attempt_id = pa.id
         except Exception as e:
-            log.error("DB error creating attempt record: %s", e, exc_info=True)
+            log.error("DB error creating attempt record (%s)", type(e).__name__)
             return ParsingResult(
                 success=False,
                 error_message="Database error during initialization.",
@@ -427,7 +451,7 @@ class ParsingService:
                         ]
                     }
                 except Exception as e:
-                    log.error("Result serialization error: %s", e, exc_info=True)
+                    log.error("Result serialization error (%s)", type(e).__name__)
                     success = False
                     result_json = None
                     error_message = "Internal serialization error."
@@ -458,7 +482,7 @@ class ParsingService:
                                 setattr(pa, k, v)
                             session.flush()
             except Exception as e:
-                log.error("Failed to update attempt record: %s", e, exc_info=True)
+                log.error("Failed to update attempt record (%s)", type(e).__name__)
 
             return ParsingResult(
                 success=success,
@@ -472,7 +496,7 @@ class ParsingService:
             )
 
         except Exception as e:
-            log.exception("Unexpected parsing error: %s", e)
+            log.error("Unexpected parsing error (%s)", type(e).__name__)
             latency_ms = int((time.monotonic() - start) * 1000)
             try:
                 with session_scope() as session:
@@ -481,7 +505,7 @@ class ParsingService:
                         repo.update_attempt(attempt_id=attempt_id, was_successful=False, parser_path_used="error", latency_ms=latency_ms)
             except Exception:
                 log.debug("Failed to mark attempt as errored.")
-            return ParsingResult(success=False, error_message=str(e), latency_ms=latency_ms, attempt_id=attempt_id, idempotency_hint=hint_hash)
+            return ParsingResult(success=False, error_message=type(e).__name__, latency_ms=latency_ms, attempt_id=attempt_id, idempotency_hint=hint_hash)
 
     # ---------------- Corrections / Template suggestion ----------------
     async def record_correction(self, attempt_id: int, corrected_data: Dict[str, Any], original_data: Optional[Dict[str, Any]]):
@@ -533,7 +557,7 @@ class ParsingService:
                         session.flush()
             log.info("Recorded correction for attempt %s", attempt_id)
         except Exception as e:
-            log.error("Failed to record correction: %s", e, exc_info=True)
+            log.error("Failed to record correction (%s)", type(e).__name__)
 
     async def suggest_template_save(self, attempt_id: int) -> Optional[Dict[str, Any]]:
         if not attempt_id:
@@ -562,7 +586,7 @@ class ParsingService:
                     "corrections_diff": corrections_diff
                 }
         except Exception as e:
-            log.error("Error suggesting template: %s", e, exc_info=True)
+            log.error("Error suggesting template (%s)", type(e).__name__)
         return None
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/application/services/parsing_service.py ---

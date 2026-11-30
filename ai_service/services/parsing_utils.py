@@ -6,6 +6,7 @@
 #    2. Improved 'json_repair' logic to handle common LLM syntax errors.
 #    3. Relaxed validation to handle "Performance Cards" by extracting original entry data.
 
+import contextvars
 import os
 import re
 import json
@@ -217,12 +218,46 @@ def redact_sensitive_url(value: Any) -> str:
     return redact_sensitive_text(value)
 
 
+_ROUTED_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar("ai_routed_call", default=False)
+
+
+def routed_call_limits() -> tuple:
+    """Per-route (timeout_seconds, max_attempts) for calls made through the provider router.
+
+    The router's own failover is the retry, so each route gets one short attempt by default. Worst case for
+    N routes is N * timeout, which must stay under the caller's budget (bot text call: 20s)."""
+    try:
+        timeout = max(2.0, min(float(os.getenv("AI_ROUTE_TIMEOUT_SECONDS", "8")), 30.0))
+    except Exception:
+        timeout = 8.0
+    try:
+        attempts = max(1, min(int(os.getenv("AI_ROUTE_MAX_ATTEMPTS", "1")), 3))
+    except Exception:
+        attempts = 1
+    return timeout, attempts
+
+
+def routed_call():
+    """Context manager: _post_with_retries inside it uses the routed per-route limits."""
+    class _Ctx:
+        def __enter__(self):
+            self._tok = _ROUTED_CALL.set(True)
+
+        def __exit__(self, *exc):
+            _ROUTED_CALL.reset(self._tok)
+            return False
+    return _Ctx()
+
+
 async def _post_with_retries(url, headers, payload):
     """POST with bounded exponential backoff for transient provider failures."""
+    request_timeout = 30.0
     try:
         max_attempts = max(1, min(int(os.getenv("LLM_MAX_ATTEMPTS", "2")), 3))
     except Exception:
         max_attempts = 2
+    if _ROUTED_CALL.get():
+        request_timeout, max_attempts = routed_call_limits()
     try:
         backoff_base = max(0.1, min(float(os.getenv("LLM_BACKOFF_BASE", "1.0")), 8.0))
     except Exception:
@@ -234,7 +269,7 @@ async def _post_with_retries(url, headers, payload):
     for attempt in range(max_attempts):
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.post(url, headers=headers, json=payload, timeout=30.0)
+                resp = await client.post(url, headers=headers, json=payload, timeout=request_timeout)
             last_status = resp.status_code
             last_text = redact_sensitive_text(resp.text)
             try:

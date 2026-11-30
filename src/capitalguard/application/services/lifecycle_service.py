@@ -33,6 +33,7 @@ from capitalguard.infrastructure.db.models import (
     UserTradeEvent
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+from capitalguard.domain.value_objects import close_percent_total_is_valid
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
@@ -70,6 +71,15 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
         return int(str(user_id).strip()) if user_id else None
     except (TypeError, ValueError, AttributeError):
         return None
+
+def _require_rec_owner(db_session: Session, rec: Any, user_id: Optional[str]) -> None:
+    """Same ownership rule close_recommendation_async and partial_close_async already apply: when a user id is given,
+    it must resolve to the recommendation's analyst. A falsy user id (system callers) is not checked here."""
+    if not user_id:
+        return
+    user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
+    if not user or rec.analyst_id != user.id:
+        raise ValueError("Access Denied")
 
 # --- ENHANCED VALIDATION WITH BREAKEVEN SUPPORT ---
 def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal, targets: List[Dict[str, Any]], 
@@ -116,6 +126,10 @@ def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal,
     
     logger.debug("Data validation successful (Lifecycle check).")
 
+# session.info flag set when a stop edit COMMITTED but the channel card update failed (read by the handlers).
+CARD_UPDATE_FAILED_KEY = "cg_card_update_failed"
+
+
 # --- Main Service Class ---
 
 class LifecycleService:
@@ -138,10 +152,64 @@ class LifecycleService:
         return f"event:{event.id}" if event else fallback
 
     # --- Internal Core Methods ---
-    async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True):
-        """✅ ENHANCED: Added Detached Instance Fix from v200."""
+    @staticmethod
+    def _stop_snapshot(session: Any, obj: Any):
+        """[(item_type, id, stop), ...] read BEFORE commit: the edited item plus every tracked follower whose stop was
+        mirrored in this same commit scope (recorded by _sync_tracked_trades_from_recommendation). After commit the
+        instances are expired, and a failing refresh or reload must not be able to lose what was just committed."""
+        entries = []
+        try:
+            item_type = "recommendation" if isinstance(obj, Recommendation) else "user_trade" if isinstance(obj, UserTrade) else None
+            if item_type is not None:
+                entries.append((item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None)))
+        except Exception as _e:
+            logger.error("Stop snapshot before commit failed (%s)", type(_e).__name__)
+        info = getattr(session, "info", None)
+        if isinstance(info, dict):
+            latest = {}
+            for ent in info.pop("cg_follower_stops", []):
+                latest[(ent[0], ent[1])] = ent  # a retried edit in the same session: the last one wins
+            entries.extend(latest.values())
+        return entries or None
+
+    def _refresh_alert_index_after_commit(self, snapshot: Any) -> None:
+        for entry in (snapshot or []):
+            try:
+                self.alert_service.apply_committed_stop(*entry)
+            except Exception as _e:
+                logger.error("Stop patch after commit failed (%s)", type(_e).__name__)
+            try:
+                verdict = self.alert_service.reconcile_stop_from_db(entry[0], entry[1])
+                if verdict in ("read_failed", "unsettled"):
+                    logger.error("Stop reconcile after commit: %s; relying on the scheduled rebuild.", verdict)
+            except Exception as _e:
+                logger.error("Stop reconcile after commit failed (%s)", type(_e).__name__)
+        try:
+            self.alert_service.schedule_rebuild_index()
+        except Exception as _e:
+            logger.error("Index rebuild scheduling failed after commit (%s)", type(_e).__name__)
+
+    async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True,
+                                   post_commit_notify_nonfatal: bool = False) -> bool:
+        """✅ ENHANCED: Added Detached Instance Fix from v200.
+
+        Returns True when the channel card update was dispatched (or not needed). With
+        post_commit_notify_nonfatal=True (protective-stop edits), a failure of that card update AFTER the commit is
+        logged (type only) and returns False instead of raising: the edit is committed and the caller must not be
+        told it failed. A commit failure (or anything before the commit) still rolls back and raises."""
+        committed = False
+        _info = getattr(session, "info", None)
+        if post_commit_notify_nonfatal and isinstance(_info, dict):
+            _info.pop(CARD_UPDATE_FAILED_KEY, None)  # a stale flag from an earlier call must not mislead this one
+        snapshot = self._stop_snapshot(session, obj) if (rebuild_alerts and self.alert_service) else None
         try:
             session.commit()
+            committed = True
+            if self.alert_service is not None:
+                try:  # tell the alert worker (if this runs inside its tick) that this symbol's lifecycle just committed
+                    self.alert_service.note_committed_mutation(getattr(obj, "asset", None), getattr(obj, "market", "Futures"))  # no market attribute (user trade): Futures
+                except Exception as _exc:
+                    _log_swallowed(logger, "lifecycle_service:note_commit", _exc, level=logging.WARNING)
             
             # ✅ ADDED FROM v200: Prevent DetachedInstanceError
             try: 
@@ -150,15 +218,28 @@ class LifecycleService:
                 _log_swallowed(logger, "lifecycle_service:148", _exc, level=logging.WARNING)
             
             if rebuild_alerts and self.alert_service:
-                self.alert_service.schedule_rebuild_index()
+                # The edit is already COMMITTED here. Index refresh is best effort and must never turn into a
+                # failure/rollback of the commit; the in-place stop patch does not depend on the background loop.
+                self._refresh_alert_index_after_commit(snapshot)
 
             if isinstance(obj, Recommendation):
                 entity = self.repo._to_entity(obj)
                 if entity: 
                     await self.notify_card_update(entity, session)
+            return True
         except Exception as e:
-            logger.error(f"Commit dispatch failed: {e}", exc_info=True)
+            if committed and post_commit_notify_nonfatal:
+                logger.warning(
+                    "Stop edit COMMITTED; channel card update failed (%s). The database and alert index are updated.",
+                    type(e).__name__,
+                )
+                if isinstance(_info, dict):
+                    _info[CARD_UPDATE_FAILED_KEY] = True  # the handler reads this to tell the user (fixed text, no error text)
+                return False
+            logger.error("Commit dispatch failed (%s)", type(e).__name__)
             session.rollback()
+            if isinstance(getattr(session, "info", None), dict):
+                session.info.pop("cg_follower_stops", None)
             # ✅ CRITICAL FIX: Re-raise to notify caller of failure
             raise
 
@@ -256,7 +337,7 @@ class LifecycleService:
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, self.notifier.post_notification_reply, ch, msg, text)
         except Exception as e:
-            logger.error(f"Failed to send reply to channel {ch}, message {msg}: {e}")
+            logger.error("Failed to send reply to channel %s, message %s (%s)", ch, msg, type(e).__name__)
 
     async def _notify_user_trade_update(self, user_id: int, text: str, session: Optional[Session] = None):
         try:
@@ -268,7 +349,7 @@ class LifecycleService:
                 user = UserRepository(owned_session).find_by_id(user_id)
                 await self._send_private_to_user(user, text)
         except Exception as e:
-            logger.error(f"Failed to notify user {user_id}: {e}", exc_info=True)
+            logger.error("Failed to notify user %s (%s)", user_id, type(e).__name__)
 
     async def _send_private_to_user(self, user: Optional[User], text: str):
         if not user:
@@ -367,6 +448,9 @@ class LifecycleService:
             else:
                 if "stop_loss" in event_data:
                     trade.stop_loss = event_data["stop_loss"]
+                    _info = getattr(session, "info", None)
+                    if isinstance(_info, dict):  # same commit scope: patched with the source edit after commit
+                        _info.setdefault("cg_follower_stops", []).append(("user_trade", trade.id, trade.stop_loss))
                 if "targets" in event_data:
                     trade.targets = event_data["targets"]
                 if "entry" in event_data and trade.status != UserTradeStatusEnum.ACTIVATED:
@@ -461,6 +545,10 @@ class LifecycleService:
         if rec.status != RecommendationStatusEnum.ACTIVE: 
             raise ValueError(f"Cannot close. Status is {rec.status.value}")
 
+        # Same guard as close_recommendation_async: an unusable price is refused before any mutation.
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError("Exit price invalid.")
+
         if user_id:
              user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
              if not user or rec.analyst_id != user.id: 
@@ -522,6 +610,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
 
@@ -555,7 +644,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
     async def update_targets_for_user_async(self, rec_id: int, user_id: str, 
@@ -564,6 +653,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
         
@@ -578,6 +668,10 @@ class LifecycleService:
                 rec.side, _to_decimal(rec.entry), 
                 _to_decimal(rec.stop_loss), targets_validated
             )
+            # F-24: only a target EDIT is capped at 100 total. The shared validator is also used by SL and
+            # breakeven moves over stored targets, so it must not reject legacy rows that total more.
+            if not close_percent_total_is_valid(targets_validated):
+                raise ValueError("Targets close percentages must total at most 100.")
         except ValueError as e:
             raise ValueError(f"Invalid Targets: {e}")
              
@@ -610,6 +704,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         
         updated = False
         if new_entry is not None:
@@ -647,6 +742,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(session, rec, user_id)
         
         candidate = {
             "profit_stop_mode": mode,
@@ -674,12 +770,87 @@ class LifecycleService:
         await self._commit_and_dispatch(session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
 
-    async def move_sl_to_breakeven_async(self, rec_id: int, db_session: Optional[Session] = None):
+    _BE_PRICE_TIMEOUT_SECONDS = 6.0
+    _BE_UNAVAILABLE = "Cannot move to BE: live price unavailable, try again."
+    _BE_BEYOND = "Cannot move to BE: price is already beyond the breakeven level."
+
+    async def _fetch_breakeven_price(self, asset: Any, market: Any = "Futures") -> Optional[Decimal]:
+        """Binance-only live price for the BE guard, fetched BEFORE any row lock and time-bounded.
+        Uses PriceService.get_binance_live_price: no cache layers and no CoinGecko fallback.
+        Any failure, timeout or unusable value returns None (the caller refuses)."""
+        svc = getattr(self, "alert_service", None)
+        price_service = getattr(svc, "price_service", None) if svc is not None else None
+        fetch = getattr(price_service, "get_binance_live_price", None)
+        if fetch is None or asset is None:
+            return None
+        try:
+            raw = await asyncio.wait_for(fetch(str(getattr(asset, "value", asset)), market), self._BE_PRICE_TIMEOUT_SECONDS)
+            price = Decimal(str(raw)) if raw is not None else None
+        except Exception as exc:
+            _log_swallowed(logger, "lifecycle_service:be_guard", exc, level=logging.WARNING)
+            return None
+        if price is None or not price.is_finite() or price <= 0:
+            return None
+        return price
+
+    @staticmethod
+    def _normalize_market(raw: Any) -> Optional[str]:
+        """Exactly Spot or Futures (case-insensitive), else None (ambiguous: callers refuse)."""
+        text = str(getattr(raw, "value", raw) or "").strip().lower()
+        return {"spot": "Spot", "futures": "Futures"}.get(text)
+
+    def _user_trade_identity(self, db_session: Session, asset: Any, source_recommendation_id: Any, source_type: Any) -> tuple:
+        """(asset, market) used for the BE price. UserTrade has no market column.
+        Tracked from a recommendation: the source recommendation's market (missing source or unknown value -> None, refuse).
+        No source recommendation: legacy/manual rows are treated as Futures, which is what repository.py hardcodes today;
+        that is an unverified assumption for manual/forwarded trades, not proven market truth."""
+        if source_recommendation_id is not None:
+            raw = db_session.query(Recommendation.market).filter(Recommendation.id == source_recommendation_id).scalar()
+            return (asset, self._normalize_market(raw))
+        if str(source_type or "").upper() == "TRACKED_RECOMMENDATION":
+            return (asset, None)  # tracked but the source link is gone (FK SET NULL): ambiguous
+        return (asset, "Futures")
+
+    def user_trade_be_identity(self, db_session: Session, *filters: Any) -> tuple:
+        """Plain-column pre-read (no row lock, no network) of the (asset, market) identity for a UserTrade."""
+        row = db_session.query(UserTrade.asset, UserTrade.source_recommendation_id, UserTrade.source_type).filter(*filters).first()
+        if row is None:
+            return (None, None)
+        return self._user_trade_identity(db_session, row[0], row[1], row[2])
+
+    async def snapshot_breakeven_price_async(self, identity: Any, market: Any = None) -> tuple:
+        """(identity, Binance price or None) fetched with no row lock held. identity is (asset, market) from
+        user_trade_be_identity. A caller that has to lock the row before calling the BE move (the web command)
+        takes this first and passes it as be_price_snapshot."""
+        if isinstance(identity, tuple):
+            asset, mkt = identity
+        else:
+            asset, mkt = identity, (market if market is not None else "Futures")
+        price = await self._fetch_breakeven_price(asset, mkt) if mkt else None
+        return ((asset, mkt), price)
+
+    def _refuse_breakeven_if_market_through(self, side: Any, price: Optional[Decimal], new_stop: Decimal) -> None:
+        """Pure check, run under the row lock with the price fetched earlier.
+        LONG needs price > stop, SHORT needs price < stop. A missing price refuses (never fails open)."""
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError(self._BE_UNAVAILABLE)
+        s = str(getattr(side, "value", side)).upper()
+        if (s == "LONG" and price <= new_stop) or (s == "SHORT" and price >= new_stop):
+            raise ValueError(self._BE_BEYOND)
+
+    async def move_sl_to_breakeven_async(self, rec_id: int, db_session: Optional[Session] = None, user_id: Optional[str] = None):
         if db_session is None: 
             with session_scope() as s: 
-                return await self.move_sl_to_breakeven_async(rec_id, s)
+                return await self.move_sl_to_breakeven_async(rec_id, s, user_id=user_id)
         
+        # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
+        pre = db_session.query(Recommendation.asset, Recommendation.market).filter(Recommendation.id == rec_id).first()
+        pre_asset, pre_market = (pre[0], pre[1]) if pre else (None, None)
+        be_price = await self._fetch_breakeven_price(pre_asset, pre_market or "Futures")
+
         rec = self.repo.get_for_update(db_session, rec_id)
+        if rec:
+            _require_rec_owner(db_session, rec, user_id)
         if not rec or rec.status != RecommendationStatusEnum.ACTIVE: 
             raise ValueError("Only ACTIVE trades.")
             
@@ -700,6 +871,9 @@ class LifecycleService:
         except ValueError as e:
             raise ValueError(f"Cannot move to BE: {e}")
 
+        if rec.asset != pre_asset or rec.market != pre_market:
+            be_price = None  # the row changed between the price fetch and the lock: refuse
+        self._refuse_breakeven_if_market_through(rec.side, be_price, new_sl)
         rec.stop_loss = new_sl
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id, 
@@ -709,12 +883,16 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"🛡️ Moved to Break-Even: {_format_price(new_sl)}", db_session)
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
     # --- Event Processors (System) ---
 
     async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
+        # Refuse an unusable trigger price before any write: notify_reply commits the TP event and queues
+        # the notice, so a later refusal in partial_close_async would leave a recorded hit with no close.
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError("Exit price invalid.")
         with session_scope() as s:
             rec_orm = self.repo.get_for_update(s, item_id)
             if not rec_orm or rec_orm.status != RecommendationStatusEnum.ACTIVE: 
@@ -941,7 +1119,12 @@ class LifecycleService:
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 
     async def process_user_trade_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
-         with session_scope() as s:
+        # Same contract as process_tp_hit_event / close guard: refuse a missing,
+        # non-finite or non-positive trigger price before any session is opened,
+        # so no event, close, PnL or notice is written for a bad stored target.
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError("Exit price invalid.")
+        with session_scope() as s:
             trade = s.query(UserTrade).options(selectinload(UserTrade.events)).filter(
                 UserTrade.id == item_id
             ).with_for_update().first()
@@ -1119,6 +1302,7 @@ class LifecycleService:
         user_id: str,
         trade_id: int,
         db_session: Session,
+        be_price_snapshot: Optional[tuple] = None,
     ) -> Optional[UserTrade]:
         """Move an owned activated UserTrade stop exactly to its stored entry.
 
@@ -1129,6 +1313,12 @@ class LifecycleService:
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user:
             raise ValueError("User not found.")
+        # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
+        if be_price_snapshot is not None:
+            pre_asset, be_price = be_price_snapshot  # taken by the caller before it locked the row
+        else:
+            pre_asset = self.user_trade_be_identity(db_session, UserTrade.id == trade_id, UserTrade.user_id == user.id)
+            be_price = await self._fetch_breakeven_price(*pre_asset) if pre_asset[1] else None
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id,
             UserTrade.user_id == user.id,
@@ -1152,6 +1342,9 @@ class LifecycleService:
         else:
             raise ValueError("UserTrade side is invalid")
 
+        if self._user_trade_identity(db_session, trade.asset, trade.source_recommendation_id, trade.source_type) != tuple(pre_asset):
+            be_price = None  # the row (asset or source market) changed between the price fetch and the lock: refuse
+        self._refuse_breakeven_if_market_through(side, be_price, entry)
         trade.stop_loss = entry
         previous_stop_loss = format(current_stop.normalize(), "f")
         breakeven_stop_loss = format(entry.normalize(), "f")
@@ -1172,7 +1365,7 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · Stop: <code>{_format_price(entry)}</code> · Entry protected.",
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         return trade
 
     async def update_pending_user_trade_entry_async(
@@ -1232,7 +1425,7 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · Entry: <code>{_format_price(entry)}</code> · Awaiting activation.",
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         return trade
 
     async def cancel_pending_user_trade_async(self, user_id: str, trade_id: int, db_session: Session) -> Optional[UserTrade]:

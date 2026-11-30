@@ -52,7 +52,6 @@ from capitalguard.infrastructure.db.models import (
     Recommendation,
     UserTrade,
 )
-from capitalguard.infrastructure.core_engine import core_cache
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -85,6 +84,13 @@ class PriceStreamer:
         # مرجع لـ active_triggers في AlertService (يُعيَّن من الخارج)
         # يُستخدم في Safety Sweep لمعرفة الرموز النشطة بدون DB
         self.active_triggers_ref: Optional[Dict] = None
+
+        # Per-key replay horizon: the SET OF TRIGGER IDS that existed at gap
+        # start (populated by AlertService when a resync_start control arrives).
+        # Replay ticks evaluate the CURRENT index entries for these ids only —
+        # never stale copies — and a trigger created during a gap is outside
+        # the horizon (activation horizon). Cleared per key on resync_done.
+        self.replay_snapshot: Dict[str, set] = {}
 
         self._pubsub_task: Optional[asyncio.Task] = None
         self._sweep_task:  Optional[asyncio.Task] = None
@@ -144,7 +150,7 @@ class PriceStreamer:
                     )
                 )
             except Exception as e:
-                log.warning("PriceStreamer.stop: %s", e)
+                log.warning("PriceStreamer.stop (%s)", type(e).__name__)
         else:
             log.warning("PriceStreamer.stop: bg loop not running.")
 
@@ -221,7 +227,7 @@ class PriceStreamer:
                 log.info("PriceStreamer: no active symbols at startup.")
 
         except Exception as e:
-            log.error("PriceStreamer: initial load failed: %s", e)
+            log.error("PriceStreamer: initial load failed (%s)", type(e).__name__)
 
     # ─────────────────────────────────────────────────────────────
     # Redis Pub/Sub listener — event-driven
@@ -298,7 +304,7 @@ class PriceStreamer:
                 break
             except Exception as e:
                 log.error(
-                    "PriceStreamer: Pub/Sub error: %s — retrying in 30s.", e
+                    "PriceStreamer: Pub/Sub error (%s) — retrying in 30s.", type(e).__name__
                 )
                 await asyncio.sleep(30)
 
@@ -358,25 +364,35 @@ class PriceStreamer:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                log.error("PriceStreamer: Safety Sweep error: %s", e)
+                log.error("PriceStreamer: Safety Sweep error (%s)", type(e).__name__)
 
     # ─────────────────────────────────────────────────────────────
     # Price handler — بدون تغيير
     # ─────────────────────────────────────────────────────────────
 
-    async def _handle_price(
-        self, symbol: str, low: float, high: float, close: float
-    ) -> None:
-        """يُغذِّي AlertService بتيك السعر ويُحدِّث الكاش للـ WebApp."""
+    async def _handle_price(self, payload: dict) -> None:
+        """Feed AlertService with a stream payload from BinanceWSClient.
+
+        Tick payloads carry a point price (low == high == close) from the UM
+        Futures aggTrade stream plus venue provenance fields. Control payloads
+        (degraded / resync_done / unsubscribed) pass through untouched. The
+        venue-labelled cache write lives only in the AlertService router — a
+        single writer, never dual-written across venues.
+        """
+        if "control" in payload:
+            await self.price_queue.put(payload)
+            return
+        symbol = payload["symbol"]
+        price = payload["price"]
         await self.price_queue.put({
-            "symbol": symbol,
-            "market": "Futures",
-            "low":    low,
-            "high":   high,
-            "close":  close,
-            "ts":     int(asyncio.get_event_loop().time()),
+            "symbol":   symbol,
+            "market":   "Futures",
+            "low":      price,
+            "high":     price,
+            "close":    price,
+            "venue_ts": payload.get("venue_ts"),
+            "agg_id":   payload.get("agg_id"),
+            "replay":   bool(payload.get("replay")),
         })
-        await core_cache.set(f"price:FUTURES:{symbol}", close, ttl=60)
-        await core_cache.set(f"price:SPOT:{symbol}",    close, ttl=60)
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/sched/price_streamer.py ---

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 import hashlib
 import json
 import re
@@ -19,9 +21,41 @@ from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, Hist
 from capitalguard.infrastructure.db.repository import UserRepository
 
 
+logger = logging.getLogger(__name__)
+
+
+_BE_GUARD_REFUSALS = frozenset({
+    "Cannot move to BE: live price unavailable, try again.",
+    "Cannot move to BE: price is already beyond the breakeven level.",
+})
+
+
 class WebCommandError(ValueError):
     """Raised when a privileged Web command violates the Core command boundary."""
 
+
+
+def _wrap_command_error(exc: ValueError) -> "WebCommandError":
+    """Wrap an inner ValueError for the Web command boundary.
+
+    Only proven safe exception classes pass their text through (constructors
+    traced: static strings, internal constants, or the caller's own submitted
+    values). Plain ValueErrors from deeper chains become a static message;
+    the inner type is logged for operators.
+    """
+    from capitalguard.application.services.historical_signal_materialization_service import (
+        HistoricalSignalMaterializationBlocked,
+    )
+    from capitalguard.application.services.historical_web_intake_service import (
+        HistoricalWebIntakeError,
+    )
+
+    if isinstance(exc, WebCommandError):
+        return exc
+    if isinstance(exc, (HistoricalWebIntakeError, HistoricalSignalMaterializationBlocked)):
+        return WebCommandError(str(exc))
+    logger.warning("Web command inner ValueError wrapped as static (%s)", type(exc).__name__)
+    return WebCommandError("Command rejected: invalid command parameters")
 
 class WebCommandService:
     _IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$")
@@ -219,7 +253,7 @@ class WebCommandService:
         try:
             signal = HistoricalSignalMaterializationService().materialize(session, draft_id=draft_id)
         except ValueError as exc:
-            raise WebCommandError(str(exc)) from exc
+            raise _wrap_command_error(exc) from exc
         response = {
             "ok": True,
             "draft_id": draft_id,
@@ -301,7 +335,7 @@ class WebCommandService:
         try:
             result = HistoricalMarketReplayService().retry_g6(session, receipt_id=receipt_id)
         except ValueError as exc:
-            raise WebCommandError(str(exc)) from exc
+            raise _wrap_command_error(exc) from exc
         run = result["run"]
         response = {"ok": result["status"] != "FAILED", "receipt_id": receipt_id, "signal_id": run.signal_id, "materialization_id": run.materialization_id, "replay_run_id": run.id, "replay_run_ref": run.run_ref, "status": result["status"], "event_count": len(result.get("events") or []), "coverage_status": run.coverage_status, "coverage_ratio": run.coverage_ratio, "actual_start": run.actual_start.isoformat() if run.actual_start else None, "actual_end": run.actual_end.isoformat() if run.actual_end else None, "quality_status": run.quality_status, "ambiguity_status": run.ambiguity_status, "commercial_enabled": False}
         self._record(session, idempotency_key=idempotency_key, command_type="G6_HISTORICAL_REPLAY_RETRY", actor_user_id=owner.id, target_type="HISTORICAL_FORWARD_RECEIPT", target_id=receipt_id, request_hash=request_hash, response=response, status="FAILED" if result["status"] == "FAILED" else "COMPLETED")
@@ -356,7 +390,7 @@ class WebCommandService:
                 limit=limit,
             )
         except ValueError as exc:
-            raise WebCommandError(str(exc)) from exc
+            raise _wrap_command_error(exc) from exc
         run = result["run"]
         response = {
             "ok": result["status"] != "FAILED",
@@ -674,7 +708,7 @@ class WebCommandService:
             raise WebCommandError("Continuum UserTrade is not pending activation")
         if lifecycle_service is None or price_service is None:
             raise WebCommandError("Continuum activation services unavailable")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", True)
+        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         try:
@@ -685,7 +719,7 @@ class WebCommandService:
                 session,
             )
         except ValueError as exc:
-            raise WebCommandError(str(exc)) from exc
+            raise _wrap_command_error(exc) from exc
         if activated_trade is None:
             raise WebCommandError("Continuum UserTrade activation failed")
         response = {
@@ -753,7 +787,7 @@ class WebCommandService:
             raise WebCommandError("UserTrade is already cancelled")
         if trade.status != UserTradeStatusEnum.ACTIVATED:
             raise WebCommandError("Pending UserTrade must be cancelled without a market price")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", True)
+        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         closed_trade = await lifecycle_service.close_user_trade_async(
@@ -887,7 +921,7 @@ class WebCommandService:
         remaining_percent = Decimal(str(trade.open_size_percent))
         if requested_percent >= remaining_percent:
             raise WebCommandError("Partial close percentage must be less than the remaining open size; use full close")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", True)
+        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         updated_trade = await lifecycle_service.partial_close_user_trade_async(
@@ -935,6 +969,19 @@ class WebCommandService:
         normalized_ref = public_ref.strip()
         if not normalized_ref:
             raise WebCommandError("UserTrade public reference is required")
+        # BE price guard: the external price fetch happens BEFORE the row lock below (plain column read, no lock).
+        be_snapshot = None
+        snapshot_fn = getattr(lifecycle_service, "snapshot_breakeven_price_async", None)
+        if snapshot_fn is not None:
+            identity_fn = getattr(lifecycle_service, "user_trade_be_identity", None)
+            if identity_fn is not None:
+                pre_identity = identity_fn(session, UserTrade.user_id == actor.id, UserTrade.public_ref == normalized_ref)
+            else:
+                pre_identity = session.query(UserTrade.asset).filter(
+                    UserTrade.user_id == actor.id,
+                    UserTrade.public_ref == normalized_ref,
+                ).scalar()
+            be_snapshot = await snapshot_fn(pre_identity)
         trade = session.query(UserTrade).filter(
             UserTrade.user_id == actor.id,
             UserTrade.public_ref == normalized_ref,
@@ -957,9 +1004,16 @@ class WebCommandService:
             raise WebCommandError("UserTrade is already cancelled")
         if trade.status != UserTradeStatusEnum.ACTIVATED:
             raise WebCommandError("Only an activated UserTrade can move its stop to breakeven")
-        updated_trade = await lifecycle_service.move_user_trade_stop_to_breakeven_async(
-            str(actor_telegram_id), trade.id, session,
-        )
+        try:
+            snapshot_kw = {"be_price_snapshot": be_snapshot} if be_snapshot is not None else {}
+            updated_trade = await lifecycle_service.move_user_trade_stop_to_breakeven_async(
+                str(actor_telegram_id), trade.id, session, **snapshot_kw,
+            )
+        except ValueError as exc:
+            # Only the BE price guard's two static refusals are surfaced; any other ValueError keeps propagating.
+            if str(exc) in _BE_GUARD_REFUSALS:
+                raise WebCommandError(str(exc)) from exc
+            raise
         response = {
             "ok": True,
             "entity_type": "USER_TRADE",

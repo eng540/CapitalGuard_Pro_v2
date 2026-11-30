@@ -142,8 +142,11 @@ async def tradingview_webhook(
         return {"ok": True, "id": rec_id, "message": "Recommendation accepted and processing in background."}
         
     except ValueError as e:
+        # Diagnostic tradeoff (recorded): the 400 detail is now static; the
+        # TradingView consumer keys on the status code, and deep create-path
+        # ValueErrors are not a proven external text contract.
         log.error("Validation error in TradingView webhook (%s)", type(e).__name__)
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail="Invalid TradingView signal payload.")
     except Exception as e:
         log.error("An internal error occurred in the TradingView webhook (%s)", type(e).__name__)
         raise HTTPException(status_code=500, detail="An internal server error occurred.")

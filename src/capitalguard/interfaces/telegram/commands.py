@@ -104,10 +104,47 @@ async def _check_channel_membership(update: Update, context: ContextTypes.DEFAUL
             context.user_data["is_verified_member"] = False
             return False
     except Exception as e:
-        log.warning(f"Membership check failed (User {user_id}): {e}")
+        log.warning("Membership check failed (User %s): error_type=%s", user_id, type(e).__name__)
         # If bot is not admin or channel is private/hidden, we might fail.
         # Fail safe: If verified once before, assume yes to avoid UX block, else block.
         return context.user_data.get("is_verified_member", False)
+
+def _utf16_len(text: str) -> int:
+    """Length in UTF-16 code units, the unit Telegram uses for message size."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+_GENERIC_VALUE_ERROR = "تعذر تنفيذ الطلب. تحقق من المدخلات وحاول مرة أخرى."
+
+# Exact message shapes the callee services raise on purpose (provenance: AnalystProfileService, AuditService, the local
+# profile parser). Anything else, or a ValueError subclass, never reaches the user: int()/Decimal errors echo raw input.
+_PROFILE_ERROR_PATTERNS = (
+    re.compile(r"^(public_name|bio|specialty_market|strategy_style) exceeds the \d{1,4}-character limit$"),
+    re.compile(r"^Only analysts can have an analyst profile$"),
+    re.compile(r"^استخدم الحقول: name, bio, market, style, public$"),
+    re.compile(r"^public يجب أن تكون yes أو no$"),
+)
+_EVENTS_ERROR_PATTERNS = (
+    re.compile(r"^User not found\.$"),
+    re.compile(r"^Recommendation #\d{1,18} not found\.$"),
+    re.compile(r"^UserTrade #\d{1,18} not found\.$"),
+    re.compile(r"^Access denied\. You do not own this recommendation\.$"),
+)
+
+
+def _safe_value_error_text(exc: BaseException, patterns) -> str:
+    """Show a ValueError message only when it is an exact known service message; otherwise a fixed generic text."""
+    if type(exc) is ValueError and exc.args and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        msg = exc.args[0]
+        if any(p.fullmatch(msg) for p in patterns):
+            return msg
+    return _GENERIC_VALUE_ERROR
+
+
+def _h(value) -> str:
+    """HTML-escape any interpolated text (analyst/Telegram-controlled) for parse_mode=HTML replies."""
+    return html.escape(str(value if value is not None else ""))
+
 
 # --- Commands ---
 
@@ -132,7 +169,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
     if not is_subscribed:
         invite_link = settings.TELEGRAM_CHANNEL_INVITE_LINK or "https://t.me/YourChannel"
         msg = (
-            f"👋 Welcome, <b>{user.first_name}</b>!\n\n"
+            f"👋 Welcome, <b>{_h(user.first_name)}</b>!\n\n"
             "🔒 <b>Access Restricted</b>\n"
             "To use CapitalGuard, you must subscribe to our updates channel.\n"
         )
@@ -163,14 +200,14 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
                 status_label = result.get('status') or "WATCHLIST"
                 confirmation = (
                     "✅ <b>Tracking Started</b>\n"
-                    f"📡 <b>Source:</b> {source_label} · {channel_label}\n"
-                    f"🆔 <b>UserTrade:</b> <code>{result.get('display_ref') or result.get('public_ref')}</code>\n"
-                    f"🔗 <b>Recommendation:</b> <code>{source_ref}</code>\n"
-                    f"📌 <b>Asset:</b> #{result['asset']} · <b>Status:</b> {status_label}"
+                    f"📡 <b>Source:</b> {_h(source_label)} · {_h(channel_label)}\n"
+                    f"🆔 <b>UserTrade:</b> <code>{_h(result.get('display_ref') or result.get('public_ref'))}</code>\n"
+                    f"🔗 <b>Recommendation:</b> <code>{_h(source_ref)}</code>\n"
+                    f"📌 <b>Asset:</b> #{_h(result['asset'])} · <b>Status:</b> {_h(status_label)}"
                 )
                 await update.message.reply_html(confirmation, reply_markup=get_main_menu_keyboard(is_analyst))
             else:
-                await update.message.reply_html(f"⚠️ {result.get('error')}", reply_markup=get_main_menu_keyboard(is_analyst))
+                await update.message.reply_html(f"⚠️ {_h(result.get('error'))}", reply_markup=get_main_menu_keyboard(is_analyst))
         except Exception:
             await update.message.reply_html("❌ Invalid link.", reply_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         return
@@ -181,7 +218,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
     role_title = "Analyst 🎓" if is_analyst else "Trader 💼"
     welcome = (
         f"✅ <b>Access Granted</b>\n"
-        f"👤 Account: <b>{user.first_name}</b>\n"
+        f"👤 Account: <b>{_h(user.first_name)}</b>\n"
         f"🔰 Role: <b>{role_title}</b>\n\n"
         "Ready to manage your portfolio."
     )
@@ -322,7 +359,7 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         return
     lines = ["<b>📡 Linked Channels:</b>"]
     for ch in channels:
-        lines.append(f"• {ch.title} ({'Active' if ch.is_active else 'Inactive'})")
+        lines.append(f"• {_h(ch.title)} ({'Active' if ch.is_active else 'Inactive'})")
     await update.message.reply_html("\n".join(lines), reply_markup=get_main_menu_keyboard(True))
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
@@ -389,7 +426,7 @@ async def analyst_profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         lines.append("\nالتعديل: <code>/analyst_profile name=... | bio=... | market=... | style=... | public=yes</code>")
         await update.message.reply_html("\n".join(lines))
     except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {html.escape(str(exc))}")
+        await update.message.reply_html(f"⚠️ {html.escape(_safe_value_error_text(exc, _PROFILE_ERROR_PATTERNS))}")
 
 
 # ✅ RESTORED: Events Command
@@ -403,10 +440,10 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
     audit_service = get_service(context, "audit_service", AuditService)
     try:
         if db_user.user_type == UserType.ANALYST:
-            events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id))
+            events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
             title = f"📜 Recommendation #{record_id} Events"
         else:
-            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id))
+            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
             title = f"📜 UserTrade #{record_id} Events"
         if not events:
             await update.message.reply_html(f"{title}\nلا توجد أحداث مسجلة بعد.")
@@ -414,12 +451,28 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         lines = [f"<b>{title}</b>"]
         for event in events:
             mode = (event.get("data") or {}).get("mode") or "SYSTEM"
-            lines.append(f"• <b>{event['type']}</b> · {mode} · {event['timestamp']}")
-        await update.message.reply_html("\n".join(lines)[:4000])
+            lines.append(f"• <b>{_h(event['type'])}</b> · {_h(mode)} · {_h(event['timestamp'])}")
+        # Cut on whole lines: slicing the joined string can split a tag or entity and Telegram rejects it.
+        # Telegram bounds message text in UTF-16 code units (non-BMP emoji count 2), so measure that,
+        # never code points; leave room for the truncation marker.
+        marker = "\n… (truncated)"
+        budget = 4000 - _utf16_len(marker)
+        # lines[0] is the static title. An event that does not fit (even one huge event) is omitted whole;
+        # later shorter events may still fit. Any omission is announced by the marker.
+        out = lines[0]
+        omitted = False
+        for line in lines[1:]:
+            if _utf16_len(out) + 1 + _utf16_len(line) > budget:
+                omitted = True
+                continue
+            out += "\n" + line
+        if omitted:
+            out += marker
+        await update.message.reply_html(out)
     except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {exc}")
-    except Exception:
-        log.exception("Events command failed for user %s", db_user.id)
+        await update.message.reply_html(f"⚠️ {_h(_safe_value_error_text(exc, _EVENTS_ERROR_PATTERNS))}")
+    except Exception as exc:
+        log.error("Events command failed for user %s (%s)", db_user.id, type(exc).__name__)
         await update.message.reply_html("⚠️ تعذر تحميل سجل الأحداث الآن. حاول مرة أخرى بعد لحظات.")
 
 # ✅ IMPLEMENTED: Real CSV Export
@@ -464,7 +517,7 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     for record in records:
         eligibility = "✅ مؤهل للمقارنة" if record["eligible_for_ranking"] else f"⚠️ عينة غير كافية ({record['sample_size']}/{record['minimum_sample_size']})"
         lines.extend([
-            f"<b>{record['public_name']}</b> · <code>{record['analyst_code']}</code>",
+            f"<b>{_h(record['public_name'])}</b> · <code>{_h(record['analyst_code'])}</code>",
             f"Sample: {record['sample_size']} | Win Rate: {record['win_rate_pct']:.2f}% | PnL: {record['total_pnl_pct']:.2f}%",
             f"Market: {html.escape(str(record.get('specialty_market') or 'غير محدد'))} | Style: {html.escape(str(record.get('strategy_style') or 'غير محدد'))}",
             f"Drawdown: {record['max_drawdown_pct']:.2f}% | Risk exposure: {record['risk_exposure_pct']:.2f}% | Active: {record['active_recommendations']}",
@@ -500,9 +553,10 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     try:
         window_days = int(filters["days"]) if filters.get("days") else None
         if window_days is not None and not 1 <= window_days <= 3650:
-            raise ValueError("days يجب أن تكون بين 1 و3650")
-    except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {html.escape(str(exc))}")
+            raise ValueError("days range")
+    except ValueError:
+        # Static text only: int() errors echo the user's raw token.
+        await update.message.reply_html("⚠️ days يجب أن تكون رقمًا بين 1 و3650")
         return
     channel_codes = [filters["channel"]] if filters.get("channel") else None
     rows = AnalystComparisonService(minimum_sample_size=5).compare_channels(
@@ -518,15 +572,15 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     lines = [
-        f"<b>📊 مقارنة قنوات {analyst.analyst_code}</b>",
-        f"<i>النطاق: days={filters.get('days', 'all')} · market={filters.get('market', 'all')} · asset={filters.get('asset', 'all')}</i>",
+        f"<b>📊 مقارنة قنوات {_h(analyst.analyst_code)}</b>",
+        f"<i>النطاق: days={_h(filters.get('days', 'all'))} · market={_h(filters.get('market', 'all'))} · asset={_h(filters.get('asset', 'all'))}</i>",
         "<i>المقارنة وصفية وليست توصية استثمارية؛ لا تُؤهل العينة الصغيرة للترتيب.</i>",
         "",
     ]
     for row in rows:
         eligibility = "✅ مؤهلة" if row["eligible_for_comparison"] else f"⚠️ غير كافية ({row['sample_size']}/{row['minimum_sample_size']})"
         lines.extend([
-            f"<b>{row['channel_code']}</b> · {row['channel_title'] or 'بدون عنوان'}",
+            f"<b>{_h(row['channel_code'])}</b> · {_h(row['channel_title'] or 'بدون عنوان')}",
             f"Sample: {row['sample_size']} | Win Rate: {row['win_rate_pct']:.2f}% | PnL: {row['total_pnl_pct']:.2f}%",
             f"Drawdown: {row['max_drawdown_pct']:.2f}% | {eligibility}",
             "",
@@ -576,7 +630,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         await status_msg.delete()
 
     except Exception as e:
-        log.error(f"Export failed: {e}", exc_info=True)
+        log.error("Export failed: error_type=%s", type(e).__name__)
         await status_msg.edit_text("❌ Export failed. Please try again later.")
 
 def register_commands(app: Application):

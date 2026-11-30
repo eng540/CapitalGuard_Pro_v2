@@ -1,3 +1,4 @@
+import contextlib
 #--- START OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/image_parser.py ---
 # File: ai_service/services/image_parser.py
 # Version: 5.1.0 (v5.1 Engine Refactor)
@@ -23,7 +24,7 @@ from services.parsing_utils import (
     _financial_consistency_check,
     _model_family,
     _headers_for_call,
-    _post_with_retries,
+    _post_with_retries, routed_call,
     _safe_outer_json_extract,
     _extract_claude_response,
     _extract_qwen_response,
@@ -142,15 +143,75 @@ def _build_openrouter_openai_style_payload(image_b64: str, mime: str) -> Dict[st
 # Main function: parse_with_vision
 # ------------------------
 
+def _url_host_path(url: Any) -> str:
+    """Config URLs go to telemetry as host + path only: no query (?key=), userinfo or fragment."""
+    try:
+        from urllib.parse import urlsplit
+        p = urlsplit(str(url))
+        return f"{p.hostname or 'unknown'}{p.path}"
+    except Exception:
+        return "unknown"
+
+
+def _image_host_only(url: Any) -> str:
+    try:
+        from urllib.parse import urlsplit
+        host = urlsplit(str(url)).hostname or ""
+        return f"host:{host}" if host else "host:unknown"
+    except Exception:
+        return "host:unknown"
+
+
+def _classify_reported_error(text: Any) -> str:
+    """Model-declared error text is untrusted model output: log a fixed label, never the text."""
+    t = str(text or "").strip().lower()
+    if t.startswith("financial"):
+        return "financial_validation"
+    if t.startswith("missing"):
+        return "missing_fields"
+    return "other"
+
+
+def _credit_content_answer(router: Any, route: Any) -> None:
+    """A 2xx answer whose content is not a usable signal is a content verdict, not provider ill-health
+    (same rule as the text path). Called only where a non-empty, parsed answer was received."""
+    if router is not None and route is not None:
+        router.record_success(route)
+
+
+_PROVIDER_SIDE_ERRORS = ("empty_text", "extractor_exception", "postprocess_exception", "google_direct")
+_INVALID_ERRORS = ("financial_consistency_failed", "entry_sl_parse_error", "llm_reported:financial_validation")
+
+
+def _content_verdict(attempted: List[Dict[str, Any]], final_errors: List[str]) -> Optional[str]:
+    """Content verdict only when EVERY attempted route answered (2xx) and none failed on the provider side.
+
+    A mixed result (one route answered "no signal", another returned 5xx or an unusable body) stays
+    unavailable: the failed route might have produced a valid signal. Returns "no_signal" when the models
+    found no complete signal, "invalid_signal" when at least one declared the numbers inconsistent."""
+    if not attempted or not final_errors:
+        return None
+    if any(not (200 <= int(item.get("status") or 0) < 300) for item in attempted):
+        return None
+    if any(str(e).startswith(_PROVIDER_SIDE_ERRORS) for e in final_errors):
+        return None
+    if any(str(e).startswith(_INVALID_ERRORS) for e in final_errors):
+        return "invalid_signal"
+    return "no_signal"
+
+
+
 async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     """ Downloads image, encodes, and calls provider endpoint(s). """
-    if not all([LLM_API_KEY, LLM_API_URL, LLM_MODEL]):
+    # Router-only deployments (AI_MODEL_ROUTES, no legacy LLM_* variables) must work: the legacy gate applies only
+    # when the router is not enabled.
+    if not router_enabled() and not all([LLM_API_KEY, LLM_API_URL, LLM_MODEL]):
         log.debug("Vision configuration incomplete; skipping vision parse.")
         return None
 
     family = _model_family(LLM_MODEL)
     provider = (LLM_PROVIDER or "").lower()
-    safe_image_url = redact_sensitive_url(image_url)
+    safe_image_url = _image_host_only(image_url)  # logs carry the host only: path/query can hold bot tokens
     log_meta_base = {"event": "vision_parse", "provider": provider, "model": LLM_MODEL, "family": family, "image_url": safe_image_url}
     attempted: List[Dict[str, Any]] = []
     final_errors: List[str] = []
@@ -186,7 +247,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     # 2) Build candidate calls
     candidates: List[Tuple[str, Dict[str, str], Dict[str, Any], str]] = []
     router = None
-    route_by_candidate: Dict[Tuple[str, str], Any] = {}
+    route_by_candidate: Dict[Tuple[str, str, str], Any] = {}
     try:
         if router_enabled():
             router = get_provider_router()
@@ -203,12 +264,12 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                         "temperature": 0.0,
                     }
                     candidates.append((route.api_url, route.headers(), payload, "fal"))
-                    route_by_candidate[(route.api_url, "fal")] = route
+                    route_by_candidate[(route.api_url, "fal", route.model)] = route
                 else:
                     payload = _build_openai_vision_payload(image_b64, mime)
                     payload["model"] = route.model
                     candidates.append((route.api_url, route.headers(), payload, "openai"))
-                    route_by_candidate[(route.api_url, "openai")] = route
+                    route_by_candidate[(route.api_url, "openai", route.model)] = route
             if not candidates:
                 log.error("AI router is enabled but no healthy vision routes are configured.")
                 return {"__error_code__": "provider_unavailable"}
@@ -240,18 +301,19 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
 
     # 3) Iterate candidates and apply fallback logic
     for api_url, headers, payload, call_family in candidates:
-        active_route = route_by_candidate.get((api_url, call_family))
+        active_route = route_by_candidate.get((api_url, call_family, payload.get("model")))
         meta = {
             **log_meta_base,
             "provider": active_route.provider if active_route is not None else provider,
             "model": active_route.model if active_route is not None else LLM_MODEL,
-            "api_url": api_url,
+            "api_url": _url_host_path(api_url),
             "attempt_family": call_family,
             "route": active_route.route_name if active_route is not None else call_family,
         }
         telemetry_log.info(json.dumps({**meta, "attempt": "primary"}))
         
-        success, resp_json, status, resp_text = await _post_with_retries(api_url, headers, payload)
+        with (routed_call() if active_route is not None else contextlib.nullcontext()):
+            success, resp_json, status, resp_text = await _post_with_retries(api_url, headers, payload)
         attempted.append({
             "route": active_route.route_name if active_route is not None else call_family,
             "provider": active_route.provider if active_route is not None else provider,
@@ -273,13 +335,22 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 else: # Default to OpenAI
                     raw_text = _extract_openai_response(resp_json)
             except Exception as e:
-                log.exception(f"Extractor error: {e}")
-                final_errors.append(f"extractor_exception:{e}")
+                log.error("Extractor error (%s)", type(e).__name__)
+                final_errors.append(f"extractor_exception:{type(e).__name__}")
+                if router is not None and active_route is not None:
+                    router.record_failure(active_route, 200)  # unusable 200 counts like a transient failure (same as the text path)
                 continue
 
             json_block = _safe_outer_json_extract(raw_text)
+            if not (raw_text or "").strip():
+                if router is not None and active_route is not None:
+                    router.record_failure(active_route, 200)  # empty text in a 2xx envelope: protocol failure
+                final_errors.append(f"empty_text_family_{call_family}_status_{status}")
+                continue
             if not json_block:
                 final_errors.append(f"no_json_family_{call_family}_status_{status}")
+                if router is not None and active_route is not None:
+                    router.record_success(active_route)  # provider answered; content verdict, not ill-health
                 telemetry_log.info(json.dumps({**meta, "success": False, "error": "no_json"}))
                 continue
 
@@ -288,8 +359,10 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 if isinstance(parsed_json, str) and parsed_json.strip().startswith(('{', '[')):
                     parsed_json = json.loads(parsed_json)
             except Exception as e:
-                log.error(f"JSON decode error after extraction: {e}. Snippet: {json_block[:200]}", exc_info=True)
-                final_errors.append(f"json_decode:{e}")
+                log.error("JSON decode error after extraction (%s)", type(e).__name__)
+                final_errors.append(f"json_decode:{type(e).__name__}")
+                if router is not None and active_route is not None:
+                    router.record_success(active_route)  # provider answered; content verdict, not ill-health
                 continue
             
             # ✅ THE FIX (v5.0): Handle JSON Array response
@@ -299,28 +372,34 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 selected_signal = _smart_signal_selector(parsed_json)
                 if selected_signal:
                     parsed_object = selected_signal
-                    log.info(f"Selected signal: {parsed_object.get('asset')}")
+                    log.info("Selected one signal from an array response")
                 else:
                     log.warning("JSON array received, but no valid/complete signals found.")
                     final_errors.append("no_valid_signal_in_array")
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "no_valid_signal_in_array"}))
+                    _credit_content_answer(router, active_route)
                     continue # Try next candidate
             elif isinstance(parsed_json, dict):
                 parsed_object = parsed_json
             else:
                 log.warning(f"Extracted JSON is not a list or dict. Type: {type(parsed_json)}")
                 final_errors.append("invalid_json_type")
+                if router is not None and active_route is not None:
+                    router.record_success(active_route)  # provider answered; content verdict, not ill-health
                 continue
             # --- End v5.0 Fix ---
 
             if parsed_object.get("error"):
-                final_errors.append(f"llm_reported:{parsed_object.get('error')}")
-                telemetry_log.info(json.dumps({**meta, "success": False, "error": "llm_reported", "detail": parsed_object.get('error')}))
+                reported = _classify_reported_error(parsed_object.get("error"))
+                final_errors.append(f"llm_reported:{reported}")
+                telemetry_log.info(json.dumps({**meta, "success": False, "error": "llm_reported", "detail": reported}))
+                _credit_content_answer(router, active_route)
                 continue
 
             required = ["asset", "side", "entry", "stop_loss", "targets"]
             if not all(k in parsed_object for k in required):
                 final_errors.append(f"missing_keys_family_{call_family}")
+                _credit_content_answer(router, active_route)
                 telemetry_log.info(json.dumps({**meta, "success": False, "error": "missing_keys", "missing": [k for k in required if k not in parsed_object]}))
                 continue
 
@@ -331,6 +410,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 sl_val = parse_decimal_token(str(parsed_object["stop_loss"]))
                 if entry_val is None or sl_val is None:
                     final_errors.append("entry_sl_parse_error")
+                    _credit_content_answer(router, active_route)
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "entry_sl_parse"}))
                     continue
                 parsed_object["entry"] = entry_val # Return Decimal
@@ -338,6 +418,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 
                 if not _financial_consistency_check(parsed_object):
                     final_errors.append("financial_consistency_failed")
+                    _credit_content_answer(router, active_route)
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "financial_check"}))
                     continue
 
@@ -351,8 +432,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 return parsed_object  # ✅ SUCCESS (Returns dict with Decimals)
 
             except Exception as e:
-                log.exception(f"Postprocess error: {e}")
-                final_errors.append(f"postprocess_exception:{e}")
+                log.error("Postprocess error (%s)", type(e).__name__)
+                final_errors.append(f"postprocess_exception:{type(e).__name__}")
                 continue
         
         else: # Primary call failed
@@ -366,7 +447,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 g_headers = _headers_for_call("google_direct", GOOGLE_API_KEY)
                 g_payload = _build_google_vision_payload(image_b64, mime)
                 
-                log_meta_fallback = {**log_meta_base, "attempt": "google_direct_fallback", "api_url": google_url}
+                log_meta_fallback = {**log_meta_base, "attempt": "google_direct_fallback", "api_url": _url_host_path(google_url)}
                 telemetry_log.info(json.dumps(log_meta_fallback))
                 
                 success2, resp_json2, status2, resp_text2 = await _post_with_retries(google_url, g_headers, g_payload)
@@ -406,8 +487,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                             return parsed2 # ✅ SUCCESS (on fallback)
                             
                     except Exception as e:
-                        log.exception(f"google_direct_fallback postprocess error: {e}")
-                        final_errors.append(f"google_direct_postprocess:{e}")
+                        log.error("google_direct_fallback postprocess error (%s)", type(e).__name__)
+                        final_errors.append(f"google_direct_postprocess:{type(e).__name__}")
                         continue
 
     # nothing succeeded
@@ -415,7 +496,10 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     if any(item.get("status") == 429 for item in attempted):
         return {"__error_code__": "provider_rate_limited"}
     if router is not None and attempted:
+        verdict = _content_verdict(attempted, final_errors)
+        if verdict:
+            return {"__error_code__": verdict}
         return {"__error_code__": "provider_unavailable"}
-    log.warning("Vision parse failed for image source=%s. Attempts=%s Errors=%s", safe_image_url.split("/file/")[0], len(attempted), final_errors)
+    log.warning("Vision parse failed for image source=%s. Attempts=%s Errors=%s", safe_image_url, len(attempted), final_errors)
     return None
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/image_parser.py ---

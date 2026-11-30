@@ -943,22 +943,24 @@ class HistoricalForwardingService:
                         failed += 1
             except Exception as exc:
                 import logging
-                logging.getLogger(__name__).exception(
-                    "G6 batch replay failed: receipt_id=%s signal_id=%s materialization_id=%s "
+                logging.getLogger(__name__).error(
+                    "G6 batch replay failed (%s): receipt_id=%s signal_id=%s materialization_id=%s "
                     "interval=%s replay_end=%s",
+                    type(exc).__name__,
                     receipt.id,
                     getattr(signal, "id", None),
                     getattr(materialization, "id", None),
                     interval,
                     end.isoformat(),
                 )
-                error_message = f"[{type(exc).__name__}] {str(exc)}; G5 evidence was preserved."
+                # Type only: raw provider/runtime exception text is not safe API output.
+                error_message = f"[{type(exc).__name__}] replay failed; G5 evidence was preserved."
                 item.update({
                     "status": "REPLAY_FAILED",
                     "replay_status": "FAILED",
                     "reason": error_message,
                     "error_type": type(exc).__name__,
-                    "error_message": str(exc),
+                    "error_message": "replay failed",
                     "interval": interval,
                     "replay_end": end.isoformat(),
                 })

@@ -24,6 +24,7 @@ from telegram.ext import (
 
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user, require_analyst_user
+from .handler_flow import consumes_update
 from capitalguard.infrastructure.db.repository import ChannelRepository
 
 log = logging.getLogger(__name__)
@@ -116,7 +117,7 @@ async def _bot_has_required_rights(context: ContextTypes.DEFAULT_TYPE, channel_i
         elif "bot was blocked" in error_msg:
             return False, "❌ البوت محظور في القناة"
         else:
-            return False, f"❌ خطأ غير متوقع: {e}"
+            return False, "❌ تعذّر التحقق من الصلاحيات الآن. حاول مرة أخرى لاحقًا."
 
 # --- Linking Flow ---
 @uow_transaction
@@ -206,10 +207,10 @@ async def received_channel_forward(update: Update, context: ContextTypes.DEFAULT
         return ConversationHandler.END
         
     except Exception as e:
-        log.error(f"Failed to link channel {chat_id}: {e}")
+        log.error("Failed to link channel %s: error_type=%s", chat_id, type(e).__name__)
         await msg.reply_html(
             f"❌ <b>فشل ربط القناة</b>\n\n"
-            f"حدث خطأ غير متوقع: {str(e)}\n"
+            "حدث خطأ غير متوقع. حاول مرة أخرى لاحقًا.\n"
             f"يرجى المحاولة مرة أخرى أو التواصل مع الدعم."
         )
         return AWAITING_CHANNEL_FORWARD
@@ -323,10 +324,10 @@ async def confirm_unlink_channel(update: Update, context: ContextTypes.DEFAULT_T
         return ConversationHandler.END
         
     except Exception as e:
-        log.error(f"Failed to unlink channel {channel_id}: {e}")
+        log.error("Failed to unlink channel %s: error_type=%s", channel_id, type(e).__name__)
         await query.edit_message_text(
             f"❌ <b>فشل فك الربط</b>\n\n"
-            f"حدث خطأ غير متوقع: {str(e)}"
+            "حدث خطأ غير متوقع. حاول مرة أخرى لاحقًا."
         )
         return ConversationHandler.END
 
@@ -359,7 +360,7 @@ def register_channel_linking_handler(app: Application):
         entry_points=[CommandHandler("link_channel", link_channel_entry)],
         states={
             AWAITING_CHANNEL_FORWARD: [
-                MessageHandler(filters.FORWARDED & filters.ChatType.PRIVATE, received_channel_forward)
+                MessageHandler(filters.FORWARDED & filters.ChatType.PRIVATE, consumes_update(received_channel_forward))
             ]
         },
         fallbacks=[CommandHandler("cancel", cancel_link_handler)],

@@ -5,6 +5,7 @@ Proves: upgrade base->head, full stepwise downgrade to base, re-upgrade, and tha
 survive a downgrade/upgrade of the newest revision.
 """
 import os
+import uuid
 from pathlib import Path
 
 import pytest
@@ -196,13 +197,15 @@ def test_f06_upgrade_without_extension_privilege_and_with_it(cfg):
             pytest.skip("needs superuser to create the unprivileged role")
         conn.execute(text("commit"))
     with eng.begin() as conn:
+        noext_pw = uuid.uuid4().hex  # dummy per-run password so the role can log in under scram/md5 as well as trust auth
         conn.execute(text("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='cg_test_noext') THEN CREATE ROLE cg_test_noext LOGIN; END IF; END $$"))
+        conn.execute(text(f"ALTER ROLE cg_test_noext LOGIN PASSWORD '{noext_pw}'"))
         conn.execute(text("GRANT ALL ON SCHEMA public TO cg_test_noext"))
         conn.execute(text("REVOKE CREATE ON DATABASE %s FROM PUBLIC, cg_test_noext" % DBNAME))
         conn.execute(text("DROP EXTENSION IF EXISTS pg_trgm"))
     from sqlalchemy.engine import make_url
 
-    os.environ["DATABASE_URL"] = make_url(URL.replace("psycopg2", "psycopg")).set(username="cg_test_noext").render_as_string(hide_password=False).replace("%2F", "/")
+    os.environ["DATABASE_URL"] = make_url(URL.replace("psycopg2", "psycopg")).set(username="cg_test_noext", password=noext_pw).render_as_string(hide_password=False).replace("%2F", "/")
     command.upgrade(c, "head")
     with eng.connect() as conn:
         assert conn.execute(text("select count(*) from pg_extension where extname='pg_trgm'")).scalar() == 0

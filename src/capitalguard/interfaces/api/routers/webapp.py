@@ -31,6 +31,7 @@ from capitalguard.application.services.historical_reputation_service import Hist
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
+from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct
@@ -40,6 +41,19 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/webapp", tags=["WebApp"])
+
+def _safe_validation_message(exc: BaseException) -> str:
+    """Only this service's own static validation texts reach the client.
+
+    A bare ValueError/KeyError/RuntimeError may carry upstream text and is not
+    an allowlist; it becomes a static message and a typed log.
+    """
+    if isinstance(exc, RecommendationValidationError):
+        return str(exc)
+    log.warning("Web validation error mapped to static (%s)", type(exc).__name__)
+    return "Invalid recommendation request"
+
+
 TRADER_RECOMMENDATION_SCHEMA_VERSION = "2026-08-21.2"
 ANALYST_ASSET_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")
 
@@ -352,8 +366,9 @@ def _serialize_historical_signal_read_model(signal: Any) -> dict[str, Any]:
 async def get_price(symbol: str, request: Request):
     price_svc = request.app.state.services.get("price_service")
     if not price_svc: return {"price": 0.0}
+    # Single-venue (Futures): no cross-venue fallback — a Spot price must
+    # never be served as a Futures price or vice versa.
     price = await price_svc.get_cached_price(symbol.upper(), "Futures", False)
-    if not price: price = await price_svc.get_cached_price(symbol.upper(), "Spot", False)
     return {"price": price or 0.0}
 
 @router.get("/channels")
@@ -368,7 +383,8 @@ async def get_analyst_channels(initData: str):
             channels = ChannelRepository(session).list_by_analyst(user.id, only_active=False)
             return {"ok": True, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        log.error("Analyst Channels Error (%s)", type(e).__name__)
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 
 @router.get("/recommendations/channels")
@@ -517,7 +533,7 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
     except HTTPException:
         raise
     except (KeyError, ValueError, RuntimeError) as exc:
-        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
+        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
     except Exception as _e:
         log.error("Analyst recommendation preview failed (%s)", type(_e).__name__)
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to preview recommendation"}}
@@ -561,7 +577,7 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
-        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
+        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
     except Exception as _e:
         log.error("Analyst recommendation confirmation failed (%s)", type(_e).__name__)
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to confirm recommendation"}}
@@ -571,7 +587,7 @@ def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
     """Convert either Web create payload into the one canonical command payload."""
     targets = parse_targets_list(payload.targets_raw.split())
     if not targets:
-        raise ValueError("At least one valid target is required")
+        raise RecommendationValidationError("At least one valid target is required")
     return {
         "asset": payload.asset,
         "side": payload.side,
@@ -634,7 +650,7 @@ async def create_trade_webapp(
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
-        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
+        return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
     except Exception as _e:
         log.error("Deprecated Web recommendation create adapter failed (%s)", type(_e).__name__)
         return {
@@ -691,7 +707,7 @@ async def get_user_portfolio(initData: str, request: Request):
             return {"ok": True, "portfolio": {"items": out_items}}
     except Exception as e:
         log.error("Portfolio Error (%s)", type(e).__name__)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 
 @router.get("/read-models/trader/{telegram_id}")
@@ -1359,7 +1375,7 @@ async def get_user_performance(initData: str, request: Request):
             return {"ok": "error" not in report, "report": report}
     except Exception as e:
         log.error("Performance Error (%s)", type(e).__name__)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 
 @router.get("/funnel")
@@ -1378,7 +1394,7 @@ async def get_user_funnel(initData: str, request: Request):
             return {"ok": "error" not in metrics, "metrics": metrics}
     except Exception as e:
         log.error("Funnel Error (%s)", type(e).__name__)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 
 @router.post("/action", status_code=410)
@@ -1559,7 +1575,7 @@ async def get_signal_details(rec_id: int, request: Request):
             for e in rec.events:
                  if "TP" in e.event_type and "HIT" in e.event_type:
                      try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                     except BaseException as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
+                     except ValueError as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
             
             for i, t in enumerate(rec.targets.values, 1):
                 t_price = _to_decimal(t.price.value)
@@ -1602,6 +1618,6 @@ async def get_signal_details(rec_id: int, request: Request):
 
     except Exception as e:
         log.error("Signal Detail Error (%s)", type(e).__name__)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/routers/webapp.py ---

@@ -20,7 +20,7 @@ from sqlalchemy import func, select, and_
 from sqlalchemy.orm import selectinload
 
 # Infrastructure & Domain Imports
-from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
 from capitalguard.infrastructure.db.models import (
     PublishedMessage, Recommendation, RecommendationEvent, User,
     RecommendationStatusEnum, UserTrade, 
@@ -37,7 +37,7 @@ from capitalguard.domain.entities import (
     RecommendationStatus as RecommendationStatusEntity,
     OrderType, ExitStrategy, UserType as UserTypeEntity
 )
-from capitalguard.domain.value_objects import Symbol, Side, Price, Targets
+from capitalguard.domain.value_objects import Symbol, Side, Price, Targets, close_percent_total_is_valid
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -116,7 +116,7 @@ class TradeService:
             db_session.refresh(orm_object)
             logger.debug(f"Committed {item_type} ID {item_id}")
         except Exception as commit_err:
-            logger.error(f"Commit failed {item_type} ID {item_id}: {commit_err}", exc_info=True)
+            logger.error("Commit failed %s ID %s (%s)", item_type, item_id, type(commit_err).__name__)
             db_session.rollback()
             raise
 
@@ -127,12 +127,12 @@ class TradeService:
                     logger.info(f"Scheduling alert index rebuild for Rec ID {item_id}...")
                     self.alert_service.schedule_rebuild_index()
                 except Exception as alert_err:
-                    logger.exception(f"Alert rebuild fail Rec ID {item_id}: {alert_err}")
+                    logger.error("Alert rebuild fail Rec ID %s (%s)", item_id, type(alert_err).__name__)
 
             updated_entity = self.repo._to_entity(rec_orm)
             if updated_entity:
                 try: await self.notify_card_update(updated_entity, db_session)
-                except Exception as notify_err: logger.exception(f"Notify fail Rec ID {item_id}: {notify_err}")
+                except Exception as notify_err: logger.error("Notify fail Rec ID %s (%s)", item_id, type(notify_err).__name__)
             else: logger.error(f"Failed conv ORM Rec {item_id} to entity")
         
         elif isinstance(orm_object, UserTrade):
@@ -141,7 +141,7 @@ class TradeService:
                     logger.info(f"Scheduling alert index rebuild for UserTrade ID {item_id}...")
                     self.alert_service.schedule_rebuild_index()
                 except Exception as alert_err:
-                    logger.exception(f"Alert rebuild fail UserTrade ID {item_id}: {alert_err}")
+                    logger.error("Alert rebuild fail UserTrade ID %s (%s)", item_id, type(alert_err).__name__)
 
     async def _call_notifier_maybe_async(self, fn, *args, **kwargs):
         if inspect.iscoroutinefunction(fn): return await fn(*args, **kwargs)
@@ -156,8 +156,8 @@ class TradeService:
             tasks = [ self._call_notifier_maybe_async( self.notifier.edit_recommendation_card_by_ids, channel_id=msg.telegram_channel_id, message_id=msg.telegram_message_id, rec=rec_entity) for msg in published_messages ]
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for res in results:
-                if isinstance(res, Exception): logger.error(f"Notify task fail Rec ID {rec_entity.id}: {res}", exc_info=False)
-        except Exception as e: logger.error(f"Error fetch/update pub messages Rec ID {rec_entity.id}: {e}", exc_info=True)
+                if isinstance(res, Exception): logger.error("Notify task fail Rec ID %s (%s)", rec_entity.id, type(res).__name__)
+        except Exception as e: logger.error("Error fetch/update pub messages Rec ID %s (%s)", rec_entity.id, type(e).__name__)
 
     def notify_reply(self, rec_id: int, text: str, db_session: Session):
         rec_orm = self.repo.get(db_session, rec_id)
@@ -167,7 +167,7 @@ class TradeService:
 
     async def _notify_user_trade_update(self, user_id: int, text: str):
         try:
-            with session_scope() as session:
+            with independent_read_session() as session:
                 user = UserRepository(session).find_by_id(user_id)
                 if not user:
                     logger.warning(f"Cannot notify UserTrade update, user DB ID {user_id} not found.")
@@ -180,7 +180,7 @@ class TradeService:
                 text=text
             )
         except Exception as e:
-            logger.error(f"Failed to send private notification to user {user_id}: {e}", exc_info=True)
+            logger.error("Failed to send private notification to user %s (%s)", user_id, type(e).__name__)
 
     # --- Validation (Proxied to CreationService usually, but kept here for internal use if needed) ---
     def _validate_recommendation_data(self, side: str, entry: Decimal, stop_loss: Decimal, targets: List[Dict[str, Any]]):
@@ -195,6 +195,7 @@ class TradeService:
             if not price.is_finite() or price <= 0: raise ValueError(f"Target {i+1} price invalid.")
             target_prices.append(price)
         if not target_prices: raise ValueError("No valid target prices found.")
+        if not close_percent_total_is_valid(targets): raise ValueError("Targets close percentages must total at most 100.")
         if side_upper == "LONG" and stop_loss >= entry: raise ValueError("LONG SL must be < Entry.")
         if side_upper == "SHORT" and stop_loss <= entry: raise ValueError("SHORT SL must be > Entry.")
         if side_upper == "LONG" and any(p <= entry for p in target_prices): raise ValueError("LONG targets must be > Entry.")
@@ -223,8 +224,8 @@ class TradeService:
         for i, channel_id in enumerate(channel_map.keys()):
             result = results[i]
             if isinstance(result, Exception):
-                logger.exception(f"Failed publish Rec {rec_entity.id} channel {channel_id}: {result}")
-                report["failed"].append({"channel_id": channel_id, "reason": str(result)})
+                logger.error(f"Failed publish Rec {rec_entity.id} channel {channel_id} ({type(result).__name__})")
+                report["failed"].append({"channel_id": channel_id, "reason": type(result).__name__})
             elif isinstance(result, tuple) and len(result) == 2:
                 session.add(PublishedMessage(recommendation_id=rec_entity.id, telegram_channel_id=result[0], telegram_message_id=result[1]))
                 report["success"].append({"channel_id": channel_id, "message_id": result[1]})
@@ -283,7 +284,7 @@ class TradeService:
                 )
 
         except Exception as e:
-            logger.error(f"[BG Task Rec {rec_id}]: CRITICAL FAILURE in background task: {e}", exc_info=True)
+            logger.error("[BG Task Rec %s]: CRITICAL FAILURE in background task (%s)", rec_id, type(e).__name__)
             try:
                  await self._notify_user_trade_update(
                     user_id=user_db_id,

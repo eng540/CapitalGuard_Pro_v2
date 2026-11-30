@@ -177,6 +177,24 @@ class Target:
             raise ValueError("Close percent must be between 0 and 100.")
 
 
+def close_percent_total_is_valid(targets) -> bool:
+    """True when the targets' close_percent values are finite, each within 0..100, and total at most 100.
+
+    Targets without close_percent count as 0 (the shorthand form). Used at creation/edit validation only, so
+    stored legacy rows are never rejected on read."""
+    total = 0.0
+    for t in targets or []:
+        raw = t.get("close_percent", 0.0) if isinstance(t, dict) else 0.0
+        try:
+            value = float(raw if raw is not None else 0.0)
+        except (TypeError, ValueError):
+            return False
+        if value != value or value in (float("inf"), float("-inf")) or not (0.0 <= value <= 100.0):
+            return False
+        total += value
+    return total <= 100.0 + 1e-9
+
+
 class Targets:
     """Represents a collection of ordered profit targets. Immutable."""
     def __init__(self, values: List[Dict[str, Any]]) -> None:

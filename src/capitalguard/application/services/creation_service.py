@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, text
 
 # Infrastructure & Domain Imports
-from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
 from capitalguard.infrastructure.db.models import (
     Recommendation, RecommendationEvent, UserTradeEvent,
     Channel,
@@ -33,6 +33,7 @@ from capitalguard.infrastructure.db.repository import (
     RecommendationRepository, ChannelRepository, UserRepository
 )
 from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.domain.value_objects import close_percent_total_is_valid
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
     UserType as UserTypeEntity
@@ -48,6 +49,15 @@ if TYPE_CHECKING:
     from .publication_outbox_service import PublicationOutboxService
 
 logger = logging.getLogger(__name__)
+
+class RecommendationValidationError(ValueError):
+    """Static, user-safe validation text raised only by this service's own checks.
+
+    Constructors pass static strings or bounded ints (target index). The Web
+    boundary passes only this class (and WebCommandError) through to callers.
+    """
+
+
 
 # --- Helper Functions ---
 
@@ -73,11 +83,11 @@ def _validate_market_and_side(market: Any, side: Any) -> Tuple[str, str]:
     normalized_market = str(market or "Futures").strip().upper()
     normalized_side = str(side or "").strip().upper()
     if normalized_market not in {"SPOT", "FUTURES"}:
-        raise ValueError("Market must be Spot or Futures.")
+        raise RecommendationValidationError("Market must be Spot or Futures.")
     if normalized_side not in {"LONG", "SHORT"}:
-        raise ValueError("Side must be Long or Short.")
+        raise RecommendationValidationError("Side must be Long or Short.")
     if normalized_market == "SPOT" and normalized_side != "LONG":
-        raise ValueError("Spot recommendations support Long only.")
+        raise RecommendationValidationError("Spot recommendations support Long only.")
     return ("Spot" if normalized_market == "SPOT" else "Futures", normalized_side)
 
 # --- Service Class ---
@@ -139,31 +149,33 @@ class CreationService:
         
         # 1. التحقق من وجود الأرقام وصحتها
         if not all(v is not None and isinstance(v, Decimal) and v.is_finite() and v > 0 for v in [entry, stop_loss]):
-            raise ValueError("Entry and SL must be positive finite Decimals.")
+            raise RecommendationValidationError("Entry and SL must be positive finite Decimals.")
         
         if not targets: 
-            raise ValueError("Targets must be a non-empty list.")
+            raise RecommendationValidationError("Targets must be a non-empty list.")
         
         target_prices = []
         for i, t in enumerate(targets):
             price = _to_decimal(t.get('price'))
             if price <= 0: 
-                raise ValueError(f"Target {i+1} price invalid (must be > 0).")
+                raise RecommendationValidationError(f"Target {i+1} price invalid (must be > 0).")
             target_prices.append(price)
+        if not close_percent_total_is_valid(targets):
+            raise RecommendationValidationError("Targets close percentages must total at most 100.")
 
         # 2. التحقق من المنطق المالي (Long vs Short)
         if side_upper == "LONG":
-            if stop_loss >= entry: raise ValueError("LONG SL must be < Entry.")
-            if any(p <= entry for p in target_prices): raise ValueError("LONG targets must be > Entry.")
+            if stop_loss >= entry: raise RecommendationValidationError("LONG SL must be < Entry.")
+            if any(p <= entry for p in target_prices): raise RecommendationValidationError("LONG targets must be > Entry.")
         elif side_upper == "SHORT":
-            if stop_loss <= entry: raise ValueError("SHORT SL must be > Entry.")
-            if any(p >= entry for p in target_prices): raise ValueError("SHORT targets must be < Entry.")
+            if stop_loss <= entry: raise RecommendationValidationError("SHORT SL must be > Entry.")
+            if any(p >= entry for p in target_prices): raise RecommendationValidationError("SHORT targets must be < Entry.")
         else:
-            raise ValueError("Side must be LONG or SHORT.")
+            raise RecommendationValidationError("Side must be LONG or SHORT.")
         
         risk = abs(entry - stop_loss)
         if risk.is_zero():
-            raise ValueError("Entry and SL cannot be equal.")
+            raise RecommendationValidationError("Entry and SL cannot be equal.")
 
     def validate_recommendation_data(self, side: str, entry: Decimal, stop_loss: Decimal, targets: List[Dict[str, Any]]) -> None:
         """Public Core validation contract for analyst preview and confirmation."""
@@ -233,7 +245,7 @@ class CreationService:
                     ))
                     report["success"].append({"channel_id": ch.telegram_channel_id})
                 else:
-                    report["failed"].append({"channel_id": ch.telegram_channel_id, "error": str(res)})
+                    report["failed"].append({"channel_id": ch.telegram_channel_id, "error": type(res).__name__})
 
             session.flush()
             return rec_entity, report
@@ -248,17 +260,17 @@ class CreationService:
     async def _notify_user_trade_update(self, user_id: int, text: str):
         """إشعار المحلل بحالة النشر."""
         try:
-            with session_scope() as session:
+            with independent_read_session() as session:
                 user = UserRepository(session).find_by_id(user_id)
                 if user: 
                     await self._call_notifier_maybe_async(self.notifier.send_private_text, chat_id=user.telegram_user_id, text=text)
-        except BaseException as _exc: _log_swallowed(logger, "creation_service:254", _exc, level=logging.WARNING)
+        except Exception as _exc: _log_swallowed(logger, "creation_service:254", _exc, level=logging.WARNING)
 
     async def preview_recommendation_async(self, user_id: str, db_session: Session, **kwargs) -> Dict[str, Any]:
         """Read-only Core preview contract for an analyst recommendation."""
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user or user.user_type != UserTypeEntity.ANALYST:
-            raise ValueError("Only analysts can preview recommendations.")
+            raise RecommendationValidationError("Only analysts can preview recommendations.")
 
         entry = _to_decimal(kwargs["entry"])
         stop_loss = _to_decimal(kwargs["stop_loss"])
@@ -273,7 +285,7 @@ class CreationService:
         effective_entry = entry
         live_price = None
         if order_type == OrderTypeEnum.MARKET:
-            live_price = await self.price_service.get_cached_price(asset, market, True)
+            live_price = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
             effective_entry = _to_decimal(live_price) if live_price else entry
             if effective_entry <= 0:
                 raise RuntimeError("Invalid live price and no manual entry provided.")
@@ -287,7 +299,7 @@ class CreationService:
             if not selected_channels or channel.telegram_channel_id in selected_channels
         ]
         if selected_channels and len(eligible_channels) != len(selected_channels):
-            raise ValueError("One or more selected channels are not active for this analyst.")
+            raise RecommendationValidationError("One or more selected channels are not active for this analyst.")
 
         return {
             "schema_version": 1,
@@ -311,7 +323,7 @@ class CreationService:
         """
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user or user.user_type != UserTypeEntity.ANALYST:
-            raise ValueError("Only analysts can create recommendations.")
+            raise RecommendationValidationError("Only analysts can create recommendations.")
         
         # تحضير البيانات
         entry = _to_decimal(kwargs['entry'])
@@ -327,12 +339,12 @@ class CreationService:
                 for channel in ChannelRepository(db_session).list_by_analyst(user.id, only_active=True)
             }
             if not target_channel_ids.issubset(active_channel_ids):
-                raise ValueError("One or more selected channels are not active for this analyst.")
+                raise RecommendationValidationError("One or more selected channels are not active for this analyst.")
         
         # منطق تحديد الحالة الأولية (Status Logic)
         if order_type == OrderTypeEnum.MARKET:
             # في حالة الماركت، نجلب السعر الحالي ونفعلها فوراً
-            live = await self.price_service.get_cached_price(asset, market, True)
+            live = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
             status, final_entry = RecommendationStatusEnum.ACTIVE, _to_decimal(live) if live else None
             if not final_entry or final_entry <= 0: 
                 # إذا فشل جلب السعر، نستخدم السعر المدخل يدوياً كاحتياط، أو نرفض
@@ -437,7 +449,7 @@ class CreationService:
                     logger.info(f"[BG Rec {rec_id}]: FORCE COMMITTED (is_shadow=False).")
                 
                 except Exception as e:
-                    logger.critical(f"[BG Rec {rec_id}]: FATAL DB ERROR during commit: {e}")
+                    logger.critical(f"[BG Rec {rec_id}]: FATAL DB ERROR during commit ({type(e).__name__})")
                     return # لا نرسل رسالة نجاح إذا فشل التثبيت
 
                 # 4. الفهرسة (Indexing) - بعد التأكد من التثبيت
@@ -456,7 +468,7 @@ class CreationService:
                                 trigger_data.get("market", "Futures"),
                             )
                     except Exception as e:
-                        logger.error(f"[BG Rec {rec_id}]: Indexing failed (Non-fatal): {e}")
+                        logger.error(f"[BG Rec {rec_id}]: Indexing failed (Non-fatal) ({type(e).__name__})")
 
                 # 5. إشعار المحلل (فقط إذا نجح التثبيت)
                 try:
@@ -465,10 +477,10 @@ class CreationService:
                     msg += "\n📤 تسليم القنوات تتم معالجته عبر Publication Outbox؛ حالة QUEUED ليست تأكيداً بالتسليم."
                     
                     await self._notify_user_trade_update(user_id=user_db_id, text=msg)
-                except BaseException as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)
+                except Exception as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)
 
         except Exception as e:
-            logger.error(f"[BG Rec {rec_id}]: UNHANDLED CRASH: {e}", exc_info=True)
+            logger.error(f"[BG Rec {rec_id}]: UNHANDLED CRASH ({type(e).__name__})")
 
     # --- Public API - Create Trade (Trader) ---
     async def create_trade_from_forwarding_async(
@@ -492,7 +504,14 @@ class CreationService:
             entry_dec = trade_data['entry']
             sl_dec = trade_data['stop_loss']
             targets_list_validated = trade_data['targets']
-            self._validate_recommendation_data(trade_data['side'], entry_dec, sl_dec, targets_list_validated)
+            try:
+                self._validate_recommendation_data(trade_data['side'], entry_dec, sl_dec, targets_list_validated)
+            except ValueError as validation_exc:
+                # User-facing contract: only our own static domain validation
+                # texts from _validate_recommendation_data pass through.
+                logger.warning(f"Validation fail forward trade user {user_id} ({type(validation_exc).__name__})")
+                db_session.rollback()
+                return {'success': False, 'error': str(validation_exc)}
             targets_for_db = [{'price': str(t['price']), 'close_percent': t.get('close_percent', 0.0)} for t in targets_list_validated]
 
             source_channel_id = int((channel_info or {}).get('id') or 0)
@@ -605,11 +624,13 @@ class CreationService:
             }
 
         except ValueError as e:
-            logger.warning(f"Validation fail forward trade user {user_id}: {e}")
+            # Deep ValueErrors (dedup/int/identity construction) are internal:
+            # static user text, typed log only.
+            logger.warning(f"Invalid data on forward trade user {user_id} ({type(e).__name__})")
             db_session.rollback()
-            return {'success': False, 'error': str(e)}
+            return {'success': False, 'error': 'Invalid data creating trade.'}
         except Exception as e:
-            logger.error(f"Error create trade forward user {user_id}: {e}", exc_info=True)
+            logger.error(f"Error create trade forward user {user_id} ({type(e).__name__})")
             db_session.rollback()
             return {'success': False, 'error': 'Internal error saving trade.'}
 
@@ -730,7 +751,7 @@ class CreationService:
             }
         
         except Exception as e:
-            logger.error(f"Error create trade from rec user {user_id}, rec {rec_id}: {e}", exc_info=True)
+            logger.error(f"Error create trade from rec user {user_id}, rec {rec_id} ({type(e).__name__})")
             db_session.rollback()
             return {'success': False, 'error': 'Internal error tracking signal.'}
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/application/services/creation_service.py ---

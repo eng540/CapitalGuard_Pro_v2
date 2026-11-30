@@ -1,6 +1,9 @@
 import logging, sys, os
 
 def setup_logging():
+    # httpx logs request URLs at INFO; Telegram API URLs carry the bot token in the path.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     logger = logging.getLogger("capitalguard")
     if logger.handlers:
         return logger

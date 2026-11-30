@@ -70,7 +70,7 @@ class ParsingManager:
                 self.parsed_data = None
                 
         except Exception as e:
-            log.error(f"Regex parser failed unexpectedly (maybe DB connection?): {e}", exc_info=True)
+            log.error("Regex parser failed unexpectedly (%s)", type(e).__name__)
             self.parsed_data = None
 
         # --- الخطوة 2: المسار الذكي (LLM) ---
@@ -99,7 +99,9 @@ class ParsingManager:
                     self.parser_path_used = "failed"
                     self.parsed_data = None
             except Exception as e:
-                log.error(f"LLM parser failed unexpectedly: {e}", exc_info=True)
+                # An unexpected exception is a service failure, not "no signal": give it a code (type-only log).
+                log.error("LLM parser failed unexpectedly (%s)", type(e).__name__)
+                self.error_code = "llm_unexpected"
                 self.parser_path_used = "failed"
                 self.parsed_data = None
 
@@ -159,7 +161,7 @@ class ParsingManager:
                 self.parser_path_used = "failed"
                 self.parsed_data = None
         except Exception as e:
-            log.error(f"Vision parser failed unexpectedly: {e}", exc_info=True)
+            log.error("Vision parser failed unexpectedly (%s)", type(e).__name__)
             self.parser_path_used = "failed"
             self.parsed_data = None
 

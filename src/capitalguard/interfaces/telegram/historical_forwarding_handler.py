@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import re
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -11,6 +14,8 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
+from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_image, route_text
+from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
@@ -42,6 +47,7 @@ from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.db.uow import session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin
 from capitalguard.interfaces.telegram.auth import require_active_user
+from capitalguard.interfaces.telegram.handler_flow import consumes_update
 from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary, build_single_result_card
 
 log = logging.getLogger(__name__)
@@ -113,15 +119,14 @@ def _forwarded_input(message, *, user_id: int, details: dict) -> ForwardedMessag
     )
 
 
-async def _materialize_historical_content(db_session, db_user, receipt: HistoricalForwardReceipt):
+async def _materialize_historical_content(db_session, db_user, receipt: HistoricalForwardReceipt, image_result=None):
     """Materialize staged text and, when present, image through existing contracts."""
     if receipt.validation_status != "STAGED":
         return None
     media = (receipt.metadata_json or {}).get("media") or {}
     file_id = media.get("file_id")
-    image_result = None
     try:
-        if file_id:
+        if file_id and image_result is None:
             image_result = await ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id))
         forwarding = HistoricalForwardingService()
         revision = forwarding.message_foundation_service.record_receipt(db_session, receipt=receipt)
@@ -155,8 +160,8 @@ async def _materialize_historical_content(db_session, db_user, receipt: Historic
         receipt.metadata_json = receipt_metadata
         db_session.flush()
         return projection
-    except Exception:
-        log.exception("Historical semantic materialization failed for receipt %s", receipt.id)
+    except Exception as exc:
+        log.error("Historical semantic materialization failed for receipt %s: error_type=%s", receipt.id, type(exc).__name__)
         metadata = dict(receipt.metadata_json or {})
         metadata["semantic_materialization"] = {
             "status": "FAILED",
@@ -165,6 +170,50 @@ async def _materialize_historical_content(db_session, db_user, receipt: Historic
         }
         receipt.metadata_json = metadata
         return None
+
+
+_SHADOW_TASKS: set = set()
+
+
+def _shadow_store_once(receipt_id, record):
+    with session_scope() as session:
+        return store_record(session, receipt_id, record, HistoricalForwardReceipt)
+
+
+async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
+    """SHADOW only: compute the AI-first reading and store it under metadata_json["ai_routing"]. Own session, never
+    raises, never touches staging, routing or the reply."""
+    try:
+        record = await run_shadow(local, raw_text, make_http_ai_call(ai_url, user_id))
+        if record is None:
+            return
+        # The handler's transaction may not have committed the receipt yet: retry only while it is not visible.
+        # Only MISSING retries; WRITTEN, EXISTS and ERROR stop. DB work runs off the event loop.
+        for delay in (0.0,) + tuple(STORE_RETRY_DELAYS):
+            if delay:
+                await asyncio.sleep(delay)
+            result = await asyncio.to_thread(_shadow_store_once, receipt_id, record)
+            if result != MISSING:
+                return
+        log.warning("Historical AI shadow abandoned: error_type=ReceiptNotVisible")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("Historical AI shadow task failed: error_type=%s", type(exc).__name__)
+
+
+def _spawn_shadow(receipt, raw_text, local, ai_url, user_id, live_decision=None):
+    try:
+        if not (shadow_enabled() and ai_url and raw_text and local is not None and getattr(receipt, "id", None)):
+            return
+        # The live call just hit a provider limit or failure: do not add load right behind it.
+        if live_hit_provider_limit(live_decision):
+            return
+        task = asyncio.get_running_loop().create_task(_shadow_ai_routing(receipt.id, raw_text, local, ai_url, user_id))
+        _SHADOW_TASKS.add(task)
+        task.add_done_callback(_SHADOW_TASKS.discard)
+    except Exception as exc:
+        log.warning("Historical AI shadow spawn failed: error_type=%s", type(exc).__name__)
 
 
 def _auto_job_name(chat_id: int, batch_id: int) -> str:
@@ -485,8 +534,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             edited = False
         if not edited:
             await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
-    except Exception:
-        log.exception("Automatic historical batch finalization failed for batch %s", batch_id)
+    except Exception as exc:
+        log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
         error_text = "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."
         progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
         if progress_message_id:
@@ -507,6 +556,32 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop(AUTO_PROGRESS_MESSAGE_KEY, None)
 
 
+async def _reject_unstaged(message, outcome: str) -> None:
+    if outcome == PROVIDER_FAILURE:
+        await message.reply_text("⚠️ تعذّر تحليل الرسالة الآن (خدمة التحليل غير متاحة). لم يُحفظ شيء. حاول لاحقًا.")
+    else:
+        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.")
+
+
+_CONTROLLED_ERRORS = (HistoricalSignalValidationError, HistoricalOwnerReviewError, HistoricalEvidenceIngestionError)
+_SAFE_MESSAGE = re.compile(r"[A-Za-z0-9_ .,'()-]{1,100}")
+_REJECTED_FALLBACK = "تعذّر تنفيذ الطلب. تحقق من المدخلات وحاول مرة أخرى."
+
+
+def _safe_rejection_text(exc: BaseException) -> str:
+    """User-facing text for a rejected historical command.
+
+    Only the exact controlled domain error types may show their own message, and only when it is a short plain
+    sentence (no URL, colon, slash, at-sign or newline, which excludes tokens, DSNs and driver text). A bare
+    ValueError (parse or driver errors) and every other message get the fixed fallback.
+    """
+    if type(exc) in _CONTROLLED_ERRORS:
+        message = str(exc)
+        if _SAFE_MESSAGE.fullmatch(message):
+            return message
+    return _REJECTED_FALLBACK
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -522,6 +597,30 @@ async def direct_historical_forward_handler(
         return
 
     details = _origin_details(message)
+    forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
+    decision = None
+    local = None
+    ai_url = None
+    if forwarded_input.raw_text:
+        # Routing contract (historical_ai_routing): local parser first, AI service only when local is not PARSED.
+        # Non-signal and provider failure are separate outcomes and are rejected BEFORE anything is staged.
+        ai_url = os.getenv("AI_SERVICE_URL")
+        local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
+        decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
+        log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
+        if not decision.stage and not (forwarded_input.metadata or {}).get("media"):
+            await _reject_unstaged(message, decision.outcome)
+            return
+    image_result = None
+    file_id = ((forwarded_input.metadata or {}).get("media") or {}).get("file_id")
+    if file_id and (decision is None or not decision.stage):
+        # Photo whose text (if any) did not carry the signal: classify the image BEFORE staging.
+        image_decision = await route_image(lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)))
+        log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
+        if not image_decision.stage:
+            await _reject_unstaged(message, image_decision.outcome)
+            return
+        image_result = image_decision.image_result
     service = FrictionlessIngestionService()
     source = service.discover_source(
         db_session,
@@ -536,26 +635,24 @@ async def direct_historical_forward_handler(
         requested_by_user_id=db_user.id,
         existing_batch_id=context.user_data.get(AUTO_BATCH_KEY),
     )
-    forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
     parsed_payload = None
     current_price = None
     market_data_available = False
     market_snapshot_time = None
-    if forwarded_input.raw_text:
-        parser = HistoricalParserService(ParsingService(ParsingRepository))
-        parsed = parser.parse(forwarded_input.raw_text)
-        parsed_payload = parsed.data or {}
+    if decision is not None:
+        parsed_payload = decision.data or {}
         source_time = forwarded_input.source_message_timestamp
         age_seconds = (
             max(0, int((datetime.now(timezone.utc) - source_time).total_seconds()))
             if source_time
             else None
         )
-        if parsed.parse_status == "PARSED" and parsed_payload.get("asset") and age_seconds is not None and age_seconds <= 180:
+        if decision.parse_status == "PARSED" and parsed_payload.get("asset") and age_seconds is not None and age_seconds <= 180:
             current_price = await PriceService().get_cached_price(
                 str(parsed_payload["asset"]),
                 "Futures",
                 force_refresh=True,
+                allow_coingecko=False,  # persisted market snapshot must be venue-exact
             )
             market_data_available = current_price is not None
             market_snapshot_time = datetime.now(timezone.utc)
@@ -568,7 +665,9 @@ async def direct_historical_forward_handler(
         market_data_available=market_data_available,
         market_snapshot_time=market_snapshot_time,
     )
-    await _materialize_historical_content(db_session, db_user, receipt)
+    await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
+    # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
+    _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
     context.user_data[AUTO_BATCH_KEY] = batch.id
 
     if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):
@@ -613,7 +712,7 @@ async def historical_preview_decision_callback(update: Update, context: ContextT
         await query.message.reply_text(f"{messages[action]}\nbatch_id={batch.id}\nstatus={batch.status}")
     except (ValueError, HistoricalSignalValidationError) as exc:
         await query.answer("تعذر تطبيق القرار", show_alert=True)
-        await query.message.reply_text(f"⚠️ Historical decision rejected: {exc}")
+        await query.message.reply_text(f"⚠️ Historical decision rejected: {_safe_rejection_text(exc)}")
 
 
 def _allowed(db_user, chat_id: int) -> bool:
@@ -956,7 +1055,7 @@ async def historical_forward_review_cmd(update: Update, context: ContextTypes.DE
             "Evidence ingestion remains a separate controlled step."
         )
     except (ValueError, HistoricalOwnerReviewError) as exc:
-        await update.message.reply_text(f"⚠️ Historical review rejected: {exc}")
+        await update.message.reply_text(f"⚠️ Historical review rejected: {_safe_rejection_text(exc)}")
 
 
 @uow_transaction
@@ -986,7 +1085,7 @@ async def historical_forward_ingest_cmd(update: Update, context: ContextTypes.DE
             "No live recommendation or trader position was created."
         )
     except (ValueError, HistoricalEvidenceIngestionError) as exc:
-        await update.message.reply_text(f"⚠️ Evidence ingestion rejected: {exc}")
+        await update.message.reply_text(f"⚠️ Evidence ingestion rejected: {_safe_rejection_text(exc)}")
 
 
 async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1025,7 +1124,7 @@ def register_historical_forwarding_handlers(application: Application):
     application.add_handler(
         MessageHandler(
             filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE,
-            direct_historical_forward_handler,
+            consumes_update(direct_historical_forward_handler),
         ),
         group=0,
     )

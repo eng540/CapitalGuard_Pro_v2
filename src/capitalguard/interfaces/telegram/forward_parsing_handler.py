@@ -42,6 +42,11 @@ from capitalguard.infrastructure.db.models import ParsingAttempt
 from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
+
+def _h(value) -> str:
+    """Escape a value for Telegram HTML parse mode."""
+    return html.escape(str(value), quote=True)
+
 log = logging.getLogger(__name__)
 loge = logging.getLogger("capitalguard.errors")
 
@@ -60,6 +65,35 @@ FORWARD_AUDIT_DATA_KEY = "forward_audit_data"
 
 # ✅ الثابت البديل لـ MANAGEMENT_TIMEOUT
 PARSING_CONVERSATION_TIMEOUT = 1800  # 30 دقيقة
+
+# Forward review/edit shows validation text to the user. Only these hand-written constants (and the fixed-shape
+# target messages) are shown; any other exception text (driver, parser, upstream) is replaced by a fixed line.
+_SAFE_FORWARD_VALIDATION = frozenset({
+    "Asset symbol cannot be empty.",
+    "Side must be LONG or SHORT.",
+    "Invalid price format (must be > 0).",
+    "Invalid targets format or no valid targets found.",
+    "Entry and SL must be positive finite Decimals.",
+    "Targets must be a non-empty list.",
+    "No valid target prices found.",
+    "Targets close percentages must total at most 100.",
+    "LONG SL must be < Entry.",
+    "SHORT SL must be > Entry.",
+    "LONG targets must be > Entry.",
+    "SHORT targets must be < Entry.",
+})
+_SAFE_FORWARD_PATTERN = re.compile(r"Target \d{1,3} (?:invalid format|price invalid)\.")
+_GENERIC_FORWARD_ERROR = "The value could not be validated. Please check it and try again."
+
+
+def _forward_error_text(exc: BaseException) -> str:
+    """Static text for a failed forward validation. Never echoes arbitrary exception text."""
+    if type(exc) is ValueError:
+        msg = str(exc)
+        if msg in _SAFE_FORWARD_VALIDATION or _SAFE_FORWARD_PATTERN.fullmatch(msg):
+            return msg
+    return _GENERIC_FORWARD_ERROR
+
 
 AI_SERVICE_URL = os.getenv("AI_SERVICE_URL")
 
@@ -120,7 +154,7 @@ async def smart_safe_edit(
         except BadRequest as e:
             if "message is not modified" in str(e).lower(): return True
             if "can't parse entities" in str(e).lower() or "unsupported start tag" in str(e).lower():
-                log.warning(f"HTML/Markdown parse failed for msg {chat_id}:{message_id}. Retrying with parse_mode=None. Error: {e}")
+                log.warning(f"HTML/Markdown parse failed for msg {chat_id}:{message_id}. Retrying with parse_mode=None ({type(e).__name__}).")
                 try:
                     clean_text = re.sub(r'<[^>]+>', '', text or "")
                     await bot.edit_message_text(
@@ -129,21 +163,21 @@ async def smart_safe_edit(
                     )
                     return True
                 except Exception as e_retry:
-                    loge.error(f"Failed to edit message {chat_id}:{message_id} even after retry: {e_retry}", exc_info=True)
+                    loge.error(f"Failed to edit message {chat_id}:{message_id} even after retry ({type(e_retry).__name__}).")
                     return False
-            loge.warning(f"Handled BadRequest in smart_safe_edit: {e}")
+            loge.warning(f"Handled BadRequest in smart_safe_edit ({type(e).__name__}).")
             return False
         except TelegramError as e:
             if attempt < max_attempts - 1:
                 await asyncio.sleep(backoff_seconds[attempt])
                 continue
-            loge.error(f"TelegramError in smart_safe_edit {chat_id}:{message_id}: {e}")
+            loge.error(f"TelegramError in smart_safe_edit {chat_id}:{message_id} ({type(e).__name__}).")
             return False
         except Exception as e_other:
             if attempt < max_attempts - 1:
                 await asyncio.sleep(backoff_seconds[attempt])
                 continue
-            loge.exception(f"Unexpected error in smart_safe_edit {chat_id}:{message_id}: {e_other}")
+            loge.error(f"Unexpected error in smart_safe_edit {chat_id}:{message_id} ({type(e_other).__name__}).")
             return False
     return False
 
@@ -179,7 +213,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         if origin_chat:
             channel_info = {"id": getattr(origin_chat, "id", None), "title": getattr(origin_chat, "title", "Unknown Channel")}
     if not original_published_at:
-        await message.reply_text("❌ **Error:** Please **forward** the original message, not a copy-paste.")
+        await message.reply_html("❌ <b>Error:</b> Please <b>forward</b> the original message, not a copy-paste.")
         clean_parsing_conversation_state(context)
         return ConversationHandler.END
 
@@ -209,7 +243,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
     start_time = time.monotonic()
 
     try:
-        log.debug(f"Calling AI Service at {AI_SERVICE_URL} for user {user_db_id} (Attempt {attempt_id})")
+        log.debug(f"Calling AI Service for user {user_db_id} (Attempt {attempt_id})")
         async with httpx.AsyncClient() as client:
             response = await client.post(
                 AI_SERVICE_URL, 
@@ -221,7 +255,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         latency_ms = json_data.get("latency_ms", int((time.monotonic() - start_time) * 1000))
         
         if response.status_code >= 400:
-            log.error(f"AI Service returned HTTP {response.status_code}: {response.text[:200]}")
+            log.error(f"AI Service returned HTTP {response.status_code}.")
             final_error_message = f"Error {response.status_code}: Analysis service failed."
         else:
             parser_path_used = json_data.get("parser_path_used", "ai_service")
@@ -249,24 +283,24 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
                     )
                     
                 except (ValueError, TypeError) as e:
-                    log.warning(f"AI Service returned invalid data for attempt {attempt_id}: {e}")
-                    final_error_message = f"Analysis Failed: {e}"
+                    log.warning(f"AI Service returned invalid data for attempt {attempt_id} ({type(e).__name__}).")
+                    final_error_message = "Analysis failed: the service returned unusable data."
                     hydrated_data = None
                 except Exception as e:
-                    log.error(f"Failed to re-hydrate JSON from AI service: {e}")
+                    log.error(f"Failed to re-hydrate JSON from AI service ({type(e).__name__}).")
                     final_error_message = "Failed to process valid response from AI."
                     hydrated_data = None
             else:
-                final_error_message = json_data.get("error", "Unknown analysis error.")
+                final_error_message = "Analysis failed: the service reported an error."  # provider text is never shown, logged or stored
 
     except httpx.RequestError as e:
         latency_ms = int((time.monotonic() - start_time) * 1000)
-        log.error(f"HTTP request to AI Service failed: {e}")
+        log.error(f"HTTP request to AI Service failed ({type(e).__name__}).")
         final_error_message = "Analysis service is unreachable. Please try again later."
     except Exception as e:
         latency_ms = int((time.monotonic() - start_time) * 1000)
-        log.error(f"Critical error during AI service call: {e}", exc_info=True)
-        final_error_message = f"An unexpected error occurred: {e}"
+        log.error(f"Critical error during AI service call ({type(e).__name__}).")
+        final_error_message = "An unexpected error occurred. Please try again."
 
     # --- Graceful Degradation ---
     channel_name = channel_info.get("title") if channel_info else "Unknown Channel"
@@ -287,9 +321,9 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         keyboard = build_editable_review_card(hydrated_data, channel_name=channel_name)
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"📊 **Review Parsed Data**\n*Source:* `{channel_name}`\n\nPlease verify the data and choose an action:",
+            text=f"📊 <b>Review Parsed Data</b>\n<b>Source:</b> <code>{_h(channel_name)}</code>\n\nPlease verify the data and choose an action:",
             reply_markup=keyboard,
-            parse_mode=ParseMode.MARKDOWN_V2
+            parse_mode=ParseMode.HTML
         )
     else:
         # --- مسار الفشل (الانحدار التدريجي) ---
@@ -310,11 +344,11 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         context.user_data[CURRENT_EDIT_DATA_KEY] = blank_draft.copy()
         
         keyboard = build_editable_review_card(blank_draft, channel_name=channel_name)
-        escaped_error = html.escape(final_error_message)
+        escaped_error = _h(final_error_message)
         
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"❌ **Analysis Failed:** `{escaped_error}`\n\n👇 **Please enter the data manually:**",
+            text=f"❌ <b>Analysis Failed:</b> <code>{escaped_error}</code>\n\n👇 <b>Please enter the data manually:</b>",
             reply_markup=keyboard,
             parse_mode=ParseMode.HTML
         )
@@ -350,7 +384,7 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
         if origin_chat:
             channel_info = {"id": getattr(origin_chat, "id", None), "title": getattr(origin_chat, "title", "Unknown Channel")}
     if not original_published_at:
-        await message.reply_html("❌ **Error:** Please **forward** the original message, not a copy-paste.")
+        await message.reply_html("❌ <b>Error:</b> Please <b>forward</b> the original message, not a copy-paste.")
         clean_parsing_conversation_state(context)
         return ConversationHandler.END
         
@@ -415,20 +449,20 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
                 )
                 
             except (ValueError, TypeError) as e:
-                log.warning(f"AI Service (Image) returned invalid data for attempt {attempt_id}: {e}")
-                final_error_message = f"Analysis Failed: {e}"
+                log.warning(f"AI Service (Image) returned invalid data for attempt {attempt_id} ({type(e).__name__}).")
+                final_error_message = "Analysis failed: the service returned unusable data."
                 hydrated_data = None
             except Exception as e:
-                log.error(f"Failed to re-hydrate JSON from AI service (Image): {e}")
+                log.error(f"Failed to re-hydrate JSON from AI service (Image) ({type(e).__name__}).")
                 final_error_message = "Failed to process valid response from AI."
                 hydrated_data = None
         else:
-            final_error_message = parsing_result_json.get("error", "Unknown image analysis error.")
+            final_error_message = "Image analysis failed: the service reported an error."  # provider text is never shown, logged or stored
 
     except Exception as e:
         latency_ms = int((time.monotonic() - start_time) * 1000)
-        log.error(f"Critical error during image parsing: {e}", exc_info=True)
-        final_error_message = f"An unexpected error occurred: {e}"
+        log.error(f"Critical error during image parsing ({type(e).__name__}).")
+        final_error_message = "An unexpected error occurred. Please try again."
 
     # --- Graceful Degradation ---
     channel_name = channel_info.get("title") if channel_info else "Unknown Channel"
@@ -449,9 +483,9 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
         keyboard = build_editable_review_card(hydrated_data, channel_name=channel_name)
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"📊 **Review Parsed Image Data**\n*Source:* `{channel_name}`\n\nPlease verify the data and choose an action:",
+            text=f"📊 <b>Review Parsed Image Data</b>\n<b>Source:</b> <code>{_h(channel_name)}</code>\n\nPlease verify the data and choose an action:",
             reply_markup=keyboard,
-            parse_mode=ParseMode.MARKDOWN_V2
+            parse_mode=ParseMode.HTML
         )
     else:
         # --- مسار الفشل (الانحدار التدريجي) ---
@@ -471,11 +505,11 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
         context.user_data[CURRENT_EDIT_DATA_KEY] = blank_draft.copy()
         
         keyboard = build_editable_review_card(blank_draft, channel_name=channel_name)
-        escaped_error = html.escape(final_error_message)
+        escaped_error = _h(final_error_message)
         
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"❌ **Image Analysis Failed:** `{escaped_error}`\n\n👇 **Please enter the data manually:**",
+            text=f"❌ <b>Image Analysis Failed:</b> <code>{escaped_error}</code>\n\n👇 <b>Please enter the data manually:</b>",
             reply_markup=keyboard,
             parse_mode=ParseMode.HTML
         )
@@ -523,7 +557,7 @@ async def _record_correction_local(
         db_session.commit()
         log.info(f"Recorded correction locally for attempt {attempt_id}")
     except Exception as e:
-        log.error(f"Failed to record correction locally: {e}", exc_info=True)
+        log.error(f"Failed to record correction locally ({type(e).__name__}).")
         db_session.rollback()
 
 # --- Review Callback Handler ---
@@ -570,7 +604,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 else:
                     raise ValueError("Attempt not found or has no result data.")
             except Exception as e_recover:
-                log.error(f"Failed to recover session from DB for attempt {attempt_id}: {e_recover}")
+                log.error(f"Failed to recover session from DB for attempt {attempt_id} ({type(e_recover).__name__}).")
                 await smart_safe_edit(context.bot, query.message.chat.id, query.message.message_id,
                                       text="❌ Session expired or data lost. Please forward again.", reply_markup=None)
                 clean_parsing_conversation_state(context)
@@ -602,7 +636,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 targets=current_data['targets']
             )
         except ValueError as e:
-            error_text = f"❌ **Error saving trade:** {html.escape(str(e))}"
+            error_text = f"❌ <b>Error saving trade:</b> {_h(_forward_error_text(e))}"
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id,
                                text=error_text, reply_markup=None, parse_mode=ParseMode.HTML)
             return AWAIT_REVIEW
@@ -620,7 +654,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 channel_info=audit_data.get("channel_info") if audit_data else None
             )
         except Exception as e:
-            log.error(f"Error calling create_trade_from_forwarding_async: {e}", exc_info=True)
+            log.error(f"Error calling create_trade_from_forwarding_async ({type(e).__name__}).")
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id,
                                   text="❌ Error saving trade. Please try again later.", reply_markup=None)
             clean_parsing_conversation_state(context)
@@ -631,7 +665,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await _record_correction_local(db_session, attempt_id, current_data, original_data)
         
         if result.get('success'):
-            success_msg = f"✅ **Trade #{result['trade_id']}** for **{result['asset']}** {action_verb} successfully!"
+            success_msg = f"✅ <b>Trade #{_h(result['trade_id'])}</b> for <b>{_h(result['asset'])}</b> {_h(action_verb)} successfully!"
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id, text=success_msg, reply_markup=None)
             
             template_used_initially = False
@@ -641,7 +675,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                     if attempt:
                         template_used_initially = bool(attempt.used_template_id)
                 except Exception as e:
-                    log.error(f"Error checking template usage for suggestion on attempt {attempt_id}: {e}")
+                    log.error(f"Error checking template usage for suggestion on attempt {attempt_id} ({type(e).__name__}).")
 
             if was_corrected and not template_used_initially:
                 try:
@@ -655,13 +689,13 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                         text="You corrected the parsed data.\nSave this message format as a personal template?",
                         reply_markup=confirm_kb
                     )
-                except Exception:
-                    log.exception("Failed to send template suggestion prompt")
+                except Exception as _e_tpl:
+                    log.error("Failed to send template suggestion prompt (%s)", type(_e_tpl).__name__)
             
             clean_parsing_conversation_state(context)
             return ConversationHandler.END
         else:
-            error_text = f"❌ **Error saving trade:** {html.escape(result.get('error', 'Unknown'))}"
+            error_text = f"❌ <b>Error saving trade:</b> {_h(result.get('error', 'Unknown'))}"
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id, text=error_text, reply_markup=None, parse_mode=ParseMode.HTML)
             clean_parsing_conversation_state(context)
             return ConversationHandler.END
@@ -677,7 +711,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             "stop_loss": "🛑 Send the correct Stop Loss price:",
             "targets": "🎯 Send the correct Targets (e.g., 61k 62k@50):",
         }
-        prompt_text = prompts.get(field_to_edit, f"Send the new value for '{field_to_edit}':")
+        prompt_text = prompts.get(field_to_edit, f"Send the new value for '{_h(field_to_edit)}':")
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
@@ -685,7 +719,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         input_keyboard = InlineKeyboardMarkup([[cancel_edit_button]])
         await smart_safe_edit(
             context.bot, query.message.chat.id, original_message_id,
-            text=f"📝 **Editing Field: {field_to_edit.replace('_',' ').title()}**\n\n{prompt_text}",
+            text=f"📝 <b>Editing Field: {_h(field_to_edit.replace('_',' ').title())}</b>\n\n{prompt_text}",
             reply_markup=input_keyboard
         )
         return AWAIT_CORRECTION_VALUE
@@ -697,6 +731,15 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     log.warning(f"Unhandled callback action in review state: {action} from data: {query.data}")
     return AWAIT_REVIEW
+
+# Static labels only: field_to_edit comes from callback data and is never echoed.
+_EDIT_FIELD_LABELS = {
+    "asset": "Asset",
+    "side": "Side",
+    "entry": "Entry",
+    "stop_loss": "Stop Loss",
+    "targets": "Targets",
+}
 
 # --- Correction Value Handler ---
 @uow_transaction
@@ -754,19 +797,19 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             keyboard = build_editable_review_card(current_data, channel_name=channel_name)
             await smart_safe_edit(
                 context.bot, update.effective_chat.id, original_message_id,
-                text=f"✅ Value updated.\nPlease review again:\n*Source:* `{channel_name}`",
+                text=f"✅ Value updated.\nPlease review again:\n<b>Source:</b> <code>{_h(channel_name)}</code>",
                 reply_markup=keyboard,
-                parse_mode=ParseMode.MARKDOWN_V2
+                parse_mode=ParseMode.HTML
             )
             return AWAIT_REVIEW
         else:
-            raise ValueError(f"Internal validation failed for field '{field_to_edit}'.")
+            raise ValueError("Internal validation failed for the edited field.")
     except ValueError as e:
         cancel_edit_button = InlineKeyboardButton(
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
         )
-        error_text = f"⚠️ **Invalid Input:** {html.escape(str(e))}\nPlease try again for **{field_to_edit.replace('_',' ').title()}** or cancel:"
+        error_text = f"⚠️ <b>Invalid Input:</b> {_h(_forward_error_text(e))}\nPlease try again for <b>{_h(_EDIT_FIELD_LABELS.get(field_to_edit, 'this field'))}</b> or cancel:"
         await smart_safe_edit(
             context.bot, update.effective_chat.id, original_message_id,
             text=error_text,
@@ -821,8 +864,8 @@ async def save_template_confirm_handler(update: Update, context: ContextTypes.DE
             db_session.commit()
             await query.message.reply_text(f"✅ Template suggestion (ID: {new_template.id}) submitted for review.")
         except Exception as e:
-            log.error(f"Error saving template suggestion from attempt {attempt_id}: {e}", exc_info=True)
-            await query.message.reply_text(f"❌ Error submitting template suggestion: {e}")
+            log.error(f"Error saving template suggestion from attempt {attempt_id} ({type(e).__name__}).")
+            await query.message.reply_text("❌ Error submitting template suggestion. Please try again.")
             db_session.rollback()
     else:
         await query.message.reply_text("ℹ️ Template suggestion discarded.")

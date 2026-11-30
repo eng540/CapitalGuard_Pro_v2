@@ -7,7 +7,9 @@
 #    4. COMPLETE: All management conversations restored
 #    5. STABILITY: Proper timeout handling and session management
 
+import html
 import logging
+import re
 import uuid
 import time
 import asyncio
@@ -27,6 +29,9 @@ from capitalguard.infrastructure.db.uow import uow_transaction
 
 # --- Helpers & UI ---
 from .helpers import get_service, _get_attr, _format_price
+from . import management_handlers as _mh
+from capitalguard.application.services.creation_service import RecommendationValidationError
+from capitalguard.domain.protection_policy import ProtectionPolicyError
 from .ui_texts import build_review_text_with_price
 from .keyboards import (
     main_creation_keyboard, asset_choice_keyboard, side_market_keyboard,
@@ -47,6 +52,78 @@ from capitalguard.infrastructure.db.repository import ChannelRepository
 from capitalguard.domain.entities import UserTradeStatus
 from capitalguard.infrastructure.db.models import UserType as UserTypeEntity
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
+
+def _h(value) -> str:
+    """Escape a value for Telegram HTML parse mode."""
+    return html.escape(str(value), quote=True)
+
+_SAFE_USER_ERRORS = frozenset({
+    "Percentage must be between 0 and 100.",
+    "Recommendation not found.",
+    "Invalid price format. Send a number or 'market'.",
+    "Invalid price format. Send a valid number.",
+    "Invalid price format.",
+    "Invalid targets format.",
+    "Trade not found or access denied.",
+    "Validation passed but no value was stored.",
+    "Position not found or closed.",
+    "Could not parse position entity.",
+})
+_SAFE_USER_ERROR_PATTERNS = (
+    re.compile(r"Could not fetch market price for [A-Za-z0-9_.\-]{1,30}\."),
+)
+_GENERIC_USER_ERROR = "The operation failed. Please try again."
+
+_SAFE_PRICES_ERRORS = frozenset({
+    "تنسيق السوق: وقف الخسارة ثم الأهداف...",
+    "تعذر جلب سعر السوق الحالي.",
+    "تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...",
+    "لم يتم تحليل أي أهداف صالحة.",
+    "Entry and SL must be positive finite Decimals.",
+    "Targets must be a non-empty list.",
+    "LONG SL must be < Entry.",
+    "LONG targets must be > Entry.",
+    "SHORT SL must be > Entry.",
+    "SHORT targets must be < Entry.",
+    "Side must be LONG or SHORT.",
+    "Entry and SL cannot be equal.",
+    "Targets close percentages must total at most 100.",
+})
+_SAFE_PRICES_PATTERN = re.compile(r"Target \d{1,3} price invalid \(must be > 0\)\.")
+_GENERIC_PRICES_ERROR = "مدخلات الأسعار غير صالحة."
+
+
+def _safe_prices_error(exc) -> str:
+    """Static allowlist for the plain-text prices reply (exact ValueError or its validation subclass)."""
+    if type(exc) in (ValueError, RecommendationValidationError) \
+            and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        msg = exc.args[0]
+        if msg in _SAFE_PRICES_ERRORS or _SAFE_PRICES_PATTERN.fullmatch(msg):
+            return msg
+    return _GENERIC_PRICES_ERROR
+
+
+def _safe_user_error(exc) -> str:
+    """User-visible text for an exception: static allowlist only, else a fixed line.
+
+    Exact type ValueError or ProtectionPolicyError, a single str argument, and either a message in
+    this module's static set, the lifecycle's static set (shared with management_handlers), or an
+    anchored fullmatch pattern. Wrapped validator errors map to a fixed line without the inner text.
+    Escaping is applied by the caller; class or ValueError alone is not an allowlist.
+    """
+    if type(exc) not in (ValueError, ProtectionPolicyError) or len(exc.args) != 1 or not isinstance(exc.args[0], str):
+        return _GENERIC_USER_ERROR
+    msg = exc.args[0]
+    if msg in _SAFE_USER_ERRORS or msg in _mh._SAFE_VALIDATION_MESSAGES:
+        return msg
+    if any(p.fullmatch(msg) for p in _SAFE_USER_ERROR_PATTERNS + _mh._SAFE_VALIDATION_PATTERNS):
+        return msg
+    for prefix, fixed in _mh._WRAPPED_VALIDATION_PREFIXES:
+        if msg.startswith(prefix):
+            return fixed.removeprefix("❌ Error: ")
+    return _GENERIC_USER_ERROR
+
 
 log = logging.getLogger(__name__)
 loge = logging.getLogger("capitalguard.errors")
@@ -100,6 +177,15 @@ def clean_creation_state(context: ContextTypes.DEFAULT_TYPE):
     for key in [DRAFT_KEY, CHANNEL_PICKER_KEY, LAST_ACTIVITY_KEY_CREATION,
                 CREATION_MENU_CHAT_ID_KEY, CREATION_MENU_MESSAGE_ID_KEY]:
         context.user_data.pop(key, None)
+
+LAST_INPUT_STATE_KEY = "last_input_state"  # management_handlers fallback prompt state, persisted with user_data
+
+
+def clear_stray_input_state(context: ContextTypes.DEFAULT_TYPE):
+    """Drop a pending management text-input prompt so a later plain message cannot be applied to an old record.
+    Per-key pops only; no sweep of other user data."""
+    context.user_data.pop(AWAITING_INPUT_KEY, None)
+    context.user_data.pop(LAST_INPUT_STATE_KEY, None)
 
 def update_creation_activity(context: ContextTypes.DEFAULT_TYPE):
     """تحديث وقت النشاط الأخير (لإنشاء توصية)."""
@@ -157,10 +243,10 @@ async def safe_edit_message(query: CallbackQuery, text=None, reply_markup=None, 
     except BadRequest as e:
         if "message is not modified" in str(e).lower():
             return True
-        log.warning(f"Handled BadRequest in safe_edit_message: {e}")
+        log.warning("Handled BadRequest in safe_edit_message (%s)", type(e).__name__)
         return False
     except Exception as e:
-        log.error(f"Error in safe_edit_message: {e}", exc_info=True)
+        log.error("Error in safe_edit_message (%s)", type(e).__name__)
         return False
 
 async def _preload_asset_prices(price_service: PriceService, assets: List[str]):
@@ -174,7 +260,7 @@ async def _preload_asset_prices(price_service: PriceService, assets: List[str]):
         await asyncio.gather(*tasks, return_exceptions=True)
         log.debug("[Pre-fetch]: Cache warming complete.")
     except Exception as e:
-        log.warning(f"[Pre-fetch]: Price pre-fetch task failed: {e}", exc_info=False)
+        log.warning("[Pre-fetch]: Price pre-fetch task failed (%s)", type(e).__name__)
 
 # ==============================================================================
 # 4. CREATION HANDLERS WITH UX ENHANCEMENTS (COMPLETE)
@@ -202,7 +288,7 @@ async def newrec_entrypoint(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         if recent_assets:
             asyncio.create_task(_preload_asset_prices(price_service, recent_assets))
     except Exception as e:
-        log.warning(f"Failed to launch price pre-fetch task: {e}", exc_info=False)
+        log.warning("Failed to launch price pre-fetch task (%s)", type(e).__name__)
 
     previous_chat_id, previous_message_id = previous_menu
     if previous_chat_id and previous_message_id:
@@ -347,7 +433,7 @@ async def asset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     market_data_service = get_service(context, "market_data_service", MarketDataService)
     if not market_data_service.is_valid_symbol(asset, draft.get("market", "Futures")):
-        msg = f"❌ الرمز '<b>{asset}</b>' غير صالح. يرجى المحاولة مرة أخرى."
+        msg = f"❌ الرمز '<b>{_h(asset)}</b>' غير صالح. يرجى المحاولة مرة أخرى."
         if query: await safe_edit_message(query, text=msg)
         else: await update.message.reply_html(msg)
         return AWAITING_ASSET
@@ -355,7 +441,7 @@ async def asset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     draft['asset'] = asset
     draft.setdefault('market', 'Futures')
 
-    msg = f"✅ الأصل: <b>{asset}</b>\n\n<b>الخطوة 2/4: الاتجاه</b>\nاختر اتجاه التداول."
+    msg = f"✅ الأصل: <b>{_h(asset)}</b>\n\n<b>الخطوة 2/4: الاتجاه</b>\nاختر اتجاه التداول."
     markup = side_market_keyboard(draft['market'])
     if query: await safe_edit_message(query, text=msg, reply_markup=markup)
     else: await update.message.reply_html(msg, reply_markup=markup)
@@ -374,7 +460,7 @@ async def side_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
     if action in ("LONG", "SHORT"):
         draft['side'] = action
-        await safe_edit_message(query, text=f"✅ الاتجاه: <b>{action}</b>\n\n<b>الخطوة 3/4: نوع الطلب</b>", reply_markup=order_type_keyboard())
+        await safe_edit_message(query, text=f"✅ الاتجاه: <b>{_h(action)}</b>\n\n<b>الخطوة 3/4: نوع الطلب</b>", reply_markup=order_type_keyboard())
         return AWAITING_TYPE
     elif action == "menu":
         await query.edit_message_reply_markup(reply_markup=market_choice_keyboard())
@@ -425,7 +511,7 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
                 else:
                     live_price_str = f"— السعر الحالي: {lp_dec:.4f}".rstrip('0').rstrip('.')
         except Exception as e:
-            log.warning(f"Failed to fetch live price for {asset}: {e}")
+            log.warning("Failed to fetch live price (%s)", type(e).__name__)
 
     prompt = (
         "<b>الخطوة 4/4: الأسعار</b>\nأدخل: <code>وقف الخسارة الأهداف...</code>"
@@ -434,8 +520,8 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     )
 
     # ✅ UX ENHANCEMENT: Always show asset and live price
-    asset_display = f"<b>{asset}</b> " if asset else ""
-    msg = f"✅ الأصل: {asset_display}{live_price_str}\n✅ نوع الطلب: <b>{order_type}</b>\n\n{prompt}"
+    asset_display = f"<b>{_h(asset)}</b> " if asset else ""
+    msg = f"✅ الأصل: {asset_display}{live_price_str}\n✅ نوع الطلب: <b>{_h(order_type)}</b>\n\n{prompt}"
 
     await safe_edit_message(query, text=msg)
     return AWAITING_PRICES
@@ -471,8 +557,13 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await show_review_card(update, context)
         return AWAITING_REVIEW
 
-    except (ValueError, InvalidOperation, TypeError) as e:
-        await update.message.reply_text(f"⚠️ {str(e)}\nيرجى المحاولة مرة أخرى.")
+    except ValueError as e:
+        await update.message.reply_text(f"⚠️ {_safe_prices_error(e)}\nيرجى المحاولة مرة أخرى.")
+        return AWAITING_PRICES
+    except (InvalidOperation, TypeError) as e:
+        # Builtin/Decimal messages are not constructor-bounded: fixed text only.
+        log.warning("prices_handler rejected input (%s)", type(e).__name__)
+        await update.message.reply_text("⚠️ مدخلات الأسعار غير صالحة.\nيرجى المحاولة مرة أخرى.")
         return AWAITING_PRICES
 
 async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -570,11 +661,12 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
         elif action == "cancel":
             await safe_edit_message(query, text="❌ تم إلغاء العملية.")
             clean_creation_state(context)
+            clear_stray_input_state(context)
             return ConversationHandler.END
 
     except Exception as e:
-        log.exception("Review handler error")
-        await safe_edit_message(query, text=f"❌ خطأ غير متوقع: {str(e)}")
+        log.error("Review handler error (%s)", type(e).__name__)
+        await safe_edit_message(query, text="❌ خطأ غير متوقع. يرجى المحاولة مرة أخرى.")
         clean_creation_state(context)
         return ConversationHandler.END
 
@@ -618,7 +710,8 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             creation_service = get_service(context, "creation_service", CreationService)
 
             if not selected_ids:
-                await query.answer("❌ لم يتم اختيار أي قنوات", show_alert=True)
+                # The empty ack above already answered this query; the message goes out once as a normal bot message.
+                await _mh.PortfolioController._deliver_outcome(update, context, "❌ لم يتم اختيار أي قنوات")
                 return AWAITING_CHANNELS
 
             draft['target_channel_ids'] = selected_ids
@@ -662,13 +755,14 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             return AWAITING_CHANNELS
 
     except Exception as e:
-        log.error(f"Error in channel picker: {e}", exc_info=True)
-        await safe_edit_message(query, text=f"❌ حدث خطأ: {str(e)}")
+        log.error("Error in channel picker (%s)", type(e).__name__)
+        await safe_edit_message(query, text="❌ حدث خطأ. يرجى المحاولة مرة أخرى.")
         return AWAITING_CHANNELS
 
 async def cancel_creation_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """معالجة الإلغاء (لإنشاء توصية)."""
     clean_creation_state(context)
+    clear_stray_input_state(context)
     await update.message.reply_text("❌ تم إلغاء العملية.", reply_markup=ReplyKeyboardRemove())
     return ConversationHandler.END
 
@@ -738,9 +832,9 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                     if price is None: raise ValueError("Invalid price format.")
                     
                     validated_value = price
-                    if action == "edit_sl": change_description = f"Update Stop Loss to {_get_attr(price, 'g')}"
-                    elif action == "edit_entry": change_description = f"Update Entry Price to {_get_attr(price, 'g')}"
-                    elif action == "close_manual": change_description = f"Manually Close Position at {_get_attr(price, 'g')}"
+                    if action == "edit_sl": change_description = f"Update Stop Loss to {price:g}"
+                    elif action == "edit_entry": change_description = f"Update Entry Price to {price:g}"
+                    elif action == "close_manual": change_description = f"Manually Close Position at {price:g}"
 
                 elif action == "edit_tp":
                     targets_list_dict = parse_targets_list(user_input.split())
@@ -775,17 +869,17 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise ValueError("Validation passed but no value was stored.")
 
         except ValueError as e:
-            log.warning(f"Invalid input during reply for {action} on {item_type} #{item_id}: {e}")
+            log.warning("Invalid input during reply (%s)", type(e).__name__)
             cancel_button = InlineKeyboardButton("❌ Cancel Input", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", item_id))
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=message_id,
-                text=f"⚠️ **Invalid Input:** {e}\n\nPlease try again or cancel.",
+                text=f"⚠️ <b>Invalid Input:</b> {_h(_safe_user_error(e))}\n\nPlease try again or cancel.",
                 reply_markup=InlineKeyboardMarkup([[cancel_button]]),
                 parse_mode=ParseMode.HTML
             )
             return None # Stay in implicit state
         except Exception as e:
-            loge.error(f"Error processing reply for {action} on {item_type} #{item_id}: {e}", exc_info=True)
+            loge.error("Error processing reply (%s)", type(e).__name__)
             clean_management_state(context)
             # (Error message logic)
         
@@ -818,6 +912,35 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         pass
 
     log.debug("MasterReplyHandler: No active state detected for this reply.")
+    return None
+
+
+def _creation_conversation_active(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """True only while the creation ConversationHandler holds a live state for this chat and user.
+    A draft left in persisted user_data (cancelled, expired, or restored after a restart, when conversation states
+    are cleared at startup) has no such state. Fails closed: any lookup problem means not active."""
+    try:
+        app = getattr(context, "application", None)
+        chat, user = update.effective_chat, update.effective_user
+        if app is None or chat is None or user is None:
+            return False
+        for handler in app.handlers.get(0, []):
+            if isinstance(handler, ConversationHandler) and handler.name == "recommendation_creation":
+                return (chat.id, user.id) in handler._conversations
+    except Exception as exc:
+        log.warning("creation conversation lookup failed (%s)", type(exc).__name__)
+    return False
+
+
+async def standalone_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[int]:
+    """Group-0 reply handler that runs when the creation conversation did not take the message.
+    It reaches master_reply_handler only for (a) a pending management input, or (b) a creation draft whose creation
+    conversation is still active (a plain reply to the live review card still adds notes). An orphan draft (no active
+    conversation) is never revived into a new review card."""
+    if context.user_data.get(AWAITING_INPUT_KEY):
+        return await master_reply_handler(update, context)
+    if context.user_data.get(DRAFT_KEY) and _creation_conversation_active(update, context):
+        return await master_reply_handler(update, context)
     return None
 
 
@@ -894,7 +1017,7 @@ async def partial_close_percent_received(update: Update, context: ContextTypes.D
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", rec_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ **Invalid Percentage:** {e}\n\n<b>💰 Send Percentage to close (e.g., 30):</b>",
+            text=f"⚠️ <b>Invalid Percentage:</b> {_h(_safe_user_error(e))}\n\n<b>💰 Send Percentage to close (e.g., 30):</b>",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )
@@ -930,8 +1053,8 @@ async def partial_close_price_received(update: Update, context: ContextTypes.DEF
             price_service = get_service(context, "price_service", PriceService)
             position = lifecycle_service.repo.get(db_session, rec_id)
             if not position: raise ValueError("Recommendation not found.")
-            live_price = await price_service.get_cached_price(position.asset, position.market, force_refresh=True)
-            if not live_price: raise ValueError(f"Could not fetch market price for {position.asset}.")
+            live_price = await price_service.get_cached_price(position.asset, position.market, force_refresh=True, allow_coingecko=False)
+            if not live_price: raise ValueError(f"Could not fetch a trusted market price for {position.asset}.")
             exit_price = Decimal(str(live_price))
         else:
             price_val = parse_number(user_input)
@@ -947,11 +1070,11 @@ async def partial_close_price_received(update: Update, context: ContextTypes.DEF
         )
 
     except (ValueError, Exception) as e:
-        loge.error(f"Error in custom partial close execution for rec #{rec_id}: {e}", exc_info=True)
+        loge.error("Error in custom partial close execution (%s)", type(e).__name__)
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", rec_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ **Error:** {e}\n\n<b>✍️ Send the custom Exit Price:</b>\n(or send '<b>market</b>' to use live price)",
+            text=f"⚠️ <b>Error:</b> {_h(_safe_user_error(e))}\n\n<b>✍️ Send the custom Exit Price:</b>\n(or send '<b>market</b>' to use live price)",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )
@@ -966,6 +1089,7 @@ async def cancel_management_conversation(update: Update, context: ContextTypes.D
     message_id = context.user_data.get(ORIGINAL_MESSAGE_MESSAGE_ID_KEY)
     
     clean_management_state(context)
+    clear_stray_input_state(context)  # explicit cancel only; timeout cleanup must keep the fallback (reply path)
 
     if update.callback_query:
         try: await update.callback_query.answer("Cancelled")
@@ -1003,7 +1127,8 @@ async def user_trade_close_start(update: Update, context: ContextTypes.DEFAULT_T
     position = lifecycle_service.repo.get_user_trade_by_id(db_session, trade_id) # Use repo for read
     
     if not position or position.user_id != db_user.id or position.status != UserTradeStatus.ACTIVATED:
-        await query.answer("❌ Trade not found or is not active.", show_alert=True)
+        # The empty ack above already answered this query; the message goes out once as a normal bot message.
+        await _mh.PortfolioController._deliver_outcome(update, context, "❌ Trade not found or is not active.")
         return ConversationHandler.END
 
     context.user_data[USER_TRADE_CLOSE_ID_KEY] = trade_id
@@ -1059,11 +1184,11 @@ async def user_trade_close_price_received(update: Update, context: ContextTypes.
         )
 
     except (ValueError, Exception) as e:
-        loge.error(f"Error in user trade close execution for trade #{trade_id}: {e}", exc_info=True)
+        loge.error("Error in user trade close execution (%s)", type(e).__name__)
         cancel_button = InlineKeyboardButton("❌ Cancel", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "cancel_input", trade_id))
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id,
-            text=f"⚠️ **Error:** {e}\n\n<b>✍️ Send the final Exit Price:</b>",
+            text=f"⚠️ <b>Error:</b> {_h(_safe_user_error(e))}\n\n<b>✍️ Send the final Exit Price:</b>",
             reply_markup=InlineKeyboardMarkup([[cancel_button]]),
             parse_mode=ParseMode.HTML
         )
@@ -1154,7 +1279,7 @@ def register_conversation_handlers(app: Application):
     # --- 4. Master Reply Handler (Implicit State) ---
     reply_handler = MessageHandler(
         filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
-        master_reply_handler
+        standalone_reply_handler
     )
 
     app.add_handler(creation_conv, group=0)

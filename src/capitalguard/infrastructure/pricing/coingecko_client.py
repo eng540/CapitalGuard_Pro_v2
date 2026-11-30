@@ -85,10 +85,10 @@ class CoinGeckoClient:
 
         except httpx.RequestError as e:
             CoinGeckoClient._client = None
-            log.error("CoinGecko get_all_symbols request error: %s", e)
+            log.error("CoinGecko get_all_symbols request error (%s)", type(e).__name__)
             return set()
         except Exception as e:
-            log.error("Failed to fetch symbols from CoinGecko: %s", e)
+            log.error("Failed to fetch symbols from CoinGecko (%s)", type(e).__name__)
             return set()
 
     async def get_price(self, symbol: str) -> Optional[float]:
@@ -140,12 +140,13 @@ class CoinGeckoClient:
 
         except httpx.RequestError as e:
             CoinGeckoClient._client = None
-            log.error("CoinGecko request error for %s: %s", coin_id, e)
+            log.error("CoinGecko request error for %s (%s)", coin_id, type(e).__name__)
             return None
         except httpx.HTTPStatusError as e:
-            log.error("CoinGecko HTTP error for %s: %s", coin_id, e.response.status_code)
+            status_code = e.response.status_code
+            log.error("CoinGecko HTTP error for %s: %s", coin_id, status_code)
             return None
         except Exception as e:
-            log.error("CoinGecko fetch failed for %s: %s", coin_id, e)
+            log.error("CoinGecko fetch failed for %s (%s)", coin_id, type(e).__name__)
             return None
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/pricing/coingecko_client.py ---

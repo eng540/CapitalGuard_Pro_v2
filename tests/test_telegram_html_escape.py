@@ -1,0 +1,330 @@
+"""F-70: analyst/Telegram-controlled text interpolated into parse_mode=HTML replies is escaped."""
+import html
+import types
+
+import pytest
+
+P = '<b>ev"il</b> & <i>'
+E = html.escape(P)
+
+
+def _unwrap(fn):
+    while hasattr(fn, "__wrapped__"):
+        fn = fn.__wrapped__
+    return fn
+
+
+class _Msg:
+    def __init__(self):
+        self.sent = []
+
+    async def reply_html(self, text, **k):
+        self.sent.append(text)
+
+    async def reply_text(self, text, **k):
+        self.sent.append(text)
+
+
+def _assert_escaped(sent, expect_escaped=True):
+    assert sent, "handler did not reach reply_html"
+    text = "\n".join(sent)
+    assert P not in text and "<i>ev" not in text
+    if expect_escaped:
+        assert E in text
+
+
+@pytest.mark.asyncio
+async def test_channels_cmd_escapes_channel_title(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _CR:
+        def __init__(self, s):
+            pass
+
+        def list_by_analyst(self, uid, only_active=False):
+            return [types.SimpleNamespace(title=P, is_active=True)]
+
+    monkeypatch.setattr(c, "ChannelRepository", _CR)
+    msg = _Msg()
+    await _unwrap(c.channels_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]),
+                                  db_session=None, db_user=types.SimpleNamespace(id=1))
+    _assert_escaped(msg.sent)
+
+
+@pytest.mark.asyncio
+async def test_find_analysts_escapes_public_name_and_code(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    rec = {"public_name": P, "analyst_code": P, "eligible_for_ranking": True, "sample_size": 9, "minimum_sample_size": 5,
+           "win_rate_pct": 50.0, "total_pnl_pct": 1.0, "specialty_market": None, "strategy_style": None,
+           "max_drawdown_pct": 1.0, "risk_exposure_pct": 1.0, "active_recommendations": 0, "freshness_days": None}
+
+    class _S:
+        def __init__(self, **k):
+            pass
+
+        def find_analysts(self, *a, **k):
+            return [rec]
+
+    monkeypatch.setattr(c, "AnalystDiscoveryService", _S)
+    msg = _Msg()
+    await _unwrap(c.find_analysts_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]),
+                                       db_session=None, db_user=None)
+    _assert_escaped(msg.sent)
+
+
+@pytest.mark.asyncio
+async def test_compare_analyst_escapes_code_filters_and_channel_fields(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _Repo:
+        def __init__(self, s):
+            pass
+
+        def find_analyst_by_identity(self, ident):
+            return types.SimpleNamespace(id=1, analyst_code=P)
+
+    row = {"channel_code": P, "channel_title": P, "eligible_for_comparison": True, "sample_size": 9,
+           "minimum_sample_size": 5, "win_rate_pct": 1.0, "total_pnl_pct": 1.0, "max_drawdown_pct": 1.0}
+
+    class _Cmp:
+        def __init__(self, **k):
+            pass
+
+        def compare_channels(self, *a, **k):
+            return [row]
+
+    monkeypatch.setattr(c, "UserRepository", _Repo)
+    monkeypatch.setattr(c, "AnalystComparisonService", _Cmp)
+    msg = _Msg()
+    ctx = types.SimpleNamespace(args=["AN-1", f"market={P}", f"asset={P}"])
+    await _unwrap(c.compare_analyst_cmd)(types.SimpleNamespace(message=msg), ctx, db_session=None, db_user=None)
+    _assert_escaped(msg.sent)
+    text = "\n".join(msg.sent)
+    assert text.count(E) >= 5  # code, market, asset, channel_code, channel_title
+
+
+@pytest.mark.asyncio
+async def test_start_restricted_and_welcome_escape_first_name(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _UR:
+        def __init__(self, s):
+            pass
+
+        def find_or_create(self, **k):
+            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER)
+
+    async def no(*a, **k):
+        return False
+
+    async def yes(*a, **k):
+        return True
+
+    monkeypatch.setattr(c, "UserRepository", _UR)
+    user = types.SimpleNamespace(id=5, first_name=P, username="u")
+    for gate in (no, yes):
+        monkeypatch.setattr(c, "_check_channel_membership", gate)
+        msg = _Msg()
+        await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=user),
+                                   types.SimpleNamespace(args=[], user_data={}), db_session=None)
+        _assert_escaped(msg.sent)
+
+
+@pytest.mark.asyncio
+async def test_start_track_deeplink_escapes_service_labels(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _UR:
+        def __init__(self, s):
+            pass
+
+        def find_or_create(self, **k):
+            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER)
+
+    async def yes(*a, **k):
+        return True
+
+    class _TS:
+        async def create_trade_from_recommendation(self, *a, **k):
+            return {"success": True, "source_public_ref": P, "source_analyst_code": P, "channel_code": P,
+                    "status": P, "display_ref": P, "asset": P}
+
+    monkeypatch.setattr(c, "UserRepository", _UR)
+    monkeypatch.setattr(c, "_check_channel_membership", yes)
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: _TS())
+    msg = _Msg()
+    await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
+                               types.SimpleNamespace(args=["track_7"], user_data={}), db_session=None)
+    _assert_escaped(msg.sent)
+    assert "\n".join(msg.sent).count(E) >= 5
+
+
+@pytest.mark.asyncio
+async def test_start_track_deeplink_error_text_is_escaped(monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _UR:
+        def __init__(self, s):
+            pass
+
+        def find_or_create(self, **k):
+            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER)
+
+    async def yes(*a, **k):
+        return True
+
+    class _TS:
+        async def create_trade_from_recommendation(self, *a, **k):
+            return {"success": False, "error": P}
+
+    monkeypatch.setattr(c, "UserRepository", _UR)
+    monkeypatch.setattr(c, "_check_channel_membership", yes)
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: _TS())
+    msg = _Msg()
+    await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
+                               types.SimpleNamespace(args=["track_7"], user_data={}), db_session=None)
+    _assert_escaped(msg.sent)
+
+
+def _events_update_ctx(events=None, exc=None):
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _Audit:
+        def get_recommendation_events_for_user(self, rid, uid, session=None):
+            if exc:
+                raise exc
+            return events
+
+    msg = _Msg()
+    return c, msg, types.SimpleNamespace(message=msg), types.SimpleNamespace(args=["5"]), _Audit()
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_escapes_type_mode_timestamp(monkeypatch):
+    ev = [{"type": P, "timestamp": P, "data": {"mode": P}}]
+    c, msg, upd, ctx, audit = _events_update_ctx(ev)
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
+    await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
+                                db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
+    _assert_escaped(msg.sent)
+    assert "\n".join(msg.sent).count(E) == 3
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_escapes_value_error_text(monkeypatch):
+    c, msg, upd, ctx, audit = _events_update_ctx(exc=ValueError(P))
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
+    await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
+                                db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
+    # An unknown ValueError text is no longer echoed at all (see test_commands_value_error_disclosure.py); nothing raw leaks.
+    assert msg.sent and P not in "".join(msg.sent) and "<b>ev" not in "".join(msg.sent)
+
+
+def _u16(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+async def _run_events(monkeypatch, ev):
+    c, msg, upd, ctx, audit = _events_update_ctx(ev)
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
+    await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
+                                db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
+    return msg.sent
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_long_list_is_cut_on_whole_lines_with_marker_within_utf16_bound(monkeypatch):
+    ev = [{"type": "EVENT_%03d" % i, "timestamp": "2026-11-29T10:00:00", "data": {"mode": "AUTO"}} for i in range(300)]
+    sent = await _run_events(monkeypatch, ev)
+    out = sent[0]
+    assert _u16(out) <= 4096 and out.endswith("(truncated)")
+    body = out.split("\n")[1:-1]
+    assert body and all(l.endswith("2026-11-29T10:00:00") for l in body)  # only complete lines
+    assert out.count("<b>") == out.count("</b>")
+    assert "EVENT_000" in out and "EVENT_299" not in out
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_many_non_bmp_emoji_stay_within_utf16_bound(monkeypatch):
+    ev = [{"type": "😀" * 20, "timestamp": "2026-11-29T10:00:00", "data": {"mode": "😀" * 10}} for _ in range(300)]
+    out = (await _run_events(monkeypatch, ev))[0]
+    assert _u16(out) <= 4096 and len(out) < _u16(out)  # code points are fewer than UTF-16 units here
+    assert out.endswith("(truncated)")
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_entities_and_oversize_first_line_stay_whole_and_non_empty(monkeypatch):
+    ev = [{"type": "&" * 5000, "timestamp": "t", "data": {}}, {"type": "OK", "timestamp": "t", "data": {}}]
+    out = (await _run_events(monkeypatch, ev))[0]
+    assert out and "Events" in out and _u16(out) <= 4096 and out.endswith("(truncated)")
+    ev2 = [{"type": "&" * 700, "timestamp": "t", "data": {}} for _ in range(10)]
+    out2 = (await _run_events(monkeypatch, ev2))[0]
+    import re
+    assert not re.search(r"&(?!amp;)", out2) and _u16(out2) <= 4096
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("huge", ["A" * 9000, "\u4e2d" * 5000, "\U0001F600" * 3000, "&" * 3000, "<" * 3000])
+async def test_events_cmd_single_huge_event_is_omitted_whole_never_oversize(monkeypatch, huge):
+    ev = [{"type": huge, "timestamp": "t", "data": {}}, {"type": "SMALL", "timestamp": "t", "data": {}}]
+    out = (await _run_events(monkeypatch, ev))[0]
+    assert _u16(out) <= 4000
+    assert out.startswith("<b>") and "SMALL" in out and out.endswith("(truncated)")
+    assert huge[:20] not in out and "<<" not in out
+    import re
+    assert not re.search(r"&(?!amp;|lt;|gt;|quot;|#)", out)
+
+
+@pytest.mark.asyncio
+async def test_events_cmd_unexpected_error_logs_type_only(monkeypatch):
+    import logging
+
+    SECRET = "SECRET-ev-ABC"
+    c, msg, upd, ctx, audit = _events_update_ctx(exc=RuntimeError(SECRET))
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
+    records = []
+
+    class H(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    h = H(level=logging.DEBUG)
+    c.log.addHandler(h)
+    old = (c.log.level, c.log.disabled)
+    c.log.setLevel(logging.DEBUG)
+    c.log.disabled = False
+    try:
+        await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
+                                    db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
+    finally:
+        c.log.removeHandler(h)
+        c.log.setLevel(old[0])
+        c.log.disabled = old[1]
+    assert records
+    text = "\n".join(r.getMessage() + repr(r.args) + str(r.exc_info) for r in records)
+    assert SECRET not in text and "RuntimeError" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_events_cmd_exact_budget_boundary(monkeypatch, extra):
+    """Freeze the 4000 budget and marker reservation: a line landing exactly on the budget is kept (output
+    is exactly 4000 units with the marker), one unit more is omitted."""
+    title_len = _u16("<b>📜 Recommendation #1 Events</b>")
+    marker_len = _u16("\n… (truncated)")
+    budget = 4000 - marker_len
+
+    def line_len(n):
+        return _u16(f"• <b>{'A' * n}</b> · SYSTEM · t")
+
+    n = 1
+    while title_len + 1 + line_len(n) < budget + extra:
+        n += 1
+    assert title_len + 1 + line_len(n) == budget + extra
+    ev = [{"type": "A" * n, "timestamp": "t", "data": {}}, {"type": "B", "timestamp": "t", "data": {}}]
+    out = (await _run_events(monkeypatch, ev))[0]
+    if extra == 0:
+        assert _u16(out) == 4000 and "A" * n in out and "B</b>" not in out and out.endswith("(truncated)")
+    else:
+        assert "A" * n not in out and "B</b>" in out and _u16(out) < 4000

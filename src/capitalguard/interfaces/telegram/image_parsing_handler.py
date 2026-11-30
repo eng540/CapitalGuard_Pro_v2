@@ -158,12 +158,12 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
 
             except (ValueError, TypeError) as e:
                 log.warning(
-                    f"AI Service (Image) returned invalid data for attempt {parsing_result_json.get('attempt_id')}: {e}"
+                    f"AI Service (Image) returned invalid data for attempt {parsing_result_json.get('attempt_id')} ({type(e).__name__})."
                 )
-                parsing_result_json["error"] = f"Analysis Failed: {e}"
+                parsing_result_json["error"] = "Analysis failed: the service returned unusable data."
                 hydrated_data = None
             except Exception as e:
-                log.error(f"Failed to re-hydrate JSON from AI service (Image): {e}")
+                log.error(f"Failed to re-hydrate JSON from AI service (Image) ({type(e).__name__}).")
                 parsing_result_json["error"] = "Failed to process valid response from AI."
                 hydrated_data = None
         
@@ -180,10 +180,10 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
         return ConversationHandler.END
 
     except Exception as e:
-        log.error(f"Critical error during image parsing: {e}", exc_info=True)
+        log.error(f"Critical error during image parsing ({type(e).__name__}).")
         await smart_safe_edit(
             context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-            text=f"❌ An unexpected error occurred: {str(e)}",
+            text="❌ An unexpected error occurred. Please try again.",
             reply_markup=None
         )
         clean_parsing_conversation_state(context)

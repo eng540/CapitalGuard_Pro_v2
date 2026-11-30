@@ -149,7 +149,12 @@ def _routes_from_json_env() -> List[ProviderRoute]:
         except (TypeError, ValueError):
             priority = index * 10 + 10
         if provider and model and api_url and api_key and _is_allowed_route(provider, protocol, api_url):
-            routes.append(ProviderRoute(provider, model, api_url, api_key, protocol, capabilities, priority, str(entry.get("name", ""))))
+            route = ProviderRoute(provider, model, api_url, api_key, protocol, capabilities, priority, str(entry.get("name", "")))
+            if any(existing.route_name == route.route_name for existing in routes):
+                # Circuits are keyed by route_name; a duplicate would share health state with the first route.
+                log.error("Ignoring AI route with duplicate route name at index=%s", index)
+                continue
+            routes.append(route)
         elif provider and api_url and not _is_allowed_route(provider, protocol, api_url):
             log.error("Ignoring disallowed AI route provider=%s url=%s", provider, redact_sensitive_text(api_url))
     return routes
@@ -163,6 +168,21 @@ def _is_allowed_route(provider: str, protocol: str, api_url: str) -> bool:
         return host == "openrouter.ai" or host.endswith(".openrouter.ai")
     if provider == "huggingface":
         return host == "router.huggingface.co" or host.endswith(".huggingface.co")
+    if provider == "nvidia":
+        # Exact host, https only, no userinfo (the bearer key travels in the request).
+        # Trial terms: internal test/eval use only. Never raise: one bad entry must not drop other routes.
+        try:
+            parsed = urlparse(api_url)
+            port = parsed.port
+        except ValueError:
+            return False
+        return (
+            parsed.scheme == "https"
+            and host == "integrate.api.nvidia.com"
+            and port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+        )
     return os.getenv("AI_ALLOW_CUSTOM_PROVIDER_URLS", "0").lower() in {"1", "true", "yes"}
 
 

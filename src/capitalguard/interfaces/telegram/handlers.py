@@ -33,11 +33,14 @@ def register_all_handlers(application: Application):
     # --- PRIORITY GROUP 0: CONVERSATIONAL HANDLERS ---
     # (R2): This now registers ALL stateful conversations
     # (Creation, Partial Close, User Close, Reply Handlers)
+    # The linking conversation must come BEFORE the catch-all historical forward handler: in a group the first
+    # matching handler wins, and the catch-all matches every private forward, so a channel forward sent while
+    # /link_channel is waiting for it would otherwise be staged as historical input.
+    register_channel_linking_handler(application) # (Group 0)
     register_historical_forwarding_handlers(application) # (Group 0: historical staging)
     register_conversation_handlers(application) # (Group 0)
     register_log_handler(application) # (Group 0)
     
-    register_channel_linking_handler(application) # (Group 0)
 
     # --- PRIORITY GROUP 0: SIMPLE COMMANDS ---
     # (Excludes /myportfolio which is now the main entry for management)

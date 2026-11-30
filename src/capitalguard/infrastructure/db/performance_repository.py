@@ -17,7 +17,7 @@ class PerformanceRepository:
             stmt = select(UserTrade).where(UserTrade.user_id == user_id, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None))
             return self.session.execute(stmt).scalars().all()
         except Exception as e:
-            log.error(f"Error fetching performance data for user {user_id}: {e}", exc_info=True); return []
+            log.error(f"Error fetching performance data for user {user_id} ({type(e).__name__})"); return []
     def get_trader_funnel_metrics(self, user_id: int) -> Dict[str, int]:
         try:
             def count_where(*conditions) -> int:
@@ -26,7 +26,7 @@ class PerformanceRepository:
             total_logged = count_where(); direct_logged = count_where(UserTrade.source_type == "DIRECT_INPUT"); activated = count_where(UserTrade.activated_at.isnot(None)); closed_activated = count_where(UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None))
             return {"total_logged": total_logged, "direct_input_logged": direct_logged, "forward_logged": max(total_logged - direct_logged, 0), "activated": activated, "closed_activated": closed_activated}
         except Exception as e:
-            log.error(f"Error calculating funnel metrics for user {user_id}: {e}", exc_info=True); return {"error": str(e)}
+            log.error(f"Error calculating funnel metrics for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
     def get_activated_portfolio_summary(self, user_id: int) -> Dict[str, Any]:
         try:
             cte = select(UserTrade.pnl_percentage).where(UserTrade.user_id == user_id, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None)).cte("activated_closed_trades")
@@ -41,4 +41,4 @@ class PerformanceRepository:
             if result and result.total_trades > 0: return dict(result._mapping)
             return {"total_trades": 0, "winning_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0")}
         except Exception as e:
-            log.error(f"Error calculating performance summary for user {user_id}: {e}", exc_info=True); return {"error": str(e)}
+            log.error(f"Error calculating performance summary for user {user_id} ({type(e).__name__})"); return {"error": "internal"}

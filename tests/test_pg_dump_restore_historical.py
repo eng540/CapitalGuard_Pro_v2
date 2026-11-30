@@ -2,6 +2,7 @@
 import os
 import shutil
 import subprocess
+import uuid
 from urllib.parse import urlparse
 
 import pytest
@@ -58,6 +59,45 @@ def _table_digests(eng):
     return out
 
 
+def _scrub(text_, secret):
+    if not secret:
+        return text_
+    from urllib.parse import quote
+
+    for v in {secret, quote(secret), quote(secret, safe=""), secret.replace("\\", "\\\\").replace(":", "\\:")}:
+        text_ = text_.replace(v, "***")
+    return text_
+
+
+def run_libpq(exe, url_obj, database, args, workdir):
+    """Run pg_dump/pg_restore against `url_obj` without exposing the password.
+
+    The libpq URI has the password field removed (not masked: '***' would change the credential);
+    the password goes through a 0600 PGPASSFILE that is deleted afterwards. Failures raise an
+    AssertionError with scrubbed stderr only (no argv/env, so no CalledProcessError repr).
+    """
+    pw = url_obj.password
+    # URL.set(password=None) is a no-op in SQLAlchemy (keeps the password); _replace really removes the field
+    uri = url_obj.set(drivername="postgresql", database=database)._replace(password=None).render_as_string(hide_password=False)
+    env = {k: v for k, v in os.environ.items() if k not in ("PGPASSWORD", "PGPASSFILE")}
+    passfile = None
+    if pw:
+        esc = lambda x: x.replace("\\", "\\\\").replace(":", "\\:")  # noqa: E731
+        passfile = os.path.join(str(workdir), f"pgpass-{uuid.uuid4().hex}")
+        fd = os.open(passfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"*:*:*:{esc(url_obj.username or '*')}:{esc(pw)}\n")
+        env["PGPASSFILE"] = passfile
+    try:
+        r = subprocess.run([exe, *args, "-d", uri], capture_output=True, text=True, env=env)
+    finally:
+        if passfile and os.path.exists(passfile):
+            os.unlink(passfile)
+    if r.returncode != 0:
+        raise AssertionError(f"{os.path.basename(exe)} exited {r.returncode}: {_scrub((r.stderr or '').strip()[-500:], pw)}") from None
+    return r
+
+
 def test_pg_dump_restore_preserves_schema_data_and_allows_further_migration(cfg, tmp_path):
     from alembic import command
 
@@ -74,21 +114,15 @@ def test_pg_dump_restore_preserves_schema_data_and_allows_further_migration(cfg,
 
     u = make_url(URL.replace("psycopg2", "psycopg"))
 
-    def libpq_uri(database):
-        # Derive the libpq connection from the fixture URL itself (TCP host/port, or unix socket via ?host=/dir),
-        # never from hardcoded defaults.
-        return u.set(drivername="postgresql", database=database).render_as_string(hide_password=False)
-
-    env = dict(os.environ)
     dump = tmp_path / "cg.dump"
-    subprocess.run([pg_dump, "-Fc", "-f", str(dump), "-d", libpq_uri(DBNAME)], check=True, env=env)
+    run_libpq(pg_dump, u, DBNAME, ["-Fc", "-f", str(dump)], tmp_path)
     target = DBNAME + "_restored"
     admin = create_engine(u.set(database="postgres").render_as_string(hide_password=False), isolation_level="AUTOCOMMIT")
     try:
         with admin.connect() as a:
             a.execute(text(f'DROP DATABASE IF EXISTS "{target}"'))
             a.execute(text(f'CREATE DATABASE "{target}"'))
-        subprocess.run([pg_restore, "-d", libpq_uri(target), "--no-owner", str(dump)], check=True, env=env)
+        run_libpq(pg_restore, u, target, ["--no-owner", str(dump)], tmp_path)
         reng = create_engine(u.set(database=target).render_as_string(hide_password=False))
         try:
             assert _table_digests(reng) == before  # byte-identical row content per table
@@ -109,3 +143,32 @@ def test_pg_dump_restore_preserves_schema_data_and_allows_further_migration(cfg,
         with admin.connect() as a:
             a.execute(text(f'DROP DATABASE IF EXISTS "{target}" WITH (FORCE)'))
         admin.dispose()
+
+
+def test_run_libpq_never_leaks_password_canary(tmp_path, capfd):
+    """A fake pg tool that dumps its argv, env and passfile to stderr and fails must not leak the dummy password."""
+    canary = "Canary%40pw:zq9"  # dummy, never a real credential
+    fake = tmp_path / "fake_pg"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'echo "ARGV: $*" >&2\n'
+        f'echo "$*" > {tmp_path}/argv.txt\n'
+        'echo "PASSFILE_MODE: $(stat -c %a "$PGPASSFILE")" >&2\n'
+        'echo "PASSFILE: $(cat "$PGPASSFILE")" >&2\n'
+        'echo "ENVPW: ${PGPASSWORD:-none}" >&2\n'
+        "exit 3\n"
+    )
+    fake.chmod(0o755)
+    u = make_url("postgresql+psycopg://cg_test_user@/cg_test_x?host=/tmp/none").set(password=canary)
+    with pytest.raises(AssertionError) as ei:
+        run_libpq(str(fake), u, "cg_test_x", ["-Fc"], tmp_path)
+    captured = capfd.readouterr()
+    from urllib.parse import quote
+
+    blob = repr(ei.value) + str(ei.value) + captured.out + captured.err + repr(ei.traceback[-1].statement) + (str(ei.value.__cause__) or "")
+    for v in (canary, quote(canary), quote(canary, safe=""), "Canary"):
+        assert v not in blob
+    assert ei.value.__cause__ is None
+    argv = (tmp_path / "argv.txt").read_text()
+    assert "Canary" not in argv and "cg_test_user@" in argv and "pgpass" not in argv  # password absent from argv; user present
+    assert not list(tmp_path.glob("pgpass-*"))  # passfile removed

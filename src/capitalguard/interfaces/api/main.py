@@ -25,6 +25,7 @@ from telegram.ext import Application, ContextTypes, BasePersistence
 from capitalguard.config import settings, validate_r5_noncommercial_controls
 from capitalguard.boot import bootstrap_app, build_services
 from capitalguard.interfaces.telegram.handlers import register_all_handlers
+from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
 from capitalguard.interfaces.api.routers import v1 as v1_router
@@ -256,7 +257,8 @@ async def observe_http_request(request: Request, call_next):
     return response
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    log.error("Exception while handling an update:", exc_info=context.error)
+    # Type-only log and one fixed safe reply: exception text/tracebacks can carry the bot token or DB URL.
+    await safe_update_error_handler(update, context)
 
 @app.on_event("startup")
 async def on_startup():
@@ -413,6 +415,8 @@ def readiness_check():
     )
     alert_thread_alive = bool(alert_service and alert_service.is_running())
     tick_age = alert_service.last_tick_age_seconds() if alert_service else None
+    degraded_symbols = alert_service.degraded_symbols() if alert_service else []
+    symbol_ages = alert_service.symbol_tick_ages() if alert_service else {}
     checks = {
         "startup_complete": bool(app.state.ready),
         "telegram": bool(app.state.ptb_app),
@@ -420,8 +424,16 @@ def readiness_check():
         "background_tasks": sorted(app.state.degraded_tasks),
         "alert_service_thread": alert_thread_alive,
         "alert_last_tick_age_seconds": (round(tick_age, 1) if tick_age is not None else None),
+        # Feed provenance visibility, aggregate only (unauthenticated route):
+        # the stream identity and COUNTS — symbol names identify private
+        # positions and stay on the authenticated diagnostics route.
+        # Any-symbol tick age alone never proves a subscribed symbol is live,
+        # and any degraded symbol must go red.
+        "alert_stream": "binance-um-futures-aggtrade",
+        "alert_symbols_watched": len(symbol_ages),
+        "alert_degraded_symbols": len(degraded_symbols),
     }
-    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive:
+    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}
 
@@ -467,6 +479,8 @@ app.include_router(auth_router.router)
 app.include_router(webapp_router.router)
 app.include_router(v1_router.router)
 app.include_router(metrics_router)
+from capitalguard.interfaces.api.routers import diagnostics as diagnostics_router  # noqa: E402
+app.include_router(diagnostics_router.router)
 app.include_router(tradingview_router)
 
 @app.get("/dash")

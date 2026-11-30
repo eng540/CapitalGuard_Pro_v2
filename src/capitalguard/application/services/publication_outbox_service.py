@@ -25,6 +25,19 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 logger = logging.getLogger(__name__)
 
+def _safe_error_code(exc: BaseException) -> str:
+    """Operator-diagnosable, secret-free failure code: exception type plus an
+    integer HTTP status when the exception carries one. Never the message,
+    URL or exception chain (network errors can embed bot-token URLs)."""
+    code = type(exc).__name__
+    for attr in ("status_code", "status"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+            return f"{code}:{attr}={value}"
+    return code
+
+
+
 
 class PublicationOutboxService:
     """Durable Telegram publication ledger and retry processor."""
@@ -290,7 +303,7 @@ class PublicationOutboxService:
                 delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one_or_none()
                 if delivery:
                     delivery.status = next_status
-                    delivery.last_error = str(exc)[:4000]
+                    delivery.last_error = _safe_error_code(exc)
                     delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(
                         seconds=min(300, 2 ** max(0, attempt - 1))
                     )
@@ -305,11 +318,11 @@ class PublicationOutboxService:
                 channel_id,
                 operation,
                 attempt,
-                str(exc),
+                _safe_error_code(exc),
             )
             return {
                 "bucket": "retry" if next_status == PublicationDeliveryStatus.RETRY.value else "failed",
-                "item": {"channel_id": channel_id, "attempt": attempt, "error": str(exc)},
+                "item": {"channel_id": channel_id, "attempt": attempt, "error": _safe_error_code(exc)},
             }
 
     @staticmethod
@@ -367,8 +380,8 @@ class PublicationOutboxService:
         while not self._stop_event.is_set():
             try:
                 await self.process_due_once()
-            except Exception:
-                logger.exception("Publication outbox worker iteration failed")
+            except Exception as exc:
+                logger.error("Publication outbox worker iteration failed: error_type=%s", type(exc).__name__)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval_seconds)
             except asyncio.TimeoutError as _exc:

@@ -102,7 +102,8 @@ async def test_outbox_records_terminal_failure(db_session, monkeypatch):
     assert result["bucket"] == "failed"
     saved = db_session.query(PublicationDelivery).filter_by(id=delivery.id).one()
     assert saved.status == PublicationDeliveryStatus.FAILED.value
-    assert "telegram unavailable" in saved.last_error
+    assert saved.last_error == "RuntimeError"
+    assert "telegram unavailable" not in saved.last_error
 
 
 @pytest.mark.asyncio

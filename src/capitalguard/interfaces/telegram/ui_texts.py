@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 import logging
+import html
 import re
 from typing import Optional, Dict, Any
 from decimal import Decimal
@@ -50,6 +51,11 @@ def _format_price_clean(price) -> str:
     except: return str(price)
 
 # ✅ FIX: Removed default '20x'. Returns empty string if not found.
+def _h(value) -> str:
+    """HTML-escape (quotes included) any interpolated text for parse_mode=HTML cards."""
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
 def _extract_leverage_str(notes: str) -> str:
     if not notes: return ""
     match = re.search(r'Lev:?\s*(\d+x?)', notes, re.IGNORECASE)
@@ -74,7 +80,7 @@ def _record_identity(rec: Any) -> tuple[str, str]:
     identity = display_ref or legacy
     if public_ref:
         identity = f"{identity} · {public_ref}"
-    return label, f"🆔 <b>{identity}</b>"
+    return label, f"🆔 <b>{_h(identity)}</b>"
 
 def _get_target_icon(target_index: int, hit_targets: set, total_targets: int) -> str:
     if target_index in hit_targets: return "✅"
@@ -101,15 +107,12 @@ def _calculate_duration(rec: Recommendation) -> str:
 
 # --- CORE: Live Price Integration ---
 async def get_live_price(symbol: str, market: str = "Futures") -> Optional[float]:
+    # Single-venue read: a venue's price key is served only for that venue.
+    # No cross-market fallback — Spot and Futures are different instruments.
     try:
         from capitalguard.infrastructure.core_engine import core_cache
         cache_key = f"price:{market.upper()}:{symbol}"
         price = await core_cache.get(cache_key)
-        if price: return float(price)
-        
-        alt_market = "SPOT" if market == "Futures" else "Futures"
-        alt_key = f"price:{alt_market}:{symbol}"
-        price = await core_cache.get(alt_key)
         return float(price) if price else None
     except Exception: return None
 
@@ -188,7 +191,7 @@ def _build_header(rec: Recommendation, bot_username: str) -> str:
         # Header Line 1: #SYMBOL • SIDE • LEVERAGE
         # Example: #BTCUSDT • LONG • 20x
         side_icon = "🟢" if side == "LONG" else "🔴"
-        header_line = f"{side_icon} <a href='{link}'><b>#{symbol}</b></a> • {side}{lev_str}"
+        header_line = f"{side_icon} <a href='{_h(link)}'><b>#{_h(symbol)}</b></a> • {_h(side)}{lev_str}"
         
         return header_line
     except Exception:
@@ -264,7 +267,7 @@ def _build_targets_block(rec: Recommendation) -> str:
             for e in rec.events:
                  if "TP" in str(getattr(e, 'event_type', '')) and "HIT" in str(getattr(e, 'event_type', '')):
                     try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                    except BaseException as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
+                    except ValueError as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
         
         lines = ["🎯 <b>TARGETS</b>"]
         for i, t in enumerate(t_list, 1):
@@ -301,7 +304,7 @@ def _build_clean_timeline(rec: Recommendation) -> str:
             e_type = getattr(event, 'event_type', '').replace("_", " ").title()
             event_data = getattr(event, 'event_data', {}) or {}
             mode = event_data.get('mode')
-            mode_suffix = f" · {mode}" if mode else ""
+            mode_suffix = f" · {_h(mode)}" if mode else ""
             
             # Simplify event names
             if "Tp" in e_type: e_type = e_type.replace("Hit", "✅")
@@ -340,7 +343,7 @@ async def build_trade_card_text(rec: Recommendation, bot_username: str, is_initi
             channel_code = getattr(rec, "channel_code", None) or "Channel"
             if source_ref:
                 parts.append(
-                    f"🔗 <b>Source Recommendation:</b> <code>{source_ref}</code> · {analyst_code} · {channel_code}"
+                    f"🔗 <b>Source Recommendation:</b> <code>{_h(source_ref)}</code> · {_h(analyst_code)} · {_h(channel_code)}"
                 )
         parts.append("")
         
@@ -362,7 +365,7 @@ async def build_trade_card_text(rec: Recommendation, bot_username: str, is_initi
             clean_notes = re.sub(r'Lev:?\s*\d+x?\s*\|?', '', notes, flags=re.IGNORECASE).strip()
             if clean_notes:
                 parts.append(DIVIDER)
-                parts.append(f"📝 {clean_notes[:100]}")
+                parts.append(f"📝 {_h(clean_notes[:100])}")
         
         # 6. Timeline
         timeline = _build_clean_timeline(rec)
@@ -372,11 +375,11 @@ async def build_trade_card_text(rec: Recommendation, bot_username: str, is_initi
             
         # 7. Footer Link
         link = _get_webapp_link(getattr(rec, 'id', 0), bot_username)
-        parts.append(f"\n🔍 <a href='{link}'><b>Open Analytics</b></a>")
+        parts.append(f"\n🔍 <a href='{_h(link)}'><b>Open Analytics</b></a>")
         
         return "\n".join(parts)
     except Exception as e:
-        log.error(f"Card Error: {e}", exc_info=True)
+        log.error("Card Error: error_type=%s", type(e).__name__)
         return "📊 <b>SIGNAL ERROR</b>"
 
 # --- Review Function ---
@@ -389,8 +392,8 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
     
     text = (
         f"🛡️ <b>CONFIRM SIGNAL</b>\n\n"
-        f"💎 <b>#{asset}</b>\n"
-        f"Direction: {icon} <b>{side}</b>\n"
+        f"💎 <b>#{_h(asset)}</b>\n"
+        f"Direction: {icon} <b>{_h(side)}</b>\n"
         f"Entry Price: <code>{_format_price_clean(entry)}</code>\n"
         f"Stop Loss: <code>{_format_price_clean(sl)}</code>\n"
     )
@@ -419,7 +422,7 @@ class PortfolioViews:
                         direct_watchlist_count: int = 0, tracked_watchlist_count: int = 0):
         try:
             from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
-            header = f"📊 <b>CapitalGuard Portfolio</b>\nWelcome, {user_name}."
+            header = f"📊 <b>CapitalGuard Portfolio</b>\nWelcome, {_h(user_name)}."
             win_rate = report.get('win_rate_pct', 'N/A')
             total_pnl = report.get('total_pnl_pct', '0%')
             stats_card = (
@@ -454,6 +457,6 @@ class PortfolioViews:
             else:
                 await update.effective_message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
         except BadRequest as _exc: _log_swallowed(log, "ui_texts:455", _exc, level=logging.WARNING)
-        except Exception as e: log.warning(f"Portfolio hub error: {e}")
+        except Exception as e: log.warning("Portfolio hub error: error_type=%s", type(e).__name__)
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

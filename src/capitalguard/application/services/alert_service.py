@@ -34,14 +34,17 @@
 
 import logging
 import asyncio
+import contextvars
 import threading
+import uuid
 from typing import List, Dict, Any, Optional, Union
 from decimal import Decimal, InvalidOperation
+import os
 import time
 from datetime import datetime, timezone
 
-from capitalguard.infrastructure.db.uow import session_scope
-from capitalguard.infrastructure.db.repository import RecommendationRepository
+from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
+from capitalguard.infrastructure.db.repository import RecommendationRepository, user_trade_close_fill_ok
 from capitalguard.infrastructure.db.models import (
     Recommendation,
     UserTrade,
@@ -67,6 +70,44 @@ log = logging.getLogger(__name__)
 
 # ── Constants ──────────────────────────────────────────────────────────────
 # حجم الـ routing queue (الطبقة 1)
+def _stop_in_force(points: list, venue_ts_ms: Any):
+    """The stop in force at a venue trade time, from an ordered list of
+    (stamp_ms, stop) points; the first point (stamp 0) is the pre-edit stop.
+    venue_ts None -> the newest (current) stop. Empty history -> None."""
+    if not points:
+        return None
+    if venue_ts_ms is None:
+        return points[-1][1]
+    try:
+        ts_ms = int(float(venue_ts_ms))
+    except (TypeError, ValueError):
+        return points[-1][1]
+    eff = points[0][1]
+    for stamp, stop in points:
+        if stamp <= ts_ms:
+            eff = stop
+        else:
+            break
+    return eff
+
+
+def _created_after_venue_ts(trigger: Dict[str, Any], venue_ts_ms: Any) -> bool:
+    """True when the trigger was created AFTER the venue trade time (ms epoch):
+    such a trade must never activate or affect the trigger during replay."""
+    created = trigger.get("created_at")
+    if created is None:
+        return False
+    try:
+        ts_ms = int(float(venue_ts_ms))
+        if isinstance(created, datetime):
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            return created.timestamp() * 1000 > ts_ms
+    except (TypeError, ValueError, OSError):
+        return False
+    return False
+
+
 ROUTER_QUEUE_SIZE = 5_000
 
 # حجم كل symbol queue (الطبقة 2)
@@ -84,6 +125,13 @@ def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
         return d if d.is_finite() else default
     except (InvalidOperation, TypeError, ValueError):
         return default
+
+
+# Symbol keys whose lifecycle COMMITTED during the current worker tick. Set by the worker per tick (a fresh set in that
+# task's context); outside a worker tick (bot threads, other tasks) it is None and notes are ignored, so there is no
+# shared flag a foreign commit could leave behind.
+_TICK_COMMITS: "contextvars.ContextVar[Optional[set]]" = contextvars.ContextVar("cg_tick_commits", default=None)
+_REBUILD_RETRY_DELAYS = (0, 1.0, 3.0)  # seconds before each rebuild attempt
 
 
 class AlertService:
@@ -142,6 +190,39 @@ class AlertService:
         self._bg_loop: Optional[asyncio.AbstractEventLoop] = None
         self.streamer: Optional[PriceStreamer] = None
         self._last_tick_at: Optional[float] = None  # time.monotonic() of last routed tick
+        self._symbol_last_tick: Dict[str, float] = {}  # key -> monotonic of last tick for that symbol key
+        # Symbols whose stream is degraded (gap/backfill failure/local saturation).
+        # Visibility mirror for /ready/diagnostics; evaluation gating itself is
+        # worker-local and ordered through the per-symbol queues (never racy).
+        # A symbol leaves this set only via a consumed resync_done/unsubscribed.
+        self._degraded_symbols: set = set()
+        self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
+        self._replay_horizon_local: Dict[str, set] = {}  # fallback horizon map when no streamer is attached
+        # Read-only diagnostics state (written by the background loop, copied under _diag_lock by readers).
+        self._diag_lock = threading.Lock()
+        self._instance_id: str = uuid.uuid4().hex
+        self._index_generation: int = 0
+        self._index_built_at: Optional[float] = None
+        self._index_counts: Dict[str, int] = {"symbols": 0, "recommendation": 0, "user_trade": 0}
+        self._worker_stats: Dict[str, Dict[str, Any]] = {}
+        self._trigger_loaded: Dict[Any, Any] = {}  # (item_type, id) -> (generation, via, monotonic)
+        # Stop-edit history: (item_type, id) -> ordered [(venue_stamp_ms, stop)],
+        # first point (stamp 0) = stop in force before the first committed edit.
+        self._stop_edits: Dict[Any, list] = {}
+        # Feed watermark per symbol: highest venue_ts (ms) ever observed.
+        self._symbol_last_venue_ts: Dict[str, int] = {}
+        # Ordering guard for rebuilds that read the DB before a stop edit committed (all under _diag_lock):
+        # _patch_seq counts committed-stop patches, _recent_patches keeps the latest per item while a rebuild is
+        # reading, _inflight_reads holds the patch sequence at the start of each running rebuild.
+        self._patch_seq: int = 0
+        self._recent_patches: Dict[Any, Any] = {}  # (item_type, id) -> (seq, Decimal stop)
+        self._inflight_reads: List[int] = []
+        self._workers_started: int = 0
+        self._workers_cleaned: int = 0
+        # Set when a post-commit index rebuild could not be scheduled (loop not running yet or already closed).
+        # The background runner honours it as its first action once the loop actually runs.
+        self._rebuild_missed: bool = False
+        self._mutated_keys: set = set()  # symbol keys whose lifecycle changed in the current tick (inline index refresh)
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -173,6 +254,98 @@ class AlertService:
         if self._last_tick_at is None:
             return None
         return time.monotonic() - self._last_tick_at
+
+    def degraded_symbols(self) -> List[str]:
+        """Symbols whose price stream is degraded (evaluation suspended)."""
+        return sorted(self._degraded_symbols)
+
+    def symbol_tick_ages(self) -> Dict[str, float]:
+        """Per-symbol-key seconds since the last routed tick (monotonic clock)."""
+        now = time.monotonic()
+        return {key: round(now - ts, 1) for key, ts in self._symbol_last_tick.items()}
+
+    def _mark_tick_finished(self, key: str) -> None:
+        with self._diag_lock:
+            st = self._worker_stats.get(key)
+            if st is not None:
+                st["tick_finished"] = time.monotonic()
+                st["processed"] = st.get("processed", 0) + 1
+
+    def diagnostics(self, rec_id: Optional[int] = None) -> Dict[str, Any]:
+        """Read-only monitoring snapshot for the authenticated internal diagnostics route.
+
+        Never mutates loop/thread state: it copies plain dicts under a short lock. Aggregates carry no symbol or
+        item value. When rec_id is given, only that recommendation's cached trigger and its symbol worker are
+        described (cached stop/entry/targets as the evaluator holds them), so the caller can compare them with the DB.
+        """
+        now = time.monotonic()
+        with self._diag_lock:
+            index = {k: list(v) for k, v in self.active_triggers.items()}
+            stats = {k: dict(v) for k, v in self._worker_stats.items()}
+            loaded = dict(self._trigger_loaded)
+            started, cleaned = self._workers_started, self._workers_cleaned
+            generation, built_at, counts = self._index_generation, self._index_built_at, dict(self._index_counts)
+        workers = dict(self._symbol_workers)
+
+        def age(t):
+            return None if not t else round(now - t, 1)
+
+        trigger_keys = [k for k, v in index.items() if v]
+        ticked = [stats[k] for k in trigger_keys if stats.get(k, {}).get("processed")]
+        never_ticked = sum(1 for k in trigger_keys if not stats.get(k, {}).get("processed"))
+        out: Dict[str, Any] = {
+            "instance_id": self._instance_id,
+            "index_generation": generation,
+            "index_age_seconds": age(built_at),
+            "index_symbols": counts["symbols"],
+            "index_recommendation_triggers": counts["recommendation"],
+            "index_user_trade_triggers": counts["user_trade"],
+            "workers_started": started,
+            "workers_finished_now": sum(1 for k in trigger_keys if workers.get(k) is not None and workers[k].done()),
+            "workers_missing_now": sum(1 for k in trigger_keys if workers.get(k) is None),
+            "workers_cleaned": cleaned,
+            "never_ticked_symbols": never_ticked,
+            "ticked_stalest_age_seconds": (round(max(now - st["tick_finished"] for st in ticked), 1) if ticked else None),
+            # Per-symbol stream health detail lives here (authenticated route
+            # only). /ready exposes aggregate counts, never symbol names.
+            "degraded_symbols": sorted(self._degraded_symbols),
+            "symbol_tick_age_seconds": self.symbol_tick_ages(),
+        }
+        if rec_id is not None:
+            out["recommendation"] = self._describe_recommendation(rec_id, index, stats, loaded, workers, now)
+        return out
+
+    def _describe_recommendation(self, rec_id, index, stats, loaded, workers, now) -> Dict[str, Any]:
+        for key, trigs in index.items():
+            for t in trigs:
+                if t.get("item_type") == "recommendation" and t.get("id") == rec_id:
+                    st = stats.get(key, {})
+                    w = workers.get(key)
+                    lg = loaded.get(("recommendation", rec_id))
+
+                    def age(x):
+                        return None if not x else round(now - x, 1)
+
+                    return {
+                        "found": True,
+                        "status": str(getattr(t.get("status"), "value", t.get("status"))),
+                        "side": t.get("side"),
+                        "cached_entry": str(t.get("entry")),
+                        "cached_stop_loss": str(t.get("stop_loss")),
+                        "cached_targets": [str(x.get("price")) for x in (t.get("targets") or [])],
+                        "processed_events": sorted(str(e) for e in (t.get("processed_events") or [])),
+                        "trigger_loaded_generation": lg[0] if lg else None,
+                        "trigger_loaded_via": lg[1] if lg else None,
+                        "trigger_loaded_age_seconds": age(lg[2]) if lg else None,
+                        "worker_state": "missing" if w is None else ("finished" if w.done() else "alive"),
+                        "ticks_processed": st.get("processed", 0),
+                        "last_candle_low": st.get("low"),
+                        "last_candle_high": st.get("high"),
+                        "last_tick_started_age_seconds": age(st.get("tick_started")),
+                        "last_tick_finished_age_seconds": age(st.get("tick_finished")),
+                        "last_evaluated_triggers": st.get("n_triggers"),
+                    }
+        return {"found": False}
 
     # ─────────────────────────────────────────────────────────────────────────
     # Background runner
@@ -244,6 +417,9 @@ class AlertService:
                             if t.get("item_type") == "recommendation":
                                 self.strategy_engine.initialize_state_for_recommendation(t)
 
+                # A post-commit rebuild that could not be scheduled before the loop ran is honoured as soon as it runs.
+                loop.create_task(self._rebuild_if_missed())
+
                 log.info(
                     "AlertService v30 started — "
                     "Partitioned Processing active."
@@ -284,6 +460,41 @@ class AlertService:
         while True:
             try:
                 payload = await self.price_queue.get()
+
+                # ── Stream control messages (not ticks; never counted as liveness) ──
+                # Controls are dispatched INTO the per-symbol worker queues, in
+                # order with the ticks they delimit, so a resync_done can never
+                # overtake a queued replay tick. Only symbols with no worker at
+                # all are handled inline (nothing queued exists to race with).
+                if isinstance(payload, dict) and payload.get("control"):
+                    ctrl = str(payload.get("control"))
+                    sym = str(payload.get("symbol") or "").upper()
+                    if ctrl == "resync_start" and sym:
+                        # Compute the per-id replay horizon NOW (FIFO point):
+                        # ids loaded into the index at or before the gap start.
+                        # Trigger created during the gap -> loaded after the gap
+                        # start -> outside the horizon (activation horizon).
+                        gap_mono = payload.get("gap_started_mono")
+                        async with self._triggers_lock:
+                            horizons = self._compute_symbol_horizon(sym, gap_mono)
+                        self._replay_snapshot_map().update(horizons)
+                        self._degraded_symbols.add(sym)
+                        log.critical(
+                            "AlertService: %s stream degraded — evaluation of live ticks suspended until resync.",
+                            sym,
+                        )
+                        for k in [k for k in list(self._symbol_queues) if k.split(":")[0] == sym]:
+                            await self._dispatch_to_symbol(k, payload)
+                    elif ctrl in ("resync_done", "unsubscribed") and sym:
+                        keys = [k for k in list(self._symbol_queues) if k.split(":")[0] == sym]
+                        if keys:
+                            for k in keys:
+                                await self._dispatch_to_symbol(k, payload)
+                        else:
+                            self._clear_symbol_resync_state(sym)
+                    self.price_queue.task_done()
+                    continue
+
                 self._last_tick_at = time.monotonic()
 
                 # ── استخراج الرمز ──────────────────────────────────────
@@ -297,9 +508,13 @@ class AlertService:
                     self.price_queue.task_done()
                     continue
 
-                key = f"{(symbol or '').upper()}:{market}"
+                symbol_upper = (symbol or '').upper()
+                key = f"{symbol_upper}:{market}"
+                self._symbol_last_tick[key] = time.monotonic()
 
                 # ── تحديث cache للـ WebApp (هنا في Router لا في Worker) ──
+                # Single-writer, single-venue: the payload's own venue only,
+                # never dual-written into the other venue's key.
                 try:
                     from capitalguard.infrastructure.core_engine import core_cache
                     close_raw = (
@@ -308,19 +523,19 @@ class AlertService:
                     )
                     if close_raw:
                         await core_cache.set(
-                            f"price:FUTURES:{symbol}", float(close_raw), ttl=60
-                        )
-                        await core_cache.set(
-                            f"price:SPOT:{symbol}", float(close_raw), ttl=60
+                            f"price:{str(market).upper()}:{symbol_upper}",
+                            float(close_raw),
+                            ttl=10,
                         )
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:266", _exc, level=logging.WARNING)
 
                 # ── تحقق من وجود triggers لهذا الرمز ─────────────────
+                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
                 async with self._triggers_lock:
                     has_triggers = bool(self.active_triggers.get(key))
 
-                if not has_triggers:
+                if not has_triggers and not is_replay:
                     self.price_queue.task_done()
                     continue
 
@@ -347,18 +562,43 @@ class AlertService:
             if key not in self._symbol_queues:
                 q = asyncio.Queue(maxsize=SYMBOL_QUEUE_SIZE)
                 self._symbol_queues[key] = q
+                # A worker created mid-resync inherits the symbol's degraded
+                # state until the ordered resync_done reaches it.
+                if key.split(":")[0] in self._degraded_symbols:
+                    self._worker_degraded.add(key)
                 task = asyncio.ensure_future(self._symbol_worker(key, q))
                 self._symbol_workers[key] = task
+                with self._diag_lock:
+                    self._workers_started += 1
                 log.debug("AlertService: created worker for %s", key)
 
             q = self._symbol_queues[key]
+
+        # Controls are rare and delimit evaluation windows: they are NEVER
+        # dropped. A bounded blocking put is safe because workers always drain.
+        if isinstance(payload, dict) and payload.get("control"):
+            await q.put(payload)
+            return
 
         # لا تسقط الملاحظة بصمت عند saturation؛ اجعل الفشل مرئيًا للمشغل.
         try:
             q.put_nowait(payload)
         except asyncio.QueueFull:
+            # Fail-closed AND self-healing: the dropped tick is an unfilled
+            # evaluation gap — degrade the symbol (loud, /ready goes red) and
+            # ask the stream to resync from the dropped tick's id so the gap
+            # is backfilled and replayed instead of silently continuing.
+            symbol = key.split(":")[0]
+            self._degraded_symbols.add(symbol)
+            try:
+                agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
+                client = getattr(getattr(self, "streamer", None), "client", None)
+                if client is not None and agg_id is not None:
+                    client.request_resync(symbol, int(agg_id))
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
             log.critical(
-                "Financial observation queue saturated",
+                "Financial observation queue saturated; symbol degraded and resync requested",
                 extra={"symbol": key, "queue_size": q.qsize(), "queue_capacity": q.maxsize},
             )
             raise
@@ -366,6 +606,45 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
     # Tier 2 — Per-Symbol Worker
     # ─────────────────────────────────────────────────────────────────────────
+
+    def _replay_snapshot_map(self) -> Dict[str, set]:
+        """The live per-key replay-horizon map (id sets), on the streamer when
+        one is attached, else a service-local fallback."""
+        if self.streamer is not None:
+            snap = getattr(self.streamer, "replay_snapshot", None)
+            if isinstance(snap, dict):
+                return snap
+            try:
+                self.streamer.replay_snapshot = {}
+                return self.streamer.replay_snapshot
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:replay_snapshot_map", _exc, level=logging.WARNING)
+        return self._replay_horizon_local
+
+    def _compute_symbol_horizon(self, symbol: str, gap_mono: Optional[float]) -> Dict[str, set]:
+        """Per-key SET OF TRIGGER IDS loaded into the index at or before the
+        gap start. Callers hold _triggers_lock. An id whose load time is
+        unknown is included (fail-open beats a silently skipped evaluation)."""
+        horizons: Dict[str, set] = {}
+        for k, trigs in self.active_triggers.items():
+            if k.split(":")[0] != symbol:
+                continue
+            ids = set()
+            for t in trigs:
+                loaded = self._trigger_loaded.get((t.get("item_type"), t.get("id")))
+                if gap_mono is not None and loaded is not None and loaded[2] > gap_mono:
+                    continue  # created/loaded during the gap: outside the horizon
+                ids.add(t.get("id"))
+            horizons[k] = ids
+        return horizons
+
+    def _clear_symbol_resync_state(self, symbol: str) -> None:
+        snap = self._replay_snapshot_map()
+        for k in [k for k in snap if k.split(":")[0] == symbol]:
+            snap.pop(k, None)
+        for k in [k for k in self._worker_degraded if k.split(":")[0] == symbol]:
+            self._worker_degraded.discard(k)
+        self._degraded_symbols.discard(symbol)
 
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
@@ -377,11 +656,27 @@ class AlertService:
             try:
                 payload = await queue.get()
 
+                # ── Ordered stream controls (in FIFO with this key's ticks) ──
+                if isinstance(payload, dict) and payload.get("control"):
+                    ctrl = str(payload.get("control"))
+                    sym = key.split(":")[0]
+                    if ctrl == "resync_start":
+                        self._worker_degraded.add(key)
+                    elif ctrl == "resync_done":
+                        self._replay_snapshot_map().pop(key, None)
+                        self._worker_degraded.discard(key)
+                        if not any(k.split(":")[0] == sym for k in self._replay_snapshot_map()):
+                            self._degraded_symbols.discard(sym)
+                    elif ctrl == "unsubscribed":
+                        self._clear_symbol_resync_state(sym)
+                    queue.task_done()
+                    continue
+
                 # ── استخراج بيانات التيك ──────────────────────────────
                 if isinstance(payload, (list, tuple)):
                     if len(payload) == 4:
                         symbol, market, low_raw, high_raw = payload
-                        close_raw = high_raw
+                        close_raw = None  # no close in a 4-tuple: the stop fill falls back to the stop level
                     elif len(payload) >= 5:
                         symbol, market, low_raw, high_raw, close_raw = payload[:5]
                     else:
@@ -392,7 +687,7 @@ class AlertService:
                     market    = payload.get("market", "Futures")
                     low_raw   = payload.get("low")
                     high_raw  = payload.get("high")
-                    close_raw = payload.get("close", high_raw)
+                    close_raw = payload.get("close")  # absent -> None, never a manufactured high
                 else:
                     queue.task_done()
                     continue
@@ -400,7 +695,7 @@ class AlertService:
                 try:
                     low_price   = Decimal(str(low_raw))
                     high_price  = Decimal(str(high_raw))
-                    close_price = Decimal(str(close_raw))
+                    close_price = Decimal(str(close_raw)) if close_raw is not None else None
                 except Exception:
                     queue.task_done()
                     continue
@@ -408,45 +703,97 @@ class AlertService:
                 tick = {
                     "high":  high_price,
                     "low":   low_price,
-                    "close": close_price,
+                    "close": close_price if close_price is not None else high_price,
+                    # Wall-clock routing time is the evaluation clock (strategy
+                    # engine last_tick_ts). The venue trade time travels
+                    # separately and never substitutes for it.
                     "ts":    int(time.time()),
+                    "venue_ts": payload.get("venue_ts") if isinstance(payload, dict) else None,
+                    "agg_id":   payload.get("agg_id") if isinstance(payload, dict) else None,
                 }
 
                 # ── snapshot triggers لهذا الرمز ──────────────────────
+                # Replay (backfill) ticks evaluate the CURRENT committed index
+                # entries for the horizon id-set only — never stale copies — so
+                # an activation or edit committed during the gap is honoured,
+                # while triggers created during the gap stay outside.
+                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
+
+                if not is_replay and key in self._worker_degraded:
+                    # Ordered gating: a non-replay tick behind a resync_start is
+                    # suspended until this worker consumes the resync_done.
+                    queue.task_done()
+                    continue
+
                 async with self._triggers_lock:
-                    triggers_for_key = list(self.active_triggers.get(key, []))
+                    current = list(self.active_triggers.get(key, []))
+                if is_replay:
+                    snapshot = self._replay_snapshot_map()
+                    if key in snapshot:
+                        horizon_ids = {
+                            (e.get("id") if isinstance(e, dict) else e)
+                            for e in (snapshot.get(key) or set())
+                        }
+                        triggers_for_key = [t for t in current if t.get("id") in horizon_ids]
+                    else:
+                        # No horizon information (out-of-band replay): never
+                        # silently drop — evaluate the current index.
+                        log.warning("AlertService: replay tick for %s without a horizon entry; evaluating current index.", key)
+                        triggers_for_key = current
+                    venue_ts = payload.get("venue_ts")
+                    if venue_ts is not None:
+                        # Per-id creation horizon: a trade that predates the
+                        # trigger's creation can never activate it.
+                        triggers_for_key = [
+                            t for t in triggers_for_key
+                            if not _created_after_venue_ts(t, venue_ts)
+                        ]
+                    # Stop-edit history: judge this replay tick against the stop
+                    # in force at its venue_ts, never the newest committed stop.
+                    with self._diag_lock:
+                        stop_edits = {k: list(v) for k, v in (getattr(self, "_stop_edits", None) or {}).items()}
+                    if stop_edits:
+                        substituted = []
+                        for t in triggers_for_key:
+                            pts = stop_edits.get((t.get("item_type"), t.get("id")))
+                            if pts:
+                                eff = _stop_in_force(pts, venue_ts)
+                                if eff is not None and eff != t.get("stop_loss"):
+                                    t = dict(t)
+                                    t["stop_loss"] = eff
+                            substituted.append(t)
+                        triggers_for_key = substituted
+                else:
+                    triggers_for_key = current
 
                 if not triggers_for_key:
-                    # لا توصيات نشطة → نظّف الـ worker
                     queue.task_done()
+                    if is_replay:
+                        continue  # replay tick with an empty horizon: skip, keep the worker
+                    # لا توصيات نشطة → نظّف الـ worker
                     await self._cleanup_worker(key)
                     return
 
+                with self._diag_lock:
+                    st = self._worker_stats.setdefault(key, {"processed": 0})
+                    st["tick_started"] = time.monotonic()
+                    st["low"], st["high"] = str(low_price), str(high_price)
+                    st["n_triggers"] = len(triggers_for_key)
+                    vts = payload.get("venue_ts") if isinstance(payload, dict) else None
+                    wm = getattr(self, "_symbol_last_venue_ts", None)
+                    if isinstance(vts, (int, float)) and wm is not None:
+                        sym = key.split(":")[0]
+                        if vts > wm.get(sym, 0):
+                            wm[sym] = int(vts)
+
+                _TICK_COMMITS.set(set())
                 # ── Evaluation ────────────────────────────────────────
-                rec_triggers   = [t for t in triggers_for_key if t.get("item_type") == "recommendation"]
-                other_triggers = [t for t in triggers_for_key if t.get("item_type") != "recommendation"]
-
-                strategy_actions: List[BaseAction] = []
-                if rec_triggers:
-                    try:
-                        batch = await self.strategy_engine.evaluate_batch(rec_triggers, tick)
-                        if batch:
-                            strategy_actions.extend(batch)
-                    except Exception as _e:
-                        log.error("evaluate_batch failed key=%s (%s)", key, type(_e).__name__)
-
-                for trig in other_triggers:
-                    try:
-                        acts = await self.strategy_engine.evaluate(trig, tick)
-                        if acts:
-                            strategy_actions.extend(acts)
-                    except Exception as _e:
-                        log.error("evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
+                strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
 
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
                     try:
-                        acts = await self._evaluate_core_triggers(trig, high_price, low_price)
+                        acts = await self._evaluate_core_triggers(trig, high_price, low_price, close_price)
                         if acts:
                             core_actions.extend(acts)
                     except Exception as _e:
@@ -455,56 +802,16 @@ class AlertService:
                 all_actions = strategy_actions + core_actions
 
                 if not all_actions:
+                    await self._refresh_index_if_mutated(key)
+                    self._mark_tick_finished(key)
                     queue.task_done()
                     continue
 
-                # ── تنفيذ Actions ─────────────────────────────────────
-                close_action = next(
-                    (a for a in all_actions if isinstance(a, CloseAction)), None
-                )
-                if close_action:
-                    try:
-                        await self.lifecycle_service.close_recommendation_async(
-                            rec_id=close_action.rec_id,
-                            user_id=self._find_user_id_for_rec(
-                                close_action.rec_id, triggers_for_key
-                            ),
-                            exit_price=close_action.price,
-                            reason=getattr(close_action, "reason", "CLOSE"),
-                            rebuild_alerts=False,
-                        )
-                    except Exception as _e:
-                        log.error("close_recommendation_async failed rec=%s (%s)", close_action.rec_id, type(_e).__name__)
-                    try:
-                        self.strategy_engine.clear_state(close_action.rec_id)
-                    except Exception as _exc:
-                        _log_swallowed(log, "alert_service:430", _exc, level=logging.WARNING)
-                    queue.task_done()
-                    continue
-
-                for act in all_actions:
-                    try:
-                        if isinstance(act, MoveSLAction):
-                            await self.lifecycle_service.update_sl_for_user_async(
-                                rec_id=act.rec_id,
-                                user_id=self._find_user_id_for_rec(
-                                    act.rec_id, triggers_for_key
-                                ),
-                                new_sl=act.new_sl,
-                            )
-                        elif isinstance(act, AlertAction):
-                            if hasattr(self.lifecycle_service, "send_alert_async"):
-                                try:
-                                    await self.lifecycle_service.send_alert_async(
-                                        rec_id=act.rec_id,
-                                        level=getattr(act, "level", "info"),
-                                        message=getattr(act, "message", ""),
-                                        metadata=getattr(act, "metadata", None),
-                                    )
-                                except Exception as _exc:
-                                    _log_swallowed(log, "alert_service:454", _exc, level=logging.WARNING)
-                    except Exception as _e:
-                        log.error("Action %s failed rec=%s (%s)", type(act), getattr(act, "rec_id", None), type(_e).__name__)
+                try:
+                    await self._dispatch_actions(all_actions, triggers_for_key)
+                    await self._refresh_index_if_mutated(key)
+                finally:
+                    self._mark_tick_finished(key)
 
                 queue.task_done()
 
@@ -514,10 +821,120 @@ class AlertService:
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
 
+    def note_committed_mutation(self, asset: Any, market: Any) -> None:
+        """Called by the lifecycle right after a COMMIT. Inside a worker tick it records the symbol key, so the worker
+        refreshes the index even if a later step of the handler (card update, notification) raises. Never raises.
+        The key mirrors the index builder exactly (asset.upper():market, a NULL recommendation market is indexed as 'None')."""
+        try:
+            bag = _TICK_COMMITS.get()
+            if bag is not None:
+                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{market}")
+        except Exception as _e:
+            log.error("note_committed_mutation failed (%s)", type(_e).__name__)
+
+    def _mark_mutated(self, trigger: Dict[str, Any]) -> None:
+        """A lifecycle handler is about to change this trigger's item (activation, target hit, invalidation). Remember the
+        symbol key so the worker refreshes the index before it evaluates the next queued tick."""
+        try:
+            key = f"{str(trigger.get('asset')).upper()}:{trigger.get('market', 'Futures')}"
+            self._mutated_keys.add(key)
+        except Exception as _e:
+            log.error("mark_mutated failed (%s)", type(_e).__name__)
+
+    async def _refresh_index_if_mutated(self, key: str) -> None:
+        """Post-commit rebuilds are only SCHEDULED on the loop, so a tick already queued behind the mutating tick would be
+        judged against the old snapshot and a one-time touch of the new level could be lost for good. Refresh once, inline,
+        for this symbol before the worker takes the next tick. Single attempt: on failure the scheduled retrying rebuild and
+        the periodic sync stay the fallbacks. Other symbols' workers are not blocked."""
+        bag = _TICK_COMMITS.get()
+        committed = bool(bag) and key in bag
+        if bag is not None:
+            bag.discard(key)
+        if key not in self._mutated_keys and not committed:
+            return
+        self._mutated_keys.discard(key)
+        try:
+            await self.build_triggers_index_preserving_state()
+        except Exception as _e:
+            log.error("Inline index refresh failed (%s)", type(_e).__name__)
+
+    async def _dispatch_actions(self, all_actions: List[BaseAction], triggers_for_key: List[Dict[str, Any]]) -> None:
+        """Run strategy/core actions. Every action targets a RECOMMENDATION id: an action whose
+        id has no recommendation trigger (e.g. a user-trade id) is never applied (F-54)."""
+        all_actions = [
+            a for a in all_actions
+            if self._find_user_id_for_rec(a.rec_id, triggers_for_key, _present_only=True)
+        ]
+        if not all_actions:
+            return
+        close_action = next(
+            (a for a in all_actions if isinstance(a, CloseAction)), None
+        )
+        if close_action:
+            try:
+                await self.lifecycle_service.close_recommendation_async(
+                    rec_id=close_action.rec_id,
+                    user_id=self._find_user_id_for_rec(
+                        close_action.rec_id, triggers_for_key
+                    ),
+                    exit_price=close_action.price,
+                    reason=getattr(close_action, "reason", "CLOSE"),
+                    rebuild_alerts=False,
+                )
+            except Exception as _e:
+                log.error("close_recommendation_async failed rec=%s (%s)", close_action.rec_id, type(_e).__name__)
+            try:
+                self.strategy_engine.clear_state(close_action.rec_id)
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:430", _exc, level=logging.WARNING)
+            return
+
+        for act in all_actions:
+            try:
+                if isinstance(act, MoveSLAction):
+                    await self.lifecycle_service.update_sl_for_user_async(
+                        rec_id=act.rec_id,
+                        user_id=self._find_user_id_for_rec(
+                            act.rec_id, triggers_for_key
+                        ),
+                        new_sl=act.new_sl,
+                    )
+                elif isinstance(act, AlertAction):
+                    if hasattr(self.lifecycle_service, "send_alert_async"):
+                        try:
+                            await self.lifecycle_service.send_alert_async(
+                                rec_id=act.rec_id,
+                                level=getattr(act, "level", "info"),
+                                message=getattr(act, "message", ""),
+                                metadata=getattr(act, "metadata", None),
+                            )
+                        except Exception as _exc:
+                            _log_swallowed(log, "alert_service:454", _exc, level=logging.WARNING)
+            except Exception as _e:
+                log.error("Action %s failed rec=%s (%s)", type(act), getattr(act, "rec_id", None), type(_e).__name__)
+
+    async def _evaluate_strategy_actions(self, key: str, triggers_for_key: List[Dict[str, Any]], tick: Dict[str, Any]) -> List[BaseAction]:
+        """Strategy-engine actions. Engine state/locks are keyed by bare id, and its
+        actions are applied through recommendation-only lifecycle methods, so only
+        recommendation triggers are evaluated here. UserTrade protection stays
+        unevaluated until B8/D7 defines its own action path (F-54)."""
+        rec_triggers = [t for t in triggers_for_key if t.get("item_type") == "recommendation"]
+        strategy_actions: List[BaseAction] = []
+        if rec_triggers:
+            try:
+                batch = await self.strategy_engine.evaluate_batch(rec_triggers, tick)
+                if batch:
+                    strategy_actions.extend(batch)
+            except Exception as _e:
+                log.error("evaluate_batch failed key=%s (%s)", key, type(_e).__name__)
+        return strategy_actions
+
     async def _cleanup_worker(self, key: str) -> None:
         """يُزيل worker رمز ليس له triggers نشطة."""
         async with self._workers_lock:
             self._symbol_queues.pop(key, None)
+            with self._diag_lock:
+                self._workers_cleaned += 1
             task = self._symbol_workers.pop(key, None)
             if task and not task.done():
                 task.cancel()
@@ -573,6 +990,7 @@ class AlertService:
                     ) if getattr(rec, "profit_stop_trailing_value", None) is not None else None,
                     "profit_stop_active": getattr(rec, "profit_stop_active", False),
                     "original_published_at": None,
+                    "created_at": getattr(rec, "created_at", None),
                 }
 
             elif isinstance(item_orm, UserTrade):
@@ -604,6 +1022,10 @@ class AlertService:
                     "status": trade.status,
                     "order_type": OrderTypeEnum.LIMIT,
                     "market": "Futures",
+                    # The tick stream is Futures-only. A close-based paper stop fill is allowed only when the
+                    # trade's venue is Futures: source rec market Futures, or an untracked manual/forward trade
+                    # (legacy Futures assumption, unverified). Spot, unknown or source-gone keep the stop fill.
+                    "close_fill_ok": user_trade_close_fill_ok(trade),
                     "processed_events": {
                         e.event_type for e in (getattr(trade, "events", []) or [])
                     },
@@ -617,6 +1039,7 @@ class AlertService:
                     "break_even_after_profit_pct": getattr(getattr(trade, "source_recommendation", None), "break_even_after_profit_pct", None),
                     "break_even_buffer": getattr(getattr(trade, "source_recommendation", None), "break_even_buffer", "0"),
                     "original_published_at": trade.original_published_at,
+                    "created_at": getattr(trade, "created_at", None),
                 }
         except Exception as _e:
             log.error("Failed to build trigger data from ORM. (%s)", type(_e).__name__)
@@ -644,9 +1067,15 @@ class AlertService:
             log.error("add_trigger_data failed for %s (%s)", item_id, type(_e).__name__)
 
     def _add_trigger_unsafe(self, key, item_data, item_id, item_type):
-        lst = self.active_triggers.setdefault(key, [])
-        if not any(t["id"] == item_id and t["item_type"] == item_type for t in lst):
-            lst.append(item_data)
+        added = False
+        # In-place dict/list mutation is done under _diag_lock so the threadpool diagnostics snapshot never iterates a live dict.
+        with self._diag_lock:
+            lst = self.active_triggers.setdefault(key, [])
+            if not any(t["id"] == item_id and t["item_type"] == item_type for t in lst):
+                lst.append(item_data)
+                self._trigger_loaded[(item_type, item_id)] = (self._index_generation, "add", time.monotonic())
+                added = True
+        if added:
             if item_type == "recommendation":
                 self.strategy_engine.initialize_state_for_recommendation(item_data)
 
@@ -664,17 +1093,18 @@ class AlertService:
             log.error("remove_single_trigger failed for %s:%s (%s)", item_type, item_id, type(_e).__name__)
 
     def _remove_trigger_unsafe(self, item_type, item_id):
-        for key in list(self.active_triggers.keys()):
-            lst = self.active_triggers.get(key, [])
-            obj = next(
-                (t for t in lst if t["id"] == item_id and t["item_type"] == item_type),
-                None,
-            )
-            if obj:
-                lst.remove(obj)
-                if not lst:
-                    del self.active_triggers[key]
-                break
+        with self._diag_lock:
+            for key in list(self.active_triggers.keys()):
+                lst = self.active_triggers.get(key, [])
+                obj = next(
+                    (t for t in lst if t["id"] == item_id and t["item_type"] == item_type),
+                    None,
+                )
+                if obj:
+                    lst.remove(obj)
+                    if not lst:
+                        del self.active_triggers[key]
+                    break
 
     def _schedule_on_background_loop(self, coroutine_factory, operation: str) -> bool:
         """Submit work to AlertService's loop without crossing event-loop ownership."""
@@ -694,10 +1124,81 @@ class AlertService:
         return True
 
     def schedule_rebuild_index(self) -> bool:
-        """Thread-safe entry point for callers running outside AlertService's loop."""
-        return self._schedule_on_background_loop(
-            lambda: self.build_triggers_index(), "rebuild_triggers_index"
-        )
+        """Thread-safe entry point for callers running outside AlertService's loop.
+
+        Never raises. Returns False when nothing was scheduled; the miss is remembered so the background runner
+        rebuilds as soon as its loop runs (startup window), and is logged at error level (type-only)."""
+        try:
+            ok = self._schedule_on_background_loop(
+                lambda: self._rebuild_with_retry(), "rebuild_triggers_index"
+            )
+        except Exception as _e:
+            log.error("schedule_rebuild_index failed (%s)", type(_e).__name__)
+            ok = False
+        if not ok:
+            self._rebuild_missed = True
+            log.error("AlertService: index rebuild NOT scheduled; stop edits rely on in-place patch and the next rebuild.")
+        return ok
+
+    async def _rebuild_with_retry(self) -> bool:
+        """Rebuild the index; a failed DB read is retried (bounded) instead of leaving the old stops until the safety sync."""
+        for delay in _REBUILD_RETRY_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                if await self.build_triggers_index():
+                    return True
+            except Exception as _e:
+                log.error("Index rebuild attempt raised (%s)", type(_e).__name__)
+        log.error("AlertService: index rebuild failed after retries; old index kept until the next sync.")
+        return False
+
+    async def _rebuild_if_missed(self) -> None:
+        if self._rebuild_missed:
+            self._rebuild_missed = False
+            await self._rebuild_with_retry()
+
+    def apply_committed_stop(self, item_type: str, item_id: Any, new_stop: Any) -> bool:
+        """Synchronous, thread-safe, loop-independent patch of the cached stop for a stop edit that is ALREADY COMMITTED.
+
+        The scheduled rebuild still runs afterwards and realigns everything else; this only closes the window in which
+        a committed protective stop is missing from the in-memory index. Never raises. True if a cached trigger was patched."""
+        try:
+            if new_stop is None:
+                return False
+            stop = new_stop if isinstance(new_stop, Decimal) else Decimal(str(new_stop))
+            if not stop.is_finite() or stop <= 0:
+                return False
+            patched = False
+            with self._diag_lock:
+                if self._inflight_reads:
+                    self._patch_seq += 1
+                    self._recent_patches[(item_type, item_id)] = (self._patch_seq, stop)
+                # The loop thread may add/remove triggers (dict and list mutation) while this runs on another
+                # thread: iterate snapshots, never the live containers.
+                for k, lst in list(self.active_triggers.items()):
+                    for t in list(lst):
+                        if t.get("id") == item_id and t.get("item_type") == item_type:
+                            # Stamp the edit at the symbol's last observed venue
+                            # trade time (feed watermark) so replay judges each gap
+                            # tick against the stop in force at its venue_ts; the
+                            # wall clock is used only when no tick was ever observed
+                            # for the symbol (host clock skew must not move the boundary).
+                            stamp = self._symbol_last_venue_ts.get(k.split(":")[0])
+                            if stamp is None:
+                                stamp = int(time.time() * 1000)
+                            pts = self._stop_edits.setdefault((item_type, item_id), [])
+                            if not pts:
+                                pts.append((0, t["stop_loss"]))  # stop in force before the first edit
+                            t["stop_loss"] = stop
+                            pts.append((max(stamp, pts[-1][0]), stop))
+                            # _trigger_loaded keeps its ORIGINAL stamp: an edit must
+                            # not empty replay horizons computed for an open gap.
+                            patched = True
+            return patched
+        except Exception as _e:
+            log.error("apply_committed_stop failed (%s)", type(_e).__name__)
+            return False
 
     def schedule_add_trigger_data(self, item_data: Dict[str, Any]) -> bool:
         """Thread-safe entry point for adding a trigger from another event loop."""
@@ -705,14 +1206,87 @@ class AlertService:
             lambda: self.add_trigger_data(item_data), "add_trigger_data"
         )
 
-    async def build_triggers_index(self) -> None:
+    def _cached_stop(self, item_type: str, item_id: Any) -> Optional[Decimal]:
+        with self._diag_lock:
+            for lst in list(self.active_triggers.values()):
+                for t in list(lst):
+                    if t.get("id") == item_id and t.get("item_type") == item_type:
+                        try:
+                            return t["stop_loss"] if isinstance(t["stop_loss"], Decimal) else Decimal(str(t["stop_loss"]))
+                        except Exception:
+                            return None
+        return None
+
+    def reconcile_stop_from_db(self, item_type: str, item_id: Any, max_rounds: int = 3) -> str:
+        """Patch-then-verify. After a patch, read the committed stop and, if the cache differs, patch the DB value
+        and verify again. Whichever patcher applies last verifies AFTER its own apply, so a late, out-of-order patch
+        of an older commit is corrected by its own verification, and a commit after the verification read brings its
+        own patch and verification. Returns 'ok', 'not_in_index', 'read_failed' or 'unsettled'. Never raises.
+        On 'read_failed' nothing is claimed: the scheduled rebuild (bounded retry) is the only remaining correction."""
+        try:
+            from capitalguard.infrastructure.db.models import Recommendation as _Rec, UserTrade as _UT
+            model = _Rec if item_type == "recommendation" else _UT if item_type == "user_trade" else None
+            if model is None:
+                return "not_in_index"
+            for _ in range(max_rounds):
+                try:
+                    # Never session_scope() here: it would remove the CALLER's task-scoped session (post-commit path).
+                    with independent_read_session() as session:
+                        row = session.query(model.stop_loss).filter(model.id == item_id).first()
+                    db_stop = None if row is None else row[0]
+                except Exception as _e:
+                    log.error("Stop reconcile read failed (%s)", type(_e).__name__)
+                    return "read_failed"
+                if db_stop is None:
+                    return "not_in_index"
+                cached = self._cached_stop(item_type, item_id)
+                if cached is None:
+                    return "not_in_index"
+                if cached == (db_stop if isinstance(db_stop, Decimal) else Decimal(str(db_stop))):
+                    return "ok"
+                self.apply_committed_stop(item_type, item_id, db_stop)
+            return "unsettled"
+        except Exception as _e:
+            log.error("Stop reconcile failed (%s)", type(_e).__name__)
+            return "read_failed"
+
+    async def build_triggers_index(self) -> bool:
         log.info("AlertService: Building triggers index from DB...")
+        with self._diag_lock:
+            seq0 = self._patch_seq
+            self._inflight_reads.append(seq0)
+        try:
+            return await self._build_triggers_index_inner(seq0)
+        finally:
+            with self._diag_lock:
+                self._inflight_reads.remove(seq0)
+                floor = min(self._inflight_reads) if self._inflight_reads else None
+                self._recent_patches = {
+                    k: v for k, v in self._recent_patches.items() if floor is not None and v[0] > floor
+                }
+
+    async def build_triggers_index_preserving_state(self) -> bool:
+        """Same read and swap as build_triggers_index, but the strategy engine's running per-item state is kept."""
+        with self._diag_lock:
+            seq0 = self._patch_seq
+            self._inflight_reads.append(seq0)
+        try:
+            return await self._build_triggers_index_inner(seq0, True)
+        finally:
+            with self._diag_lock:
+                self._inflight_reads.remove(seq0)
+                floor = min(self._inflight_reads) if self._inflight_reads else None
+                self._recent_patches = {
+                    k: v for k, v in self._recent_patches.items() if floor is not None and v[0] > floor
+                }
+
+    async def _build_triggers_index_inner(self, seq0: int, preserve_engine_state: bool = False) -> bool:
         try:
             with session_scope() as session:
                 items = self.repo.list_all_active_triggers_data(session)
         except Exception as _e:
             log.error("Failed reading triggers from DB. (%s)", type(_e).__name__)
-            return
+            return False
 
         new_index: Dict[str, List[Dict[str, Any]]] = {}
         for d in items:
@@ -729,19 +1303,81 @@ class AlertService:
 
         if self._triggers_lock is not None:
             async with self._triggers_lock:
-                self._apply_new_index(new_index)
+                self._apply_new_index(new_index, seq0, preserve_engine_state)
         else:
             with self._sync_lock:
-                self._apply_new_index(new_index)
+                self._apply_new_index(new_index, seq0, preserve_engine_state)
 
         total = sum(len(v) for v in new_index.values())
         log.info(
             "AlertService: index built — %d symbols, %d triggers.",
             len(new_index), total,
         )
+        return True
 
-    def _apply_new_index(self, new_index: Dict) -> None:
-        self.active_triggers = new_index
+    def _apply_new_index(self, new_index: Dict, read_started_seq: Optional[int] = None,
+                         preserve_engine_state: bool = False) -> None:
+        now = time.monotonic()
+        with self._diag_lock:
+            # A stop edit that committed (and was patched) after this rebuild started reading may be missing from
+            # the rows it read. Re-apply the latest such patch per item; the swap and the re-apply are atomic with
+            # respect to apply_committed_stop (same lock), so no edit falls between the old and the new dict.
+            if read_started_seq is not None:
+                for (it, iid), (seq, stop) in self._recent_patches.items():
+                    if seq > read_started_seq:
+                        for lst in new_index.values():
+                            for t in lst:
+                                if t.get("id") == iid and t.get("item_type") == it:
+                                    t["stop_loss"] = stop
+            self.active_triggers = new_index
+            # Stop-edit history lives on the service (the worker reads it, not
+            # the dicts): only PRUNE entries for triggers that left the index.
+            # Re-applying the newest point here would override a fresher DB read;
+            # edits a rebuild missed are already covered by _recent_patches above.
+            live_ids = {(t.get("item_type"), t.get("id")) for v in new_index.values() for t in v}
+            for gone in [k for k in self._stop_edits if k not in live_ids]:
+                self._stop_edits.pop(gone, None)
+            # The streamer's safety sweep reads the dict it was handed at start; keep it pointing at the live index.
+            _set_ref = getattr(self.streamer, "set_active_triggers_ref", None) if getattr(self, "streamer", None) else None
+            if callable(_set_ref):
+                try:
+                    _set_ref(new_index)
+                except Exception as _e:
+                    log.error("Streamer index ref refresh failed (%s)", type(_e).__name__)
+            self._index_generation += 1
+            self._index_built_at = now
+            self._index_counts = {
+                "symbols": len(new_index),
+                "recommendation": sum(1 for v in new_index.values() for t in v if t.get("item_type") == "recommendation"),
+                "user_trade": sum(1 for v in new_index.values() for t in v if t.get("item_type") == "user_trade"),
+            }
+            gen = self._index_generation
+            # Preserve the ORIGINAL load stamp for triggers that were already
+            # indexed: a rebuild must not restamp them, or a replay horizon
+            # computed for a gap that started before the rebuild silently
+            # empties and real gap touches are lost. Only genuinely new
+            # triggers get the rebuild's stamp.
+            prev_loaded = self._trigger_loaded
+            self._trigger_loaded = {
+                (t.get("item_type"), t.get("id")): prev_loaded.get(
+                    (t.get("item_type"), t.get("id")), (gen, "rebuild", now)
+                )
+                for v in new_index.values() for t in v
+            }
+        if preserve_engine_state:
+            # Inline per-tick refresh: keep the running engine state (highest/lowest, profit zone, trailing stop) of items
+            # that are still indexed; initialise only new items; drop only items that left the index.
+            _state = getattr(self.strategy_engine, "_state", None)
+            if isinstance(_state, dict):
+                live = {t.get("id") for v in new_index.values() for t in v
+                        if t.get("item_type") in {"recommendation", "user_trade"}}
+                for gone in [i for i in list(_state) if i not in live]:
+                    self.strategy_engine.clear_state(gone)
+                for triggers in new_index.values():
+                    for t in triggers:
+                        if t.get("item_type") in {"recommendation", "user_trade"} and t.get("id") not in _state:
+                            self.strategy_engine.initialize_state_for_recommendation(t)
+                return
         self.strategy_engine.clear_all_states()
         for triggers in new_index.values():
             for t in triggers:
@@ -781,11 +1417,34 @@ class AlertService:
             if cond == "ENTRY":        return high_price >= target_price
         return False
 
+    @staticmethod
+    def _paper_stop_fill(side: Optional[str], stop: Any, observed: Optional[Decimal]) -> Any:
+        """Prospective paper stop fill: never better than the stop.
+        LONG sells: min(stop, observed). SHORT buys: max(stop, observed).
+        No observed price (None/non-finite) -> the stop level, as before.
+        Only called after the SL condition is met; TP and entry are unchanged."""
+        try:
+            stop_d = Decimal(str(stop))
+            if observed is None:
+                return stop
+            obs = Decimal(str(observed))
+            if not obs.is_finite() or obs <= 0:
+                return stop
+        except (InvalidOperation, ValueError, TypeError):
+            return stop
+        s = (side or "").upper()
+        if s == "LONG":
+            return min(stop_d, obs)
+        if s == "SHORT":
+            return max(stop_d, obs)
+        return stop
+
     async def _evaluate_core_triggers(
         self,
         trigger: Dict[str, Any],
         high_price: Decimal,
         low_price: Decimal,
+        close_price: Optional[Decimal] = None,
     ) -> List[BaseAction]:
         actions: List[BaseAction] = []
         item_id         = trigger.get("id")
@@ -803,16 +1462,18 @@ class AlertService:
                         side, low_price, high_price, sl_price, "SL"
                     ):
                         await self.lifecycle_service.process_invalidation_event(item_id)
+                        self._mark_mutated(trigger)
                     elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, entry_price, "ENTRY"
                     ):
                         await self.lifecycle_service.process_activation_event(item_id)
+                        self._mark_mutated(trigger)
 
                 elif status == RecommendationStatusEnum.ACTIVE:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            actions.append(CloseAction(rec_id=item_id, price=sl_price, reason="SL_HIT"))
+                            actions.append(CloseAction(rec_id=item_id, price=self._paper_stop_fill(side, sl_price, close_price), reason="SL_HIT"))
                             return actions
 
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):
@@ -821,6 +1482,7 @@ class AlertService:
                         tp_price = Decimal(str(target.get("price")))
                         if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
                             await self.lifecycle_service.process_tp_hit_event(item_id, i, tp_price)
+                            self._mark_mutated(trigger)
 
             elif item_type == "user_trade":
                 if status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
@@ -834,16 +1496,20 @@ class AlertService:
                         side, low_price, high_price, sl_price, "SL"
                     ):
                         await self.lifecycle_service.process_user_trade_invalidation_event(item_id, sl_price)
+                        self._mark_mutated(trigger)
                     elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, entry_price, "ENTRY"
                     ):
                         await self.lifecycle_service.process_user_trade_activation_event(item_id)
+                        self._mark_mutated(trigger)
 
                 elif status == UserTradeStatusEnum.ACTIVATED:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            await self.lifecycle_service.process_user_trade_sl_hit_event(item_id, sl_price)
+                            await self.lifecycle_service.process_user_trade_sl_hit_event(
+                                item_id, self._paper_stop_fill(side, sl_price, close_price if trigger.get("close_fill_ok", False) else None))
+                            self._mark_mutated(trigger)
                             return actions
 
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):
@@ -852,6 +1518,7 @@ class AlertService:
                         tp_price = Decimal(str(target.get("price")))
                         if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
                             await self.lifecycle_service.process_user_trade_tp_hit_event(item_id, i, tp_price)
+                            self._mark_mutated(trigger)
 
         except Exception as _e:
             log.error("Error evaluating trigger for %s id=%s (%s)", item_type, item_id, type(_e).__name__)
@@ -863,11 +1530,14 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _find_user_id_for_rec(
-        self, rec_id: int, trig_list: List[Dict[str, Any]]
+        self, rec_id: int, trig_list: List[Dict[str, Any]], _present_only: bool = False
     ) -> Optional[str]:
+        """Owner of the RECOMMENDATION trigger with this id. A user-trade trigger with the
+        same number is a different item and never matches (F-54). _present_only returns
+        a truthy marker when a recommendation trigger exists (even without a user_id)."""
         for t in trig_list:
-            if t.get("id") == rec_id:
-                return t.get("user_id")
+            if t.get("item_type") == "recommendation" and t.get("id") == rec_id:
+                return (t.get("user_id") or "present") if _present_only else t.get("user_id")
         return None
 
     def stop(self) -> None:
