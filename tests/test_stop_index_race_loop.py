@@ -19,7 +19,8 @@ def mk(mp):
     mp.setattr(als,"session_scope",contextlib.nullcontext); mp.setattr(als,"independent_read_session",contextlib.nullcontext); mp.setattr(als,"_REBUILD_RETRY_DELAYS",(0,0.05,0.05))
     r=Repo(); s=AlertService(MagicMock(),MagicMock(),r,MagicMock(),streamer=_St()); s.start()
     t=time.monotonic()+5
-    while not s.is_running() and time.monotonic()<t: time.sleep(.02)
+    while time.monotonic()<t and not (s.is_running() and getattr(s,'_bg_loop',None) is not None and s._bg_loop.is_running()): time.sleep(.02)
+    assert s._bg_loop.is_running()
     assert s.schedule_rebuild_index(); time.sleep(.3); return s,r
 def stop(s): return str(s.active_triggers["ETHUSDT:Futures"][0]["stop_loss"])
 def race(mp, fail):

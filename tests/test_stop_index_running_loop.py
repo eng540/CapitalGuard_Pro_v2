@@ -29,6 +29,18 @@ class _Repo:
         return [{"id": 1, "item_type": "recommendation", "asset": "ETHUSDT", "market": "Futures", "stop_loss": self.stop}]
 
 
+def _wait_loop(s, t=5.0):
+    """is_running() is only "thread alive": the loop may not exist or run yet, and an early schedule_rebuild_index()
+    would return False (and queue an extra missed-rebuild read). Wait for the loop itself."""
+    end = time.monotonic() + t
+    while time.monotonic() < end:
+        loop = getattr(s, "_bg_loop", None)
+        if s.is_running() and loop is not None and loop.is_running():
+            return True
+        time.sleep(0.02)
+    return False
+
+
 @pytest.fixture
 def svc(monkeypatch):
     monkeypatch.setattr(als, "session_scope", contextlib.nullcontext)
@@ -38,10 +50,7 @@ def svc(monkeypatch):
     s = AlertService(MagicMock(), MagicMock(), repo, MagicMock(), streamer=_Streamer())
     s.repo_stub = repo
     s.start()
-    deadline = time.monotonic() + 5
-    while not s.is_running() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert s.is_running()
+    assert _wait_loop(s)
     yield s
     s.stop()
 
@@ -153,8 +162,38 @@ def test_loop_rebuild_repoints_the_streamer(monkeypatch):
     s = AlertService(MagicMock(), MagicMock(), _Repo(), MagicMock(), streamer=S())
     s.start()
     try:
-        assert _wait(lambda: s.is_running())
+        assert _wait_loop(s)
         assert s.schedule_rebuild_index() is True
         assert _wait(lambda: S.ref is not None and S.ref is s.active_triggers and s.active_triggers)
+    finally:
+        s.stop()
+
+
+def test_slow_loop_startup_is_waited_for_not_raced(monkeypatch):
+    """Deterministic version of the startup race behind the intermittent failures: with a slow loop creation the thread is
+    alive (is_running) well before the loop runs; scheduling in that window returns False. Waiting for the loop itself
+    removes the race."""
+    import asyncio
+    import threading
+
+    monkeypatch.setattr(als, "session_scope", contextlib.nullcontext)
+    monkeypatch.setattr(als, "independent_read_session", contextlib.nullcontext)
+    real_new_loop = asyncio.new_event_loop
+
+    def slow_new_loop():
+        if threading.current_thread() is not threading.main_thread():
+            time.sleep(0.3)
+        return real_new_loop()
+
+    monkeypatch.setattr(asyncio, "new_event_loop", slow_new_loop)
+    s = AlertService(MagicMock(), MagicMock(), _Repo(), MagicMock(), streamer=_Streamer())
+    s.start()
+    try:
+        assert _wait(lambda: s.is_running(), 2)
+        loop = getattr(s, "_bg_loop", None)
+        assert loop is None or not loop.is_running()  # the window the old wait missed
+        assert s.schedule_rebuild_index() is False
+        assert _wait_loop(s)
+        assert s.schedule_rebuild_index() is True
     finally:
         s.stop()
