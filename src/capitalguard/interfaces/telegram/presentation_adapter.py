@@ -90,6 +90,20 @@ _INTERNAL_FIELDS = {
 }
 
 
+_KNOWN_REPLAY_STATUSES = {"ALREADY_REGISTERED", "BLOCKED", "REVIEW_REQUIRED", "REPLAY_PENDING", "FAILED", "REPLAY_FAILED", "PROGRESSION_FAILED", "PROVIDER_UNAVAILABLE", "PARTIAL_WINDOW", "PARTIAL"}
+
+
+def _partial_reason_line(replay: dict) -> str:
+    """One specific Arabic reason for a replay that has no final result. Never the generic 'not finished' line."""
+    reason = str(replay.get("failure_reason") or "")
+    termination = str(replay.get("termination_reason") or "")
+    if "no evidence" in reason:
+        return "لا محاكاة بعد: لا توجد شموع مكتملة من المنصة للفترة المطلوبة؛ ستُعاد المحاولة عند إعادة التوجيه."
+    if termination == "DATA_TRUNCATED_WHILE_ACTIVE":
+        return "النتيجة غير نهائية: الصفقة ما زالت مفتوحة عند آخر شمعة متاحة، أو البيانات انتهت قبل إغلاقها."
+    if replay.get("coverage_status") in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"}:
+        return "التغطية جزئية: النتيجة قد تتغير."
+    return "لا نتيجة نهائية بعد: التغطية أو البيانات غير مكتملة؛ التفاصيل محفوظة مع الاستخراج."
 NO_ASSET_REPLAY_LINE = "لا محاكاة: الأصل غير مؤكد"
 
 def _value(source: Any, key: str, default: Any = None) -> Any:
@@ -411,6 +425,8 @@ def build_single_result_card(
             "PARTIAL_WINDOW": "⚠️ وصلت المحاكاة إلى G6، لكن التغطية التاريخية جزئية؛ لن يتم احتساب إغلاق أو ربح كامل دون تغطية زمنية كافية.",
             "PARTIAL": "المحاكاة التاريخية جزئية؛ تم حفظ ما توفر.",
         }.get(replay_status, "المحاكاة التاريخية لم تكتمل بعد؛ تم حفظ الاستخراج.")
+        if replay_status in {"REPLAY_PARTIAL", ""} or replay_status not in _KNOWN_REPLAY_STATUSES:
+            replay_message = _partial_reason_line(replay)
         if not _value(candidate, "asset") and replay_status != "ALREADY_REGISTERED":
             # No signal can exist without a confirmed asset, so no replay was ever possible: say that, not "failed".
             replay_message = NO_ASSET_REPLAY_LINE

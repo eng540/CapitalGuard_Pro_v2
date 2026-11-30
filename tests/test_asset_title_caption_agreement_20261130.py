@@ -69,3 +69,17 @@ def test_duplicate_card_without_asset_keeps_registered_line_and_adds_reason():
 def test_card_with_asset_keeps_the_real_failure_reason():
     text = _card("BTCUSDT", "FAILED")
     assert "تعذر تشغيل" in text and "boom" in text and "الأصل غير مؤكد" not in text
+
+
+@pytest.mark.parametrize("replay,needle", [
+    ({"replay_status": "REPLAY_PARTIAL", "failure_reason": "Historical candle provider returned no evidence"}, "لا توجد شموع مكتملة"),
+    ({"replay_status": "REPLAY_PARTIAL", "termination_reason": "DATA_TRUNCATED_WHILE_ACTIVE"}, "ما زالت مفتوحة"),
+    ({"replay_status": "REPLAY_PARTIAL", "coverage_status": "GAPPED"}, "التغطية جزئية"),
+    ({"replay_status": "REPLAY_PARTIAL"}, "لا نتيجة نهائية بعد"),
+    ({"replay_status": "SOMETHING_NEW"}, "لا نتيجة نهائية بعد"),
+])
+def test_partial_replay_card_shows_a_specific_reason_never_the_generic_line(replay, needle):
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    cand = {"asset": "SOLUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}], "market": "FUTURES"}
+    text = build_single_result_card(cand, replay_result=replay).text
+    assert needle in text and "لم تكتمل بعد" not in text

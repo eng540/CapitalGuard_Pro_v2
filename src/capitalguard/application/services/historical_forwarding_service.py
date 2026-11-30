@@ -314,6 +314,8 @@ class HistoricalForwardingService:
                 "termination_reason": result.get("termination_reason"),
                 "exit_timestamp": result.get("exit_timestamp"),
                 "coverage_status": replay.coverage_status,
+                "coverage_ratio": float(replay.coverage_ratio) if replay.coverage_ratio is not None else None,
+                "failure_reason": replay.failure_reason,
                 "run_id": replay.id,
                 "run_ref": replay.run_ref,
             }

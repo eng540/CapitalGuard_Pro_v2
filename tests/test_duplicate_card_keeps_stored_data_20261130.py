@@ -144,3 +144,13 @@ def test_duplicate_card_with_real_builder_has_no_action_buttons_and_creates_no_r
     after = [db_session.execute(select(func.count()).select_from(m)).scalar() for m in models]
     assert after == before
 
+
+
+def test_duplicate_card_builder_returns_no_action_keyboard_directly():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    cand = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}], "market": "FUTURES",
+            "_duplicate_resolution": {"status": "ALREADY_REGISTERED"}}
+    view = build_single_result_card(cand, replay_result={"duplicate": True, "status": "ALREADY_REGISTERED"})
+    markup = view.reply_markup
+    data = [] if markup is None else [b.callback_data or "" for row in markup.inline_keyboard for b in row]
+    assert not any(w in d.lower() for d in data for w in ("create", "confirm", "save", "activate", "publish")), data
