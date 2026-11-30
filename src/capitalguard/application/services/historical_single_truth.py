@@ -27,6 +27,7 @@ REASON_AR = {
     "SIDE_AMBIGUOUS": "كلمات اتجاه متعارضة في الرسالة",
     "SIDE_EVIDENCE_MISMATCH": "الاتجاه لا يطابق كلمته في الرسالة",
     "SIDE_MISSING": "الاتجاه غير مذكور في الرسالة",
+    "SIDE_INFERRED": "الاتجاه مستنتج من ترتيب الأسعار ولم يُذكر صراحة في الرسالة؛ غير قابل للتفعيل",
     "MARKET_NOT_STATED": "السوق (سبوت/فيوتشر) غير مذكور في الرسالة",
     "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
     "TARGET_ORDER": "ترتيب الأهداف غير متدرج",
@@ -91,11 +92,22 @@ def _data(reading: S.Reading) -> dict[str, Any]:
     return {k: v for k, v in data.items() if v is not None and v != []}
 
 
+def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
+    if r is None:
+        return None
+    d = _data(r)
+    return {"asset": d.get("asset"), "side": d.get("side"), "entry": str(d["entry"]) if d.get("entry") is not None else None,
+            "stop_loss": str(d["stop_loss"]) if d.get("stop_loss") is not None else None,
+            "targets": [str(t["price"]) for t in d.get("targets", [])], "market": d.get("market"),
+            "entry_high": (str(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
+            "leverage": d.get("leverage")}
+
+
 def _record(out: S.Outcome, needs_review: bool, reasons: list) -> dict[str, Any]:
     r = out.reading
     return {"mode": RECORD_MODE, "needs_review": needs_review, "attempts": out.attempts, "status": out.status,
             "reasons": [{"code": c, "field": f} for c, f in reasons],
-            "entry_note": entry_note(r) if r else None, "side_source": r.side_source if r else None, "entry_kind": r.entry_kind if r else None,
+            "reading": _reading_json(r), "entry_note": entry_note(r) if r else None, "side_source": r.side_source if r else None, "entry_kind": r.entry_kind if r else None,
             "entries": [{"price": str(e["price"]), "price_to": str(e["price_to"]) if e["price_to"] is not None else None,
                          "pct": str(e["pct"]) if e["pct"] is not None else None} for e in (r.entries if r else [])]}
 
@@ -106,16 +118,30 @@ async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_i
         return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "AI_NOT_CONFIGURED"), None
     out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks)
     if out.status == S.PENDING:
-        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "SINGLE_TRUTH_PENDING"), None
+        # A genuine provider outage goes to the bounded retry queue; a disabled reader gets a visible honest state.
+        failure = "SINGLE_TRUTH_READER_DISABLED" if out.error == "reader_disabled" else "SINGLE_TRUTH_PENDING"
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, failure), None
     if out.status == S.NOT_SIGNAL:
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "single_truth", {}, "AI_NO_SIGNAL"), None
     reading = out.reading
-    if reading is None or reading.kind in ("UPDATE", "RESULT") and not reading.entries:
-        # unreadable after the re-asks (or a non-plan kind with no values): pending retry, never a guess from the parser
+    if reading is None:
+        # unreadable after the re-asks: pending retry, never a guess from the parser
         return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "SINGLE_TRUTH_UNREADABLE"), None
+    if reading.kind != "SIGNAL":
+        if reading.kind == "NOT_SIGNAL" and out.status == S.NEEDS_REVIEW:
+            # the message holds plan words but every reading said non-signal: review with the reason, never a signal card
+            data = _data(reading)
+            reasons = [(f.code, f.field) for f in out.failures]
+            return RoutingDecision(AI_PARSED, True, "PARTIAL", "single_truth", data, "SINGLE_TRUTH_REVIEW"), _record(out, True, reasons)
+        # UPDATE / RESULT / clean NOT_SIGNAL: never staged as a new signal, whatever values they carry
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "single_truth", {}, "AI_NO_SIGNAL"), None
     data = _data(reading)
     reasons = [(f.code, f.field) for f in out.failures]
     status = out.status
+    if reading.side_source == S.SIDE_INFERRED:
+        # an inferred side is shown as inferred, forced to review and never activatable
+        status = S.NEEDS_REVIEW
+        reasons.append(("SIDE_INFERRED", "side"))
     if status == S.READ and data.get("entry") is not None and data.get("stop_loss") is not None and data.get("targets") and data.get("side") and data.get("asset"):
         report = _consistency_report(None, {k: data[k] for k in ("asset", "side", "entry", "stop_loss", "targets")})
         if report is None or not report.is_consistent:
@@ -144,3 +170,44 @@ def review_reasons_ar(record: Any) -> list:
 
 def entry_note_from_record(record: Any) -> Optional[str]:
     return record.get("entry_note") if isinstance(record, dict) and record.get("mode") == RECORD_MODE else None
+
+
+def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Optional[dict]:
+    """The stored single-truth record of a receipt, or None (other modes, missing receipt, any error)."""
+    try:
+        if not receipt_id:
+            return None
+        receipt = session.get(receipt_model, int(receipt_id))
+        rec = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
+        return rec if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE else None
+    except Exception:
+        return None
+
+
+_REQUIRED = ("asset", "side", "entry", "stop_loss", "targets")
+
+
+def projection_from_record(record: dict, base: dict, default_market: Optional[str]) -> dict:
+    """The semantic projection of a single-truth receipt: the AI reading is the canonical record. The text/image candidate
+    rows stay as evidence only; they can neither override a value nor create a conflict. Format-only operator."""
+    r = record.get("reading") or {}
+    canonical = {"asset": r.get("asset"), "direction": r.get("side"), "side": r.get("side"), "entry": r.get("entry"),
+                 "stop_loss": r.get("stop_loss"), "targets": list(r.get("targets") or []), "leverage": r.get("leverage")}
+    if r.get("entry_high"):
+        canonical["entry_high"] = r["entry_high"]
+    missing = [k for k in _REQUIRED if not canonical.get(k)]
+    explicit = r.get("market")
+    market = explicit or (str(default_market).strip().upper() if default_market else None)
+    canonical["market"] = market
+    resolution = {"value": market, "source": "EXPLICIT" if explicit else ("POLICY_DEFAULT" if market else None)}
+    if explicit:
+        resolution["stated_in"] = "TEXT"
+    if market is None:
+        missing.append("market")
+    status = "INCOMPLETE" if missing else ("AMBIGUOUS" if record.get("needs_review") else "SUCCESS")
+    out = dict(base)
+    evidence = {k: [dict(e, final_semantic_status=status) for e in v] for k, v in (base.get("field_evidence") or {}).items()}
+    out.update({"status": status, "canonical": canonical, "field_evidence": evidence, "missing_fields": missing,
+                "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "single_truth"})
+    out.pop("asset_source_issue", None)
+    return out

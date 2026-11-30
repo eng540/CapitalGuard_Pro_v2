@@ -32,9 +32,11 @@ NO_SIGNAL_VERDICT_MIN_ROUTES = 2
 VERDICT_SENT = "VERDICT_SENT"  # last_error_code marker: the shortened verdict already went out (class-like, no user text)
 
 # Only provider-side, passing trouble is retried. Anything else (not configured, file gone, bad data) keeps the honest reply.
+# SINGLE_TRUTH_PENDING is a genuine provider outage under the single-truth reader: queued and bounded by MAX_ATTEMPTS,
+# then EXHAUSTED (daily) and ABANDONED with an honest note. A DISABLED reader is not transient: it gets a visible state.
 TRANSIENT_CLASSES = frozenset({
     "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED", "AI_DEADLINE", "AiProviderError",
-    "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED", "AI_AI_UNEXPECTED",
+    "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED", "AI_AI_UNEXPECTED", "SINGLE_TRUTH_PENDING",
 })
 
 # The AI ANSWERED but read nothing. Not an outage: one retry, then a plain "no trade signal" verdict (nothing saved).

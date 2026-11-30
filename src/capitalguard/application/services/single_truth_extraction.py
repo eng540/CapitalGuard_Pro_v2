@@ -75,6 +75,7 @@ class Outcome:
     reading: Optional[Reading]
     failures: list
     attempts: int
+    error: Optional[str] = None  # the provider error class behind a PENDING (e.g. "reader_disabled")
 
 
 # ---------------------------------------------------------------- numbers
@@ -314,8 +315,8 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2) 
     for attempt in range(1, max_reasks + 2):
         try:
             reply = await ai_call(text, feedback)
-        except AiProviderError:
-            return Outcome(PENDING, reading, failures, attempt)
+        except AiProviderError as exc:
+            return Outcome(PENDING, reading, failures, attempt, error=str(exc))
         try:
             reading = parse_reading(reply)
         except ValueError as exc:

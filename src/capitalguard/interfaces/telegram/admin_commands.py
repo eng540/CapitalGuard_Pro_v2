@@ -505,30 +505,34 @@ async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if _EVAL_TASKS:
         await msg.reply_text("An extraction evaluation is already running.", do_quote=True)
         return
-    items = []
-    doc = getattr(msg, "document", None)
-    if doc is not None:
-        if (doc.file_size or 0) > 2_000_000:
-            await msg.reply_text("File too large (2 MB max).", do_quote=True)
+    _EVAL_TASKS.add("PENDING")  # claim the single slot BEFORE any await (the document download below)
+    try:
+        items = []
+        doc = getattr(msg, "document", None)
+        if doc is not None:
+            if (doc.file_size or 0) > 2_000_000:
+                await msg.reply_text("File too large (2 MB max).", do_quote=True)
+                return
+            raw = bytes(await (await doc.get_file()).download_as_bytearray())
+            try:
+                parsed = _json.loads(raw.decode("utf-8"))
+                items = [{"id": str(x.get("id")), "text": str(x.get("text") or "")} for x in parsed if isinstance(x, dict)]
+            except Exception:
+                await msg.reply_text("Could not read the JSON file: expected [{id, text}].", do_quote=True)
+                return
+        else:
+            text = " ".join(context.args or []).strip() or getattr(getattr(msg, "reply_to_message", None), "text", "") or ""
+            if text:
+                items = [{"id": "single", "text": text}]
+        if not items:
+            await msg.reply_text("Send /extracteval with text, reply to a message, or attach a JSON file [{id, text}].", do_quote=True)
             return
-        raw = bytes(await (await doc.get_file()).download_as_bytearray())
-        try:
-            parsed = _json.loads(raw.decode("utf-8"))
-            items = [{"id": str(x.get("id")), "text": str(x.get("text") or "")} for x in parsed if isinstance(x, dict)]
-        except Exception:
-            await msg.reply_text("Could not read the JSON file: expected [{id, text}].", do_quote=True)
-            return
-    else:
-        text = " ".join(context.args or []).strip() or getattr(getattr(msg, "reply_to_message", None), "text", "") or ""
-        if text:
-            items = [{"id": "single", "text": text}]
-    if not items:
-        await msg.reply_text("Send /extracteval with text, reply to a message, or attach a JSON file [{id, text}].", do_quote=True)
-        return
-    task = asyncio.get_running_loop().create_task(_run_extract_eval(msg, items))   # slot claimed before any further await
-    _EVAL_TASKS.add(task)
-    task.add_done_callback(_EVAL_TASKS.discard)
-    await msg.reply_text(f"Reading {len(items)} message(s) in the background. Read-only; the summary will arrive here.", do_quote=True)
+        task = asyncio.get_running_loop().create_task(_run_extract_eval(msg, items))
+        _EVAL_TASKS.add(task)
+        task.add_done_callback(_EVAL_TASKS.discard)
+        await msg.reply_text(f"Reading {len(items)} message(s) in the background. Read-only; the summary will arrive here.", do_quote=True)
+    finally:
+        _EVAL_TASKS.discard("PENDING")
 
 
 def register_admin_commands(app: Application) -> None:

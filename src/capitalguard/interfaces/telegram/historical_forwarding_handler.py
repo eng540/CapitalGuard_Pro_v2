@@ -15,7 +15,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
-from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, RECORD_MODE as _ST_MODE
+from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
 from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -392,6 +392,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 validation_status = str(record_metadata.get("validation_status") or "").upper()
                 duplicate_resolution = record_metadata.get("duplicate_resolution") or {}
                 canonical_signal = duplicate_resolution.get("canonical_signal") or {}
+                st_rec = None
                 if validation_status == "DUPLICATE" and duplicate_resolution:
                     # A duplicate is identified strictly by source chat/message ID.
                     # Never re-run the current parser: reuse the persisted canonical
@@ -401,9 +402,16 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     parsed_data = dict(canonical_signal)
                     parsed_data["_duplicate_resolution"] = duplicate_resolution
                 else:
-                    parsed = parser.parse(record.get("raw_text"))
-                    parsed_status = parsed.parse_status
-                    parsed_data = dict(parsed.data or {}) if parsed_status == "PARSED" else {}
+                    st_rec = single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt)
+                    if st_rec is not None:
+                        # Single truth: the AI reading (stored as the semantic projection) is the only record. The local
+                        # parser never runs in this display path, so it cannot override the reading.
+                        parsed_status = ""
+                        parsed_data = {}
+                    else:
+                        parsed = parser.parse(record.get("raw_text"))
+                        parsed_status = parsed.parse_status
+                        parsed_data = dict(parsed.data or {}) if parsed_status == "PARSED" else {}
                 semantic_projection = record_metadata.get("semantic_projection") or ({} if canonical_signal else duplicate_resolution.get("previous_semantic_projection")) or {}
                 projection_canonical = semantic_projection.get("canonical") or {}
                 semantic_status = str(semantic_projection.get("status") or "").upper()
@@ -416,7 +424,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     "market": projection_canonical.get("market"),
                     "entry_high": projection_canonical.get("entry_high"),
                 }
-                if semantic_status == "SUCCESS":
+                if st_rec is not None:
+                    parsed_status = "PARSED" if semantic_status == "SUCCESS" else "PARTIAL"
+                    parsed_data = {**materialized_data, "semantic_status": semantic_status}
+                elif semantic_status == "SUCCESS":
                     parsed_data = {**materialized_data, **parsed_data}
                 elif projection_canonical and (not parsed_data or (validation_status == "DUPLICATE" and not any(
                     parsed_data.get(field) not in (None, "", [])
@@ -431,7 +442,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     parsed_data.get(field) not in (None, "", [])
                     for field in ("asset", "side", "entry", "stop_loss", "targets")
                 )
-                if displayable and not parsed_data.get("leverage"):
+                if displayable and not parsed_data.get("leverage") and st_rec is None:
                     _lev = extract_leverage(record.get("raw_text"))
                     if _lev:
                         parsed_data["leverage"] = _lev
@@ -460,8 +471,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     extracted_item = dict(parsed_data)
                     extracted_item["_receipt_id"] = record_metadata.get("forwarding_receipt_id")
                     extracted_item["_semantic_status"] = semantic_projection.get("status")
-                    if parsed_data.get("semantic_status") == READING_STATUS:
-                        extracted_item["_needs_review"] = True  # the card says: not matched with the source yet
+                    if parsed_data.get("semantic_status") == READING_STATUS and not single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt):
+                        extracted_item["_needs_review"] = True  # the card says: not matched with the source yet (single truth: only its own record decides)
                     if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
                         extracted_item["_needs_review"] = True
                     extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
@@ -875,27 +886,28 @@ async def direct_historical_forward_handler(
     ai_url = None
     live_rec = None
     if forwarded_input.raw_text:
-        # Routing contract (historical_ai_routing): local parser first, AI service only when local is not PARSED.
-        # Non-signal and provider failure are separate outcomes and are rejected BEFORE anything is staged.
         ai_url = os.getenv("AI_SERVICE_URL")
-        local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
         if single_truth_live() and ai_url:
-            # SINGLE TRUTH (HISTORICAL_AI_ROUTING_MODE=SINGLE_TRUTH, owner directive 2026-11-30): the AI reading is the only
-            # record. The checker verifies it and re-asks the AI; no parser value is merged or compared. Provider failure =
-            # pending (retry queue). The parser result above is unused on this path.
+            # SINGLE TRUTH (HISTORICAL_AI_ROUTING_MODE=SINGLE_TRUTH): the AI reading is the only
+            # record. The checker verifies it and re-asks the AI; the local parser does not run at all, so no
+            # parser value can be merged or compared. Provider failure = pending (bounded retry queue).
             decision, live_rec = await route_text_single_truth(forwarded_input.raw_text, make_reader_call(db_user.id), db_user.id)
             if live_rec is None and decision.stage:
                 live_rec = {"mode": _ST_MODE, "needs_review": True, "reasons": []}
-        elif ai_first_live() and ai_url:
-            # AI-first (single setting HISTORICAL_AI_ROUTING_MODE=AI_FIRST): the AI reading leads, the engines validate,
-            # the local parser is the fallback when AI is unavailable. Default OFF = the existing local-first path.
-            _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
-            decision = await route_text_ai_first(local, forwarded_input.raw_text, _call)
-            # Verify the AI reading against the source BEFORE staging: an unbound price makes it PARTIAL (review).
-            decision, _contract = gate_ai_decision(decision, forwarded_input.raw_text, local)
-            live_rec = live_record(decision, forwarded_input.raw_text, local, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
         else:
-            decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
+            # Routing contract (historical_ai_routing): local parser first, AI service only when local is not PARSED.
+            # Non-signal and provider failure are separate outcomes and are rejected BEFORE anything is staged.
+            local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
+            if ai_first_live() and ai_url:
+                # AI-first (single setting HISTORICAL_AI_ROUTING_MODE=AI_FIRST): the AI reading leads, the engines validate,
+                # the local parser is the fallback when AI is unavailable. Default OFF = the existing local-first path.
+                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
+                decision = await route_text_ai_first(local, forwarded_input.raw_text, _call)
+                # Verify the AI reading against the source BEFORE staging: an unbound price makes it PARTIAL (review).
+                decision, _contract = gate_ai_decision(decision, forwarded_input.raw_text, local)
+                live_rec = live_record(decision, forwarded_input.raw_text, local, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+            else:
+                decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
         if decision.stage and not (forwarded_input.metadata or {}).get("media") and _all_empty(decision.data):
             # Never save an extraction with nothing in it: it is "the reader did not read it", not a recommendation.
@@ -907,6 +919,13 @@ async def direct_historical_forward_handler(
             await _reject_unstaged(message, NON_SIGNAL)
             return
         if not decision.stage and not (forwarded_input.metadata or {}).get("media"):
+            if decision.failure_class == "SINGLE_TRUTH_READER_DISABLED":
+                # The reader is off by configuration: no retry will change that, so say so plainly and stop.
+                if verdict_already_sent(db_session):
+                    return
+                mark_retry_done(db_session)
+                await message.reply_text("⚠️ خدمة القراءة الذكية غير مفعّلة حالياً، فلم أستطع قراءة الرسالة. لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                return
             if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, decision.failure_class):
                 return
             if decision.outcome == NON_SIGNAL and decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):
@@ -1008,13 +1027,17 @@ async def direct_historical_forward_handler(
                 db_session.flush()
             except Exception as exc:
                 log.warning("Decision reading not stored: error_type=%s", type(exc).__name__)
+    st_stored = None
+    if live_rec is not None and live_rec.get("mode") == _ST_MODE and getattr(receipt, "id", None):
+        # Single truth: the record is the canonical reading, so it is written BEFORE materialization reads it.
+        st_stored = store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt)
     await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
     if not single_truth_live():
         _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
     if live_rec is not None:
         # Same transaction as staging. A missing or failed record is itself a review state (fail closed).
-        stored = store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt) if getattr(receipt, "id", None) else None
+        stored = st_stored if st_stored is not None else (store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt) if getattr(receipt, "id", None) else None)
         if stored != WRITTEN:
             log.warning("Live AI-first record not written: result=%s", stored)
             try:

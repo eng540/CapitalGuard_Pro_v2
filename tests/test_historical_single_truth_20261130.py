@@ -33,12 +33,41 @@ def route(replies, text=JUP):
     return asyncio.run(H.route_text_single_truth(text, call))
 
 
-def test_jup_is_read_from_the_ai_record_with_the_real_entry_and_a_ladder_note():
+def test_jup_inferred_side_is_shown_but_forced_to_review_and_never_activatable():
     d, rec = route([jup()])
-    assert d.outcome == AI_PARSED and d.stage and d.parse_status == "PARSED" and d.parser_path == "single_truth"
+    assert d.outcome == AI_PARSED and d.stage and d.parse_status == "PARTIAL" and d.parser_path == "single_truth"
     assert d.data["entry"] == Decimal("0.2350") and d.data["stop_loss"] == Decimal("0.1890") and d.data["side"] == "LONG"
     assert d.data["side_source"] == "INFERRED_FROM_PRICES" and d.data["market"] == "SPOT"
-    assert "المحاكاة تستخدم المستوى الأول" in d.data["entry_note"] and rec["needs_review"] is False
+    assert "المحاكاة تستخدم المستوى الأول" in d.data["entry_note"]
+    assert rec["needs_review"] is True and any(r["code"] == "SIDE_INFERRED" and r["field"] == "side" for r in rec["reasons"])
+    assert any("مستنتج" in line for line in H.review_reasons_ar(rec))
+    assert S.Reading(kind="SIGNAL", side="LONG", side_source=S.SIDE_INFERRED).activatable_side is False
+    assert S.Reading(kind="SIGNAL", side="LONG", side_source=S.SIDE_STATED).activatable_side is True
+
+
+def test_update_or_result_with_values_never_stages_as_a_new_signal():
+    upd = {"message_kind": "UPDATE", "asset": {"value": "JUP", "evidence": "#JUP"},
+           "side": {"value": None, "source": "NONE", "evidence": ""},
+           "entries": [{"price": "0.2350", "evidence": "0.2350"}], "stop_loss": {"value": None, "evidence": ""},
+           "targets": [], "market": {"value": None, "evidence": ""}}
+    d, rec = route([upd] * 3, text="#JUP moved to 0.2350")
+    assert d.outcome == NON_SIGNAL and d.stage is False and d.parse_status == "UNPARSED" and rec is None
+    res = dict(upd, message_kind="RESULT")
+    d, rec = route([res] * 3, text="#JUP closed at 0.2350")
+    assert d.outcome == NON_SIGNAL and d.stage is False and rec is None
+
+
+def test_suspect_not_signal_goes_to_review_with_the_reason_and_no_none_card():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    suspect = {"message_kind": "NOT_SIGNAL"}
+    d, rec = route([suspect] * 3, text="#JUP entry 0.2350 stop 0.1890 targets 0.2585 0.2820")
+    assert d.outcome == AI_PARSED and d.stage is True and d.parse_status == "PARTIAL" and d.failure_class == "SINGLE_TRUTH_REVIEW"
+    assert rec["needs_review"] is True and any(r["code"] == "NOT_SIGNAL_SUSPECT" for r in rec["reasons"])
+    lines = H.review_reasons_ar(rec)
+    assert any("غير توصية" in line for line in lines)
+    card = build_single_result_card(dict(d.data), temporal_route="LIVE", source_timestamp=None, source_title="x",
+                                    internal_status="PARTIAL", needs_review=True, review_reasons=tuple(lines))
+    assert "None" not in card.text and "تحتاج مراجعة" in card.text
 
 
 def test_ordinal_entry_is_reasked_and_never_staged_as_entry_1():
@@ -63,6 +92,13 @@ def test_provider_failure_is_pending_not_parser_values():
     assert d.outcome == PROVIDER_FAILURE and d.data == {}
 
 
+def test_reader_disabled_is_a_visible_state_not_a_silent_pending():
+    d, rec = route([S.AiProviderError("reader_disabled")])
+    assert d.outcome == PROVIDER_FAILURE and not d.stage and d.failure_class == "SINGLE_TRUTH_READER_DISABLED"
+    from capitalguard.interfaces.telegram import historical_ai_retry as R
+    assert "SINGLE_TRUTH_READER_DISABLED" not in R.TRANSIENT_CLASSES and "SINGLE_TRUTH_PENDING" in R.TRANSIENT_CLASSES
+
+
 def test_not_signal_and_unreadable_replies():
     d, _ = route([{"message_kind": "NOT_SIGNAL"}], text="good morning all")
     assert d.outcome == NON_SIGNAL and not d.stage
@@ -77,6 +113,22 @@ def test_zone_note_and_first_written_price_is_the_entry():
          "targets": [{"price": "81", "evidence": "81"}, {"price": "87", "evidence": "87"}], "market": {"value": "SPOT", "evidence": "Spot"}}
     d, _ = route([r], text=txt)
     assert d.data["entry"] == Decimal("76.2") and "نطاق دخول" in d.data["entry_note"] and "66.2" in d.data["entry_note"]
+
+
+def test_a_needs_review_record_cannot_reach_replay_recommendation_or_action_buttons():
+    d, rec = route([jup()])
+    assert rec["needs_review"] is True
+    projection = H.projection_from_record(rec, {}, "FUTURES")
+    assert projection["status"] != "SUCCESS"  # the auto-progress gate requires exactly SUCCESS
+    gate_blocked = projection.get("status") != "SUCCESS"
+    assert gate_blocked is True
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    card = build_single_result_card(dict(d.data, semantic_status=projection["status"]), temporal_route="LIVE", source_timestamp=None,
+                                    source_title="x", internal_status="PARTIAL", allowed_actions=("DISMISS",),
+                                    callback_data_factory=lambda a: f"cb:{a}", needs_review=True,
+                                    review_reasons=tuple(H.review_reasons_ar(rec)))
+    labels = [b.text for row in (card.reply_markup.inline_keyboard if card.reply_markup else []) for b in row]
+    assert labels == ["إلغاء"]  # review cards get DISMISS only: no import, accept, track or retry action
 
 
 def test_flag_is_exact_and_the_module_uses_no_parser():
