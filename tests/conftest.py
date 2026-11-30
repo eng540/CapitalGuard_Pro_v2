@@ -61,3 +61,15 @@ def services(db_session):
     # (This is a simplified approach for demonstration)
     
     return app_services
+
+import pytest as _pytest_gate
+
+
+@_pytest_gate.fixture(autouse=True)
+def _no_provider_pacing_in_tests():
+    """The shared provider gate paces real calls; tests must not wait on it."""
+    from capitalguard.application.services import single_truth_extraction as _S
+    old = (_S.GATE.min_gap, _S.GATE.cooldowns, _S.GATE._next_at, _S.GATE._streak, _S.GATE._lock)
+    _S.GATE.min_gap, _S.GATE.cooldowns, _S.GATE._next_at, _S.GATE._streak, _S.GATE._lock = 0.0, (0.0,), 0.0, 0, None
+    yield
+    _S.GATE.min_gap, _S.GATE.cooldowns, _S.GATE._next_at, _S.GATE._streak, _S.GATE._lock = old

@@ -2,6 +2,7 @@
 Text in -> structured reading out. Calls the ai-service /ai/read_signal (off unless SINGLE_TRUTH_READER_ENABLED=1 there)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -42,7 +43,12 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
     if resp.status_code == 404:
         raise ReaderDisabled()
     if resp.status_code != 200:
-        raise S.AiProviderError(str(resp.status_code), transient=resp.status_code == 429 or resp.status_code >= 500)
+        ra = None
+        try:
+            ra = min(120.0, float(resp.headers.get("retry-after"))) if resp.headers.get("retry-after") else None
+        except (TypeError, ValueError):
+            ra = None
+        raise S.AiProviderError(str(resp.status_code), transient=resp.status_code == 429 or resp.status_code >= 500, retry_after=ra)
     try:
         body = resp.json()
     except ValueError:
@@ -63,20 +69,13 @@ def _plain(reading: Optional[S.Reading]) -> Optional[dict]:
             "targets": lv(reading.targets), "market": reading.market, "leverage": reading.leverage}
 
 
-async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, **reader_kw) -> dict:
-    """items: [{"id": str, "text": str}]. Sequential (free-tier friendly). Returns {"results": [...], "summary": {...}}."""
-    results = []
-    accepted = items[:MAX_ITEMS]
-    omitted = len(items) - len(accepted)
-    for it in accepted:
-        text = str(it.get("text") or "")[:MAX_CHARS]
-        if len(text) < 5:
-            results.append({"id": str(it.get("id")), "status": "SKIPPED_EMPTY", "attempts": 0, "failures": [], "reading": None})
-            continue
-        out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw)
-        results.append({"id": str(it.get("id")), "status": out.status, "attempts": out.attempts,
-                        "failures": [{"code": f.code, "field": f.field} for f in out.failures], "reading": _plain(out.reading),
-                        "error": out.error})
+ITEM_TIMEOUT = 330.0      # hard per-item bound: a stuck item becomes PENDING("item_timeout") and the run continues
+ITEM_DEADLINE = 240.0     # the reader's own deadline per item; long enough to wait out a provider cooldown
+PROVIDER_RETRIES = 4
+PROVIDER_BACKOFF = (2.0, 5.0, 10.0, 20.0)
+
+
+def summarize(results: list, omitted: int = 0, aborted: Optional[str] = None, not_evaluated: int = 0) -> dict:
     st = Counter(r["status"] for r in results)
     kinds = Counter((r["reading"] or {}).get("kind") for r in results if r["reading"])
     codes = Counter(f["code"] for r in results for f in r["failures"])
@@ -87,7 +86,38 @@ async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, **read
         summary["pending_errors"] = dict(pending_errors)
     if omitted > 0:
         summary["omitted_over_cap"] = omitted
-    return {"results": results, "summary": summary}
+    if aborted:
+        summary["aborted"] = aborted
+        summary["not_evaluated"] = not_evaluated
+    return summary
+
+
+async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, sink: Optional[list] = None,
+                   item_timeout: float = ITEM_TIMEOUT, **reader_kw) -> dict:
+    """items: [{"id": str, "text": str}]. Sequential (free-tier friendly), paced by the shared provider gate.
+    Every finished item is appended to `sink` as it completes, so an overall abort keeps the partial results.
+    A failed, timed-out or rate-limited read is PENDING, never READ, and never dropped."""
+    results = sink if sink is not None else []
+    accepted = items[:MAX_ITEMS]
+    omitted = len(items) - len(accepted)
+    reader_kw.setdefault("deadline", ITEM_DEADLINE)
+    reader_kw.setdefault("provider_retries", PROVIDER_RETRIES)
+    reader_kw.setdefault("provider_backoff", PROVIDER_BACKOFF)
+    reader_kw.setdefault("gate", S.GATE)
+    for it in accepted:
+        text = str(it.get("text") or "")[:MAX_CHARS]
+        if len(text) < 5:
+            results.append({"id": str(it.get("id")), "status": "SKIPPED_EMPTY", "attempts": 0, "failures": [], "reading": None})
+            continue
+        try:
+            out = await asyncio.wait_for(S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw), timeout=item_timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            log.warning("extract eval item %s timed out after %.0fs", it.get("id"), item_timeout)
+            out = S.Outcome(S.PENDING, None, [], 0, error="item_timeout")
+        results.append({"id": str(it.get("id")), "status": out.status, "attempts": out.attempts,
+                        "failures": [{"code": f.code, "field": f.field} for f in out.failures], "reading": _plain(out.reading),
+                        "error": out.error})
+    return {"results": results, "summary": summarize(results, omitted)}
 
 
 def result_line(r: dict) -> str:

@@ -470,40 +470,91 @@ async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_
 _EVAL_TASKS: set = set()
 
 
-_EVAL_ITEM_BUDGET = 90.0   # per-item worst case: the reader's own 75s deadline plus slack
+_EVAL_JOB_MARGIN = 120.0   # whole-job ceiling = per-item hard timeout x items + margin; partial results survive any abort
 _EVAL_STEP_TIMEOUT = 60.0  # one Telegram delivery step; a hung send aborts loudly instead of stalling silently
+
+
+async def _deliver_step(step: str, send, retries: int = 1) -> None:
+    """One Telegram delivery step with a hard timeout. A flood-wait (RetryAfter) is waited out and retried once.
+    Raises _DeliveryError naming the step so the failure notice can say exactly which step failed."""
+    import asyncio
+    for attempt in range(retries + 1):
+        try:
+            await asyncio.wait_for(send(), timeout=_EVAL_STEP_TIMEOUT)
+            return
+        except asyncio.TimeoutError:
+            raise _DeliveryError(step, "timeout")
+        except Exception as exc:
+            wait = getattr(exc, "retry_after", None)
+            if wait is not None and attempt < retries:
+                try:
+                    delay = float(getattr(wait, "total_seconds", lambda: wait)())
+                except (TypeError, ValueError):
+                    delay = 5.0
+                log.warning("extract eval step %s flood-wait %.0fs, retrying", step, delay)
+                await asyncio.sleep(min(delay, 30.0))
+                continue
+            raise _DeliveryError(step, type(exc).__name__)
+
+
+class _DeliveryError(Exception):
+    def __init__(self, step: str, reason: str):
+        super().__init__(f"{step}: {reason}")
+        self.step, self.reason = step, reason
 
 
 async def _run_extract_eval(message, items) -> None:
     """Background, read-only: reads the given texts with the single-truth reader and replies a counts summary plus a JSON file.
-    Every phase is logged and bounded so a stall is visible in the server log, never a silent loss."""
+    Every phase is logged and bounded. Items are bounded one by one inside evaluate(); an overall abort still delivers
+    the partial results. A delivery failure names the failed step and what was already delivered."""
     import asyncio
     import io
     import time
     import json as _json
     from capitalguard.application.services import single_truth_eval as ev
     started = time.monotonic()
+    n = min(len(items), ev.MAX_ITEMS)
     log.info("extract eval started: %d item(s)", len(items))
+    sink: list = []
+    aborted = None
+    out = None
     try:
-        out = await asyncio.wait_for(ev.evaluate(items), timeout=_EVAL_ITEM_BUDGET * len(items) + 120.0)
+        try:
+            out = await asyncio.wait_for(ev.evaluate(items, sink=sink), timeout=ev.ITEM_TIMEOUT * n + _EVAL_JOB_MARGIN)
+        except asyncio.TimeoutError:
+            aborted = "job_timeout"
+            log.warning("extract eval whole-job timeout after %.0fs with %d/%d item(s) done", time.monotonic() - started, len(sink), n)
+        except asyncio.CancelledError:
+            log.warning("extract eval cancelled with %d/%d item(s) done", len(sink), n)
+            raise
+        if out is None:
+            out = {"results": list(sink), "summary": ev.summarize(list(sink), max(0, len(items) - n), aborted, n - len(sink))}
         log.info("extract eval reads done in %.0fs: %s", time.monotonic() - started, out["summary"])
-        data = _json.dumps(out["results"], ensure_ascii=False, indent=1).encode("utf-8")
-        await asyncio.wait_for(message.reply_text(ev.format_summary(out["summary"]), do_quote=True), timeout=_EVAL_STEP_TIMEOUT)
-        log.info("extract eval summary delivered")
-        await asyncio.wait_for(message.reply_document(document=io.BytesIO(data), filename="extracteval_results.json", do_quote=True), timeout=_EVAL_STEP_TIMEOUT)
-        log.info("extract eval results document delivered")
-        chunks = ev.format_result_chunks(out["results"])
-        for chunk in chunks:
-            await asyncio.wait_for(message.reply_text(chunk, do_quote=True), timeout=_EVAL_STEP_TIMEOUT)
-        log.info("extract eval done: %d chunk(s) delivered in %.0fs", len(chunks), time.monotonic() - started)
-    except asyncio.TimeoutError:
-        log.warning("extract eval timed out after %.0fs; task aborted", time.monotonic() - started)
-        await _safe_reply(message, "The extraction evaluation timed out (see the server log). Nothing was changed.")
     except ev.ReaderDisabled:
         await _safe_reply(message, "The single-truth reader is disabled (SINGLE_TRUTH_READER_ENABLED is not 1 on the AI service).")
+        return
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         log.warning("extract eval failed: %s", type(exc).__name__)
         await _safe_reply(message, "The extraction evaluation failed (see the server log). Nothing was changed.")
+        return
+    delivered = []
+    try:
+        data = _json.dumps(out["results"], ensure_ascii=False, indent=1).encode("utf-8")
+        await _deliver_step("summary", lambda: message.reply_text(ev.format_summary(out["summary"]), do_quote=True))
+        delivered.append("summary")
+        log.info("extract eval summary delivered")
+        await _deliver_step("results document", lambda: message.reply_document(document=io.BytesIO(data), filename="extracteval_results.json", do_quote=True))
+        delivered.append("results document")
+        log.info("extract eval results document delivered")
+        chunks = ev.format_result_chunks(out["results"])
+        for k, chunk in enumerate(chunks, 1):
+            await _deliver_step(f"result lines {k}/{len(chunks)}", lambda c=chunk: message.reply_text(c, do_quote=True))
+        log.info("extract eval done: %d chunk(s) delivered in %.0fs", len(chunks), time.monotonic() - started)
+    except _DeliveryError as exc:
+        log.warning("extract eval delivery failed at step '%s' (%s); delivered so far: %s", exc.step, exc.reason, ", ".join(delivered) or "nothing")
+        await _safe_reply(message, f"The evaluation finished but delivery failed at step '{exc.step}' ({exc.reason}). Already delivered: {', '.join(delivered) or 'nothing'}. Nothing was changed.")
 
 
 async def _safe_reply(message, text: str) -> None:

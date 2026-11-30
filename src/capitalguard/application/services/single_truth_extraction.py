@@ -8,6 +8,7 @@ Operators around the model (no local-parser value ever enters the result, no fin
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -57,9 +58,50 @@ class AiProviderError(Exception):
     transient=True means a retry may succeed (transport, timeout, 429, 5xx); permanent answers
     (reader disabled, 400/401/403/404, misconfiguration) are not retried."""
 
-    def __init__(self, message: str = "", transient: bool = True):
+    def __init__(self, message: str = "", transient: bool = True, retry_after: Optional[float] = None):
         super().__init__(message)
         self.transient = transient
+        self.retry_after = retry_after
+
+
+class ProviderGate:
+    """Process-wide pacing and cooldown for the reader provider (eval and live path share it).
+    A minimum gap between calls, and after a provider failure every caller waits out an escalating cooldown
+    instead of hammering a rate-limited provider. It only delays: it never produces a reading and never hides a failure."""
+
+    def __init__(self, min_gap: float = 2.0, cooldowns=(10.0, 20.0, 40.0, 60.0), clock=time.monotonic):
+        self.min_gap, self.cooldowns, self.clock = min_gap, tuple(cooldowns), clock
+        self._next_at = 0.0
+        self._streak = 0
+        self._lock: Optional[asyncio.Lock] = None
+
+    def wait_needed(self) -> float:
+        return max(0.0, self._next_at - self.clock())
+
+    async def wait(self, budget: float) -> bool:
+        """Sleep until the next call is allowed. False when the wait would exceed the caller's remaining budget (caller reports PENDING)."""
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            need = self.wait_needed()
+            if need > budget:
+                return False
+            if need:
+                await asyncio.sleep(need)
+            self._next_at = self.clock() + self.min_gap
+            return True
+
+    def failed(self, retry_after: Optional[float] = None) -> float:
+        cool = retry_after if retry_after else self.cooldowns[min(self._streak, len(self.cooldowns) - 1)]
+        self._streak += 1
+        self._next_at = max(self._next_at, self.clock() + cool)
+        return cool
+
+    def succeeded(self) -> None:
+        self._streak = 0
+
+
+GATE = ProviderGate(min_gap=float(os.getenv("READER_MIN_GAP_SECONDS", "2.0") or 2.0))
 
 
 @dataclass(frozen=True)
@@ -432,7 +474,7 @@ def _blocking(fs: list) -> list:
 
 async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
                             provider_retries: int = 2, provider_backoff=(1.0, 3.0),
-                            deadline: float = 75.0, clock=time.monotonic) -> Outcome:
+                            deadline: float = 75.0, clock=time.monotonic, gate: Optional[ProviderGate] = None) -> Outcome:
     """One reading, re-asked on a failed check. Never falls back to another reader.
     Transient provider errors are retried with backoff; permanent ones and the total
     deadline become PENDING at once, never a guessed reading."""
@@ -451,12 +493,19 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
                 break
             if wait:
                 await asyncio.sleep(wait)
+            if gate is not None and not await gate.wait(max(0.0, deadline - (clock() - started))):
+                last_error = AiProviderError("cooldown_exceeds_deadline")
+                break
             try:
                 remaining = max(0.0, deadline - (clock() - started))
                 reply = await asyncio.wait_for(ai_call(text, feedback), timeout=min(45.0, remaining))
+                if gate is not None:
+                    gate.succeeded()
                 break
             except AiProviderError as exc:
                 last_error = exc
+                if gate is not None and exc.transient:
+                    gate.failed(exc.retry_after)
                 if not exc.transient:
                     break
             except (asyncio.TimeoutError, TimeoutError):

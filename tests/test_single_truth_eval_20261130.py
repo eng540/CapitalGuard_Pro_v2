@@ -188,5 +188,79 @@ def test_run_extract_eval_delivery_hang_aborts_loudly(monkeypatch, caplog):
 
     with caplog.at_level("WARNING", logger="capitalguard.interfaces.telegram.admin_commands"):
         asyncio.run(ac._run_extract_eval(M(), [{"id": "a", "text": "x"}]))
-    assert any("timed out" in r.getMessage() for r in caplog.records)
-    assert any("timed out" in t for t in sent)
+    assert any("results document" in r.getMessage() and "timeout" in r.getMessage() for r in caplog.records)
+    notice = [t for t in sent if "delivery failed" in t]
+    assert notice and "results document" in notice[0] and "Already delivered: summary" in notice[0]
+
+
+def test_overall_abort_still_delivers_the_partial_results(monkeypatch):
+    async def fake(items, sink=None, **kw):
+        sink.append({"id": "a", "status": "READ", "attempts": 1, "failures": [], "reading": None, "error": None})
+        await asyncio.sleep(60)
+    monkeypatch.setattr(ev, "evaluate", fake)
+    monkeypatch.setattr(ev, "ITEM_TIMEOUT", 0.05)
+    monkeypatch.setattr(ac, "_EVAL_JOB_MARGIN", 0.05)
+    sent, docs = [], []
+
+    class M:
+        async def reply_text(self, text, do_quote=True):
+            sent.append(text)
+        async def reply_document(self, document, filename, do_quote=True):
+            docs.append(document.read())
+
+    asyncio.run(ac._run_extract_eval(M(), [{"id": "a", "text": "xxxxxx"}, {"id": "b", "text": "yyyyyy"}]))
+    assert any('"aborted": "job_timeout"' in t and '"not_evaluated": 1' in t for t in sent) and docs
+
+
+import asyncio as _aio
+import pytest as _pt
+from capitalguard.application.services import single_truth_eval as _ev
+from capitalguard.application.services import single_truth_extraction as _S
+
+
+def test_stuck_item_becomes_pending_item_timeout_and_the_run_continues():
+    async def call(text, feedback):
+        if "STUCK" in text:
+            await _aio.sleep(5)
+        return {"message_kind": "NOT_SIGNAL"}
+    sink = []
+    out = _aio.run(_ev.evaluate([{"id": "a", "text": "STUCK message here"}, {"id": "b", "text": "hello there friend"}],
+                                ai_call=call, sink=sink, item_timeout=0.2, gate=_S.ProviderGate(min_gap=0)))
+    st = {r["id"]: (r["status"], r["error"]) for r in out["results"]}
+    assert st["a"] == ("PENDING", "item_timeout") and st["b"][0] != "PENDING" and len(sink) == 2
+
+
+def test_partial_results_survive_an_overall_abort():
+    async def call(text, feedback):
+        if "SLOW" in text:
+            await _aio.sleep(5)
+        return {"message_kind": "NOT_SIGNAL"}
+    sink = []
+    async def go():
+        with _pt.raises(_aio.TimeoutError):
+            await _aio.wait_for(_ev.evaluate([{"id": "a", "text": "hello there friend"}, {"id": "b", "text": "SLOW message here"}],
+                                             ai_call=call, sink=sink, item_timeout=60, gate=_S.ProviderGate(min_gap=0)), 0.3)
+    _aio.run(go())
+    assert [r["id"] for r in sink] == ["a"]
+    s = _ev.summarize(sink, 0, "job_timeout", 1)
+    assert s["total"] == 1 and s["aborted"] == "job_timeout" and s["not_evaluated"] == 1
+
+
+def test_provider_failures_cool_down_and_never_become_read():
+    class Clock:
+        t = 0.0
+    calls = []
+    async def call(text, feedback):
+        calls.append(1)
+        raise _S.AiProviderError("429", transient=True)
+    g = _S.ProviderGate(min_gap=0, cooldowns=(0.05, 0.05), clock=lambda: __import__("time").monotonic())
+    out = _aio.run(_S.read_single_truth("Long BTC entry 100 sl 90 tp 120", call, provider_retries=2, provider_backoff=(0, 0), deadline=5, gate=g))
+    assert out.status == "PENDING" and len(calls) == 3 and g.wait_needed() >= 0
+
+
+def test_cooldown_longer_than_the_deadline_is_pending_not_a_read():
+    async def call(text, feedback):
+        raise _S.AiProviderError("429", transient=True)
+    g = _S.ProviderGate(min_gap=0, cooldowns=(100.0,))
+    out = _aio.run(_S.read_single_truth("Long BTC entry 100 sl 90 tp 120", call, provider_retries=2, provider_backoff=(0, 0), deadline=1.0, gate=g))
+    assert out.status == "PENDING" and out.error == "cooldown_exceeds_deadline"
