@@ -219,6 +219,20 @@ class HistoricalSemanticMaterializationService:
         return sorted({str(item.normalized_value) for item in items})
 
     @staticmethod
+    def _entry_range_high(raw_high, entry) -> str | None:
+        """Second price of a stated entry range, only when it is a finite number different from the entry."""
+        from decimal import Decimal, InvalidOperation
+        try:
+            if raw_high in (None, "") or entry in (None, "") or isinstance(raw_high, bool):
+                return None
+            high, low = Decimal(str(raw_high)), Decimal(str(entry))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+        if not high.is_finite() or not low.is_finite() or high == low or high <= 0:
+            return None
+        return format(high, "f")
+
+    @staticmethod
     def _market_value(
         raw_text: str | None,
         image_payload: dict[str, Any] | None,
@@ -311,6 +325,9 @@ class HistoricalSemanticMaterializationService:
         for rows in evidence.values():
             for item in rows:
                 item["final_semantic_status"] = status
+        entry_high = self._entry_range_high((image_payload or {}).get("entry_high"), canonical.get("entry"))
+        if entry_high is not None:
+            canonical["entry_high"] = entry_high  # display only: the stored entry stays the first value
         explicit_market = self._market_value(raw_text, image_payload)
         canonical["market"] = explicit_market or (
             str(default_market).strip().upper() if default_market else None

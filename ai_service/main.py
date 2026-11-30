@@ -86,6 +86,7 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "side": data.get("side"),
         "entry": str(entry) if entry is not None else None,
         "stop_loss": str(stop_loss) if stop_loss is not None else None,
+        "entry_high": str(data.get("entry_high")) if data.get("entry_high") is not None else None,
         "targets": [
             {
                 "price": str(t.get("price")) if t.get("price") is not None else "0",

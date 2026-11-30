@@ -67,6 +67,7 @@ if not all([LLM_API_KEY, LLM_API_URL, LLM_MODEL]):
 SYSTEM_PROMPT_VISION = os.getenv("LLM_SYSTEM_PROMPT_VISION") or """ You are an expert financial analyst. Your task is to extract structured data from an IMAGE of a trade signal.
 CRITICAL VALIDATION RULES:
 1. Asset/Side/Entry/SL/Targets: You must find all five fields. If any are missing, respond with {"error": "Missing required fields."}.
+1b. Entry range: if the image states the entry as a range (for example "buy 0.0220-0.0230"), return the first price as "entry" and the second price as "entry_high"; otherwise omit "entry_high" or return null.
 2. Leverage: If leverage is visibly stated, return it as a string field; if it is absent or unclear, return null and never infer it.
 3. LONG Validation: If "side" is "LONG", "stop_loss" must be less than "entry".
 3. SHORT Validation: If "side" is "SHORT", "stop_loss" must be greater than "entry".
@@ -464,6 +465,9 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "entry_sl_parse"}))
                     continue
                 parsed_object["entry"] = entry_val # Return Decimal
+                if parsed_object.get("entry_high") is not None:
+                    _eh = parse_decimal_token(str(parsed_object["entry_high"]))
+                    parsed_object["entry_high"] = _eh if (_eh is not None and _eh != entry_val and _eh > 0) else None
                 parsed_object["stop_loss"] = sl_val # Return Decimal
                 
                 if not _financial_consistency_check(parsed_object):

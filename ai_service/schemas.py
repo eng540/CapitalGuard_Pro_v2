@@ -47,6 +47,7 @@ class ParsedDataResponse(BaseModel):
     side: str
     entry: str
     stop_loss: str
+    entry_high: Optional[str] = None
     targets: List[TargetResponse]
     leverage: Optional[str] = None
     market: Optional[str] = None
