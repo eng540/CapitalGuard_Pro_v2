@@ -310,3 +310,20 @@ def test_queue_unavailable_falls_back_to_the_honest_failure_reply(monkeypatch):
     e = _queueing_env(monkeypatch, "", PHOTO, BUSY)
     asyncio.run(RAW(e.update, e.context, SimpleNamespace(), SimpleNamespace(id=3)))  # a session that cannot queue
     assert len(e.replies) == 1 and "مشغولة" in e.replies[0]
+
+
+def test_retry_that_succeeds_marks_the_job_done_in_the_staging_transaction(monkeypatch, db_session):
+    from capitalguard.application.services import ai_retry_queue as q
+    from capitalguard.interfaces.telegram import historical_ai_retry as hr
+
+    job = q.enqueue(db_session, update_id=88, chat_id=5, telegram_user_id=9, update_json={"u": 1})
+    db_session.query(q.AiRetryJob).filter_by(id=job.id).update({"status": q.RUNNING})
+    db_session.flush()
+    e = _queueing_env(monkeypatch, "", PHOTO, GOOD)
+    tok = hr.RETRY_STATE.set({"defer": False, "job_id": job.id, "marked": False})
+    try:
+        asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
+    finally:
+        hr.RETRY_STATE.reset(tok)
+    db_session.expire_all()
+    assert e.staged and db_session.get(q.AiRetryJob, job.id).status == q.DONE
