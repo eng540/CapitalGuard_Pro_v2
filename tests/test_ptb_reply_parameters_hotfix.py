@@ -44,3 +44,33 @@ def test_actual_sdk_send_builds_reply_parameters_without_conflicting_legacy_kwar
     params = sent[0]['reply_parameters']
     assert params.message_id == 11 and params.allow_sending_without_reply is True
     assert 'allow_sending_without_reply' not in sent[0]
+
+
+def test_eight_rapid_noise_messages_through_real_sdk_get_three_hints_and_one_throttle_notice():
+    from types import SimpleNamespace
+    from telegram import Update
+    from capitalguard.interfaces.telegram import unrecognized_text as ut
+    sent = []
+    bot = Bot('123456:TEST')
+
+    async def post(self, endpoint, data, **kwargs):
+        sent.append(data)
+        return {'message_id': 900 + len(sent), 'date': 1796054400, 'chat': {'id': 5, 'type': 'private'}, 'text': 'test'}
+
+    async def run():
+        for i in range(8):
+            uid = 700 + i
+            u = Update.de_json({'update_id': uid, 'message': {'message_id': uid, 'date': 1796054400, 'chat': {'id': 5, 'type': 'private'}, 'from': {'id': 55555, 'is_bot': False, 'first_name': 'test'}, 'text': f'test {i}'}}, bot)
+            context = SimpleNamespace(chat_data={ut.SNAPSHOT_KEY: (uid, False)})
+            await ut.reply_if_unhandled(u, context)
+
+    ut._HINTS.pop(55555, None)
+    try:
+        with patch.object(Bot, '_post', post):
+            asyncio.run(run())
+        assert len(sent) == 4
+        assert [d['reply_parameters'].message_id for d in sent] == [700, 701, 702, 703]
+        assert all(d['reply_parameters'].allow_sending_without_reply is True for d in sent)
+        assert all('allow_sending_without_reply' not in d for d in sent)
+    finally:
+        ut._HINTS.pop(55555, None)
