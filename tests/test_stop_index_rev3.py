@@ -244,3 +244,15 @@ async def test_lifecycle_runs_verification_after_a_wrong_late_patch(db_session, 
     await life.update_sl_for_user_async(rec.id, "7703", D("1667"), db_session)
     assert _stop(svc) == D("1667")
     assert calls[0] == D("1667") and len(calls) >= 2  # reconcile re-patched with the DB value
+
+
+@pytest.mark.asyncio
+async def test_retried_edit_last_wins_is_visible_even_when_verification_read_fails(db_session, monkeypatch):
+    """With reconcile unable to read (read_failed), the pre-patch value is what stays: it must be the LAST recorded one.
+    (With a working read the reconcile would mask a first-wins dedupe, which is why the earlier test could not see it.)"""
+    user, rec, t, svc, life = await _follower_setup(db_session, monkeypatch)
+    monkeypatch.setattr(svc, "reconcile_stop_from_db", lambda *a, **k: "read_failed")
+    db_session.info["cg_follower_stops"] = [("user_trade", t.id, D("1111")), ("user_trade", t.id, D("1667"))]
+    t.stop_loss = D("1667")
+    await life._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+    assert _follower(svc)["stop_loss"] == D("1667")
