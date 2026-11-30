@@ -79,16 +79,22 @@ class ProviderGate:
         return max(0.0, self._next_at - self.clock())
 
     async def wait(self, budget: float) -> bool:
-        """Sleep until the next call is allowed. False when the wait would exceed the caller's remaining budget (caller reports PENDING)."""
+        """Sleep until the next call is allowed. False when the wait would exceed the caller's remaining budget (caller reports PENDING).
+        The cooldown is re-read after every sleep: a failure that lands while this caller sleeps extends the wait,
+        so no caller reaches the provider before the latest cooldown ends. Assumes one event loop (the bot process)."""
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
-            need = self.wait_needed()
-            if need > budget:
-                return False
-            if need:
+            waited = 0.0
+            while True:
+                need = self.wait_needed()
+                if need <= 0:
+                    break
+                if waited + need > budget:
+                    return False
                 await asyncio.sleep(need)
-            self._next_at = self.clock() + self.min_gap
+                waited += need
+            self._next_at = max(self._next_at, self.clock() + self.min_gap)
             return True
 
     def failed(self, retry_after: Optional[float] = None) -> float:
@@ -510,6 +516,8 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
                     break
             except (asyncio.TimeoutError, TimeoutError):
                 last_error = AiProviderError("timeout")
+                if gate is not None:
+                    gate.failed()          # a hung provider call cools the shared gate like any other transient failure
         if reply is _NO_REPLY:
             return Outcome(PENDING, reading, failures, attempt, error=str(last_error))
         try:

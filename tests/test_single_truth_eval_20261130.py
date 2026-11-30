@@ -115,8 +115,9 @@ def test_items_over_cap_are_counted_not_silently_dropped():
         return {"message_kind": "?"}
     items = [{"id": str(i), "text": "long enough text"} for i in range(ev.MAX_ITEMS + 7)]
     out = asyncio.run(ev.evaluate(items, ai_call=fake_read, max_reasks=0))
-    assert out["summary"]["total"] == ev.MAX_ITEMS
-    assert out["summary"]["omitted_over_cap"] == 7
+    assert out["summary"]["total"] == ev.MAX_ITEMS + 7                      # every input id has a row
+    assert out["summary"]["omitted_over_cap"] == 7 and out["summary"]["not_evaluated"] == 7
+    assert [r["id"] for r in out["results"] if r["status"] == "NOT_EVALUATED"] == out["summary"]["not_evaluated_ids"]
     assert "NOT evaluated" in ev.format_summary(out["summary"])
     under = asyncio.run(ev.evaluate(items[:10], ai_call=fake_read, max_reasks=0))
     assert "omitted_over_cap" not in under["summary"]
@@ -242,25 +243,107 @@ def test_partial_results_survive_an_overall_abort():
                                              ai_call=call, sink=sink, item_timeout=60, gate=_S.ProviderGate(min_gap=0)), 0.3)
     _aio.run(go())
     assert [r["id"] for r in sink] == ["a"]
-    s = _ev.summarize(sink, 0, "job_timeout", 1)
-    assert s["total"] == 1 and s["aborted"] == "job_timeout" and s["not_evaluated"] == 1
+    full = _ev.account_for_all([{"id": "a"}, {"id": "b"}], sink, inflight=["b"])
+    s = _ev.summarize(full, 0, "job_timeout")
+    assert s["total"] == 2 and s["aborted"] == "job_timeout" and s["not_evaluated"] == 1 and s["not_evaluated_ids"] == ["b"]
 
 
-def test_provider_failures_cool_down_and_never_become_read():
-    class Clock:
-        t = 0.0
-    calls = []
+def test_provider_failures_really_wait_out_the_cooldown_and_never_become_read():
+    import time as _t
+    stamps = []
     async def call(text, feedback):
-        calls.append(1)
-        raise _S.AiProviderError("429", transient=True)
-    g = _S.ProviderGate(min_gap=0, cooldowns=(0.05, 0.05), clock=lambda: __import__("time").monotonic())
-    out = _aio.run(_S.read_single_truth("Long BTC entry 100 sl 90 tp 120", call, provider_retries=2, provider_backoff=(0, 0), deadline=5, gate=g))
-    assert out.status == "PENDING" and len(calls) == 3 and g.wait_needed() >= 0
+        stamps.append(_t.monotonic())
+        raise _S.AiProviderError("provider_error", transient=True)
+    g = _S.ProviderGate(min_gap=0, cooldowns=(0.2, 0.2, 0.2))
+    out = _aio.run(_S.read_single_truth("Long BTC entry 100 sl 90 tp 120", call, max_reasks=0, provider_retries=2, provider_backoff=(0, 0), deadline=10, gate=g))
+    assert out.status == "PENDING" and len(stamps) == 3
+    assert stamps[1] - stamps[0] >= 0.18 and stamps[2] - stamps[1] >= 0.18      # the second and third calls waited the cooldown
 
 
-def test_cooldown_longer_than_the_deadline_is_pending_not_a_read():
+def test_insufficient_budget_is_pending_cooldown_exceeds_deadline():
     async def call(text, feedback):
         raise _S.AiProviderError("429", transient=True)
     g = _S.ProviderGate(min_gap=0, cooldowns=(100.0,))
     out = _aio.run(_S.read_single_truth("Long BTC entry 100 sl 90 tp 120", call, provider_retries=2, provider_backoff=(0, 0), deadline=1.0, gate=g))
     assert out.status == "PENDING" and out.error == "cooldown_exceeds_deadline"
+
+
+def test_failure_during_another_callers_sleep_extends_the_wait_for_everyone():
+    import time as _t
+    g = _S.ProviderGate(min_gap=0.05, cooldowns=(0.3,))
+    g.failed()                                    # cooldown 0.3s now running
+    woke = []
+    async def waiter(name):
+        assert await g.wait(5.0)
+        woke.append((name, _t.monotonic()))
+    async def go():
+        t0 = _t.monotonic()
+        a = _aio.create_task(waiter("a"))
+        b = _aio.create_task(waiter("b"))
+        await _aio.sleep(0.1)
+        g.failed(retry_after=0.5)                 # another call fails while both waiters sleep: cooldown extends
+        await _aio.gather(a, b)
+        return t0
+    t0 = _aio.run(go())
+    assert min(t for _, t in woke) - t0 >= 0.55   # nobody woke at the original 0.3s
+    ts = sorted(t for _, t in woke)
+    assert ts[1] - ts[0] >= 0.04                  # and the min gap still separates the two calls
+
+
+def test_next_at_is_never_lowered_by_a_wake():
+    g = _S.ProviderGate(min_gap=0.0, cooldowns=(0.05,))
+    g.failed(retry_after=50.0)
+    before = g._next_at
+    g.failed()                                    # a shorter cooldown must not shorten the longer one
+    assert g._next_at >= before
+
+
+class _Resp:
+    def __init__(self, code, headers=None):
+        self.status_code, self.headers = code, headers or {}
+
+
+class _Client:
+    def __init__(self, resp):
+        self.resp = resp
+    async def post(self, url, json=None):
+        return self.resp
+    async def aclose(self):
+        pass
+
+
+def _reader_error(code, headers, monkeypatch):
+    monkeypatch.setenv("AI_SERVICE_URL", "http://ai/ai/parse")
+    with _pt.raises(_S.AiProviderError) as ei:
+        _aio.run(_ev.call_reader("text", None, client=_Client(_Resp(code, headers))))
+    return ei.value
+
+
+def test_retry_after_header_is_honored_and_capped_at_120(monkeypatch):
+    assert _reader_error(429, {"retry-after": "7"}, monkeypatch).retry_after == 7.0
+    assert _reader_error(429, {"retry-after": "9999"}, monkeypatch).retry_after == 120.0
+    assert _reader_error(429, {}, monkeypatch).retry_after is None
+    assert _reader_error(429, {"retry-after": "soon"}, monkeypatch).retry_after is None
+
+
+def test_every_input_id_is_accounted_for_over_cap_and_in_flight():
+    items = [{"id": str(i), "text": "hello there friend"} for i in range(_ev.MAX_ITEMS + 2)]
+    done = [{"id": "0", "status": "READ", "attempts": 1, "failures": [], "reading": None, "error": None}]
+    rows = _ev.account_for_all(items, done, inflight=["1"])
+    assert [r["id"] for r in rows] == [i["id"] for i in items]
+    by = {r["id"]: r for r in rows}
+    assert by["0"]["status"] == "READ" and by["1"]["error"] == "in_flight" and by["2"]["error"] == "not_reached"
+    assert by[str(_ev.MAX_ITEMS)]["error"] == "over_cap" and by[str(_ev.MAX_ITEMS + 1)]["status"] == "NOT_EVALUATED"
+    s = _ev.summarize(rows, 2, "job_timeout")
+    assert s["not_evaluated"] == len(items) - 1 and s["not_evaluated_ids"][0] == "1"
+
+
+def test_journal_is_private_holds_no_source_text_and_survives_the_run(tmp_path):
+    async def call(text, feedback):
+        return {"message_kind": "NOT_SIGNAL"}
+    path = _ev.open_journal(str(tmp_path / "j"))
+    out = _aio.run(_ev.evaluate([{"id": "a", "text": "SECRET-SOURCE-TEXT hello"}], ai_call=call, journal=path, gate=_S.ProviderGate(min_gap=0)))
+    import os, json
+    assert oct(os.stat(path).st_mode & 0o777) == "0o600" and oct(os.stat(os.path.dirname(path)).st_mode & 0o777) == "0o700"
+    body = open(path).read()
+    assert "SECRET-SOURCE-TEXT" not in body and json.loads(body.splitlines()[0])["id"] == "a"

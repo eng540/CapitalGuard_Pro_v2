@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from collections import Counter
 from typing import Any, Optional
 
@@ -73,14 +74,17 @@ ITEM_TIMEOUT = 330.0      # hard per-item bound: a stuck item becomes PENDING("i
 ITEM_DEADLINE = 240.0     # the reader's own deadline per item; long enough to wait out a provider cooldown
 PROVIDER_RETRIES = 4
 PROVIDER_BACKOFF = (2.0, 5.0, 10.0, 20.0)
+PROGRESS_EVERY = 10       # progress log every N finished items (counts only, never message content)
+NOT_EVALUATED = "NOT_EVALUATED"
 
 
 def summarize(results: list, omitted: int = 0, aborted: Optional[str] = None, not_evaluated: int = 0) -> dict:
     st = Counter(r["status"] for r in results)
     kinds = Counter((r["reading"] or {}).get("kind") for r in results if r["reading"])
     codes = Counter(f["code"] for r in results for f in r["failures"])
+    done = [r for r in results if r["status"] != NOT_EVALUATED]
     summary = {"total": len(results), "status": dict(st), "kinds": dict(kinds), "failure_codes": dict(codes),
-               "reasked": sum(1 for r in results if r["attempts"] > 1), "first_try_read": sum(1 for r in results if r["status"] == S.READ and r["attempts"] == 1)}
+               "reasked": sum(1 for r in done if r["attempts"] > 1), "first_try_read": sum(1 for r in done if r["status"] == S.READ and r["attempts"] == 1)}
     pending_errors = Counter(r["error"] for r in results if r["status"] == S.PENDING and r["error"])
     if pending_errors:
         summary["pending_errors"] = dict(pending_errors)
@@ -88,36 +92,97 @@ def summarize(results: list, omitted: int = 0, aborted: Optional[str] = None, no
         summary["omitted_over_cap"] = omitted
     if aborted:
         summary["aborted"] = aborted
-        summary["not_evaluated"] = not_evaluated
+    unfinished = [r["id"] for r in results if r["status"] == NOT_EVALUATED]
+    if unfinished:
+        summary["not_evaluated"] = len(unfinished)
+        summary["not_evaluated_ids"] = unfinished        # ids only: rerun exactly these
     return summary
 
 
+def _row(item_id, status, error=None) -> dict:
+    return {"id": str(item_id), "status": status, "attempts": 0, "failures": [], "reading": None, "error": error}
+
+
+def account_for_all(items: list, results: list, inflight: Optional[list] = None) -> list:
+    """Every input id gets exactly one row. Items without a finished row become NOT_EVALUATED with a reason:
+    over_cap, in_flight (cut off mid-read on an abort) or not_reached. Order follows the input."""
+    done = {r["id"]: r for r in results}
+    flight = {str(i) for i in (inflight or [])}
+    out = []
+    for idx, it in enumerate(items):
+        iid = str(it.get("id"))
+        if iid in done:
+            out.append(done[iid])
+        elif idx >= MAX_ITEMS:
+            out.append(_row(iid, NOT_EVALUATED, "over_cap"))
+        elif iid in flight:
+            out.append(_row(iid, NOT_EVALUATED, "in_flight"))
+        else:
+            out.append(_row(iid, NOT_EVALUATED, "not_reached"))
+    return out
+
+
+def open_journal(directory: Optional[str] = None) -> Optional[str]:
+    """A private (0600) JSONL file inside a private (0700) directory. Rows hold ids, statuses and readings, never the source
+    text. Railway disk is ephemeral: it survives a task failure or a failed delivery, not a redeploy. Returns None if unwritable."""
+    directory = directory or os.getenv("EXTRACTEVAL_JOURNAL_DIR") or "/tmp/extracteval"
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        path = os.path.join(directory, "journal_%d.jsonl" % int(time.time()))
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.close(fd)
+        return path
+    except OSError as exc:
+        log.warning("extract eval journal unavailable: %s", type(exc).__name__)
+        return None
+
+
+def _journal(path: Optional[str], row: dict) -> None:
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError as exc:
+        log.warning("extract eval journal write failed: %s", type(exc).__name__)
+
+
 async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, sink: Optional[list] = None,
-                   item_timeout: float = ITEM_TIMEOUT, **reader_kw) -> dict:
+                   item_timeout: float = ITEM_TIMEOUT, journal: Optional[str] = None, inflight: Optional[list] = None, **reader_kw) -> dict:
     """items: [{"id": str, "text": str}]. Sequential (free-tier friendly), paced by the shared provider gate.
-    Every finished item is appended to `sink` as it completes, so an overall abort keeps the partial results.
-    A failed, timed-out or rate-limited read is PENDING, never READ, and never dropped."""
+    Every finished item is appended to `sink` and to the private journal as it completes, so an abort or a failed
+    delivery keeps the work. `inflight` names the item being read. A failed, timed-out or rate-limited read is PENDING,
+    never READ, and never dropped; items not read are NOT_EVALUATED rows, so every input id is accounted for."""
     results = sink if sink is not None else []
     accepted = items[:MAX_ITEMS]
-    omitted = len(items) - len(accepted)
     reader_kw.setdefault("deadline", ITEM_DEADLINE)
     reader_kw.setdefault("provider_retries", PROVIDER_RETRIES)
     reader_kw.setdefault("provider_backoff", PROVIDER_BACKOFF)
     reader_kw.setdefault("gate", S.GATE)
-    for it in accepted:
+    for n, it in enumerate(accepted, 1):
         text = str(it.get("text") or "")[:MAX_CHARS]
+        if inflight is not None:
+            inflight[:] = [str(it.get("id"))]
         if len(text) < 5:
-            results.append({"id": str(it.get("id")), "status": "SKIPPED_EMPTY", "attempts": 0, "failures": [], "reading": None})
-            continue
-        try:
-            out = await asyncio.wait_for(S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw), timeout=item_timeout)
-        except (asyncio.TimeoutError, TimeoutError):
-            log.warning("extract eval item %s timed out after %.0fs", it.get("id"), item_timeout)
-            out = S.Outcome(S.PENDING, None, [], 0, error="item_timeout")
-        results.append({"id": str(it.get("id")), "status": out.status, "attempts": out.attempts,
-                        "failures": [{"code": f.code, "field": f.field} for f in out.failures], "reading": _plain(out.reading),
-                        "error": out.error})
-    return {"results": results, "summary": summarize(results, omitted)}
+            row = {"id": str(it.get("id")), "status": "SKIPPED_EMPTY", "attempts": 0, "failures": [], "reading": None}
+        else:
+            try:
+                out = await asyncio.wait_for(S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw), timeout=item_timeout)
+            except (asyncio.TimeoutError, TimeoutError):
+                log.warning("extract eval item %d/%d timed out after %.0fs", n, len(accepted), item_timeout)
+                out = S.Outcome(S.PENDING, None, [], 0, error="item_timeout")
+            row = {"id": str(it.get("id")), "status": out.status, "attempts": out.attempts,
+                   "failures": [{"code": f.code, "field": f.field} for f in out.failures], "reading": _plain(out.reading),
+                   "error": out.error}
+        results.append(row)
+        _journal(journal, row)
+        if inflight is not None:
+            inflight[:] = []
+        if n % PROGRESS_EVERY == 0:
+            log.info("extract eval progress: %d/%d items finished (%s)", n, len(accepted), dict(Counter(r["status"] for r in results)))
+    full = account_for_all(items, results)
+    return {"results": full, "summary": summarize(full, max(0, len(items) - len(accepted)))}
 
 
 def result_line(r: dict) -> str:

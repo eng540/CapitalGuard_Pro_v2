@@ -516,11 +516,13 @@ async def _run_extract_eval(message, items) -> None:
     n = min(len(items), ev.MAX_ITEMS)
     log.info("extract eval started: %d item(s)", len(items))
     sink: list = []
+    inflight: list = []
+    journal = ev.open_journal()
     aborted = None
     out = None
     try:
         try:
-            out = await asyncio.wait_for(ev.evaluate(items, sink=sink), timeout=ev.ITEM_TIMEOUT * n + _EVAL_JOB_MARGIN)
+            out = await asyncio.wait_for(ev.evaluate(items, sink=sink, journal=journal, inflight=inflight), timeout=ev.ITEM_TIMEOUT * n + _EVAL_JOB_MARGIN)
         except asyncio.TimeoutError:
             aborted = "job_timeout"
             log.warning("extract eval whole-job timeout after %.0fs with %d/%d item(s) done", time.monotonic() - started, len(sink), n)
@@ -528,7 +530,8 @@ async def _run_extract_eval(message, items) -> None:
             log.warning("extract eval cancelled with %d/%d item(s) done", len(sink), n)
             raise
         if out is None:
-            out = {"results": list(sink), "summary": ev.summarize(list(sink), max(0, len(items) - n), aborted, n - len(sink))}
+            full = ev.account_for_all(items, list(sink), inflight)
+            out = {"results": full, "summary": ev.summarize(full, max(0, len(items) - n), aborted)}
         log.info("extract eval reads done in %.0fs: %s", time.monotonic() - started, out["summary"])
     except ev.ReaderDisabled:
         await _safe_reply(message, "The single-truth reader is disabled (SINGLE_TRUTH_READER_ENABLED is not 1 on the AI service).")
@@ -554,7 +557,7 @@ async def _run_extract_eval(message, items) -> None:
         log.info("extract eval done: %d chunk(s) delivered in %.0fs", len(chunks), time.monotonic() - started)
     except _DeliveryError as exc:
         log.warning("extract eval delivery failed at step '%s' (%s); delivered so far: %s", exc.step, exc.reason, ", ".join(delivered) or "nothing")
-        await _safe_reply(message, f"The evaluation finished but delivery failed at step '{exc.step}' ({exc.reason}). Already delivered: {', '.join(delivered) or 'nothing'}. Nothing was changed.")
+        await _safe_reply(message, f"The evaluation finished but delivery failed at step '{exc.step}' ({exc.reason}). Already delivered: {', '.join(delivered) or 'nothing'}. The finished rows are kept in a private server-side journal. Nothing was changed.")
 
 
 async def _safe_reply(message, text: str) -> None:
