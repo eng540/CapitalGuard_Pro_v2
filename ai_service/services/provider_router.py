@@ -91,6 +91,7 @@ class ProviderRouter:
     def routes_for(self, capability: str) -> List[ProviderRoute]:
         now = time.monotonic()
         selected: List[ProviderRoute] = []
+        eligible: List[ProviderRoute] = []
         for route in self.routes:
             if capability not in route.capabilities:
                 continue
@@ -100,9 +101,14 @@ class ProviderRouter:
             if circuit and circuit.opened_until:
                 circuit.opened_until = 0.0
                 circuit.failures = 0
+            eligible.append(route)
             if self.min_interval_seconds and now - self._last_used.get(route.route_name, -1e9) < self.min_interval_seconds:
                 continue
             selected.append(route)
+        if not selected and eligible:
+            # Every route was used too recently: never answer "unavailable" because of our own spacing. Use the one
+            # that was used longest ago.
+            selected = [min(eligible, key=lambda r: self._last_used.get(r.route_name, -1e9))]
         # Routes that just answered 429 go last: other keys and models answer first, and they are still tried if
         # nothing else works. sorted() is stable, so the priority order is kept inside each group.
         selected = sorted(selected, key=lambda r: self._resting.get(r.route_name, 0.0) > now)

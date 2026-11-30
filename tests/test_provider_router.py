@@ -262,3 +262,13 @@ def test_min_interval_spaces_out_uses_of_one_route(monkeypatch):
     r = ProviderRouter([_route("m-a"), _route("m-b")])
     assert [x.model for x in r.routes_for("text")][0] == "m-a"
     assert [x.model for x in r.routes_for("text")] == ["m-b"]
+
+
+def test_min_interval_never_leaves_no_route_it_falls_back_to_the_least_recently_used(monkeypatch):
+    monkeypatch.setenv("AI_ROUTE_MIN_INTERVAL_SECONDS", "30")
+    r = ProviderRouter([_route("m-a"), _route("m-b")])
+    assert r.routes_for("text")[0].model == "m-a"
+    assert r.routes_for("text")[0].model == "m-b"
+    third = r.routes_for("text")
+    assert [x.model for x in third] == ["m-a"]  # both just used: the one used longest ago answers
+    assert r.routes_for("text")[0].model == "m-b"  # and its stamp moved, so they alternate
