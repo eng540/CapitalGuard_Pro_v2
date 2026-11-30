@@ -419,6 +419,23 @@ async def handle_restore_confirmation(
 # Registration
 # ─────────────────────────────────────────────────────────────────
 
+
+async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only: compare stored real trade cards with real candles. Replies to the admin only."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services import golden_replay_audit as audit
+    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+
+    cards = audit.load_cards()
+    if not cards:
+        await update.message.reply_text("no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)")
+        return
+    await update.message.reply_text("Running the read-only golden audit...")
+    result = await asyncio.to_thread(audit.run_audit, cards, BinanceHistoricalOhlcvProvider())
+    await update.message.reply_text(audit.format_summary(result))
+
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
     if not ADMIN_USERNAMES:
@@ -427,6 +444,7 @@ def register_admin_commands(app: Application) -> None:
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
 
     # أوامر إدارة المستخدمين
     app.add_handler(CommandHandler("grantaccess", grant_access_cmd, filters=admin_filter))
