@@ -310,6 +310,13 @@ class HistoricalSemanticMaterializationService:
             values = self._distinct_values(rows)
             if len(values) > 1:
                 conflicts.append(output)
+                if field == "ASSET":
+                    # Ticker symbols are public; log which readings disagree and where each came from.
+                    logging.getLogger(__name__).warning(
+                        "asset conflict: values=%s modalities=%s",
+                        sorted(str(v) for v in values)[:4],
+                        sorted({str((r.provenance_json or {}).get("modality", "TEXT")) for r in rows}),
+                    )
                 canonical[output] = None
             elif values:
                 canonical[output] = values[0] if field not in {"ENTRY", "STOP_LOSS", "LEVERAGE"} else values[0]

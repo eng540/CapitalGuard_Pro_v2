@@ -84,3 +84,18 @@ def test_partial_replay_card_shows_a_specific_reason_never_the_generic_line(repl
     cand = {"asset": "SOLUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}], "market": "FUTURES"}
     text = build_single_result_card(cand, replay_result=replay).text
     assert needle in text and "لم تكتمل بعد" not in text and "ستُعاد" not in text
+
+
+def test_asset_conflict_logs_the_disagreeing_values(caplog):
+    import logging
+    from types import SimpleNamespace as NS
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService as S
+    def row(i, ft, val, mod):
+        return NS(id=i, field_type=ft, value_json=val, normalized_value=val, span_text=str(val), status="CANDIDATE", review_status="PENDING",
+                  provenance_json={"modality": mod}, extractor_version="t")
+    rows = [row(1, "ASSET", "SHELL", "TEXT"), row(2, "ASSET", "SHELLUSDT", "IMAGE")]
+    with caplog.at_level(logging.WARNING):
+        out = S()._build_projection(rows, raw_text="#shell", image_payload=None)
+    assert "asset" in out["conflicting_fields"]
+    msgs = [r.getMessage() for r in caplog.records if "asset conflict" in r.getMessage()]
+    assert msgs and "SHELL" in msgs[0] and "SHELLUSDT" in msgs[0] and "IMAGE" in msgs[0]

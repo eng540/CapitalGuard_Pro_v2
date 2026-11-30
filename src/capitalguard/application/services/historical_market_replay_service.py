@@ -524,6 +524,13 @@ class HistoricalMarketReplayService:
             replay_end = previous.window_end
             if replay_end is not None and replay_end.tzinfo is None:
                 replay_end = replay_end.replace(tzinfo=timezone.utc)
+            if previous.status in ("REPLAY_PARTIAL", "FAILED"):
+                # A partial/failed run measured only the window that existed when it ran
+                # (a re-forward minutes after publication left a window of seconds).
+                # Refreshing it must look at the market up to now, not the old end.
+                now_utc = datetime.now(timezone.utc)
+                if replay_end is None or now_utc > replay_end:
+                    replay_end = now_utc
             retry_of_fingerprint = previous.request_fingerprint
             reprocess_of_run_id = previous.id
             interval = previous.interval

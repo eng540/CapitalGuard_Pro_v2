@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -57,3 +57,31 @@ def test_still_empty_stays_partial_and_other_partial_runs_are_not_refetched(db_s
     r["run"].failure_reason = "something else"; r["run"].status = "REPLAY_PARTIAL"; db_session.flush()
     svc.replay_g6(db_session, signal_id=sig.id, materialization_id=br.id, start=start, replay_end=end, interval="5m", provider=prov)
     assert prov.calls == 2
+
+
+class _EndRecorder(_Flaky):
+    def __init__(self):
+        super().__init__(empty_calls=1)
+        self.ends = []
+
+    def fetch(self, **kw):
+        self.ends.append(kw.get("end") or kw.get("replay_end"))
+        return super().fetch(**kw)
+
+
+def test_retry_of_partial_run_extends_window_to_now(db_session):
+    sig, br, start, _ = _setup(db_session)
+    short_end = datetime(2026, 11, 30, 10, 0, 35, tzinfo=timezone.utc)
+    prov, svc = _EndRecorder(), HistoricalMarketReplayService()
+    first = svc.replay_g6(db_session, signal_id=sig.id, materialization_id=br.id, start=start, replay_end=short_end, interval="5m", provider=prov)
+    assert first["status"] == "REPLAY_PARTIAL"
+    svc.retry_g6(db_session, receipt_id=_receipt_id(db_session, sig), provider=prov)
+    assert prov.ends[0] is not None and prov.ends[-1] > short_end
+    assert prov.ends[-1] >= datetime.now(timezone.utc) - timedelta(minutes=5)
+
+
+def _receipt_id(db_session, sig):
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+    rec = db_session.execute(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.evidence_id == sig.evidence_id)).scalars().first()
+    assert rec is not None
+    return rec.id
