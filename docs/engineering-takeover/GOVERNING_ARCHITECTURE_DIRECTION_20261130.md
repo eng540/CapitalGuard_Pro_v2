@@ -37,3 +37,6 @@ The original source is kept, and every item is traceable to the message or image
 
 ## Phase rule (owner)
 Assessment and a correction plan only. No rebuild, wide edit, merge or deploy in this phase.
+
+## Open item (unproven, low priority)
+R-000012: the source channel's card says stopped at 69,000 (entry 69,158, TP1 70,000) with no target hit, while the bot's replay of the same trade (signals 9 and 10) shows TP1 and TP2 hit. Cause not established. Candidates: candle window, intrabar order, entry fill time. Check it under the reference-set step (build a hand-checked reference set, include this trade, compare against public candles).
