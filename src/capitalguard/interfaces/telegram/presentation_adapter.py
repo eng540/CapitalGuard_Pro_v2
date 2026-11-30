@@ -410,6 +410,8 @@ def build_single_result_card(
             "PARTIAL": "المحاكاة التاريخية جزئية؛ تم حفظ ما توفر.",
         }.get(replay_status, "المحاكاة التاريخية لم تكتمل بعد؛ تم حفظ الاستخراج.")
         lines.append(replay_message)
+        if replay.get("failure_reason") and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE"}:
+            lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
         if replay_status == "PARTIAL_WINDOW":
             coverage_status = replay.get("coverage_status") or "PARTIAL_WINDOW"
             coverage_ratio = replay.get("coverage_ratio")

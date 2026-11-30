@@ -433,3 +433,22 @@ def test_the_duplicate_reader_returns_the_newest_run_in_both_null_orderings(db_s
     assert res is not None
     text = repr(res)
     assert second.run_ref in text and first.run_ref not in text
+
+
+def test_a_failed_replay_shows_its_static_reason_on_the_card_and_in_the_item(db_session, switch, caplog):
+    import logging
+    from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+    switch(True, "FUTURES")
+    provider = SeriesProvider("ok")
+    provider.error = HistoricalMarketProviderError("Historical candle provider is unavailable (HTTP 451)")
+    provider.fetch = lambda **kw: (_ for _ in ()).throw(provider.error)
+    with caplog.at_level(logging.WARNING):
+        item = _run_with(db_session, provider)["items"][0]
+    assert item["replay_status"] == "FAILED" and item["failure_reason"] == "Historical candle provider is unavailable (HTTP 451)"
+    assert "G6 replay run failed" in caplog.text and "HTTP 451" in caplog.text
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    base = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}]}
+    text = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result=item).text
+    assert "السبب: <code>Historical candle provider is unavailable (HTTP 451)</code>" in text
+    ok = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**item, "replay_status": "COMPLETED", "lifecycle_status": "CLOSED_TARGETS"}).text
+    assert "السبب:" not in ok

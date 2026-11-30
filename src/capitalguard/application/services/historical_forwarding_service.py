@@ -958,6 +958,13 @@ class HistoricalForwardingService:
                         "coverage_end": actual_end.isoformat() if actual_end else None,
                     })
                     replay_statuses.append(result_status)
+                    if result_status == "FAILED":
+                        # The provider/validation message is one of our own static strings (never a raw upstream body).
+                        failure_reason = str(replay.get("failure_reason") or getattr(run, "failure_reason", None) or "")[:200]
+                        item["failure_reason"] = failure_reason or None
+                        logging.getLogger(__name__).warning(
+                            "G6 replay run failed: receipt_id=%s signal_id=%s interval=%s reason=%s",
+                            receipt.id, signal.id, interval, failure_reason or "-")
                     if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
                         pass
                     elif result_status == "REPLAY_PARTIAL":
@@ -967,7 +974,6 @@ class HistoricalForwardingService:
                     else:
                         failed += 1
             except Exception as exc:
-                import logging
                 logging.getLogger(__name__).error(
                     "G6 batch replay failed (%s): receipt_id=%s signal_id=%s materialization_id=%s "
                     "interval=%s replay_end=%s validation_reason=%s",
