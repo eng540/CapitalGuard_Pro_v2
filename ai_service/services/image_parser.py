@@ -68,6 +68,7 @@ SYSTEM_PROMPT_VISION = os.getenv("LLM_SYSTEM_PROMPT_VISION") or """ You are an e
 CRITICAL VALIDATION RULES:
 1. Asset/Side/Entry/SL/Targets: You must find all five fields. If any are missing, respond with {"error": "Missing required fields."}.
 1b. Entry range: if the image states the entry as a range (for example "buy 0.0220-0.0230"), return the first price as "entry" and the second price as "entry_high"; otherwise omit "entry_high" or return null.
+1c. Market: only if the image itself prints the market (the word SPOT, or FUTURES / PERP / PERPETUAL), return "market" as "SPOT" or "FUTURES". If the image does not print it, omit "market" or return null. Never infer it from the pair, the leverage or the exchange.
 2. Leverage: If leverage is visibly stated, return it as a string field; if it is absent or unclear, return null and never infer it.
 3. LONG Validation: If "side" is "LONG", "stop_loss" must be less than "entry".
 3. SHORT Validation: If "side" is "SHORT", "stop_loss" must be greater than "entry".

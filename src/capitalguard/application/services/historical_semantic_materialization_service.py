@@ -287,9 +287,12 @@ class HistoricalSemanticMaterializationService:
         image_payload: dict[str, Any] | None,
         default_market: str | None = None,
     ) -> str | None:
-        image_market = (image_payload or {}).get("market")
-        if image_market:
-            return str(image_market).strip().upper()
+        image_market = str((image_payload or {}).get("market") or "").strip().upper()
+        if image_market in ("SPOT",):
+            return "SPOT"
+        if image_market in ("FUTURES", "FUTURE", "PERP", "PERPETUAL", "USDM", "USD-M"):
+            return "FUTURES"
+        # any other image value (a guess, an exchange name) is not a market statement: fall through to the caption words
         text = (raw_text or "").upper()
         if "FUTURES" in text or "PERP" in text:
             return "FUTURES"
