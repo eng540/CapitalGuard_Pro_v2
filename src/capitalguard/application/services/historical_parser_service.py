@@ -76,7 +76,7 @@ class HistoricalParserService:
         matches = []
         follow = re.compile(
             r"[ \t,;]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?)"
-            r"(?![\w.,:%@])(?![ \t]*(?:pips?|pts?|points?|min\w*|hours?|hrs?|days?|lots?|usdt|x\b|ساعة|دقيقة|يوم|نقطة|نقاط))",
+            r"(?![\w.,:%@])(?![ \t]*(?:pips?|pts?|points?|min\w*|hours?|hrs?|days?|lots?|usdt|usd|dollars?|contracts?|\$|x\b|ساعة|دقيقة|يوم|نقطة|نقاط))",
             re.IGNORECASE,
         )
         for found in re.finditer(

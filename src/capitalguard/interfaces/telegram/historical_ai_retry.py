@@ -22,10 +22,10 @@ EXHAUSTED_NOTE = "⏳ لم تتم معالجة هذه الرسالة بعد، ف
 
 ABANDONED_NOTE = "⚠️ تعذّر معالجة هذه الرسالة بعد محاولات متكررة على مدى أيام. لم يُحفظ شيء منها. أعد توجيهها إن كانت ما زالت تهمك."
 
-# Shortened verdict from the owner's 2026-11-30 decision relayed by main (approval lives in the conversation
-# record, not here): after several queue retries where >=2 independent AI routes read the image and found no
-# complete signal and every other route was only busy (429/503), say so plainly, quoting the original. The job
-# KEEPS retrying; a later success still arrives as a follow-up reply.
+# Shortened verdict: operational decision under owner delegation, 2026-11-30, see CG todo. After several queue
+# retries where >=2 independent AI routes read the image and found no complete signal and every other route was
+# only busy (429/503), say so plainly, quoting the original. The job KEEPS retrying; a later success still
+# arrives as a follow-up reply.
 NO_SIGNAL_VERDICT = "لم أجد توصية في الصورة بحسب القراء المتاحين، قد تكون القراءة غير مكتملة."
 NO_SIGNAL_VERDICT_MIN_ATTEMPTS = 3  # the verdict may go out from the 3rd queue retry on
 NO_SIGNAL_VERDICT_MIN_ROUTES = 2
@@ -136,8 +136,8 @@ async def retry_job_callback(context) -> None:
         and update is not None
         and update.message is not None
     ):
-        # Enough independent "no signal here" readings while the rest were only busy: give the owner-approved plain
-        # verdict once, quoting the original. The job stays queued and a later success still replies as a follow-up.
+        # Enough independent "no signal here" readings while the rest were only busy: give the agreed plain verdict
+        # once, quoting the original. The job stays queued and a later success still replies as a follow-up.
         try:
             await update.message.reply_text(NO_SIGNAL_VERDICT, do_quote=True, allow_sending_without_reply=True)
             verdict_sent = True

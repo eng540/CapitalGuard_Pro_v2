@@ -101,7 +101,8 @@ def _prices(text):
 
 
 def test_follow_on_numbers_with_unit_words_are_not_targets():
-    for tail in ("20 pips", "15 min", "2 hours", "3 days", "1 lots", "5x", "30%", "15m", "20 usdt"):
+    for tail in ("20 pips", "15 min", "2 hours", "3 days", "1 lots", "5x", "30%", "15m", "20 usdt",
+                 "20 usd", "50 dollars", "2 contracts", "100$"):
         assert _prices(f"ETHUSDT LONG entry 100 sl 90 tp 110 {tail}") == [Decimal("110")], tail
 
 

@@ -1,13 +1,13 @@
-"""Shortened no-signal verdict (owner decision 2026-11-30, relayed via main):
+"""Shortened no-signal verdict (operational decision under owner delegation, 2026-11-30, see CG todo):
 
 After >=3 queue retries where >=2 independent AI routes read the image and found no complete signal and every other
-route only failed busy (429/503), the bot sends one plain approved verdict quoting the original message. The job keeps
+route only failed busy (429/503), the bot sends one plain agreed verdict quoting the original message. The job keeps
 retrying; a later success still replies as a follow-up. Offline, fakes only.
 """
 import asyncio
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -250,7 +250,7 @@ async def _success(update, context):
     return None
 
 
-def test_third_retry_with_two_no_signal_readings_sends_the_approved_verdict_and_keeps_retrying(monkeypatch, db_session):
+def test_third_retry_with_two_no_signal_readings_sends_the_agreed_verdict_and_keeps_retrying(monkeypatch, db_session):
     j, msg = _run_job(monkeypatch, db_session, _defer_with_evidence, attempts=3)
     assert msg.sent == [hr.NO_SIGNAL_VERDICT]
     assert j.status == q.QUEUED and j.last_error_code == hr.VERDICT_SENT  # kept, still retrying
@@ -285,3 +285,12 @@ def test_defer_provider_failure_stores_the_evidence_in_the_retry_state(db_sessio
     finally:
         hr.RETRY_STATE.reset(tok)
     assert state["defer"] is True and state["no_signal_routes"] == 3
+
+
+def test_a_verdict_sent_marker_reschedules_as_a_normal_retry_never_abandoned(db_session):
+    job = q.enqueue(db_session, update_id=31, chat_id=5, telegram_user_id=9, update_json={"update_id": 31}, now=T0)
+    (claimed,) = q.claim_due(db_session, now=T0 + timedelta(seconds=61))
+    assert q.reschedule(db_session, claimed.id, hr.VERDICT_SENT, now=T0 + timedelta(seconds=70)) == q.QUEUED
+    db_session.expire_all()
+    j = db_session.get(AiRetryJob, job.id)
+    assert j.status == q.QUEUED and j.last_error_code == hr.VERDICT_SENT
