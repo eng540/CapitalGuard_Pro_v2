@@ -100,22 +100,29 @@ class _FuturesDetectorProvider:
     _METHODS = ("fetch", "fetch_with_coverage", "fetch_daily", "fetch_minute_day")
 
     def __init__(self, provider):
+        # Per-attempt counter (this object lives for one FUTURES attempt only): only the FIRST (primary) fetch can mean
+        # "FUTURES has no data for this symbol/time". A later empty window (maintenance gap, delisting, window past the
+        # last candle) is legitimate and flows to the normal coverage handling on the same series.
+        self._calls = 0
         for name in self._METHODS:
             if hasattr(provider, name):
                 setattr(self, name, self._wrap(getattr(provider, name)))
         if hasattr(provider, "client"):
             self.client = provider.client
 
-    @staticmethod
-    def _wrap(target):
+    def _wrap(self, target):
         def call(*args, **kwargs):
             from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+            primary = self._calls == 0
+            self._calls += 1
             try:
                 result = target(*args, **kwargs)
             except HistoricalMarketProviderError as exc:
-                raise _FuturesUnavailable(type(exc).__name__) from exc
+                if primary:
+                    raise _FuturesUnavailable(type(exc).__name__) from exc
+                raise
             first = result[0] if isinstance(result, tuple) and result else result
-            if isinstance(first, (list, tuple)) and not first:
+            if primary and isinstance(first, (list, tuple)) and not first:
                 raise _FuturesUnavailable("no_candles")
             return result
 
@@ -1139,7 +1146,21 @@ class HistoricalMarketReplayService:
         if provider is None:
             from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
             provider=BinanceHistoricalOhlcvProvider()
-        candles, endpoint=provider.fetch(asset=str(signal.asset or ""),market=self._fetch_market(signal),interval=interval,start=self._utc(start),end=self._utc(replay_end),limit=limit)
+        fetch_args = dict(asset=str(signal.asset or ""), interval=interval, start=self._utc(start), end=self._utc(replay_end), limit=limit)
+        candles, endpoint = [], None
+        try:
+            candles, endpoint = provider.fetch(market=self._fetch_market(signal), **fetch_args)
+            primary_failed = False
+        except Exception as exc:
+            from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+            if not isinstance(exc, HistoricalMarketProviderError): raise
+            primary_failed = True
+            primary_exc = exc
+        if (primary_failed or not candles) and not signal.market and self._fetch_market(signal) == "FUTURES":
+            # Single-fetch entry point: the series is decided once, by this one fetch (no mixing possible).
+            candles, endpoint = provider.fetch(market="SPOT", **fetch_args)
+        elif primary_failed:
+            raise primary_exc
         if not candles: raise HistoricalSignalValidationError("Historical candle provider returned no evidence")
         return self.replay_candles(session,signal_id=signal_id,candles=candles,replay_end=replay_end,interval=interval,provider_endpoint=endpoint,replay_run_id=replay_run_id,fetched_at=fetched_at,data_as_of_status=data_as_of_status,refresh_ranking=refresh_ranking)
 

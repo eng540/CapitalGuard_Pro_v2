@@ -287,7 +287,7 @@ class HistoricalForwardingService:
             .where(
                 HistoricalMessageRevision.message_id == canonical.id,
             )
-            .order_by(HistoricalReplayRun.completed_at.desc(), HistoricalReplayRun.id.desc())
+            .order_by(HistoricalReplayRun.id.desc())  # newest run; completed_at is NULL on FAILED runs and sorts first in Postgres DESC
         ).scalars().first()
 
         previous_receipt = session.execute(

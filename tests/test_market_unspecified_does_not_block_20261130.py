@@ -232,36 +232,76 @@ def test_a_stated_market_never_falls_back(db_session, switch):
     assert "SPOT" not in provider.markets and result["failed"] == 1
 
 
-def test_one_series_for_the_whole_run_even_when_futures_fails_on_a_later_fetch(db_session, switch, monkeypatch):
+def _flaky_run(db_session, monkeypatch, flaky):
+    _run_with(db_session, SeriesProvider("ok"))
+    sig = db_session.execute(select(HistoricalSignal)).scalars().first()
+    sig.market = None
+    log = []
+
+    def impl(self, session, provider=None, **kw):
+        series = self._fetch_market(sig)
+        for _ in range(2):
+            provider.fetch(asset="BTCUSDT", market=series)
+        return {"status": "COMPLETED", "series_seen": series}
+
+    monkeypatch.setattr(R, "_replay_g6_checked", impl)
+    return sig, R().replay_g6(db_session, signal_id=sig.id, materialization_id=1, start=None, replay_end=None, provider=flaky(log)), log
+
+
+def _flaky(empty_on):
+    class Flaky:
+        def __init__(self, log):
+            self.log, self.n = log, 0
+
+        def fetch(self, **kw):
+            self.n += 1
+            self.log.append((kw["market"], self.n))
+            if kw["market"] == "FUTURES" and self.n == empty_on:
+                return [], "fake://futures"
+            return list(_candles()), "fake://x"
+    return Flaky
+
+
+def test_empty_on_the_primary_fetch_redoes_the_whole_run_on_spot(db_session, switch, monkeypatch):
+    switch(True, "FUTURES")
+    _, out, log = _flaky_run(db_session, monkeypatch, _flaky(1))
+    assert [m for m, _ in log] == ["FUTURES", "SPOT", "SPOT"]   # aborted at once, whole redo on one series
+    assert out["series_seen"] == "SPOT" and out["assumed_market"] == "SPOT" and out["market_fallback"] is True
+
+
+def test_a_legitimate_empty_window_later_in_the_run_does_not_redo_it_on_spot(db_session, switch, monkeypatch):
+    switch(True, "FUTURES")
+    _, out, log = _flaky_run(db_session, monkeypatch, _flaky(2))
+    assert [m for m, _ in log] == ["FUTURES", "FUTURES"]
+    assert out["series_seen"] == "FUTURES" and out["assumed_market"] == "FUTURES" and out["market_fallback"] is False
+
+
+def test_replay_from_binance_falls_back_once_on_the_single_fetch_and_never_for_a_stated_market(db_session, switch):
     switch(True, "FUTURES")
     _run_with(db_session, SeriesProvider("ok"))
     sig = db_session.execute(select(HistoricalSignal)).scalars().first()
     sig.market = None
     log = []
 
-    class Flaky:
-        """FUTURES serves the first fetch and returns nothing for the second (gap / pre-listing window)."""
-        def __init__(self):
-            self.futures_calls = 0
-
+    class P:
         def fetch(self, **kw):
             log.append(kw["market"])
-            if kw["market"] == "FUTURES":
-                self.futures_calls += 1
-                if self.futures_calls >= 2:
-                    return [], "fake://futures"
-            return list(_candles()), "fake://x"
+            return ([], "x") if kw["market"] == "FUTURES" else (list(_candles()), "fake://spot")
 
-    def impl(self, session, provider=None, **kw):
-        series = self._fetch_market(sig)
-        provider.fetch(asset="BTCUSDT", market=series)
-        provider.fetch(asset="BTCUSDT", market=series)
-        return {"status": "COMPLETED", "series_seen": series}
+    R().replay_from_binance(db_session, signal_id=sig.id, start=SOURCE_TIME, replay_end=SOURCE_TIME + timedelta(minutes=10), provider=P())
+    assert log == ["FUTURES", "SPOT"]
+    sig.market = "FUTURES"
+    log.clear()
+    with pytest.raises(Exception):
+        R().replay_from_binance(db_session, signal_id=sig.id, start=SOURCE_TIME, replay_end=SOURCE_TIME + timedelta(minutes=10), provider=P())
+    assert log == ["FUTURES"]
 
-    monkeypatch.setattr(R, "_replay_g6_checked", impl)
-    out = R().replay_g6(db_session, signal_id=sig.id, materialization_id=1, start=None, replay_end=None, provider=Flaky())
-    assert log == ["FUTURES", "FUTURES", "SPOT", "SPOT"]           # the aborted attempt is redone entirely on one series
-    assert out["series_seen"] == "SPOT" and out["assumed_market"] == "SPOT" and out["market_fallback"] is True
+
+def test_the_duplicate_reader_picks_the_newest_run_even_when_an_older_one_has_completed_at():
+    src = pathlib.Path("src/capitalguard/application/services/historical_forwarding_service.py").read_text()
+    seg = src[src.index("def _duplicate_resolution"):]
+    seg = seg[:seg.index("previous_receipt")]
+    assert ".order_by(HistoricalReplayRun.id.desc())" in seg and "order_by(HistoricalReplayRun.completed_at" not in seg
 
 
 @pytest.mark.parametrize("futures,expected_series_key", [("ok", ["FUTURES"]), ("error", [None])])
