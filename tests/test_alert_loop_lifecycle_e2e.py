@@ -589,19 +589,65 @@ async def test_multi_symbol_refresh_leaves_other_symbol_state_and_ticks_intact(r
         await e.stop()
 
 
-async def test_PROBE_commit_then_notify_raises_boundary_documents_retained_risk(registry, monkeypatch):
-    """Retained risk, documented: the activation commits and requests the scheduled rebuild, then the card update raises, so
-    process_activation_event raises and the post-return mark is not set. A TP tick queued behind it is judged against the
-    old snapshot (the scheduled rebuild has not run yet). It is NOT lost for level-based conditions that persist: the next
-    tick that still reaches the level is seen. Only a touch-then-retreat inside that window can be missed."""
+async def _count_applies(e):
+    builds = {"n": 0}
+    orig = e.svc._apply_new_index
+
+    def counted(*a, **k):
+        builds["n"] += 1
+        return orig(*a, **k)
+    e.svc._apply_new_index = counted
+    return builds
+
+
+async def test_precommit_failure_costs_zero_builds_even_across_many_ticks(registry, monkeypatch):
+    """The failure happens BEFORE the commit (notification before commit raises): nothing committed, no signal, no inline
+    refresh, no amplification."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        async def boom(*a, **k):
+            raise RuntimeError("model: pre-commit failure")
+        monkeypatch.setattr(e.life, "notify_reply", boom)
+        builds = await _count_applies(e)
+        await _burst(e, [("99.5", "101", "100.5")] * 5)
+        assert e.types() == [] and e.rec().status == RecommendationStatusEnum.PENDING and builds["n"] == 0
+    finally:
+        await e.stop()
+
+
+async def test_postcommit_raise_still_refreshes_once_and_the_queued_tp_tick_is_seen(registry, monkeypatch):
+    """Commit happened, then the card update raises (handler raises, no post-return mark). The commit signal made the
+    worker refresh once before the next queued tick, so the queued TP tick is judged on the new snapshot."""
     e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
     try:
         async def boom(*a, **k):
             raise RuntimeError("model: card update failed after commit")
         monkeypatch.setattr(e.life, "notify_card_update", boom)
         await _burst(e, [("99.5", "101", "100.5"), ("105", "111", "110.5")])
-        assert e.types() == ["ACTIVATED"]  # activation committed; the queued TP tick was judged on the old snapshot
-        await _burst(e, [("105", "111", "110.5")])
-        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]  # recovered by the scheduled rebuild for a persisting level
+        assert e.types()[:3] == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+    finally:
+        await e.stop()
+
+
+async def test_postcommit_raise_transient_tp_touch_then_retreat_is_recorded(registry, monkeypatch):
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        async def boom(*a, **k):
+            raise RuntimeError("model: card update failed after commit")
+        monkeypatch.setattr(e.life, "notify_card_update", boom)
+        await _burst(e, [("99.5", "101", "100.5"), ("105", "110.2", "106"), ("104", "107", "105")])
+        assert "TP1_HIT" in e.types() and e.types().count("TP1_HIT") == 1
+    finally:
+        await e.stop()
+
+
+async def test_commit_signal_outside_a_worker_tick_leaves_no_stale_flag(registry):
+    """A commit noted from a foreign context (bot thread, another task) is ignored: it cannot cause a later refresh."""
+    e = await _env(registry, False, status=RecommendationStatusEnum.PENDING)
+    try:
+        builds = await _count_applies(e)
+        e.svc.note_committed_mutation("BTCUSDT", "Futures")
+        await e.feed("102", "104")  # no lifecycle change
+        assert builds["n"] == 0 and e.svc._mutated_keys == set()
     finally:
         await e.stop()

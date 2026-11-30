@@ -34,6 +34,7 @@
 
 import logging
 import asyncio
+import contextvars
 import threading
 import uuid
 from typing import List, Dict, Any, Optional, Union
@@ -88,6 +89,10 @@ def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
         return default
 
 
+# Symbol keys whose lifecycle COMMITTED during the current worker tick. Set by the worker per tick (a fresh set in that
+# task's context); outside a worker tick (bot threads, other tasks) it is None and notes are ignored, so there is no
+# shared flag a foreign commit could leave behind.
+_TICK_COMMITS: "contextvars.ContextVar[Optional[set]]" = contextvars.ContextVar("cg_tick_commits", default=None)
 _REBUILD_RETRY_DELAYS = (0, 1.0, 3.0)  # seconds before each rebuild attempt
 
 
@@ -537,6 +542,7 @@ class AlertService:
                     st["low"], st["high"] = str(low_price), str(high_price)
                     st["n_triggers"] = len(triggers_for_key)
 
+                _TICK_COMMITS.set(set())
                 # ── Evaluation ────────────────────────────────────────
                 strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
 
@@ -571,6 +577,16 @@ class AlertService:
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
 
+    def note_committed_mutation(self, asset: Any, market: Any) -> None:
+        """Called by the lifecycle right after a COMMIT. Inside a worker tick it records the symbol key, so the worker
+        refreshes the index even if a later step of the handler (card update, notification) raises. Never raises."""
+        try:
+            bag = _TICK_COMMITS.get()
+            if bag is not None:
+                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{market or 'Futures'}")
+        except Exception as _e:
+            log.error("note_committed_mutation failed (%s)", type(_e).__name__)
+
     def _mark_mutated(self, trigger: Dict[str, Any]) -> None:
         """A lifecycle handler is about to change this trigger's item (activation, target hit, invalidation). Remember the
         symbol key so the worker refreshes the index before it evaluates the next queued tick."""
@@ -585,7 +601,11 @@ class AlertService:
         judged against the old snapshot and a one-time touch of the new level could be lost for good. Refresh once, inline,
         for this symbol before the worker takes the next tick. Single attempt: on failure the scheduled retrying rebuild and
         the periodic sync stay the fallbacks. Other symbols' workers are not blocked."""
-        if key not in self._mutated_keys:
+        bag = _TICK_COMMITS.get()
+        committed = bool(bag) and key in bag
+        if bag is not None:
+            bag.discard(key)
+        if key not in self._mutated_keys and not committed:
             return
         self._mutated_keys.discard(key)
         try:
