@@ -151,7 +151,7 @@ async def test_text_input_card_refresh_propagates_baseexception(monkeypatch, exc
     async def ok(*a, **k):
         return None
 
-    state = {"action": "edit_notes", "rec_id": 1, "chat_id": 1, "message_id": 2}
+    state = {"action": "edit_notes", "rec_id": 1, "chat_id": 1, "message_id": 2, "ts": __import__("time").time()}
     sess = SimpleNamespace(get_input_state=lambda: state, clear_input_state=lambda: None)
     monkeypatch.setattr(mh, "SessionContext", lambda c: sess)
     life = SimpleNamespace(update_entry_and_notes_async=ok,

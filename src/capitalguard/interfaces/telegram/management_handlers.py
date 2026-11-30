@@ -12,6 +12,7 @@
 import html
 import logging
 import re
+import time
 from decimal import Decimal
 from typing import Optional
 
@@ -152,6 +153,8 @@ _WRAPPED_VALIDATION_PREFIXES = (
 _GENERIC_ERROR_TEXT = "❌ Unexpected error. Please try again."
 
 
+INPUT_PROMPT_TTL_SECONDS = 1800  # same window as MANAGEMENT_TIMEOUT; a pending edit prompt older than this is not applied
+_INPUT_EXPIRED_TEXT = "⏰ انتهت مهلة هذا التعديل. افتح لوحة التوصية واضغط الزر من جديد."
 _CARD_FAILED_SAVED = "✅ Saved. ⚠️ The channel card could not be updated."
 
 
@@ -343,7 +346,7 @@ class PortfolioController:
         await query.answer()
         rec_id, action = callback.get_int(0), callback.action
         session = SessionContext(context)
-        state = {"action": action, "rec_id": rec_id, "chat_id": query.message.chat_id, "message_id": query.message.message_id}
+        state = {"action": action, "rec_id": rec_id, "chat_id": query.message.chat_id, "message_id": query.message.message_id, "ts": time.time()}
         session.set_input_state(state)
         context.user_data["last_input_state"] = state
         prompt = {
@@ -363,6 +366,13 @@ class PortfolioController:
         session = SessionContext(context)
         state = session.get_input_state() or context.user_data.get("last_input_state")
         if not state: return
+        ts = state.get("ts")
+        if not isinstance(ts, (int, float)) or time.time() - ts > INPUT_PROMPT_TTL_SECONDS:
+            # Expired, or a prompt stored before timestamps existed (fail closed): never apply it to the old record.
+            session.clear_input_state()
+            context.user_data.pop("last_input_state", None)
+            await update.message.reply_text(_INPUT_EXPIRED_TEXT)
+            return
         text_val = update.message.text.strip()
         action, rec_id = state.get("action"), state.get("rec_id")
         if action == "add_notes": action = ManagementAction.EDIT_NOTES.value
