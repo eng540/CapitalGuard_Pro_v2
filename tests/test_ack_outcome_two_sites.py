@@ -77,6 +77,12 @@ def _picker(monkeypatch, selected, bot):
     creation = MagicMock()
     monkeypatch.setattr(ch, "get_service", lambda ctx, name, cls: creation)
     monkeypatch.setattr(ch, "ChannelRepository", lambda s: types.SimpleNamespace(list_by_analyst=lambda *a, **k: []))
+    edits = []
+
+    async def fake_edit(query, **kw):
+        edits.append(kw)
+    monkeypatch.setattr(ch, "safe_edit_message", fake_edit)
+    creation.edits = edits  # records any panel edit; the no-channels path must never edit the panel
     q = _Query(CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, CallbackAction.CONFIRM, TOKEN[:12]))
     ud = {ch.DRAFT_KEY: {"token": TOKEN}, ch.CHANNEL_PICKER_KEY: selected, ch.LAST_ACTIVITY_KEY_CREATION: time.time()}
     return q, _ctx(bot, ud), creation
@@ -88,6 +94,7 @@ async def test_picker_no_channels_message_is_one_bot_message_to_the_callback_cha
     ret = await _raw(ch.channel_picker_handler)(_update(q), ctx, db_session=object(), db_user=types.SimpleNamespace(id=5))
     assert ret == ch.AWAITING_CHANNELS
     _assert_single_bot_message(q, bot, NO_CHANNELS)
+    assert creation.edits == []
     creation.create_and_publish_recommendation_async.assert_not_called()
 
 
@@ -99,6 +106,7 @@ async def test_picker_send_failure_is_swallowed_logged_by_type_and_state_unchang
     assert ret == ch.AWAITING_CHANNELS
     assert q.answers == [(None, False)] and bot.sent == [] and bot.chat_ids == [CHAT]
     assert SECRET not in caplog.text
+    assert creation.edits == []  # a failed notice must not be turned into a panel edit by the outer except
     creation.create_and_publish_recommendation_async.assert_not_called()
 
 
