@@ -491,3 +491,55 @@ def test_cards_show_review_line_only_when_flagged():
     summary = {"total_records": 1, "complete_records": 1, "incomplete_records": 0}
     assert "تحتاج مراجعة" in pa.build_batch_summary(summary, extracted_items=[dict(cand, _needs_review=True)]).text
     assert "تحتاج مراجعة" not in pa.build_batch_summary(summary, extracted_items=[cand]).text
+
+
+def _finalize_card_needs_review(monkeypatch, receipt_md):
+    import asyncio
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    class Session:
+        def get(self, model, rid):
+            if model is h.HistoricalForwardReceipt:
+                return SimpleNamespace(metadata_json=receipt_md)
+            return SimpleNamespace(metadata_json={})
+
+    @contextmanager
+    def scope():
+        yield Session()
+
+    record = {"raw_text": BARE, "metadata": {"forwarding_receipt_id": 5, "validation_status": "STAGED"}}
+    preview = SimpleNamespace(manifest={"records": [record]}, total_records=1, rejected_records=0, duplicate_records=0)
+
+    class Ingest:
+        def preview(self, session, batch_id):
+            return preview
+
+    class Fwd:
+        def auto_progress_canonical_batch(self, session, batch_id):
+            return {"status": "PENDING", "items": []}
+
+    seen = {}
+
+    def spy_card(data, **kw):
+        seen["needs_review"] = kw.get("needs_review")
+        return SimpleNamespace(text="t", reply_markup=None)
+
+    async def send(*a, **k):
+        return True
+
+    monkeypatch.setattr(h, "session_scope", scope)
+    monkeypatch.setattr(h, "FrictionlessIngestionService", Ingest)
+    monkeypatch.setattr(h, "HistoricalForwardingService", Fwd)
+    monkeypatch.setattr(h, "build_single_result_card", spy_card)
+    monkeypatch.setattr(h, "_label_possible_duplicates", lambda *a, **k: None)
+    monkeypatch.setattr(h, "_send_historical_html", send)
+    monkeypatch.setattr(h, "_safe_edit_historical_message", send)
+    ctx = SimpleNamespace(job=SimpleNamespace(data={"batch_id": 1, "chat_id": 2}), user_data={}, bot=SimpleNamespace())
+    asyncio.run(h._finalize_auto_batch_job(ctx))
+    return seen
+
+
+def test_finalize_passes_receipt_review_flag_to_card(monkeypatch):
+    assert _finalize_card_needs_review(monkeypatch, {"needs_review": True}) == {"needs_review": True}
+    assert _finalize_card_needs_review(monkeypatch, {}) == {"needs_review": False}
