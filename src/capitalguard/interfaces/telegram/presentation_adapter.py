@@ -99,6 +99,8 @@ def _partial_reason_line(replay: dict) -> str:
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:
         return "لا محاكاة بعد: لا توجد شموع مكتملة من المنصة للفترة المطلوبة."
+    if termination == "DATA_TRUNCATED_NOT_ACTIVATED":
+        return "لم يُلمس سعر الدخول ضمن البيانات المتاحة، والتغطية جزئية: النتيجة قد تتغير."
     if termination == "DATA_TRUNCATED_WHILE_ACTIVE":
         return "النتيجة غير نهائية: الصفقة ما زالت مفتوحة عند آخر شمعة متاحة، أو البيانات انتهت قبل إغلاقها."
     if replay.get("coverage_status") == "UNAVAILABLE":

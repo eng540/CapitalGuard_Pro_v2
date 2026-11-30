@@ -1037,13 +1037,10 @@ class HistoricalMarketReplayService:
             run.status = "COMPLETED"
             run.termination_reason = "HORIZON_REACHED_UNTRIGGERED"
             run.exit_timestamp = end_utc
-        elif coverage.status in {CoverageStatus.PARTIAL_WINDOW, CoverageStatus.GAPPED}:
-            run.status = "REPLAY_PARTIAL"
-            run.termination_reason = "DATA_TRUNCATED_WHILE_ACTIVE"
-            run.exit_timestamp = coverage.actual_end
         else:
+            # Never say "still open" for a trade whose entry was never touched: name what is true.
             run.status = "REPLAY_PARTIAL"
-            run.termination_reason = "DATA_TRUNCATED_WHILE_ACTIVE"
+            run.termination_reason = "DATA_TRUNCATED_NOT_ACTIVATED" if lifecycle_state == "NOT_ACTIVATED" else "DATA_TRUNCATED_WHILE_ACTIVE"
             run.exit_timestamp = coverage.actual_end
 
         run.result_json = {"event_ids": [event.id for event in events], "event_count": len(events), "events": [{"id": event.id, "type": event.event_type, "timestamp": event.event_timestamp.isoformat(), "price": str(event.price) if event.price is not None else None, "replay_status": event.replay_status, "confidence": str(event.event_confidence), "data": event.event_data} for event in events], "evidence_id": evidence.id if evidence else None, "ambiguity_status": run.ambiguity_status, "lifecycle_status": lifecycle_state, "resolution_quality": resolution_quality, "activation_risk": bool(lifecycle_state == "NOT_ACTIVATED" and coverage.status != CoverageStatus.FULL), "entry_ambiguity": bool(lifecycle_state == "NOT_ACTIVATED" and coverage.status != CoverageStatus.FULL), "termination_reason": run.termination_reason, "exit_timestamp": run.exit_timestamp.isoformat() if run.exit_timestamp else None, "coverage": {"status": coverage.status.value, "ratio": coverage.coverage_ratio, "requested_start": start_utc.isoformat(), "requested_end": end_utc.isoformat(), "actual_start": coverage.actual_start.isoformat() if coverage.actual_start else None, "actual_end": coverage.actual_end.isoformat() if coverage.actual_end else None, "expected_candles": coverage.expected_candles, "actual_candles": coverage.actual_candles, "gaps": [[gap_start.isoformat(), gap_end.isoformat()] for gap_start, gap_end in coverage.gaps]}, "source_lifecycle": source_lifecycle}
