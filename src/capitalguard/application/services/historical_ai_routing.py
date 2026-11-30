@@ -104,17 +104,13 @@ def _consistency_report(consistency: FinancialConsistencyService | None, hydrate
         return None
 
 
-def _is_default_allocation(pcts: list) -> bool:
-    """The historical local parser never reads percentages from text: it emits 0 for every target except a
-    conventional 100 on the last. That pattern is an unobserved gap the model may fill, not a reading to defend."""
-    return all(p == 0.0 for p in pcts[:-1]) and (not pcts or pcts[-1] in (0.0, 100.0))
-
-
 def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any]) -> list:
     """Fields where a value the local parser actually observed disagrees with the model's reading. Only observed
     fields are compared (a missing local field is a gap to fill, not a conflict). Asset/side identity is checked
-    for any staged local so numbers from different instruments or directions never merge silently; an explicitly
-    observed target allocation (anything but the parser's 0/100 convention) is compared per target price."""
+    for any staged local so numbers from different instruments or directions never merge silently. Target
+    allocation (close_percent) is compared per target price only where the parser/source marked it observed
+    (pct_observed); an absent marker means unknown provenance, which is never presumed a safe default — it is
+    treated as observed and conflict-protected."""
     fields: list = []
     local_asset = str(local_data.get("asset") or "").upper()
     local_side = str(local_data.get("side") or "").upper()
@@ -136,22 +132,21 @@ def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any]) ->
                 pct = float(t.get("close_percent") or 0.0)
             except (TypeError, ValueError):
                 pct = None
+            observed = bool(t.get("pct_observed", True))
         else:
-            price, pct = _dec(t), None
-        local_targets.append((price, pct))
+            price, pct, observed = _dec(t), None, False
+        local_targets.append((price, pct, observed))
     ai_by_price = {t["price"]: t for t in hydrated["targets"]}
-    if any(price is not None and price not in ai_by_price for price, _ in local_targets):
+    if any(price is not None and price not in ai_by_price for price, _, _ in local_targets):
         fields.append("targets")
-    observed_pcts = [pct for _, pct in local_targets if pct is not None]
-    if observed_pcts and not _is_default_allocation(observed_pcts):
-        # Allocation changes real financial outcomes: a differing observed close_percent is a reviewable conflict.
-        for price, pct in local_targets:
-            if price is None or pct is None:
-                continue
-            ai_t = ai_by_price.get(price)
-            if ai_t is not None and float(ai_t["close_percent"]) != pct:
-                fields.append("close_percent")
-                break
+    # Allocation changes real financial outcomes: a differing observed close_percent is a reviewable conflict.
+    for price, pct, observed in local_targets:
+        if price is None or pct is None or not observed:
+            continue
+        ai_t = ai_by_price.get(price)
+        if ai_t is not None and float(ai_t["close_percent"]) != pct:
+            fields.append("close_percent")
+            break
     return fields
 
 
@@ -216,8 +211,8 @@ async def route_text_ai_first(
     1. `ai_call` is None (AI not configured) -> legacy local-first `route_text` semantics, unchanged.
     2. AI success + hydrated + financially consistent -> AI_PARSED; the model fills gaps in the local reading.
        Any disagreement on a field the local parser actually observed (asset/side identity, entry, stop or
-       target prices, or an explicitly observed target allocation, for any staged local) is a CONFLICT, never a
-       silent override:
+       target prices, or a source-observed target allocation marked pct_observed, for any staged local) is a
+       CONFLICT, never a silent override:
        the local result is staged for review with failure_class AI_LOCAL_CONFLICT, the conflicting fields are
        named in `conflicts`, and the model's full candidate reading is retained in `ai_candidate`.
     3. AI explicit no-signal -> a local result with any real price field is still staged for review

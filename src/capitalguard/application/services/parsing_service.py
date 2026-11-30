@@ -119,7 +119,7 @@ class ParsingService:
         except Exception:
             return None
 
-    def _parse_targets_list(self, tokens: List[str]) -> List[Dict[str, Any]]:
+    def _parse_targets_list(self, tokens: List[str], mark_observed: bool = False) -> List[Dict[str, Any]]:
         parsed_targets: List[Dict[str, Any]] = []
         if not tokens:
             return parsed_targets
@@ -178,6 +178,13 @@ class ParsingService:
             # Preserve the established convention for bare target lists:
             # the final target closes the remaining position.
             parsed_targets[-1]["close_percent"] = 100.0
+
+        if mark_observed:
+            # Allocation provenance for AI-first routing: only a target whose percentage came from an explicit
+            # `@ N` marker is observed; bare targets, fill-forward shares and the final-100 convention are
+            # parser-computed defaults, not readings from the source text.
+            for index, target in enumerate(parsed_targets):
+                target["pct_observed"] = index not in missing_indexes
 
         return parsed_targets
 

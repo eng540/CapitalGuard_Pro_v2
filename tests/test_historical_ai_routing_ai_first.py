@@ -273,7 +273,8 @@ def _local(parse_status, data, path="test_harness"):
 
 
 OBSERVED_5050 = {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("100"), "stop_loss": Decimal("90"),
-                 "targets": [{"price": Decimal("110"), "close_percent": 50.0}, {"price": Decimal("120"), "close_percent": 50.0}]}
+                 "targets": [{"price": Decimal("110"), "close_percent": 50.0, "pct_observed": True},
+                             {"price": Decimal("120"), "close_percent": 50.0, "pct_observed": True}]}
 
 
 def test_observed_allocation_disagreement_is_flagged_conflict():
@@ -294,11 +295,65 @@ def test_observed_allocation_agreement_is_not_a_conflict():
 
 
 def test_default_allocation_pattern_is_a_gap_the_model_fills():
-    # The historical parser never reads percentages from text: its 0/100 convention is unobserved, so the
-    # model's 50/50 allocation fills the gap without a conflict (accepted r1/r2 behavior pinned).
+    # No "@ N" markers in the source text: the parser's 0/100 convention is pct_observed=False (unobserved),
+    # so the model's 50/50 allocation fills the gap without a conflict (accepted r1/r2 behavior pinned).
     d = go(SIGNAL, Spy(_reply()))
     assert d.outcome == r.AI_PARSED and "close_percent" not in d.conflicts
     assert [t["close_percent"] for t in d.data["targets"]] == [50.0, 50.0]
+
+
+# --- r4: real parser-to-routing provenance regressions ("@ N" is the ONLY percent syntax the parser reads) ---
+
+def test_explicit_at_0_100_is_conflict_protected_not_replaced():
+    # Reviewer W1: user typed "@ 0" and "@ 100" explicitly; the model's 50/50 must not silently replace them.
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 0\nTP2: 120 @ 100"
+    d = go(text, Spy(_reply()))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "close_percent" in d.conflicts
+    assert [t["close_percent"] for t in d.data["targets"]] == [0.0, 100.0]
+    assert d.ai_candidate["targets"][0]["close_percent"] == 50.0
+
+
+def test_explicit_at_100_single_target_vs_model_split_is_conflict():
+    # Reviewer W2: user typed a full close at one target; the model splitting into 50/50 is a conflict.
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 100"
+    d = go(text, Spy(_reply()))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "close_percent" in d.conflicts
+    assert d.data["targets"][0]["close_percent"] == 100.0
+
+
+def test_explicit_at_30_70_disagreement_is_conflict_and_agreement_is_not():
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 30\nTP2: 120 @ 70"
+    d = go(text, Spy(_reply()))
+    assert d.outcome == r.LOCAL_KEPT and "close_percent" in d.conflicts
+    agree = _reply(targets=[{"price": 110, "close_percent": 30}, {"price": 120, "close_percent": 70}])
+    d2 = go(text, Spy(agree))
+    assert d2.outcome == r.AI_PARSED and d2.conflicts == ()
+
+
+def test_bare_percent_syntax_is_ignored_by_parser_and_stays_gap_fillable():
+    # Known parser boundary: bare "30%" (without "@") is NOT read; allocation stays unobserved, so the model
+    # fills it. The typed percentages are preserved only in raw_text; reprocessing is required to honor them.
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120 70%"
+    d = go(text, Spy(_reply()))
+    assert d.outcome == r.AI_PARSED and "close_percent" not in d.conflicts
+    assert d.data["raw_text"] == text
+
+
+def test_unknown_provenance_is_conflict_protected_never_presumed_default():
+    # Structured/legacy intake without the pct_observed marker: 0/100 here may be explicitly typed source data.
+    unknown = _local("PARSED", {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("100"), "stop_loss": Decimal("90"),
+                                "targets": [{"price": Decimal("110"), "close_percent": 0.0},
+                                            {"price": Decimal("120"), "close_percent": 100.0}]})
+    d = asyncio.run(r.route_text_ai_first(unknown, "x", Spy(_reply())))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "close_percent" in d.conflicts
+
+
+def test_parser_emits_pct_observed_marker():
+    parsed = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 40\nTP2: 120")
+    assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, False]
 
 
 def test_partial_local_asset_conflict_blocks_cross_asset_merge():

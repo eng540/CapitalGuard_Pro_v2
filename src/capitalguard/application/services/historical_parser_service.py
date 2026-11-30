@@ -71,7 +71,7 @@ class HistoricalParserService:
         entry = self._number_after(cleaned, r"ENTRY|IN|دخول")
         stop_loss = self._number_after(cleaned, r"STOP(?:\s*LOSS)?|SL|وقف")
         target_tokens = self._target_tokens(cleaned)
-        targets = self.parsing_service._parse_targets_list(target_tokens)
+        targets = self.parsing_service._parse_targets_list(target_tokens, mark_observed=True)
         exit_price = self._number_after(cleaned, r"EXIT(?:\s*PRICE)?|CLOSE(?:\s*PRICE)?|الخروج|إغلاق")
         reported_pnl_pct = self._reported_pnl(cleaned)
         errors: list[str] = []
