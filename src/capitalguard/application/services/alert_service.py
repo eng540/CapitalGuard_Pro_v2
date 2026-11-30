@@ -579,11 +579,12 @@ class AlertService:
 
     def note_committed_mutation(self, asset: Any, market: Any) -> None:
         """Called by the lifecycle right after a COMMIT. Inside a worker tick it records the symbol key, so the worker
-        refreshes the index even if a later step of the handler (card update, notification) raises. Never raises."""
+        refreshes the index even if a later step of the handler (card update, notification) raises. Never raises.
+        The key mirrors the index builder exactly (asset.upper():market, a NULL recommendation market is indexed as 'None')."""
         try:
             bag = _TICK_COMMITS.get()
             if bag is not None:
-                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{market or 'Futures'}")
+                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{market}")
         except Exception as _e:
             log.error("note_committed_mutation failed (%s)", type(_e).__name__)
 

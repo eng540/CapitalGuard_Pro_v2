@@ -651,3 +651,50 @@ async def test_commit_signal_outside_a_worker_tick_leaves_no_stale_flag(registry
         assert builds["n"] == 0 and e.svc._mutated_keys == set()
     finally:
         await e.stop()
+
+
+async def test_each_tick_gets_a_fresh_commit_bag(registry, monkeypatch):
+    """A key noted in one tick must not be visible in the next: the worker installs a NEW set object per tick."""
+    seen = []
+
+    class _Spy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def set(self, value):
+            seen.append(value)
+            return self._inner.set(value)
+
+        def get(self):
+            return self._inner.get()
+    monkeypatch.setattr(als, "_TICK_COMMITS", _Spy(als._TICK_COMMITS))
+    e = await _env(registry, False, status=RecommendationStatusEnum.PENDING)
+    try:
+        await e.feed("99.5", "101")  # activation: the commit is noted in tick 1's bag
+        await e.feed("102", "104")
+        await e.feed("102", "104")
+        assert len(seen) >= 3 and len({id(b) for b in seen}) == len(seen)
+        assert seen[1] == set() and seen[2] == set(), "later ticks start with an empty bag"
+    finally:
+        await e.stop()
+
+
+async def test_null_market_commit_signal_key_matches_the_index_key(registry, monkeypatch):
+    """A recommendation with a NULL market is indexed under asset:None (pre-existing). The commit signal must use the same
+    key, otherwise a post-commit raise on such an item would be signalled under the wrong symbol."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        r = e.rec()
+        r.market = None
+        e.s.commit()
+        assert await e.svc.build_triggers_index()
+        key = "BTCUSDT:None"
+        assert list(e.svc.active_triggers) == [key]
+
+        async def boom(*a, **k):
+            raise RuntimeError("model: card update failed after commit")
+        monkeypatch.setattr(e.life, "notify_card_update", boom)
+        await _burst(e, [("99.5", "101", "100.5"), ("105", "111", "110.5")], key=key)
+        assert e.types()[:3] == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+    finally:
+        await e.stop()

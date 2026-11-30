@@ -207,7 +207,7 @@ class LifecycleService:
             committed = True
             if self.alert_service is not None:
                 try:  # tell the alert worker (if this runs inside its tick) that this symbol's lifecycle just committed
-                    self.alert_service.note_committed_mutation(getattr(obj, "asset", None), getattr(obj, "market", None))
+                    self.alert_service.note_committed_mutation(getattr(obj, "asset", None), getattr(obj, "market", "Futures"))  # no market attribute (user trade): Futures
                 except Exception as _exc:
                     _log_swallowed(logger, "lifecycle_service:note_commit", _exc, level=logging.WARNING)
             
