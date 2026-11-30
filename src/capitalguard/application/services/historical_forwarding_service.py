@@ -45,6 +45,8 @@ def _safe_validation_reason(exc: BaseException) -> str:
 
     if isinstance(exc, HistoricalSignalValidationError):
         return str(exc)[:200]
+    if isinstance(exc, ValueError) and str(exc).startswith(("Historical bounds", "Historical coverage", "Unsupported historical interval", "max_pages")):
+        return str(exc)[:200]  # only our own static bounds/interval messages, so a failed replay is diagnosable
     return "-"
 
 @dataclass(frozen=True)
@@ -606,6 +608,8 @@ class HistoricalForwardingService:
         except (KeyError, TypeError, ValueError):
             raise HistoricalSignalValidationError("Unsupported replay interval")
 
+    POLICY_ASSUMED_MARKET = "FUTURES"  # price series used when the message states no market (intake policy default)
+
     @staticmethod
     def _auto_replay_interval(start: datetime, end: datetime) -> str:
         age_seconds = max(0, int((end - start).total_seconds()))
@@ -917,7 +921,9 @@ class HistoricalForwardingService:
                         interval=interval,
                         limit=limit,
                         provider=provider,
+                        assumed_market=self.POLICY_ASSUMED_MARKET if not getattr(signal, "market", None) else None,
                     )
+                    item["market_assumed"] = not getattr(signal, "market", None)
                     events = replay.get("events") or []
                     result_status = str(replay.get("status") or "FAILED")
                     run = replay.get("run")

@@ -145,3 +145,10 @@ def test_leverage_still_read_in_real_forms():
     assert extract_leverage("BTCUSDT LONG 20x isolated") == "20x"
     assert extract_leverage("Leverage x10") == "10x"
     assert extract_leverage("Cross 25X") == "25x"
+
+
+def test_only_our_static_bounds_messages_are_logged_for_a_value_error():
+    from capitalguard.application.services.historical_forwarding_service import _safe_validation_reason
+    assert _safe_validation_reason(ValueError("Historical bounds are invalid")) == "Historical bounds are invalid"
+    assert _safe_validation_reason(ValueError("Historical bounds must be timezone-aware")).startswith("Historical bounds")
+    assert _safe_validation_reason(ValueError("token abc123")) == "-"

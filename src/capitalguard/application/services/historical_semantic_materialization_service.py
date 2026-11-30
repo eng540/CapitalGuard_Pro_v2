@@ -346,19 +346,18 @@ class HistoricalSemanticMaterializationService:
             "value": canonical["market"],
             "source": "EXPLICIT" if explicit_market else ("POLICY_DEFAULT" if canonical["market"] else None),
         }
+        unspecified: list[str] = []
         if canonical["market"] is None:
-            missing.append("market")
-            if status == "SUCCESS":
-                status = "INCOMPLETE"
-                for rows in evidence.values():
-                    for item in rows:
-                        item["final_semantic_status"] = status
+            # A message that does not state its market is still a complete signal: the card says "unspecified" and the
+            # replay uses the policy series, labelled as assumed. It never blocks the simulation.
+            unspecified.append("market")
         return {
             "materialization_version": self.MATERIALIZATION_VERSION,
             "status": status,
             "canonical": canonical,
             "field_evidence": evidence,
             "missing_fields": missing,
+            "unspecified_fields": unspecified,
             "conflicting_fields": conflicts,
             "market_resolution": market_resolution,
             **({"asset_source_issue": asset_source_issue} if asset_source_issue else {}),
