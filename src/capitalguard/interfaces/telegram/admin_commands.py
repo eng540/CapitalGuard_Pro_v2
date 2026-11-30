@@ -428,12 +428,21 @@ async def _run_audit_and_reply(message, cards) -> None:
     import asyncio
     from capitalguard.application.services import golden_replay_audit as audit
     from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+    summary = None
     try:
         result = await asyncio.to_thread(audit.run_audit, cards, BinanceHistoricalOhlcvProvider())
-        await message.reply_text(audit.format_summary(result))
+        summary = audit.format_summary(result)
     except Exception as exc:
         log.warning("golden replay audit failed: %s", type(exc).__name__)
-        await message.reply_text("The golden audit failed (see the server log). Nothing was changed.")
+        try:
+            await message.reply_text("The golden audit failed (see the server log). Nothing was changed.", do_quote=True)
+        except Exception as send_exc:
+            log.warning("golden replay audit: failure notice not delivered: %s", type(send_exc).__name__)
+        return
+    try:
+        await message.reply_text(summary, do_quote=True)
+    except Exception as send_exc:   # the audit itself succeeded; only the delivery failed
+        log.warning("golden replay audit: summary not delivered: %s", type(send_exc).__name__)
 
 
 async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -444,17 +453,18 @@ async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_
     import asyncio
     from capitalguard.application.services import golden_replay_audit as audit
 
+    if _AUDIT_TASKS:
+        await update.message.reply_text("A golden audit is already running. The summary will arrive here when it finishes.", do_quote=True)
+        return
     cards = audit.load_cards()
     if not cards:
-        await update.message.reply_text("no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)")
+        await update.message.reply_text("no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)", do_quote=True)
         return
-    if _AUDIT_TASKS:
-        await update.message.reply_text("A golden audit is already running. The summary will arrive here when it finishes.")
-        return
-    await update.message.reply_text("Running the read-only golden audit in the background. The bot stays available; the summary will arrive here.")
+    # Claim the slot before any await: two simultaneous commands cannot both pass the check above.
     task = asyncio.get_running_loop().create_task(_run_audit_and_reply(update.message, cards))
     _AUDIT_TASKS.add(task)
     task.add_done_callback(_AUDIT_TASKS.discard)
+    await update.message.reply_text("Running the read-only golden audit in the background. The bot stays available; the summary will arrive here.", do_quote=True)
 
 
 def register_admin_commands(app: Application) -> None:

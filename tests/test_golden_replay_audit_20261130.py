@@ -106,6 +106,8 @@ class Msg:
         self.sent = []
 
     async def reply_text(self, text, **kw):
+        await asyncio.sleep(0)   # a real send yields to the loop
+        self.kw = getattr(self, 'kw', []) + [kw]
         self.sent.append(text)
 
 
@@ -300,3 +302,60 @@ def test_a_failing_audit_replies_with_a_static_error_and_frees_the_slot(monkeypa
     _invoke(upd)
     assert "failed" in m.sent[-1] and "secret detail" not in " ".join(m.sent) and "secret detail" not in caplog.text
     assert not admin_commands._AUDIT_TASKS
+
+
+def test_two_simultaneous_commands_start_only_one_audit(monkeypatch):
+    import threading
+    _setup(monkeypatch)
+    gate, runs = threading.Event(), []
+    monkeypatch.setattr(A, "run_audit", lambda cards, provider, **k: (runs.append(1), gate.wait(5), {})[2])
+    monkeypatch.setattr(A, "format_summary", lambda r: "SUMMARY")
+    import capitalguard.infrastructure.market.historical_ohlcv_provider as mod
+    monkeypatch.setattr(mod, "BinanceHistoricalOhlcvProvider", lambda: object())
+    (u1, m1), (u2, m2) = _update(111), _update(111)
+
+    async def go():
+        await asyncio.gather(admin_commands.golden_replay_audit_cmd(u1, None), admin_commands.golden_replay_audit_cmd(u2, None))
+        await asyncio.sleep(0.05)
+        gate.set()
+        await asyncio.gather(*list(admin_commands._AUDIT_TASKS))
+    asyncio.run(go())
+    assert runs == [1]
+    texts = m1.sent + m2.sent
+    assert sum("already running" in t for t in texts) == 1 and texts.count("SUMMARY") == 1
+
+
+def test_a_failed_summary_delivery_is_not_reported_as_an_audit_failure(monkeypatch, caplog):
+    _setup(monkeypatch)
+    monkeypatch.setattr(A, "run_audit", lambda *a, **k: {})
+    monkeypatch.setattr(A, "format_summary", lambda r: "SUMMARY")
+    import capitalguard.infrastructure.market.historical_ohlcv_provider as mod
+    monkeypatch.setattr(mod, "BinanceHistoricalOhlcvProvider", lambda: object())
+    upd, m = _update(111)
+    calls = []
+
+    async def flaky(text, **kw):
+        calls.append(text)
+        if text == "SUMMARY":
+            raise ConnectionError("net down")
+        m.sent.append(text)
+    m.reply_text = flaky
+    _invoke(upd)
+    assert "SUMMARY" in calls and not any("failed" in t for t in m.sent) and "ConnectionError" in caplog.text
+    assert not admin_commands._AUDIT_TASKS
+
+
+def test_every_reply_quotes_the_command_message(monkeypatch):
+    _setup(monkeypatch)
+    monkeypatch.setattr(A, "run_audit", lambda *a, **k: {})
+    monkeypatch.setattr(A, "format_summary", lambda r: "SUMMARY")
+    import capitalguard.infrastructure.market.historical_ohlcv_provider as mod
+    monkeypatch.setattr(mod, "BinanceHistoricalOhlcvProvider", lambda: object())
+    upd, m = _update(111)
+    _invoke(upd)
+    assert len(m.kw) == 2 and all(k.get("do_quote") is True for k in m.kw)
+    monkeypatch.delenv("GOLDEN_AUDIT_DATA_JSON")
+    monkeypatch.delenv("GOLDEN_AUDIT_DATA_PATH", raising=False)
+    upd2, m2 = _update(111)
+    _invoke(upd2)
+    assert m2.kw[0].get("do_quote") is True
