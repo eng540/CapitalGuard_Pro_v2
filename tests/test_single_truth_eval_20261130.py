@@ -106,3 +106,19 @@ def test_disabled_reader_gives_a_clear_reply(monkeypatch):
         await asyncio.sleep(0.1)
         return m
     assert any("disabled" in t for t in asyncio.run(go()).sent)
+
+
+def test_items_over_cap_are_counted_not_silently_dropped():
+    async def fake_read(text, feedback, client=None):
+        return {"message_kind": "?"}
+    items = [{"id": str(i), "text": "long enough text"} for i in range(ev.MAX_ITEMS + 7)]
+    out = asyncio.run(ev.evaluate(items, ai_call=fake_read, max_reasks=0))
+    assert out["summary"]["total"] == ev.MAX_ITEMS
+    assert out["summary"]["omitted_over_cap"] == 7
+    assert "NOT evaluated" in ev.format_summary(out["summary"])
+    under = asyncio.run(ev.evaluate(items[:10], ai_call=fake_read, max_reasks=0))
+    assert "omitted_over_cap" not in under["summary"]
+
+
+def test_arabic_percent_sign_normalises_to_ascii():
+    assert "٪" not in S._norm("هدف 50٪") and "50%" in S._norm("هدف 50٪")

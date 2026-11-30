@@ -19,7 +19,7 @@ MAX_EVIDENCE = 80
 
 _DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
 _DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
-_DIGITS.update({ord("٫"): ".", ord("٬"): ",", 0xA0: " ", 0x200B: "", 0x200E: "", 0x200F: ""})
+_DIGITS.update({ord("٫"): ".", ord("٬"): ",", ord("٪"): "%", 0xA0: " ", 0x200B: "", 0x200E: "", 0x200F: ""})
 _NUM = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x?(?![\w])")
 _LABEL = re.compile(r"(?<!\w)(?:entry|entries|tp|target|targets|sl|e|t|دخول|هدف)\s*#?\s*\d{1,2}(?!\d|[.,]\d)\s*[)\]:.\-–—=➜→>]*", re.I)
 _PCT = re.compile(r"\(?\s*\d+(?:\.\d+)?\s*%\s*\)?")

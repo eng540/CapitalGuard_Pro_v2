@@ -63,7 +63,9 @@ def _plain(reading: Optional[S.Reading]) -> Optional[dict]:
 async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2) -> dict:
     """items: [{"id": str, "text": str}]. Sequential (free-tier friendly). Returns {"results": [...], "summary": {...}}."""
     results = []
-    for it in items[:MAX_ITEMS]:
+    accepted = items[:MAX_ITEMS]
+    omitted = len(items) - len(accepted)
+    for it in accepted:
         text = str(it.get("text") or "")[:MAX_CHARS]
         if len(text) < 5:
             results.append({"id": str(it.get("id")), "status": "SKIPPED_EMPTY", "attempts": 0, "failures": [], "reading": None})
@@ -76,8 +78,13 @@ async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2) -> dic
     codes = Counter(f["code"] for r in results for f in r["failures"])
     summary = {"total": len(results), "status": dict(st), "kinds": dict(kinds), "failure_codes": dict(codes),
                "reasked": sum(1 for r in results if r["attempts"] > 1), "first_try_read": sum(1 for r in results if r["status"] == S.READ and r["attempts"] == 1)}
+    if omitted > 0:
+        summary["omitted_over_cap"] = omitted
     return {"results": results, "summary": summary}
 
 
 def format_summary(summary: dict) -> str:
-    return "extracteval: " + json.dumps(summary, ensure_ascii=False, sort_keys=True)
+    note = ""
+    if summary.get("omitted_over_cap"):
+        note = f" (NOTE: {summary['omitted_over_cap']} items over the {MAX_ITEMS} cap were NOT evaluated; split the cohort and rerun)"
+    return "extracteval: " + json.dumps(summary, ensure_ascii=False, sort_keys=True) + note
