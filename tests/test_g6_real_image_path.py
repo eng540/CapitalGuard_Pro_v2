@@ -51,6 +51,10 @@ async def test_real_png_traverses_existing_vision_adapter_and_historical_chain(t
     png_path = tmp_path / "btc_signal.png"
     _make_signal_png(png_path)
     image_bytes = png_path.read_bytes()
+    from services.provider_router import ProviderRoute, ProviderRouter
+    route = ProviderRoute("openai", "gpt-4o-mini", "https://vision.test/v1", "test-key", "openai", frozenset({"vision"}), 1)
+    monkeypatch.setattr(image_parser, "router_enabled", lambda: True)
+    monkeypatch.setattr(image_parser, "get_provider_router", lambda: ProviderRouter([route]))
     monkeypatch.setattr(image_parser, "LLM_API_KEY", "test-key")
     monkeypatch.setattr(image_parser, "LLM_API_URL", "https://vision.test/v1")
     monkeypatch.setattr(image_parser, "LLM_MODEL", "gpt-4o-mini")

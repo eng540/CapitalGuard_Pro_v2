@@ -238,11 +238,13 @@ def _no_signal_route_count(attempted: List[Dict[str, Any]], no_signal_routes: se
 
 async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     """ Downloads image, encodes, and calls provider endpoint(s). """
-    # Router-only deployments (AI_MODEL_ROUTES, no legacy LLM_* variables) must work: the legacy gate applies only
-    # when the router is not enabled.
-    if not router_enabled() and not all([LLM_API_KEY, LLM_API_URL, LLM_MODEL]):
-        log.debug("Vision configuration incomplete; skipping vision parse.")
-        return None
+    # Stop before even downloading an image when providers are paused.
+    if not router_enabled():
+        return {"__error_code__": "provider_unavailable"}
+    router = get_provider_router()
+    selected_routes = router.routes_for("vision")
+    if not selected_routes:
+        return {"__error_code__": "provider_unavailable"}
 
     family = _model_family(LLM_MODEL)
     provider = (LLM_PROVIDER or "").lower()
@@ -285,56 +287,31 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
 
     # 2) Build candidate calls
     candidates: List[Tuple[str, Dict[str, str], Dict[str, Any], str]] = []
-    router = None
     route_by_candidate: Dict[Tuple[str, str, str], Any] = {}
     try:
-        if router_enabled():
-            router = get_provider_router()
-            for route in router.routes_for("vision"):
-                if route.protocol == "fal":
-                    safe_mime = mime if mime in ["image/jpeg", "image/png", "image/webp"] else "image/jpeg"
-                    payload = {
-                        # fal vision expects a list of image URLs, including data URIs.
-                        "image_urls": [f"data:{safe_mime};base64,{image_b64}"],
-                        "prompt": "Extract the trade signal from this image and return only the required JSON fields.",
-                        "system_prompt": SYSTEM_PROMPT_VISION,
-                        "model": route.model,
-                        "max_tokens": 2048,
-                        "temperature": 0.0,
-                    }
-                    candidates.append((route.api_url, route.headers(), payload, "fal"))
-                    route_by_candidate[(route.api_url, "fal", route.model)] = route
-                else:
-                    payload = _build_openai_vision_payload(image_b64, mime)
-                    payload["model"] = route.model
-                    payload.update(dict(route.extra_body))
-                    candidates.append((route.api_url, route.headers(), payload, "openai"))
-                    route_by_candidate[(route.api_url, "openai", route.model)] = route
-            if not candidates:
-                log.error("AI router is enabled but no healthy vision routes are configured.")
-                return {"__error_code__": "provider_unavailable"}
-        else:
-            prov = provider
-            if prov == "google":
-                headers = _headers_for_call("google_direct", LLM_API_KEY)
-                payload = _build_google_vision_payload(image_b64, mime)
-                candidates.append((LLM_API_URL, headers, payload, "google"))
-            elif prov == "openai":
-                key = OPENAI_API_KEY if OPENAI_API_KEY else LLM_API_KEY
-                headers = _headers_for_call("openai_direct", key)
-                payload = _build_openai_vision_payload(image_b64, mime)
-                candidates.append((LLM_API_URL, headers, payload, "openai"))
-            elif prov == "anthropic":
-                headers = _headers_for_call("anthropic_direct", LLM_API_KEY)
-                payload = _build_claude_vision_payload(image_b64, mime)
-                candidates.append((LLM_API_URL, headers, payload, "anthropic"))
-            elif prov == "openrouter":
-                headers_or = _headers_for_call("openrouter_bearer", LLM_API_KEY)
-                payload_or = _build_openrouter_openai_style_payload(image_b64, mime)
-                candidates.append((LLM_API_URL, headers_or, payload_or, family if family != "unknown" else "openai"))
+        for route in selected_routes:
+            if route.protocol == "fal":
+                safe_mime = mime if mime in ["image/jpeg", "image/png", "image/webp"] else "image/jpeg"
+                payload = {
+                    # fal vision expects a list of image URLs, including data URIs.
+                    "image_urls": [f"data:{safe_mime};base64,{image_b64}"],
+                    "prompt": "Extract the trade signal from this image and return only the required JSON fields.",
+                    "system_prompt": SYSTEM_PROMPT_VISION,
+                    "model": route.model,
+                    "max_tokens": 2048,
+                    "temperature": 0.0,
+                }
+                candidates.append((route.api_url, route.headers(), payload, "fal"))
+                route_by_candidate[(route.api_url, "fal", route.model)] = route
             else:
-                log.error("Unsupported LLM_PROVIDER=%r; refusing to send an ambiguous vision request.", prov)
-                return None
+                payload = _build_openai_vision_payload(image_b64, mime)
+                payload["model"] = route.model
+                payload.update(dict(route.extra_body))
+                candidates.append((route.api_url, route.headers(), payload, "openai"))
+                route_by_candidate[(route.api_url, "openai", route.model)] = route
+        if not candidates:
+            log.error("AI router is enabled but no healthy vision routes are configured.")
+            return {"__error_code__": "provider_unavailable"}
     except Exception as e:
         log.error("Failed to build candidate payloads: %s", type(e).__name__)
         return None
@@ -502,56 +479,6 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
             if router is not None and active_route is not None:
                 router.record_failure(active_route, status)
             telemetry_log.info(json.dumps({**meta, "success": False, "status": status}))
-
-            # Fallback Logic
-            if provider == "openrouter" and GOOGLE_API_KEY:
-                google_url = os.getenv("GOOGLE_API_URL_FALLBACK", "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent")
-                g_headers = _headers_for_call("google_direct", GOOGLE_API_KEY)
-                g_payload = _build_google_vision_payload(image_b64, mime)
-                
-                log_meta_fallback = {**log_meta_base, "attempt": "google_direct_fallback", "api_url": _url_host_path(google_url)}
-                telemetry_log.info(json.dumps(log_meta_fallback))
-                
-                success2, resp_json2, status2, resp_text2 = await _post_with_retries(google_url, g_headers, g_payload)
-                attempted.append({"route": "google_direct_fallback", "provider": "google", "model": google_url.rsplit("/models/", 1)[-1].split(":", 1)[0], "family": "google_direct", "status": status2})
-                
-                if success2 and resp_json2:
-                    try:
-                        raw2 = _extract_google_response(resp_json2)
-                        jb2 = _safe_outer_json_extract(raw2)
-                        if jb2:
-                            parsed2_json = json.loads(jb2)
-                            
-                            parsed2 = None
-                            if isinstance(parsed2_json, list):
-                                parsed2 = _smart_signal_selector(parsed2_json)
-                            elif isinstance(parsed2_json, dict):
-                                parsed2 = parsed2_json
-                            
-                            if not parsed2:
-                                final_errors.append("google_direct:no_valid_signal")
-                                continue
-
-                            if not all(k in parsed2 for k in required): continue
-                            parsed2["targets"] = normalize_targets(parsed2.get("targets"), source_text="")
-                            entry_v = parse_decimal_token(str(parsed2["entry"]))
-                            sl_v = parse_decimal_token(str(parsed2["stop_loss"]))
-                            if entry_v is None or sl_v is None: continue
-                            parsed2["entry"] = entry_v # Return Decimal
-                            parsed2["stop_loss"] = sl_v # Return Decimal
-                            if not _financial_consistency_check(parsed2): continue
-                            
-                            parsed2.setdefault("market", None)  # never assume a market the image does not state
-                            parsed2.setdefault("order_type", parsed2.get("order_type", "LIMIT"))
-                            parsed2.setdefault("notes", parsed2.get("notes", ""))
-                            
-                            telemetry_log.info(json.dumps({**log_meta_fallback, "success": True, "asset": parsed2.get("asset")}))
-                            return parsed2 # ✅ SUCCESS (on fallback)
-                            
-                    except Exception as e:
-                        log.error("google_direct_fallback postprocess error (%s)", type(e).__name__)
-                        final_errors.append(f"google_direct_postprocess:{type(e).__name__}")
-                        continue
 
     # nothing succeeded
     telemetry_log.info(json.dumps({**log_meta_base, "success": False, "attempted": attempted, "errors": final_errors}))

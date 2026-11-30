@@ -132,6 +132,7 @@ async def test_text_router_fails_over_from_openrouter_to_huggingface(monkeypatch
 
 
 def test_legacy_provider_order_builds_fal_endpoint_and_huggingface_route(monkeypatch):
+    monkeypatch.setenv("AI_LEGACY_ROUTES_ENABLED", "1")
     monkeypatch.delenv("AI_MODEL_ROUTES", raising=False)
     monkeypatch.setenv("AI_PROVIDER_ORDER", "fal,huggingface")
     monkeypatch.setenv("FAL_KEY", "fal-key")

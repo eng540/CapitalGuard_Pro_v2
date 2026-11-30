@@ -222,54 +222,8 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
 
 
 async def parse_with_llm(text: str) -> Optional[Dict[str, Any]]:
-    if router_enabled():
-        routed_result = await _parse_with_configured_routes(text)
-        if routed_result is not None:
-            return routed_result
-
-    if not LLM_API_KEY or not LLM_API_URL or not LLM_MODEL:
-        log.warning("Text LLM configuration is incomplete; skipping LLM parse.")
-        return None
-
-    family = _model_family(LLM_MODEL)
-    if LLM_PROVIDER == "openrouter":
-        # Ox Alpha does not guarantee strict JSON-schema enforcement, so keep
-        # the existing JSON-object contract and downstream validation.
-        headers = _headers_for_call("openrouter_bearer", LLM_API_KEY)
-        payload = _build_openrouter_payload(text)
-    elif family == "google":
-        headers = _headers_for_call("google_direct", LLM_API_KEY)
-        payload = _build_google_payload(text)
-    else:
-        headers = _headers_for_call("openai_direct", LLM_API_KEY)
-        payload = _build_openai_payload(text)
-
-    success, resp_json, status, _ = await _post_with_retries(LLM_API_URL, headers, payload)
-    
-    if not success:
-        if status == 429:
-            return {"__error_code__": "provider_rate_limited"}
-        return None
-    
-    try:
-        if family == "google": raw = _extract_google_response(resp_json)
-        else: raw = _extract_openai_response(resp_json)
-        
-        json_str = _safe_outer_json_extract(raw)
-        if not json_str: return None
-        
-        data = json.loads(json_str)
-        if data.get("error"): return None
-        
-        # Normalize
-        data["targets"] = normalize_targets(data.get("targets"))
-        
-        # Validation (Uses the new robust check in parsing_utils)
-        if _financial_consistency_check(data):
-            return data
-            
-    except Exception as e:
-        log.error(f"LLM Parse Error: {e}")
-        
-    return None
-# --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---
+    # Router OFF is a hard stop, never permission to use a legacy credential.
+    if not router_enabled():
+        return {"__error_code__": "provider_unavailable"}
+    result = await _parse_with_configured_routes(text)
+    return result if result is not None else {"__error_code__": "provider_unavailable"}

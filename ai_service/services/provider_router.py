@@ -76,7 +76,7 @@ class ProviderRouter:
     @classmethod
     def from_env(cls) -> "ProviderRouter":
         routes = _routes_from_json_env()
-        if not routes:
+        if not routes and "AI_MODEL_ROUTES" not in os.environ and os.getenv("AI_LEGACY_ROUTES_ENABLED", "0") == "1":
             routes = _legacy_routes_from_env()
         try:
             threshold = int(os.getenv("AI_CIRCUIT_FAILURE_THRESHOLD", "3"))

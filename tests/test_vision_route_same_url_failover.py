@@ -202,6 +202,9 @@ def test_download_failure_logs_no_token_url(monkeypatch):
     monkeypatch.setattr(image_parser.telemetry_log, "info", lambda *a, **k: logged.append(repr((a, k))))
     monkeypatch.setattr(image_parser, "router_enabled", lambda: True)
     _router_only_env(monkeypatch)
+    from services.provider_router import ProviderRoute
+    route = ProviderRoute("nvidia", "m", URL, "test-key", "openai", frozenset({"vision"}), 1)
+    monkeypatch.setattr(image_parser, "get_provider_router", lambda: ProviderRouter([route]))
 
     class _Boom(_Client):
         async def get(self, url, *a, **k):
