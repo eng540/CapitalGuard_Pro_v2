@@ -114,6 +114,33 @@ def _utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
+_GENERIC_VALUE_ERROR = "تعذر تنفيذ الطلب. تحقق من المدخلات وحاول مرة أخرى."
+
+# Exact message shapes the callee services raise on purpose (provenance: AnalystProfileService, AuditService, the local
+# profile parser). Anything else, or a ValueError subclass, never reaches the user: int()/Decimal errors echo raw input.
+_PROFILE_ERROR_PATTERNS = (
+    re.compile(r"^(public_name|bio|specialty_market|strategy_style) exceeds the \d{1,4}-character limit$"),
+    re.compile(r"^Only analysts can have an analyst profile$"),
+    re.compile(r"^استخدم الحقول: name, bio, market, style, public$"),
+    re.compile(r"^public يجب أن تكون yes أو no$"),
+)
+_EVENTS_ERROR_PATTERNS = (
+    re.compile(r"^User not found\.$"),
+    re.compile(r"^Recommendation #\d{1,18} not found\.$"),
+    re.compile(r"^UserTrade #\d{1,18} not found\.$"),
+    re.compile(r"^Access denied\. You do not own this recommendation\.$"),
+)
+
+
+def _safe_value_error_text(exc: BaseException, patterns) -> str:
+    """Show a ValueError message only when it is an exact known service message; otherwise a fixed generic text."""
+    if type(exc) is ValueError and exc.args and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        msg = exc.args[0]
+        if any(p.fullmatch(msg) for p in patterns):
+            return msg
+    return _GENERIC_VALUE_ERROR
+
+
 def _h(value) -> str:
     """HTML-escape any interpolated text (analyst/Telegram-controlled) for parse_mode=HTML replies."""
     return html.escape(str(value if value is not None else ""))
@@ -399,7 +426,7 @@ async def analyst_profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         lines.append("\nالتعديل: <code>/analyst_profile name=... | bio=... | market=... | style=... | public=yes</code>")
         await update.message.reply_html("\n".join(lines))
     except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {html.escape(str(exc))}")
+        await update.message.reply_html(f"⚠️ {html.escape(_safe_value_error_text(exc, _PROFILE_ERROR_PATTERNS))}")
 
 
 # ✅ RESTORED: Events Command
@@ -443,7 +470,7 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
             out += marker
         await update.message.reply_html(out)
     except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {_h(exc)}")
+        await update.message.reply_html(f"⚠️ {_h(_safe_value_error_text(exc, _EVENTS_ERROR_PATTERNS))}")
     except Exception as exc:
         log.error("Events command failed for user %s (%s)", db_user.id, type(exc).__name__)
         await update.message.reply_html("⚠️ تعذر تحميل سجل الأحداث الآن. حاول مرة أخرى بعد لحظات.")
