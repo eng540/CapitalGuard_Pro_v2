@@ -708,7 +708,7 @@ class WebCommandService:
             raise WebCommandError("Continuum UserTrade is not pending activation")
         if lifecycle_service is None or price_service is None:
             raise WebCommandError("Continuum activation services unavailable")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", False)
+        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         try:
@@ -787,7 +787,7 @@ class WebCommandService:
             raise WebCommandError("UserTrade is already cancelled")
         if trade.status != UserTradeStatusEnum.ACTIVATED:
             raise WebCommandError("Pending UserTrade must be cancelled without a market price")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", False)
+        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         closed_trade = await lifecycle_service.close_user_trade_async(
@@ -921,7 +921,7 @@ class WebCommandService:
         remaining_percent = Decimal(str(trade.open_size_percent))
         if requested_percent >= remaining_percent:
             raise WebCommandError("Partial close percentage must be less than the remaining open size; use full close")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", False)
+        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         updated_trade = await lifecycle_service.partial_close_user_trade_async(
