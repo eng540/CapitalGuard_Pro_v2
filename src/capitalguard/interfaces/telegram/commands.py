@@ -440,10 +440,10 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
     audit_service = get_service(context, "audit_service", AuditService)
     try:
         if db_user.user_type == UserType.ANALYST:
-            events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id))
+            events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
             title = f"📜 Recommendation #{record_id} Events"
         else:
-            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id))
+            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
             title = f"📜 UserTrade #{record_id} Events"
         if not events:
             await update.message.reply_html(f"{title}\nلا توجد أحداث مسجلة بعد.")
