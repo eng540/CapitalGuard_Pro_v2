@@ -70,3 +70,8 @@ def test_real_closes_that_mention_a_direction_stay_close_events(text):
 ])
 def test_stop_close_conditions_in_more_wordings(text):
     assert F._event_relation(text)[0] == "INITIAL_SIGNAL"
+
+
+def test_past_tense_closed_after_a_stop_word_is_still_a_close_event():
+    assert F._event_relation("stop hit, trade closed below 59000")[0] == "CLOSE"
+    assert F._event_relation("SL moved, position closed above entry")[0] == "CLOSE"
