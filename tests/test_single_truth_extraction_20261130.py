@@ -385,3 +385,28 @@ def test_pct_ambiguous_requires_the_package_sign_or_each_never_a_choice():
     text3 = TEXT + " TP1: 0.5500 (4.0%) 40% TP2: 0.6000 (4.5%) 30% TP3: 0.6500 (5.0%) 30%"
     out3, _ = run([unmarked] * 3, text=text3)
     assert "PCT_AMBIGUOUS" in codes(out3)                          # two figures, no anchor: never choose
+
+
+def test_gain_multiples_are_never_target_prices_7598_regression():
+    r = good()
+    r["targets"] = [{"price": "2", "price_to": "10", "evidence": "Targets - 2x - 10x"}]
+    out, _ = run([r] * 3, text=TEXT + " Targets - 2x - 10x")
+    assert out.status == S.NEEDS_REVIEW and "X_NOT_PRICE" in codes(out)
+
+
+def test_unpriced_entry_leg_is_flagged_for_review():
+    r = good()
+    r["unpriced_entries"] = True
+    out, _ = run([r] * 3)
+    assert out.status == S.NEEDS_REVIEW and "UNPRICED_ENTRY" in codes(out)
+
+
+def test_k_suffix_prices_bind_to_their_full_value():
+    r = {"message_kind": "SIGNAL", "asset": {"value": "BTC", "evidence": "#BTC"},
+         "side": {"value": "LONG", "source": "STATED", "evidence": "Long"},
+         "entries": [{"price": "64500", "pct": None, "evidence": "Entry - $64.5k"}],
+         "stop_loss": {"value": "62000", "evidence": "Stop - $62k"},
+         "targets": [{"price": "67000", "evidence": "Targets - $67k"}],
+         "market": {"value": None, "evidence": ""}}
+    out, _ = run([r], text="#BTC Long Entry - $64.5k Stop - $62k Targets - $67k")
+    assert out.status == S.READ and out.reading.stop_loss == Decimal("62000")

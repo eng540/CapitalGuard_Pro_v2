@@ -22,8 +22,11 @@ Rules, in order of importance:
 3. entries: if the message lists separate entry levels return one item per level (entry_kind "LADDER") in the order written, each with its pct if stated.
    If it gives a range ("Entry Zone: 76.2 - 66.2", "0.65 - 0.75", "Sell zone") return ONE item with price = the FIRST number as written and price_to = the second (entry_kind "ZONE").
    One price: entry_kind "SINGLE". Do not choose a "better" bound, do not average.
+   An entry that names no price ("right here", "CMP", "at market", "first entry here") is not a priced level: never invent a number for it. If the message mixes unpriced entries with priced ones, return the priced levels and set "unpriced_entries": true; otherwise set it to false.
 4. targets: every take-profit price in the order written (a range target uses price and price_to). Targets may be separated by dashes, arrows or lines; "25% Each" is a share, not a price.
    If the message states the share of the position for a target ("📦40%", "(40%)", "40% each"), return it as that target's pct and quote the exact words in evidence. A percentage that shows the price MOVE next to the price ("(4.0%)" beside a target price) is never a pct. When no share is stated, omit pct.
+   Targets written as multiples ("Targets - 2x - 10x") are gain multiples, never prices: a message with only multiple targets has no numeric targets, return an empty targets list.
+   A price may carry a suffix: "$64.5k" means 64500. Return the full number and quote the original words.
 5. stop_loss: the stop/invalidation price. If the stop is written like "H4 close above $4" the price is 4 and the evidence is that phrase.
 6. side: set side.source to STATED only if the message contains a direction word (long, short, buy, sell, بيع, شراء). Otherwise, when entries/stop/targets make the direction unambiguous, give it with source INFERRED_FROM_PRICES and leave evidence empty; else null with source NONE. A message with "Spot" and a stop below the entry is LONG; the word "Spot" alone is not a direction.
 7. market: SPOT or FUTURES only if the message says so (spot, futures, perp); otherwise null. Never guess it from the asset or leverage.
@@ -38,7 +41,7 @@ Return exactly this JSON and nothing else:
  "entries":[{"price":"0.3297","price_to":null,"pct":50,"evidence":"Entry 1 - 0.3297 (50%)"}],
  "stop_loss":{"value":"0.2902","evidence":"Stoploss - 0.2902"},
  "targets":[{"price":"0.343","price_to":null,"pct":40,"evidence":"TP1: 0.343 (4.0%) 📦40%"}],
- "market":{"value":null,"evidence":""},"leverage":{"value":5,"evidence":"Lev - 5x"}}
+ "market":{"value":null,"evidence":""},"leverage":{"value":5,"evidence":"Lev - 5x"},"unpriced_entries":false}
 """
 
 

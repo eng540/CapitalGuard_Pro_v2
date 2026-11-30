@@ -244,6 +244,11 @@ def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: l
     if len(_norm(evidence)) > MAX_EVIDENCE:
         out.append(Failure("EVIDENCE_TOO_LONG", label, f"evidence must be one short phrase of at most {MAX_EVIDENCE} characters"))
         return
+    for m in re.finditer(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x(?![\w])", _norm(evidence)):
+        d = _to_decimal(m.group(1))
+        if d is not None and d * {"k": 1000, "m": 1000000}.get(m.group(2), 1) in prices:
+            out.append(Failure("X_NOT_PRICE", label, f"'{m.group(1)}x' is a gain multiple, never a price"))
+            return
     cands = _candidates(evidence)
     for p in prices:
         if p not in cands:
@@ -271,6 +276,8 @@ def verify(text: str, r: Reading) -> list:
             out.append(Failure("NO_EVIDENCE", "asset", "quote the words naming the asset, exactly as written"))
     if not r.entries:
         out.append(Failure("MISSING", "entries", "no entry price given"))
+    if isinstance(r.raw, dict) and r.raw.get("unpriced_entries"):
+        out.append(Failure("UNPRICED_ENTRY", "entries", "an entry leg states no price ('right here', 'CMP', 'at market'); the priced legs alone are not the whole plan"))
     for i, e in enumerate(r.entries, 1):
         _price_failures(t, f"entries[{i}]", [e["price"], e["price_to"]], e["evidence"], out)
     if r.stop_loss is None:
