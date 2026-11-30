@@ -396,6 +396,9 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     parsed_data = {**materialized_data, **parsed_data}
                 elif not parsed_data and projection_canonical:
                     parsed_data = {**materialized_data, "semantic_status": semantic_status}
+                parsed_data = _card_data_with_reading(
+                    parsed_data, materialized_data, record_metadata.get("decision_reading") or {}, semantic_status
+                )
                 displayable = bool(parsed_data) and any(
                     parsed_data.get(field) not in (None, "", [])
                     for field in ("asset", "side", "entry", "stop_loss", "targets")
@@ -633,6 +636,36 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop(AUTO_PROGRESS_MESSAGE_KEY, None)
 
 
+def _json_safe_reading(data) -> dict:
+    """The engine-checked reading (local or AI) as JSON-safe plain values, for the receipt and the result card."""
+    from decimal import Decimal
+
+    def conv(v):
+        if isinstance(v, Decimal):
+            text = format(v, "f")
+            return text.rstrip("0").rstrip(".") if "." in text else text
+        if isinstance(v, dict):
+            return {str(k): conv(x) for k, x in v.items() if isinstance(k, (str, int))}
+        if isinstance(v, (list, tuple)):
+            return [conv(x) for x in v]
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            return v
+        return str(v)
+
+    keep = ("asset", "side", "entry", "stop_loss", "targets", "market", "leverage", "unit_fix")
+    return {k: conv((data or {}).get(k)) for k in keep if (data or {}).get(k) not in (None, "", [])}
+
+
+def _card_data_with_reading(parsed_data: dict, materialized_data: dict, reading: dict, semantic_status: str) -> dict:
+    """What the result card shows. The local PARSED reading is never overridden. When there is none, the staged reading
+    that routing accepted (local or AI) fills the card, over the materialized projection, so a post the reader understood
+    is never shown as an empty card."""
+    if parsed_data or not reading:
+        return parsed_data
+    base = {k: v for k, v in (materialized_data or {}).items() if v not in (None, "", [])}
+    return {**base, **reading, "semantic_status": semantic_status or "READING"}
+
+
 def _all_empty(data) -> bool:
     d = data or {}
     return not (d.get("asset") or d.get("side") or d.get("entry") is not None or d.get("stop_loss") is not None or d.get("targets"))
@@ -781,6 +814,16 @@ async def direct_historical_forward_handler(
         market_data_available=market_data_available,
         market_snapshot_time=market_snapshot_time,
     )
+    if decision is not None and decision.data and getattr(receipt, "id", None):
+        reading = _json_safe_reading(decision.data)
+        if reading:
+            try:
+                md = dict(getattr(receipt, "metadata_json", None) or {})
+                md["decision_reading"] = reading
+                receipt.metadata_json = md
+                db_session.flush()
+            except Exception as exc:
+                log.warning("Decision reading not stored: error_type=%s", type(exc).__name__)
     await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
     _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)

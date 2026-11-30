@@ -370,3 +370,22 @@ def test_empty_read_gets_exactly_one_retry_then_a_plain_non_signal_verdict(monke
     e, state = _empty_retry(monkeypatch, db_session, attempts=2)  # second run: final verdict, nothing saved
     assert state["defer"] is False and e.staged == [] and e.discovered == []
     assert len(e.replies) == 1 and "لا تحتوي توصية" in e.replies[0] and "مشغولة" not in e.replies[0] and "أعد" not in e.replies[0]
+
+
+def test_card_data_uses_the_accepted_reading_when_local_and_projection_are_empty():
+    from decimal import Decimal as D
+    reading = h._json_safe_reading({"asset": "BTCUSDT", "side": "SHORT", "entry": D("96000"), "stop_loss": D("98000.00"),
+                                     "targets": [{"price": D("95000"), "close_percent": 20.0}], "junk": object()})
+    assert reading == {"asset": "BTCUSDT", "side": "SHORT", "entry": "96000", "stop_loss": "98000",
+                       "targets": [{"price": "95000", "close_percent": 20.0}]}
+    import json
+    json.dumps(reading)  # JSON-safe
+    shown = h._card_data_with_reading({}, {"asset": None, "entry": None, "targets": []}, reading, "")
+    assert shown["asset"] == "BTCUSDT" and shown["entry"] == "96000" and shown["stop_loss"] == "98000" and shown["semantic_status"] == "READING"
+    # negative controls: a local PARSED reading is never overridden, and no reading leaves the data alone
+    local = {"asset": "ETHUSDT", "entry": 1}
+    assert h._card_data_with_reading(local, {}, reading, "SUCCESS") is local
+    assert h._card_data_with_reading({}, {"asset": "X"}, {}, "") == {}
+    # the reading fills over a materialized projection with fewer fields
+    both = h._card_data_with_reading({}, {"asset": "BTC", "entry": "96000", "market": "FUTURES"}, {"asset": "BTCUSDT", "side": "SHORT"}, "INCOMPLETE")
+    assert both["asset"] == "BTCUSDT" and both["entry"] == "96000" and both["market"] == "FUTURES"
