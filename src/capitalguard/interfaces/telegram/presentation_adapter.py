@@ -371,6 +371,10 @@ def build_single_result_card(
         callback_data_factory=callback_data_factory,
     )
     lines = [base.text]
+    replay = replay_result or {}
+    duplicate = bool(replay.get("duplicate")) or str(replay.get("status") or "").upper() == "ALREADY_REGISTERED" or bool(_value(candidate, "_duplicate_resolution"))
+    if duplicate:
+        lines.append("♻️ سبق تسجيل هذه الرسالة من المصدر نفسه. لم تُنشأ توصية جديدة؛ النتيجة أدناه تخص السجل السابق.")
     if needs_review:
         lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
     if possible_duplicate_of:
@@ -388,6 +392,7 @@ def build_single_result_card(
         lines.extend(format_financial_replay_result(replay))
     elif replay:
         replay_message = {
+            "ALREADY_REGISTERED": "هذه الرسالة مسجلة مسبقًا؛ لم تُنشأ توصية جديدة.",
             "BLOCKED": "المحاكاة التاريخية مؤجلة؛ نتيجة الاستخراج جاهزة.",
             "REVIEW_REQUIRED": "المحاكاة التاريخية تنتظر استكمال القيم؛ يمكنك تعديل الاستخراج.",
             "REPLAY_PENDING": "المحاكاة التاريخية قيد الانتظار؛ تم حفظ الاستخراج.",
@@ -467,7 +472,7 @@ def build_batch_summary(
         ]
     )
     if duplicate:
-        lines.append(f"مكررة: {_text(duplicate)}")
+        lines.append(f"مكررة، سبق تسجيلها من المصدر نفسه: {_text(duplicate)} (لا توصيات جديدة لهذه الرسائل)")
     replay_status = str(_value(summary, "replay_status", "") or "").upper()
     replay_completed = _value(summary, "replay_completed_records", None)
     replay_failed = _value(summary, "replay_failed_records", None)
@@ -486,6 +491,8 @@ def build_batch_summary(
             lines.append("⚠️ اكتملت المحاكاة وتم حسم الإغلاق المالي، مع تعذر التحقق الكامل من ترتيب الصفقات اللحظية داخل بعض الشموع.")
         elif replay_status == "COMPLETED":
             lines.append("اكتملت المحاكاة وفق بيانات السوق المتاحة.")
+        elif replay_status == "ALREADY_REGISTERED":
+            lines.append("كل الرسائل مسجلة مسبقًا؛ لم تُنشأ توصيات جديدة. حالة المحاكاة تخص السجلات السابقة.")
         elif replay_failed:
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل.")
         elif replay_pending:
