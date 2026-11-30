@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -80,6 +81,44 @@ class CandleCache:
             ],
             key=lambda item: item.open_time,
         )
+
+
+class _FuturesThenSpotProvider:
+    """Wraps a candle provider for a signal with no market of its own and the FUTURES policy: every fetch tries the
+    FUTURES series first and, when that series is unavailable (provider error or no candles), repeats the same request on
+    SPOT. It records which series was really used, so the card never claims one it did not use. Only the methods the
+    wrapped provider has are exposed (the replay branches on hasattr)."""
+
+    _METHODS = ("fetch", "fetch_with_coverage", "fetch_daily", "fetch_minute_day")
+
+    def __init__(self, provider):
+        self._provider = provider
+        self.used = "FUTURES"
+        self.fell_back = False
+        for name in self._METHODS:
+            if hasattr(provider, name):
+                setattr(self, name, self._wrap(name))
+        if hasattr(provider, "client"):
+            self.client = provider.client
+
+    def _wrap(self, name):
+        target = getattr(self._provider, name)
+
+        def call(*args, **kwargs):
+            from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+            if str(kwargs.get("market") or "").upper() != "FUTURES":
+                return target(*args, **kwargs)
+            try:
+                result = target(*args, **kwargs)
+                first = result[0] if isinstance(result, tuple) and result else result
+                if first or not isinstance(first, (list, tuple)):
+                    return result
+            except HistoricalMarketProviderError as exc:
+                logging.getLogger(__name__).warning("FUTURES series unavailable, falling back to SPOT (%s)", type(exc).__name__)
+            self.used, self.fell_back = "SPOT", True
+            return target(*args, **{**kwargs, "market": "SPOT"})
+
+        return call
 
 
 class HistoricalMarketReplayService:
@@ -804,14 +843,23 @@ class HistoricalMarketReplayService:
         reprocess_of_run_id: int | None = None,
     ) -> dict:
         """Run G6 from an existing G5 materialization; caller owns commit/rollback."""
+        signal = self._signal_levels(session, signal_id)[0]
+        wrapped = None
+        if not signal.market and self._assumed_market_policy() == "FUTURES":
+            if provider is None:
+                from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+                provider = BinanceHistoricalOhlcvProvider()
+            provider = wrapped = _FuturesThenSpotProvider(provider)
         result = self._replay_g6_checked(session, signal_id=signal_id, materialization_id=materialization_id, start=start, replay_end=replay_end, interval=interval, limit=limit, provider=provider, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
         if isinstance(result, dict):
-            signal = self._signal_levels(session, signal_id)[0]
             # Whenever the signal has no market of its own, report the series actually used (the provider falls back to
             # SPOT when no assumption is configured), so the card never claims a market the replay did not use.
             assumed = None if signal.market else (self._assumed_market_policy() or "SPOT")
+            if wrapped is not None:
+                assumed = wrapped.used
             result["market_assumed"] = bool(assumed)
             result["assumed_market"] = assumed
+            result["market_fallback"] = bool(wrapped is not None and wrapped.fell_back)
         return result
 
     def _replay_g6_checked(

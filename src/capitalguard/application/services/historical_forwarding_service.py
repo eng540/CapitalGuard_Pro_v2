@@ -933,6 +933,7 @@ class HistoricalForwardingService:
                     )
                     item["market_assumed"] = bool(replay.get("market_assumed"))
                     item["assumed_market"] = replay.get("assumed_market")
+                    item["market_fallback"] = bool(replay.get("market_fallback"))
                     events = replay.get("events") or []
                     result_status = str(replay.get("status") or "FAILED")
                     run = replay.get("run")

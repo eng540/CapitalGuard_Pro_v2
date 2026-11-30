@@ -392,7 +392,10 @@ def build_single_result_card(
         lines.extend(format_financial_replay_result(replay))
         if replay.get("market_assumed"):
             series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
-            lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
+            if replay.get("market_fallback"):
+                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
+            else:
+                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
     elif replay:
         replay_message = {
             "ALREADY_REGISTERED": "هذه الرسالة مسجلة مسبقًا؛ لم تُنشأ توصية جديدة.",

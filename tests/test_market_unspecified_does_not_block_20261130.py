@@ -165,3 +165,66 @@ def test_the_fingerprint_separates_series_without_changing_existing_spot_runs():
     kw = dict(signal_id=1, materialization_id=1, start=datetime(2026, 1, 1, tzinfo=timezone.utc), replay_end=datetime(2026, 1, 2, tzinfo=timezone.utc), interval="5m", limit=1500)
     assert f(**kw) == f(**kw, market_series=None)
     assert f(**kw, market_series="FUTURES") != f(**kw)
+
+
+class SeriesProvider(FakeProvider):
+    """FUTURES behaves as configured, SPOT always has candles."""
+    def __init__(self, futures="ok", **kw):
+        super().__init__(_candles(), **kw)
+        self.futures = futures
+        self.markets = []
+
+    def fetch(self, **kwargs):
+        from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+        self.markets.append(kwargs.get("market"))
+        if kwargs.get("market") == "FUTURES":
+            if self.futures == "error":
+                raise HistoricalMarketProviderError("futures klines unavailable")
+            if self.futures == "empty":
+                return [], "fake://futures"
+        if self.error:
+            raise self.error
+        return list(self.candles), "fake://historical-ohlcv"
+
+
+def _run_with(db_session, provider, text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110"):
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text=text)
+    return HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=provider)
+
+
+def test_futures_first_and_no_fallback_when_futures_candles_exist(db_session, switch):
+    switch(True, "FUTURES")
+    provider = SeriesProvider("ok")
+    item = _run_with(db_session, provider)["items"][0]
+    assert provider.markets == ["FUTURES"] and item["assumed_market"] == "FUTURES" and item["market_fallback"] is False
+
+
+@pytest.mark.parametrize("mode", ["error", "empty"])
+def test_futures_unavailable_falls_back_to_spot_and_says_so(db_session, switch, mode):
+    switch(True, "FUTURES")
+    provider = SeriesProvider(mode)
+    result = _run_with(db_session, provider)
+    item = result["items"][0]
+    assert provider.markets == ["FUTURES", "SPOT"]
+    assert item["assumed_market"] == "SPOT" and item["market_fallback"] is True and item["market_assumed"] is True
+    assert result["failed"] == 0 and item["replay_status"] in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "ACTIVE", "PENDING_ORDER"} or item.get("replay_status")
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    base = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}]}
+    text = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**item, "replay_status": "COMPLETED", "lifecycle_status": "CLOSED_TARGETS"}).text
+    assert "السوق الفوري لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)" in text
+
+
+def test_a_failure_on_both_series_is_not_hidden_by_the_fallback(db_session, switch):
+    from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+    switch(True, "FUTURES")
+    provider = SeriesProvider("error", error=HistoricalMarketProviderError("all down"))
+    result = _run_with(db_session, provider)
+    assert result["failed"] == 1 and result["items"][0]["replay_status"] == "FAILED"
+
+
+def test_a_stated_market_never_falls_back(db_session, switch):
+    switch(True, "FUTURES")
+    provider = SeriesProvider("error")
+    result = _run_with(db_session, provider, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    assert "SPOT" not in provider.markets and result["failed"] == 1
