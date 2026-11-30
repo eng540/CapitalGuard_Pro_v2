@@ -5,7 +5,7 @@ _route_ticks -> _dispatch_to_symbol -> _symbol_worker path runs (not a direct _s
 the live Binance feed, the live process, Telegram delivery, or the thread/loop hop of the production runtime:
 - the loop is started with asyncio tasks in the test loop (not AlertService.start()'s background thread);
 - the post-commit index rebuild request is HONOURED by a stub that schedules the real build_triggers_index
-  (parametrised on/off to show the lifecycle dedup holds with a stale index);
+  (parametrised on/off); the worker's inline refresh after a lifecycle mutation is what keeps the index current;
 - deliveries stay PENDING rows (no outbox worker, no Telegram).
 """
 import asyncio
@@ -182,12 +182,8 @@ async def test_pending_activation_then_tp1_partial_then_tp2_final_close_each_exa
         assert e.rebuilds_requested >= 1, "activation must ask AlertService to rebuild so TP/SL become visible"
         await e.feed("99.6", "101")  # repeated: no second activation
         assert e.types() == ["ACTIVATED"]
-        if not honour:
-            # DOCUMENTED DEPENDENCY: the index still holds the PENDING snapshot, so a TP tick is not seen until
-            # some rebuild runs (the post-activation request, or the 600 s periodic _run_index_sync fallback).
-            await e.feed("105", "111")
-            assert e.types() == ["ACTIVATED"], "stale PENDING index: TP1 is not detected without a rebuild"
-            assert await e.svc.build_triggers_index()  # what the periodic sync does
+        # Even when the scheduled rebuild is never honoured, the worker refreshed the index inline after the activation
+        # (lifecycle mutation), so the next TP tick is seen. (Before the correction this variant needed a rebuild.)
         await e.feed("105", "111")  # TP1 (110) hit, 50% closed
         assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
         assert e.rec().status == RecommendationStatusEnum.ACTIVE and D(str(e.rec().open_size_percent)) == D("50")
@@ -296,5 +292,74 @@ async def test_breakeven_move_then_real_router_tick_closes_through_the_real_life
         assert e.types()[-1] == "FINAL_CLOSE" and e.events()[-1][1] == "SL_HIT"
         assert D(str(e.rec().exit_price)) == D("99.9")  # min(stop, observed)
         assert e.rec().status == RecommendationStatusEnum.CLOSED
+    finally:
+        await e.stop()
+
+
+async def _burst(e, ticks, key=KEY):
+    sym, mkt = key.split(":")
+    for lo, hi, cl in ticks:
+        await e.svc.price_queue.put({"symbol": sym, "market": mkt, "low": lo, "high": hi, "close": cl})
+    await asyncio.wait_for(e.svc.price_queue.join(), 5)
+    q = e.svc._symbol_queues.get(key)
+    if q is not None:
+        await asyncio.wait_for(q.join(), 5)
+    for _ in range(40):
+        await asyncio.sleep(0.01)
+
+
+async def test_tp_tick_queued_behind_activation_tick_is_not_lost_real_scheduler(registry):
+    """Reviewer's real-scheduler probe, kept: both ticks are already queued when the activation commits, so the scheduled
+    rebuild has not run yet. The TP touch must still be seen (inline refresh before the next tick)."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        await _burst(e, [("99.5", "101", "100.5"), ("105", "111", "110.5")])
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+    finally:
+        await e.stop()
+
+
+async def test_transient_tp_touch_then_retreat_queued_behind_activation_is_recorded(registry):
+    """Touch of TP1 then retreat below it: with the old snapshot the touch was lost for good (the later tick no longer
+    reaches 110). Reaching a target level once is a hit; it must be recorded exactly once."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        await _burst(e, [("99.5", "101", "100.5"), ("105", "110.2", "106"), ("104", "107", "105")])
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+        assert D(str(e.rec().open_size_percent)) == D("50")
+    finally:
+        await e.stop()
+
+
+async def test_same_candle_touching_entry_and_tp_activates_only_current_semantics(registry):
+    """DOCUMENTED SEMANTICS (not changed): one candle that spans entry and TP1 activates the trade; the TP level is judged
+    on the next tick, so a candle that touches TP and retreats is not credited with TP1 (intrabar order is unknown)."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        await _burst(e, [("99.5", "111", "110.5")])
+        assert e.types() == ["ACTIVATED"]
+        await _burst(e, [("104", "107", "105")])
+        assert e.types() == ["ACTIVATED"]
+    finally:
+        await e.stop()
+
+
+async def test_activation_in_the_same_tick_as_another_trades_close_still_refreshes_the_index(registry):
+    """Mutation and a CloseAction in one tick (the dispatch branch): rec A activates while rec B on the same symbol is
+    stopped out; A's queued TP1 tick must still be seen."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        b = Recommendation(analyst_id=e.rec().analyst_id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("99.8"),
+                           targets=[{"price": "150", "close_percent": 100}], status=RecommendationStatusEnum.ACTIVE,
+                           market="Futures")
+        e.s.add(b)
+        e.s.commit()
+        e.s.add(PublishedMessage(recommendation_id=b.id, telegram_channel_id=CHANNEL, telegram_message_id=21))
+        e.s.commit()
+        assert await e.svc.build_triggers_index()
+        await _burst(e, [("99.5", "101", "99.5"), ("105", "111", "110.5")])
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+        e.s.expire_all()
+        assert e.s.get(Recommendation, b.id).status == RecommendationStatusEnum.CLOSED
     finally:
         await e.stop()

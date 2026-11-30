@@ -166,6 +166,7 @@ class AlertService:
         # Set when a post-commit index rebuild could not be scheduled (loop not running yet or already closed).
         # The background runner honours it as its first action once the loop actually runs.
         self._rebuild_missed: bool = False
+        self._mutated_keys: set = set()  # symbol keys whose lifecycle changed in the current tick (inline index refresh)
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -551,12 +552,14 @@ class AlertService:
                 all_actions = strategy_actions + core_actions
 
                 if not all_actions:
+                    await self._refresh_index_if_mutated(key)
                     self._mark_tick_finished(key)
                     queue.task_done()
                     continue
 
                 try:
                     await self._dispatch_actions(all_actions, triggers_for_key)
+                    await self._refresh_index_if_mutated(key)
                 finally:
                     self._mark_tick_finished(key)
 
@@ -567,6 +570,28 @@ class AlertService:
                 break
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
+
+    def _mark_mutated(self, trigger: Dict[str, Any]) -> None:
+        """A lifecycle handler is about to change this trigger's item (activation, target hit, invalidation). Remember the
+        symbol key so the worker refreshes the index before it evaluates the next queued tick."""
+        try:
+            key = f"{str(trigger.get('asset')).upper()}:{trigger.get('market', 'Futures')}"
+            self._mutated_keys.add(key)
+        except Exception as _e:
+            log.error("mark_mutated failed (%s)", type(_e).__name__)
+
+    async def _refresh_index_if_mutated(self, key: str) -> None:
+        """Post-commit rebuilds are only SCHEDULED on the loop, so a tick already queued behind the mutating tick would be
+        judged against the old snapshot and a one-time touch of the new level could be lost for good. Refresh once, inline,
+        for this symbol before the worker takes the next tick. Single attempt: on failure the scheduled retrying rebuild and
+        the periodic sync stay the fallbacks. Other symbols' workers are not blocked."""
+        if key not in self._mutated_keys:
+            return
+        self._mutated_keys.discard(key)
+        try:
+            await self.build_triggers_index()
+        except Exception as _e:
+            log.error("Inline index refresh failed (%s)", type(_e).__name__)
 
     async def _dispatch_actions(self, all_actions: List[BaseAction], triggers_for_key: List[Dict[str, Any]]) -> None:
         """Run strategy/core actions. Every action targets a RECOMMENDATION id: an action whose
@@ -1111,10 +1136,12 @@ class AlertService:
                     if "INVALIDATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, sl_price, "SL"
                     ):
+                        self._mark_mutated(trigger)
                         await self.lifecycle_service.process_invalidation_event(item_id)
                     elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, entry_price, "ENTRY"
                     ):
+                        self._mark_mutated(trigger)
                         await self.lifecycle_service.process_activation_event(item_id)
 
                 elif status == RecommendationStatusEnum.ACTIVE:
@@ -1129,6 +1156,7 @@ class AlertService:
                             continue
                         tp_price = Decimal(str(target.get("price")))
                         if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
+                            self._mark_mutated(trigger)
                             await self.lifecycle_service.process_tp_hit_event(item_id, i, tp_price)
 
             elif item_type == "user_trade":
@@ -1142,16 +1170,19 @@ class AlertService:
                     if "INVALIDATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, sl_price, "SL"
                     ):
+                        self._mark_mutated(trigger)
                         await self.lifecycle_service.process_user_trade_invalidation_event(item_id, sl_price)
                     elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, entry_price, "ENTRY"
                     ):
+                        self._mark_mutated(trigger)
                         await self.lifecycle_service.process_user_trade_activation_event(item_id)
 
                 elif status == UserTradeStatusEnum.ACTIVATED:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
+                            self._mark_mutated(trigger)
                             await self.lifecycle_service.process_user_trade_sl_hit_event(
                                 item_id, self._paper_stop_fill(side, sl_price, close_price if trigger.get("close_fill_ok", False) else None))
                             return actions
@@ -1161,6 +1192,7 @@ class AlertService:
                             continue
                         tp_price = Decimal(str(target.get("price")))
                         if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
+                            self._mark_mutated(trigger)
                             await self.lifecycle_service.process_user_trade_tp_hit_event(item_id, i, tp_price)
 
         except Exception as _e:
