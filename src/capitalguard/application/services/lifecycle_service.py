@@ -117,6 +117,10 @@ def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal,
     
     logger.debug("Data validation successful (Lifecycle check).")
 
+# session.info flag set when a stop edit COMMITTED but the channel card update failed (read by the handlers).
+CARD_UPDATE_FAILED_KEY = "cg_card_update_failed"
+
+
 # --- Main Service Class ---
 
 class LifecycleService:
@@ -185,6 +189,9 @@ class LifecycleService:
         logged (type only) and returns False instead of raising: the edit is committed and the caller must not be
         told it failed. A commit failure (or anything before the commit) still rolls back and raises."""
         committed = False
+        _info = getattr(session, "info", None)
+        if post_commit_notify_nonfatal and isinstance(_info, dict):
+            _info.pop(CARD_UPDATE_FAILED_KEY, None)  # a stale flag from an earlier call must not mislead this one
         snapshot = self._stop_snapshot(session, obj) if (rebuild_alerts and self.alert_service) else None
         try:
             session.commit()
@@ -212,6 +219,8 @@ class LifecycleService:
                     "Stop edit COMMITTED; channel card update failed (%s). The database and alert index are updated.",
                     type(e).__name__,
                 )
+                if isinstance(_info, dict):
+                    _info[CARD_UPDATE_FAILED_KEY] = True  # the handler reads this to tell the user (fixed text, no error text)
                 return False
             logger.error("Commit dispatch failed (%s)", type(e).__name__)
             session.rollback()
