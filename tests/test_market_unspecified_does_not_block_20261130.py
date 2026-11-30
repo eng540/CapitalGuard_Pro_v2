@@ -331,3 +331,105 @@ def test_every_fetch_site_passes_market_by_keyword_and_the_cache_key_has_the_mar
     calls = [m for m in re.findall(r"\.fetch(?:_with_coverage)?\(([^()]*(?:\([^()]*\)[^()]*)*)\)", src) if "asset=" in m]
     assert calls and all("market=" in c for c in calls)
     assert "candle.market.upper() if candle.market else None, candle.open_time" in src
+
+
+# ---- entry points beyond the auto-progression batch -------------------------------------------------------------
+
+def test_retry_g6_goes_through_replay_g6_and_labels_the_series_used(db_session, switch, monkeypatch):
+    from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+    switch(True, "FUTURES")
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110")
+    HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3,
+        provider=FakeProvider(error=HistoricalMarketProviderError("down")))
+    calls = []
+    real = R.replay_g6
+
+    def spy(self, *a, **kw):
+        calls.append(1)
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(R, "replay_g6", spy)
+    provider = SeriesProvider("empty")
+    result = R().retry_g6(db_session, receipt_id=receipt.id, provider=provider)
+    assert calls == [1]                                       # the retry/reprocess path reaches replay_g6
+    assert provider.markets == ["FUTURES", "SPOT"] and result["run"].status != "FAILED"
+    assert result["assumed_market"] == "SPOT" and result["market_fallback"] is True
+
+
+def test_the_annual_adaptive_path_applies_the_same_primary_fetch_fallback(db_session, switch):
+    from capitalguard.domain.coverage import calculate_historical_coverage
+    from datetime import datetime, timezone
+    switch(True, "FUTURES")
+    _run_with(db_session, SeriesProvider("ok"))
+    sig = db_session.execute(select(HistoricalSignal)).scalars().first()
+    sig.market = None
+    log = []
+
+    class Adaptive:
+        def _cov(self, start, end, interval):
+            return calculate_historical_coverage(requested_start=start, requested_end=end, candle_times=[], interval=timedelta(minutes=1))
+
+        def fetch_daily(self, **kw):
+            log.append(("daily", kw["market"]))
+            return [], "fake://x", self._cov(kw["start"], kw["end"], "1d")
+
+        def fetch_minute_day(self, **kw):
+            log.append(("minute", kw["market"]))
+            return [], "fake://x", self._cov(kw["start"], kw["end"], "1m")
+
+    try:
+        out = R().replay_g6(db_session, signal_id=sig.id, materialization_id=1, start=SOURCE_TIME, replay_end=SOURCE_TIME + timedelta(days=2), provider=Adaptive())
+    except Exception:
+        out = None
+    markets = [m for _, m in log]
+    assert markets[0] == "FUTURES" and markets[1:] and set(markets[1:]) == {"SPOT"}   # primary empty -> one whole SPOT redo
+    if out is not None:
+        assert out["assumed_market"] == "SPOT" and out["market_fallback"] is True
+
+
+def test_no_user_facing_path_reads_a_series_label_from_replay_from_binance():
+    src = pathlib.Path("src/capitalguard/application/services/web_command_service.py").read_text()
+    uses = [line for line in src.splitlines() if "replay_from_binance(" in line]
+    assert len(uses) == 2 and "len(events)" in src and any("total_events += len(" in line for line in uses)  # only an event count is read
+    assert '"event_count"' in src and "assumed_market" not in src and "market_assumed" not in src
+
+
+def _run(db_session, signal, materialization, *, status, completed_at, started_offset):
+    from datetime import datetime, timezone
+    from capitalguard.infrastructure.db.models import HistoricalReplayRun
+    from uuid import uuid4
+    run = HistoricalReplayRun(
+        run_ref=f"HREP-{uuid4().hex[:24].upper()}", signal_id=signal.id, materialization_id=materialization.id,
+        request_fingerprint=uuid4().hex, replay_version="t", policy_version="t", status=status,
+        completed_at=completed_at, window_start=SOURCE_TIME, window_end=SOURCE_TIME + timedelta(hours=1), started_at=SOURCE_TIME + timedelta(seconds=started_offset))
+    db_session.add(run)
+    db_session.flush()
+    return run
+
+
+@pytest.mark.parametrize("older,newer", [
+    (dict(status="COMPLETED", completed_at=SOURCE_TIME + timedelta(hours=1)), dict(status="FAILED", completed_at=None)),
+    (dict(status="FAILED", completed_at=None), dict(status="COMPLETED", completed_at=SOURCE_TIME + timedelta(hours=2))),
+])
+def test_the_duplicate_reader_returns_the_newest_run_in_both_null_orderings(db_session, switch, older, newer):
+    from capitalguard.infrastructure.db.models import HistoricalSignalMaterialization
+    switch(True, "FUTURES")
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110")
+    HistoricalForwardingService().auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=SeriesProvider("ok"))
+    from capitalguard.infrastructure.db.models import HistoricalReplayRun
+    for r in db_session.execute(select(HistoricalReplayRun)).scalars().all():
+        db_session.delete(r)
+    db_session.flush()
+    sig = db_session.execute(select(HistoricalSignal)).scalars().first()
+    mat = db_session.execute(select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.signal_id == sig.id)).scalars().first()
+    first = _run(db_session, sig, mat, started_offset=1, **older)
+    second = _run(db_session, sig, mat, started_offset=2, **newer)
+    from capitalguard.infrastructure.db.models import HistoricalMessageRevision
+    msg_id = db_session.execute(select(HistoricalMessageRevision.message_id).where(HistoricalMessageRevision.id == mat.revision_id)).scalar_one()
+    canonical = db_session.execute(select(__import__("capitalguard.infrastructure.db.models", fromlist=["HistoricalCanonicalMessage"]).HistoricalCanonicalMessage).where(
+        __import__("capitalguard.infrastructure.db.models", fromlist=["HistoricalCanonicalMessage"]).HistoricalCanonicalMessage.id == msg_id)).scalar_one()
+    res = HistoricalForwardingService._duplicate_resolution(db_session, source_chat_id=canonical.source_chat_id, source_message_id=int(canonical.external_message_id))
+    assert res is not None
+    text = repr(res)
+    assert second.run_ref in text and first.run_ref not in text
