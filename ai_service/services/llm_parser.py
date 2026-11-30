@@ -82,6 +82,8 @@ def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
         data = json.loads(json_str)
         if data.get("error"):
             return None
+        if _present(data.get("side")) and _canonical_side(data["side"]):
+            data["side"] = _canonical_side(data["side"])
         data["targets"] = normalize_targets(data.get("targets"))
         return data if _financial_consistency_check(data) else None
     except Exception as exc:
@@ -103,6 +105,13 @@ def _present(value) -> bool:
     return value is not None and value != "" and value != []
 
 
+_SIDE_ALIASES = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG", "SHORT": "SHORT", "SELL": "SHORT", "بيع": "SHORT"}
+
+
+def _canonical_side(value):
+    return _SIDE_ALIASES.get(str(value).strip().upper()) if value is not None else None
+
+
 def _schema_ok(data: Dict[str, Any]) -> bool:
     """The fixed signal schema. Every field may be null or missing (a partial signal still saves); a field that IS
     present must have the right type: asset string, side LONG or SHORT, entry and stop_loss finite numbers, targets a
@@ -111,7 +120,7 @@ def _schema_ok(data: Dict[str, Any]) -> bool:
         return False
     if _present(data.get("asset")) and not (isinstance(data["asset"], str) and data["asset"].strip()):
         return False
-    if _present(data.get("side")) and str(data["side"]).strip().upper() not in {"LONG", "SHORT"}:
+    if _present(data.get("side")) and _canonical_side(data["side"]) is None:
         return False
     for key in ("entry", "stop_loss"):
         if _present(data.get(key)) and not _is_number(data[key]):
@@ -142,7 +151,9 @@ def _classify_llm_output(raw: str):
         return "content", None  # prose or []: a verdict, never parsed for numbers
     try:
         json_str = _safe_outer_json_extract(raw)
-        data = json.loads(json_str) if json_str else None
+        if not json_str:
+            return "content", None  # a stray brace in prose, no object: still a verdict
+        data = json.loads(json_str)
     except Exception:
         return "malformed", None
     if not isinstance(data, dict):
@@ -158,6 +169,8 @@ def _classify_llm_output(raw: str):
 async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
     router = get_provider_router()
     rate_limited = False
+    malformed_seen = False
+    failed_seen = False
     routes = router.routes_for("text")
     if not routes:
         return {"__error_code__": "provider_unavailable"}
@@ -176,6 +189,7 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
                 # A schema-breaking object is never parsed: try the next route. Not a provider failure, so the circuit
                 # is not fed (a 5xx and a bad answer are different things).
                 log.warning("AI text route returned malformed output route=%s status=%s", route.route_name, status)
+                malformed_seen = True
                 continue
             if parsed:
                 router.record_success(route)
@@ -191,13 +205,19 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
                 return {"__error_code__": "no_signal"}
             # Empty/absent text in a 2xx envelope is a protocol failure: count it and fail over.
             router.record_failure(route, 200)
+            failed_seen = True
             log.warning("AI text route returned an unusable response route=%s status=%s", route.route_name, status)
         else:
             router.record_failure(route, status)
+            failed_seen = True
             log.warning("AI text route failed route=%s status=%s", route.route_name, status)
             rate_limited = rate_limited or status == 429
     if rate_limited:
         return {"__error_code__": "provider_rate_limited"}
+    if malformed_seen and not failed_seen:
+        # Every route answered, none gave a usable object: the AI answered but read nothing usable. Same class as an
+        # empty read (one retry, then the plain non-signal verdict), not an outage.
+        return {"__error_code__": "no_signal"}
     return {"__error_code__": "provider_unavailable"}
 
 

@@ -179,7 +179,7 @@ def _credit_content_answer(router: Any, route: Any) -> None:
         router.record_success(route)
 
 
-_PROVIDER_SIDE_ERRORS = ("empty_text", "extractor_exception", "postprocess_exception", "google_direct")
+_PROVIDER_SIDE_ERRORS = ("empty_text", "extractor_exception", "postprocess_exception", "google_direct", "malformed_schema")
 _INVALID_ERRORS = ("financial_consistency_failed", "entry_sl_parse_error", "llm_reported:financial_validation")
 
 
@@ -397,6 +397,14 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 _credit_content_answer(router, active_route)
                 continue
 
+            from services.llm_parser import _schema_ok, _canonical_side
+            if not _schema_ok(parsed_object):
+                # Wrong types in a JSON object: never parsed, the next route answers. Not a provider failure (circuit untouched).
+                final_errors.append("malformed_schema")
+                telemetry_log.info(json.dumps({**meta, "success": False, "error": "malformed_schema"}))
+                continue
+            if parsed_object.get("side") is not None and _canonical_side(parsed_object["side"]):
+                parsed_object["side"] = _canonical_side(parsed_object["side"])
             required = ["asset", "side", "entry", "stop_loss", "targets"]
             if not all(k in parsed_object for k in required):
                 final_errors.append(f"missing_keys_family_{call_family}")

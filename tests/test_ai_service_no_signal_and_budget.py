@@ -60,7 +60,6 @@ def test_every_non_signal_form_is_content_not_failure(monkeypatch, content):
 
 
 @pytest.mark.parametrize("content", [
-    "{not json",
     json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1, "stop_loss": 1, "targets": []}),            # side not in the schema
     json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": "soon", "stop_loss": 1, "targets": []}),     # entry not a number
     json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": "95,94"}),     # targets not a list
@@ -74,7 +73,7 @@ def test_schema_breaking_output_is_never_parsed_it_switches_route_without_feedin
     calls = _install(monkeypatch, router, {"choices": [{"message": {"content": content}}]})
     out = asyncio.run(llm_parser._parse_with_configured_routes("hello"))
     assert calls[:2] == ["m0", "m1"]                           # the next route was tried
-    assert out == {"__error_code__": "provider_unavailable"}   # every route malformed: not a verdict, the queue retries
+    assert out == {"__error_code__": "no_signal"}              # every route answered but malformed: empty-read class, not an outage
     assert router._circuits == {}                              # a bad answer is not a 5xx: the circuit is untouched
 
 
@@ -207,3 +206,18 @@ def test_vision_route_calls_run_inside_the_routed_limits(monkeypatch):
     monkeypatch.setattr(image_parser.httpx, "AsyncClient", lambda *a, **k: v._Client())
     asyncio.run(image_parser.parse_with_vision("https://example.invalid/synthetic.png"))
     assert seen == [True, True]
+
+
+def test_side_aliases_are_normalised_before_validation(monkeypatch):
+    router = _router(monkeypatch)
+    body = {"asset": "BTCUSDT", "side": "شراء", "entry": 100, "stop_loss": 90, "targets": [110]}
+    _install(monkeypatch, router, {"choices": [{"message": {"content": json.dumps(body)}}]})
+    out = asyncio.run(llm_parser._parse_with_configured_routes("x"))
+    assert out["side"] == "LONG"
+
+
+def test_stray_brace_prose_is_content_not_malformed():
+    from services import llm_parser as lp
+    assert lp._classify_llm_output("there is no signal } here")[0] == "content"
+    assert lp._classify_llm_output("no signal { sorry")[0] == "content"
+    assert lp._classify_llm_output("{not json")[0] == "content"
