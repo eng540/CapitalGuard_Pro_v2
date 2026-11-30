@@ -57,6 +57,16 @@ async def defer_empty_read(update: Update, db_session) -> bool:
         return True
     return await defer_provider_failure(update, db_session, "AI_PROVIDER_UNAVAILABLE")
 
+def verdict_already_sent(db_session) -> bool:
+    """During a background retry whose shortened verdict already went out: the job ends here, quietly (marked done in
+    the caller's transaction). The caller must not send a second plain verdict."""
+    state = RETRY_STATE.get()
+    if state is not None and state.get("verdict_sent"):
+        mark_retry_done(db_session)
+        return True
+    return False
+
+
 # Set only while the sweeper re-runs a stored message: the handler then reports "still failing" through this dict
 # instead of enqueuing again or replying.
 RETRY_STATE: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("ai_retry_state", default=None)
@@ -114,7 +124,7 @@ async def retry_job_callback(context) -> None:
         payload = dict(job.update_json)
         attempts = job.attempts
         verdict_sent = (job.last_error_code or "") == VERDICT_SENT
-    state = {"defer": False, "job_id": job_id, "marked": False, "attempts": attempts, "no_signal_routes": 0}
+    state = {"defer": False, "job_id": job_id, "marked": False, "attempts": attempts, "no_signal_routes": 0, "verdict_sent": verdict_sent}
     token = RETRY_STATE.set(state)
     suppress = SUPPRESS_FAILURE_REPLY.set(True)
     error_code: Optional[str] = None

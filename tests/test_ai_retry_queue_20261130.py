@@ -117,12 +117,13 @@ def test_during_a_retry_the_handler_marks_defer_without_enqueue_or_reply(db_sess
     assert state["defer"] is True and u.message.sent == [] and q.get_by_update_id(db_session, 7) is None
 
 
-def _run_job(monkeypatch, db_session, handler, attempts=1):
+def _run_job(monkeypatch, db_session, handler, attempts=1, last_error_code=None):
     """Run retry_job_callback against the test session with a fake handler and a fake rebuilt update."""
     from contextlib import contextmanager
 
     job = _enq(db_session, uid=11)
     db_session.query(AiRetryJob).filter_by(id=job.id).update({"status": q.RUNNING, "attempts": attempts})
+    job.last_error_code = last_error_code
     db_session.flush()
     msg = _Msg()
 
@@ -317,3 +318,31 @@ def test_a_handler_error_during_retry_is_not_announced_by_the_unit_of_work(monke
         finally:
             uow.SUPPRESS_FAILURE_REPLY.reset(tok)
         assert replies == expect
+
+
+def test_after_the_shortened_verdict_an_all_malformed_end_sends_nothing_and_marks_done(monkeypatch, db_session):
+    seen = {}
+
+    async def handler(update, context):
+        seen["quiet"] = hr.verdict_already_sent(db_session)
+        if not seen["quiet"]:
+            await update.message.reply_text("plain verdict")
+
+    job, msg = _run_job(monkeypatch, db_session, handler, attempts=4, last_error_code=hr.VERDICT_SENT)
+    assert seen["quiet"] is True and msg.sent == [] and job.status == q.DONE
+
+
+def test_without_a_prior_verdict_the_plain_verdict_still_goes_out(monkeypatch, db_session):
+    seen = {}
+
+    async def handler(update, context):
+        seen["quiet"] = hr.verdict_already_sent(db_session)
+        if not seen["quiet"]:
+            await update.message.reply_text("plain verdict")
+
+    job, msg = _run_job(monkeypatch, db_session, handler, attempts=2, last_error_code="AI_PROVIDER_UNAVAILABLE")
+    assert seen["quiet"] is False and msg.sent == ["plain verdict"]
+
+
+def test_verdict_already_sent_is_false_outside_a_retry(db_session):
+    assert hr.verdict_already_sent(db_session) is False

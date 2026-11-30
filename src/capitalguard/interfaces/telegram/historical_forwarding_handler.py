@@ -14,7 +14,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
-from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
+from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -837,6 +837,8 @@ async def direct_historical_forward_handler(
             # Never save an extraction with nothing in it: it is "the reader did not read it", not a recommendation.
             if await defer_empty_read(update, db_session):
                 return
+            if verdict_already_sent(db_session):
+                return
             mark_retry_done(db_session)
             await _reject_unstaged(message, NON_SIGNAL)
             return
@@ -844,6 +846,8 @@ async def direct_historical_forward_handler(
             if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, decision.failure_class):
                 return
             if decision.outcome == NON_SIGNAL and decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):
+                return
+            if verdict_already_sent(db_session):
                 return
             mark_retry_done(db_session)
             await _reject_unstaged(message, decision.outcome, decision.failure_class)
@@ -860,6 +864,8 @@ async def direct_historical_forward_handler(
             ):
                 return
             if image_decision.outcome == NON_SIGNAL and image_decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):
+                return
+            if verdict_already_sent(db_session):
                 return
             mark_retry_done(db_session)
             await _reject_unstaged(
