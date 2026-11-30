@@ -452,3 +452,51 @@ def test_a_failed_replay_shows_its_static_reason_on_the_card_and_in_the_item(db_
     assert "السبب: <code>Historical candle provider is unavailable (HTTP 451)</code>" in text
     ok = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**item, "replay_status": "COMPLETED", "lifecycle_status": "CLOSED_TARGETS"}).text
     assert "السبب:" not in ok
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("SOL", "SOLUSDT"), ("sol", "SOLUSDT"), ("#SOL", "SOLUSDT"), ("$ETH", "ETHUSDT"),
+    ("BTC/USDT", "BTCUSDT"), ("BTC-USDT", "BTCUSDT"), ("BTCUSDT", "BTCUSDT"),
+    ("PEPE", "PEPEUSDT"), ("ADA", "ADAUSDT"), ("ETHUSDC", "ETHUSDC"), ("", ""),
+    ("ETHBTC", "ETHBTC"), ("BNBETH", "BNBETH"), ("EURUSDT", "EURUSDT"), ("BTCEUR", "BTCEUR"), ("SOLTRY", "SOLTRY"),
+    ("BTC", "BTCUSDT"), ("ETH", "ETHUSDT"), ("WBTC", "WBTCUSDT"), ("LINK", "LINKUSDT"),
+])
+def test_provider_symbol_is_base_plus_usdt_and_keeps_an_existing_quote(raw, expected):
+    assert R._provider_symbol(SimpleNamespace(asset=raw)) == expected
+
+
+def test_a_bare_base_asset_passes_the_real_provider_validation():
+    from capitalguard.infrastructure.market.binance_client import BinanceClient
+    from datetime import datetime, timezone
+    start = datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc)
+    sym = R._provider_symbol(SimpleNamespace(asset="SOL"))
+    BinanceClient._validate_historical_request(sym, "5m", start, start + timedelta(hours=1), 10)
+    with pytest.raises(Exception, match="symbol is invalid"):   # negative control: the raw base fails
+        BinanceClient._validate_historical_request("SOL", "5m", start, start + timedelta(hours=1), 10)
+
+
+def test_every_provider_call_in_the_replay_uses_the_normalised_symbol():
+    src = pathlib.Path("src/capitalguard/application/services/historical_market_replay_service.py").read_text()
+    assert 'str(signal.asset or "")' not in src
+
+
+class EchoProvider(FakeProvider):
+    """Returns candles labelled with the asset it was asked for, like the real provider does."""
+    def fetch(self, **kwargs):
+        self.asked = getattr(self, "asked", []) + [kwargs.get("asset")]
+        out, endpoint = super().fetch(**kwargs)
+        for c in out:
+            c.asset = kwargs.get("asset")
+        return out, endpoint
+
+
+def test_a_bare_stored_asset_is_requested_as_a_trading_symbol_and_its_candles_are_accepted(db_session, switch):
+    switch(True, "FUTURES")
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTC LONG Entry 100 Stop 90 TP1 110")
+    provider = EchoProvider(_candles())
+    result = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=provider)
+    stored = db_session.execute(select(HistoricalSignal)).scalars().one().asset
+    assert stored == "BTC"                                    # the bare value is what is stored (evidence hash input unchanged)
+    assert set(provider.asked) == {"BTCUSDT"}
+    assert result["progressed"] == 1
