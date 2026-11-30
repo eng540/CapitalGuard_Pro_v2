@@ -142,7 +142,7 @@ async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_i
             # the message holds plan words but every reading said non-signal: review with the reason, never a signal card
             data = _data(reading)
             reasons = [(f.code, f.field) for f in out.failures]
-            return RoutingDecision(AI_PARSED, True, "PARTIAL", "single_truth", data, "SINGLE_TRUTH_REVIEW"), _record(out, True, reasons)
+            return RoutingDecision(NON_SIGNAL, False, "PARTIAL", "single_truth", data, "SINGLE_TRUTH_REVIEW"), _record(out, True, reasons)
         # UPDATE / RESULT / clean NOT_SIGNAL: never staged as a new signal, whatever values they carry
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "single_truth", {}, "AI_NO_SIGNAL"), None
     data = _data(reading)

@@ -885,6 +885,14 @@ async def direct_historical_forward_handler(
     local = None
     ai_url = None
     live_rec = None
+    if single_truth_live() and ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
+        # Reviewer gate B: the unified reader is text-only for now. Never run the old image path and never stage a
+        # caption-only reading: refuse plainly, nothing is saved, and a retry job (if any) ends here.
+        if verdict_already_sent(db_session):
+            return
+        mark_retry_done(db_session)
+        await message.reply_text("⚠️ قراءة صور التوصيات بنمط القراءة الموحّدة غير جاهزة بعد. لم يُحفظ شيء؛ أرسل نص التوصية فقط.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+        return
     if forwarded_input.raw_text:
         ai_url = os.getenv("AI_SERVICE_URL")
         if single_truth_live() and not ai_url:
@@ -912,6 +920,12 @@ async def direct_historical_forward_handler(
             else:
                 decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
+        if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":
+            # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.
+            mark_retry_done(db_session)
+            reasons = review_reasons_ar(live_rec)
+            await message.reply_text("⚠️ تحتاج الرسالة مراجعة:\n" + "\n".join("• " + r for r in reasons) + "\nلم تُنشأ توصية ولم تُشغّل محاكاة.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+            return
         if decision.stage and not (forwarded_input.metadata or {}).get("media") and _all_empty(decision.data):
             # Never save an extraction with nothing in it: it is "the reader did not read it", not a recommendation.
             if await defer_empty_read(update, db_session):
@@ -944,14 +958,6 @@ async def direct_historical_forward_handler(
             mark_retry_done(db_session)
             await _reject_unstaged(message, decision.outcome, decision.failure_class)
             return
-    if single_truth_live() and ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
-        # Reviewer gate B: the unified reader is text-only for now. Never run the old image path and never stage a
-        # caption-only reading: refuse plainly, nothing is saved, and a retry job (if any) ends here.
-        if verdict_already_sent(db_session):
-            return
-        mark_retry_done(db_session)
-        await message.reply_text("⚠️ قراءة صور التوصيات بنمط القراءة الموحّدة غير جاهزة بعد. لم يُحفظ شيء؛ أرسل نص التوصية فقط.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
-        return
     image_result = None
     file_id = ((forwarded_input.metadata or {}).get("media") or {}).get("file_id")
     if file_id and (decision is None or not decision.stage):

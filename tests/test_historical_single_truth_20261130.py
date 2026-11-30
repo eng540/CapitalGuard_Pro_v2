@@ -61,7 +61,7 @@ def test_suspect_not_signal_goes_to_review_with_the_reason_and_no_none_card():
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     suspect = {"message_kind": "NOT_SIGNAL"}
     d, rec = route([suspect] * 3, text="#JUP entry 0.2350 stop 0.1890 targets 0.2585 0.2820")
-    assert d.outcome == AI_PARSED and d.stage is True and d.parse_status == "PARTIAL" and d.failure_class == "SINGLE_TRUTH_REVIEW"
+    assert d.outcome == NON_SIGNAL and d.stage is False and d.parse_status == "PARTIAL" and d.failure_class == "SINGLE_TRUTH_REVIEW"
     assert rec["needs_review"] is True and any(r["code"] == "NOT_SIGNAL_SUSPECT" for r in rec["reasons"])
     lines = H.review_reasons_ar(rec)
     assert any("غير توصية" in line for line in lines)

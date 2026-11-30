@@ -132,7 +132,7 @@ def test_image_with_caption_is_refused_plainly_and_never_stages(monkeypatch):
 
     e = Env(monkeypatch, TEXT, counting_reader, media={"file_id": "abc"})
     e.run()
-    assert e.staged == [] and e.records == []
+    assert e.staged == [] and e.records == [] and calls == []
     assert any("غير جاهزة" in r for r in e.replies)
 
 
@@ -149,3 +149,24 @@ def test_flag_without_ai_service_url_is_a_visible_state_never_a_parser_fallback(
     e = Env(monkeypatch, TEXT, GOOD_REPLY, ai_url=False)
     e.run()
     assert e.staged == [] and any("غير مهيّأة" in r for r in e.replies)
+
+
+def test_media_caption_not_signal_refuses_before_reader(monkeypatch):
+    e = Env(monkeypatch, TEXT, {"message_kind": "NOT_SIGNAL"}, media={"file_id": "abc"})
+    e.run()
+    assert e.staged == [] and any("غير جاهزة" in r for r in e.replies)
+
+
+def test_media_caption_provider_failure_refuses_before_reader(monkeypatch):
+    from capitalguard.application.services.single_truth_extraction import AiProviderError
+    e = Env(monkeypatch, TEXT, AiProviderError("provider_unavailable"), media={"file_id": "abc"})
+    e.run()
+    assert e.staged == [] and any("غير جاهزة" in r for r in e.replies)
+
+
+def test_suspect_empty_not_signal_shows_review_notice_without_staging(monkeypatch):
+    e = Env(monkeypatch, TEXT, {"message_kind": "NOT_SIGNAL"})
+    e.run()
+    assert e.staged == [] and e.records == []
+    assert len(e.replies) == 1 and "تحتاج الرسالة مراجعة" in e.replies[0]
+    assert "غير توصية" in e.replies[0] and "None" not in e.replies[0]
