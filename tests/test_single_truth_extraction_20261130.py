@@ -273,3 +273,24 @@ def test_partial_target_percentages_reask_then_review_never_fill_remainder():
     assert out.reading.targets[0]['pct'] == Decimal('50')
     assert out.reading.targets[1]['pct'] is None and out.reading.targets[2]['pct'] is None
     assert feedback[1] and 'PARTIAL_TARGET_PCTS' in feedback[1]
+
+
+def test_invented_target_percentages_are_reasked_not_accepted_even_when_sum_is_100():
+    reply = good()
+    for level in reply['targets']:
+        level['pct'] = 100 / 3
+    reply['targets'][0]['pct'] = 50
+    reply['targets'][1]['pct'] = 25
+    reply['targets'][2]['pct'] = 25
+    out, feedback = run([reply] * 3)
+    assert out.status == S.NEEDS_REVIEW and 'PCT_NOT_IN_EVIDENCE' in codes(out)
+    assert 'PCT_NOT_IN_EVIDENCE' in feedback[1]
+
+
+def test_stated_percentages_remain_accepted_and_tied_to_their_level_evidence():
+    out, _ = run([good()])
+    assert out.status == S.READ and 'PCT_NOT_IN_EVIDENCE' not in codes(out)
+    bad = good()
+    bad['entries'][0]['pct'], bad['entries'][2]['pct'] = 40, 30
+    out, _ = run([bad] * 3)
+    assert out.status == S.NEEDS_REVIEW and 'PCT_NOT_IN_EVIDENCE' in codes(out)

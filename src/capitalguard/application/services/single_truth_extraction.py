@@ -289,6 +289,12 @@ def verify(text: str, r: Reading) -> list:
     if len(set(ents)) != len(ents):
         out.append(Failure("DUPLICATE_ENTRY", "entries", "two entries have the same price; re-read them"))
     for name, rows in (("entries", r.entries), ("targets", r.targets)):
+        for index, row in enumerate(rows, 1):
+            if row.get("pct") is not None:
+                ev = _norm(row.get("evidence"))
+                stated = [_to_decimal(m.group(1)) for m in re.finditer(r"(\d+(?:[.,]\d+)?)\s*%", ev)]
+                if not _evidence_in_text(t, ev) or row["pct"] not in stated:
+                    out.append(Failure("PCT_NOT_IN_EVIDENCE", f"{name}[{index}].pct", "the percentage is not in the quoted evidence; quote its exact words with the level, or return pct null"))
         pcts = [x["pct"] for x in rows if x["pct"] is not None]
         if name == "targets" and pcts and len(pcts) != len(rows):
             out.append(Failure("PARTIAL_TARGET_PCTS", name, "some targets state a percentage and others do not; re-read the stated percentages, never fill an unstated remainder"))
