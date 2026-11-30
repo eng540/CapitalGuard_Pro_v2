@@ -51,7 +51,7 @@ async def test_every_displayed_form_resolves_to_the_events(registry, monkeypatch
     assert "CREATED_PENDING" in out, out
 
 
-@pytest.mark.parametrize("bad", ["R-000014", "T-000013", "REC-NOPE", "R-abc", "../etc"])
+@pytest.mark.parametrize("bad", ["R-000014", "T-000013", "REC-NOPE", "R-abc", "../etc", "R-0000130", "١٢٣٤٥٦٧٨٩٠١", "999999999"])
 async def test_unknown_or_wrong_kind_reference_says_not_found(registry, monkeypatch, bad):
     from capitalguard.interfaces.telegram import commands as c
     s = registry()
@@ -87,3 +87,31 @@ async def test_trader_trade_reference_resolves(registry, monkeypatch):
     for ref in ("T-000004", "USR-9/T-000004", "TRD-TEST8105"):
         assert "ACTIVATED" in await _run(c, monkeypatch, s, owner, ref), ref
     assert "لم أجد" in await _run(c, monkeypatch, s, owner, "R-000004")
+
+
+async def test_another_analysts_bare_number_is_not_found_and_leaks_nothing(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, owner = _analyst(s, 8106)
+    other = UserRepository(s).find_or_create(telegram_id=8107, first_name="O")
+    other.user_type = UserType.ANALYST
+    s.commit()
+    out = await _run(c, monkeypatch, s, other, str(rec.id))
+    assert "CREATED_PENDING" not in out and "لم أجد" in out and "Access denied" not in out, out
+
+
+async def test_arabic_indic_digits_resolve_and_unicode_digits_never_crash(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, user = _analyst(s, 8108)
+    arabic = str(rec.id).translate({ord(str(i)): "٠١٢٣٤٥٦٧٨٩"[i] for i in range(10)})
+    assert "CREATED_PENDING" in await _run(c, monkeypatch, s, user, arabic)
+    assert "لم أجد" in await _run(c, monkeypatch, s, user, "²³")      # superscript digits: isdigit() true, int() fails
+    assert "لم أجد" in await _run(c, monkeypatch, s, user, "R-٠٠٠٠١٤")
+
+
+async def test_usage_text_prefers_the_displayed_reference(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    msg = _Msg()
+    await inspect.unwrap(c.events_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]), db_session=object(), db_user=types.SimpleNamespace(user_type=UserType.ANALYST, telegram_user_id=1, id=1))
+    assert "R-000013" in msg.sent[0] and "المعرّف الداخلي" in msg.sent[0]

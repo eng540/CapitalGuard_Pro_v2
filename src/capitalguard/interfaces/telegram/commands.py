@@ -444,7 +444,9 @@ async def analyst_profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 
-_EVENTS_REF_RE = re.compile(r"^([RT])-(\d{1,9})$", re.IGNORECASE)
+_EVENTS_REF_RE = re.compile(r"([RT])-([0-9]{1,9})", re.IGNORECASE)
+_ARABIC_DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
+_ARABIC_DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
 
 
 def _resolve_events_target(session, user, raw):
@@ -452,15 +454,16 @@ def _resolve_events_target(session, user, raw):
     Lookups are scoped to the caller's own records, so another user's reference resolves to None."""
     from sqlalchemy import select
     from capitalguard.infrastructure.db.models import Recommendation, UserTrade
-    token = str(raw or "").strip().split("/")[-1].strip()
-    if token.isdigit():
-        return int(token)
+    token = str(raw or "").strip().split("/")[-1].strip().translate(_ARABIC_DIGITS)
     if not token or len(token) > 40:
         return None
     is_analyst = user.user_type == UserType.ANALYST
     model, owner_col, seq_col = (Recommendation, Recommendation.analyst_id, Recommendation.analyst_sequence) if is_analyst else (UserTrade, UserTrade.user_id, UserTrade.trader_sequence)
-    match = _EVENTS_REF_RE.match(token)
-    if match:
+    match = _EVENTS_REF_RE.fullmatch(token)
+    if re.fullmatch(r"[0-9]{1,9}", token):
+        # A bare number is the internal id; it goes through the same owner-scoped query as every other form.
+        cond = model.id == int(token)
+    elif match:
         if match.group(1).upper() != ("R" if is_analyst else "T"):
             return None
         cond = seq_col == int(match.group(2))
@@ -473,7 +476,7 @@ def _resolve_events_target(session, user, raw):
 @require_active_user
 async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     if not context.args:
-        await update.message.reply_html("الاستخدام: <code>/events &lt;Recommendation/UserTrade ID&gt;</code>")
+        await update.message.reply_html("الاستخدام: <code>/events R-000013</code> (المعرّف كما يظهر في البطاقة، وهو المفضّل). الرقم المجرّد هو المعرّف الداخلي.")
         return
     record_id = _resolve_events_target(db_session, db_user, context.args[0])
     if record_id is None:

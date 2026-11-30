@@ -289,7 +289,7 @@ class HistoricalSemanticMaterializationService:
         image = "SPOT" if image_market == "SPOT" else (
             "FUTURES" if image_market in ("FUTURES", "FUTURE", "PERP", "PERPETUAL", "USDM", "USD-M") else None)
         text = (raw_text or "").upper()
-        futures_word = bool(re.search(r"\bFUTURES\b|\bPERP\w*", text))
+        futures_word = bool(re.search(r"\bFUTURES\b|\b(?:PERP|PERPS|PERPETUAL)\b|(?<=[A-Z0-9])_PERP\b", text))
         spot_word = bool(re.search(r"\bSPOT\b", text))
         # a caption that names both markets disagrees with itself: BOTH is a conflict, never settled by order of checks
         caption = "BOTH" if (futures_word and spot_word) else ("FUTURES" if futures_word else ("SPOT" if spot_word else None))

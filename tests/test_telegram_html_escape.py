@@ -328,3 +328,10 @@ async def test_events_cmd_exact_budget_boundary(monkeypatch, extra):
         assert _u16(out) == 4000 and "A" * n in out and "B</b>" not in out and out.endswith("(truncated)")
     else:
         assert "A" * n not in out and "B</b>" in out and _u16(out) < 4000
+
+
+@pytest.fixture(autouse=True)
+def _numeric_events_target(monkeypatch):
+    """These tests exercise rendering/error text with a numeric id and no DB; reference resolution has its own tests."""
+    from capitalguard.interfaces.telegram import commands as _c
+    monkeypatch.setattr(_c, "_resolve_events_target", lambda session, user, raw: int(raw))

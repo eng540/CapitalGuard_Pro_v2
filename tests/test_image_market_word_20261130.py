@@ -84,3 +84,11 @@ def test_vision_prompt_asks_for_a_printed_market_only():
     text = pathlib.Path("ai_service/services/image_parser.py").read_text()
     assert 'return "market" as "SPOT" or "FUTURES"' in text
     assert "Never infer it" in text
+
+
+@pytest.mark.parametrize("caption,expected", [
+    ("BTCUSDT_PERP long", "FUTURES"), ("btc perps setup", "FUTURES"), ("perpetual swap", "FUTURES"),
+    ("PERPLEXITY coin", None), ("superperp token", None), ("PERPETUALS", None), ("spot only", "SPOT"),
+])
+def test_perp_words_are_whole_words_or_the_underscore_pair_form(caption, expected):
+    assert S._market_value(caption, None) == expected
