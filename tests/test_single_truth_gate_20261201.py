@@ -101,3 +101,24 @@ def test_clean_read_record_still_progresses_and_replays(db_session):
     assert len(db_session.execute(select(HistoricalSignal)).scalars().all()) == 1
     assert len(db_session.execute(select(HistoricalReplayRun)).scalars().all()) == 1
     assert db_session.execute(select(Recommendation)).scalars().all() == []
+
+
+def test_materialized_and_replayed_values_follow_ai_not_regex_candidates(db_session):
+    # Regex sees entry 100 and TP1 110; the validated AI reading selects the other explicitly present prices.
+    # This test deliberately bypasses the reader to isolate the downstream value-source contract.
+    reading = dict(CLEAN_READING, entry="101", targets=["115"])
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=RAW + " alternate entry 101 target 115")
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": _record(reading, False)}
+    db_session.flush()
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
+    projection = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
+    assert projection["status"] == "SUCCESS" and projection["canonical"]["entry"] == "101"
+    result = _run(db_session, batch)
+    assert result["progressed"] == 1
+    signal = db_session.execute(select(HistoricalSignal)).scalar_one()
+    assert str(signal.entry).startswith("101") and str(signal.stop_loss).startswith("90")
+    assert [str(t["price"]) for t in signal.targets] == ["115"]
+    run = db_session.execute(select(HistoricalReplayRun)).scalar_one()
+    assert run.signal_id == signal.id
+    assert result["items"][0]["replay_status"] != "COMPLETED"  # candles high 111 cannot hit AI target 115
+    assert db_session.execute(select(Recommendation)).scalars().all() == []

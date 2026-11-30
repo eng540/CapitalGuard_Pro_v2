@@ -904,22 +904,28 @@ class HistoricalForwardingService:
                     # boundary for genuine Telegram forwards. The adjudicator may still
                     # have marked the draft REVIEW_REQUIRED because extracted candidates
                     # start as PENDING; AUTO progression accepts those candidates below.
+                    from capitalguard.application.services.historical_single_truth import single_truth_record, projection_from_record
+                    st_record = single_truth_record(session, receipt.id, HistoricalForwardReceipt)
+                    st_mode = st_record is not None
+                    if st_mode and projection_from_record(st_record, {}, "FUTURES").get("status") != "SUCCESS":
+                        raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED")
                     candidate_ids = self.materialization_service._flatten_candidate_ids(draft.evidence_chain_json)
                     candidates = session.execute(
                         select(HistoricalFinancialCandidate).where(HistoricalFinancialCandidate.id.in_(candidate_ids))
                     ).scalars().all() if candidate_ids else []
-                    if not candidate_ids or len(candidates) != len(candidate_ids):
+                    if (not candidate_ids or len(candidates) != len(candidate_ids)) and not st_mode:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:CANDIDATE_PROVENANCE_INCOMPLETE")
-                    if any(candidate.status != "CANDIDATE" for candidate in candidates):
+                    if any(candidate.status != "CANDIDATE" for candidate in candidates) and not st_mode:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:CANDIDATE_CONFLICT")
                     # REVIEW_REQUIRED is an internal adjudication state. A complete
                     # semantic projection is the system-policy acceptance boundary;
                     # genuine field conflicts were already rejected by candidate.status
                     # above, so this state must not block informational historical replay.
-                    if any(candidate.review_status not in {"PENDING", "ACCEPTED", "REVIEW_REQUIRED"} for candidate in candidates):
+                    if any(candidate.review_status not in {"PENDING", "ACCEPTED", "REVIEW_REQUIRED"} for candidate in candidates) and not st_mode:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:CANDIDATE_REVIEW_REQUIRED")
                     for candidate in candidates:
-                        candidate.review_status = "ACCEPTED"
+                        if not st_mode:
+                            candidate.review_status = "ACCEPTED"
                     draft.status = "ACCEPTED"
                     draft.reviewed_at = datetime.now(timezone.utc)
                     draft.review_note = "Accepted by HISTORICAL_AUTO_PROGRESS_V1; this is a system policy action, not owner review."

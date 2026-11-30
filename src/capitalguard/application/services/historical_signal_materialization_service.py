@@ -73,13 +73,20 @@ class HistoricalSignalMaterializationService:
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:PROVENANCE_INCOMPLETE")
         source_timestamp = self._utc(revision.source_timestamp)
 
+        from capitalguard.application.services.historical_single_truth import single_truth_record, projection_from_record
+        from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+        st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
+        st_projection = projection_from_record(st_record, {}, "FUTURES") if st_record is not None else None
+        if st_projection is not None and st_projection.get("status") != "SUCCESS":
+            raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED")
+
         candidate_ids = self._flatten_candidate_ids(draft.evidence_chain_json)
         candidates = session.execute(
             select(HistoricalFinancialCandidate).where(HistoricalFinancialCandidate.id.in_(candidate_ids))
         ).scalars().all() if candidate_ids else []
         if candidate_ids and len(candidates) != len(candidate_ids):
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:CANDIDATE_PROVENANCE_INCOMPLETE")
-        if any(item.status != "CANDIDATE" or item.review_status != "ACCEPTED" for item in candidates):
+        if st_record is None and any(item.status != "CANDIDATE" or item.review_status != "ACCEPTED" for item in candidates):
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:CANDIDATE_NOT_ACCEPTED")
 
         by_field: dict[str, list[HistoricalFinancialCandidate]] = {}
@@ -91,12 +98,12 @@ class HistoricalSignalMaterializationService:
             if field in self.UNIQUE_FIELDS
             and len({str(self._candidate_value(item)) for item in items}) > 1
         }
-        if conflicting_fields:
+        if conflicting_fields and st_projection is None:
             fields = ",".join(sorted(conflicting_fields))
             raise HistoricalSignalMaterializationBlocked(
                 f"MATERIALIZATION_BLOCKED:CANDIDATE_CONFLICT:{fields}"
             )
-        if draft.draft_kind == "NEW_RECOMMENDATION" and not self.REQUIRED_NEW.issubset(by_field):
+        if st_projection is None and draft.draft_kind == "NEW_RECOMMENDATION" and not self.REQUIRED_NEW.issubset(by_field):
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:REQUIRED_CANDIDATE_MISSING")
 
         values = {field: self._candidate_value(items[0]) for field, items in by_field.items()}
@@ -119,6 +126,14 @@ class HistoricalSignalMaterializationService:
             canonical_market = (projection.get("canonical") or {}).get("market")
             if canonical_market and str(resolution.get("source") or "").upper() == "EXPLICIT":
                 stated_market = str(canonical_market).strip().upper()
+        if st_projection is not None:
+            # The stored AI reading is the only value source. Regex candidates remain provenance, never inputs to G5.
+            r = st_record["reading"]
+            values = {"ASSET": r.get("asset"), "DIRECTION": r.get("side"), "ENTRY": r.get("entry"),
+                      "STOP_LOSS": r.get("stop_loss")}
+            target_values = [{"price": value, "close_percent": 0, "index": i}
+                             for i, value in enumerate(r.get("targets") or [], 1)]
+            stated_market = r.get("market")
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",
             evidence_id=revision.evidence_id,
