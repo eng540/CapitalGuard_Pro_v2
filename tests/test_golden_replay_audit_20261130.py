@@ -199,7 +199,7 @@ def _row(card, candles):
 def test_reason_no_entry_with_gap_and_window_numbers():
     r = _row(LONG, [candle(0, 98, 95), candle(1, 97, 94)])
     assert r["verdict"] == "MISMATCH" and r["reason"] == "NO_ENTRY"
-    assert r["entry_gap_pct"] == "2.0" and r["window_min"] == 45 and r["interval"] == "1m" and r["first_candle_offset_min"] == 0
+    assert r["entry_gap_pct"] == "2" and r["window_min"] == 45 and r["interval"] == "1m" and r["first_candle_offset_min"] == 0
 
 
 def test_reason_stop_vs_none():
@@ -229,6 +229,22 @@ def test_summary_groups_reasons_and_prints_no_card_values():
     res = A.run_audit(cards, P([candle(0, 98, 95)]))
     text = A.format_summary(res)
     assert "Reasons: NO_ENTRY=2" in text and "1 NO_ENTRY" not in text.replace("NO_ENTRY=2", "")
-    assert "win=45m iv=1m t0+0m tp=1/0 gap=2.0%" in text
+    assert "win=45m iv=1m t0+0m tp=1/0 gap=2%" in text
     for secret in ("100", "110", "120", "13:30"):
         assert secret not in text.replace("win=45m", "").replace("2026", "")
+
+
+def test_command_sends_exactly_the_summary_text_never_rows_or_json(monkeypatch):
+    monkeypatch.setattr(admin_commands.settings, "TELEGRAM_ADMIN_CHAT_ID", "111", raising=False)
+    import json as _json
+    import capitalguard.infrastructure.market.historical_ohlcv_provider as mod
+    monkeypatch.setattr(mod, "BinanceHistoricalOhlcvProvider", lambda: P([candle(0, 98, 95)]))
+    cards = [{**LONG, "post_id": 4000 + i} for i in range(40)]
+    monkeypatch.setenv("GOLDEN_AUDIT_DATA_JSON", _json.dumps(cards))
+    upd, m = _update(111)
+    asyncio.run(admin_commands.golden_replay_audit_cmd(upd, None))
+    expected = A.format_summary(A.run_audit(cards, P([candle(0, 98, 95)])))
+    assert len(m.sent) == 2 and m.sent[1] == expected
+    assert len(expected) < 4000 and expected.count("MISMATCH NO_ENTRY") == 30      # capped list, fits one message
+    assert "{" not in expected and "[" not in expected and '"' not in expected     # no JSON / row dump
+    assert "gap=2%" in expected and "gap=2.0" not in expected                      # whole percent

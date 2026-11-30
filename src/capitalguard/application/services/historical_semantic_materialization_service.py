@@ -289,7 +289,10 @@ class HistoricalSemanticMaterializationService:
         image = "SPOT" if image_market == "SPOT" else (
             "FUTURES" if image_market in ("FUTURES", "FUTURE", "PERP", "PERPETUAL", "USDM", "USD-M") else None)
         text = (raw_text or "").upper()
-        caption = "FUTURES" if ("FUTURES" in text or "PERP" in text) else ("SPOT" if "SPOT" in text else None)
+        futures_word = bool(re.search(r"\bFUTURES\b|\bPERP\w*", text))
+        spot_word = bool(re.search(r"\bSPOT\b", text))
+        # a caption that names both markets disagrees with itself: BOTH is a conflict, never settled by order of checks
+        caption = "BOTH" if (futures_word and spot_word) else ("FUTURES" if futures_word else ("SPOT" if spot_word else None))
         return image, caption
 
     @classmethod
@@ -302,7 +305,7 @@ class HistoricalSemanticMaterializationService:
         """The market the message itself states. Image and caption that both state a market and differ give NO market
         (the projection marks the conflict); the default is never used to settle a disagreement."""
         image, caption = cls._market_statements(raw_text, image_payload)
-        if image and caption and image != caption:
+        if caption == "BOTH" or (image and caption and image != caption):
             return None
         if image or caption:
             return image or caption
@@ -399,7 +402,7 @@ class HistoricalSemanticMaterializationService:
             if not grouped.get(field):
                 missing.append(self._FIELD_MAP.get(field, field.lower()))
         image_market, caption_market = self._market_statements(raw_text, image_payload)
-        market_conflict = bool(image_market and caption_market and image_market != caption_market)
+        market_conflict = caption_market == "BOTH" or bool(image_market and caption_market and image_market != caption_market)
         if market_conflict:
             conflicts.append("market")
         if conflicts:

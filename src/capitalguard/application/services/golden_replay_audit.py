@@ -96,7 +96,7 @@ def engine_outcome(card: dict, candles) -> Engine:
             return Engine("STOP", len(hit), ambiguous, entry_offset, minutes(candle))
         hit |= touched
     if not entered:
-        gap_pct = (closest / entry * 100).quantize(Decimal("0.1")) if closest is not None and entry else None
+        gap_pct = (closest / entry * 100).quantize(Decimal("1")) if closest is not None and entry else None
         return Engine("NO_ENTRY", 0, False, None, None, gap_pct)
     return Engine("NONE", len(hit), ambiguous, entry_offset)
 
