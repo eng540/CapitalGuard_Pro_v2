@@ -916,14 +916,33 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     return None
 
 
+def _creation_conversation_active(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """True only while the creation ConversationHandler holds a live state for this chat and user.
+    A draft left in persisted user_data (cancelled, expired, or restored after a restart, when conversation states
+    are cleared at startup) has no such state. Fails closed: any lookup problem means not active."""
+    try:
+        app = getattr(context, "application", None)
+        chat, user = update.effective_chat, update.effective_user
+        if app is None or chat is None or user is None:
+            return False
+        for handler in app.handlers.get(0, []):
+            if isinstance(handler, ConversationHandler) and handler.name == "recommendation_creation":
+                return (chat.id, user.id) in handler._conversations
+    except Exception as exc:
+        log.warning("creation conversation lookup failed (%s)", type(exc).__name__)
+    return False
+
+
 async def standalone_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[int]:
-    """Group-0 reply handler that runs OUTSIDE any creation conversation.
-    Only the management-input state is valid here. A creation draft with no active conversation (cancelled, expired,
-    or restored from persistence) must not be revived into a new review card, so the notes branch is reachable only
-    through the conversation's AWAITING_NOTES state, which calls master_reply_handler directly."""
-    if not context.user_data.get(AWAITING_INPUT_KEY):
-        return None
-    return await master_reply_handler(update, context)
+    """Group-0 reply handler that runs when the creation conversation did not take the message.
+    It reaches master_reply_handler only for (a) a pending management input, or (b) a creation draft whose creation
+    conversation is still active (a plain reply to the live review card still adds notes). An orphan draft (no active
+    conversation) is never revived into a new review card."""
+    if context.user_data.get(AWAITING_INPUT_KEY):
+        return await master_reply_handler(update, context)
+    if context.user_data.get(DRAFT_KEY) and _creation_conversation_active(update, context):
+        return await master_reply_handler(update, context)
+    return None
 
 
 # ==============================================================================

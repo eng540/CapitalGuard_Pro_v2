@@ -16,22 +16,50 @@ from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, Callback
 UID = 9100777
 
 
+
 def _app():
     app = Application.builder().token("123456:TESTTOKENNOTREAL").build()
     register_all_handlers(app)
     return app
 
 
+_APP = None
+
+
+def _live_app():
+    global _APP
+    if _APP is None:
+        _APP = _app()
+    return _APP
+
+
+def _creation_conv(app):
+    return next(h for h in app.handlers[0] if isinstance(h, ConversationHandler) and h.name == "recommendation_creation")
+
+
+async def _inner_master(update, context, **kw):
+    """The real master_reply_handler body without the DB-bound decorators."""
+    return await _unwrap(ch.master_reply_handler)(update, context, MagicMock(), SimpleNamespace(id=1))
+
+
+def _standalone(upd, ctx):
+    real = ch.master_reply_handler
+    async def via(update, context):
+        return await _unwrap(real)(update, context, MagicMock(), SimpleNamespace(id=1))
+    with patch.object(ch, "master_reply_handler", via):
+        return asyncio.run(ch.standalone_reply_handler(upd, ctx))
+
+
 def _draft_ctx(age_s, **extra):
     d = {ch.DRAFT_KEY: {"asset": "BTCUSDT", "side": "LONG", "token": "tok123456789abcdef", "notes": "orig"},
          ch.LAST_ACTIVITY_KEY_CREATION: time.time() - age_s}
     d.update(extra)
-    return SimpleNamespace(user_data=d)
+    return SimpleNamespace(user_data=d, application=_live_app())
 
 
 def _upd(text="note"):
     msg = MagicMock(); msg.text = text; msg.reply_text = AsyncMock(); msg.delete = AsyncMock()
-    return SimpleNamespace(message=msg, callback_query=None, effective_message=msg, effective_user=SimpleNamespace(id=UID)), msg
+    return SimpleNamespace(message=msg, callback_query=None, effective_message=msg, effective_user=SimpleNamespace(id=UID), effective_chat=SimpleNamespace(id=UID)), msg
 
 
 def _unwrap(fn):
@@ -147,3 +175,56 @@ def test_cancel_removes_only_the_input_keys_no_sweep():
     upd, _ = _upd("/cancel")
     asyncio.run(ch.cancel_creation_handler(upd, ctx))
     assert ctx.user_data == {"unrelated_key": "keep"}
+
+
+# ---- active-conversation gate: a plain reply to a LIVE review card still adds notes; an orphan does not ----
+def test_plain_reply_during_a_live_creation_conversation_still_adds_notes():
+    conv = _creation_conv(_live_app())
+    for state in (ch.AWAITING_REVIEW, ch.AWAITING_NOTES):
+        conv._conversations[(UID, UID)] = state
+        try:
+            ctx = _draft_ctx(5)
+            upd, _ = _upd("reply note")
+            with patch.object(ch, "show_review_card", new_callable=AsyncMock) as card:
+                _standalone(upd, ctx)
+            assert ctx.user_data[ch.DRAFT_KEY]["notes"] == "reply note", state
+            card.assert_awaited_once()
+        finally:
+            conv._conversations.pop((UID, UID), None)
+
+
+def test_live_conversation_but_expired_activity_is_timed_out_not_written():
+    conv = _creation_conv(_live_app())
+    conv._conversations[(UID, UID)] = ch.AWAITING_REVIEW
+    try:
+        ctx = _draft_ctx(ch.CONVERSATION_TIMEOUT_CREATION + 60)
+        upd, msg = _upd("late note")
+        with patch.object(ch, "show_review_card", new_callable=AsyncMock) as card:
+            _standalone(upd, ctx)
+        card.assert_not_awaited()
+        assert ch.DRAFT_KEY not in ctx.user_data
+    finally:
+        conv._conversations.pop((UID, UID), None)
+
+
+def test_other_users_live_conversation_does_not_activate_this_users_orphan_draft():
+    conv = _creation_conv(_live_app())
+    conv._conversations[(UID + 1, UID + 1)] = ch.AWAITING_REVIEW
+    try:
+        ctx = _draft_ctx(5)
+        upd, _ = _upd("x")
+        with patch.object(ch, "show_review_card", new_callable=AsyncMock) as card:
+            asyncio.run(ch.standalone_reply_handler(upd, ctx))
+        card.assert_not_awaited()
+        assert ctx.user_data[ch.DRAFT_KEY]["notes"] == "orig"
+    finally:
+        conv._conversations.pop((UID + 1, UID + 1), None)
+
+
+def test_lookup_failure_fails_closed():
+    ctx = _draft_ctx(5)
+    ctx.application = SimpleNamespace(handlers=None)  # raises inside the lookup
+    upd, _ = _upd("x")
+    with patch.object(ch, "show_review_card", new_callable=AsyncMock) as card:
+        asyncio.run(ch.standalone_reply_handler(upd, ctx))
+    card.assert_not_awaited()
