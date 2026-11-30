@@ -295,3 +295,56 @@ def test_a_verdict_sent_marker_reschedules_as_a_normal_retry_never_abandoned(db_
     db_session.expire_all()
     j = db_session.get(AiRetryJob, job.id)
     assert j.status == q.QUEUED and j.last_error_code == hr.VERDICT_SENT
+
+
+# ---- malformed-on-every-route: one background retry, then the plain verdict (not a provider outage) ----
+
+def test_every_route_malformed_returns_malformed_output_not_provider_failure(monkeypatch):
+    _setup(monkeypatch, [MALFORMED, MALFORMED, MALFORMED, MALFORMED])
+    assert _run_vision() == {"__error_code__": "malformed_output"}
+
+
+def test_malformed_plus_a_503_stays_a_provider_failure(monkeypatch):
+    _setup(monkeypatch, [MALFORMED, DOWN503, MALFORMED, DOWN503])
+    assert _run_vision().get("__error_code__") != "malformed_output"
+
+
+def test_malformed_plus_a_declared_missing_field_is_not_the_malformed_class(monkeypatch):
+    _setup(monkeypatch, [MALFORMED, MISSING])
+    assert _run_vision().get("__error_code__") != "malformed_output"
+
+
+def test_routing_maps_malformed_output_to_non_signal_for_text_and_image():
+    from capitalguard.application.services import historical_ai_routing as hr_
+
+    async def img():
+        return {"status": "error", "error_code": "malformed_output"}
+
+    d = asyncio.run(hr_.route_image(img, retry_delay=0))
+    assert (d.outcome, d.stage, d.failure_class) == (hr_.NON_SIGNAL, False, "AI_MALFORMED_OUTPUT")
+
+    from tests.test_historical_ai_routing import PARSER, NOISE
+    reply = {"status": "error", "error_code": "malformed_output"}
+
+    async def call(text):
+        return reply
+
+    loc = PARSER.parse(NOISE)
+    for fn in (lambda: hr_.route_text(loc, NOISE, call), lambda: hr_.route_text_ai_first(loc, NOISE, call)):
+        d = asyncio.run(fn())
+        assert (d.outcome, d.stage, d.failure_class) == (hr_.NON_SIGNAL, False, "AI_MALFORMED_OUTPUT")
+
+
+def test_malformed_output_gets_exactly_one_retry_then_the_plain_verdict(db_session):
+    u = SimpleNamespace(update_id=71, message=SimpleNamespace(chat_id=5, message_id=11, sent=[]), effective_user=SimpleNamespace(id=9),
+                        to_dict=lambda: {"update_id": 71, "message": {"text": "x"}})
+
+    async def _reply(t, **k):
+        u.message.sent.append(t)
+    u.message.reply_text = _reply
+    assert asyncio.run(hr.defer_empty_read(u, db_session)) is True            # first sight: queued
+    tok = hr.RETRY_STATE.set({"attempts": 2, "job_id": None})
+    try:
+        assert asyncio.run(hr.defer_empty_read(u, db_session)) is False        # on the retry: plain verdict
+    finally:
+        hr.RETRY_STATE.reset(tok)

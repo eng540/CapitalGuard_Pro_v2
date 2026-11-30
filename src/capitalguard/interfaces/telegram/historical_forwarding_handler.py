@@ -843,6 +843,8 @@ async def direct_historical_forward_handler(
         if not decision.stage and not (forwarded_input.metadata or {}).get("media"):
             if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, decision.failure_class):
                 return
+            if decision.outcome == NON_SIGNAL and decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):
+                return
             mark_retry_done(db_session)
             await _reject_unstaged(message, decision.outcome, decision.failure_class)
             return
@@ -856,6 +858,8 @@ async def direct_historical_forward_handler(
             if image_decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(
                 update, db_session, image_decision.failure_class, no_signal_routes=image_decision.no_signal_routes
             ):
+                return
+            if image_decision.outcome == NON_SIGNAL and image_decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):
                 return
             mark_retry_done(db_session)
             await _reject_unstaged(

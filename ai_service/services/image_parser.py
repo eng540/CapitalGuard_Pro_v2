@@ -200,6 +200,14 @@ def _content_verdict(attempted: List[Dict[str, Any]], final_errors: List[str]) -
     return "no_signal"
 
 
+def _all_malformed_output(attempted: List[Dict[str, Any]], final_errors: List[str]) -> bool:
+    """Every attempted route answered 2xx, and every answer failed the fixed JSON schema. The unread-elsewhere case
+    (any transport/provider failure) stays unavailable; prose and declared missing fields are content verdicts."""
+    return bool(attempted and final_errors) and all(
+        200 <= int(item.get("status") or 0) < 300 for item in attempted
+    ) and all(str(error) == "malformed_schema" for error in final_errors)
+
+
 def _no_signal_route_count(attempted: List[Dict[str, Any]], no_signal_routes: set) -> int:
     """Distinct routes that answered (2xx) with a "no complete signal in this image" content verdict, where every
     other attempted route failed only with 429 or 503. Anything else (a 2xx route that was malformed or declared the
@@ -535,6 +543,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
 
     # nothing succeeded
     telemetry_log.info(json.dumps({**log_meta_base, "success": False, "attempted": attempted, "errors": final_errors}))
+    if router is not None and _all_malformed_output(attempted, final_errors):
+        return {"__error_code__": "malformed_output"}
     ns_count = _no_signal_route_count(attempted, no_signal_routes)
     if any(item.get("status") == 429 for item in attempted):
         out = {"__error_code__": "provider_rate_limited"}

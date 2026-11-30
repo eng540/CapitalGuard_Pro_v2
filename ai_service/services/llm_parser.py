@@ -215,9 +215,9 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
     if rate_limited:
         return {"__error_code__": "provider_rate_limited"}
     if malformed_seen and not failed_seen:
-        # Every route answered, none gave a usable object: the AI answered but read nothing usable. Same class as an
-        # empty read (one retry, then the plain non-signal verdict), not an outage.
-        return {"__error_code__": "no_signal"}
+        # Every route answered, none gave a usable object. Keep this distinct from prose/[] no-signal so the bot can
+        # do exactly one background retry before the plain verdict; it is not a provider outage.
+        return {"__error_code__": "malformed_output"}
     return {"__error_code__": "provider_unavailable"}
 
 

@@ -73,7 +73,7 @@ def test_schema_breaking_output_is_never_parsed_it_switches_route_without_feedin
     calls = _install(monkeypatch, router, {"choices": [{"message": {"content": content}}]})
     out = asyncio.run(llm_parser._parse_with_configured_routes("hello"))
     assert calls[:2] == ["m0", "m1"]                           # the next route was tried
-    assert out == {"__error_code__": "no_signal"}              # every route answered but malformed: empty-read class, not an outage
+    assert out == {"__error_code__": "malformed_output"}       # every route answered but malformed: one retry class, not an outage
     assert router._circuits == {}                              # a bad answer is not a 5xx: the circuit is untouched
 
 

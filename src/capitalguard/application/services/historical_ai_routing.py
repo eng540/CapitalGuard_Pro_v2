@@ -238,6 +238,8 @@ async def route_text(
     if not isinstance(reply, dict):
         return fallback("BAD_REPLY", True)
     if reply.get("status") != "success" or not reply.get("data"):
+        if reply.get("error_code") == "malformed_output":
+            return fallback("AI_MALFORMED_OUTPUT", False)
         if reply.get("error_code") in AI_FAILURE_ERROR_CODES:
             return fallback("AI_" + str(reply.get("error_code")).upper(), True)
         return fallback("AI_NO_SIGNAL", False)
@@ -312,6 +314,11 @@ async def route_text_ai_first(
     if not isinstance(reply, dict):
         return failed("BAD_REPLY")
     if reply.get("status") != "success" or not reply.get("data"):
+        if reply.get("error_code") == "malformed_output":
+            kept = keep_local("AI_MALFORMED_OUTPUT")
+            if kept is not None:
+                return kept
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data, "AI_MALFORMED_OUTPUT")
         if reply.get("error_code") in AI_FAILURE_ERROR_CODES:
             return failed("AI_" + str(reply.get("error_code")).upper())
         kept = keep_local("AI_NO_SIGNAL_LOCAL_PARSED" if local_complete else "AI_NO_SIGNAL")
@@ -417,6 +424,8 @@ async def _route_image_once(image_call: Callable[[], Awaitable[dict]], deadline_
             return ImageDecision(AI_PARSED, True, reply)
         return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
     code = reply.get("error_code")
+    if code == "malformed_output":
+        return ImageDecision(NON_SIGNAL, False, None, "AI_MALFORMED_OUTPUT")
     if code in AI_FAILURE_ERROR_CODES:
         try:
             nsr = int(reply.get("no_signal_routes") or 0)
