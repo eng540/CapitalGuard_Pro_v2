@@ -49,7 +49,7 @@ from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.performance_service import PerformanceService
-from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.lifecycle_service import LifecycleService, CARD_UPDATE_FAILED_KEY
 # ✅ CENTRAL PARSERS INTEGRATION
 from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -150,6 +150,15 @@ _WRAPPED_VALIDATION_PREFIXES = (
     ("Cannot move to BE:", "❌ Error: Cannot move stop to breakeven."),
 )
 _GENERIC_ERROR_TEXT = "❌ Unexpected error. Please try again."
+
+
+_CARD_FAILED_SAVED = "✅ Saved. ⚠️ The channel card could not be updated."
+
+
+def _take_card_update_failed(db_session) -> bool:
+    """True once when the stop edit committed but the channel card update failed (fixed text only, never the error)."""
+    info = getattr(db_session, "info", None)
+    return bool(isinstance(info, dict) and info.pop(CARD_UPDATE_FAILED_KEY, False))
 
 
 def _user_error_text(exc: BaseException) -> str:
@@ -379,6 +388,8 @@ class PortfolioController:
                 await lifecycle.update_targets_for_user_async(rec_id, uid, targets, db_session)
             elif action == ManagementAction.EDIT_NOTES.value:
                 await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=None, new_notes=text_val, db_session=db_session)
+            if action == ManagementAction.EDIT_SL.value and _take_card_update_failed(db_session):
+                reply = _CARD_FAILED_SAVED
             await update.message.reply_text(reply)
             session.clear_input_state()
             context.user_data.pop("last_input_state", None)
@@ -405,6 +416,8 @@ class PortfolioController:
             if callback.action == ManagementAction.MOVE_TO_BE.value:
                 await lifecycle.move_sl_to_breakeven_async(rec_id, db_session)
                 msg = "🛡️ SL at Breakeven"
+                if _take_card_update_failed(db_session):
+                    msg = "🛡️ SL at Breakeven (saved). ⚠️ The channel card could not be updated."
             elif callback.action == ManagementAction.CANCEL_STRATEGY.value:
                 await lifecycle.set_exit_strategy_async(rec_id, str(db_user.telegram_user_id), "NONE", active=False, session=db_session)
                 msg = "❌ Strategy Cancelled"

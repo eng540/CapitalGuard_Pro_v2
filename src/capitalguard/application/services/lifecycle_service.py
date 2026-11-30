@@ -117,6 +117,10 @@ def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal,
     
     logger.debug("Data validation successful (Lifecycle check).")
 
+# session.info flag set when a stop edit COMMITTED but the channel card update failed (read by the handlers).
+CARD_UPDATE_FAILED_KEY = "cg_card_update_failed"
+
+
 # --- Main Service Class ---
 
 class LifecycleService:
@@ -139,10 +143,59 @@ class LifecycleService:
         return f"event:{event.id}" if event else fallback
 
     # --- Internal Core Methods ---
-    async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True):
-        """✅ ENHANCED: Added Detached Instance Fix from v200."""
+    @staticmethod
+    def _stop_snapshot(session: Any, obj: Any):
+        """[(item_type, id, stop), ...] read BEFORE commit: the edited item plus every tracked follower whose stop was
+        mirrored in this same commit scope (recorded by _sync_tracked_trades_from_recommendation). After commit the
+        instances are expired, and a failing refresh or reload must not be able to lose what was just committed."""
+        entries = []
+        try:
+            item_type = "recommendation" if isinstance(obj, Recommendation) else "user_trade" if isinstance(obj, UserTrade) else None
+            if item_type is not None:
+                entries.append((item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None)))
+        except Exception as _e:
+            logger.error("Stop snapshot before commit failed (%s)", type(_e).__name__)
+        info = getattr(session, "info", None)
+        if isinstance(info, dict):
+            latest = {}
+            for ent in info.pop("cg_follower_stops", []):
+                latest[(ent[0], ent[1])] = ent  # a retried edit in the same session: the last one wins
+            entries.extend(latest.values())
+        return entries or None
+
+    def _refresh_alert_index_after_commit(self, snapshot: Any) -> None:
+        for entry in (snapshot or []):
+            try:
+                self.alert_service.apply_committed_stop(*entry)
+            except Exception as _e:
+                logger.error("Stop patch after commit failed (%s)", type(_e).__name__)
+            try:
+                verdict = self.alert_service.reconcile_stop_from_db(entry[0], entry[1])
+                if verdict in ("read_failed", "unsettled"):
+                    logger.error("Stop reconcile after commit: %s; relying on the scheduled rebuild.", verdict)
+            except Exception as _e:
+                logger.error("Stop reconcile after commit failed (%s)", type(_e).__name__)
+        try:
+            self.alert_service.schedule_rebuild_index()
+        except Exception as _e:
+            logger.error("Index rebuild scheduling failed after commit (%s)", type(_e).__name__)
+
+    async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True,
+                                   post_commit_notify_nonfatal: bool = False) -> bool:
+        """✅ ENHANCED: Added Detached Instance Fix from v200.
+
+        Returns True when the channel card update was dispatched (or not needed). With
+        post_commit_notify_nonfatal=True (protective-stop edits), a failure of that card update AFTER the commit is
+        logged (type only) and returns False instead of raising: the edit is committed and the caller must not be
+        told it failed. A commit failure (or anything before the commit) still rolls back and raises."""
+        committed = False
+        _info = getattr(session, "info", None)
+        if post_commit_notify_nonfatal and isinstance(_info, dict):
+            _info.pop(CARD_UPDATE_FAILED_KEY, None)  # a stale flag from an earlier call must not mislead this one
+        snapshot = self._stop_snapshot(session, obj) if (rebuild_alerts and self.alert_service) else None
         try:
             session.commit()
+            committed = True
             
             # ✅ ADDED FROM v200: Prevent DetachedInstanceError
             try: 
@@ -151,15 +204,28 @@ class LifecycleService:
                 _log_swallowed(logger, "lifecycle_service:148", _exc, level=logging.WARNING)
             
             if rebuild_alerts and self.alert_service:
-                self.alert_service.schedule_rebuild_index()
+                # The edit is already COMMITTED here. Index refresh is best effort and must never turn into a
+                # failure/rollback of the commit; the in-place stop patch does not depend on the background loop.
+                self._refresh_alert_index_after_commit(snapshot)
 
             if isinstance(obj, Recommendation):
                 entity = self.repo._to_entity(obj)
                 if entity: 
                     await self.notify_card_update(entity, session)
+            return True
         except Exception as e:
+            if committed and post_commit_notify_nonfatal:
+                logger.warning(
+                    "Stop edit COMMITTED; channel card update failed (%s). The database and alert index are updated.",
+                    type(e).__name__,
+                )
+                if isinstance(_info, dict):
+                    _info[CARD_UPDATE_FAILED_KEY] = True  # the handler reads this to tell the user (fixed text, no error text)
+                return False
             logger.error("Commit dispatch failed (%s)", type(e).__name__)
             session.rollback()
+            if isinstance(getattr(session, "info", None), dict):
+                session.info.pop("cg_follower_stops", None)
             # ✅ CRITICAL FIX: Re-raise to notify caller of failure
             raise
 
@@ -368,6 +434,9 @@ class LifecycleService:
             else:
                 if "stop_loss" in event_data:
                     trade.stop_loss = event_data["stop_loss"]
+                    _info = getattr(session, "info", None)
+                    if isinstance(_info, dict):  # same commit scope: patched with the source edit after commit
+                        _info.setdefault("cg_follower_stops", []).append(("user_trade", trade.id, trade.stop_loss))
                 if "targets" in event_data:
                     trade.targets = event_data["targets"]
                 if "entry" in event_data and trade.status != UserTradeStatusEnum.ACTIVATED:
@@ -560,7 +629,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
     async def update_targets_for_user_async(self, rec_id: int, user_id: str, 
@@ -794,7 +863,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"🛡️ Moved to Break-Even: {_format_price(new_sl)}", db_session)
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
     # --- Event Processors (System) ---

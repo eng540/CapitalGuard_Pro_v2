@@ -297,8 +297,10 @@ async def test_real_breakeven_move_then_rebuild_shows_cached_stop_matching_db(db
     await svc.build_triggers_index()
     assert svc.diagnostics(rec.id)["recommendation"]["cached_stop_loss"].startswith("1650")
     await life.move_sl_to_breakeven_async(rec.id, db_session)
-    stale = svc.diagnostics(rec.id)["recommendation"]  # rebuild requested but not yet applied
-    assert pending and stale["cached_stop_loss"].startswith("1650")
+    patched = svc.diagnostics(rec.id)["recommendation"]  # rebuild requested but not yet applied
+    # hard/stop-index: the committed stop is patched into the cache immediately (was: stayed 1650 until the rebuild)
+    assert pending and Decimal(patched["cached_stop_loss"]) == Decimal("1668.834")
+    assert patched["trigger_loaded_generation"] == 1
     await svc.build_triggers_index()
     fresh = svc.diagnostics(rec.id)["recommendation"]
     assert Decimal(fresh["cached_stop_loss"]) == Decimal(str(rec.stop_loss)) == Decimal("1668.834")
