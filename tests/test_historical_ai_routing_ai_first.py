@@ -488,3 +488,45 @@ def test_gate_applies_only_to_unobserved_targets():
     data = dict(OBSERVED_5050, unbound_pct_tokens=[30.0])
     d = asyncio.run(r.route_text_ai_first(_local("PARSED", data), "x", Spy(_reply())))
     assert d.outcome == r.AI_PARSED and d.conflicts == ()
+
+
+# --- B1 (reviewer): tokens are a multiset; a duplicated model value cannot reuse one source token ---
+
+def test_duplicated_model_value_cannot_reuse_a_single_source_token():
+    # Probe A: source 30/70, model [30,30] (70 silently dropped, total 60%).
+    d = _bare([30, 30])
+    assert d.outcome == r.LOCAL_KEPT and "close_percent_unbound" in d.conflicts
+
+
+def test_duplicated_70_is_caught_by_the_gate_itself():
+    # Over-100 totals are also rejected downstream by FinancialConsistency before the gate runs, so assert the
+    # gate function directly: the gate must not depend on that downstream check.
+    local = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120 70%").data
+    local_targets = [(Decimal("110"), 0.0, False), (Decimal("120"), 100.0, False)]
+    hydrated = {"targets": [{"price": Decimal("110"), "close_percent": 70.0},
+                            {"price": Decimal("120"), "close_percent": 70.0}]}
+    assert r._unbound_allocation_conflict(local, local_targets, hydrated) is True
+
+
+def test_single_token_three_targets_second_30_is_unstated():
+    # Probe F: source has one "30%", model [30,30,40]: the second 30 has no token; the remainder rule must not bless it.
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120\nTP3: 130"
+    targets = [{"price": 110, "close_percent": 30}, {"price": 120, "close_percent": 30}, {"price": 130, "close_percent": 40}]
+    d = go(text, Spy(_reply(targets=targets)))
+    assert d.outcome == r.LOCAL_KEPT and "close_percent_unbound" in d.conflicts
+
+
+def test_single_token_three_targets_only_final_remainder_is_accepted():
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120 20%\nTP3: 130"
+    ok = [{"price": 110, "close_percent": 30}, {"price": 120, "close_percent": 20}, {"price": 130, "close_percent": 50}]
+    d = go(text, Spy(_reply(targets=ok)))
+    assert d.outcome == r.AI_PARSED and d.conflicts == ()
+    bad = [{"price": 110, "close_percent": 30}, {"price": 120, "close_percent": 20}, {"price": 130, "close_percent": 40}]
+    d2 = go(text, Spy(_reply(targets=bad)))
+    assert d2.outcome == r.LOCAL_KEPT and "close_percent_unbound" in d2.conflicts
+
+
+def test_repeated_source_tokens_can_state_repeated_values():
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 50%\nTP2: 120 50%"
+    d = _bare([50, 50], text)
+    assert d.outcome == r.AI_PARSED and d.conflicts == ()

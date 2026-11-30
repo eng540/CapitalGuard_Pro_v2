@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Optional
@@ -162,18 +163,28 @@ def _unbound_allocation_conflict(local_data: dict[str, Any], local_targets: list
     if not raw:
         return False
     try:
-        tokens = {float(x) for x in raw}
+        tokens = [float(x) for x in raw]
     except (TypeError, ValueError):
         return True  # unreadable provenance is protected, never presumed safe
     if not any(price is not None and not observed for price, _, observed in local_targets):
         return False
     allocs = [float(t["close_percent"]) for t in hydrated["targets"]]
-    stated = [a for a in allocs if a in tokens]
-    unstated = [a for a in allocs if a not in tokens]
-    if not unstated:
+    # Tokens are consumed as a MULTISET: each source token can state at most one allocation, so a duplicated
+    # model value cannot reuse a single token and a dropped token cannot hide.
+    remaining = Counter(tokens)
+    unmatched: list[int] = []
+    for index, alloc in enumerate(allocs):
+        if remaining[alloc] > 0:
+            remaining[alloc] -= 1
+        else:
+            unmatched.append(index)
+    if not unmatched:
         return False
-    if len(unstated) == 1 and allocs[-1] == unstated[0] and abs(sum(stated) + unstated[0] - 100.0) < 1e-9:
-        return False
+    # At most one allocation may lack a source token, and only as the exact final-remainder of the position.
+    if len(unmatched) == 1 and unmatched[0] == len(allocs) - 1:
+        matched_sum = sum(a for i, a in enumerate(allocs) if i != unmatched[0])
+        if abs(matched_sum + allocs[unmatched[0]] - 100.0) < 1e-9:
+            return False
     return True
 
 
