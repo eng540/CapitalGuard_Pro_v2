@@ -88,6 +88,9 @@ def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
         return default
 
 
+_REBUILD_RETRY_DELAYS = (0, 1.0, 3.0)  # seconds before each rebuild attempt
+
+
 class AlertService:
     """
     AlertService v30 — Partitioned Processing.
@@ -154,6 +157,9 @@ class AlertService:
         self._trigger_loaded: Dict[Any, Any] = {}  # (item_type, id) -> (generation, via, monotonic)
         self._workers_started: int = 0
         self._workers_cleaned: int = 0
+        # Set when a post-commit index rebuild could not be scheduled (loop not running yet or already closed).
+        # The background runner honours it as its first action once the loop actually runs.
+        self._rebuild_missed: bool = False
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -334,6 +340,9 @@ class AlertService:
                         for t in triggers:
                             if t.get("item_type") == "recommendation":
                                 self.strategy_engine.initialize_state_for_recommendation(t)
+
+                # A post-commit rebuild that could not be scheduled before the loop ran is honoured as soon as it runs.
+                loop.create_task(self._rebuild_if_missed())
 
                 log.info(
                     "AlertService v30 started — "
@@ -817,10 +826,65 @@ class AlertService:
         return True
 
     def schedule_rebuild_index(self) -> bool:
-        """Thread-safe entry point for callers running outside AlertService's loop."""
-        return self._schedule_on_background_loop(
-            lambda: self.build_triggers_index(), "rebuild_triggers_index"
-        )
+        """Thread-safe entry point for callers running outside AlertService's loop.
+
+        Never raises. Returns False when nothing was scheduled; the miss is remembered so the background runner
+        rebuilds as soon as its loop runs (startup window), and is logged at error level (type-only)."""
+        try:
+            ok = self._schedule_on_background_loop(
+                lambda: self._rebuild_with_retry(), "rebuild_triggers_index"
+            )
+        except Exception as _e:
+            log.error("schedule_rebuild_index failed (%s)", type(_e).__name__)
+            ok = False
+        if not ok:
+            self._rebuild_missed = True
+            log.error("AlertService: index rebuild NOT scheduled; stop edits rely on in-place patch and the next rebuild.")
+        return ok
+
+    async def _rebuild_with_retry(self) -> bool:
+        """Rebuild the index; a failed DB read is retried (bounded) instead of leaving the old stops until the safety sync."""
+        for delay in _REBUILD_RETRY_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                if await self.build_triggers_index():
+                    return True
+            except Exception as _e:
+                log.error("Index rebuild attempt raised (%s)", type(_e).__name__)
+        log.error("AlertService: index rebuild failed after retries; old index kept until the next sync.")
+        return False
+
+    async def _rebuild_if_missed(self) -> None:
+        if self._rebuild_missed:
+            self._rebuild_missed = False
+            await self._rebuild_with_retry()
+
+    def apply_committed_stop(self, item_type: str, item_id: Any, new_stop: Any) -> bool:
+        """Synchronous, thread-safe, loop-independent patch of the cached stop for a stop edit that is ALREADY COMMITTED.
+
+        The scheduled rebuild still runs afterwards and realigns everything else; this only closes the window in which
+        a committed protective stop is missing from the in-memory index. Never raises. True if a cached trigger was patched."""
+        try:
+            if new_stop is None:
+                return False
+            stop = new_stop if isinstance(new_stop, Decimal) else Decimal(str(new_stop))
+            if not stop.is_finite() or stop <= 0:
+                return False
+            patched = False
+            with self._diag_lock:
+                for lst in self.active_triggers.values():
+                    for t in lst:
+                        if t.get("id") == item_id and t.get("item_type") == item_type:
+                            t["stop_loss"] = stop
+                            self._trigger_loaded[(item_type, item_id)] = (
+                                self._index_generation, "stop_patch", time.monotonic(),
+                            )
+                            patched = True
+            return patched
+        except Exception as _e:
+            log.error("apply_committed_stop failed (%s)", type(_e).__name__)
+            return False
 
     def schedule_add_trigger_data(self, item_data: Dict[str, Any]) -> bool:
         """Thread-safe entry point for adding a trigger from another event loop."""
@@ -828,14 +892,14 @@ class AlertService:
             lambda: self.add_trigger_data(item_data), "add_trigger_data"
         )
 
-    async def build_triggers_index(self) -> None:
+    async def build_triggers_index(self) -> bool:
         log.info("AlertService: Building triggers index from DB...")
         try:
             with session_scope() as session:
                 items = self.repo.list_all_active_triggers_data(session)
         except Exception as _e:
             log.error("Failed reading triggers from DB. (%s)", type(_e).__name__)
-            return
+            return False
 
         new_index: Dict[str, List[Dict[str, Any]]] = {}
         for d in items:
@@ -862,6 +926,7 @@ class AlertService:
             "AlertService: index built — %d symbols, %d triggers.",
             len(new_index), total,
         )
+        return True
 
     def _apply_new_index(self, new_index: Dict) -> None:
         self.active_triggers = new_index

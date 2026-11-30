@@ -139,6 +139,18 @@ class LifecycleService:
         return f"event:{event.id}" if event else fallback
 
     # --- Internal Core Methods ---
+    def _refresh_alert_index_after_commit(self, obj: Any) -> None:
+        try:
+            item_type = "recommendation" if isinstance(obj, Recommendation) else "user_trade" if isinstance(obj, UserTrade) else None
+            if item_type is not None:
+                self.alert_service.apply_committed_stop(item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None))
+        except Exception as _e:
+            logger.error("Stop patch after commit failed (%s)", type(_e).__name__)
+        try:
+            self.alert_service.schedule_rebuild_index()
+        except Exception as _e:
+            logger.error("Index rebuild scheduling failed after commit (%s)", type(_e).__name__)
+
     async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True):
         """✅ ENHANCED: Added Detached Instance Fix from v200."""
         try:
@@ -151,7 +163,9 @@ class LifecycleService:
                 _log_swallowed(logger, "lifecycle_service:148", _exc, level=logging.WARNING)
             
             if rebuild_alerts and self.alert_service:
-                self.alert_service.schedule_rebuild_index()
+                # The edit is already COMMITTED here. Index refresh is best effort and must never turn into a
+                # failure/rollback of the commit; the in-place stop patch does not depend on the background loop.
+                self._refresh_alert_index_after_commit(obj)
 
             if isinstance(obj, Recommendation):
                 entity = self.repo._to_entity(obj)
