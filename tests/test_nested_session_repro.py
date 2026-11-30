@@ -63,3 +63,27 @@ async def test_notify_helper_inside_the_publish_scope_keeps_the_outer_session_op
         if uow.SessionScoped() is not session:
             harm.append("registry session replaced")
         assert not harm, harm
+
+
+@pytest.mark.parametrize("cls", [CreationService, TradeService], ids=["creation_service", "trade_service"])
+async def test_notify_helper_missing_user_sends_nothing_without_error_and_keeps_outer_session(registry, db_engine, caplog, cls):
+    """Missing-user guard: no send, no error-level log (a removed guard would be swallowed as an error), outer scope intact."""
+    import logging
+    svc, sent = _bare(cls)
+    s0 = registry()
+    rec = _make_rec(s0, 7915)
+    registry.remove()
+    caplog.set_level(logging.DEBUG)
+    with uow.session_scope() as session:
+        rec_orm = RecommendationRepository().get(session, rec.id)
+        rec_orm.is_shadow = True
+        await svc._notify_user_trade_update(user_id=987654321, text="published")
+        assert sent == []
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        if cls is CreationService:
+            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]  # a removed guard logs a swallowed error here
+        else:
+            assert [r for r in caplog.records if r.levelno == logging.WARNING and "not found" in r.getMessage()]
+        assert not sa_inspect(rec_orm).detached
+        assert uow.SessionScoped() is session
+        assert _committed_is_shadow(db_engine, rec.id) not in (True, 1)
