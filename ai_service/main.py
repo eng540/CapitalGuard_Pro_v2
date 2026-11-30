@@ -93,7 +93,7 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
             } for t in targets
         ],
         "leverage": str(data.get("leverage")) if data.get("leverage") is not None else None,
-        "market": data.get("market", "Futures"),
+        "market": data.get("market"),  # None when the source does not state it
         "order_type": data.get("order_type", "LIMIT"),
         "notes": data.get("notes")
     }

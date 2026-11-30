@@ -472,7 +472,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "financial_check"}))
                     continue
 
-                parsed_object.setdefault("market", parsed_object.get("market", "Futures"))
+                parsed_object.setdefault("market", None)  # never assume a market the image does not state
                 parsed_object.setdefault("order_type", parsed_object.get("order_type", "LIMIT"))
                 parsed_object.setdefault("notes", parsed_object.get("notes", ""))
                 
@@ -529,7 +529,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                             parsed2["stop_loss"] = sl_v # Return Decimal
                             if not _financial_consistency_check(parsed2): continue
                             
-                            parsed2.setdefault("market", parsed2.get("market", "Futures"))
+                            parsed2.setdefault("market", None)  # never assume a market the image does not state
                             parsed2.setdefault("order_type", parsed2.get("order_type", "LIMIT"))
                             parsed2.setdefault("notes", parsed2.get("notes", ""))
                             

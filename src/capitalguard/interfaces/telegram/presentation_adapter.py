@@ -314,7 +314,7 @@ def build_card(
         "",
         f"الأصل: <code>{_text(asset)}</code>",
         f"الاتجاه: <code>{_text(side)}</code>",
-        f"السوق: <code>{_text(market)}</code>",
+        f"السوق: <code>{_text(market)}</code>" + (" (افتراضي، غير مذكور في الرسالة)" if _value(candidate, "market_source") == "ASSUMED" else ""),
         f"الدخول: <code>{_text(entry)}</code>",
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
         f"وقف الخسارة: <code>{_text(stop_loss)}</code>",

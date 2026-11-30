@@ -49,7 +49,7 @@ class ParsedDataResponse(BaseModel):
     stop_loss: str
     targets: List[TargetResponse]
     leverage: Optional[str] = None
-    market: Optional[str] = "Futures"
+    market: Optional[str] = None
     order_type: Optional[str] = "LIMIT"
     notes: Optional[str] = None
 

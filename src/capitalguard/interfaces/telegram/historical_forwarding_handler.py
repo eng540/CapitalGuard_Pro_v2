@@ -400,6 +400,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 parsed_data = _card_data_with_reading(
                     parsed_data, materialized_data, record_metadata.get("decision_reading") or {}, semantic_status
                 )
+                parsed_data = _mark_market_assumption(parsed_data, semantic_projection)
                 displayable = bool(parsed_data) and any(
                     parsed_data.get(field) not in (None, "", [])
                     for field in ("asset", "side", "entry", "stop_loss", "targets")
@@ -676,6 +677,28 @@ def _card_data_with_reading(parsed_data: dict, materialized_data: dict, reading:
         merged["market"] = market
     merged["semantic_status"] = READING_STATUS
     return merged
+
+
+MARKET_ASSUMED_DEFAULT = "FUTURES"
+
+
+def _mark_market_assumption(parsed_data: dict, semantic_projection: dict) -> dict:
+    """The card never shows a market the message did not state as if it were stated. When the market is absent, or came
+    from the intake policy default, it is shown with an 'assumed' label (market_source=ASSUMED). Same rule for first
+    cards and duplicate notices so both show the same thing."""
+    if not isinstance(parsed_data, dict) or not parsed_data:
+        return parsed_data
+    resolution = (semantic_projection or {}).get("market_resolution") or {}
+    source = str(resolution.get("source") or "").upper()
+    market = parsed_data.get("market")
+    if market and source == "EXPLICIT":
+        return parsed_data
+    if market and source != "POLICY_DEFAULT" and parsed_data.get("market_source") != "ASSUMED":
+        return parsed_data  # stated by the reading itself (the image or text carried it)
+    out = dict(parsed_data)
+    out["market"] = market or MARKET_ASSUMED_DEFAULT
+    out["market_source"] = "ASSUMED"
+    return out
 
 
 def _all_empty(data) -> bool:
