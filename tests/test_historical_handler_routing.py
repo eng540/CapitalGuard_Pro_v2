@@ -380,12 +380,21 @@ def test_card_data_uses_the_accepted_reading_when_local_and_projection_are_empty
                        "targets": [{"price": "95000", "close_percent": 20.0}]}
     import json
     json.dumps(reading)  # JSON-safe
-    shown = h._card_data_with_reading({}, {"asset": None, "entry": None, "targets": []}, reading, "")
-    assert shown["asset"] == "BTCUSDT" and shown["entry"] == "96000" and shown["stop_loss"] == "98000" and shown["semantic_status"] == "READING"
-    # negative controls: a local PARSED reading is never overridden, and no reading leaves the data alone
-    local = {"asset": "ETHUSDT", "entry": 1}
-    assert h._card_data_with_reading(local, {}, reading, "SUCCESS") is local
-    assert h._card_data_with_reading({}, {"asset": "X"}, {}, "") == {}
-    # the reading fills over a materialized projection with fewer fields
-    both = h._card_data_with_reading({}, {"asset": "BTC", "entry": "96000", "market": "FUTURES"}, {"asset": "BTCUSDT", "side": "SHORT"}, "INCOMPLETE")
-    assert both["asset"] == "BTCUSDT" and both["entry"] == "96000" and both["market"] == "FUTURES"
+    shown = h._card_data_with_reading({}, {"asset": None, "entry": None, "targets": [], "market": "FUTURES"}, reading, "")
+    assert shown["asset"] == "BTCUSDT" and shown["entry"] == "96000" and shown["stop_loss"] == "98000"
+    assert shown["market"] == "FUTURES" and shown["semantic_status"] == h.READING_STATUS
+    # sources are never mixed: a local entry or an extra local field never reaches a card that has a reading
+    local = {"asset": "BTC", "entry": "95999", "leverage": "5", "financial_outcome": {"status": "X"}}
+    both = h._card_data_with_reading(local, {"entry": "1", "market": "FUTURES"}, {"asset": "BTCUSDT", "side": "SHORT"}, "SUCCESS")
+    assert both == {"asset": "BTCUSDT", "side": "SHORT", "market": "FUTURES", "semantic_status": "READING"}
+    # no reading: the data is untouched
+    assert h._card_data_with_reading(local, {}, {}, "") is local
+    # a card state for READING is not "complete and verified": it carries the review marker through the adapter
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    card = build_single_result_card(shown, temporal_route="HISTORICAL_CANDIDATE", internal_status="PARSED", substatus=shown["semantic_status"], needs_review=True)
+    assert "تحتاج مراجعة" in card.text
+
+
+def test_the_reading_is_stored_only_for_a_staged_decision():
+    src = open(h.__file__, encoding="utf-8").read()
+    assert 'decision.stage and decision.data and getattr(receipt, "id", None)' in src

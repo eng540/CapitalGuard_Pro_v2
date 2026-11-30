@@ -432,6 +432,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     extracted_item = dict(parsed_data)
                     extracted_item["_receipt_id"] = record_metadata.get("forwarding_receipt_id")
                     extracted_item["_semantic_status"] = semantic_projection.get("status")
+                    if parsed_data.get("semantic_status") == READING_STATUS:
+                        extracted_item["_needs_review"] = True  # the card says: not matched with the source yet
                     if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
                         extracted_item["_needs_review"] = True
                     extracted_items.append(extracted_item)
@@ -656,14 +658,22 @@ def _json_safe_reading(data) -> dict:
     return {k: conv((data or {}).get(k)) for k in keep if (data or {}).get(k) not in (None, "", [])}
 
 
+READING_STATUS = "READING"  # card label state: read from the post, not verified against the market or the source
+
+
 def _card_data_with_reading(parsed_data: dict, materialized_data: dict, reading: dict, semantic_status: str) -> dict:
-    """What the result card shows. The local PARSED reading is never overridden. When there is none, the staged reading
-    that routing accepted (local or AI) fills the card, over the materialized projection, so a post the reader understood
-    is never shown as an empty card."""
-    if parsed_data or not reading:
+    """What the result card shows. The reading that routing accepted (the AI reading where the AI read the post, the
+    checked local reading otherwise) is PRIMARY and is the only source of the trade fields (asset, side, entry, stop,
+    targets, leverage): sources are never mixed. Only the non-trade market field may come from the projection. The
+    card is marked READING (needs review), never as verified."""
+    if not reading:
         return parsed_data
-    base = {k: v for k, v in (materialized_data or {}).items() if v not in (None, "", [])}
-    return {**base, **reading, "semantic_status": semantic_status or "READING"}
+    merged = dict(reading)
+    market = (materialized_data or {}).get("market")
+    if market and not merged.get("market"):
+        merged["market"] = market
+    merged["semantic_status"] = READING_STATUS
+    return merged
 
 
 def _all_empty(data) -> bool:
@@ -814,7 +824,7 @@ async def direct_historical_forward_handler(
         market_data_available=market_data_available,
         market_snapshot_time=market_snapshot_time,
     )
-    if decision is not None and decision.data and getattr(receipt, "id", None):
+    if decision is not None and decision.stage and decision.data and getattr(receipt, "id", None):
         reading = _json_safe_reading(decision.data)
         if reading:
             try:
