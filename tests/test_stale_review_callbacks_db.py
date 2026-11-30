@@ -1,0 +1,150 @@
+"""Executed isolated-DB checks for a revived (stale) creation review card, and the notes service's ownership behavior.
+
+Real handlers and the real LifecycleService methods run against the per-test SQLite session. No live data.
+A stub carries only what those methods use (repo, notify_reply, _commit_and_dispatch); the method bodies are the real ones.
+"""
+import asyncio
+import types
+import uuid
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from capitalguard.interfaces.telegram.handlers import register_all_handlers  # noqa: F401  (import order)
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.domain.entities import UserType as UserTypeEntity
+from capitalguard.infrastructure.db.models import OrderTypeEnum, Recommendation, RecommendationEvent, RecommendationStatusEnum
+from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+from capitalguard.interfaces.telegram import management_handlers as mh
+from capitalguard.interfaces.telegram.keyboards import review_final_keyboard
+from capitalguard.interfaces.telegram.schemas import TypedCallback
+
+
+def _rec(session, analyst):
+    r = Recommendation(analyst_id=analyst.id, asset="BTCUSDT", side="LONG", entry=Decimal("100"), stop_loss=Decimal("95"),
+                       targets=[{"price": "105", "close_percent": 100.0}], status=RecommendationStatusEnum.PENDING,
+                       order_type=OrderTypeEnum.LIMIT, market="Futures", is_shadow=False, notes="orig")
+    session.add(r)
+    session.flush()
+    return r
+
+
+@pytest.fixture
+def world(db_session):
+    users = UserRepository(db_session)
+    a = users.find_or_create(telegram_id=99201, first_name="A", user_type=UserTypeEntity.ANALYST, is_active=True)
+    b = users.find_or_create(telegram_id=99202, first_name="B", user_type=UserTypeEntity.ANALYST, is_active=True)
+    ra, rb = _rec(db_session, a), _rec(db_session, b)
+    return SimpleNamespace(s=db_session, a=a, b=b, ra=ra, rb=rb)
+
+
+def _snap(s):
+    rows = s.query(Recommendation.id, Recommendation.notes, Recommendation.status, Recommendation.entry, Recommendation.stop_loss,
+                   Recommendation.exit_strategy if hasattr(Recommendation, "exit_strategy") else Recommendation.id).order_by(Recommendation.id).all()
+    return [tuple(map(str, r)) for r in rows], s.query(RecommendationEvent).count()
+
+
+def _lifecycle(session):
+    stub = SimpleNamespace(repo=RecommendationRepository(), notify_reply=AsyncMock(), _commit_and_dispatch=AsyncMock())
+    for name in ("update_entry_and_notes_async", "set_exit_strategy_async", "update_sl_for_user_async", "update_targets_for_user_async"):
+        setattr(stub, name, types.MethodType(getattr(LifecycleService, name), stub))
+    return stub
+
+
+def _query(data):
+    q = MagicMock()
+    q.data = data
+    q.answer = AsyncMock()
+    q.message = SimpleNamespace(chat=SimpleNamespace(type="private"), chat_id=1, message_id=2)
+    return q
+
+
+def _ctx():
+    bot = SimpleNamespace(username="TestBot", send_message=AsyncMock(), edit_message_text=AsyncMock())
+    return SimpleNamespace(user_data={}, bot_data={}, bot=bot)
+
+
+def _review_buttons():
+    token = str(uuid.uuid4())
+    return {b.text: b.callback_data for row in review_final_keyboard(token).inline_keyboard for b in row}
+
+
+def test_real_review_tokens_never_yield_a_numeric_rec_id():
+    for _ in range(2000):
+        for cb in _review_buttons().values():
+            assert TypedCallback.parse(cb).get_int(0) is None
+
+
+@pytest.mark.parametrize("label", ["✅ Publish Now", "📢 Select Channels", "📝 Add Notes", "❌ Cancel Creation"])
+def test_each_stale_review_button_mutates_nothing(world, label):
+    cb = _review_buttons()[label]
+    before = _snap(world.s)
+    ctx = _ctx()
+    life = _lifecycle(world.s)
+    upd = SimpleNamespace(callback_query=_query(cb), effective_chat=SimpleNamespace(type="private"))
+    with patch.object(mh, "get_service", return_value=life), \
+         patch.object(mh.PortfolioController, "_refresh_panel_after_action", new_callable=AsyncMock), \
+         patch("capitalguard.application.services.creation_service.CreationService.create_and_publish_recommendation_async", new_callable=AsyncMock) as create:
+        asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))
+    world.s.flush()
+    assert _snap(world.s) == before
+    create.assert_not_called()
+
+
+def test_stale_add_notes_then_text_hits_not_found_and_changes_no_record(world):
+    ctx = _ctx()
+    life = _lifecycle(world.s)
+    upd = SimpleNamespace(callback_query=_query(_review_buttons()["📝 Add Notes"]), effective_chat=SimpleNamespace(type="private"))
+    with patch.object(mh, "get_service", return_value=life), patch.object(mh, "safe_edit_message", new_callable=AsyncMock):
+        asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))
+    states = [v for v in ctx.user_data.values() if isinstance(v, dict) and v.get("action") == "add_notes"]
+    assert states and all(st["rec_id"] is None for st in states)
+    before = _snap(world.s)
+    msg = MagicMock(); msg.text = "evil note"; msg.reply_text = AsyncMock()
+    with patch.object(mh, "get_service", return_value=life):
+        asyncio.run(mh.PortfolioController.handle_text_input(SimpleNamespace(message=msg), ctx, world.s, world.a))
+    world.s.flush()
+    assert _snap(world.s) == before
+    msg.reply_text.assert_awaited()
+    # characterization: after the failed save the input state is NOT cleared, so the next private text is read the same way
+    assert any(isinstance(v, dict) and v.get("action") == "add_notes" for v in ctx.user_data.values())
+
+
+def test_service_with_none_rec_id_raises_not_found_and_writes_nothing(world):
+    life = _lifecycle(world.s)
+    before = _snap(world.s)
+    with pytest.raises(ValueError):
+        asyncio.run(life.update_entry_and_notes_async(None, str(world.a.telegram_user_id), None, "x", world.s))
+    assert _snap(world.s) == before
+
+
+def test_service_owner_can_edit_own_notes(world):
+    life = _lifecycle(world.s)
+    asyncio.run(life.update_entry_and_notes_async(world.ra.id, str(world.a.telegram_user_id), None, "mine", world.s))
+    assert world.s.get(Recommendation, world.ra.id).notes == "mine"
+
+
+@pytest.mark.xfail(strict=True, reason="PRE-EXISTING gap, not a union regression: update_entry_and_notes_async ignores user_id and the repo has no owner filter (B14). Reachable only with a forged rec id, which a real button cannot carry. Remove this xfail when an owner guard lands.")
+def test_foreign_user_cannot_edit_another_analysts_notes(world):
+    life = _lifecycle(world.s)
+    try:
+        asyncio.run(life.update_entry_and_notes_async(world.rb.id, str(world.a.telegram_user_id), None, "hijack", world.s))
+    except Exception:
+        pass
+    assert world.s.get(Recommendation, world.rb.id).notes == "orig"
+
+
+def test_characterization_last_input_state_fallback_survives_without_awaiting_input(world):
+    """handle_text_input falls back to context.user_data['last_input_state'] when no awaiting-input state exists.
+    That key is only cleared after a successful save, so an old (own) rec id can receive the next private text.
+    Owner scope: the id comes from the user's own control panel. This documents current behavior; it is not asserted as desired."""
+    ctx = _ctx()
+    ctx.user_data["last_input_state"] = {"action": "edit_notes", "rec_id": world.ra.id, "chat_id": 1, "message_id": 2}
+    life = _lifecycle(world.s)
+    msg = MagicMock(); msg.text = "stray text"; msg.reply_text = AsyncMock()
+    with patch.object(mh, "get_service", return_value=life):
+        asyncio.run(mh.PortfolioController.handle_text_input(SimpleNamespace(message=msg), ctx, world.s, world.a))
+    assert world.s.get(Recommendation, world.ra.id).notes == "stray text"
+    assert "last_input_state" not in ctx.user_data  # cleared after the successful save
