@@ -63,3 +63,72 @@ def test_every_new_prompt_is_stamped():
         asyncio.run(mh.PortfolioController.handle_edit_selection(upd, ctx, MagicMock(), SimpleNamespace(), cb))
     for key in (AWAITING_INPUT_KEY, "last_input_state"):
         assert isinstance(ctx.user_data[key]["ts"], float), key
+
+
+# ---- bounded finite-age contract, boundaries, shared TTL, reply path ----
+import math
+import pytest
+
+
+NOW = 1_800_000_000.0
+
+
+@pytest.mark.parametrize("ts,ok", [
+    (NOW, True),                                   # age 0
+    (NOW - mh.INPUT_PROMPT_TTL_SECONDS, True),     # age == TTL (boundary still valid)
+    (NOW - mh.INPUT_PROMPT_TTL_SECONDS - 0.001, False),
+    (NOW + 0.001, False),                          # future
+    (NOW + 10_000, False),
+    (float("nan"), False), (float("inf"), False), (float("-inf"), False),
+    (True, False), (False, False),                 # bool is not a timestamp
+    ("1799999999", False), (None, False), ([], False),
+    (NOW - 1, True), (int(NOW) - 1, True),
+])
+def test_prompt_freshness_contract(ts, ok):
+    assert mh._prompt_is_fresh(ts, NOW) is ok
+
+
+def test_future_and_nonfinite_stamps_apply_nothing_through_the_handler():
+    for bad in (time.time() + 3600, float("nan"), float("inf"), True, "x"):
+        s = _state(0); s["ts"] = bad
+        ctx, life, msg = _run(s)
+        life.update_entry_and_notes_async.assert_not_awaited()
+        assert "last_input_state" not in ctx.user_data, bad
+
+
+def test_ttl_constant_equals_the_management_conversation_timeout():
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+    assert mh.INPUT_PROMPT_TTL_SECONDS == ch.MANAGEMENT_TIMEOUT == 1800
+
+
+def _reply_path(state, text="new notes"):
+    """Group 0 master reply handler (REPLY filter) first, then group-2 handle_text_input, for one update."""
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+    ctx = SimpleNamespace(user_data={AWAITING_INPUT_KEY: dict(state), "last_input_state": dict(state)}, bot=SimpleNamespace(username="b"))
+    life = MagicMock(); life.update_entry_and_notes_async = AsyncMock()
+    msg = MagicMock(); msg.text = text; msg.reply_text = AsyncMock(); msg.delete = AsyncMock()
+    upd = SimpleNamespace(message=msg, effective_user=SimpleNamespace(id=UID), callback_query=None, effective_message=msg)
+    inner = ch.master_reply_handler
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+
+    async def both():
+        await inner(upd, ctx, MagicMock(), SimpleNamespace(id=1, user_type=None))
+        with patch.object(mh, "get_service", return_value=life):
+            try:
+                await mh.PortfolioController.handle_text_input(upd, ctx, MagicMock(), SimpleNamespace(telegram_user_id=UID))
+            except Exception:
+                pass
+    asyncio.run(both())
+    return ctx, life
+
+
+def test_reply_path_fresh_prompt_applies_through_the_fallback():
+    _, life = _reply_path(_state(5))
+    life.update_entry_and_notes_async.assert_awaited_once()
+
+
+def test_reply_path_expired_or_unstamped_prompt_applies_nothing():
+    for st in (_state(mh.INPUT_PROMPT_TTL_SECONDS + 5), _state(0, ts=False)):
+        _, life = _reply_path(st)
+        life.update_entry_and_notes_async.assert_not_awaited()
