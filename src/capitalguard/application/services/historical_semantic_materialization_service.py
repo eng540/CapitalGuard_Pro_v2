@@ -227,29 +227,31 @@ class HistoricalSemanticMaterializationService:
         session.flush()
         return candidates
 
-    _QUOTE_SUFFIXES = ("TETHERUS", "USDT", "USDC", "BUSD")
+    # Quote suffixes that may be read off an asset string. TETHERUS is the chart spelling of USDT. BUSD is not kept:
+    # BUSD pairs no longer trade, so a BUSD reading is left as an ordinary (different) asset and stays a conflict.
+    _QUOTE_SUFFIXES = (("TETHERUS", "USDT"), ("USDT", "USDT"), ("USDC", "USDC"))
 
     @classmethod
     def _collapse_asset_values(cls, values: list[str]) -> str | None:
-        """Several readings of one asset agree when they have the same base and at most one distinct quote
-        (SHELL, SHELLUSDT, SHELL/USDT). Different bases or different quotes stay a conflict. Returns the single
-        value to use (the quoted form when one exists) or None."""
+        """Several readings of one asset agree when they have the same base and at most one distinct normalized quote
+        (SHELL, SHELLUSDT, SHELL/USDT, SHELLTETHERUS). Different bases (1000PEPE vs PEPE) or quotes stay a conflict.
+        Returns BASE+QUOTE with the quote normalized (TETHERUS -> USDT), or the bare base when no reading has a quote."""
         parsed = []
         for raw in values:
             text = str(raw).upper().replace("/", "").replace("-", "").replace(" ", "")
             base, quote = text, None
-            for suffix in cls._QUOTE_SUFFIXES:
+            for suffix, normalized in cls._QUOTE_SUFFIXES:
                 if text.endswith(suffix) and len(text) - len(suffix) >= 2:
-                    base, quote = text[: -len(suffix)], suffix
+                    base, quote = text[: -len(suffix)], normalized
                     break
-            parsed.append((base, quote, str(raw)))
-        if len({b for b, _, _ in parsed}) != 1:
+            parsed.append((base, quote))
+        if len({b for b, _ in parsed}) != 1:
             return None
-        quotes = {q for _, q, _ in parsed if q}
+        quotes = {q for _, q in parsed if q}
         if len(quotes) > 1:
             return None
-        quoted = [raw for _, q, raw in parsed if q]
-        return quoted[0] if quoted else parsed[0][2]
+        base = parsed[0][0]
+        return base + next(iter(quotes)) if quotes else base
 
     @staticmethod
     def _distinct_values(items: list[HistoricalFinancialCandidate]) -> list[str]:

@@ -113,10 +113,12 @@ import pytest
 
 @pytest.mark.parametrize("values,expected", [
     (["SHELL", "SHELLUSDT"], "SHELLUSDT"),
-    (["SHELL/USDT", "SHELL"], "SHELL/USDT"),
+    (["SHELL/USDT", "SHELL"], "SHELLUSDT"),
     (["BTCUSDT", "BTC"], "BTCUSDT"),
     (["ETHUSDC", "ETH"], "ETHUSDC"),
-    (["SOLTETHERUS", "SOL"], "SOLTETHERUS"),
+    (["SOLTETHERUS", "SOL"], "SOLUSDT"),
+    (["SOL/TETHERUS", "SOLUSDT"], "SOLUSDT"),
+    (["USDC", "USDCUSDT"], "USDCUSDT"),
 ])
 def test_same_base_and_one_quote_agree(values, expected):
     out = _proj(values)
@@ -129,6 +131,8 @@ def test_same_base_and_one_quote_agree(values, expected):
     ["SHELL", "SHELLX"],           # extra letters are a different asset
     ["BTCUSDT", "ETHUSDT"],
     ["SHELL", "SHELLUSDT", "SHELLUSDC"],
+    ["1000PEPE", "PEPE"],          # a multiplier prefix is a different quoted unit
+    ["BTC", "BTCBUSD"],            # BUSD is not a kept quote: BTCBUSD is a different string, stays a conflict
 ])
 def test_different_base_or_quote_stays_a_conflict(values):
     out = _proj(values)
