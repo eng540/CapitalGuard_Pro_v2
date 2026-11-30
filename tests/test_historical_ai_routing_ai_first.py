@@ -356,6 +356,43 @@ def test_parser_emits_pct_observed_marker():
     assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, False]
 
 
+# --- r5: typed zero and typed-invalid markers are observed, never silently fillable ---
+
+def test_explicit_at_zero_with_bare_second_target_is_conflict():
+    # Reviewer B2: "@ 0" was zero-flattened by the price helper and mis-marked unobserved; a bare second
+    # target (not an explicit @ 100) leaves the defect unmasked.
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 0\nTP2: 120"
+    parsed = PARSER.parse(text)
+    assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, False]
+    d = go(text, Spy(_reply()))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "close_percent" in d.conflicts
+    assert d.data["targets"][0]["close_percent"] == 0.0
+
+
+def test_explicit_at_zero_point_zero_is_observed():
+    parsed = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 0.0\nTP2: 120 @ 100")
+    assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, True]
+
+
+def test_typed_but_unparseable_marker_is_protected_never_fillable():
+    # "@ abc" cannot be read; it must not silently become a model-fillable gap (value sanitized to 0.0).
+    text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ abc\nTP2: 120 @ 100"
+    parsed = PARSER.parse(text)
+    assert [t.get("pct_observed") for t in parsed.data["targets"]] == [True, True]
+    assert parsed.data["targets"][0]["close_percent"] == 0.0
+    d = go(text, Spy(_reply()))
+    assert d.outcome == r.LOCAL_KEPT and "close_percent" in d.conflicts
+
+
+def test_percentage_marker_values_unchanged_for_valid_inputs():
+    # Live-compatibility pin: values for valid markers are identical to the pre-provenance parser.
+    parsed = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 30\nTP2: 120 @ 70")
+    assert [t["close_percent"] for t in parsed.data["targets"]] == [30.0, 70.0]
+    parsed2 = PARSER.parse("BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 @ 150\nTP2: 120 @ 100")
+    assert parsed2.data["targets"][0]["close_percent"] == 0.0  # out-of-range sanitization kept
+
+
 def test_partial_local_asset_conflict_blocks_cross_asset_merge():
     # Partial keeper local observed BTCUSDT; the model's ETHUSDT numbers must not merge into it silently.
     d = go(PARTIAL, Spy(_reply(asset="ETHUSDT")))

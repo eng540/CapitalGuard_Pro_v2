@@ -57,7 +57,7 @@ class HistoricalParserService:
         # `8K`, corrupting the canonical target value.
         target_marker = r"(?:(?:TP|TARGET)(?:[ \t]*\d+)?(?=[ \t]*[:=\-])|(?:TP|TARGET)\d+(?=[ \t]+[0-9٠-٩])|(?:TP|TARGET)[ \t]+\d+(?=[ \t]+[0-9٠-٩])|(?:TP|TARGET)(?=[ \t]+[0-9٠-٩]))"
         matches = re.findall(
-            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}(?:\s*@\s*\d+(?:\.\d+)?\s*%?)?)",
+            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}(?:\s*@\s*\S+)?)",
             text,
             re.IGNORECASE,
         )
