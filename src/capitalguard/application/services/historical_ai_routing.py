@@ -134,6 +134,85 @@ async def route_text(
     return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", merged)
 
 
+async def route_text_ai_first(
+    local: Any,
+    text: str,
+    ai_call: Optional[Callable[[str], Awaitable[dict]]],
+    consistency: FinancialConsistencyService | None = None,
+    deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS,
+) -> RoutingDecision:
+    """AI-primary routing for historical-intake TEXT (owner direction 2026-11-30: AI first for understanding,
+    deterministic engines validate, rules are the fallback). `local` is still computed first: it validates and
+    backstops the model, it never gates whether the model is consulted.
+
+    Order:
+    1. `ai_call` is None (AI not configured) -> legacy local-first `route_text` semantics, unchanged.
+    2. AI success + hydrated + financially consistent -> AI_PARSED (model data wins on overlap).
+       Asset/side disagreement with a complete local parse is a CONFLICT: the local result is staged for review
+       with failure_class AI_LOCAL_CONFLICT; the model's reading is not silently preferred and not silently dropped.
+    3. AI explicit no-signal -> a local result with any real price field is still staged for review
+       (failure_class AI_NO_SIGNAL_LOCAL_PARSED / AI_NO_SIGNAL); with nothing local, NON_SIGNAL.
+    4. AI failure (transport, deadline, unreadable/unusable/inconsistent reply) -> deterministic fallback: the
+       complete or partial local result is staged with the failure class recorded; with nothing local,
+       PROVIDER_FAILURE. A provider failure is never reported as "not a signal".
+    Provider text is never returned, logged or stored; only the failure class is.
+    """
+    if ai_call is None:
+        return await route_text(local, text, None, consistency=consistency, deadline_seconds=deadline_seconds)
+
+    d = local.data or {}
+    local_complete = local.parse_status == "PARSED"
+    has_prices = d.get("entry") is not None or d.get("stop_loss") is not None or bool(d.get("targets"))
+    local_keeper = local_complete or (local.parse_status != "UNPARSED" and has_prices)
+
+    def keep_local(failure: str) -> Optional[RoutingDecision]:
+        # Stage the deterministic local result for review; never drop it silently on the model's word.
+        if local_complete:
+            return RoutingDecision(LOCAL_PARSED, True, "PARSED", local.parser_path, local.data, failure)
+        if local_keeper:
+            return RoutingDecision(LOCAL_KEPT, True, local.parse_status, local.parser_path, local.data, failure)
+        return None
+
+    def failed(failure: str) -> RoutingDecision:
+        kept = keep_local(failure)
+        if kept is not None:
+            return kept
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", local.parser_path, local.data, failure)
+
+    try:
+        reply = await asyncio.wait_for(ai_call(text), timeout=deadline_seconds)
+    except AiProviderError as exc:
+        return failed(type(exc).__name__)
+    except asyncio.TimeoutError:
+        return failed("AI_DEADLINE")
+    if not isinstance(reply, dict):
+        return failed("BAD_REPLY")
+    if reply.get("status") != "success" or not reply.get("data"):
+        if reply.get("error_code") in AI_FAILURE_ERROR_CODES:
+            return failed("AI_" + str(reply.get("error_code")).upper())
+        kept = keep_local("AI_NO_SIGNAL_LOCAL_PARSED" if local_complete else "AI_NO_SIGNAL")
+        if kept is not None:
+            return kept
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data, "AI_NO_SIGNAL")
+    hydrated = _hydrate(reply.get("data"))
+    if hydrated is None:
+        return failed("AI_UNUSABLE_DATA")
+    report = (consistency or FinancialConsistencyService()).check(
+        side=hydrated["side"], entry=hydrated["entry"], stop_loss=hydrated["stop_loss"], targets=hydrated["targets"]
+    )
+    if not report.is_consistent:
+        return failed("AI_INCONSISTENT_DATA")
+    if local_complete:
+        la = str(d.get("asset") or "").upper()
+        ls = str(d.get("side") or "").upper()
+        if (la and la != hydrated["asset"]) or (ls and ls != hydrated["side"]):
+            return RoutingDecision(LOCAL_KEPT, True, local.parse_status, local.parser_path, local.data, "AI_LOCAL_CONFLICT")
+    merged = dict(local.data)
+    merged.update(hydrated)
+    merged["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
+    return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", merged)
+
+
 def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0) -> Callable[[str], Awaitable[dict]]:
     import httpx
 
