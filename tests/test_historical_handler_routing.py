@@ -18,15 +18,17 @@ GOOD = {"status": "success", "data": {"asset": "ETHUSDT", "side": "LONG", "entry
 
 class Env:
     def __init__(self, monkeypatch, text, ai=None, media=None, image=None):
-        self.replies, self.staged, self.discovered = [], [], []
+        self.replies, self.staged, self.discovered, self.quoted = [], [], [], []
         env = self
 
         class Msg:
             chat_id = 5
+            message_id = 11
             from_user = SimpleNamespace(id=9)
 
             async def reply_text(s, t, **k):
                 env.replies.append(t)
+                env.quoted.append(k.get("do_quote"))
                 return SimpleNamespace(message_id=1)
 
         self.update = SimpleNamespace(message=Msg(), effective_chat=SimpleNamespace(type="private"))
@@ -443,3 +445,10 @@ def test_image_without_channel_shows_the_data_not_the_envelope(monkeypatch):
     e.run()
     assert e.staged == [] and len(e.replies) == 1 and "ZKCUSDT" in e.replies[0] and "0.17" in e.replies[0]
     assert "status" not in e.replies[0] and "__" not in e.replies[0]
+
+
+def test_every_reply_of_the_direct_handler_quotes_its_source_message(monkeypatch):
+    for text in (NOISE, "ETH long entry 100 sl 90 tp 110"):
+        e = Env(monkeypatch, text, ai=None)
+        e.run()
+        assert e.replies and all(q is True for q in e.quoted), (text, e.quoted)

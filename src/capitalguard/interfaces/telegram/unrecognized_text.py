@@ -84,6 +84,27 @@ def photo_read_decision(user_id, now: float | None = None) -> str:
     return "ok"
 
 
+_HINTS: dict = {}  # user id -> recent hint timestamps
+HINTS_PER_MINUTE = 3
+
+
+def hint_decision(user_id, now: float | None = None) -> str:
+    """"ok" | "notice" | "silent" for the not-understood hint: 3 a minute per user, then one short notice per minute and
+    silence (eight rapid test messages used to get eight identical replies)."""
+    now = time.monotonic() if now is None else now
+    recent = [t for t in _HINTS.get(user_id, []) if now - t < 60]
+    if len(recent) < HINTS_PER_MINUTE:
+        recent.append(now)
+        _HINTS[user_id] = recent
+        return "ok"
+    _HINTS[user_id] = recent
+    last = _NOTICE.get(("hint", user_id), -1e9)
+    if now - last >= NOTICE_WINDOW:
+        _NOTICE[("hint", user_id)] = now
+        return "notice"
+    return "silent"
+
+
 def _is_private_photo(update: Update) -> bool:
     message = getattr(update, "message", None)
     chat = getattr(update, "effective_chat", None)
@@ -137,7 +158,11 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
             await direct_historical_forward_handler(update, context)  # same reader, same staging, no channel (unverified source)
             return
-        await update.message.reply_text(HINT_TEXT)
+        verdict = hint_decision(getattr(update.effective_user, "id", None))
+        if verdict == "ok":
+            await update.message.reply_text(HINT_TEXT, do_quote=True)
+        elif verdict == "notice":
+            await update.message.reply_text("⏳ وصلتني رسائل كثيرة غير مفهومة خلال دقيقة، لن أرد على كل واحدة. أرسل توصية واضحة أو أعد توجيهها من القناة.", do_quote=True)
     except Exception as exc:
         log.warning("unrecognized_text reply failed: error_type=%s", type(exc).__name__)
 

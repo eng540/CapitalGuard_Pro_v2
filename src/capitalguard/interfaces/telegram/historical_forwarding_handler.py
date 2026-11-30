@@ -62,6 +62,7 @@ AUTO_JOB_PREFIX = "frictionless-historical"
 AUTO_DEBOUNCE_SECONDS = 3
 PREVIEW_ACTION_PREFIX = "historical-preview"
 AUTO_PROGRESS_MESSAGE_KEY = "frictionless_auto_progress_message_id"
+AUTO_REPLY_TO_KEY = "frictionless_auto_reply_to_message_id"
 
 
 def historical_forwarding_active(context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -311,7 +312,7 @@ def _label_possible_duplicates(session, extracted_items) -> None:
             log.warning("Possible-duplicate label skipped: error_type=%s", type(exc).__name__)
 
 
-async def _send_historical_html(bot, *, chat_id: int, text: str, reply_markup=None):
+async def _send_historical_html(bot, *, chat_id: int, text: str, reply_markup=None, reply_to_message_id=None):
     """Send a card built for Telegram HTML. If Telegram rejects the markup, send plain text
     with tags removed and entities decoded, so users never see raw tags or &gt;."""
     import html as _html
@@ -320,10 +321,10 @@ async def _send_historical_html(bot, *, chat_id: int, text: str, reply_markup=No
     from telegram.error import BadRequest
 
     try:
-        return await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+        return await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, parse_mode=ParseMode.HTML, reply_to_message_id=reply_to_message_id)
     except BadRequest:
         plain = _html.unescape(_re.sub(r"<[^>]+>", "", text or ""))
-        return await bot.send_message(chat_id=chat_id, text=plain, reply_markup=reply_markup)
+        return await bot.send_message(chat_id=chat_id, text=plain, reply_markup=reply_markup, reply_to_message_id=reply_to_message_id)
 
 
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
@@ -615,7 +616,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             edited = False
         if not edited:
-            await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup)
+            await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY))
     except Exception as exc:
         log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
         error_text = "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."
@@ -631,11 +632,12 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             edited = False
         if not edited:
-            await context.bot.send_message(chat_id=chat_id, text=error_text)
+            await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY))
     finally:
         if context.user_data.get(AUTO_BATCH_KEY) == batch_id:
             context.user_data.pop(AUTO_BATCH_KEY, None)
         context.user_data.pop(AUTO_PROGRESS_MESSAGE_KEY, None)
+        context.user_data.pop(AUTO_REPLY_TO_KEY, None)
 
 
 def _json_safe_reading(data) -> dict:
@@ -688,9 +690,9 @@ async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_s
         else:
             reason = "خدمة التحليل غير متاحة"
         extra = " نص الرسالة لا يحتوي توصية، لكن لم أتمكن من قراءة الصورة." if text_not_signal else ""
-        await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.")
+        await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.", do_quote=True)
     else:
-        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.")
+        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.", do_quote=True)
 
 
 _CONTROLLED_ERRORS = (HistoricalSignalValidationError, HistoricalOwnerReviewError, HistoricalEvidenceIngestionError)
@@ -948,8 +950,9 @@ async def direct_historical_forward_handler(
     context.user_data[AUTO_BATCH_KEY] = batch.id
 
     if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):
-        progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…")
+        progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", do_quote=True)
         context.user_data[AUTO_PROGRESS_MESSAGE_KEY] = progress_message.message_id
+        context.user_data[AUTO_REPLY_TO_KEY] = message.message_id
 
     job_name = _auto_job_name(message.chat_id, batch.id)
     for job in context.job_queue.get_jobs_by_name(job_name):

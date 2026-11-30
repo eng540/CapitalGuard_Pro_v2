@@ -272,7 +272,7 @@ def test_reject_reply_names_the_real_cause():
         def __init__(self):
             self.t = None
 
-        async def reply_text(self, t):
+        async def reply_text(self, t, **k):
             self.t = t
 
     def run(*a, **k):

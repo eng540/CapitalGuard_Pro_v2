@@ -270,3 +270,20 @@ def test_photo_taken_by_another_handler_is_not_read(monkeypatch):
     if _ctl: app.user_data[5].clear()
     _run(app, upd)
     assert calls == []
+
+
+def test_rapid_not_understood_messages_get_three_hints_then_one_notice_then_silence():
+    ut._HINTS.clear(); ut._NOTICE.clear()
+    seq = [ut.hint_decision(3, now=100.0 + i) for i in range(8)]
+    assert seq == ["ok", "ok", "ok", "notice", "silent", "silent", "silent", "silent"]
+    assert ut.hint_decision(4, now=100.0) == "ok"
+    assert ut.hint_decision(3, now=100.0 + 70) == "ok"
+
+
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _clean_limiters():
+    ut._HINTS.clear(); ut._NOTICE.clear(); ut._RATE.clear(); ut._PHOTO_DAY.clear()
+    yield
