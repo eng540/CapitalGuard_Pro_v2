@@ -700,7 +700,8 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             creation_service = get_service(context, "creation_service", CreationService)
 
             if not selected_ids:
-                await query.answer("❌ لم يتم اختيار أي قنوات", show_alert=True)
+                # The empty ack above already answered this query; the message goes out once as a normal bot message.
+                await _mh.PortfolioController._deliver_outcome(update, context, "❌ لم يتم اختيار أي قنوات")
                 return AWAITING_CHANNELS
 
             draft['target_channel_ids'] = selected_ids
@@ -1085,7 +1086,8 @@ async def user_trade_close_start(update: Update, context: ContextTypes.DEFAULT_T
     position = lifecycle_service.repo.get_user_trade_by_id(db_session, trade_id) # Use repo for read
     
     if not position or position.user_id != db_user.id or position.status != UserTradeStatus.ACTIVATED:
-        await query.answer("❌ Trade not found or is not active.", show_alert=True)
+        # The empty ack above already answered this query; the message goes out once as a normal bot message.
+        await _mh.PortfolioController._deliver_outcome(update, context, "❌ Trade not found or is not active.")
         return ConversationHandler.END
 
     context.user_data[USER_TRADE_CLOSE_ID_KEY] = trade_id
