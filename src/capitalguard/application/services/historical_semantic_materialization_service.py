@@ -348,9 +348,18 @@ class HistoricalSemanticMaterializationService:
         }
         unspecified: list[str] = []
         if canonical["market"] is None:
-            # A message that does not state its market is still a complete signal: the card says "unspecified" and the
-            # replay uses the policy series, labelled as assumed. It never blocks the simulation.
-            unspecified.append("market")
+            from capitalguard.config import settings
+            if getattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", False):
+                # Switch ON: a message that states no market is still a complete signal. The card says "unspecified"
+                # and the replay uses the configured series, labelled assumed. It does not block the simulation.
+                unspecified.append("market")
+            else:
+                missing.append("market")
+                if status == "SUCCESS":
+                    status = "INCOMPLETE"
+                    for rows in evidence.values():
+                        for item in rows:
+                            item["final_semantic_status"] = status
         return {
             "materialization_version": self.MATERIALIZATION_VERSION,
             "status": status,

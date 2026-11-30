@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     # Historical connector gate: disabled until owner approval and connector acceptance.
     HISTORY_CONNECTOR_ENABLED: bool = False
     HISTORICAL_TRUST_PUBLIC_RANKING_ENABLED: bool = False
+    # A message that states no market: OFF keeps it blocked for review. ON lets the simulation run on the price series
+    # named below, always labelled "assumed" and never stored as the signal's market. Awaiting the user's choice.
+    HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED: bool = False
+    HISTORICAL_ASSUMED_MARKET: str = Field(default="FUTURES", pattern="^(FUTURES|SPOT)$")
     HISTORICAL_TRUST_MIN_SAMPLE_SIZE: int = Field(default=20, ge=1, le=100000)
     HISTORICAL_TRUST_MIN_REPLAY_COVERAGE_PERCENT: float = Field(default=95.0, ge=0.0, le=100.0)
 

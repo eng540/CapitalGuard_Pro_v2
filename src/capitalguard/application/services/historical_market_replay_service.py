@@ -769,11 +769,19 @@ class HistoricalMarketReplayService:
         ])
         return {"run": run, "events": all_events, "status": run.status, "replayed": not created, "coverage": coverage}
 
-    _assumed_market: str | None = None
+    @staticmethod
+    def _assumed_market_policy() -> str | None:
+        """Price series used when a signal has no market of its own; None when the switch is off. Read from config on
+        every call (no instance state), so every replay entry point behaves the same and threads cannot leak into each other."""
+        from capitalguard.config import settings
+        if not getattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", False):
+            return None
+        value = str(getattr(settings, "HISTORICAL_ASSUMED_MARKET", "") or "").strip().upper()
+        return value if value in {"FUTURES", "SPOT"} else None
 
     def _fetch_market(self, signal):
         """Market used only to choose the price series: the signal's own, else the policy assumption. Never stored."""
-        return signal.market or self._assumed_market
+        return signal.market or self._assumed_market_policy()
 
     def replay_g6(
         self,
@@ -788,14 +796,15 @@ class HistoricalMarketReplayService:
         provider=None,
         retry_of_fingerprint: str | None = None,
         reprocess_of_run_id: int | None = None,
-        assumed_market: str | None = None,
     ) -> dict:
         """Run G6 from an existing G5 materialization; caller owns commit/rollback."""
-        self._assumed_market = str(assumed_market).strip().upper() if assumed_market else None
-        try:
-            return self._replay_g6_checked(session, signal_id=signal_id, materialization_id=materialization_id, start=start, replay_end=replay_end, interval=interval, limit=limit, provider=provider, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
-        finally:
-            self._assumed_market = None
+        result = self._replay_g6_checked(session, signal_id=signal_id, materialization_id=materialization_id, start=start, replay_end=replay_end, interval=interval, limit=limit, provider=provider, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
+        if isinstance(result, dict):
+            signal = self._signal_levels(session, signal_id)[0]
+            assumed = None if signal.market else self._assumed_market_policy()
+            result["market_assumed"] = bool(assumed)
+            result["assumed_market"] = assumed
+        return result
 
     def _replay_g6_checked(
         self,

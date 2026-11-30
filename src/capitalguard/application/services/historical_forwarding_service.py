@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 
 
+_GATE_LOG = logging.getLogger(__name__)
+
+
 def _safe_validation_reason(exc: BaseException) -> str:
     """Static message of our own validation error only; every other exception logs nothing but its type."""
     from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
@@ -608,8 +611,6 @@ class HistoricalForwardingService:
         except (KeyError, TypeError, ValueError):
             raise HistoricalSignalValidationError("Unsupported replay interval")
 
-    POLICY_ASSUMED_MARKET = "FUTURES"  # price series used when the message states no market (intake policy default)
-
     @staticmethod
     def _auto_replay_interval(start: datetime, end: datetime) -> str:
         age_seconds = max(0, int((end - start).total_seconds()))
@@ -835,6 +836,14 @@ class HistoricalForwardingService:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_NOT_FOUND")
                     projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
                     if projection.get("status") != "SUCCESS":
+                        # Field NAMES only, never values: names the real blocker without leaking message content.
+                        _GATE_LOG.warning(
+                            "Semantic gate blocked receipt_id=%s status=%s missing=%s conflicting=%s",
+                            receipt.id,
+                            str(projection.get("status"))[:32],
+                            [str(n)[:32] for n in (projection.get("missing_fields") or [])][:10],
+                            [str(n)[:32] for n in (projection.get("conflicting_fields") or [])][:10],
+                        )
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
                     if draft.status not in {"DRAFT", "REVIEW_REQUIRED"}:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_REVIEW_REQUIRED")
@@ -921,9 +930,9 @@ class HistoricalForwardingService:
                         interval=interval,
                         limit=limit,
                         provider=provider,
-                        assumed_market=self.POLICY_ASSUMED_MARKET if not getattr(signal, "market", None) else None,
                     )
-                    item["market_assumed"] = not getattr(signal, "market", None)
+                    item["market_assumed"] = bool(replay.get("market_assumed"))
+                    item["assumed_market"] = replay.get("assumed_market")
                     events = replay.get("events") or []
                     result_status = str(replay.get("status") or "FAILED")
                     run = replay.get("run")

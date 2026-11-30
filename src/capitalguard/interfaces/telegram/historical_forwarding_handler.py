@@ -542,6 +542,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 "replay_completed_records": replay_completed,
                 "replay_failed_records": replay_failed,
                 "replay_pending_records": replay_pending,
+                "replay_market_assumed_records": sum(1 for item in progression_items if item.get("market_assumed")),
             }
             callback_factory = lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}"
             if preview.total_records == 1 and len(parsed_results) == 1:

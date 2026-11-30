@@ -390,6 +390,9 @@ def build_single_result_card(
             replay = dict(replay)
             replay["lifecycle_status"] = "ACTIVE_POSITION" if replay_status == "ACTIVE" else "PENDING_ORDER"
         lines.extend(format_financial_replay_result(replay))
+        if replay.get("market_assumed"):
+            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
+            lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
     elif replay:
         replay_message = {
             "ALREADY_REGISTERED": "هذه الرسالة مسجلة مسبقًا؛ لم تُنشأ توصية جديدة.",
@@ -477,6 +480,7 @@ def build_batch_summary(
     replay_completed = _value(summary, "replay_completed_records", None)
     replay_failed = _value(summary, "replay_failed_records", None)
     replay_pending = _value(summary, "replay_pending_records", None)
+    replay_assumed = _value(summary, "replay_market_assumed_records", None)
 
     if replay_status or any(value is not None for value in (replay_completed, replay_failed, replay_pending)):
         lines.append("")
@@ -487,6 +491,8 @@ def build_batch_summary(
             lines.append(f"تعذر إكمالها: {_text(replay_failed)}")
         if replay_pending is not None:
             lines.append(f"تنتظر نتيجة: {_text(replay_pending)}")
+        if replay_assumed:
+            lines.append(f"سوق افتراضي (غير مذكور في الرسالة): {_text(replay_assumed)}")
         if replay_status == "COMPLETED_UNVERIFIABLE":
             lines.append("⚠️ اكتملت المحاكاة وتم حسم الإغلاق المالي، مع تعذر التحقق الكامل من ترتيب الصفقات اللحظية داخل بعض الشموع.")
         elif replay_status == "COMPLETED":

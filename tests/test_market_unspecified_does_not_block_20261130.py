@@ -1,14 +1,38 @@
 """A message that states no market is still a complete signal: the replay runs on the policy series, labelled assumed."""
+from datetime import timedelta
 from types import SimpleNamespace
-import pathlib
+import pathlib, threading
+
+import pytest
+from sqlalchemy import select
 
 from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService as R
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
+from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
+from capitalguard.config import settings
+from capitalguard.infrastructure.db.models import HistoricalSignal
 from tests.test_historical_semantic_materialization_service import _revision
+from tests.test_historical_forwarding_auto_progression import FakeProvider, SOURCE_TIME, _auto_batch, _candles
 
 
-def test_text_without_a_market_word_is_success_and_says_unspecified(db_session):
+@pytest.fixture
+def switch(monkeypatch):
+    def set_(on, market="FUTURES"):
+        monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", on)
+        monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET", market)
+    set_(False)
+    return set_
+
+
+def test_switch_off_a_missing_market_still_blocks_and_nothing_is_assumed(db_session, switch):
     revision = _revision(db_session, "#BTCUSDT LONG Entry 77K SL 76K TP 78K", "m")
+    result = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
+    assert result["status"] == "INCOMPLETE" and "market" in result["missing_fields"] and result["unspecified_fields"] == []
+
+
+def test_switch_on_text_without_a_market_word_is_success_and_says_unspecified(db_session, switch):
+    switch(True)
+    revision = _revision(db_session, "#BTCUSDT LONG Entry 77K SL 76K TP 78K", "m2")
     result = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
     assert result["status"] == "SUCCESS"
     assert result["canonical"]["market"] is None            # never invented
@@ -16,32 +40,106 @@ def test_text_without_a_market_word_is_success_and_says_unspecified(db_session):
     assert result["market_resolution"]["source"] is None
 
 
-def test_other_missing_fields_still_block(db_session):
+def test_other_missing_fields_still_block_with_the_switch_on(db_session, switch):
+    switch(True)
     revision = _revision(db_session, "#BTCUSDT LONG TP 78K", "n")
     result = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
     assert result["status"] == "INCOMPLETE"
 
 
-def test_assumed_market_only_chooses_the_price_series_and_is_reset(monkeypatch):
+class RecordingProvider(FakeProvider):
+    def fetch(self, **kwargs):
+        self.markets = getattr(self, "markets", []) + [kwargs.get("market")]
+        return super().fetch(**kwargs)
+
+
+def _run_batch(db_session, text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110"):
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text=text)
+    provider = RecordingProvider(_candles())
+    result = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=provider)
+    return result, provider
+
+
+def test_stored_draft_without_a_market_replays_end_to_end_on_the_configured_series(db_session, switch):
+    switch(True, "FUTURES")
+    result, provider = _run_batch(db_session)
+    item = result["items"][0]
+    assert result["progressed"] == 1 and result["review_required"] == 0
+    assert provider.calls >= 1 and set(provider.markets) == {"FUTURES"}
+    assert item["market_assumed"] is True and item["assumed_market"] == "FUTURES"
+    signal = db_session.execute(select(HistoricalSignal)).scalars().one()
+    assert signal.market is None                              # the assumption is never stored
+
+
+def test_the_configured_series_can_be_spot(db_session, switch):
+    switch(True, "SPOT")
+    result, provider = _run_batch(db_session)
+    assert set(provider.markets) == {"SPOT"} and result["items"][0]["assumed_market"] == "SPOT"
+
+
+def test_switch_off_the_same_draft_is_blocked_before_any_fetch(db_session, switch):
+    result, provider = _run_batch(db_session)
+    assert result["progressed"] == 0 and result["review_required"] == 1 and provider.calls == 0
+    assert db_session.execute(select(HistoricalSignal)).scalars().all() == []
+
+
+def test_a_stated_market_is_never_overridden_or_labelled(db_session, switch):
+    switch(True, "SPOT")
+    result, provider = _run_batch(db_session, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    signal = db_session.execute(select(HistoricalSignal)).scalars().one()
+    assert signal.market == "FUTURES"                         # a market the message stated reaches the signal
+    assert set(provider.markets) == {"FUTURES"} and result["items"][0]["market_assumed"] is False
+
+
+def test_the_policy_is_read_per_call_with_no_instance_state_and_threads_do_not_leak(switch):
+    switch(True, "FUTURES")
     svc = R()
-    seen = {}
+    before = dict(vars(svc))
+    out = {}
 
-    def impl(self, session, **kw):
-        seen["fetch"] = self._fetch_market(SimpleNamespace(market=None))
-        seen["own"] = self._fetch_market(SimpleNamespace(market="SPOT"))
-        return {"status": "COMPLETED"}
+    def worker(name, market):
+        for _ in range(200):
+            got = svc._fetch_market(SimpleNamespace(market=market))
+            assert got == (market or "FUTURES")
+        out[name] = True
 
-    monkeypatch.setattr(R, "_replay_g6_checked", impl)
-    svc.replay_g6(None, signal_id=1, materialization_id=1, start=None, replay_end=None, assumed_market="futures")
-    assert seen == {"fetch": "FUTURES", "own": "SPOT"}       # the signal's own market always wins
-    assert svc._fetch_market(SimpleNamespace(market=None)) is None   # reset: no leak into the next replay
-    svc.replay_g6(None, signal_id=1, materialization_id=1, start=None, replay_end=None)
-    assert seen["fetch"] is None
+    threads = [threading.Thread(target=worker, args=(n, m)) for n, m in (("a", None), ("b", "SPOT"), ("c", None), ("d", "FUTURES"))]
+    [t.start() for t in threads]; [t.join() for t in threads]
+    assert out == {"a": True, "b": True, "c": True, "d": True} and vars(svc) == before
 
 
-def test_every_provider_fetch_uses_the_fetch_market():
+def test_every_replay_entry_point_goes_through_the_same_policy():
     src = pathlib.Path("src/capitalguard/application/services/historical_market_replay_service.py").read_text()
-    assert src.count("self._fetch_market(signal)") >= 7
-    fwd = pathlib.Path("src/capitalguard/application/services/historical_forwarding_service.py").read_text()
-    assert "assumed_market=self.POLICY_ASSUMED_MARKET if not getattr(signal, \"market\", None) else None" in fwd
-    assert 'item["market_assumed"]' in fwd
+    assert src.count("self._fetch_market(signal)") >= 7 and "assumed_market:" not in src.split("def replay_g6")[1].split(")")[0]
+    assert 'result["market_assumed"]' in src
+
+
+def test_card_labels_a_completed_replay_whose_market_was_assumed():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    base = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}]}
+    done = {"replay_status": "COMPLETED", "lifecycle_status": "CLOSED_TARGETS", "assumed_market": "FUTURES"}
+    on = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**done, "market_assumed": True}).text
+    off = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**done, "market_assumed": False}).text
+    assert "افتراضي، السوق غير مذكور" in on and "افتراضي، السوق غير مذكور" not in off
+    assert "المحاكاة استخدمت سلسلة أسعار العقود الآجلة (افتراضي، السوق غير مذكور)" in on
+    spot = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**done, "market_assumed": True, "assumed_market": "SPOT"}).text
+    assert "سلسلة أسعار السوق الفوري" in spot
+
+
+def test_batch_summary_counts_assumed_market_results():
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    base = {"total_records": 2, "replay_status": "COMPLETED", "replay_completed_records": 2, "replay_failed_records": 0, "replay_pending_records": 0}
+    assert "سوق افتراضي (غير مذكور في الرسالة): 2" in build_batch_summary({**base, "replay_market_assumed_records": 2}).text
+    assert "سوق افتراضي" not in build_batch_summary({**base, "replay_market_assumed_records": 0}).text
+
+
+def test_switch_off_the_replay_never_assumes_a_series(switch):
+    svc = R()
+    assert svc._fetch_market(SimpleNamespace(market=None)) is None
+    assert svc._fetch_market(SimpleNamespace(market="SPOT")) == "SPOT"
+
+
+def test_handler_feeds_the_assumed_count_into_the_batch_summary():
+    src = pathlib.Path("src/capitalguard/interfaces/telegram/historical_forwarding_handler.py").read_text()
+    assert '"replay_market_assumed_records": sum(1 for item in progression_items if item.get("market_assumed"))' in src

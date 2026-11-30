@@ -111,6 +111,14 @@ class HistoricalSignalMaterializationService:
                 })
             else:
                 target_values.append({"price": value, "close_percent": 0, "index": index})
+        stated_market = str(values["MARKET"]) if "MARKET" in values else None
+        if stated_market is None:
+            # The market the message itself stated (EXPLICIT) lives only in the semantic projection, not in a candidate.
+            projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
+            resolution = projection.get("market_resolution") or {}
+            canonical_market = (projection.get("canonical") or {}).get("market")
+            if canonical_market and str(resolution.get("source") or "").upper() == "EXPLICIT":
+                stated_market = str(canonical_market).strip().upper()
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",
             evidence_id=revision.evidence_id,
@@ -119,7 +127,7 @@ class HistoricalSignalMaterializationService:
             entry=Decimal(str(values["ENTRY"])) if "ENTRY" in values else None,
             stop_loss=Decimal(str(values["STOP_LOSS"])) if "STOP_LOSS" in values else None,
             targets=target_values,
-            market=str(values["MARKET"]) if "MARKET" in values else None,
+            market=stated_market,
             decision_timestamp=source_timestamp,
             status="MATERIALIZED",
             trust_tier="UNVERIFIED",
