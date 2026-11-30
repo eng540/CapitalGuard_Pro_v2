@@ -103,3 +103,40 @@ async def test_events_cmd_passes_the_handlers_db_session_to_audit(monkeypatch, a
     user = types.SimpleNamespace(user_type=c.UserType.ANALYST if analyst else c.UserType.TRADER, telegram_user_id=1, id=1)
     await __import__("inspect").unwrap(c.events_cmd)(types.SimpleNamespace(message=_Msg()), types.SimpleNamespace(args=["5"]), db_session=marker, db_user=user)
     assert seen == {"m": method, "session": marker}
+
+
+# ---- ownership (negative) tests: the caller-session path must keep both owner checks ----
+async def test_rec_events_denied_for_a_non_owner_and_never_leak_events(registry):
+    s = registry()
+    rec = _make_rec(s, 7921)
+    s.add(RecommendationEvent(recommendation_id=rec.id, event_type="CREATED_PENDING", event_data={"k": "v"}))
+    s.commit()
+    UserRepository(s).find_or_create(telegram_id=7922, first_name="Other")
+    s.commit()
+    svc = AuditService(RecommendationRepository(), UserRepository)
+    assert [e["type"] for e in svc.get_recommendation_events_for_user(rec.id, "7921", session=s)] == ["CREATED_PENDING"]
+    with pytest.raises(ValueError) as ei:
+        svc.get_recommendation_events_for_user(rec.id, "7922", session=s)
+    assert str(ei.value) == "Access denied. You do not own this recommendation."
+    assert uow.SessionScoped() is s
+
+
+async def test_trade_events_only_for_the_trade_owner(registry):
+    from decimal import Decimal
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent
+    from capitalguard.domain.entities import UserTradeStatus
+    s = registry()
+    owner = UserRepository(s).find_or_create(telegram_id=7931, first_name="Owner")
+    other = UserRepository(s).find_or_create(telegram_id=7932, first_name="Other")
+    t = UserTrade(user_id=owner.id, asset="BTCUSDT", side="LONG", entry=Decimal("100"), stop_loss=Decimal("90"),
+                  targets=[{"price": "200", "close_percent": 100}], status=UserTradeStatus.ACTIVATED)
+    s.add(t)
+    s.commit()
+    s.add(UserTradeEvent(user_trade_id=t.id, event_type="ACTIVATED", event_data={"k": "v"}))
+    s.commit()
+    svc = AuditService(RecommendationRepository(), UserRepository)
+    assert [e["type"] for e in svc.get_user_trade_events_for_user(t.id, "7931", session=s)] == ["ACTIVATED"]
+    with pytest.raises(ValueError) as ei:
+        svc.get_user_trade_events_for_user(t.id, "7932", session=s)
+    assert str(ei.value) == f"UserTrade #{t.id} not found."
+    assert uow.SessionScoped() is s
