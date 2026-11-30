@@ -543,3 +543,15 @@ def _finalize_card_needs_review(monkeypatch, receipt_md):
 def test_finalize_passes_receipt_review_flag_to_card(monkeypatch):
     assert _finalize_card_needs_review(monkeypatch, {"needs_review": True}) == {"needs_review": True}
     assert _finalize_card_needs_review(monkeypatch, {}) == {"needs_review": False}
+
+
+def test_card_says_close_split_not_stated_only_when_parser_defaulted():
+    from capitalguard.interfaces.telegram import presentation_adapter as pa
+    def card(tp):
+        return pa.build_single_result_card({"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": tp}).text
+    default = [{"price": "110", "close_percent": 0.0, "pct_observed": False}, {"price": "120", "close_percent": 100.0, "pct_observed": False}]
+    stated = [{"price": "110", "close_percent": 50.0, "pct_observed": True}, {"price": "120", "close_percent": 50.0, "pct_observed": True}]
+    assert "غير مؤكدة" in card(default)
+    assert "غير مؤكدة" not in card(stated)
+    assert "غير مؤكدة" not in card([{"price": "110", "pct_observed": False}])  # a single target has no split
+    assert "غير مؤكدة" not in card([{"price": "110"}, {"price": "120"}])  # unknown flag is not claimed

@@ -218,6 +218,14 @@ def _format_targets(targets: Any) -> str:
     return "\n".join(rendered) or "—"
 
 
+def _split_not_stated(targets: Any) -> bool:
+    """True when several targets carry no close split stated in the message (the parser marks it pct_observed False)."""
+    if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence):
+        return False
+    rows = [t for t in targets if isinstance(t, Mapping)]
+    return len(rows) > 1 and any(t.get("pct_observed") is False for t in rows)
+
+
 def _has_complete_extraction(candidate: Any) -> bool:
     """Keep extraction visibility independent from deferred semantic/replay work."""
     asset = _value(candidate, "asset", _value(candidate, "symbol"))
@@ -311,6 +319,8 @@ def build_card(
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
         f"وقف الخسارة: <code>{_text(stop_loss)}</code>",
     ]
+    if _split_not_stated(targets):
+        lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
     leverage = _value(candidate, "leverage")
     if leverage:
         lines.append(f"الرافعة: <code>{_text(leverage)}</code>")
