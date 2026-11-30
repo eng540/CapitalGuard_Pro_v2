@@ -112,3 +112,17 @@ def test_failed_run_refresh_is_extended_to_now(db_session):
     prov, short_end = _first_run(db_session, "FAILED")
     assert prov.ends and prov.ends[-1] > short_end
     assert prov.ends[-1] >= datetime.now(timezone.utc) - timedelta(minutes=5)
+
+
+def test_never_activated_partial_run_is_still_refreshed_to_now(db_session):
+    """Consumer check for DATA_TRUNCATED_NOT_ACTIVATED: the refresh keys on status REPLAY_PARTIAL, not on the termination text."""
+    sig, br, start, _ = _setup(db_session)
+    short_end = datetime(2026, 11, 30, 10, 0, 35, tzinfo=timezone.utc)
+    prov, svc = _EndRecorder(empty_calls=0), HistoricalMarketReplayService()
+    first = svc.replay_g6(db_session, signal_id=sig.id, materialization_id=br.id, start=start, replay_end=short_end, interval="5m", provider=prov)
+    run = first["run"]
+    run.status, run.termination_reason, run.exit_timestamp = "REPLAY_PARTIAL", "DATA_TRUNCATED_NOT_ACTIVATED", None
+    db_session.flush()
+    prov.ends.clear()
+    svc.retry_g6(db_session, receipt_id=_receipt_id(db_session, sig), provider=prov)
+    assert prov.ends and prov.ends[-1] > short_end and prov.ends[-1] >= datetime.now(timezone.utc) - timedelta(minutes=5)

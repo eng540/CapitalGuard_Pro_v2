@@ -195,6 +195,8 @@ def test_g6_never_activated_partial_window_is_not_reported_as_open(monkeypatch):
     result, run, coverage, _events = _g6_replay_harness(monkeypatch, event_types=[])
     assert run.status == "REPLAY_PARTIAL"
     assert run.termination_reason == "DATA_TRUNCATED_NOT_ACTIVATED"
+    assert run.exit_timestamp is None                       # never entered: no exit time
+    assert run.result_json["coverage"]["actual_end"] is not None or coverage.actual_end is None
     from capitalguard.interfaces.telegram.presentation_adapter import _partial_reason_line
     line = _partial_reason_line({"termination_reason": run.termination_reason})
     assert "مفتوحة" not in line and "لم يُلمس سعر الدخول" in line
