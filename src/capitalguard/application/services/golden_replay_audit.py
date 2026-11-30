@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -27,6 +27,9 @@ class Engine:
     final: str          # STOP | NONE | NO_ENTRY
     tps_hit: int
     ambiguous: bool     # a single candle touched the stop and a target (or the entry candle touched either): order unknown
+    entry_offset_min: int | None = field(default=None, compare=False)   # minutes from the first candle to the entry touch
+    stop_offset_min: int | None = field(default=None, compare=False)    # minutes from the first candle to the engine's stop candle
+    entry_gap_pct: Decimal | None = field(default=None, compare=False)  # NO_ENTRY only: closest approach of the candle range to the entry, in percent of entry
 
 
 def load_cards(path: str | Path | None = None, raw_json: str | None = None) -> list[dict]:
@@ -66,10 +69,21 @@ def engine_outcome(card: dict, candles) -> Engine:
     hit: set[int] = set()
     ambiguous = False
     entered = False
-    for candle in sorted(candles, key=lambda c: c.open_time):
+    ordered = sorted(candles, key=lambda c: c.open_time)
+    t0 = ordered[0].open_time if ordered else None
+
+    def minutes(candle) -> int:
+        return int((candle.open_time - t0).total_seconds() // 60)
+
+    entry_offset = None
+    closest: Decimal | None = None
+    for candle in ordered:
         if not entered:
+            gap = Decimal(0) if candle.low <= entry <= candle.high else min(abs(candle.low - entry), abs(candle.high - entry))
+            closest = gap if closest is None else min(closest, gap)
             if candle.low <= entry <= candle.high:
                 entered = True
+                entry_offset = minutes(candle)
                 # Order inside the entry candle is unknowable: a touch of the stop or a target there is ambiguous.
                 if _R._candle_stop_hit(side, candle, stop) or any(_R._candle_target_hit(side, candle, v) for v in tps):
                     ambiguous = True
@@ -79,11 +93,12 @@ def engine_outcome(card: dict, candles) -> Engine:
         if stopped and touched - hit:
             ambiguous = True
         if stopped:
-            return Engine("STOP", len(hit), ambiguous)
+            return Engine("STOP", len(hit), ambiguous, entry_offset, minutes(candle))
         hit |= touched
     if not entered:
-        return Engine("NO_ENTRY", 0, False)
-    return Engine("NONE", len(hit), ambiguous)
+        gap_pct = (closest / entry * 100).quantize(Decimal("0.1")) if closest is not None and entry else None
+        return Engine("NO_ENTRY", 0, False, None, None, gap_pct)
+    return Engine("NONE", len(hit), ambiguous, entry_offset)
 
 
 def compare(stated: Stated, engine: Engine) -> str:
@@ -100,6 +115,25 @@ def compare(stated: Stated, engine: Engine) -> str:
     return "MISMATCH"
 
 
+def reason_code(stated: Stated, engine: Engine, verdict: str) -> str | None:
+    """Why a card is not a MATCH, in one code. Counts only; no card values."""
+    if verdict in ("MATCH", "NOT_COMPARABLE", "NO_DATA", "FETCH_FAILED"):
+        return None
+    if verdict == "AMBIGUOUS":
+        return "AMBIGUOUS_SAME_CANDLE"
+    if verdict == "MATCH_ENGINE_ONLY_MORE_TPS":
+        return "ENGINE_MORE_TPS"
+    if engine.final == "NO_ENTRY":
+        return "NO_ENTRY"
+    if stated.final == "STOP" and engine.final == "NONE":
+        return "STOP_VS_NONE"          # the card says stopped; the candles never touched the stop (close-based stop? moved stop?)
+    if stated.final == "OTHER" and engine.final == "STOP":
+        return "NONE_VS_STOP"          # the card shows a non-stop exit; the candles wicked the stop first
+    if stated.tps_hit != engine.tps_hit:
+        return "TP_COUNT"
+    return "OTHER"
+
+
 def run_audit(cards: list[dict], provider, *, market: str = "FUTURES") -> dict:
     rows, counts = [], {}
     for card in cards:
@@ -112,7 +146,18 @@ def run_audit(cards: list[dict], provider, *, market: str = "FUTURES") -> dict:
                 start, end = win
                 candles, _endpoint = provider.fetch(asset=card.get("asset", "BTCUSDT"), market=market,
                                                     interval=interval_for(start, end), start=start, end=end, limit=1500)
-                row["verdict"] = compare(stated, engine_outcome(card, candles)) if candles else "NO_DATA"
+                if candles:
+                    engine = engine_outcome(card, candles)
+                    row["verdict"] = compare(stated, engine)
+                    row["reason"] = reason_code(stated, engine, row["verdict"])
+                    row["window_min"] = int((end - start).total_seconds() // 60)
+                    row["interval"] = interval_for(start, end)
+                    row["first_candle_offset_min"] = max(0, int((min(c.open_time for c in candles) - start).total_seconds() // 60))
+                    row["stated_tps"], row["engine_tps"] = stated.tps_hit, engine.tps_hit
+                    row["entry_offset_min"], row["stop_offset_min"] = engine.entry_offset_min, engine.stop_offset_min
+                    row["entry_gap_pct"] = str(engine.entry_gap_pct) if engine.entry_gap_pct is not None else None
+                else:
+                    row["verdict"] = "NO_DATA"
             except Exception as exc:  # noqa: BLE001 - one bad card must not stop the audit; the reason class is kept
                 logger.warning("golden audit fetch failed: post_id=%s error_type=%s", card["post_id"], type(exc).__name__)
                 row["verdict"] = "FETCH_FAILED"
@@ -125,7 +170,22 @@ def format_summary(result: dict) -> str:
     lines = [f"Golden replay audit (read-only): {result['total']} cards",
              "A MISMATCH is a finding to look at on the card, not proof: the start time is estimated from the card duration."]
     lines += [f"{k}: {v}" for k, v in sorted(result["counts"].items())]
-    bad = [str(r["post_id"]) for r in result["rows"] if r["verdict"] in {"MISMATCH", "NO_DATA", "FETCH_FAILED"}]
-    if bad:
-        lines.append("Check: " + ", ".join(bad[:30]))
+    reasons: dict[str, int] = {}
+    for r in result["rows"]:
+        if r.get("reason"):
+            reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
+    if reasons:
+        lines.append("Reasons: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
+    bad = [r for r in result["rows"] if r["verdict"] in {"MISMATCH", "NO_DATA", "FETCH_FAILED"}]
+    for r in bad[:30]:
+        parts = [str(r["post_id"]), r["verdict"]]
+        if r.get("reason"):
+            parts.append(r["reason"])
+        if r.get("window_min") is not None:
+            parts.append(f"win={r['window_min']}m iv={r['interval']} t0+{r['first_candle_offset_min']}m tp={r['stated_tps']}/{r['engine_tps']}")
+        if r.get("entry_gap_pct") is not None:
+            parts.append(f"gap={r['entry_gap_pct']}%")
+        if r.get("stop_offset_min") is not None:
+            parts.append(f"stop@+{r['stop_offset_min']}m")
+        lines.append(" ".join(parts))
     return "\n".join(lines)

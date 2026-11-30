@@ -188,3 +188,47 @@ def test_command_without_configured_data_says_so_and_fetches_nothing(monkeypatch
     upd, m = _update(111)
     asyncio.run(admin_commands.golden_replay_audit_cmd(upd, None))
     assert m.sent == ["no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)"]
+
+
+# ---- reason codes and diagnostics (counts and minutes only, no card values) ----------------------------------
+
+def _row(card, candles):
+    return A.run_audit([card], P(candles))["rows"][0]
+
+
+def test_reason_no_entry_with_gap_and_window_numbers():
+    r = _row(LONG, [candle(0, 98, 95), candle(1, 97, 94)])
+    assert r["verdict"] == "MISMATCH" and r["reason"] == "NO_ENTRY"
+    assert r["entry_gap_pct"] == "2.0" and r["window_min"] == 45 and r["interval"] == "1m" and r["first_candle_offset_min"] == 0
+
+
+def test_reason_stop_vs_none():
+    r = _row(LONG, [candle(0, 105, 99), candle(1, 105, 95)])
+    assert r["reason"] == "STOP_VS_NONE" and r["stop_offset_min"] is None
+
+
+def test_reason_none_vs_stop_with_stop_offset():
+    card = {**LONG, "exit": "115", "tp_hit_flags": [True, False]}
+    r = _row(card, [candle(0, 105, 99), candle(1, 105, 89)])
+    assert r["reason"] == "NONE_VS_STOP" and r["stop_offset_min"] == 1 and r["stated_tps"] == 1 and r["engine_tps"] == 0
+
+
+def test_reason_tp_count():
+    card = {**LONG, "tp_hit_flags": [True, True]}
+    r = _row(card, [candle(0, 105, 99), candle(1, 111, 100), candle(2, 105, 89)])
+    assert r["reason"] == "TP_COUNT" and (r["stated_tps"], r["engine_tps"]) == (2, 1)
+
+
+def test_match_and_ambiguous_codes():
+    assert _row(LONG, [candle(0, 105, 99), candle(1, 111, 100), candle(2, 105, 89)])["reason"] is None
+    assert _row(LONG, [candle(0, 105, 99), candle(1, 111, 89)])["reason"] == "AMBIGUOUS_SAME_CANDLE"
+
+
+def test_summary_groups_reasons_and_prints_no_card_values():
+    cards = [LONG, {**LONG, "post_id": 7}]
+    res = A.run_audit(cards, P([candle(0, 98, 95)]))
+    text = A.format_summary(res)
+    assert "Reasons: NO_ENTRY=2" in text and "1 NO_ENTRY" not in text.replace("NO_ENTRY=2", "")
+    assert "win=45m iv=1m t0+0m tp=1/0 gap=2.0%" in text
+    for secret in ("100", "110", "120", "13:30"):
+        assert secret not in text.replace("win=45m", "").replace("2026", "")
