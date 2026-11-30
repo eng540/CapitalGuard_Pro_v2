@@ -368,3 +368,12 @@ def test_two_different_albums_or_single_photos_each_keep_their_own_note(db_sessi
     for p in (a, b, c, d):
         asyncio.run(hr.defer_provider_failure(p, db_session, BUSY_CLS))
     assert all(p.message.sent == [hr.PROCESSING_NOTE] for p in (a, b, c, d))
+
+
+def test_a_failed_album_lookup_never_stops_the_job_from_being_queued(db_session, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("db hiccup")
+    monkeypatch.setattr(q, "album_has_other_job", boom)
+    p = _album_update(51, "ALB9")
+    assert asyncio.run(hr.defer_provider_failure(p, db_session, BUSY_CLS)) is True
+    assert q.get_by_update_id(db_session, 51).status == q.QUEUED and p.message.sent == [hr.PROCESSING_NOTE]

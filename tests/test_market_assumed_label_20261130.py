@@ -20,10 +20,26 @@ def test_stated_market_has_no_label():
     assert "market_source" not in d and LABEL not in _card(d)
 
 
-def test_duplicate_card_without_a_projection_gets_the_same_assumed_market_as_the_first_card():
-    first = _mark_market_assumption({**BASE, "market": "FUTURES"}, {"market_resolution": {"source": "POLICY_DEFAULT"}})
-    dup = _mark_market_assumption(dict(BASE), {})
-    assert dup["market"] == first["market"] == "FUTURES" and LABEL in _card(dup) and LABEL in _card(first)
+def test_duplicate_card_takes_the_market_from_the_same_policy_source_as_the_first_card():
+    for policy in ("FUTURES", "SPOT"):
+        proj = {"market_resolution": {"value": policy, "source": "POLICY_DEFAULT"}}
+        first = _mark_market_assumption({**BASE, "market": policy}, proj)
+        dup = _mark_market_assumption({**BASE, "market": policy}, proj)
+        assert dup["market"] == first["market"] == policy and LABEL in _card(dup) and LABEL in _card(first)
+
+
+def test_no_stated_market_and_no_policy_shows_unspecified_never_a_made_up_market():
+    d = _mark_market_assumption(dict(BASE), {})
+    assert not d.get("market") and "market_source" not in d
+    text = _card(d)
+    assert "غير محدد" in text and "FUTURES" not in text and LABEL not in text
+
+
+def test_the_vision_prompt_never_asks_for_a_market():
+    import pathlib
+    src = pathlib.Path("ai_service/services/image_parser.py").read_text()
+    prompt = src.split("1b. Entry range")[0].lower()
+    assert "market" not in prompt
 
 
 def test_reading_that_carries_its_own_market_is_left_alone():

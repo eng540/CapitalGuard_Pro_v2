@@ -37,3 +37,19 @@ def test_ai_service_drops_a_bad_entry_high_and_the_prompt_asks_for_the_range():
     src = pathlib.Path("ai_service/services/image_parser.py").read_text()
     assert "entry_high" in src and "Entry range" in src
     assert '"entry_high": str(data.get("entry_high"))' in pathlib.Path("ai_service/main.py").read_text()
+
+
+def test_range_high_sanity_wild_value_and_wrong_side_of_the_stop_are_dropped():
+    f = S._entry_range_high
+    assert f("22", "0.022", "LONG", "0.0215") is None          # 1000x
+    assert f("0.0230", "0.022", "LONG", "0.0215") == "0.0230"
+    assert f("0.0230", "0.022", "LONG", "0.0250") is None       # LONG: high must be above the stop
+    assert f("0.0210", "0.022", "SHORT", "0.0230") == "0.0210"
+    assert f("0.0240", "0.022", "SHORT", "0.0230") is None      # SHORT: high must be below the stop
+    assert f("0.0100", "0.022", "LONG", "0.0005") is None       # below 0.5x
+    assert f("0.0220000", "0.022") is None                      # equal as Decimal, not as text
+
+
+def test_ai_service_applies_the_same_sanity_to_entry_high():
+    src = pathlib.Path("ai_service/services/image_parser.py").read_text()
+    assert "entry_val / 2 <= _eh <= entry_val * 2" in src and "_eh <= sl_val" in src and "_eh >= sl_val" in src

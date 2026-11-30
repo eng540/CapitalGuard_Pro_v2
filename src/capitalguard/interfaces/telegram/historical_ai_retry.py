@@ -99,7 +99,10 @@ async def defer_provider_failure(update: Update, db_session, failure_class, no_s
         if q.get_by_update_id(db_session, update.update_id) is not None:
             return True  # a redelivered update: already queued and already acknowledged, do not answer twice
         album = getattr(message, "media_group_id", None)
-        sibling = q.album_has_other_job(db_session, chat_id=message.chat_id, media_group_id=album, exclude_update_id=update.update_id)
+        try:
+            sibling = q.album_has_other_job(db_session, chat_id=message.chat_id, media_group_id=album, exclude_update_id=update.update_id)
+        except Exception:
+            sibling = False  # a failed lookup must never stop the job from being queued
         q.enqueue(
             db_session,
             update_id=update.update_id,

@@ -467,7 +467,14 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 parsed_object["entry"] = entry_val # Return Decimal
                 if parsed_object.get("entry_high") is not None:
                     _eh = parse_decimal_token(str(parsed_object["entry_high"]))
-                    parsed_object["entry_high"] = _eh if (_eh is not None and _eh != entry_val and _eh > 0) else None
+                    _ok = _eh is not None and _eh != entry_val and _eh > 0 and entry_val / 2 <= _eh <= entry_val * 2
+                    if _ok:
+                        _side = str(parsed_object.get("side") or "").upper()
+                        if _side.startswith("LONG") and _eh <= sl_val:
+                            _ok = False
+                        elif _side.startswith("SHORT") and _eh >= sl_val:
+                            _ok = False
+                    parsed_object["entry_high"] = _eh if _ok else None
                 parsed_object["stop_loss"] = sl_val # Return Decimal
                 
                 if not _financial_consistency_check(parsed_object):

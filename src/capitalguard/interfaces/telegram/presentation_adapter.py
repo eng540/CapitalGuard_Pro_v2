@@ -314,7 +314,7 @@ def build_card(
         "",
         f"الأصل: <code>{_text(asset)}</code>",
         f"الاتجاه: <code>{_text(side)}</code>",
-        f"السوق: <code>{_text(market)}</code>" + (" (افتراضي، غير مذكور في الرسالة)" if _value(candidate, "market_source") == "ASSUMED" else ""),
+        f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>" + (" (افتراضي، غير مذكور في الرسالة)" if _value(candidate, "market_source") == "ASSUMED" else ""),
         f"الدخول: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else f"الدخول: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)",
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
         f"وقف الخسارة: <code>{_text(stop_loss)}</code>",

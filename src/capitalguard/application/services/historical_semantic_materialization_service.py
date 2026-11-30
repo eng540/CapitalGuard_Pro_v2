@@ -219,17 +219,27 @@ class HistoricalSemanticMaterializationService:
         return sorted({str(item.normalized_value) for item in items})
 
     @staticmethod
-    def _entry_range_high(raw_high, entry) -> str | None:
-        """Second price of a stated entry range, only when it is a finite number different from the entry."""
+    def _entry_range_high(raw_high, entry, side=None, stop_loss=None) -> str | None:
+        """Second price of a stated entry range. Kept only when it is a finite number, different from the entry, within
+        0.5x-2x of it, and on the right side of the stop (LONG above, SHORT below). Anything else is dropped."""
         from decimal import Decimal, InvalidOperation
         try:
             if raw_high in (None, "") or entry in (None, "") or isinstance(raw_high, bool):
                 return None
             high, low = Decimal(str(raw_high)), Decimal(str(entry))
+            stop = Decimal(str(stop_loss)) if stop_loss not in (None, "") else None
         except (InvalidOperation, ValueError, TypeError):
             return None
-        if not high.is_finite() or not low.is_finite() or high == low or high <= 0:
+        if not high.is_finite() or not low.is_finite() or high == low or high <= 0 or low <= 0:
             return None
+        if not (low / 2 <= high <= low * 2):
+            return None
+        if stop is not None and stop.is_finite():
+            direction = str(side or "").upper()
+            if direction.startswith("LONG") and high <= stop:
+                return None
+            if direction.startswith("SHORT") and high >= stop:
+                return None
         return format(high, "f")
 
     @staticmethod
@@ -325,7 +335,7 @@ class HistoricalSemanticMaterializationService:
         for rows in evidence.values():
             for item in rows:
                 item["final_semantic_status"] = status
-        entry_high = self._entry_range_high((image_payload or {}).get("entry_high"), canonical.get("entry"))
+        entry_high = self._entry_range_high((image_payload or {}).get("entry_high"), canonical.get("entry"), canonical.get("direction", canonical.get("side")), canonical.get("stop_loss"))
         if entry_high is not None:
             canonical["entry_high"] = entry_high  # display only: the stored entry stays the first value
         explicit_market = self._market_value(raw_text, image_payload)

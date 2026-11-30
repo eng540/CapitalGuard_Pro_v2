@@ -683,9 +683,6 @@ def _card_data_with_reading(parsed_data: dict, materialized_data: dict, reading:
     return merged
 
 
-MARKET_ASSUMED_DEFAULT = "FUTURES"
-
-
 def _mark_market_assumption(parsed_data: dict, semantic_projection: dict) -> dict:
     """The card never shows a market the message did not state as if it were stated. When the market is absent, or came
     from the intake policy default, it is shown with an 'assumed' label (market_source=ASSUMED). Same rule for first
@@ -699,8 +696,9 @@ def _mark_market_assumption(parsed_data: dict, semantic_projection: dict) -> dic
         return parsed_data
     if market and source != "POLICY_DEFAULT" and parsed_data.get("market_source") != "ASSUMED":
         return parsed_data  # stated by the reading itself (the image or text carried it)
+    if not market:
+        return parsed_data  # nothing was stated and no policy default exists: the card shows "unspecified", never a made-up market
     out = dict(parsed_data)
-    out["market"] = market or MARKET_ASSUMED_DEFAULT
     out["market_source"] = "ASSUMED"
     return out
 
