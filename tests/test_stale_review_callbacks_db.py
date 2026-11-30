@@ -126,7 +126,6 @@ def test_service_owner_can_edit_own_notes(world):
     assert world.s.get(Recommendation, world.ra.id).notes == "mine"
 
 
-@pytest.mark.xfail(strict=True, reason="PRE-EXISTING gap, not a union regression: update_entry_and_notes_async ignores user_id and the repo has no owner filter (B14). Reachable only with a forged rec id, which a real button cannot carry. Remove this xfail when an owner guard lands.")
 def test_foreign_user_cannot_edit_another_analysts_notes(world):
     life = _lifecycle(world.s)
     try:
@@ -138,10 +137,11 @@ def test_foreign_user_cannot_edit_another_analysts_notes(world):
 
 def test_characterization_last_input_state_fallback_survives_without_awaiting_input(world):
     """handle_text_input falls back to context.user_data['last_input_state'] when no awaiting-input state exists.
-    That key is only cleared after a successful save, so an old (own) rec id can receive the next private text.
+    With the expiry candidate a FRESH stamped prompt applies; an expired or unstamped one does not (see test_management_input_expiry).
+    The key is cleared after a successful save and on explicit cancel.
     Owner scope: the id comes from the user's own control panel. This documents current behavior; it is not asserted as desired."""
     ctx = _ctx()
-    ctx.user_data["last_input_state"] = {"action": "edit_notes", "rec_id": world.ra.id, "chat_id": 1, "message_id": 2}
+    ctx.user_data["last_input_state"] = {"action": "edit_notes", "rec_id": world.ra.id, "chat_id": 1, "message_id": 2, "ts": __import__("time").time()}
     life = _lifecycle(world.s)
     msg = MagicMock(); msg.text = "stray text"; msg.reply_text = AsyncMock()
     with patch.object(mh, "get_service", return_value=life):

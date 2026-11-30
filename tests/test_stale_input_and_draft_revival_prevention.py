@@ -117,7 +117,7 @@ def test_valid_in_conversation_add_notes_flow_is_preserved():
 
 # ---- stray management input ----
 def _mgmt_ctx():
-    state = {"action": "edit_notes", "rec_id": 4242, "chat_id": 1, "message_id": 2}
+    state = {"action": "edit_notes", "rec_id": 4242, "chat_id": 1, "message_id": 2, "ts": time.time()}
     return SimpleNamespace(user_data={ch.AWAITING_INPUT_KEY: dict(state), ch.LAST_INPUT_STATE_KEY: dict(state)}, bot=SimpleNamespace(username="b"))
 
 
@@ -251,7 +251,7 @@ def _reply_path(ctx, text="new notes"):
 
 
 def test_reply_to_the_edit_prompt_still_applies_through_the_group2_fallback():
-    state = {"action": "edit_notes", "rec_id": 4242, "chat_id": 1, "message_id": 2}
+    state = {"action": "edit_notes", "rec_id": 4242, "chat_id": 1, "message_id": 2, "ts": time.time()}
     ctx = SimpleNamespace(user_data={ch.AWAITING_INPUT_KEY: dict(state), ch.LAST_INPUT_STATE_KEY: dict(state)},
                           application=_live_app(), bot=SimpleNamespace(username="b"))
     life = _reply_path(ctx)
