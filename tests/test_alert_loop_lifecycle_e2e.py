@@ -1,0 +1,228 @@
+"""Monitoring chain (MON), offline end to end: real AlertService router + symbol worker iterations, real trigger index
+built from the DB, real StrategyEngine, real LifecycleService, real publication outbox service and real session scope
+(SQLite, or PostgreSQL when CG_TEST_PG_URL is set). Controlled feed: ticks are put on price_queue, so the real
+_route_ticks -> _dispatch_to_symbol -> _symbol_worker path runs (not a direct _symbol_worker call). Nothing here proves
+the live Binance feed, the live process, Telegram delivery, or the thread/loop hop of the production runtime:
+- the loop is started with asyncio tasks in the test loop (not AlertService.start()'s background thread);
+- the post-commit index rebuild request is HONOURED by a stub that schedules the real build_triggers_index
+  (parametrised on/off to show the lifecycle dedup holds with a stale index);
+- deliveries stay PENDING rows (no outbox worker, no Telegram).
+"""
+import asyncio
+import types
+from decimal import Decimal
+from unittest.mock import MagicMock
+
+import pytest
+
+from capitalguard.application.services import alert_service as als
+from capitalguard.application.services.alert_service import AlertService
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+from capitalguard.application.strategy.engine import StrategyEngine
+from capitalguard.infrastructure.db.models import (
+    PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent, RecommendationStatusEnum,
+)
+from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+
+from tests.test_reconcile_independent_session import registry  # noqa: F401  (real registry fixture + DB cleanup)
+
+pytestmark = pytest.mark.asyncio
+
+KEY = "BTCUSDT:Futures"
+CHANNEL = -1009990001
+D = Decimal
+
+
+class _Env:
+    def __init__(self, registry, side, status, entry, sl, targets, honour_rebuild):
+        self.s = registry()
+        self.repo = RecommendationRepository()
+        user = UserRepository(self.s).find_or_create(telegram_id=7911, first_name="A")
+        rec = Recommendation(analyst_id=user.id, asset="BTCUSDT", side=side, entry=D(entry), stop_loss=D(sl),
+                             targets=targets, status=status, market="Futures")
+        self.s.add(rec)
+        self.s.commit()
+        self.s.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=CHANNEL, telegram_message_id=20))
+        self.s.commit()
+        self.rec_id = rec.id
+        self.outbox = PublicationOutboxService(self.repo, MagicMock())
+        self.life = LifecycleService(repo=self.repo, notifier=MagicMock(), outbox_service=self.outbox)
+        async def _no_cached_price(asset, market):
+            return None  # the card update asks for a cached live price; none is available offline
+        price_service = types.SimpleNamespace(get_cached_price=_no_cached_price)
+        self.svc = AlertService(self.life, price_service, self.repo, StrategyEngine(lifecycle_service=self.life))
+        self.svc._triggers_lock = asyncio.Lock()
+        self.svc._workers_lock = asyncio.Lock()
+        self.life.alert_service = self.svc
+        self.rebuilds_requested = 0
+        self.rebuild_tasks = []
+        self.honour = honour_rebuild
+
+        def _schedule():
+            self.rebuilds_requested += 1
+            if self.honour:
+                self.rebuild_tasks.append(asyncio.ensure_future(self.svc.build_triggers_index()))
+            return True
+        self.svc.schedule_rebuild_index = _schedule
+        self.svc.price_queue = asyncio.Queue()
+        self.router = None
+
+    async def start(self):
+        assert await self.svc.build_triggers_index()  # real index from the DB rows
+        self.router = asyncio.ensure_future(self.svc._route_ticks())
+
+    async def feed(self, low, high, close=None, key=KEY):
+        sym, mkt = key.split(":")
+        await self.svc.price_queue.put({"symbol": sym, "market": mkt, "low": low, "high": high,
+                                        "close": close if close is not None else low})
+        await asyncio.wait_for(self.svc.price_queue.join(), 5)
+        q = self.svc._symbol_queues.get(key)
+        if q is not None:
+            await asyncio.wait_for(q.join(), 5)
+        for t in list(self.rebuild_tasks):
+            await asyncio.wait_for(t, 5)
+        self.rebuild_tasks.clear()
+
+    async def stop(self):
+        tasks = [self.router] + list(self.svc._symbol_workers.values()) + list(self.rebuild_tasks)
+        for t in tasks:
+            if t is not None:
+                t.cancel()
+        for t in tasks:
+            if t is not None:
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+    def events(self):
+        self.s.expire_all()
+        rows = self.s.query(RecommendationEvent).filter_by(recommendation_id=self.rec_id).order_by(RecommendationEvent.id).all()
+        return [(e.event_type, (e.event_data or {}).get("reason") or (e.event_data or {}).get("mode")) for e in rows]
+
+    def types(self):
+        return [t for t, _ in self.events()]
+
+    def rec(self):
+        self.s.expire_all()
+        return self.s.get(Recommendation, self.rec_id)
+
+    def deliveries(self):
+        self.s.expire_all()
+        rows = self.s.query(PublicationDelivery).filter_by(recommendation_id=self.rec_id).all()
+        return sorted((r.operation, r.status, (r.payload_json or {}).get("text", "")[:18]) for r in rows)
+
+
+TP2 = [{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 100}]
+
+
+@pytest.fixture(params=[True, False], ids=["rebuild_honoured", "rebuild_not_honoured"])
+def honour(request):
+    return request.param
+
+
+async def _env(registry, honour, side="LONG", status=RecommendationStatusEnum.ACTIVE, entry="100", sl="90", targets=TP2):
+    e = _Env(registry, side, status, entry, sl, targets, honour)
+    await e.start()
+    return e
+
+
+async def test_long_sl_hit_closes_once_with_a_single_delivery_and_the_trigger_is_removed(registry, honour):
+    e = await _env(registry, honour)
+    try:
+        assert [t["id"] for t in e.svc.active_triggers[KEY]] == [e.rec_id]
+        await e.feed("95", "99")  # inside the range: no trigger
+        assert e.types() == [] and e.rec().status == RecommendationStatusEnum.ACTIVE
+        await e.feed("88", "92", close="88.5")  # SL 90 touched, close below the stop
+        assert e.types() == ["FINAL_CLOSE"]
+        r = e.rec()
+        assert r.status == RecommendationStatusEnum.CLOSED and D(str(r.exit_price)) == D("88.5")  # min(stop, observed)
+        assert e.events()[0][1] == "SL_HIT"
+        d = e.deliveries()
+        # one close reply and one channel-card update, both queued (PENDING), nothing sent
+        assert [(o, st) for o, st, _t in d] == [("CLOSE", "PENDING"), ("UPDATE", "PENDING")]
+        await e.feed("85", "86")  # repeated trigger after close: nothing more
+        assert e.types() == ["FINAL_CLOSE"] and e.deliveries() == d
+        assert not e.svc.active_triggers.get(KEY)
+    finally:
+        await e.stop()
+
+
+async def test_short_sl_hit_uses_max_of_stop_and_observed(registry, honour):
+    e = await _env(registry, honour, side="SHORT", entry="100", sl="110", targets=[{"price": "90", "close_percent": 100}])
+    try:
+        await e.feed("101", "105")
+        assert e.types() == []
+        await e.feed("109", "111.5", close="111")
+        assert e.types() == ["FINAL_CLOSE"] and e.events()[0][1] == "SL_HIT"
+        assert D(str(e.rec().exit_price)) == D("111")
+        assert sorted(o for o, _s, _t in e.deliveries()) == ["CLOSE", "UPDATE"]
+    finally:
+        await e.stop()
+
+
+async def test_pending_activation_then_tp1_partial_then_tp2_final_close_each_exactly_once(registry, honour):
+    e = await _env(registry, honour, status=RecommendationStatusEnum.PENDING)
+    try:
+        await e.feed("102", "105")  # above entry for a LONG limit order: low>entry, no activation
+        assert e.types() == [] and e.rec().status == RecommendationStatusEnum.PENDING
+        await e.feed("99.5", "101")  # entry touched
+        assert e.types() == ["ACTIVATED"] and e.rec().status == RecommendationStatusEnum.ACTIVE
+        assert e.rebuilds_requested >= 1, "activation must ask AlertService to rebuild so TP/SL become visible"
+        await e.feed("99.6", "101")  # repeated: no second activation
+        assert e.types() == ["ACTIVATED"]
+        if not honour:
+            # DOCUMENTED DEPENDENCY: the index still holds the PENDING snapshot, so a TP tick is not seen until
+            # some rebuild runs (the post-activation request, or the 600 s periodic _run_index_sync fallback).
+            await e.feed("105", "111")
+            assert e.types() == ["ACTIVATED"], "stale PENDING index: TP1 is not detected without a rebuild"
+            assert await e.svc.build_triggers_index()  # what the periodic sync does
+        await e.feed("105", "111")  # TP1 (110) hit, 50% closed
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+        assert e.rec().status == RecommendationStatusEnum.ACTIVE and D(str(e.rec().open_size_percent)) == D("50")
+        await e.feed("106", "112")  # repeated TP1 tick: no second TP1 or partial
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+        await e.feed("115", "121")  # TP2 hit, final close
+        assert e.types()[:3] == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+        assert e.types().count("TP2_HIT") == 1 and e.types().count("FINAL_CLOSE") == 1
+        assert e.rec().status == RecommendationStatusEnum.CLOSED
+        n = len(e.types())
+        await e.feed("125", "130")
+        assert len(e.types()) == n, "a closed recommendation must not produce more events"
+        ops = [o for o, _st, _t in e.deliveries()]
+        assert ops.count("CLOSE") == 1 and all(st == "PENDING" for _o, st, _t in e.deliveries())
+    finally:
+        await e.stop()
+
+
+async def test_pending_invalidated_when_stop_is_hit_before_entry(registry, honour):
+    e = await _env(registry, honour, status=RecommendationStatusEnum.PENDING, entry="100", sl="90")
+    try:
+        await e.feed("89", "91")  # SL touched while still PENDING (entry also satisfied by low<=entry: SL wins)
+        assert e.types() == ["INVALIDATED"] and e.rec().status == RecommendationStatusEnum.CLOSED
+    finally:
+        await e.stop()
+
+
+async def test_ticks_for_other_symbols_and_unindexed_symbols_write_nothing(registry, honour):
+    e = await _env(registry, honour)
+    try:
+        await e.feed("1", "2", key="ETHUSDT:Futures")
+        await e.feed("80", "130", key="BTCUSDT:Spot")
+        assert e.types() == [] and e.rec().status == RecommendationStatusEnum.ACTIVE and e.deliveries() == []
+        assert "ETHUSDT:Futures" not in e.svc._symbol_workers
+    finally:
+        await e.stop()
+
+
+async def test_missing_index_means_no_close_the_test_cannot_bypass_the_wiring(registry):
+    """Boundary: with no index built, a hit tick does nothing. Shows the chain depends on the real index and router."""
+    e = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE, "100", "90", TP2, True)
+    e.router = asyncio.ensure_future(e.svc._route_ticks())  # router started, index deliberately NOT built
+    try:
+        await e.feed("80", "85")
+        assert e.types() == [] and e.rec().status == RecommendationStatusEnum.ACTIVE
+        assert e.svc.active_triggers == {}
+    finally:
+        await e.stop()
