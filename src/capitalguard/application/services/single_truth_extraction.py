@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Optional
@@ -31,7 +32,13 @@ _PLAN_WORDS = re.compile(r"\b(entry|stop ?loss|invalidation|tp ?\d?|targets?|lev
 
 
 class AiProviderError(Exception):
-    """The provider could not answer (transport, deadline, quota). Maps to PENDING, never to a guess."""
+    """The provider could not answer (transport, deadline, quota). Maps to PENDING, never to a guess.
+    transient=True means a retry may succeed (transport, timeout, 429, 5xx); permanent answers
+    (reader disabled, 400/401/403/404, misconfiguration) are not retried."""
+
+    def __init__(self, message: str = "", transient: bool = True):
+        super().__init__(message)
+        self.transient = transient
 
 
 @dataclass(frozen=True)
@@ -318,24 +325,36 @@ def _blocking(fs: list) -> list:
 
 
 async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
-                            provider_retries: int = 2, provider_backoff=(1.0, 3.0)) -> Outcome:
+                            provider_retries: int = 2, provider_backoff=(1.0, 3.0),
+                            deadline: float = 75.0, clock=time.monotonic) -> Outcome:
     """One reading, re-asked on a failed check. Never falls back to another reader.
-    Provider errors (transport, deadline, quota) are retried with backoff; only a
-    persistent provider failure becomes PENDING, never a guessed reading."""
+    Transient provider errors are retried with backoff; permanent ones and the total
+    deadline become PENDING at once, never a guessed reading."""
+    started = clock()
     feedback: Feedback = None
     reading: Optional[Reading] = None
     failures: list = []
     for attempt in range(1, max_reasks + 2):
+        if clock() - started >= deadline:
+            return Outcome(PENDING, reading, failures, attempt, error="deadline")
         reply = _NO_REPLY
         last_error: Optional[Exception] = None
         for wait in (0.0,) + tuple(provider_backoff)[:provider_retries]:
+            if clock() - started >= deadline:
+                last_error = AiProviderError("deadline")
+                break
             if wait:
                 await asyncio.sleep(wait)
             try:
-                reply = await ai_call(text, feedback)
+                remaining = max(0.0, deadline - (clock() - started))
+                reply = await asyncio.wait_for(ai_call(text, feedback), timeout=min(45.0, remaining))
                 break
             except AiProviderError as exc:
                 last_error = exc
+                if not exc.transient:
+                    break
+            except (asyncio.TimeoutError, TimeoutError):
+                last_error = AiProviderError("timeout")
         if reply is _NO_REPLY:
             return Outcome(PENDING, reading, failures, attempt, error=str(last_error))
         try:

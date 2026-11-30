@@ -55,7 +55,7 @@ def make_reader_call(user_id: int = 0) -> Optional[Callable]:
         try:
             return await ev.call_reader(text, feedback)
         except ev.ReaderDisabled:
-            raise S.AiProviderError("reader_disabled")
+            raise S.AiProviderError("reader_disabled", transient=False)
     return call
 
 

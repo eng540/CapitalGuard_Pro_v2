@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -123,3 +124,28 @@ def test_items_over_cap_are_counted_not_silently_dropped():
 
 def test_arabic_percent_sign_normalises_to_ascii():
     assert "٪" not in S._norm("هدف 50٪") and "50%" in S._norm("هدف 50٪")
+
+
+def test_result_lines_are_compact_parseable_and_chunks_stay_under_limit():
+    async def call(t, f):
+        return good()
+    out = asyncio.run(ev.evaluate([{"id": str(i), "text": TEXT} for i in range(50)], ai_call=call))
+    chunks = ev.format_result_chunks(out["results"])
+    assert all(len(c) <= 3900 for c in chunks) and len(chunks) > 1
+    lines = [l for c in chunks for l in c.splitlines()]
+    assert len(lines) == 50
+    first = json.loads(lines[0])
+    assert first["status"] == "READ" and first["kind"] == "SIGNAL" and first["asset"] == "ABCUSDT"
+    assert "evidence" not in str(first["entries"])          # compact: values only, no quoted evidence
+
+
+def test_non_json_200_is_a_transient_provider_error(monkeypatch):
+    monkeypatch.setenv("AI_SERVICE_URL", "http://ai:8001/ai/parse")
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text="<html>not json</html>"))
+
+    async def go():
+        async with httpx.AsyncClient(transport=transport) as c:
+            await ev.call_reader("x", None, c)
+    with pytest.raises(S.AiProviderError) as e:
+        asyncio.run(go())
+    assert str(e.value) == "bad_json" and e.value.transient

@@ -29,7 +29,7 @@ def _url() -> Optional[str]:
 async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx.AsyncClient] = None) -> dict:
     url = _url()
     if not url:
-        raise S.AiProviderError("no url")
+        raise S.AiProviderError("no url", transient=False)
     own = client is None
     client = client or httpx.AsyncClient(timeout=45.0)
     try:
@@ -42,8 +42,11 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
     if resp.status_code == 404:
         raise ReaderDisabled()
     if resp.status_code != 200:
-        raise S.AiProviderError(str(resp.status_code))
-    body = resp.json()
+        raise S.AiProviderError(str(resp.status_code), transient=resp.status_code == 429 or resp.status_code >= 500)
+    try:
+        body = resp.json()
+    except ValueError:
+        raise S.AiProviderError("bad_json")
     if body.get("status") == "ok" and isinstance(body.get("reply"), dict):
         return body["reply"]
     if body.get("status") == "malformed":
@@ -85,6 +88,31 @@ async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, **read
     if omitted > 0:
         summary["omitted_over_cap"] = omitted
     return {"results": results, "summary": summary}
+
+
+def result_line(r: dict) -> str:
+    """One compact JSON object per evaluated item: copyable as plain text when the JSON document cannot be downloaded."""
+    reading = r.get("reading") or {}
+    slim = {"id": r.get("id"), "status": r.get("status"), "kind": reading.get("kind"),
+            "asset": reading.get("asset"), "side": reading.get("side"), "entry_kind": reading.get("entry_kind"),
+            "entries": reading.get("entries"), "sl": reading.get("stop_loss"),
+            "targets": reading.get("targets"), "market": reading.get("market"), "lev": reading.get("leverage"),
+            "fails": [f["code"] for f in r.get("failures", [])], "error": r.get("error")}
+    return json.dumps({k: v for k, v in slim.items() if v not in (None, [], {})}, ensure_ascii=False, separators=(",", ":"))
+
+
+def format_result_chunks(results: list, limit: int = 3900) -> list:
+    """The per-item lines packed into messages under the Telegram text limit."""
+    chunks, current = [], ""
+    for r in results:
+        line = result_line(r)
+        if current and len(current) + len(line) + 1 > limit:
+            chunks.append(current)
+            current = ""
+        current = line if not current else current + "\n" + line
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def format_summary(summary: dict) -> str:

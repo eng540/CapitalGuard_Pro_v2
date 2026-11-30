@@ -301,3 +301,39 @@ def test_stated_percentages_remain_accepted_and_tied_to_their_level_evidence():
     bad['entries'][0]['pct'], bad['entries'][2]['pct'] = 40, 30
     out, _ = run([bad] * 3)
     assert out.status == S.NEEDS_REVIEW and 'PCT_NOT_IN_EVIDENCE' in codes(out)
+
+
+def test_permanent_provider_errors_are_not_retried():
+    for err in (S.AiProviderError("reader_disabled", transient=False), S.AiProviderError("400", transient=False)):
+        calls = []
+
+        async def call(t, fb):
+            calls.append(fb)
+            raise err
+        out = asyncio.run(S.read_single_truth(TEXT, call))      # default backoff: a retry would be visible
+        assert out.status == S.PENDING and len(calls) == 1 and out.error == str(err)
+
+
+def test_total_deadline_caps_the_whole_read():
+    now = [0.0]
+
+    async def slow(t, fb):
+        now[0] += 40.0                                          # every provider call burns 40s
+        raise S.AiProviderError("ReadTimeout")
+    out = asyncio.run(S.read_single_truth(TEXT, slow, provider_backoff=(0, 0), deadline=75.0, clock=lambda: now[0]))
+    assert out.status == S.PENDING and out.error == "deadline"
+    now[0] = 0.0
+
+    async def slow_reasks(t, fb):
+        now[0] += 40.0
+        return good(entries=[])                                 # fails checks, would re-ask forever
+    out = asyncio.run(S.read_single_truth(TEXT, slow_reasks, deadline=75.0, clock=lambda: now[0]))
+    assert out.status == S.PENDING and out.error == "deadline"  # deadline wins over the re-ask loop too
+
+
+def test_a_stuck_provider_call_is_cut_at_the_remaining_deadline():
+    async def stuck(t, fb):
+        await asyncio.sleep(30)
+        return good()
+    out = asyncio.run(S.read_single_truth(TEXT, stuck, provider_retries=0, deadline=0.05))
+    assert out.status == S.PENDING and out.error == "timeout"

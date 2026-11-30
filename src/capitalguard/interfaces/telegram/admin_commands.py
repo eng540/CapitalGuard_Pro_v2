@@ -480,6 +480,8 @@ async def _run_extract_eval(message, items) -> None:
         data = _json.dumps(out["results"], ensure_ascii=False, indent=1).encode("utf-8")
         await message.reply_text(ev.format_summary(out["summary"]), do_quote=True)
         await message.reply_document(document=io.BytesIO(data), filename="extracteval_results.json", do_quote=True)
+        for chunk in ev.format_result_chunks(out["results"]):
+            await _safe_reply(message, chunk)
     except ev.ReaderDisabled:
         await _safe_reply(message, "The single-truth reader is disabled (SINGLE_TRUTH_READER_ENABLED is not 1 on the AI service).")
     except Exception as exc:
