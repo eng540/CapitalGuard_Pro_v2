@@ -491,7 +491,7 @@ def build_batch_summary(
             lines.append("⚠️ اكتملت المحاكاة وتم حسم الإغلاق المالي، مع تعذر التحقق الكامل من ترتيب الصفقات اللحظية داخل بعض الشموع.")
         elif replay_status == "COMPLETED":
             lines.append("اكتملت المحاكاة وفق بيانات السوق المتاحة.")
-        elif replay_status == "ALREADY_REGISTERED":
+        elif replay_status == "ALREADY_REGISTERED" and duplicate and duplicate == total:
             lines.append("كل الرسائل مسجلة مسبقًا؛ لم تُنشأ توصيات جديدة. حالة المحاكاة تخص السجلات السابقة.")
         elif replay_failed:
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل.")

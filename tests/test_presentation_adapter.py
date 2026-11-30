@@ -115,3 +115,10 @@ def test_all_duplicate_batch_is_not_worded_as_a_registration_failure():
     view = build_batch_summary({"total_records": 28, "duplicate_records": 28, "replay_status": "ALREADY_REGISTERED"})
     assert "سبق تسجيلها من المصدر نفسه: 28" in view.text and "لم تُنشأ توصيات جديدة" in view.text
     assert "حالة المحاكاة تخص السجلات السابقة" in view.text
+
+
+def test_mixed_new_and_duplicate_batch_never_claims_every_message_already_exists():
+    for status in ("COMPLETED", "PARTIAL", "ALREADY_REGISTERED"):
+        text = build_batch_summary({"total_records": 5, "complete_records": 3, "duplicate_records": 2, "replay_status": status}).text
+        assert "كل الرسائل مسجلة" not in text
+        assert "سبق تسجيلها من المصدر نفسه: 2" in text
