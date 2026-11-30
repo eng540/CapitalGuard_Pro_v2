@@ -143,3 +143,25 @@ def test_switch_off_the_replay_never_assumes_a_series(switch):
 def test_handler_feeds_the_assumed_count_into_the_batch_summary():
     src = pathlib.Path("src/capitalguard/interfaces/telegram/historical_forwarding_handler.py").read_text()
     assert '"replay_market_assumed_records": sum(1 for item in progression_items if item.get("market_assumed"))' in src
+
+
+def test_switch_off_a_signal_without_a_market_still_reports_the_series_actually_used(db_session, switch, monkeypatch):
+    # Policy-default photo path: the market is not stored, the switch is OFF, the replay falls back to the provider's SPOT.
+    switch(True, "FUTURES")
+    _run_batch(db_session)
+    sig = db_session.execute(select(HistoricalSignal)).scalars().one()
+    assert sig.market is None
+    switch(False)
+    svc = R()
+    assert svc._fetch_market(sig) is None
+    monkeypatch.setattr(R, "_replay_g6_checked", lambda self, session, **kw: {"status": "COMPLETED"})
+    out = svc.replay_g6(db_session, signal_id=sig.id, materialization_id=1, start=None, replay_end=None)
+    assert out["market_assumed"] is True and out["assumed_market"] == "SPOT"
+
+
+def test_the_fingerprint_separates_series_without_changing_existing_spot_runs():
+    f = R._request_fingerprint
+    from datetime import datetime, timezone
+    kw = dict(signal_id=1, materialization_id=1, start=datetime(2026, 1, 1, tzinfo=timezone.utc), replay_end=datetime(2026, 1, 2, tzinfo=timezone.utc), interval="5m", limit=1500)
+    assert f(**kw) == f(**kw, market_series=None)
+    assert f(**kw, market_series="FUTURES") != f(**kw)

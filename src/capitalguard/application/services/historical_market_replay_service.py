@@ -122,7 +122,7 @@ class HistoricalMarketReplayService:
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _request_fingerprint(*, signal_id: int, materialization_id: int, start: datetime, replay_end: datetime, interval: str, limit: int, retry_of_fingerprint: str | None = None) -> str:
+    def _request_fingerprint(*, signal_id: int, materialization_id: int, start: datetime, replay_end: datetime, interval: str, limit: int, retry_of_fingerprint: str | None = None, market_series: str | None = None) -> str:
         payload = {
             "signal_id": signal_id,
             "materialization_id": materialization_id,
@@ -134,6 +134,10 @@ class HistoricalMarketReplayService:
             "replay_version": REPLAY_VERSION,
             "policy_version": REPLAY_POLICY_VERSION,
         }
+        if market_series:
+            # Only a non-default series enters the fingerprint, so every existing (spot) run keeps its fingerprint while a
+            # futures series, or a switch flip, can never return a run fetched from another series.
+            payload["market_series"] = market_series
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     def _record_market_evidence(
@@ -325,7 +329,9 @@ class HistoricalMarketReplayService:
         retry_of_fingerprint: str | None = None,
         reprocess_of_run_id: int | None = None,
     ) -> tuple[HistoricalReplayRun, bool]:
+        series = str(self._fetch_market(self._signal_levels(session, signal_id)[0]) or "SPOT").upper()
         fingerprint = self._request_fingerprint(
+            market_series="FUTURES" if series.startswith("FUTURES") else None,
             signal_id=signal_id,
             materialization_id=materialization_id,
             start=start,
@@ -801,7 +807,9 @@ class HistoricalMarketReplayService:
         result = self._replay_g6_checked(session, signal_id=signal_id, materialization_id=materialization_id, start=start, replay_end=replay_end, interval=interval, limit=limit, provider=provider, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
         if isinstance(result, dict):
             signal = self._signal_levels(session, signal_id)[0]
-            assumed = None if signal.market else self._assumed_market_policy()
+            # Whenever the signal has no market of its own, report the series actually used (the provider falls back to
+            # SPOT when no assumption is configured), so the card never claims a market the replay did not use.
+            assumed = None if signal.market else (self._assumed_market_policy() or "SPOT")
             result["market_assumed"] = bool(assumed)
             result["assumed_market"] = assumed
         return result
