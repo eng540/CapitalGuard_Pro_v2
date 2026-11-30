@@ -36,6 +36,9 @@ from .historical_replay_version import REPLAY_POLICY_VERSION, REPLAY_VERSION
 from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
 
 
+NO_EVIDENCE_REASON = "Historical candle provider returned no evidence"
+
+
 @dataclass(frozen=True)
 class MarketObservation:
     asset: str
@@ -944,7 +947,12 @@ class HistoricalMarketReplayService:
         if interval == "1m" and hasattr(provider, "fetch_daily") and hasattr(provider, "fetch_minute_day"):
             return self._replay_g6_annual_adaptive(session, signal_id=signal_id, materialization_id=materialization_id, start=start_utc, replay_end=end_utc, limit=limit, provider=provider, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
         run, created = self._get_or_create_run(session, signal_id=signal_id, materialization_id=materialization_id, start=start_utc, replay_end=end_utc, interval=interval, limit=limit, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
-        if not created and run.status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "REPLAY_PARTIAL"}:
+        if not created and run.status == "REPLAY_PARTIAL" and str(run.failure_reason or "") == NO_EVIDENCE_REASON:
+            # An empty fetch is a transient state (no completed candle yet), not a result: retry instead of serving it forever.
+            logging.getLogger(__name__).warning("replay retry after empty fetch: interval=%s", interval)
+            run.status = "RUNNING"; run.failure_reason = None; run.failed_at = None
+            run.coverage_status = None; run.coverage_ratio = None; run.quality_status = "UNASSESSED"
+        elif not created and run.status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "REPLAY_PARTIAL"}:
             events = session.execute(select(HistoricalSignalEvent).where(HistoricalSignalEvent.replay_run_id == run.id).order_by(HistoricalSignalEvent.event_timestamp, HistoricalSignalEvent.id)).scalars().all()
             return {"run": run, "events": events, "status": run.status, "replayed": True}
         if provider is None:
@@ -963,7 +971,8 @@ class HistoricalMarketReplayService:
             run.status = "FAILED"; run.failure_reason = str(exc)[:500]; run.failed_at = datetime.now(timezone.utc); run.quality_status = "UNVERIFIED"; session.flush()
             return {"run": run, "events": [], "status": "FAILED", "failure_reason": str(exc)}
         if not candles:
-            run.coverage_status = CoverageStatus.UNAVAILABLE.value; run.coverage_ratio = 0.0; run.status = "REPLAY_PARTIAL"; run.failure_reason = "Historical candle provider returned no evidence"; run.failed_at = datetime.now(timezone.utc); run.quality_status = "UNVERIFIED"; session.flush()
+            logging.getLogger(__name__).warning("replay empty fetch: asset=%s market=%s interval=%s start=%s end=%s", self._provider_symbol(signal), self._fetch_market(signal), interval, start_utc.isoformat(), end_utc.isoformat())
+            run.coverage_status = CoverageStatus.UNAVAILABLE.value; run.coverage_ratio = 0.0; run.status = "REPLAY_PARTIAL"; run.failure_reason = NO_EVIDENCE_REASON; run.failed_at = datetime.now(timezone.utc); run.quality_status = "UNVERIFIED"; session.flush()
             return {"run": run, "events": [], "status": run.status, "failure_reason": run.failure_reason}
         fetched_at = datetime.now(timezone.utc)
         run.coverage_status = coverage.status.value; run.coverage_ratio = coverage.coverage_ratio; run.actual_start = coverage.actual_start; run.actual_end = coverage.actual_end
