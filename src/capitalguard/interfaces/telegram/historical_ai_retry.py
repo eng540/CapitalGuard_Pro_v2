@@ -34,7 +34,7 @@ EMPTY_READ = "AI_EMPTY_READ"
 # APScheduler drops a job that starts more than misfire_grace_time (default 1 s) late, silently. A blocked event loop
 # for 2 s then loses a finalize or retry job for good (observed: "Run time of job ... was missed by 0:00:01.7"; the card
 # never arrived). A late job must still run, once.
-MISFIRE_KWARGS = {"misfire_grace_time": 3600, "coalesce": True}
+MISFIRE_KWARGS = {"misfire_grace_time": 600, "coalesce": True}
 EMPTY_READ_MAX_ATTEMPTS = 2
 
 
