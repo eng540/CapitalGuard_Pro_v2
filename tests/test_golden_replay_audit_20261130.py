@@ -109,6 +109,14 @@ class Msg:
         self.sent.append(text)
 
 
+def _invoke(upd):
+    async def go():
+        await admin_commands.golden_replay_audit_cmd(upd, None)
+        if admin_commands._AUDIT_TASKS:
+            await asyncio.gather(*list(admin_commands._AUDIT_TASKS))
+    asyncio.run(go())
+
+
 def _update(chat_id):
     m = Msg()
     return SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=m), m
@@ -117,7 +125,7 @@ def _update(chat_id):
 def test_command_is_admin_only(monkeypatch):
     monkeypatch.setattr(admin_commands.settings, "TELEGRAM_ADMIN_CHAT_ID", "111", raising=False)
     upd, m = _update(222)
-    asyncio.run(admin_commands.golden_replay_audit_cmd(upd, None))
+    _invoke(upd)
     assert m.sent == []
 
 
@@ -127,7 +135,7 @@ def test_command_replies_only_to_the_admin_with_a_summary(monkeypatch):
     monkeypatch.setattr(mod, "BinanceHistoricalOhlcvProvider", lambda: P([candle(0, 105, 95)]))
     monkeypatch.setenv("GOLDEN_AUDIT_DATA_JSON", __import__("json").dumps([LONG]))
     upd, m = _update(111)
-    asyncio.run(admin_commands.golden_replay_audit_cmd(upd, None))
+    _invoke(upd)
     assert len(m.sent) == 2 and "1 cards" in m.sent[1]
 
 
@@ -186,7 +194,7 @@ def test_command_without_configured_data_says_so_and_fetches_nothing(monkeypatch
     monkeypatch.delenv("GOLDEN_AUDIT_DATA_JSON", raising=False)
     monkeypatch.delenv("GOLDEN_AUDIT_DATA_PATH", raising=False)
     upd, m = _update(111)
-    asyncio.run(admin_commands.golden_replay_audit_cmd(upd, None))
+    _invoke(upd)
     assert m.sent == ["no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)"]
 
 
@@ -242,9 +250,53 @@ def test_command_sends_exactly_the_summary_text_never_rows_or_json(monkeypatch):
     cards = [{**LONG, "post_id": 4000 + i} for i in range(40)]
     monkeypatch.setenv("GOLDEN_AUDIT_DATA_JSON", _json.dumps(cards))
     upd, m = _update(111)
-    asyncio.run(admin_commands.golden_replay_audit_cmd(upd, None))
+    _invoke(upd)
     expected = A.format_summary(A.run_audit(cards, P([candle(0, 98, 95)])))
     assert len(m.sent) == 2 and m.sent[1] == expected
     assert len(expected) < 4000 and expected.count("MISMATCH NO_ENTRY") == 30      # capped list, fits one message
     assert "{" not in expected and "[" not in expected and '"' not in expected     # no JSON / row dump
     assert "gap=2%" in expected and "gap=2.0" not in expected                      # whole percent
+
+
+def _setup(monkeypatch):
+    monkeypatch.setattr(admin_commands.settings, "TELEGRAM_ADMIN_CHAT_ID", "111", raising=False)
+    monkeypatch.setenv("GOLDEN_AUDIT_DATA_JSON", __import__("json").dumps([LONG]))
+    admin_commands._AUDIT_TASKS.clear()
+
+
+def test_handler_returns_before_the_audit_finishes_so_other_updates_are_not_blocked(monkeypatch):
+    import threading
+    _setup(monkeypatch)
+    gate = threading.Event()
+    monkeypatch.setattr(A, "run_audit", lambda cards, provider, **k: (gate.wait(5), {"cards": 1})[1])
+    monkeypatch.setattr(A, "format_summary", lambda r: "SUMMARY")
+    import capitalguard.infrastructure.market.historical_ohlcv_provider as mod
+    monkeypatch.setattr(mod, "BinanceHistoricalOhlcvProvider", lambda: object())
+    upd, m = _update(111)
+    other = []
+
+    async def go():
+        await admin_commands.golden_replay_audit_cmd(upd, None)      # returns at once
+        before = list(m.sent)
+        other.append("another update handled")                       # the loop is free while the audit runs
+        await asyncio.sleep(0.05)
+        upd2, m2 = _update(111)
+        await admin_commands.golden_replay_audit_cmd(upd2, None)     # second run is refused, not queued
+        gate.set()
+        await asyncio.gather(*list(admin_commands._AUDIT_TASKS))
+        return before, m2.sent
+    before, second = asyncio.run(go())
+    assert len(before) == 1 and "background" in before[0] and "SUMMARY" not in before[0]
+    assert other and second and "already running" in second[0]
+    assert m.sent[-1] == "SUMMARY" and not admin_commands._AUDIT_TASKS
+
+
+def test_a_failing_audit_replies_with_a_static_error_and_frees_the_slot(monkeypatch, caplog):
+    _setup(monkeypatch)
+    monkeypatch.setattr(A, "run_audit", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("secret detail")))
+    import capitalguard.infrastructure.market.historical_ohlcv_provider as mod
+    monkeypatch.setattr(mod, "BinanceHistoricalOhlcvProvider", lambda: object())
+    upd, m = _update(111)
+    _invoke(upd)
+    assert "failed" in m.sent[-1] and "secret detail" not in " ".join(m.sent) and "secret detail" not in caplog.text
+    assert not admin_commands._AUDIT_TASKS

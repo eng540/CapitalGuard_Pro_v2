@@ -420,21 +420,42 @@ async def handle_restore_confirmation(
 # ─────────────────────────────────────────────────────────────────
 
 
+_AUDIT_TASKS: set = set()
+
+
+async def _run_audit_and_reply(message, cards) -> None:
+    """Runs off the update loop: the audit takes minutes and must not hold every other command and callback."""
+    import asyncio
+    from capitalguard.application.services import golden_replay_audit as audit
+    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+    try:
+        result = await asyncio.to_thread(audit.run_audit, cards, BinanceHistoricalOhlcvProvider())
+        await message.reply_text(audit.format_summary(result))
+    except Exception as exc:
+        log.warning("golden replay audit failed: %s", type(exc).__name__)
+        await message.reply_text("The golden audit failed (see the server log). Nothing was changed.")
+
+
 async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin only, read-only: compare stored real trade cards with real candles. Replies to the admin only."""
+    """Admin only, read-only: compare stored real trade cards with real candles. Replies to the admin only.
+    The work runs as a background task so the bot keeps answering other updates meanwhile; one run at a time."""
     if not _is_admin(update.effective_chat.id):
         return
     import asyncio
     from capitalguard.application.services import golden_replay_audit as audit
-    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
 
     cards = audit.load_cards()
     if not cards:
         await update.message.reply_text("no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)")
         return
-    await update.message.reply_text("Running the read-only golden audit...")
-    result = await asyncio.to_thread(audit.run_audit, cards, BinanceHistoricalOhlcvProvider())
-    await update.message.reply_text(audit.format_summary(result))
+    if _AUDIT_TASKS:
+        await update.message.reply_text("A golden audit is already running. The summary will arrive here when it finishes.")
+        return
+    await update.message.reply_text("Running the read-only golden audit in the background. The bot stays available; the summary will arrive here.")
+    task = asyncio.get_running_loop().create_task(_run_audit_and_reply(update.message, cards))
+    _AUDIT_TASKS.add(task)
+    task.add_done_callback(_AUDIT_TASKS.discard)
+
 
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
