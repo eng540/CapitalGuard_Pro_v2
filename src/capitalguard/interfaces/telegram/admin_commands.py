@@ -470,18 +470,35 @@ async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_
 _EVAL_TASKS: set = set()
 
 
+_EVAL_ITEM_BUDGET = 90.0   # per-item worst case: the reader's own 75s deadline plus slack
+_EVAL_STEP_TIMEOUT = 60.0  # one Telegram delivery step; a hung send aborts loudly instead of stalling silently
+
+
 async def _run_extract_eval(message, items) -> None:
-    """Background, read-only: reads the given texts with the single-truth reader and replies a counts summary plus a JSON file."""
+    """Background, read-only: reads the given texts with the single-truth reader and replies a counts summary plus a JSON file.
+    Every phase is logged and bounded so a stall is visible in the server log, never a silent loss."""
+    import asyncio
     import io
+    import time
     import json as _json
     from capitalguard.application.services import single_truth_eval as ev
+    started = time.monotonic()
+    log.info("extract eval started: %d item(s)", len(items))
     try:
-        out = await ev.evaluate(items)
+        out = await asyncio.wait_for(ev.evaluate(items), timeout=_EVAL_ITEM_BUDGET * len(items) + 120.0)
+        log.info("extract eval reads done in %.0fs: %s", time.monotonic() - started, out["summary"])
         data = _json.dumps(out["results"], ensure_ascii=False, indent=1).encode("utf-8")
-        await message.reply_text(ev.format_summary(out["summary"]), do_quote=True)
-        await message.reply_document(document=io.BytesIO(data), filename="extracteval_results.json", do_quote=True)
-        for chunk in ev.format_result_chunks(out["results"]):
-            await _safe_reply(message, chunk)
+        await asyncio.wait_for(message.reply_text(ev.format_summary(out["summary"]), do_quote=True), timeout=_EVAL_STEP_TIMEOUT)
+        log.info("extract eval summary delivered")
+        await asyncio.wait_for(message.reply_document(document=io.BytesIO(data), filename="extracteval_results.json", do_quote=True), timeout=_EVAL_STEP_TIMEOUT)
+        log.info("extract eval results document delivered")
+        chunks = ev.format_result_chunks(out["results"])
+        for chunk in chunks:
+            await asyncio.wait_for(message.reply_text(chunk, do_quote=True), timeout=_EVAL_STEP_TIMEOUT)
+        log.info("extract eval done: %d chunk(s) delivered in %.0fs", len(chunks), time.monotonic() - started)
+    except asyncio.TimeoutError:
+        log.warning("extract eval timed out after %.0fs; task aborted", time.monotonic() - started)
+        await _safe_reply(message, "The extraction evaluation timed out (see the server log). Nothing was changed.")
     except ev.ReaderDisabled:
         await _safe_reply(message, "The single-truth reader is disabled (SINGLE_TRUTH_READER_ENABLED is not 1 on the AI service).")
     except Exception as exc:

@@ -149,3 +149,44 @@ def test_non_json_200_is_a_transient_provider_error(monkeypatch):
     with pytest.raises(S.AiProviderError) as e:
         asyncio.run(go())
     assert str(e.value) == "bad_json" and e.value.transient
+
+
+def test_run_extract_eval_logs_each_phase_and_delivers(monkeypatch, caplog):
+    out = {"summary": {"total": 1, "READ": 1}, "results": [{"id": "a", "status": "READ"}]}
+    async def fake(items, **kw):
+        return out
+    monkeypatch.setattr(ev, "evaluate", fake)
+    sent = []
+
+    class M:
+        async def reply_text(self, text, do_quote=True):
+            sent.append(("text", text))
+        async def reply_document(self, document, filename, do_quote=True):
+            sent.append(("doc", filename))
+
+    with caplog.at_level("INFO", logger="capitalguard.interfaces.telegram.admin_commands"):
+        asyncio.run(ac._run_extract_eval(M(), [{"id": "a", "text": "x"}]))
+    assert ("doc", "extracteval_results.json") in sent
+    phases = [r.getMessage() for r in caplog.records]
+    assert any("started" in p for p in phases) and any("reads done" in p for p in phases)
+    assert any("document delivered" in p for p in phases) and any("done" in p for p in phases)
+
+
+def test_run_extract_eval_delivery_hang_aborts_loudly(monkeypatch, caplog):
+    out = {"summary": {"total": 1, "READ": 1}, "results": [{"id": "a", "status": "READ"}]}
+    async def fake(items, **kw):
+        return out
+    monkeypatch.setattr(ev, "evaluate", fake)
+    monkeypatch.setattr(ac, "_EVAL_STEP_TIMEOUT", 0.05)
+    sent = []
+
+    class M:
+        async def reply_text(self, text, do_quote=True):
+            sent.append(text)
+        async def reply_document(self, document, filename, do_quote=True):
+            await asyncio.sleep(60)   # a Telegram call that never returns
+
+    with caplog.at_level("WARNING", logger="capitalguard.interfaces.telegram.admin_commands"):
+        asyncio.run(ac._run_extract_eval(M(), [{"id": "a", "text": "x"}]))
+    assert any("timed out" in r.getMessage() for r in caplog.records)
+    assert any("timed out" in t for t in sent)
