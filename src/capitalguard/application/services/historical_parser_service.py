@@ -80,6 +80,19 @@ class HistoricalParserService:
         )
         return [re.sub(r"\s+", "", match) for match in matches]
 
+    _QUOTES = ("USDT", "USDC", "BUSD", "USD", "PERP")
+
+    @classmethod
+    def _with_quote(cls, asset):
+        """Futures-only system: a bare base symbol such as BTC (from "#BTC LONG") is the USDT perpetual, the same
+        asset the message names when it writes BTC LONG. Anything that already ends in a quote is left alone."""
+        if not asset or not isinstance(asset, str):
+            return asset
+        a = asset.strip().upper()
+        if a.isalnum() and 2 <= len(a) <= 10 and not a.endswith(cls._QUOTES):
+            return a + "USDT"
+        return asset
+
     def parse(self, raw_text: str) -> HistoricalParseResult:
         cleaned = self.parsing_service._normalize_text(raw_text)
         asset, side = self.parsing_service._find_asset_and_side(cleaned)
@@ -89,6 +102,8 @@ class HistoricalParserService:
         stop_loss = self._number_after(cleaned, r"STOP(?:\s*LOSS)?|SL|وقف")
         target_tokens = self._target_tokens(cleaned)
         targets = self.parsing_service._parse_targets_list(target_tokens, mark_observed=True)
+        if entry is not None or stop_loss is not None or targets:
+            asset = self._with_quote(asset)  # only a message that carries prices names a tradable symbol
         exit_price = self._number_after(cleaned, r"EXIT(?:\s*PRICE)?|CLOSE(?:\s*PRICE)?|الخروج|إغلاق")
         reported_pnl_pct = self._reported_pnl(cleaned)
         errors: list[str] = []

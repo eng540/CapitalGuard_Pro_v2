@@ -555,3 +555,13 @@ def test_card_says_close_split_not_stated_only_when_parser_defaulted():
     assert "غير مؤكدة" not in card(stated)
     assert "غير مؤكدة" not in card([{"price": "110", "pct_observed": False}])  # a single target has no split
     assert "غير مؤكدة" not in card([{"price": "110"}, {"price": "120"}])  # unknown flag is not claimed
+
+
+def test_hashtag_base_symbol_is_the_usdt_perpetual_and_quoted_symbols_are_untouched():
+    def asset(head):
+        return PARSER.parse(head + "\nEntry: 71000\nTP: 74200\nSL: 70800").data.get("asset")
+    assert asset("#BTC LONG") == "BTCUSDT"
+    assert asset("BTC LONG") == "BTCUSDT"
+    assert asset("#ETH SHORT") == "ETHUSDT"
+    assert asset("SOLUSDT LONG") == "SOLUSDT"
+    assert asset("BTCUSDC LONG") == "BTCUSDC"
