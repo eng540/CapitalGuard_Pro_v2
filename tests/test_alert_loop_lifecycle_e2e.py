@@ -35,7 +35,7 @@ D = Decimal
 
 
 class _Env:
-    def __init__(self, registry, side, status, entry, sl, targets, honour_rebuild):
+    def __init__(self, registry, side, status, entry, sl, targets, honour_rebuild, real_scheduler=False):
         self.s = registry()
         self.repo = RecommendationRepository()
         user = UserRepository(self.s).find_or_create(telegram_id=7911, first_name="A")
@@ -64,12 +64,18 @@ class _Env:
             if self.honour:
                 self.rebuild_tasks.append(asyncio.ensure_future(self.svc.build_triggers_index()))
             return True
-        self.svc.schedule_rebuild_index = _schedule
+        self.real_scheduler = real_scheduler
+        if not real_scheduler:
+            self.svc.schedule_rebuild_index = _schedule
+        # real_scheduler: the REAL schedule_rebuild_index -> _schedule_on_background_loop -> _rebuild_with_retry ->
+        # build_triggers_index path runs; the 'background loop' is the test loop (set in start()).
         self.svc.price_queue = asyncio.Queue()
         self.router = None
 
     async def start(self):
         assert await self.svc.build_triggers_index()  # real index from the DB rows
+        if self.real_scheduler:
+            self.svc._bg_loop = asyncio.get_running_loop()
         self.router = asyncio.ensure_future(self.svc._route_ticks())
 
     async def feed(self, low, high, close=None, key=KEY):
@@ -83,6 +89,9 @@ class _Env:
         for t in list(self.rebuild_tasks):
             await asyncio.wait_for(t, 5)
         self.rebuild_tasks.clear()
+        if self.real_scheduler:
+            for _ in range(30):  # let the loop run the coroutine submitted by the real scheduler
+                await asyncio.sleep(0.01)
 
     async def stop(self):
         tasks = [self.router] + list(self.svc._symbol_workers.values()) + list(self.rebuild_tasks)
@@ -122,8 +131,9 @@ def honour(request):
     return request.param
 
 
-async def _env(registry, honour, side="LONG", status=RecommendationStatusEnum.ACTIVE, entry="100", sl="90", targets=TP2):
-    e = _Env(registry, side, status, entry, sl, targets, honour)
+async def _env(registry, honour, side="LONG", status=RecommendationStatusEnum.ACTIVE, entry="100", sl="90", targets=TP2,
+               real_scheduler=False):
+    e = _Env(registry, side, status, entry, sl, targets, honour, real_scheduler)
     await e.start()
     return e
 
@@ -224,5 +234,67 @@ async def test_missing_index_means_no_close_the_test_cannot_bypass_the_wiring(re
         await e.feed("80", "85")
         assert e.types() == [] and e.rec().status == RecommendationStatusEnum.ACTIVE
         assert e.svc.active_triggers == {}
+    finally:
+        await e.stop()
+
+
+async def test_REAL_scheduler_path_activation_then_tp_then_close_without_any_stub(registry):
+    """The normally scheduled hook: commit -> _refresh_alert_index_after_commit -> real schedule_rebuild_index ->
+    run_coroutine_threadsafe onto the loop -> _rebuild_with_retry -> build_triggers_index. No stub, no manual rebuild."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        await e.feed("99.5", "101")
+        assert e.types() == ["ACTIVATED"]
+        await e.feed("105", "111")  # TP1 is seen because the real scheduled rebuild refreshed the index
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+        await e.feed("115", "121")
+        assert e.types().count("TP2_HIT") == 1 and e.types().count("FINAL_CLOSE") == 1
+        assert e.rec().status == RecommendationStatusEnum.CLOSED
+    finally:
+        await e.stop()
+
+
+async def test_scheduler_failure_recovery_retry_and_missed_flag(registry, monkeypatch):
+    """A failed first rebuild read is retried (bounded); a miss with no running loop is remembered and honoured."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        monkeypatch.setattr(als, "_REBUILD_RETRY_DELAYS", (0, 0, 0))
+        real_build = e.svc.build_triggers_index
+        calls = {"n": 0}
+
+        async def flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("model: transient read failure")
+            return await real_build()
+        e.svc.build_triggers_index = flaky
+        await e.feed("99.5", "101")  # activation -> real scheduler -> first build raises, second succeeds
+        assert calls["n"] == 2
+        await e.feed("105", "111")
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
+        # loop not running at request time: nothing scheduled, the miss is remembered, then honoured by the runner step
+        e.svc._bg_loop = None
+        assert e.svc.schedule_rebuild_index() is False and e.svc._rebuild_missed is True
+        e.svc._bg_loop = asyncio.get_running_loop()
+        await e.svc._rebuild_if_missed()
+        assert e.svc._rebuild_missed is False
+    finally:
+        await e.stop()
+
+
+async def test_breakeven_move_then_real_router_tick_closes_through_the_real_lifecycle(registry, honour):
+    """BE move (real lifecycle) -> committed stop reaches the index -> tick through the real router -> real close."""
+    e = await _env(registry, honour)
+    try:
+        async def _be_price(asset, market):
+            return D("110")  # live price strictly above the new stop (BE guard)
+        e.life._fetch_breakeven_price = _be_price
+        await e.life.move_sl_to_breakeven_async(e.rec_id, e.s)
+        new_stop = D(str(e.rec().stop_loss))
+        assert new_stop > D("100")
+        await e.feed("99.9", "100.2", close="99.9")  # below the new BE stop, above the old stop 90
+        assert e.types()[-1] == "FINAL_CLOSE" and e.events()[-1][1] == "SL_HIT"
+        assert D(str(e.rec().exit_price)) == D("99.9")  # min(stop, observed)
+        assert e.rec().status == RecommendationStatusEnum.CLOSED
     finally:
         await e.stop()
