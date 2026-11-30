@@ -141,6 +141,35 @@ def rescale_to_entry(entry: Any, value: Any) -> tuple[Any, bool]:
     return value, False
 
 
+_NOT_PRICE_AFTER = re.compile(r"\s*(?:%|x\b|×|lev\b|leverage|pips?\b|نقطة|نقاط|مرة|رافعة)", re.IGNORECASE)
+_NOT_PRICE_BEFORE = re.compile(r"(?:lev|leverage|x|×|رافعة)\s*$", re.IGNORECASE)
+
+
+def _plain_price_literal(raw: str, literal: Any) -> bool:
+    """True when the literal occurs in the text as a plain integer token that is not a percent, a leverage or pips figure.
+    Decimal literals ("0.0004") are never scaled: a thousand times a small decimal is a different price."""
+    text = (raw or "").translate(_AR)
+    for t in price_tokens(raw):
+        if t["literal"] != literal or t["unit"]:
+            continue
+        a, b = t["span"]
+        tok = text[a:b]
+        if "." in tok or "," in tok:
+            continue
+        if _NOT_PRICE_AFTER.match(text[b:b + 12]) or _NOT_PRICE_BEFORE.search(text[max(0, a - 10):a]):
+            continue
+        return True
+    return False
+
+
+def _norm(v: Any) -> Decimal:
+    d = v if isinstance(v, Decimal) else Decimal(str(v))
+    s = format(d, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return Decimal(s or "0")
+
+
 def fix_units(raw: str, data: dict) -> tuple[dict, list]:
     """Engine-side unit expansion of an AI reading (entry, stop_loss, targets): first by an explicit K/الف token in the
     text, then by scale against the entry when the literal is in the text. Returns (new data, notes). Never adds a
@@ -152,12 +181,14 @@ def fix_units(raw: str, data: dict) -> tuple[dict, list]:
     def one(field: str, value: Any) -> Any:
         v2, span = expand_value(raw, value)
         if span is not None:
+            v2 = _norm(v2)
             notes.append({"field": field, "from": str(value), "to": str(v2), "basis": "UNIT_TOKEN"})
             return v2
         d = _d(str(value)) if value is not None else None
-        if d is not None and d in in_text:
+        if d is not None and d in in_text and _plain_price_literal(raw, d):
             v3, changed = rescale_to_entry(out.get("entry"), value)
             if changed:
+                v3 = _norm(v3)
                 notes.append({"field": field, "from": str(value), "to": str(v3), "basis": "SCALE_VS_ENTRY"})
                 return v3
         return value

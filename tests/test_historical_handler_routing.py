@@ -343,3 +343,30 @@ def test_an_all_empty_extraction_is_never_saved_it_is_queued_as_not_read(monkeyp
     asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
     assert e.staged == [] and e.discovered == [] and e.replies == [hr.PROCESSING_NOTE]
     assert q.get_by_update_id(db_session, 77) is not None
+
+
+def _empty_retry(monkeypatch, db_session, attempts):
+    from capitalguard.interfaces.telegram import historical_ai_retry as hr
+
+    empty = r.RoutingDecision(r.LOCAL_KEPT, True, "PARTIAL", "x", {"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []})
+
+    async def fake_route_text(local, text, ai_call, *a, **k):
+        return empty
+
+    monkeypatch.setattr(h, "route_text", fake_route_text)
+    e = _queueing_env(monkeypatch, "just a chat post", None, None, ai=lambda t: None)
+    state = {"defer": False, "job_id": None, "marked": False, "attempts": attempts}
+    tok = hr.RETRY_STATE.set(state)
+    try:
+        asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
+    finally:
+        hr.RETRY_STATE.reset(tok)
+    return e, state
+
+
+def test_empty_read_gets_exactly_one_retry_then_a_plain_non_signal_verdict(monkeypatch, db_session):
+    e, state = _empty_retry(monkeypatch, db_session, attempts=1)  # first retry run: another try is allowed
+    assert state["defer"] is True and e.replies == [] and e.staged == []
+    e, state = _empty_retry(monkeypatch, db_session, attempts=2)  # second run: final verdict, nothing saved
+    assert state["defer"] is False and e.staged == [] and e.discovered == []
+    assert len(e.replies) == 1 and "لا تحتوي توصية" in e.replies[0] and "مشغولة" not in e.replies[0] and "أعد" not in e.replies[0]

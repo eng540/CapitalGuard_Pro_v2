@@ -125,3 +125,21 @@ def test_routing_applies_the_unit_fix_only_when_the_flag_is_on(monkeypatch):
     on = asyncio.run(r.route_text(local, text, call))
     assert on.outcome == r.AI_PARSED and on.data["stop_loss"] == D(98000) and on.data["targets"][0]["price"] == D(95000)
     assert on.data["unit_fix"]
+
+
+@pytest.mark.parametrize("text,data", [
+    ("BTC long entry 96000 sl 2.5% tp 100 lev 100x", {"entry": 96000, "stop_loss": 2.5, "targets": [{"price": 100, "close_percent": 100}]}),
+    ("entry 96000 tp 100x", {"entry": 96000, "targets": [{"price": 100, "close_percent": 100}]}),
+    ("entry 96000 leverage 50 tp 95000", {"entry": 96000, "stop_loss": 50}),
+    ("entry 0.5 tp 0.0004", {"entry": 0.5, "targets": [{"price": 0.0004, "close_percent": 100}]}),
+    ("entry 96000 sl 5 pips", {"entry": 96000, "stop_loss": 5}),
+])
+def test_unit_fix_leaves_percent_leverage_pips_and_low_priced_decimals_alone(text, data):
+    out, notes = f.fix_units(text, data)
+    assert out == data and notes == []
+
+
+def test_unit_fix_output_is_a_plain_decimal():
+    out, _ = f.fix_units("Short entry 96000 stop 98.5K targets 95", {"entry": 96000, "stop_loss": 98.5, "targets": [{"price": 95, "close_percent": 100}]})
+    assert out["stop_loss"] == D(98500) and isinstance(out["stop_loss"], D) and str(out["stop_loss"]) == "98500"
+    assert str(out["targets"][0]["price"]) == "95000"

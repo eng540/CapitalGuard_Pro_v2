@@ -28,6 +28,21 @@ TRANSIENT_CLASSES = frozenset({
     "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED", "AI_AI_UNEXPECTED",
 })
 
+# The AI ANSWERED but read nothing. Not an outage: one retry, then a plain "no trade signal" verdict (nothing saved).
+EMPTY_READ = "AI_EMPTY_READ"
+EMPTY_READ_MAX_ATTEMPTS = 2
+
+
+async def defer_empty_read(update: Update, db_session) -> bool:
+    """True = handled (queued for the single retry, or retry pending). False = the caller gives the plain non-signal verdict."""
+    state = RETRY_STATE.get()
+    if state is not None:
+        if int(state.get("attempts") or 0) >= EMPTY_READ_MAX_ATTEMPTS:
+            return False
+        state["defer"] = True
+        return True
+    return await defer_provider_failure(update, db_session, "AI_PROVIDER_UNAVAILABLE")
+
 # Set only while the sweeper re-runs a stored message: the handler then reports "still failing" through this dict
 # instead of enqueuing again or replying.
 RETRY_STATE: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("ai_retry_state", default=None)
@@ -79,7 +94,7 @@ async def retry_job_callback(context) -> None:
             return  # gone, already finished, or not claimed: nothing to run
         payload = dict(job.update_json)
         attempts = job.attempts
-    state = {"defer": False, "job_id": job_id, "marked": False}
+    state = {"defer": False, "job_id": job_id, "marked": False, "attempts": attempts}
     token = RETRY_STATE.set(state)
     suppress = SUPPRESS_FAILURE_REPLY.set(True)
     error_code: Optional[str] = None
