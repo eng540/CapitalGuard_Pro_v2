@@ -12,7 +12,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy.orm import scoped_session, sessionmaker
+from sqlalchemy.orm import Session, scoped_session, sessionmaker
 
 from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -145,3 +145,76 @@ async def test_independent_read_session_is_closed_on_error(registry):
             seen["s"] = other
             raise ValueError("x")
     assert not seen["s"].in_transaction()
+
+
+class _SpySession(Session):
+    """Real Session that records the lifecycle calls made on it."""
+    calls = []
+
+    def commit(self):
+        type(self).calls.append("commit")
+        return super().commit()
+
+    def rollback(self):
+        type(self).calls.append("rollback")
+        return super().rollback()
+
+    def close(self):
+        type(self).calls.append("close")
+        return super().close()
+
+
+@pytest.fixture()
+def spy_factory(tmp_path, monkeypatch):
+    """A DEDICATED throwaway SQLite engine (own pool), so connection counts are exact and independent of other tests
+    that leave connections checked out on the shared session-scoped engine."""
+    from sqlalchemy import create_engine
+    engine = create_engine(f"sqlite:///{tmp_path / 'spy.db'}")
+    Base.metadata.create_all(engine)
+    _SpySession.calls = []
+    factory = sessionmaker(bind=engine, expire_on_commit=False, class_=_SpySession)
+    monkeypatch.setattr(uow, "_session_factory", factory)
+    yield engine
+    engine.dispose()
+
+
+async def test_independent_read_session_returns_its_connection_and_never_commits_on_the_normal_path(spy_factory):
+    engine = spy_factory
+    before = engine.pool.checkedout()
+    with uow.independent_read_session() as other:
+        other.query(Recommendation.id).first()  # a real read opens a real transaction and checks out a connection
+        assert other.in_transaction()
+        assert engine.pool.checkedout() == before + 1
+    assert engine.pool.checkedout() == before, "the connection must be back in the pool"
+    assert not other.in_transaction()
+    assert "commit" not in _SpySession.calls, "a read-only helper must never commit"
+    assert "rollback" in _SpySession.calls and _SpySession.calls.count("close") == 1
+
+
+async def test_independent_read_session_returns_its_connection_and_never_commits_on_the_exception_path(spy_factory):
+    engine = spy_factory
+    before = engine.pool.checkedout()
+    with pytest.raises(ValueError):
+        with uow.independent_read_session() as other:
+            other.query(Recommendation.id).first()
+            assert engine.pool.checkedout() == before + 1
+            raise ValueError("x")
+    assert engine.pool.checkedout() == before
+    assert "commit" not in _SpySession.calls
+    assert "rollback" in _SpySession.calls and _SpySession.calls.count("close") == 1
+
+
+async def test_reconcile_read_uses_one_owned_session_closed_without_commit_and_the_pool_is_balanced(registry, spy_factory):
+    s = registry()  # registry fixture runs first and binds _session_factory; spy_factory then replaces it
+    rec = _make_rec(s, 7805)
+    repo = RecommendationRepository()
+    svc, _ = _service(repo)
+    svc.active_triggers = {"BTCUSDT:Futures": [{"id": rec.id, "item_type": "recommendation", "stop_loss": Decimal("59565")}]}
+    _SpySession.calls = []
+    before = spy_factory.pool.checkedout()  # the spy engine is empty (its own file): the read finds no row, which is fine here
+
+    svc.reconcile_stop_from_db("recommendation", rec.id)
+
+    assert _SpySession.calls.count("close") >= 1 and "commit" not in _SpySession.calls
+    assert spy_factory.pool.checkedout() == before
+    assert registry.registry.has() and registry() is s and rec in s
