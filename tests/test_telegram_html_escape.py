@@ -217,7 +217,8 @@ async def test_events_cmd_escapes_value_error_text(monkeypatch):
     monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
     await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
                                 db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
-    _assert_escaped(msg.sent)
+    # An unknown ValueError text is no longer echoed at all (see test_commands_value_error_disclosure.py); nothing raw leaks.
+    assert msg.sent and P not in "".join(msg.sent) and "<b>ev" not in "".join(msg.sent)
 
 
 def _u16(s):
