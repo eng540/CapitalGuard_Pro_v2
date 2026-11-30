@@ -517,7 +517,7 @@ async def _run_extract_eval(message, items) -> None:
     log.info("extract eval started: %d item(s)", len(items))
     sink: list = []
     inflight: list = []
-    journal = ev.open_journal()
+    journal = ev.open_journal(ids=[str(i.get('id')) for i in items])
     aborted = None
     out = None
     try:
@@ -599,6 +599,11 @@ async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 items = [{"id": "single", "text": text}]
         if not items:
             await msg.reply_text("Send /extracteval with text, reply to a message, or attach a JSON file [{id, text}].", do_quote=True)
+            return
+        from capitalguard.application.services import single_truth_eval as _ev
+        dups = _ev.duplicate_ids(items)
+        if dups:
+            await msg.reply_text(f"Duplicate ids in the file ({len(dups)}): the ids must be unique. Nothing was read.", do_quote=True)
             return
         task = asyncio.get_running_loop().create_task(_run_extract_eval(msg, items))
         _EVAL_TASKS.add(task)

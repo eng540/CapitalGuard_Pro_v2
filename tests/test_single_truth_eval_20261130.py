@@ -290,7 +290,7 @@ def test_failure_during_another_callers_sleep_extends_the_wait_for_everyone():
     assert ts[1] - ts[0] >= 0.04                  # and the min gap still separates the two calls
 
 
-def test_next_at_is_never_lowered_by_a_wake():
+def test_a_shorter_cooldown_never_lowers_a_longer_one():
     g = _S.ProviderGate(min_gap=0.0, cooldowns=(0.05,))
     g.failed(retry_after=50.0)
     before = g._next_at
@@ -346,4 +346,44 @@ def test_journal_is_private_holds_no_source_text_and_survives_the_run(tmp_path):
     import os, json
     assert oct(os.stat(path).st_mode & 0o777) == "0o600" and oct(os.stat(os.path.dirname(path)).st_mode & 0o777) == "0o700"
     body = open(path).read()
-    assert "SECRET-SOURCE-TEXT" not in body and json.loads(body.splitlines()[0])["id"] == "a"
+    assert "SECRET-SOURCE-TEXT" not in body and json.loads(body.splitlines()[-1])["id"] == "a"
+
+
+def test_duplicate_input_ids_are_rejected():
+    async def call(text, feedback):
+        return {"message_kind": "NOT_SIGNAL"}
+    items = [{"id": "x", "text": "hello there friend"}, {"id": "x", "text": "another message here"}]
+    assert _ev.duplicate_ids(items) == ["x"]
+    with _pt.raises(ValueError):
+        _aio.run(_ev.evaluate(items, ai_call=call))
+
+
+def test_journal_header_lists_ordered_ids_and_name_is_unique(tmp_path):
+    import json
+    a = _ev.open_journal(str(tmp_path / "j"), ids=["b", "a", "c"])
+    b = _ev.open_journal(str(tmp_path / "j"), ids=["b"])
+    assert a != b
+    assert json.loads(open(a).readline()) == {"header": True, "input_ids": ["b", "a", "c"]}
+
+
+def test_running_out_of_caller_budget_does_not_cool_the_gate(monkeypatch):
+    async def call(text, feedback):
+        await _aio.sleep(5)
+    g = _S.ProviderGate(min_gap=0, cooldowns=(50.0,))
+    out = _aio.run(_S.read_single_truth("Long BTC entry 100 sl 90 tp 120", call, max_reasks=0, provider_retries=0, deadline=0.2, gate=g))
+    assert out.status == "PENDING" and g.wait_needed() == 0
+    monkeypatch.setattr(_S, "CALL_LIMIT", 0.1)
+    g2 = _S.ProviderGate(min_gap=0, cooldowns=(50.0,))
+    out = _aio.run(_S.read_single_truth("Long BTC entry 100 sl 90 tp 120", call, max_reasks=0, provider_retries=0, deadline=1000.0, gate=g2))
+    assert out.status == "PENDING" and g2.wait_needed() > 40          # a real full-call timeout does cool the gate
+
+
+def test_http_200_provider_error_is_a_transient_provider_error(monkeypatch):
+    class R:
+        status_code, headers = 200, {}
+        def json(self):
+            return {"status": "provider_error"}
+    monkeypatch.setenv("AI_SERVICE_URL", "http://ai/ai/parse")
+    with _pt.raises(_S.AiProviderError) as ei:
+        _aio.run(_ev.call_reader("text", None, client=_Client(R())))
+    assert ei.value.transient is True

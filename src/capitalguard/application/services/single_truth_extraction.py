@@ -65,7 +65,8 @@ class AiProviderError(Exception):
 
 
 class ProviderGate:
-    """Process-wide pacing and cooldown for the reader provider (eval and live path share it).
+    """Pacing and cooldown for the reader provider, per bot process. Today only the admin /extracteval path passes it to
+    read_single_truth; the live path does not use it, so live throttling is NOT covered. It is not a provider-key quota guard.
     A minimum gap between calls, and after a provider failure every caller waits out an escalating cooldown
     instead of hammering a rate-limited provider. It only delays: it never produces a reading and never hides a failure."""
 
@@ -107,6 +108,7 @@ class ProviderGate:
         self._streak = 0
 
 
+CALL_LIMIT = 45.0   # one provider call; a timeout at this limit is a real hung call, a shorter one only means the caller ran out of budget
 GATE = ProviderGate(min_gap=float(os.getenv("READER_MIN_GAP_SECONDS", "2.0") or 2.0))
 
 
@@ -504,7 +506,8 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
                 break
             try:
                 remaining = max(0.0, deadline - (clock() - started))
-                reply = await asyncio.wait_for(ai_call(text, feedback), timeout=min(45.0, remaining))
+                call_limit = min(CALL_LIMIT, remaining)
+                reply = await asyncio.wait_for(ai_call(text, feedback), timeout=call_limit)
                 if gate is not None:
                     gate.succeeded()
                 break
@@ -515,9 +518,10 @@ async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
                 if not exc.transient:
                     break
             except (asyncio.TimeoutError, TimeoutError):
+                full_timeout = call_limit >= CALL_LIMIT
                 last_error = AiProviderError("timeout")
-                if gate is not None:
-                    gate.failed()          # a hung provider call cools the shared gate like any other transient failure
+                if gate is not None and full_timeout:
+                    gate.failed()          # a full provider-call timeout cools the gate; running out of the caller's own budget does not
         if reply is _NO_REPLY:
             return Outcome(PENDING, reading, failures, attempt, error=str(last_error))
         try:

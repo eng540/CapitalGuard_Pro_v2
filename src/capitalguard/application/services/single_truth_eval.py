@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import time
 from collections import Counter
 from typing import Any, Optional
@@ -122,16 +123,28 @@ def account_for_all(items: list, results: list, inflight: Optional[list] = None)
     return out
 
 
-def open_journal(directory: Optional[str] = None) -> Optional[str]:
+def duplicate_ids(items: list) -> list:
+    seen, dup = set(), []
+    for it in items:
+        iid = str(it.get("id"))
+        if iid in seen and iid not in dup:
+            dup.append(iid)
+        seen.add(iid)
+    return dup
+
+
+def open_journal(directory: Optional[str] = None, ids: Optional[list] = None) -> Optional[str]:
     """A private (0600) JSONL file inside a private (0700) directory. Rows hold ids, statuses and readings, never the source
-    text. Railway disk is ephemeral: it survives a task failure or a failed delivery, not a redeploy. Returns None if unwritable."""
+    text. The first line is a header with the ordered input ids, so unreached ids are recoverable from the journal alone
+    (no automatic resume). Railway disk is ephemeral: it survives a task failure or a failed delivery, not a redeploy. Returns None if unwritable."""
     directory = directory or os.getenv("EXTRACTEVAL_JOURNAL_DIR") or "/tmp/extracteval"
     try:
         os.makedirs(directory, mode=0o700, exist_ok=True)
         os.chmod(directory, 0o700)
-        path = os.path.join(directory, "journal_%d.jsonl" % int(time.time()))
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        path = os.path.join(directory, "journal_%d_%s.jsonl" % (int(time.time()), secrets.token_hex(6)))
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
         os.close(fd)
+        _journal(path, {"header": True, "input_ids": [str(i) for i in (ids or [])]})
         return path
     except OSError as exc:
         log.warning("extract eval journal unavailable: %s", type(exc).__name__)
@@ -150,10 +163,13 @@ def _journal(path: Optional[str], row: dict) -> None:
 
 async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, sink: Optional[list] = None,
                    item_timeout: float = ITEM_TIMEOUT, journal: Optional[str] = None, inflight: Optional[list] = None, **reader_kw) -> dict:
-    """items: [{"id": str, "text": str}]. Sequential (free-tier friendly), paced by the shared provider gate.
+    """items: [{"id": str, "text": str}] with unique ids (duplicates raise ValueError). Sequential, paced by the bot-process
+    provider gate (the live path does not use it).
     Every finished item is appended to `sink` and to the private journal as it completes, so an abort or a failed
     delivery keeps the work. `inflight` names the item being read. A failed, timed-out or rate-limited read is PENDING,
     never READ, and never dropped; items not read are NOT_EVALUATED rows, so every input id is accounted for."""
+    if duplicate_ids(items):
+        raise ValueError("duplicate input ids")
     results = sink if sink is not None else []
     accepted = items[:MAX_ITEMS]
     reader_kw.setdefault("deadline", ITEM_DEADLINE)
