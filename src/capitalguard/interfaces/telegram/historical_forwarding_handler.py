@@ -8,7 +8,7 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from sqlalchemy import select
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import ReplyParameters, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters
 
 from capitalguard.application.services.frictionless_ingestion_service import (
@@ -690,9 +690,9 @@ async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_s
         else:
             reason = "خدمة التحليل غير متاحة"
         extra = " نص الرسالة لا يحتوي توصية، لكن لم أتمكن من قراءة الصورة." if text_not_signal else ""
-        await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.", do_quote=True, allow_sending_without_reply=True)
+        await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
     else:
-        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.", do_quote=True, allow_sending_without_reply=True)
+        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
 
 
 _CONTROLLED_ERRORS = (HistoricalSignalValidationError, HistoricalOwnerReviewError, HistoricalEvidenceIngestionError)
@@ -875,7 +875,7 @@ async def direct_historical_forward_handler(
             reading = checked_reading(image_result.get("data"))
         mark_retry_done(db_session)
         if reading:
-            await message.reply_text(unverified_reading_text(reading), do_quote=True, allow_sending_without_reply=True)
+            await message.reply_text(unverified_reading_text(reading), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
         else:
             await _reject_unstaged(message, NON_SIGNAL)
         return
@@ -952,7 +952,7 @@ async def direct_historical_forward_handler(
     context.user_data[AUTO_BATCH_KEY] = batch.id
 
     if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):
-        progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", do_quote=True, allow_sending_without_reply=True)
+        progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
         context.user_data[AUTO_PROGRESS_MESSAGE_KEY] = progress_message.message_id
         context.user_data[AUTO_REPLY_TO_KEY] = message.message_id
 

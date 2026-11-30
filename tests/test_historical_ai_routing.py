@@ -269,6 +269,8 @@ def test_reject_reply_names_the_real_cause():
     from capitalguard.interfaces.telegram import historical_forwarding_handler as h
 
     class M:
+        message_id = 11
+
         def __init__(self):
             self.t = None
 

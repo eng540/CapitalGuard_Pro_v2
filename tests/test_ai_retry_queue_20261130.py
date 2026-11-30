@@ -71,6 +71,7 @@ def test_mark_done_clears_error(db_session):
 
 class _Msg:
     chat_id = 5
+    message_id = 11
 
     def __init__(self):
         self.sent = []

@@ -9,7 +9,7 @@ import contextvars
 import logging
 from typing import Any, Optional
 
-from telegram import Update
+from telegram import ReplyParameters, Update
 
 from capitalguard.application.services import ai_retry_queue as q
 from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
@@ -98,7 +98,7 @@ async def defer_provider_failure(update: Update, db_session, failure_class, no_s
     except Exception as exc:  # type only: the update can hold user text
         log.error("AI retry enqueue failed: error_type=%s", type(exc).__name__)
         return False
-    await message.reply_text(PROCESSING_NOTE, do_quote=True, allow_sending_without_reply=True)
+    await message.reply_text(PROCESSING_NOTE, reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
     return True
 
 
@@ -139,7 +139,7 @@ async def retry_job_callback(context) -> None:
         # Enough independent "no signal here" readings while the rest were only busy: give the agreed plain verdict
         # once, quoting the original. The job stays queued and a later success still replies as a follow-up.
         try:
-            await update.message.reply_text(NO_SIGNAL_VERDICT, do_quote=True, allow_sending_without_reply=True)
+            await update.message.reply_text(NO_SIGNAL_VERDICT, reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
             verdict_sent = True
         except Exception as exc:  # type only: a failed send must not lose the job or leak text
             log.error("AI retry no-signal verdict send failed: error_type=%s", type(exc).__name__)
@@ -153,7 +153,7 @@ async def retry_job_callback(context) -> None:
     note = EXHAUSTED_NOTE if (new_status == q.EXHAUSTED and attempts == q.MAX_ATTEMPTS) else ABANDONED_NOTE if new_status == q.ABANDONED else None
     if note and update is not None and update.message is not None:
         try:
-            await update.message.reply_text(note, do_quote=True, allow_sending_without_reply=True)
+            await update.message.reply_text(note, reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
         except Exception as exc:
             log.error("AI retry exhausted note failed: error_type=%s", type(exc).__name__)
 

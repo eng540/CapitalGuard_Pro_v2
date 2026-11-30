@@ -202,6 +202,7 @@ def test_route_image_defaults_to_zero_without_the_count():
 
 class _Msg:
     chat_id = 5
+    message_id = 11
 
     def __init__(self):
         self.sent = []

@@ -14,7 +14,7 @@ import logging
 import re
 import time
 
-from telegram import Update
+from telegram import ReplyParameters, Update
 from telegram.ext import Application, ContextTypes, MessageHandler, TypeHandler, filters
 
 from .session import KEY_AWAITING_INPUT
@@ -160,9 +160,9 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
         verdict = hint_decision(getattr(update.effective_user, "id", None))
         if verdict == "ok":
-            await update.message.reply_text(HINT_TEXT, do_quote=True, allow_sending_without_reply=True)
+            await update.message.reply_text(HINT_TEXT, reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
         elif verdict == "notice":
-            await update.message.reply_text("⏳ وصلتني رسائل كثيرة غير مفهومة خلال دقيقة، لن أرد على كل واحدة. أرسل توصية واضحة أو أعد توجيهها من القناة.", do_quote=True, allow_sending_without_reply=True)
+            await update.message.reply_text("⏳ وصلتني رسائل كثيرة غير مفهومة خلال دقيقة، لن أرد على كل واحدة. أرسل توصية واضحة أو أعد توجيهها من القناة.", reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
     except Exception as exc:
         log.warning("unrecognized_text reply failed: error_type=%s", type(exc).__name__)
 
@@ -178,7 +178,7 @@ async def reply_to_typed_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         if verdict == "silent":
             return
         if verdict == "notice":
-            await update.message.reply_text("⏳ وصلت صور كثيرة خلال وقت قصير. سأقرأ الصور بعد دقيقة، أعد إرسالها حينها.", do_quote=True, allow_sending_without_reply=True)
+            await update.message.reply_text("⏳ وصلت صور كثيرة خلال وقت قصير. سأقرأ الصور بعد دقيقة، أعد إرسالها حينها.", reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
             return
         from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
 
@@ -186,7 +186,7 @@ async def reply_to_typed_photo(update: Update, context: ContextTypes.DEFAULT_TYP
     except Exception as exc:
         log.warning("unrecognized_text photo reply failed: error_type=%s", type(exc).__name__)
         try:
-            await update.message.reply_text("⚠️ تعذّرت قراءة الصورة الآن. أعد إرسالها بعد قليل.", do_quote=True, allow_sending_without_reply=True)
+            await update.message.reply_text("⚠️ تعذّرت قراءة الصورة الآن. أعد إرسالها بعد قليل.", reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True))
         except Exception as exc2:
             log.warning("unrecognized_text photo failure notice failed: error_type=%s", type(exc2).__name__)
 

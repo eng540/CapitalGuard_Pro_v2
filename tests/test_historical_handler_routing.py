@@ -28,7 +28,7 @@ class Env:
 
             async def reply_text(s, t, **k):
                 env.replies.append(t)
-                env.quoted.append(k.get("do_quote") and k.get("allow_sending_without_reply"))
+                env.quoted.append(bool(k.get("reply_parameters") and k["reply_parameters"].message_id == s.message_id and k["reply_parameters"].allow_sending_without_reply))
                 return SimpleNamespace(message_id=1)
 
         self.update = SimpleNamespace(message=Msg(), effective_chat=SimpleNamespace(type="private"))
