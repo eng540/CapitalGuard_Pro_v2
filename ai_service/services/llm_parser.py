@@ -89,6 +89,52 @@ def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _is_number(value) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    try:
+        float(str(value).replace(",", ""))
+        return True
+    except ValueError:
+        return False
+
+
+def _schema_ok(data: Dict[str, Any]) -> bool:
+    """The fixed signal schema: asset (string), side (LONG or SHORT), entry and stop_loss (numbers), targets (list)."""
+    if not isinstance(data, dict):
+        return False
+    if not isinstance(data.get("asset"), str) or not data["asset"].strip():
+        return False
+    if str(data.get("side", "")).strip().upper() not in {"LONG", "SHORT"}:
+        return False
+    for key in ("entry", "stop_loss"):
+        if not _is_number(data.get(key)):
+            return False
+    targets = data.get("targets")
+    return isinstance(targets, list)
+
+
+def _classify_llm_output(raw: str):
+    """("ok", data) | ("content", None) | ("malformed", None).
+    malformed = not a JSON object, or an object that breaks the schema: the route is counted as failed and the next
+    route answers. content = valid JSON that says there is no signal (or inconsistent numbers): a verdict."""
+    try:
+        json_str = _safe_outer_json_extract(raw)
+        data = json.loads(json_str) if json_str else None
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        return "malformed", None
+    if data.get("error"):
+        return "content", None
+    if not _schema_ok(data):
+        return "malformed", None
+    parsed = _normalize_llm_output(raw)
+    return ("ok", parsed) if parsed else ("content", None)
+
+
 async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
     router = get_provider_router()
     rate_limited = False
@@ -105,7 +151,12 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             success, body, status, _ = await _post_with_retries(route.api_url, route.headers(), payload)
         if success:
             raw_text = extract_text_response(body)
-            parsed = _normalize_llm_output(raw_text)
+            verdict, parsed = _classify_llm_output(raw_text)
+            if verdict == "malformed" and (raw_text or "").strip():
+                # Prose or a schema-breaking object is never parsed: count the route as failed and try the next one.
+                router.record_failure(route, 200)
+                log.warning("AI text route returned malformed output route=%s status=%s", route.route_name, status)
+                continue
             if parsed:
                 router.record_success(route)
                 log.info("AI text route succeeded route=%s status=%s", route.route_name, status)
