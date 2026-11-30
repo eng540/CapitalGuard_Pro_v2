@@ -258,6 +258,21 @@ async def _safe_edit_historical_message(
     )
 
 
+async def _send_historical_html(bot, *, chat_id: int, text: str, reply_markup=None):
+    """Send a card built for Telegram HTML. If Telegram rejects the markup, send plain text
+    with tags removed and entities decoded, so users never see raw tags or &gt;."""
+    import html as _html
+    import re as _re
+    from telegram.constants import ParseMode
+    from telegram.error import BadRequest
+
+    try:
+        return await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+    except BadRequest:
+        plain = _html.unescape(_re.sub(r"<[^>]+>", "", text or ""))
+        return await bot.send_message(chat_id=chat_id, text=plain, reply_markup=reply_markup)
+
+
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     batch_id = data.get("batch_id")
@@ -533,7 +548,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             edited = False
         if not edited:
-            await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+            await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup)
     except Exception as exc:
         log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
         error_text = "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."

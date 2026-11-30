@@ -96,6 +96,40 @@ def _value(source: Any, key: str, default: Any = None) -> Any:
     return getattr(source, key, default)
 
 
+_REPLAY_STATUS_AR = {
+    "COMPLETED": "اكتملت",
+    "COMPLETED_UNVERIFIABLE": "اكتملت (تعذر التحقق الكامل)",
+    "REPLAY_PARTIAL": "جزئية",
+    "PARTIAL_WINDOW": "جزئية",
+    "FAILED": "تعذر إكمالها",
+    "REPLAY_FAILED": "تعذر إكمالها",
+    "PROVIDER_UNAVAILABLE": "بيانات السوق غير متاحة",
+    "ACTIVE": "الصفقة نشطة",
+    "PENDING_ORDER": "بانتظار الدخول",
+    "ACTIVE_POSITION": "الصفقة نشطة",
+}
+_REPLAY_EVENT_AR = {
+    "ACTIVATED": "تفعيل الدخول",
+    "SL": "ضرب الوقف",
+    "CLOSE": "إغلاق",
+    "AMBIGUOUS": "غير محسوم",
+}
+
+
+def _replay_status_ar(value: Any) -> str:
+    key = str(value or "").upper()
+    return _text(_REPLAY_STATUS_AR.get(key, value))
+
+
+def _replay_event_ar(value: Any) -> str:
+    key = str(value or "").upper()
+    if key in _REPLAY_EVENT_AR:
+        return _text(_REPLAY_EVENT_AR[key])
+    if key.startswith("TP") and key[2:].isdigit():
+        return _text(f"تحقيق الهدف {key[2:]}")
+    return _text(value)
+
+
 def _text(value: Any, default: str = "—") -> str:
     if value is None or value == "":
         return default
@@ -450,9 +484,9 @@ def build_batch_summary(
             replay = _value(item, "_replay", {}) or {}
             replay_status = replay.get("replay_status")
             if replay_status:
-                detail = f"المحاكاة: {_text(replay_status)} · أحداث {_text(replay.get('event_count', 0))}"
+                detail = f"المحاكاة: {_replay_status_ar(replay_status)} · أحداث {_text(replay.get('event_count', 0))}"
                 if replay.get("last_event"):
-                    detail += f" · آخر حدث {_text(replay.get('last_event'))}"
+                    detail += f" · آخر حدث {_replay_event_ar(replay.get('last_event'))}"
                 lines.append(f"   {detail}")
     if incomplete or unavailable:
         lines.append("تظهر التفاصيل الكاملة لكل عنصر، ويمكنك تعديل القيم الناقصة بسرعة من Web.")
