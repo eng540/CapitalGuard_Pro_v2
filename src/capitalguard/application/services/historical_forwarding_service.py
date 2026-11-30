@@ -337,6 +337,10 @@ class HistoricalForwardingService:
             "previous_revision_id": None,
             "replay": replay_payload,
             "canonical_signal": canonical_signal_payload,
+            # When the first extraction needed completion or had conflicting values, no signal exists yet:
+            # the stored reading from the first receipt is the only record of the values, so the duplicate card shows it.
+            "previous_semantic_projection": dict((previous_receipt.metadata_json or {}).get("semantic_projection") or {}) if previous_receipt is not None else {},
+            "previous_decision_reading": dict((previous_receipt.metadata_json or {}).get("decision_reading") or {}) if previous_receipt is not None else {},
             "status": "ALREADY_REGISTERED",
         }
 
