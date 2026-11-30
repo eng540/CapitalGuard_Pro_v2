@@ -171,5 +171,31 @@ Rules for every row: proposed only, nothing built. "Today" = verified in code in
 | Timeframe / thesis | `timeframe`, `rationale` | length <= 200 | None |
 | Schedule | `publish_at` | future, <= 30 days | None |
 
-## 9. Live-run findings
-Pending the executor's live run (8 recommendations through /rec, /editor, /newrec). The experience log will be added as section 10 and the "what exists" column re-checked against it.
+## 9. Live-run findings (executor, 8 paper recommendations R-000009..R-000016, private test channel)
+Rule used below: a feature is "available" only with code evidence AND a live observation; "not available" only after a code search and a live attempt. Rows marked (code only) still wait for the live attempt.
+
+CORRECTION. Sections 4 and 7 were written from the /rec, /editor and pin screens only. They marked several features missing that exist in the trade panel (opened from /open) and in the web app (/new). This section replaces those rows.
+
+| Feature | Status | Where (code) | Live evidence | Presentation and experience |
+|---|---|---|---|---|
+| Create via /rec, /editor, builder | Available | commands.py, conversation_handlers.py | Live: 8 recs created | /rec with inline args re-shows usage (no "send it as next message" note). Builder: 4 steps, stale session swallows a typed asset ("لم أفهم") with no expiry notice. |
+| Spot / Futures | Available | builder "Change Market", `Market:` line in /editor | Live: ADA SPOT tracked | The confirm card and the pin never show the market, so it cannot be verified after creation. |
+| Order type LIMIT / MARKET / STOP_MARKET | Available | `order_type` column, builder buttons, web app | Live: SOL and DOGE MARKET | Clear. |
+| Per-target close % | Available | `targets[].close_percent`, `60000@50` in the editor, percent bar in the web app | Live: confirm card shows "TPn (100%)" | Shown, but not editable from the confirm card. |
+| Partial close of an open trade | Available | panel buttons Close 25% / 50% / custom % | Live: button seen on the trade detail | Works from /open, not from the pin. |
+| Full close (market or price) | Available | panel | Live: button seen | |
+| Move SL to breakeven, fixed profit stop, trailing stop | Available | "إدارة المخاطرة/الخروج", `profit_stop_*`, `break_even_*` | Live: menu seen. Trailing prompt says only "Enter Trailing Step: Reply here"; "0.5%" gave "Invalid number" | UX gap: accepted format is not stated. |
+| Edit entry / SL / targets / notes after publish | Available | panel "تعديل البيانات" | Live: Edit Data button seen | The pin shows PENDING and offers no edit; edits live in /open. |
+| Cancel before publish | Available | "Cancel Creation" | Live | After publish only Close exists. |
+| Leverage | Partly | web app slider (create_trade.html) stored as note "Lev: Nx"; card shows it only if present | Live: pending the /new attempt | No leverage field in /rec, /editor or the builder; no column; display only. |
+| Publish to channels | Available | Publish Now / Select Channels | Live | "Publish Now" does not say which channels. |
+| Per-rec event history /events | Bug, fixed in v18 (deployed a8a3a5a9) | commands.py | Live: both displayed IDs rejected before the fix | Accepts R-000013, OWNER/R-000013, REC-..., T-/TRD-... and the internal number. |
+| /help completeness | Gap | commands.py help text | Live: /help lists /start /portfolio /export /newrec /channels only | /rec /editor /open /events and admin commands are undocumented. |
+| Admin audit command | Bug, fix ready (v19, in review) | admin_commands.py | Live: the bot was silent for ~4 minutes during the run | Audit now runs in the background. |
+| Entry range / DCA on a recommendation | Not available | one `entry` column; the range exists only on forwarded historical cards | Live attempt pending | Display only on forwarded cards. |
+| Expiry / time frame of a recommendation | Not available | no column; "expiry" exists only for chat sessions | Live attempt pending | |
+| Risk % and position size | Not available to the user | RiskService / AutoTradeService exist, nothing calls them from a bot screen or web page | Live attempt pending | |
+| Margin mode | Not available | no field anywhere | Live attempt pending | |
+
+## 10. Open items for this map
+Live attempts still owed for: leverage in /new, the four "not available" rows, and the live outcomes of the 8 recs as their levels trigger (XRP entry already triggered). Section 8 stays as the input specification for the missing features; the per-feature designs follow in a separate document.
