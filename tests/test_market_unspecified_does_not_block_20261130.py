@@ -198,6 +198,7 @@ def test_futures_first_and_no_fallback_when_futures_candles_exist(db_session, sw
     provider = SeriesProvider("ok")
     item = _run_with(db_session, provider)["items"][0]
     assert provider.markets == ["FUTURES"] and item["assumed_market"] == "FUTURES" and item["market_fallback"] is False
+    assert item.get("replay_status") == "REPLAY_PARTIAL"
 
 
 @pytest.mark.parametrize("mode", ["error", "empty"])
@@ -208,7 +209,8 @@ def test_futures_unavailable_falls_back_to_spot_and_says_so(db_session, switch, 
     item = result["items"][0]
     assert provider.markets == ["FUTURES", "SPOT"]
     assert item["assumed_market"] == "SPOT" and item["market_fallback"] is True and item["market_assumed"] is True
-    assert result["failed"] == 0 and item["replay_status"] in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "ACTIVE", "PENDING_ORDER"} or item.get("replay_status")
+    assert result["failed"] == 0 and result["progressed"] == 1
+    assert item.get("replay_status") == "REPLAY_PARTIAL"  # same status the plain FUTURES run gets with these fixture candles
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     base = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}]}
     text = build_single_result_card(base, temporal_route="HISTORICAL_CANDIDATE", replay_result={**item, "replay_status": "COMPLETED", "lifecycle_status": "CLOSED_TARGETS"}).text
@@ -228,3 +230,64 @@ def test_a_stated_market_never_falls_back(db_session, switch):
     provider = SeriesProvider("error")
     result = _run_with(db_session, provider, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
     assert "SPOT" not in provider.markets and result["failed"] == 1
+
+
+def test_one_series_for_the_whole_run_even_when_futures_fails_on_a_later_fetch(db_session, switch, monkeypatch):
+    switch(True, "FUTURES")
+    _run_with(db_session, SeriesProvider("ok"))
+    sig = db_session.execute(select(HistoricalSignal)).scalars().first()
+    sig.market = None
+    log = []
+
+    class Flaky:
+        """FUTURES serves the first fetch and returns nothing for the second (gap / pre-listing window)."""
+        def __init__(self):
+            self.futures_calls = 0
+
+        def fetch(self, **kw):
+            log.append(kw["market"])
+            if kw["market"] == "FUTURES":
+                self.futures_calls += 1
+                if self.futures_calls >= 2:
+                    return [], "fake://futures"
+            return list(_candles()), "fake://x"
+
+    def impl(self, session, provider=None, **kw):
+        series = self._fetch_market(sig)
+        provider.fetch(asset="BTCUSDT", market=series)
+        provider.fetch(asset="BTCUSDT", market=series)
+        return {"status": "COMPLETED", "series_seen": series}
+
+    monkeypatch.setattr(R, "_replay_g6_checked", impl)
+    out = R().replay_g6(db_session, signal_id=sig.id, materialization_id=1, start=None, replay_end=None, provider=Flaky())
+    assert log == ["FUTURES", "FUTURES", "SPOT", "SPOT"]           # the aborted attempt is redone entirely on one series
+    assert out["series_seen"] == "SPOT" and out["assumed_market"] == "SPOT" and out["market_fallback"] is True
+
+
+@pytest.mark.parametrize("futures,expected_series_key", [("ok", ["FUTURES"]), ("error", [None])])
+def test_the_run_is_stored_under_the_series_actually_used(db_session, switch, monkeypatch, futures, expected_series_key):
+    """FUTURES run -> fingerprint carries FUTURES; fallback run -> the legacy (SPOT) fingerprint, so a stored run always
+    matches the series of its candles. The aborted FUTURES attempt is rolled back and leaves no run behind."""
+    seen = []
+    real = R._request_fingerprint
+
+    def spy(**kw):
+        seen.append(kw.get("market_series"))
+        return real(**kw)
+
+    monkeypatch.setattr(R, "_request_fingerprint", staticmethod(spy))
+    switch(True, "FUTURES")
+    _run_with(db_session, SeriesProvider(futures))
+    from capitalguard.infrastructure.db.models import HistoricalReplayRun
+    assert db_session.execute(select(HistoricalReplayRun)).scalars().all().__len__() == 1
+    final = [x for x in seen]
+    assert final[-1] == expected_series_key[0]
+
+
+def test_every_fetch_site_passes_market_by_keyword_and_the_cache_key_has_the_market():
+    src = pathlib.Path("src/capitalguard/application/services/historical_market_replay_service.py").read_text()
+    import re
+    sites = re.findall(r"(?:fetch_with_coverage|\.fetch)\((.*?)\n?\s*\)\s*(?:\n|$)", src, re.S)
+    calls = [m for m in re.findall(r"\.fetch(?:_with_coverage)?\(([^()]*(?:\([^()]*\)[^()]*)*)\)", src) if "asset=" in m]
+    assert calls and all("market=" in c for c in calls)
+    assert "candle.market.upper() if candle.market else None, candle.open_time" in src
