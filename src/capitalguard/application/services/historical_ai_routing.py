@@ -104,32 +104,54 @@ def _consistency_report(consistency: FinancialConsistencyService | None, hydrate
         return None
 
 
-def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any], check_identity: bool) -> list:
+def _is_default_allocation(pcts: list) -> bool:
+    """The historical local parser never reads percentages from text: it emits 0 for every target except a
+    conventional 100 on the last. That pattern is an unobserved gap the model may fill, not a reading to defend."""
+    return all(p == 0.0 for p in pcts[:-1]) and (not pcts or pcts[-1] in (0.0, 100.0))
+
+
+def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any]) -> list:
     """Fields where a value the local parser actually observed disagrees with the model's reading. Only observed
-    fields are compared (a missing local field is a gap to fill, not a conflict); asset/side identity is checked
-    only for a complete local parse."""
+    fields are compared (a missing local field is a gap to fill, not a conflict). Asset/side identity is checked
+    for any staged local so numbers from different instruments or directions never merge silently; an explicitly
+    observed target allocation (anything but the parser's 0/100 convention) is compared per target price."""
     fields: list = []
-    if check_identity:
-        local_asset = str(local_data.get("asset") or "").upper()
-        local_side = str(local_data.get("side") or "").upper()
-        if local_asset and local_asset != hydrated["asset"]:
-            fields.append("asset")
-        if local_side and local_side != hydrated["side"]:
-            fields.append("side")
+    local_asset = str(local_data.get("asset") or "").upper()
+    local_side = str(local_data.get("side") or "").upper()
+    if local_asset and local_asset != hydrated["asset"]:
+        fields.append("asset")
+    if local_side and local_side != hydrated["side"]:
+        fields.append("side")
     local_entry = _dec(local_data.get("entry"))
     if local_entry is not None and local_entry != hydrated["entry"]:
         fields.append("entry")
     local_stop = _dec(local_data.get("stop_loss"))
     if local_stop is not None and local_stop != hydrated["stop_loss"]:
         fields.append("stop_loss")
-    ai_target_prices = {t["price"] for t in hydrated["targets"]}
-    local_target_prices = [
-        price
-        for price in (_dec(t.get("price")) if isinstance(t, dict) else _dec(t) for t in (local_data.get("targets") or []))
-        if price is not None
-    ]
-    if any(price not in ai_target_prices for price in local_target_prices):
+    local_targets: list = []
+    for t in (local_data.get("targets") or []):
+        if isinstance(t, dict):
+            price = _dec(t.get("price"))
+            try:
+                pct = float(t.get("close_percent") or 0.0)
+            except (TypeError, ValueError):
+                pct = None
+        else:
+            price, pct = _dec(t), None
+        local_targets.append((price, pct))
+    ai_by_price = {t["price"]: t for t in hydrated["targets"]}
+    if any(price is not None and price not in ai_by_price for price, _ in local_targets):
         fields.append("targets")
+    observed_pcts = [pct for _, pct in local_targets if pct is not None]
+    if observed_pcts and not _is_default_allocation(observed_pcts):
+        # Allocation changes real financial outcomes: a differing observed close_percent is a reviewable conflict.
+        for price, pct in local_targets:
+            if price is None or pct is None:
+                continue
+            ai_t = ai_by_price.get(price)
+            if ai_t is not None and float(ai_t["close_percent"]) != pct:
+                fields.append("close_percent")
+                break
     return fields
 
 
@@ -193,8 +215,9 @@ async def route_text_ai_first(
     Order:
     1. `ai_call` is None (AI not configured) -> legacy local-first `route_text` semantics, unchanged.
     2. AI success + hydrated + financially consistent -> AI_PARSED; the model fills gaps in the local reading.
-       Any disagreement on a field the local parser actually observed (entry, stop or target prices for any
-       staged local; asset/side identity for a complete local parse) is a CONFLICT, never a silent override:
+       Any disagreement on a field the local parser actually observed (asset/side identity, entry, stop or
+       target prices, or an explicitly observed target allocation, for any staged local) is a CONFLICT, never a
+       silent override:
        the local result is staged for review with failure_class AI_LOCAL_CONFLICT, the conflicting fields are
        named in `conflicts`, and the model's full candidate reading is retained in `ai_candidate`.
     3. AI explicit no-signal -> a local result with any real price field is still staged for review
@@ -248,7 +271,7 @@ async def route_text_ai_first(
     if report is None or not report.is_consistent:
         return failed("AI_INCONSISTENT_DATA")
     if local_complete or local_keeper:
-        conflict_fields = _observed_conflicts(d, hydrated, check_identity=local_complete)
+        conflict_fields = _observed_conflicts(d, hydrated)
         if conflict_fields:
             # The model may never silently override a deterministic observation: stage the local reading and keep
             # the model's candidate values with provenance for review.

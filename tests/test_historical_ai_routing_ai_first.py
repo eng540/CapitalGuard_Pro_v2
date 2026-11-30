@@ -263,3 +263,56 @@ def test_consistency_check_raising_is_treated_as_inconsistent_never_crashes():
     d2 = asyncio.run(r.route_text(PARSER.parse(NOISE), NOISE, Spy(_reply()), consistency=RaisingConsistency()))
     assert (d2.outcome, d2.stage) == (r.PROVIDER_FAILURE, False)
     assert d2.failure_class == "AI_INCONSISTENT_DATA"
+
+
+# --- r3: allocation disagreement and partial-local identity are conflicts, never silent merges ---
+
+def _local(parse_status, data, path="test_harness"):
+    from types import SimpleNamespace
+    return SimpleNamespace(parse_status=parse_status, parser_path=path, data=data)
+
+
+OBSERVED_5050 = {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("100"), "stop_loss": Decimal("90"),
+                 "targets": [{"price": Decimal("110"), "close_percent": 50.0}, {"price": Decimal("120"), "close_percent": 50.0}]}
+
+
+def test_observed_allocation_disagreement_is_flagged_conflict():
+    # An intake source that DID observe a 50/50 allocation vs the model's 0/100: financial outcomes differ,
+    # so both candidates are preserved for review rather than the model silently winning.
+    reply = _reply(targets=[{"price": 110, "close_percent": 0}, {"price": 120, "close_percent": 100}])
+    d = asyncio.run(r.route_text_ai_first(_local("PARSED", OBSERVED_5050), "x", Spy(reply)))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "close_percent" in d.conflicts
+    assert d.ai_candidate["targets"][1]["close_percent"] == 100.0
+    assert d.data["targets"][0]["close_percent"] == 50.0
+
+
+def test_observed_allocation_agreement_is_not_a_conflict():
+    d = asyncio.run(r.route_text_ai_first(_local("PARSED", OBSERVED_5050), "x", Spy(_reply())))
+    assert d.outcome == r.AI_PARSED and d.conflicts == ()
+    assert [t["close_percent"] for t in d.data["targets"]] == [50.0, 50.0]
+
+
+def test_default_allocation_pattern_is_a_gap_the_model_fills():
+    # The historical parser never reads percentages from text: its 0/100 convention is unobserved, so the
+    # model's 50/50 allocation fills the gap without a conflict (accepted r1/r2 behavior pinned).
+    d = go(SIGNAL, Spy(_reply()))
+    assert d.outcome == r.AI_PARSED and "close_percent" not in d.conflicts
+    assert [t["close_percent"] for t in d.data["targets"]] == [50.0, 50.0]
+
+
+def test_partial_local_asset_conflict_blocks_cross_asset_merge():
+    # Partial keeper local observed BTCUSDT; the model's ETHUSDT numbers must not merge into it silently.
+    d = go(PARTIAL, Spy(_reply(asset="ETHUSDT")))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "asset" in d.conflicts
+    assert d.data["asset"] == "BTCUSDT"
+    assert d.ai_candidate["asset"] == "ETHUSDT"
+
+
+def test_partial_local_side_conflict_blocks_cross_side_merge():
+    short = _reply(side="SHORT", stop_loss=110, targets=[{"price": 90, "close_percent": 100}])
+    d = go(PARTIAL, Spy(short))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "side" in d.conflicts
+    assert d.data["side"] == "LONG"
