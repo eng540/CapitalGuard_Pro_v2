@@ -178,6 +178,15 @@ def clean_creation_state(context: ContextTypes.DEFAULT_TYPE):
                 CREATION_MENU_CHAT_ID_KEY, CREATION_MENU_MESSAGE_ID_KEY]:
         context.user_data.pop(key, None)
 
+LAST_INPUT_STATE_KEY = "last_input_state"  # management_handlers fallback prompt state, persisted with user_data
+
+
+def clear_stray_input_state(context: ContextTypes.DEFAULT_TYPE):
+    """Drop a pending management text-input prompt so a later plain message cannot be applied to an old record.
+    Per-key pops only; no sweep of other user data."""
+    context.user_data.pop(AWAITING_INPUT_KEY, None)
+    context.user_data.pop(LAST_INPUT_STATE_KEY, None)
+
 def update_creation_activity(context: ContextTypes.DEFAULT_TYPE):
     """تحديث وقت النشاط الأخير (لإنشاء توصية)."""
     context.user_data[LAST_ACTIVITY_KEY_CREATION] = time.time()
@@ -192,6 +201,7 @@ def clean_management_state(context: ContextTypes.DEFAULT_TYPE):
     ]
     for key in keys_to_pop:
         context.user_data.pop(key, None)
+    context.user_data.pop(LAST_INPUT_STATE_KEY, None)
     log.debug(f"All management conversation states cleared for user {getattr(context, '_user_id', '<unknown>')}.")
 
 def update_management_activity(context: ContextTypes.DEFAULT_TYPE):
@@ -652,6 +662,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
         elif action == "cancel":
             await safe_edit_message(query, text="❌ تم إلغاء العملية.")
             clean_creation_state(context)
+            clear_stray_input_state(context)
             return ConversationHandler.END
 
     except Exception as e:
@@ -752,6 +763,7 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
 async def cancel_creation_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """معالجة الإلغاء (لإنشاء توصية)."""
     clean_creation_state(context)
+    clear_stray_input_state(context)
     await update.message.reply_text("❌ تم إلغاء العملية.", reply_markup=ReplyKeyboardRemove())
     return ConversationHandler.END
 
@@ -902,6 +914,16 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
     log.debug("MasterReplyHandler: No active state detected for this reply.")
     return None
+
+
+async def standalone_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[int]:
+    """Group-0 reply handler that runs OUTSIDE any creation conversation.
+    Only the management-input state is valid here. A creation draft with no active conversation (cancelled, expired,
+    or restored from persistence) must not be revived into a new review card, so the notes branch is reachable only
+    through the conversation's AWAITING_NOTES state, which calls master_reply_handler directly."""
+    if not context.user_data.get(AWAITING_INPUT_KEY):
+        return None
+    return await master_reply_handler(update, context)
 
 
 # ==============================================================================
@@ -1238,7 +1260,7 @@ def register_conversation_handlers(app: Application):
     # --- 4. Master Reply Handler (Implicit State) ---
     reply_handler = MessageHandler(
         filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
-        master_reply_handler
+        standalone_reply_handler
     )
 
     app.add_handler(creation_conv, group=0)

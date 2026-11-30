@@ -1,0 +1,149 @@
+"""Candidate fix: (1) an orphaned creation draft (no active creation conversation) is not revived by a reply;
+(2) cancel clears the pending management text-input prompt so a later plain message edits nothing.
+Valid flows kept: in-conversation add-notes, and management input replies. Real handler tables; no Redis, no DB writes."""
+import asyncio
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from telegram.ext import Application, ConversationHandler, MessageHandler
+
+from capitalguard.interfaces.telegram.handlers import register_all_handlers  # noqa: F401
+from capitalguard.interfaces.telegram import conversation_handlers as ch
+from capitalguard.interfaces.telegram import management_handlers as mh
+from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
+
+UID = 9100777
+
+
+def _app():
+    app = Application.builder().token("123456:TESTTOKENNOTREAL").build()
+    register_all_handlers(app)
+    return app
+
+
+def _draft_ctx(age_s, **extra):
+    d = {ch.DRAFT_KEY: {"asset": "BTCUSDT", "side": "LONG", "token": "tok123456789abcdef", "notes": "orig"},
+         ch.LAST_ACTIVITY_KEY_CREATION: time.time() - age_s}
+    d.update(extra)
+    return SimpleNamespace(user_data=d)
+
+
+def _upd(text="note"):
+    msg = MagicMock(); msg.text = text; msg.reply_text = AsyncMock(); msg.delete = AsyncMock()
+    return SimpleNamespace(message=msg, callback_query=None, effective_message=msg, effective_user=SimpleNamespace(id=UID)), msg
+
+
+def _unwrap(fn):
+    while hasattr(fn, "__wrapped__"):
+        fn = fn.__wrapped__
+    return fn
+
+
+def _group0_reply_handler(app):
+    return next(h for h in app.handlers[0] if isinstance(h, MessageHandler) and h.callback is ch.standalone_reply_handler)
+
+
+def test_registered_outside_conversation_reply_handler_is_the_standalone_one():
+    app = _app()
+    _group0_reply_handler(app)  # raises StopIteration if the table still points at master_reply_handler
+    assert not any(isinstance(h, MessageHandler) and h.callback is ch.master_reply_handler for h in app.handlers[0])
+
+
+def test_orphan_draft_reply_outside_a_conversation_is_ignored_at_any_age():
+    for age in (5, ch.CONVERSATION_TIMEOUT_CREATION - 1, ch.CONVERSATION_TIMEOUT_CREATION + 60):
+        ctx = _draft_ctx(age)
+        before = dict(ctx.user_data[ch.DRAFT_KEY])
+        upd, msg = _upd("hijack note")
+        with patch.object(ch, "show_review_card", new_callable=AsyncMock) as card, \
+             patch.object(ch, "master_reply_handler", new_callable=AsyncMock) as master:
+            r = asyncio.run(ch.standalone_reply_handler(upd, ctx))
+        assert r is None
+        card.assert_not_awaited(); master.assert_not_awaited()
+        assert ctx.user_data[ch.DRAFT_KEY] == before, age  # nothing written, nothing cleaned
+        msg.reply_text.assert_not_awaited()
+
+
+def test_management_input_reply_still_reaches_the_master_handler():
+    ctx = _draft_ctx(5, **{ch.AWAITING_INPUT_KEY: {"action": "edit_sl"}})
+    upd, _ = _upd("123")
+    with patch.object(ch, "master_reply_handler", new_callable=AsyncMock, return_value=None) as master:
+        asyncio.run(ch.standalone_reply_handler(upd, ctx))
+    master.assert_awaited_once()
+
+
+def test_valid_in_conversation_add_notes_flow_is_preserved():
+    app = _app()
+    conv = next(h for h in app.handlers[0] if isinstance(h, ConversationHandler) and h.name == "recommendation_creation")
+    notes_handlers = conv.states[ch.AWAITING_NOTES]
+    assert any(h.callback is ch.master_reply_handler for h in notes_handlers)
+    inner = _unwrap(ch.master_reply_handler)
+    ctx = _draft_ctx(5)
+    upd, _ = _upd("my new notes")
+    with patch.object(ch, "show_review_card", new_callable=AsyncMock) as card:
+        r = asyncio.run(inner(upd, ctx, MagicMock(), SimpleNamespace(id=1)))
+    assert r == ch.AWAITING_REVIEW
+    assert ctx.user_data[ch.DRAFT_KEY]["notes"] == "my new notes"
+    card.assert_awaited_once()
+
+
+# ---- stray management input ----
+def _mgmt_ctx():
+    state = {"action": "edit_notes", "rec_id": 4242, "chat_id": 1, "message_id": 2}
+    return SimpleNamespace(user_data={ch.AWAITING_INPUT_KEY: dict(state), ch.LAST_INPUT_STATE_KEY: dict(state)}, bot=SimpleNamespace(username="b"))
+
+
+def _text_input(ctx, text="stray words"):
+    life = MagicMock()
+    life.update_entry_and_notes_async = AsyncMock()
+    upd, msg = _upd(text)
+    with patch.object(mh, "get_service", return_value=life):
+        try:
+            asyncio.run(mh.PortfolioController.handle_text_input(upd, ctx, MagicMock(), SimpleNamespace(telegram_user_id=UID)))
+        except Exception:
+            pass  # the post-save card refresh uses mocks; only the service call matters here
+    return life
+
+
+def test_control_stray_text_edits_the_old_record_without_a_cancel():
+    life = _text_input(_mgmt_ctx())
+    life.update_entry_and_notes_async.assert_awaited_once()  # documents the pre-fix hazard path
+
+
+def test_cancel_command_clears_the_pending_input_so_stray_text_edits_nothing():
+    ctx = _mgmt_ctx()
+    ctx.user_data[ch.DRAFT_KEY] = {"token": "tok123456789abcdef"}
+    upd, msg = _upd("/cancel")
+    asyncio.run(ch.cancel_creation_handler(upd, ctx))
+    assert ch.AWAITING_INPUT_KEY not in ctx.user_data and ch.LAST_INPUT_STATE_KEY not in ctx.user_data
+    assert ch.DRAFT_KEY not in ctx.user_data
+    life = _text_input(ctx)
+    life.update_entry_and_notes_async.assert_not_awaited()
+
+
+def test_review_cancel_button_clears_the_pending_input():
+    ctx = _draft_ctx(5, **{ch.AWAITING_INPUT_KEY: {"action": "edit_notes", "rec_id": 1}, ch.LAST_INPUT_STATE_KEY: {"action": "edit_notes", "rec_id": 1}})
+    token = ctx.user_data[ch.DRAFT_KEY]["token"][:12]
+    q = MagicMock(); q.answer = AsyncMock(); q.data = CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, "cancel", token)
+    upd = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=UID))
+    with patch.object(ch, "safe_edit_message", new_callable=AsyncMock):
+        r = asyncio.run(_unwrap(ch.review_handler)(upd, ctx, MagicMock(), SimpleNamespace(id=1)))
+    assert r == ConversationHandler.END
+    assert ch.DRAFT_KEY not in ctx.user_data
+    assert ch.AWAITING_INPUT_KEY not in ctx.user_data and ch.LAST_INPUT_STATE_KEY not in ctx.user_data
+
+
+def test_management_cancel_conversation_clears_last_input_state():
+    ctx = _mgmt_ctx()
+    upd, _ = _upd("/cancel")
+    ctx.bot = MagicMock(); ctx.bot.edit_message_text = AsyncMock()
+    asyncio.run(ch.cancel_management_conversation(upd, ctx))
+    assert ch.LAST_INPUT_STATE_KEY not in ctx.user_data and ch.AWAITING_INPUT_KEY not in ctx.user_data
+
+
+def test_cancel_removes_only_the_input_keys_no_sweep():
+    ctx = _mgmt_ctx()
+    ctx.user_data["unrelated_key"] = "keep"
+    upd, _ = _upd("/cancel")
+    asyncio.run(ch.cancel_creation_handler(upd, ctx))
+    assert ctx.user_data == {"unrelated_key": "keep"}
