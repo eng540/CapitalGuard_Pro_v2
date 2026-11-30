@@ -28,7 +28,7 @@ class Env:
 
             async def reply_text(s, t, **k):
                 env.replies.append(t)
-                env.quoted.append(k.get("do_quote"))
+                env.quoted.append(k.get("do_quote") and k.get("allow_sending_without_reply"))
                 return SimpleNamespace(message_id=1)
 
         self.update = SimpleNamespace(message=Msg(), effective_chat=SimpleNamespace(type="private"))
@@ -452,3 +452,15 @@ def test_every_reply_of_the_direct_handler_quotes_its_source_message(monkeypatch
         e = Env(monkeypatch, text, ai=None)
         e.run()
         assert e.replies and all(q is True for q in e.quoted), (text, e.quoted)
+
+
+def test_card_fallback_send_quotes_and_survives_a_deleted_original():
+    import asyncio as _a
+    sent = []
+
+    class Bot:
+        async def send_message(self, **k):
+            sent.append(k)
+
+    _a.run(h._send_historical_html(Bot(), chat_id=5, text="x", reply_to_message_id=11))
+    assert sent[0]["reply_to_message_id"] == 11 and sent[0]["allow_sending_without_reply"] is True

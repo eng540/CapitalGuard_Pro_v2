@@ -74,14 +74,33 @@ class HistoricalParserService:
         # `8K`, corrupting the canonical target value.
         target_marker = r"(?:(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)(?:[ \t]*\d+)?(?=[ \t]*[:=\-])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)\d{1,2}(?![\d.,KkMmBb])(?=[ \t]+[0-9٠-٩])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)[ \t]+\d{1,2}(?![\d.,KkMmBb])(?=[ \t]+[0-9٠-٩])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)(?=[ \t]+[0-9٠-٩]))"
         matches = []
+        follow = re.compile(
+            r"[ \t,;]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?)"
+            r"(?![\w.,:%@])(?![ \t]*(?:pips?|pts?|points?|min\w*|hours?|hrs?|days?|lots?|usdt|x\b|ساعة|دقيقة|يوم|نقطة|نقاط))",
+            re.IGNORECASE,
+        )
         for found in re.finditer(
-            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}(?:\s*@\s*\S+)?)((?:[ \t,;]+{self._NUMBER}(?![\w.,:%@]))*)",
+            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}(?:\s*@\s*\S+)?)",
             text,
             re.IGNORECASE,
         ):
             matches.append(found.group(1))
-            # "tp 60500 61000": bare prices that follow the first target on the same line are more targets.
-            matches.extend(re.findall(self._NUMBER, found.group(2) or ""))
+            # "tp 60500 61000": bare prices that follow the first target on the same line are more targets, unless a
+            # unit word follows (20 pips), the number is a timeframe or year (15m, 2024: outside 0.2x to 5x of the first
+            # target) or a clock time.
+            first = self.parsing_service._parse_one_number(re.sub(r"@.*", "", found.group(1)))
+            pos = found.end()
+            while True:
+                m = follow.match(text, pos)
+                if not m:
+                    break
+                value = self.parsing_service._parse_one_number(m.group(1))
+                pos = m.end()
+                if not (first and value and Decimal("0.2") <= value / first <= Decimal("5")):
+                    continue
+                if Decimal("1990") <= value <= Decimal("2100") and abs(value - first) / first > Decimal("0.2"):
+                    continue  # a year, not a price near the first target
+                matches.append(m.group(1))
         return [re.sub(r"\s+", "", match).rstrip(",;") for match in matches]
 
     def parse(self, raw_text: str) -> HistoricalParseResult:

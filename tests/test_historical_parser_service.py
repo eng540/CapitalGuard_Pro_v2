@@ -94,3 +94,28 @@ def test_leverage_and_multiplier_words_after_a_target_are_not_targets():
     assert [t["price"] for t in r.data["targets"]] == [Decimal("110")]
     r = parser().parse("ETHUSDT LONG entry 100 sl 90 tp 110 5x")
     assert [t["price"] for t in r.data["targets"]] == [Decimal("110")]
+
+
+def _prices(text):
+    return [t["price"] for t in parser().parse(text).data["targets"]]
+
+
+def test_follow_on_numbers_with_unit_words_are_not_targets():
+    for tail in ("20 pips", "15 min", "2 hours", "3 days", "1 lots", "5x", "30%", "15m", "20 usdt"):
+        assert _prices(f"ETHUSDT LONG entry 100 sl 90 tp 110 {tail}") == [Decimal("110")], tail
+
+
+def test_follow_on_numbers_must_be_in_range_of_the_first_target():
+    assert _prices("ETHUSDT LONG entry 3000 sl 2900 tp 3100 2024") == [Decimal("3100")]   # a year
+    assert _prices("ETHUSDT LONG entry 3000 sl 2900 tp 3100 4") == [Decimal("3100")]      # an index number
+    assert _prices("ETHUSDT LONG entry 3000 sl 2900 tp 3100 3200 3300") == [Decimal("3100"), Decimal("3200"), Decimal("3300")]
+
+
+def test_m_and_b_suffix_on_follow_on_numbers_is_not_read_but_k_is():
+    assert _prices("ETHUSDT LONG entry 3000 sl 2900 tp 3100 15m") == [Decimal("3100")]
+    assert _prices("BTCUSDT LONG entry 60K sl 59K tp 61K 62K") == [Decimal("61000"), Decimal("62000")]
+
+
+def test_and_wa_thumma_are_separators():
+    assert _prices("ETHUSDT LONG entry 3000 sl 2900 Targets 3100, 3200 and 3300") == [Decimal("3100"), Decimal("3200"), Decimal("3300")]
+    assert _prices("شراء ETHUSDT دخول 3000 وقف 2900 هدف 3100 و 3200 ثم 3300") == [Decimal("3100"), Decimal("3200"), Decimal("3300")]

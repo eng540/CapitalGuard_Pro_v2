@@ -321,10 +321,10 @@ async def _send_historical_html(bot, *, chat_id: int, text: str, reply_markup=No
     from telegram.error import BadRequest
 
     try:
-        return await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, parse_mode=ParseMode.HTML, reply_to_message_id=reply_to_message_id)
+        return await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, parse_mode=ParseMode.HTML, reply_to_message_id=reply_to_message_id, allow_sending_without_reply=True)
     except BadRequest:
         plain = _html.unescape(_re.sub(r"<[^>]+>", "", text or ""))
-        return await bot.send_message(chat_id=chat_id, text=plain, reply_markup=reply_markup, reply_to_message_id=reply_to_message_id)
+        return await bot.send_message(chat_id=chat_id, text=plain, reply_markup=reply_markup, reply_to_message_id=reply_to_message_id, allow_sending_without_reply=True)
 
 
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
@@ -632,7 +632,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             edited = False
         if not edited:
-            await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY))
+            await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY), allow_sending_without_reply=True)
     finally:
         if context.user_data.get(AUTO_BATCH_KEY) == batch_id:
             context.user_data.pop(AUTO_BATCH_KEY, None)
@@ -690,9 +690,9 @@ async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_s
         else:
             reason = "خدمة التحليل غير متاحة"
         extra = " نص الرسالة لا يحتوي توصية، لكن لم أتمكن من قراءة الصورة." if text_not_signal else ""
-        await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.", do_quote=True)
+        await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.", do_quote=True, allow_sending_without_reply=True)
     else:
-        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.", do_quote=True)
+        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.", do_quote=True, allow_sending_without_reply=True)
 
 
 _CONTROLLED_ERRORS = (HistoricalSignalValidationError, HistoricalOwnerReviewError, HistoricalEvidenceIngestionError)
@@ -873,7 +873,7 @@ async def direct_historical_forward_handler(
             reading = checked_reading(image_result.get("data"))
         mark_retry_done(db_session)
         if reading:
-            await message.reply_text(unverified_reading_text(reading), do_quote=True)
+            await message.reply_text(unverified_reading_text(reading), do_quote=True, allow_sending_without_reply=True)
         else:
             await _reject_unstaged(message, NON_SIGNAL)
         return
@@ -950,7 +950,7 @@ async def direct_historical_forward_handler(
     context.user_data[AUTO_BATCH_KEY] = batch.id
 
     if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):
-        progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", do_quote=True)
+        progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", do_quote=True, allow_sending_without_reply=True)
         context.user_data[AUTO_PROGRESS_MESSAGE_KEY] = progress_message.message_id
         context.user_data[AUTO_REPLY_TO_KEY] = message.message_id
 

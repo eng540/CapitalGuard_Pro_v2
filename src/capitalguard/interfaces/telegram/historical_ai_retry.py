@@ -84,7 +84,7 @@ async def defer_provider_failure(update: Update, db_session, failure_class) -> b
     except Exception as exc:  # type only: the update can hold user text
         log.error("AI retry enqueue failed: error_type=%s", type(exc).__name__)
         return False
-    await message.reply_text(PROCESSING_NOTE, do_quote=True)
+    await message.reply_text(PROCESSING_NOTE, do_quote=True, allow_sending_without_reply=True)
     return True
 
 
@@ -123,7 +123,7 @@ async def retry_job_callback(context) -> None:
     note = EXHAUSTED_NOTE if (new_status == q.EXHAUSTED and attempts == q.MAX_ATTEMPTS) else ABANDONED_NOTE if new_status == q.ABANDONED else None
     if note and update is not None and update.message is not None:
         try:
-            await update.message.reply_text(note, do_quote=True)
+            await update.message.reply_text(note, do_quote=True, allow_sending_without_reply=True)
         except Exception as exc:
             log.error("AI retry exhausted note failed: error_type=%s", type(exc).__name__)
 
