@@ -853,7 +853,9 @@ async def direct_historical_forward_handler(
         image_decision = await route_image(lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)))
         log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
         if not image_decision.stage:
-            if image_decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, image_decision.failure_class):
+            if image_decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(
+                update, db_session, image_decision.failure_class, no_signal_routes=image_decision.no_signal_routes
+            ):
                 return
             mark_retry_done(db_session)
             await _reject_unstaged(

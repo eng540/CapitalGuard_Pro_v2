@@ -162,6 +162,15 @@ async def parse_trade_image(request: ImageParseRequest):
         manager = ParsingManager(user_id=request.user_id, image_url=str(request.image_url))
         result_dict = await manager.analyze_image()
         if result_dict.get("error_code") in {"provider_rate_limited", "provider_unavailable"}:
+            headers = {"Retry-After": "5"}
+            try:
+                nsr = int(result_dict.get("no_signal_routes") or 0)
+            except (TypeError, ValueError):
+                nsr = 0
+            if nsr >= 2:
+                # Evidence for the bot's shortened honest verdict: >=2 independent routes read the image and found
+                # no complete signal while every other route only failed busy (429/503). A count, never model text.
+                headers["X-No-Signal-Routes"] = str(nsr)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=(
@@ -169,9 +178,9 @@ async def parse_trade_image(request: ImageParseRequest):
                     if result_dict.get("error_code") == "provider_rate_limited"
                     else "AI provider routes are unavailable; retry later."
                 ),
-                headers={"Retry-After": "5"},
+                headers=headers,
             )
-        
+
         if result_dict.get("status") == "success":
             # ✅ (v3.1) Serialize Decimals to strings for the response
             serialized_data = _serialize_data_for_response(result_dict.get("data"))

@@ -46,6 +46,7 @@ class ParsingManager:
         self.template_id_used: Optional[int] = None
         self.parsed_data: Optional[Dict[str, Any]] = None
         self.error_code: Optional[str] = None
+        self.no_signal_routes: int = 0  # vision: distinct routes that answered 2xx "no complete signal" (429/503 the rest)
 
     # ❌ REMOVED: _create_initial_attempt (DB logic)
     # ❌ REMOVED: _update_final_attempt (DB logic)
@@ -163,6 +164,10 @@ class ParsingManager:
                 self.error_code = vision_result["__error_code__"]
                 self.parser_path_used = self.error_code
                 self.parsed_data = None
+                try:
+                    self.no_signal_routes = int(vision_result.get("no_signal_routes") or 0)
+                except (TypeError, ValueError):
+                    self.no_signal_routes = 0
             elif vision_result:
                 if all(k in vision_result for k in required_keys) and vision_result.get("targets"):
                     self.parser_path_used = "vision"
@@ -206,5 +211,6 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                "no_signal_routes": self.no_signal_routes,
             }
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/parsing_manager.py ---

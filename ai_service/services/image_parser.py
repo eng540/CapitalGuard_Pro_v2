@@ -200,6 +200,31 @@ def _content_verdict(attempted: List[Dict[str, Any]], final_errors: List[str]) -
     return "no_signal"
 
 
+def _no_signal_route_count(attempted: List[Dict[str, Any]], no_signal_routes: set) -> int:
+    """Distinct routes that answered (2xx) with a "no complete signal in this image" content verdict, where every
+    other attempted route failed only with 429 or 503. Anything else (a 2xx route that was malformed or declared the
+    numbers invalid, a 5xx other than 503, a transport failure) means the unread routes might have held a signal:
+    no evidence count. The bot uses >= 2 to give the shortened honest verdict after enough queue retries."""
+    if not attempted or not no_signal_routes:
+        return 0
+    counted = set()
+    for item in attempted:
+        try:
+            status = int(item.get("status") or 0)
+        except (TypeError, ValueError):
+            return 0
+        route = item.get("route")
+        if 200 <= status < 300:
+            if route not in no_signal_routes:
+                return 0
+            counted.add(route)
+        elif status in (429, 503):
+            continue
+        else:
+            return 0
+    return len(counted)
+
+
 
 async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     """ Downloads image, encodes, and calls provider endpoint(s). """
@@ -215,6 +240,10 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
     log_meta_base = {"event": "vision_parse", "provider": provider, "model": LLM_MODEL, "family": family, "image_url": safe_image_url}
     attempted: List[Dict[str, Any]] = []
     final_errors: List[str] = []
+    no_signal_routes: set = set()  # route keys that answered 2xx "no complete signal here" (content, not ill-health)
+
+    def _mark_no_signal(active_route: Any, call_family: str) -> None:
+        no_signal_routes.add(active_route.route_name if active_route is not None else call_family)
 
     # 1) Download image
     try:
@@ -350,6 +379,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 continue
             if not json_block:
                 final_errors.append(f"no_json_family_{call_family}_status_{status}")
+                _mark_no_signal(active_route, call_family)
                 if router is not None and active_route is not None:
                     router.record_success(active_route)  # provider answered; content verdict, not ill-health
                 telemetry_log.info(json.dumps({**meta, "success": False, "error": "no_json"}))
@@ -377,6 +407,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 else:
                     log.warning("JSON array received, but no valid/complete signals found.")
                     final_errors.append("no_valid_signal_in_array")
+                    _mark_no_signal(active_route, call_family)
                     telemetry_log.info(json.dumps({**meta, "success": False, "error": "no_valid_signal_in_array"}))
                     _credit_content_answer(router, active_route)
                     continue # Try next candidate
@@ -393,6 +424,8 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
             if parsed_object.get("error"):
                 reported = _classify_reported_error(parsed_object.get("error"))
                 final_errors.append(f"llm_reported:{reported}")
+                if reported == "missing_fields":
+                    _mark_no_signal(active_route, call_family)
                 telemetry_log.info(json.dumps({**meta, "success": False, "error": "llm_reported", "detail": reported}))
                 _credit_content_answer(router, active_route)
                 continue
@@ -502,13 +535,20 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
 
     # nothing succeeded
     telemetry_log.info(json.dumps({**log_meta_base, "success": False, "attempted": attempted, "errors": final_errors}))
+    ns_count = _no_signal_route_count(attempted, no_signal_routes)
     if any(item.get("status") == 429 for item in attempted):
-        return {"__error_code__": "provider_rate_limited"}
+        out = {"__error_code__": "provider_rate_limited"}
+        if ns_count >= 2:
+            out["no_signal_routes"] = ns_count
+        return out
     if router is not None and attempted:
         verdict = _content_verdict(attempted, final_errors)
         if verdict:
             return {"__error_code__": verdict}
-        return {"__error_code__": "provider_unavailable"}
+        out = {"__error_code__": "provider_unavailable"}
+        if ns_count >= 2:
+            out["no_signal_routes"] = ns_count
+        return out
     log.warning("Vision parse failed for image source=%s. Attempts=%s Errors=%s", safe_image_url, len(attempted), final_errors)
     return None
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/image_parser.py ---

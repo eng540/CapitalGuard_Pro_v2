@@ -83,7 +83,16 @@ class ImageParsingService:
                 # and word the reply honestly, instead of folding it into a generic HTTP error.
                 sc = response.status_code
                 code = "provider_rate_limited" if sc == 429 else "provider_unavailable" if (sc >= 500 or sc == 408) else "ai_http_error"  # 4xx stays permanent
-                return {"status": "error", "error_code": code, "error": "Image analysis failed."}
+                out = {"status": "error", "error_code": code, "error": "Image analysis failed."}
+                try:
+                    nsr = int(response.headers.get("x-no-signal-routes") or 0)
+                except (TypeError, ValueError):
+                    nsr = 0
+                if nsr >= 2 and code in ("provider_rate_limited", "provider_unavailable"):
+                    # The ai-service read the image on >=2 independent routes and found no complete signal; the rest
+                    # were only busy. A plain count for the retry queue's shortened verdict; never provider text.
+                    out["no_signal_routes"] = nsr
+                return out
 
             return response.json()
 

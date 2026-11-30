@@ -22,6 +22,15 @@ EXHAUSTED_NOTE = "⏳ لم تتم معالجة هذه الرسالة بعد، ف
 
 ABANDONED_NOTE = "⚠️ تعذّر معالجة هذه الرسالة بعد محاولات متكررة على مدى أيام. لم يُحفظ شيء منها. أعد توجيهها إن كانت ما زالت تهمك."
 
+# Shortened verdict from the owner's 2026-11-30 decision relayed by main (approval lives in the conversation
+# record, not here): after several queue retries where >=2 independent AI routes read the image and found no
+# complete signal and every other route was only busy (429/503), say so plainly, quoting the original. The job
+# KEEPS retrying; a later success still arrives as a follow-up reply.
+NO_SIGNAL_VERDICT = "لم أجد توصية في الصورة بحسب القراء المتاحين، قد تكون القراءة غير مكتملة."
+NO_SIGNAL_VERDICT_MIN_ATTEMPTS = 3  # the verdict may go out from the 3rd queue retry on
+NO_SIGNAL_VERDICT_MIN_ROUTES = 2
+VERDICT_SENT = "VERDICT_SENT"  # last_error_code marker: the shortened verdict already went out (class-like, no user text)
+
 # Only provider-side, passing trouble is retried. Anything else (not configured, file gone, bad data) keeps the honest reply.
 TRANSIENT_CLASSES = frozenset({
     "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED", "AI_DEADLINE", "AiProviderError",
@@ -61,14 +70,19 @@ def mark_retry_done(db_session) -> None:
         state["marked"] = True
 
 
-async def defer_provider_failure(update: Update, db_session, failure_class) -> bool:
+async def defer_provider_failure(update: Update, db_session, failure_class, no_signal_routes: int = 0) -> bool:
     """Called by the forward handler when every AI route failed. True = handled here (queued, or marked for the sweeper);
-    False = caller must use its normal failure reply (queueing itself failed, so be honest)."""
+    False = caller must use its normal failure reply (queueing itself failed, so be honest). `no_signal_routes` is the
+    ai-service's count of independent routes that answered "no complete signal in this image" (0 = unknown)."""
     if failure_class not in TRANSIENT_CLASSES:
         return False
     state = RETRY_STATE.get()
     if state is not None:
         state["defer"] = True
+        try:
+            state["no_signal_routes"] = int(no_signal_routes or 0)
+        except (TypeError, ValueError):
+            state["no_signal_routes"] = 0
         return True
     message = update.message
     try:
@@ -99,7 +113,8 @@ async def retry_job_callback(context) -> None:
             return  # gone, already finished, or not claimed: nothing to run
         payload = dict(job.update_json)
         attempts = job.attempts
-    state = {"defer": False, "job_id": job_id, "marked": False, "attempts": attempts}
+        verdict_sent = (job.last_error_code or "") == VERDICT_SENT
+    state = {"defer": False, "job_id": job_id, "marked": False, "attempts": attempts, "no_signal_routes": 0}
     token = RETRY_STATE.set(state)
     suppress = SUPPRESS_FAILURE_REPLY.set(True)
     error_code: Optional[str] = None
@@ -113,13 +128,28 @@ async def retry_job_callback(context) -> None:
     finally:
         SUPPRESS_FAILURE_REPLY.reset(suppress)
         RETRY_STATE.reset(token)
+    if (
+        state["defer"]
+        and not verdict_sent
+        and attempts >= NO_SIGNAL_VERDICT_MIN_ATTEMPTS
+        and int(state.get("no_signal_routes") or 0) >= NO_SIGNAL_VERDICT_MIN_ROUTES
+        and update is not None
+        and update.message is not None
+    ):
+        # Enough independent "no signal here" readings while the rest were only busy: give the owner-approved plain
+        # verdict once, quoting the original. The job stays queued and a later success still replies as a follow-up.
+        try:
+            await update.message.reply_text(NO_SIGNAL_VERDICT, do_quote=True, allow_sending_without_reply=True)
+            verdict_sent = True
+        except Exception as exc:  # type only: a failed send must not lose the job or leak text
+            log.error("AI retry no-signal verdict send failed: error_type=%s", type(exc).__name__)
     with session_scope() as s:
         if error_code is None and not state["defer"]:
             q.mark_done(s, job_id)  # idempotent: normally already marked inside the handler's own transaction
             return
         if state["marked"]:
             return  # the handler committed its result before failing afterwards: never re-run it
-        new_status = q.reschedule(s, job_id, error_code or "PROVIDER_FAILURE")
+        new_status = q.reschedule(s, job_id, VERDICT_SENT if verdict_sent else (error_code or "PROVIDER_FAILURE"))
     note = EXHAUSTED_NOTE if (new_status == q.EXHAUSTED and attempts == q.MAX_ATTEMPTS) else ABANDONED_NOTE if new_status == q.ABANDONED else None
     if note and update is not None and update.message is not None:
         try:

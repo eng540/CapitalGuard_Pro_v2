@@ -376,6 +376,9 @@ class ImageDecision:
     stage: bool
     image_result: Optional[dict]
     failure_class: Optional[str] = None
+    # On PROVIDER_FAILURE only: distinct AI routes that read the image and answered "no complete signal" while the
+    # rest were only busy (429/503). The retry queue uses it for the shortened honest verdict after enough tries.
+    no_signal_routes: int = 0
 
 
 async def route_image(
@@ -415,5 +418,9 @@ async def _route_image_once(image_call: Callable[[], Awaitable[dict]], deadline_
         return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
     code = reply.get("error_code")
     if code in AI_FAILURE_ERROR_CODES:
-        return ImageDecision(PROVIDER_FAILURE, False, None, "AI_" + str(code).upper())
+        try:
+            nsr = int(reply.get("no_signal_routes") or 0)
+        except (TypeError, ValueError):
+            nsr = 0
+        return ImageDecision(PROVIDER_FAILURE, False, None, "AI_" + str(code).upper(), max(0, nsr))
     return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
