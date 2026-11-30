@@ -261,34 +261,38 @@ async def _safe_edit_historical_message(
 
 
 def _label_possible_duplicates(session, extracted_items) -> None:
-    """Label only: mark an item whose signal repeats an earlier signal with the same asset, side, entry and stop.
+    """Label only: mark an item whose signal repeats an earlier signal of the SAME analyst (and channel)
+    with the same asset, side, entry and stop.
 
-    Nothing is blocked or merged. Any failure leaves the items unlabeled.
+    Nothing is blocked or merged. Signals with no analyst are never labeled. The lookup runs in a SAVEPOINT,
+    so a database error cannot abort the caller's transaction; any failure leaves the items unlabeled.
     """
-    try:
-        for item in extracted_items:
+    for item in extracted_items:
+        try:
             signal_id = (item.get("_replay") or {}).get("signal_id")
             if signal_id is None:
                 continue
-            signal = session.get(HistoricalSignal, int(signal_id))
-            if signal is None or signal.entry is None or signal.stop_loss is None:
-                continue
-            earlier = session.execute(
-                select(HistoricalSignal.public_ref)
-                .where(
+            with session.begin_nested():
+                signal = session.get(HistoricalSignal, int(signal_id))
+                if signal is None or signal.entry is None or signal.stop_loss is None or signal.analyst_id is None:
+                    continue
+                conditions = [
                     HistoricalSignal.id < signal.id,
+                    HistoricalSignal.analyst_id == signal.analyst_id,
                     HistoricalSignal.asset == signal.asset,
                     HistoricalSignal.side == signal.side,
                     HistoricalSignal.entry == signal.entry,
                     HistoricalSignal.stop_loss == signal.stop_loss,
-                )
-                .order_by(HistoricalSignal.id)
-                .limit(1)
-            ).scalar_one_or_none()
+                ]
+                if signal.channel_id is not None:
+                    conditions.append(HistoricalSignal.channel_id == signal.channel_id)
+                earlier = session.execute(
+                    select(HistoricalSignal.public_ref).where(*conditions).order_by(HistoricalSignal.id).limit(1)
+                ).scalar_one_or_none()
             if earlier:
                 item["_possible_duplicate_of"] = str(earlier)
-    except Exception as exc:
-        log.warning("Possible-duplicate label skipped: error_type=%s", type(exc).__name__)
+        except Exception as exc:
+            log.warning("Possible-duplicate label skipped: error_type=%s", type(exc).__name__)
 
 
 async def _send_historical_html(bot, *, chat_id: int, text: str, reply_markup=None):

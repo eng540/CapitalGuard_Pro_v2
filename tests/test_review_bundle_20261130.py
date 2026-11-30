@@ -65,7 +65,7 @@ def _sqlite_session():
 
 
 def _sig(M, i, **kw):
-    d = dict(id=i, public_ref=f"R-{i:06d}", evidence_id=1, asset="BTCUSDT", side="LONG", entry=Decimal("69158"),
+    d = dict(id=i, public_ref=f"R-{i:06d}", evidence_id=1, analyst_id=7, channel_id=5, asset="BTCUSDT", side="LONG", entry=Decimal("69158"),
              stop_loss=Decimal("69000"), decision_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc))
     d.update(kw)
     return M(**d)
@@ -101,3 +101,47 @@ def test_pin_success_message_is_html_and_escapes():
     assert "<b>تم التثبيت بنجاح!</b>" in m and "<b>ACTIVE</b>" in m
     assert "**" not in m
     assert "BTC&lt;USDT" in m and "BTC<USDT" not in m
+
+
+def test_duplicate_label_is_scoped_to_same_analyst_and_channel():
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _label_possible_duplicates
+    s, M = _sqlite_session()
+    s.add_all([_sig(M, 1), _sig(M, 2, analyst_id=8), _sig(M, 3, channel_id=6), _sig(M, 4), _sig(M, 5, analyst_id=None)])
+    s.flush()
+    items = [{"_replay": {"signal_id": i}} for i in range(1, 6)]
+    _label_possible_duplicates(s, items)
+    assert [it.get("_possible_duplicate_of") for it in items] == [None, None, None, "R-000001", None]
+
+
+def test_duplicate_label_error_runs_in_savepoint_and_caller_session_survives():
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _label_possible_duplicates
+    s, M = _sqlite_session()
+    s.add_all([_sig(M, 1), _sig(M, 2)])
+    s.flush()
+    calls = {"nested": 0}
+    real = s.begin_nested
+
+    def spy():
+        calls["nested"] += 1
+        return real()
+    s.begin_nested = spy
+    real_exec = s.execute
+    def boom(*a, **k):
+        raise RuntimeError("db error")
+    s.execute = boom
+    items = [{"_replay": {"signal_id": 2}}]
+    _label_possible_duplicates(s, items)
+    s.execute = real_exec
+    assert calls["nested"] >= 1 and "_possible_duplicate_of" not in items[0]
+    assert s.query(M).count() == 2  # session still usable, rows intact
+
+
+@pytest.mark.parametrize("text", ["TP1 2x reward", "x3 targets hit", "risk 1 reward 3x", "TP2 3x", "targets 2x"])
+def test_leverage_not_taken_from_reward_or_target_text(text):
+    assert extract_leverage(text) is None
+
+
+def test_leverage_still_read_in_real_forms():
+    assert extract_leverage("BTCUSDT LONG 20x isolated") == "20x"
+    assert extract_leverage("Leverage x10") == "10x"
+    assert extract_leverage("Cross 25X") == "25x"

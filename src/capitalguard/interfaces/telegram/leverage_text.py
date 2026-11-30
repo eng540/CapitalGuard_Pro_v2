@@ -6,9 +6,12 @@ different value, nothing is returned: an unclear leverage is never guessed. Rang
 import re
 
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+_NOT_LEVERAGE_AFTER = r"(?!\s*(?:reward|risk|rr\b|profit|gain|target|targets|tp\d?|tps|move|return|payout))"
+_NOT_LEVERAGE_BEFORE = r"(?<!tp\d\s)(?<!tp\s)(?<!target\s)(?<!targets\s)"
+_CONTEXT_BEFORE = re.compile(r"(reward|risk|rr|profit|gain|target|targets|tp\d?)\W*(\d+\W*)?$", re.IGNORECASE)
 _PATTERNS = (
-    re.compile(r"(?<![\w.])(\d{1,4})\s*[xX×](?![\w])"),
-    re.compile(r"(?<![\w])[xX×]\s*(\d{1,4})(?![\w.])"),
+    re.compile(_NOT_LEVERAGE_BEFORE + r"(?<![\w.])(\d{1,4})\s*[xX×](?![\w])" + _NOT_LEVERAGE_AFTER, re.IGNORECASE),
+    re.compile(_NOT_LEVERAGE_BEFORE + r"(?<![\w])[xX×]\s*(\d{1,4})(?![\w.])" + _NOT_LEVERAGE_AFTER, re.IGNORECASE),
     re.compile(r"(?:leverage|lev|الرافعة|رافعة)\s*[:=]?\s*[xX×]?\s*(\d{1,4})", re.IGNORECASE),
 )
 
@@ -20,6 +23,8 @@ def extract_leverage(text) -> str | None:
     values = set()
     for pattern in _PATTERNS:
         for match in pattern.finditer(clean):
+            if pattern is not _PATTERNS[2] and _CONTEXT_BEFORE.search(clean[max(0, match.start() - 14):match.start()]):
+                continue
             value = int(match.group(1))
             if 1 <= value <= 1000:
                 values.add(value)
