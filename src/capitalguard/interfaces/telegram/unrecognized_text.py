@@ -111,6 +111,20 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
         log.warning("unrecognized_text reply failed: error_type=%s", type(exc).__name__)
 
 
+async def reply_to_typed_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A photo sent directly (not forwarded) had no handler at all: silence. Read it like a forwarded chart; with no
+    channel origin the reply is the reading only (nothing staged)."""
+    try:
+        if not typed_read_allowed(getattr(update.effective_user, "id", None)):
+            await update.message.reply_text("⏳ وصلت صور كثيرة خلال وقت قصير. أعد إرسال الصورة بعد دقيقة.", do_quote=True)
+            return
+        from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
+
+        await direct_historical_forward_handler(update, context)
+    except Exception as exc:
+        log.warning("unrecognized_text photo reply failed: error_type=%s", type(exc).__name__)
+
+
 def register_unrecognized_text_handler(application: Application) -> None:
     application.add_handler(TypeHandler(Update, take_snapshot), group=-1)
     application.add_handler(
@@ -118,5 +132,9 @@ def register_unrecognized_text_handler(application: Application) -> None:
             filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED & filters.ChatType.PRIVATE,
             reply_if_unhandled,
         ),
+        group=3,
+    )
+    application.add_handler(
+        MessageHandler(filters.PHOTO & ~filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE, reply_to_typed_photo),
         group=3,
     )

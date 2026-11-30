@@ -398,3 +398,31 @@ def test_card_data_uses_the_accepted_reading_when_local_and_projection_are_empty
 def test_the_reading_is_stored_only_for_a_staged_decision():
     src = open(h.__file__, encoding="utf-8").read()
     assert 'decision.stage and decision.data and getattr(receipt, "id", None)' in src
+
+
+def _no_origin(monkeypatch):
+    monkeypatch.setattr(h, "_origin_details", lambda m: {"source_chat_id": None, "source_title": None, "source_username": None})
+
+
+def test_typed_signal_without_channel_replies_with_the_reading_and_stages_nothing(monkeypatch):
+    e = Env(monkeypatch, "BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000")
+    _no_origin(monkeypatch)
+    e.run()
+    assert e.staged == [] and e.discovered == []
+    assert len(e.replies) == 1
+    t = e.replies[0]
+    assert "BTCUSDT" in t and "60000" in t and "59500" in t and "61000" in t and "LONG" in t
+    assert "لم تُحفظ" in t                      # honest: a reading only, never staged or executed
+
+
+def test_typed_non_signal_without_channel_gets_the_plain_verdict(monkeypatch):
+    e = Env(monkeypatch, "what is the price of bitcoin today?")
+    _no_origin(monkeypatch)
+    e.run()
+    assert e.staged == [] and len(e.replies) == 1 and "لا تحتوي توصية" in e.replies[0]
+
+
+def test_unverified_reading_text_never_prints_placeholders_as_values():
+    t = h.unverified_reading_text({"asset": "SOLUSDT", "side": "SHORT", "entry": 150, "stop_loss": 155,
+                                   "targets": [{"price": 145}, {"price": 140}, 135]})
+    assert "1) 145  2) 140  3) 135" in t and "المصدر" not in t

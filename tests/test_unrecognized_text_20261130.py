@@ -123,7 +123,7 @@ def test_registered_last_in_the_real_app_without_changing_other_groups():
         return {g: len(h) for g, h in app.handlers.items()}
 
     real = groups(True)
-    assert real.get(-1) == 1 and real.get(3) == 1
+    assert real.get(-1) == 1 and real.get(3) == 2
     assert max(g for g in real) == 3 and min(g for g in real) == -1
     assert real.get(2) == 1 and real.get(0, 0) > 5 and real.get(1, 0) >= 2
 
@@ -216,3 +216,24 @@ def test_real_input_building_for_a_typed_message_has_no_source_and_no_timestamp(
     fi = h._forwarded_input(msg, user_id=9, details=details)
     assert fi.source_chat_id is None and fi.source_message_timestamp is None and fi.source_origin_type == "UNKNOWN"
     assert (fi.receiver_chat_id, fi.receiver_message_id) == (5, 42) and fi.metadata["media"] is None
+
+
+def test_typed_photo_reaches_the_reader_instead_of_silence(monkeypatch):
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hh
+    calls = []
+
+    async def fake(update, context):
+        calls.append(update.message.message_id)
+
+    monkeypatch.setattr(hh, "direct_historical_forward_handler", fake)
+    app, bot = _build()
+    if app is None:
+        import pytest
+        pytest.skip("no app factory")
+    _uid[0] += 1
+    msg = {"message_id": _uid[0], "date": 1700000000, "chat": {"id": 5, "type": "private"},
+           "from": {"id": 5, "is_bot": False, "first_name": "u"},
+           "photo": [{"file_id": "f", "file_unique_id": "u", "width": 10, "height": 10}]}
+    upd = Update.de_json({"update_id": _uid[0], "message": msg}, app.bot)
+    _run(app, upd)
+    assert calls == [msg["message_id"]]

@@ -712,6 +712,38 @@ def _safe_rejection_text(exc: BaseException) -> str:
     return _REJECTED_FALLBACK
 
 
+def _price_text(v) -> str:
+    from decimal import Decimal
+    try:
+        d = v.get("price") if isinstance(v, dict) else v
+        if isinstance(d, (int, float, Decimal)) or (isinstance(d, str) and d.strip()):
+            text = format(Decimal(str(d)), "f")
+            return text.rstrip("0").rstrip(".") if "." in text else text
+    except Exception as exc:
+        log.warning("Price text not formatted: error_type=%s", type(exc).__name__)
+    return "-"
+
+
+def unverified_reading_text(data) -> str:
+    """Reply for a signal that has no verifiable channel origin (typed text, a typed photo, a hidden-origin forward).
+    It is shown as a reading only: nothing is staged, replayed or executed, so it never goes through the channel card
+    (which needs a source and printed an empty card)."""
+    d = data or {}
+    side = str(d.get("side") or "").upper()
+    side_txt = {"LONG": "شراء (LONG)", "SHORT": "بيع (SHORT)"}.get(side, "-")
+    targets = d.get("targets") or []
+    t_txt = "  ".join(f"{i}) {_price_text(t)}" for i, t in enumerate(targets, 1)) or "-"
+    return (
+        "📌 قراءة التوصية (رسالة بلا مصدر قناة موثّق)\n"
+        f"الأصل: {d.get('asset') or '-'}\n"
+        f"الاتجاه: {side_txt}\n"
+        f"الدخول: {_price_text(d.get('entry')) if d.get('entry') is not None else '-'}\n"
+        f"وقف الخسارة: {_price_text(d.get('stop_loss')) if d.get('stop_loss') is not None else '-'}\n"
+        f"الأهداف: {t_txt}\n\n"
+        "هذه قراءة فقط: لم تُحفظ كتوصية ولم تُنفّذ. للتحليل والمحاكاة الكاملة أعد توجيه الرسالة من القناة نفسها."
+    )
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -779,6 +811,19 @@ async def direct_historical_forward_handler(
             )
             return
         image_result = image_decision.image_result
+    if details.get("source_chat_id") is None:
+        # No verifiable channel origin: never stage (staging rejects it and the card came out empty). Show the reading.
+        reading = None
+        if decision is not None and decision.stage and decision.data and not _all_empty(decision.data):
+            reading = decision.data
+        elif image_result is not None:
+            reading = image_result if isinstance(image_result, dict) else getattr(image_result, "__dict__", None)
+        mark_retry_done(db_session)
+        if reading and not _all_empty(reading):
+            await message.reply_text(unverified_reading_text(reading), do_quote=True)
+        else:
+            await _reject_unstaged(message, NON_SIGNAL)
+        return
     mark_retry_done(db_session)  # same transaction as the staging below: a committed result can never be re-run
     service = FrictionlessIngestionService()
     source = service.discover_source(
