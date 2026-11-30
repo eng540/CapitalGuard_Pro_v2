@@ -37,13 +37,13 @@ def _msg(coro):
 
 
 def test_update_sl_wrapper_message_is_fixed_text_only():
-    msg = _msg(_life(BAD).update_sl_for_user_async(5, "1", Decimal("95"), MagicMock()))
+    msg = _msg(_life(BAD).update_sl_for_user_async(5, None, Decimal("95"), MagicMock()))
     assert msg == "Invalid SL: Target 1 price invalid."
     assert SECRET not in msg
 
 
 def test_update_targets_wrapper_message_is_fixed_text_only():
-    msg = _msg(_life([]).update_targets_for_user_async(5, "1", BAD, MagicMock()))
+    msg = _msg(_life([]).update_targets_for_user_async(5, None, BAD, MagicMock()))
     assert msg == "Invalid Targets: Target 1 price invalid."
     assert SECRET not in msg
 
@@ -55,5 +55,5 @@ def test_breakeven_wrapper_message_is_fixed_text_only():
 
 
 def test_wrapper_text_carries_no_numeric_input_either():
-    msg = _msg(_life([{"price": "90", "close_percent": 100}]).update_sl_for_user_async(5, "1", Decimal("95"), MagicMock()))
+    msg = _msg(_life([{"price": "90", "close_percent": 100}]).update_sl_for_user_async(5, None, Decimal("95"), MagicMock()))
     assert msg == "Invalid SL: LONG targets must be > Entry."

@@ -436,7 +436,7 @@ class PortfolioController:
         try:
             msg = None
             if callback.action == ManagementAction.MOVE_TO_BE.value:
-                await lifecycle.move_sl_to_breakeven_async(rec_id, db_session)
+                await lifecycle.move_sl_to_breakeven_async(rec_id, db_session, user_id=str(db_user.telegram_user_id))
                 msg = "🛡️ SL at Breakeven"
                 if _take_card_update_failed(db_session):
                     msg = "🛡️ SL at Breakeven (saved). ⚠️ The channel card could not be updated."
