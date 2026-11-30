@@ -291,8 +291,8 @@ def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: l
     ev_n = _norm(evidence)
     start = text_n.find(ev_n)
     while start != -1:
-        tail = text_n[start + len(ev_n): start + len(ev_n) + 3]
-        if ev_n[-1:].isdigit() and (tail.startswith("\u2026") or tail.startswith("...")):
+        tail = text_n[start + len(ev_n): start + len(ev_n) + 8]
+        if ev_n[-1:].isdigit() and _ELLIPSIS_HEAD.match(tail):
             out.append(Failure("TRUNCATED_VALUE", label, "the message is cut off right after this number; a truncated figure is not a price"))
             return
         start = text_n.find(ev_n, start + 1)
@@ -320,10 +320,25 @@ def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: l
         out.append(Failure("EVIDENCE_NOT_BOUND", label, "your evidence holds other numbers than this value; quote only the words stating it"))
 
 
+_ELLIPSIS_HEAD = re.compile(r"\s*\.?\s*(\u2026|\.\.\.)")
+_ELLIPSIS_END = re.compile(r"(\u2026|\.\.\.)\s*$")
+
+
+def _message_cut_off(text: str) -> bool:
+    """The whole message, or its last line, ends in an ellipsis. A cut with no ellipsis is undetectable here."""
+    t = str(text or "").rstrip()
+    if _ELLIPSIS_END.search(t):
+        return True
+    last = t.splitlines()[-1] if t else ""
+    return bool(_ELLIPSIS_END.search(last.rstrip()))
+
+
 def verify(text: str, r: Reading) -> list:
     """Format, evidence, arithmetic and geometry only. Nothing here proposes or corrects a value."""
     out: list = []
     t = _norm(text)
+    if _message_cut_off(text) and (r.kind != "NOT_SIGNAL" or _numbers_present(t)):
+        out.append(Failure("TRUNCATED_MESSAGE", "message", "the message ends in an ellipsis; it is cut off and its values cannot be trusted"))
     if r.kind == "NOT_SIGNAL":
         if _PLAN_WORDS.search(t) and _numbers_present(t):
             out.append(Failure("NOT_SIGNAL_SUSPECT", "message_kind", "the message holds entry/stop/target words with numbers; re-read it and say whether it is a trade plan"))
