@@ -350,3 +350,38 @@ def test_leverage_above_exchange_max_is_flagged_review_only_never_clamped():
     r2["leverage"] = {"value": 102, "evidence": "102x"}
     out2, _ = run([r2], text=TEXT + " 102x")
     assert not any(f.code == "LEVERAGE_UNUSUAL" for f in out2.failures)   # 102x is within the BTCUSDT 150x tier
+
+
+def test_move_percents_as_target_pcts_fail_the_sum_and_go_to_review():
+    r = good()
+    r["targets"] = [{"price": "0.5500", "pct": 4.0, "evidence": "0.5500 (4.0%)"},
+                    {"price": "0.6000", "pct": 4.1, "evidence": "0.6000 (4.1%)"}]
+    out, _ = run([r] * 3, text=TEXT + " 0.5500 (4.0%) 0.6000 (4.1%)")
+    assert out.status == S.NEEDS_REVIEW and "PCT_SUM" in codes(out)
+    r1 = good()
+    r1["targets"] = [{"price": "0.5500", "pct": 4.0, "evidence": "0.5500 (4.0%)"}]
+    out1, _ = run([r1] * 3, text=TEXT + " 0.5500 (4.0%)")
+    assert out1.status == S.NEEDS_REVIEW and "PCT_SUM" in codes(out1)
+
+
+def test_pct_ambiguous_requires_the_package_sign_or_each_never_a_choice():
+    text = TEXT + " TP1: 0.5500 (4.0%) 📦40% TP2: 0.6000 (4.5%) 📦30% TP3: 0.6500 (5.0%) 📦30%"
+
+    def tp(p, move, share, anchor=True):
+        tag = f"📦{share}%" if anchor else f"{share}%"
+        return {"price": p, "pct": share, "evidence": f"{p} ({move}%) {tag}"}
+
+    ok = good()
+    ok["targets"] = [tp("0.5500", 4.0, 40), tp("0.6000", 4.5, 30), tp("0.6500", 5.0, 30)]
+    out, _ = run([ok], text=text)
+    assert out.status == S.READ                                    # the 📦 figures are the shares
+    wrong = good()
+    wrong["targets"] = [tp("0.5500", 4.0, 40), tp("0.6000", 4.5, 30), tp("0.6500", 5.0, 30)]
+    wrong["targets"][0]["pct"] = 4.0                              # picked the move percent instead of 📦40%
+    out2, _ = run([wrong] * 3, text=text)
+    assert out2.status == S.NEEDS_REVIEW and "PCT_AMBIGUOUS" in codes(out2)
+    unmarked = good()
+    unmarked["targets"] = [tp("0.5500", 4.0, 40, anchor=False), tp("0.6000", 4.5, 30, anchor=False), tp("0.6500", 5.0, 30, anchor=False)]
+    text3 = TEXT + " TP1: 0.5500 (4.0%) 40% TP2: 0.6000 (4.5%) 30% TP3: 0.6500 (5.0%) 30%"
+    out3, _ = run([unmarked] * 3, text=text3)
+    assert "PCT_AMBIGUOUS" in codes(out3)                          # two figures, no anchor: never choose

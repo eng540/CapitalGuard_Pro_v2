@@ -29,6 +29,16 @@ _DIGITS.update({ord("٫"): ".", ord("٬"): ",", ord("٪"): "%", 0xA0: " ", 0x200
 _NUM = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x?(?![\w])")
 _LABEL = re.compile(r"(?<!\w)(?:entry|entries|tp|target|targets|sl|e|t|دخول|هدف)\s*#?\s*\d{1,2}(?!\d|[.,]\d)\s*[)\]:.\-–—=➜→>]*", re.I)
 _PCT = re.compile(r"\(?\s*\d+(?:\.\d+)?\s*%\s*\)?")
+_PCT_FIG = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+# The position-share figure in an evidence phrase: the one after the package sign, or the one the word "each" refers to.
+_SHARE_PCT = re.compile(r"\U0001F4E6\s*(\d+(?:[.,]\d+)?)\s*%|(\d+(?:[.,]\d+)?)\s*%\s*each")
+
+
+def _share_pct(ev: str) -> Optional[Decimal]:
+    m = _SHARE_PCT.search(ev)
+    if not m:
+        return None
+    return _to_decimal(next(g for g in m.groups() if g is not None))
 _LONG = ("long", "buy", "لونج", "شراء")
 _SHORT = ("short", "sell", "شورت", "بيع")
 _MARKET = re.compile(r"\bspot\b|\bfutures?\b|\bperp\w*\b|سبوت|فيوتشر", re.I)
@@ -306,9 +316,13 @@ def verify(text: str, r: Reading) -> list:
         for index, row in enumerate(rows, 1):
             if row.get("pct") is not None:
                 ev = _norm(row.get("evidence"))
-                stated = [_to_decimal(m.group(1)) for m in re.finditer(r"(\d+(?:[.,]\d+)?)\s*%", ev)]
+                stated = [_to_decimal(m.group(1)) for m in _PCT_FIG.finditer(ev)]
                 if not _evidence_in_text(t, ev) or row["pct"] not in stated:
                     out.append(Failure("PCT_NOT_IN_EVIDENCE", f"{name}[{index}].pct", "the percentage is not in the quoted evidence; quote its exact words with the level, or return pct null"))
+                elif len(stated) > 1:
+                    share = _share_pct(ev)
+                    if share is None or row["pct"] != share:
+                        out.append(Failure("PCT_AMBIGUOUS", f"{name}[{index}].pct", "the evidence holds several percentages; the share is only the figure after the package sign or the word 'each'; re-read it, or return pct null"))
         pcts = [x["pct"] for x in rows if x["pct"] is not None]
         if name == "targets" and pcts and len(pcts) != len(rows):
             out.append(Failure("PARTIAL_TARGET_PCTS", name, "some targets state a percentage and others do not; re-read the stated percentages, never fill an unstated remainder"))
