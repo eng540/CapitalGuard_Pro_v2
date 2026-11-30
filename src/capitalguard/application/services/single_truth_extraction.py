@@ -25,13 +25,20 @@ MAX_STATED_LEVERAGE = 150
 
 _DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
 _DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
-_DIGITS.update({ord("٫"): ".", ord("٬"): ",", ord("٪"): "%", 0xA0: " ", 0x200B: "", 0x200E: "", 0x200F: ""})
+_DIGITS.update({ord("٫"): ".", ord("٬"): ",", ord("٪"): "%", ord("×"): "x", 0xA0: " ", 0x200B: "", 0x200E: "", 0x200F: ""})
 _NUM = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x?(?![\w])")
 _LABEL = re.compile(r"(?<!\w)(?:entry|entries|tp|target|targets|sl|e|t|دخول|هدف)\s*#?\s*\d{1,2}(?!\d|[.,]\d)\s*[)\]:.\-–—=➜→>]*", re.I)
 _PCT = re.compile(r"\(?\s*\d+(?:\.\d+)?\s*%\s*\)?")
 _PCT_FIG = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
 # The position-share figure in an evidence phrase: the one after the package sign, or the one the word "each" refers to.
 _SHARE_PCT = re.compile(r"\U0001F4E6\s*(\d+(?:[.,]\d+)?)\s*%|(\d+(?:[.,]\d+)?)\s*%\s*each")
+# Gain multiples: suffix "2x"/"2×" (× is folded to x by _norm) and prefix "x2" spellings.
+_MULT_SFX = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x(?!\w)")
+_MULT_PFX = re.compile(r"(?<![\w.,])x([0-9][0-9,]*(?:\.[0-9]+)?)(?![\w.,])")
+_ENTRY_WORD = re.compile(r"\bentr(?:y|ies|ance)\b|\benter\b|(?<!\w)دخول(?!\w)")
+_ENTRY_LINE = re.compile(r"^\W{0,3}(?:entr(?:y|ies|ance|ing)?\b|enter\b|دخول(?!\w))[^0-9=]*$")
+_ENTRY_HEADER = re.compile(r"^\W{0,3}(?:entr(?:y|ies|ance|ing)?\b|enter\b|دخول(?!\w))\s*[:：\-–—]?\s*$")
+_UNPRICED_MARK = re.compile(r"\bright here\b|\bcmp\b|\bat market\b")
 
 
 def _share_pct(ev: str) -> Optional[Decimal]:
@@ -234,6 +241,43 @@ def _evidence_in_text(text_n: str, evidence: str) -> bool:
     return bool(ev) and ev in text_n
 
 
+def _text_number_roles(text_n: str) -> tuple:
+    """(plain, multiples): every number in the message, split by role. A number carries the gain sign
+    when it is written '2x', 'x2' or '2\u00d7' (folded to x by _norm); percentages and labels are not numbers."""
+    s = _PCT.sub(" ", _LABEL.sub(" ", text_n))
+    plain, multiples = set(), set()
+    for m in _NUM.finditer(s):
+        d = _to_decimal(m.group(1))
+        if d is None:
+            continue
+        d = d * {"k": 1000, "m": 1000000}.get(m.group(2), 1)
+        (multiples if m.group(0).endswith("x") else plain).add(d)
+    for m in _MULT_PFX.finditer(s):
+        d = _to_decimal(m.group(1))
+        if d is not None:
+            multiples.add(d)
+    return plain, multiples
+
+
+def _unpriced_entry_in_text(text: str) -> bool:
+    """An Entry line with no price ('Entry: right here', 'Entry 2 - CMP', 'enter at market', a bare 'Entry - first leg')
+    is an unpriced leg even when the reader never says so. A number on the same line prices it, except for the
+    always-unpriced markers 'right here', 'CMP' and 'at market'; 'now' alone is covered by the no-number case."""
+    lines = str(text or "").splitlines()
+    for i, raw in enumerate(lines):
+        ln = _norm(raw)
+        if _ENTRY_WORD.search(ln) and _UNPRICED_MARK.search(ln):
+            return True
+        if _ENTRY_LINE.match(ln):
+            if _ENTRY_HEADER.match(ln):
+                # a bare "Entry:" header whose priced legs sit on the next line is not an unpriced leg
+                nxt = next((_norm(x) for x in lines[i + 1:] if x.strip()), "")
+                if _NUM.search(_PCT.sub(" ", _LABEL.sub(" ", nxt))):
+                    continue
+            return True
+    return False
+
+
 def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: list) -> None:
     prices = [p for p in prices if p is not None]
     if not prices:
@@ -244,10 +288,20 @@ def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: l
     if len(_norm(evidence)) > MAX_EVIDENCE:
         out.append(Failure("EVIDENCE_TOO_LONG", label, f"evidence must be one short phrase of at most {MAX_EVIDENCE} characters"))
         return
-    for m in re.finditer(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x(?![\w])", _norm(evidence)):
+    for m in _MULT_SFX.finditer(_norm(evidence)):
         d = _to_decimal(m.group(1))
         if d is not None and d * {"k": 1000, "m": 1000000}.get(m.group(2), 1) in prices:
             out.append(Failure("X_NOT_PRICE", label, f"'{m.group(1)}x' is a gain multiple, never a price"))
+            return
+    for m in _MULT_PFX.finditer(_norm(evidence)):
+        d = _to_decimal(m.group(1))
+        if d is not None and d in prices:
+            out.append(Failure("X_NOT_PRICE", label, f"'x{m.group(1)}' is a gain multiple, never a price"))
+            return
+    plain, multiples = _text_number_roles(text_n)
+    for p in prices:
+        if p in multiples and p not in plain:
+            out.append(Failure("X_NOT_PRICE", label, f"{p} appears in the message only as a gain multiple, never as a price"))
             return
     cands = _candidates(evidence)
     for p in prices:
@@ -278,6 +332,8 @@ def verify(text: str, r: Reading) -> list:
         out.append(Failure("MISSING", "entries", "no entry price given"))
     if isinstance(r.raw, dict) and r.raw.get("unpriced_entries"):
         out.append(Failure("UNPRICED_ENTRY", "entries", "an entry leg states no price ('right here', 'CMP', 'at market'); the priced legs alone are not the whole plan"))
+    elif _unpriced_entry_in_text(text):
+        out.append(Failure("UNPRICED_ENTRY", "entries", "an entry line states no price ('right here', 'CMP', 'at market'); the priced legs alone are not the whole plan"))
     for i, e in enumerate(r.entries, 1):
         _price_failures(t, f"entries[{i}]", [e["price"], e["price_to"]], e["evidence"], out)
     if r.stop_loss is None:

@@ -410,3 +410,109 @@ def test_k_suffix_prices_bind_to_their_full_value():
          "market": {"value": None, "evidence": ""}}
     out, _ = run([r], text="#BTC Long Entry - $64.5k Stop - $62k Targets - $67k")
     assert out.status == S.READ and out.reading.stop_loss == Decimal("62000")
+
+
+def test_x_not_price_checks_the_message_text_not_only_the_evidence():
+    # evidence "2"/"10" are bare substrings of "2x"/"10x"; the message never states 2 or 10 as a price
+    r = good()
+    r["targets"] = [{"price": "2", "evidence": "2"}, {"price": "10", "evidence": "10"}]
+    out, _ = run([r] * 3, text=TEXT + " Targets - 2x - 10x")
+    assert out.status == S.NEEDS_REVIEW and "X_NOT_PRICE" in codes(out)
+
+
+def test_gain_multiple_spellings_upper_times_and_prefix_are_never_prices():
+    for spelled in ("Targets - 2X - 10X", "Targets - 2× - 10×", "Targets - x2 - x10"):
+        r = good()
+        r["targets"] = [{"price": "2", "price_to": "10", "evidence": spelled}]
+        out, _ = run([r] * 3, text=TEXT + " " + spelled)
+        assert out.status == S.NEEDS_REVIEW and "X_NOT_PRICE" in codes(out), spelled
+
+
+def test_a_price_equal_to_a_multiple_elsewhere_is_accepted_when_itself_priced():
+    text = "#ABC Long Entry - 4.8 Stop - 4 Targets - 5 Lev - 5x"
+    r = {"message_kind": "SIGNAL", "asset": {"value": "ABC", "evidence": "#ABC"},
+         "side": {"value": "LONG", "source": "STATED", "evidence": "Long"},
+         "entries": [{"price": "4.8", "pct": None, "evidence": "Entry - 4.8"}],
+         "stop_loss": {"value": "4", "evidence": "Stop - 4"},
+         "targets": [{"price": "5", "evidence": "Targets - 5"}],
+         "market": {"value": None, "evidence": ""}, "leverage": {"value": 5, "evidence": "Lev - 5x"}}
+    out, _ = run([r], text=text)
+    assert out.status == S.READ and "X_NOT_PRICE" not in codes(out)
+
+
+def _celr(entries):
+    return {"message_kind": "SIGNAL", "asset": {"value": "CELR", "evidence": "#CELR"},
+            "side": {"value": "LONG", "source": "STATED", "evidence": "Long"},
+            "entries": entries,
+            "stop_loss": {"value": "0.0016", "evidence": "Invalidation - 0.0016"},
+            "targets": [{"price": "0.0025", "evidence": "Targets - 0.0025"}],
+            "market": {"value": None, "evidence": ""}}
+
+
+def test_unpriced_entry_backstop_flags_numberless_and_marked_entry_lines():
+    entries = [{"price": "0.0019", "pct": None, "evidence": "Dip 0.0019"}]
+    for line in ("Entry - right here", "Entry: CMP", "Enter at market", "Entry - first leg"):
+        text = f"#CELR Long\n{line}\nDip 0.0019\nInvalidation - 0.0016\nTargets - 0.0025"
+        out, _ = run([_celr(entries)] * 3, text=text)
+        assert out.status == S.NEEDS_REVIEW and "UNPRICED_ENTRY" in codes(out), line
+
+
+def test_unpriced_entry_backstop_priced_plus_unpriced_legs():
+    text = "#ABC Long\nEntry 1 - 0.5000\nEntry 2 - right here\nStop - 0.4000\nTargets - 0.5500"
+    r = {"message_kind": "SIGNAL", "asset": {"value": "ABC", "evidence": "#ABC"},
+         "side": {"value": "LONG", "source": "STATED", "evidence": "Long"},
+         "entries": [{"price": "0.5000", "pct": None, "evidence": "Entry 1 - 0.5000"}],
+         "stop_loss": {"value": "0.4000", "evidence": "Stop - 0.4000"},
+         "targets": [{"price": "0.5500", "evidence": "Targets - 0.5500"}],
+         "market": {"value": None, "evidence": ""}}
+    out, _ = run([r] * 3, text=text)
+    assert out.status == S.NEEDS_REVIEW and "UNPRICED_ENTRY" in codes(out)
+
+
+def test_unpriced_entry_backstop_leaves_a_priced_entry_line_alone():
+    text = "#CELR Long\nEntry - 0.0019\nInvalidation - 0.0016\nTargets - 0.0025"
+    r = _celr([{"price": "0.0019", "pct": None, "evidence": "Entry - 0.0019"}])
+    out, _ = run([r], text=text)
+    assert out.status == S.READ and "UNPRICED_ENTRY" not in codes(out)
+
+
+def test_single_target_share_below_100_is_a_pct_sum_review():
+    r = good()
+    r["targets"] = [{"price": "0.5500", "pct": 30, "evidence": "TP: 0.5500 (30%)"}]
+    out, _ = run([r] * 3, text=TEXT + " TP: 0.5500 (30%)")
+    assert out.status == S.NEEDS_REVIEW and "PCT_SUM" in codes(out)
+
+
+def test_partially_stated_target_shares_are_a_review_never_a_silent_read():
+    r = good()
+    r["targets"] = [{"price": "0.5500", "pct": 30, "evidence": "TP1: 0.5500 📦30%"},
+                    {"price": "0.6000", "evidence": "TP2: 0.6000"}]
+    out, _ = run([r] * 3, text=TEXT + " TP1: 0.5500 📦30% TP2: 0.6000")
+    assert out.status == S.NEEDS_REVIEW and "PARTIAL_TARGET_PCTS" in codes(out)
+
+
+def test_entry_header_with_priced_next_line_is_not_flagged():
+    text = "#CELR Long\nEntry:\n0.0019\nInvalidation - 0.0016\nTargets - 0.0025"
+    r = _celr([{"price": "0.0019", "pct": None, "evidence": "0.0019"}])
+    out, _ = run([r], text=text)
+    assert out.status == S.READ and "UNPRICED_ENTRY" not in codes(out)
+
+
+def test_enter_and_arabic_dukhol_lines_join_the_backstop():
+    entries = [{"price": "0.0019", "pct": None, "evidence": "Dip 0.0019"}]
+    for line in ("Enter right here", "دخول - CMP", "دخول من هنا"):
+        text = f"#CELR Long\n{line}\nDip 0.0019\nInvalidation - 0.0016\nTargets - 0.0025"
+        out, _ = run([_celr(entries)] * 3, text=text)
+        assert out.status == S.NEEDS_REVIEW and "UNPRICED_ENTRY" in codes(out), line
+    ok = "#CELR Long\nدخول:\n0.0019\nInvalidation - 0.0016\nTargets - 0.0025"
+    r = _celr([{"price": "0.0019", "pct": None, "evidence": "0.0019"}])
+    out_ok, _ = run([r], text=ok)
+    assert out_ok.status == S.READ and "UNPRICED_ENTRY" not in codes(out_ok)
+
+
+def test_glossary_definition_lines_are_not_unpriced_entries():
+    # "– دخول السيولة = حركة قوية" (glossary line from cohort post 6199) is a definition, not an entry leg
+    text = "#CELR Long\n– دخول السيولة = حركة قوية\nEntry - 0.0019\nInvalidation - 0.0016\nTargets - 0.0025"
+    r = _celr([{"price": "0.0019", "pct": None, "evidence": "Entry - 0.0019"}])
+    out, _ = run([r], text=text)
+    assert out.status == S.READ and "UNPRICED_ENTRY" not in codes(out)
