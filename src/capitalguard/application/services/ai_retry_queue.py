@@ -11,10 +11,11 @@ from sqlalchemy import select, update
 
 from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
 
-QUEUED, RUNNING, DONE, EXHAUSTED = "QUEUED", "RUNNING", "DONE", "EXHAUSTED"
+QUEUED, RUNNING, DONE, EXHAUSTED, ABANDONED = "QUEUED", "RUNNING", "DONE", "EXHAUSTED", "ABANDONED"
 BACKOFF_SECONDS = (60, 120, 300, 600, 1200, 1800)  # then 1800 every time
 MAX_ATTEMPTS = 100  # about 2 days of half-hourly tries; then EXHAUSTED, retried once a day and kept
 EXHAUSTED_RETRY_SECONDS = 86400
+EXHAUSTED_DAILY_TRIES = 14  # then ABANDONED: payload cleared, one honest final note, row kept
 STALE_RUNNING_SECONDS = 600
 
 
@@ -88,6 +89,9 @@ def reschedule(session, job_id: int, error_code: str, now: Optional[datetime] = 
     if job is None:
         return DONE
     code = (error_code or "")[:64]
+    if job.attempts >= MAX_ATTEMPTS + EXHAUSTED_DAILY_TRIES:
+        session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=ABANDONED, last_error_code=code, update_json=None, done_at=t))
+        return ABANDONED
     if job.attempts >= MAX_ATTEMPTS:
         session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=EXHAUSTED, last_error_code=code, next_attempt_at=t + timedelta(seconds=EXHAUSTED_RETRY_SECONDS)))
         return EXHAUSTED

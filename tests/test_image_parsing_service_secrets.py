@@ -47,7 +47,7 @@ def test_ai_http_error_returns_a_coded_failure_without_provider_detail(monkeypat
 import pytest  # noqa: E402
 
 
-@pytest.mark.parametrize("status,code", [(429, "provider_rate_limited"), (503, "provider_unavailable"), (500, "ai_http_error"), (502, "ai_http_error"), (400, "ai_http_error")])
+@pytest.mark.parametrize("status,code", [(429, "provider_rate_limited"), (503, "provider_unavailable"), (500, "provider_unavailable"), (502, "provider_unavailable"), (504, "provider_unavailable"), (408, "provider_unavailable"), (400, "ai_http_error"), (401, "ai_http_error"), (404, "ai_http_error"), (422, "ai_http_error")])
 def test_ai_service_status_keeps_the_busy_cause_and_nothing_else(monkeypatch, caplog, status, code):
     def handler(request):
         if "getFile" in request.url.path:

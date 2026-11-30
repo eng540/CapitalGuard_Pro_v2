@@ -11,6 +11,7 @@ decided from a snapshot taken BEFORE any handler runs:
 Any failure while taking the snapshot means "treat as handled": the old silent behavior, never a wrong reply.
 """
 import logging
+import re
 
 from telegram import Update
 from telegram.ext import Application, ContextTypes, MessageHandler, TypeHandler, filters
@@ -26,6 +27,15 @@ HINT_TEXT = (
     "لتحليل توصية: أعد توجيه رسالة التوصية (أو صورتها) إلى هنا مباشرة.\n"
     "للمساعدة: /help"
 )
+
+
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)?\s*[kK]?")
+
+
+def looks_like_trade_text(text: str) -> bool:
+    """Cheap gate only (the readers decide for real): at least three numbers, so a greeting or a question never
+    reaches the AI. A typed message that passes is read exactly like a forwarded one."""
+    return len(_NUMBER.findall(text or "")) >= 3
 
 
 def _is_private_text(update: Update) -> bool:
@@ -68,6 +78,11 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
     try:
         snap = context.chat_data.pop(SNAPSHOT_KEY, None)
         if snap is None or snap[0] != update.update_id or snap[1]:
+            return
+        if looks_like_trade_text(update.message.text or ""):
+            from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
+
+            await direct_historical_forward_handler(update, context)  # same reader, same staging, no channel (unverified source)
             return
         await update.message.reply_text(HINT_TEXT)
     except Exception as exc:

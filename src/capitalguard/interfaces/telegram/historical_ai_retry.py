@@ -20,10 +20,12 @@ log = logging.getLogger(__name__)
 PROCESSING_NOTE = "⏳ جارٍ معالجة الرسالة. سأرد هنا تلقائيًا عند الانتهاء، لا حاجة لإعادة الإرسال."
 EXHAUSTED_NOTE = "⏳ لم تتم معالجة هذه الرسالة بعد، فخدمة التحليل ما زالت غير متاحة. هي محفوظة وسأعيد المحاولة مرة كل يوم وأرد هنا عند الانتهاء."
 
+ABANDONED_NOTE = "⚠️ تعذّر معالجة هذه الرسالة بعد محاولات متكررة على مدى أيام. لم يُحفظ شيء منها. أعد توجيهها إن كانت ما زالت تهمك."
+
 # Only provider-side, passing trouble is retried. Anything else (not configured, file gone, bad data) keeps the honest reply.
 TRANSIENT_CLASSES = frozenset({
     "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED", "AI_DEADLINE", "AiProviderError",
-    "AI_AI_UNREACHABLE", "AI_AI_HTTP_ERROR", "AI_LLM_UNEXPECTED", "AI_AI_UNEXPECTED",
+    "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED", "AI_AI_UNEXPECTED",
 })
 
 # Set only while the sweeper re-runs a stored message: the handler then reports "still failing" through this dict
@@ -98,9 +100,10 @@ async def retry_job_callback(context) -> None:
         if state["marked"]:
             return  # the handler committed its result before failing afterwards: never re-run it
         new_status = q.reschedule(s, job_id, error_code or "PROVIDER_FAILURE")
-    if new_status == q.EXHAUSTED and attempts == q.MAX_ATTEMPTS and update is not None and update.message is not None:
+    note = EXHAUSTED_NOTE if (new_status == q.EXHAUSTED and attempts == q.MAX_ATTEMPTS) else ABANDONED_NOTE if new_status == q.ABANDONED else None
+    if note and update is not None and update.message is not None:
         try:
-            await update.message.reply_text(EXHAUSTED_NOTE)
+            await update.message.reply_text(note)
         except Exception as exc:
             log.error("AI retry exhausted note failed: error_type=%s", type(exc).__name__)
 

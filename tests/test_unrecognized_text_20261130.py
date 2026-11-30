@@ -136,3 +136,32 @@ def test_real_handlers_plain_text_is_unowned_but_flow_entries_are_owned():
     assert ut.would_be_handled(app, _update(app, "BTC long 70000")) is False
     assert ut.would_be_handled(app, _update(app, "/myportfolio")) is True
     assert ut.would_be_handled(app, _update(app, "BTC long 70000", forwarded=True)) is True
+
+
+def test_typed_trade_text_goes_to_the_same_reader_as_forwards_and_gets_no_hint(monkeypatch):
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+
+    calls = []
+
+    async def reader(update, context):
+        calls.append(update.message.text)
+
+    monkeypatch.setattr(h, "direct_historical_forward_handler", reader)
+    app, bot = _build()
+    for t in ("BTCUSDT LONG 60000 59500 60500 61000", "#BTC LONG entry 60k-60.5k stop 59k targets 61k 62k", "ETH short 3000 stop 3100 tp 2900 2800"):
+        _run(app, _update(app, t))
+    assert len(calls) == 3 and bot._out == []
+
+
+def test_typed_chat_without_numbers_still_gets_the_hint_and_never_the_reader(monkeypatch):
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+
+    calls = []
+
+    async def reader(update, context):
+        calls.append(1)
+
+    monkeypatch.setattr(h, "direct_historical_forward_handler", reader)
+    app, bot = _build()
+    _run(app, _update(app, "صباح الخير يا شباب"), _update(app, "BTC 60000 maybe?"))
+    assert calls == [] and bot._out == [ut.HINT_TEXT, ut.HINT_TEXT]

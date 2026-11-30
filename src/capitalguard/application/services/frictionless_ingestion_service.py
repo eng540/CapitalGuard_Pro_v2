@@ -21,6 +21,13 @@ from .historical_signal_service import HistoricalSignalService
 from .temporal_normalizer import TemporalNormalizer
 
 
+
+_CONDITIONAL_CLOSE = re.compile(
+    r"(?:[إا]غلاق|يغلق|اغلق|إغلاق)\s*(?:\w+\s*){0,2}?(?:تحت|فوق|أعلى|اعلى|أسفل|اسفل|اسفل|بعد)"
+    r"|(?:daily|weekly|monthly|hourly|\d+\s*h|4h|candle)?\s*close[sd]?\s+(?:above|below|under|over|beyond)",
+    re.IGNORECASE,
+)
+
 @dataclass(frozen=True)
 class DiscoveredSource:
     telegram_channel_id: int | None
@@ -129,7 +136,7 @@ class FrictionlessIngestionService:
         requested_by_user_id: int,
         existing_batch_id: int | None = None,
     ) -> HistoricalImportBatch:
-        if existing_batch_id:
+        if existing_batch_id and source.telegram_channel_id is not None:  # unknown sources never share a batch
             existing = session.get(HistoricalImportBatch, existing_batch_id)
             existing_source = (existing.metadata_json or {}).get("source_chat_id") if existing else None
             if existing is not None and existing.status == "STAGING":
@@ -163,6 +170,7 @@ class FrictionlessIngestionService:
     @staticmethod
     def _event_relation(raw_text: str | None) -> tuple[str, str]:
         text = (raw_text or "").casefold()
+        text = _CONDITIONAL_CLOSE.sub(" ", text)  # "stop on a daily close below X" is a stop condition, not a close event
         patterns = (
             (r"trade\s*closed|final\s*close|closed|إغلاق|اغلاق", "CLOSE"),
             (r"tp\s*\d+\s*(hit|✅)|target\s*hit|تحقق\s*الهدف", "TARGET_HIT"),
