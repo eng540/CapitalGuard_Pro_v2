@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import logging
 from typing import Any, Iterable, Mapping
 
@@ -88,6 +89,20 @@ class _StaticCandleProvider:
 
     def fetch(self, **kwargs):
         return list(self.candles), self.endpoint
+
+
+def _plain_number(value):
+    """A stored decimal string without padding zeros ("150.00000000" -> "150"); anything else is returned unchanged."""
+    if value in (None, ""):
+        return value
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return value
+    if not number.is_finite():
+        return value
+    text = format(number, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 class HistoricalForwardingService:
@@ -337,14 +352,30 @@ class HistoricalForwardingService:
         # The stored reading is a fallback for a first card that never became a signal, and only the same user's own
         # earlier receipt is used (its market assumption and policy fields belong to that user's request).
         own_receipt = None
-        if canonical_signal_payload is None and requesting_user_id is not None:
-            own_receipt = session.execute(
+        own_receipt_for_range = None
+        if requesting_user_id is not None:
+            own_receipt_for_range = session.execute(
                 select(HistoricalForwardReceipt)
                 .join(HistoricalMessageRevision, HistoricalMessageRevision.receipt_id == HistoricalForwardReceipt.id)
                 .where(HistoricalMessageRevision.message_id == canonical.id, HistoricalForwardReceipt.forwarding_user_id == requesting_user_id)
                 .order_by(HistoricalForwardReceipt.id.desc())
             ).scalars().first()
 
+        if canonical_signal_payload is None:
+            own_receipt = own_receipt_for_range
+        elif own_receipt_for_range is not None:
+            # Display only: the signal stores the first entry price; the second price of a stated range lives in the
+            # same user's first reading. It is added only when that reading's entry is the signal's entry.
+            first = dict(((own_receipt_for_range.metadata_json or {}).get("semantic_projection") or {}).get("canonical") or {})
+            high = first.get("entry_high")
+            try:
+                if high not in (None, "") and Decimal(str(first.get("entry"))) == Decimal(str(canonical_signal_payload.get("entry"))):
+                    canonical_signal_payload["entry_high"] = str(high)
+            except (InvalidOperation, ValueError, TypeError):
+                logging.getLogger(__name__).warning("duplicate entry range skipped: stored prices not numeric")
+        if canonical_signal_payload is not None:
+            for key in ("entry", "stop_loss"):
+                canonical_signal_payload[key] = _plain_number(canonical_signal_payload.get(key))
         return {
             "canonical_message_id": canonical.id,
             "previous_receipt_id": previous_receipt.id if previous_receipt else None,

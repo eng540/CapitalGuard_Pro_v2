@@ -154,3 +154,44 @@ def test_duplicate_card_builder_returns_no_action_keyboard_directly():
     markup = view.reply_markup
     data = [] if markup is None else [b.callback_data or "" for row in markup.inline_keyboard for b in row]
     assert not any(w in d.lower() for d in data for w in ("create", "confirm", "save", "activate", "publish")), data
+
+
+def _dup_with_signal(db_session, proj_canonical, user=None):
+    from datetime import timedelta
+    from tests.test_historical_forwarding_auto_progression import FakeProvider, _candles
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    HistoricalForwardingService().auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(_candles(high=111)))
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "semantic_projection": {"status": "SUCCESS", "canonical": proj_canonical}}
+    if user is not None:
+        receipt.forwarding_user_id = user
+    db_session.flush()
+    return _duplicate(db_session, batch).metadata_json["duplicate_resolution"]
+
+
+def test_duplicate_with_signal_gets_entry_range_and_plain_numbers(db_session):
+    res = _dup_with_signal(db_session, {"entry": "100", "entry_high": "102"})
+    sig = res["canonical_signal"]
+    assert sig["entry_high"] == "102" and sig["entry"] == "100" and sig["stop_loss"] == "90"
+
+
+def test_duplicate_range_not_added_when_entry_differs_or_other_user(db_session):
+    assert "entry_high" not in _dup_with_signal(db_session, {"entry": "101", "entry_high": "102"})["canonical_signal"]
+
+
+def test_duplicate_range_not_taken_from_another_users_receipt(db_session):
+    assert "entry_high" not in _dup_with_signal(db_session, {"entry": "100", "entry_high": "102"}, user=999)["canonical_signal"]
+
+
+def test_duplicate_range_with_unparseable_entry_is_skipped(db_session):
+    assert "entry_high" not in _dup_with_signal(db_session, {"entry": "abc", "entry_high": "102"})["canonical_signal"]
+
+
+def test_duplicate_card_with_signal_prints_the_entry_range(monkeypatch, db_session):
+    res = {"status": "ALREADY_REGISTERED", "replay": None, "previous_semantic_projection": {},
+           "canonical_signal": {"asset": "SOLUSDT", "side": "LONG", "entry": "150", "entry_high": "152", "stop_loss": "146",
+                                "targets": [{"price": "156"}, {"price": "160"}], "market": "SPOT"}}
+    text = " ".join(str(k.get("text")) for k in _finalize_dup_card(monkeypatch, res, real_card=True, db_session=db_session)["sent"])
+    assert "150 - 152" in text and "150.00000000" not in text
+    res["canonical_signal"] = {**res["canonical_signal"], "entry_high": None}
+    text = " ".join(str(k.get("text")) for k in _finalize_dup_card(monkeypatch, res, real_card=True, db_session=db_session)["sent"])
+    assert "150 - 152" not in text
