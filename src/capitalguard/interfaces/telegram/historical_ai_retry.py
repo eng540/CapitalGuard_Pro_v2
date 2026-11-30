@@ -1,0 +1,104 @@
+"""Telegram side of the durable AI retry queue.
+
+First attempt: when every AI route failed, the message is stored (raw update) and the user gets ONE short processing
+note instead of a failure message. A sweeper claims due jobs and re-runs the same forward handler on the rebuilt update;
+the normal reply (card, or "not a trade idea") arrives when a route finally answers."""
+from __future__ import annotations
+
+import contextvars
+import logging
+from typing import Any, Optional
+
+from telegram import Update
+
+from capitalguard.application.services import ai_retry_queue as q
+from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
+from capitalguard.infrastructure.db.uow import session_scope
+
+log = logging.getLogger(__name__)
+
+PROCESSING_NOTE = "⏳ جارٍ معالجة الرسالة. سأرد هنا تلقائيًا عند الانتهاء، لا حاجة لإعادة الإرسال."
+EXHAUSTED_NOTE = "⏳ ما زالت معالجة هذه الرسالة متأخرة. هي محفوظة في قائمة الانتظار وستتم المحاولة مرة أخرى، لا حاجة لإعادة الإرسال."
+
+# Set only while the sweeper re-runs a stored message: the handler then reports "still failing" through this dict
+# instead of enqueuing again or replying.
+RETRY_STATE: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("ai_retry_state", default=None)
+
+
+async def defer_provider_failure(update: Update, db_session, fallback) -> bool:
+    """Called by the forward handler when every AI route failed. True = handled here (queued, or marked for the sweeper);
+    False = caller must use its normal failure reply (queueing itself failed, so be honest)."""
+    state = RETRY_STATE.get()
+    if state is not None:
+        state["defer"] = True
+        return True
+    message = update.message
+    try:
+        if q.get_by_update_id(db_session, update.update_id) is not None:
+            return True  # a redelivered update: already queued and already acknowledged, do not answer twice
+        q.enqueue(
+            db_session,
+            update_id=update.update_id,
+            chat_id=message.chat_id,
+            telegram_user_id=update.effective_user.id,
+            update_json=update.to_dict(),
+        )
+    except Exception as exc:  # type only: the update can hold user text
+        log.error("AI retry enqueue failed: error_type=%s", type(exc).__name__)
+        return False
+    await message.reply_text(PROCESSING_NOTE)
+    return True
+
+
+async def retry_job_callback(context) -> None:
+    """Runs one claimed job: rebuild the update, run the same handler, then finish or reschedule the job."""
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
+
+    job_id = context.job.data["job_id"]
+    with session_scope() as s:
+        job = s.get(AiRetryJob, job_id)
+        payload = dict(job.update_json)
+        attempts = job.attempts
+    state = {"defer": False}
+    token = RETRY_STATE.set(state)
+    error_code: Optional[str] = None
+    try:
+        update = Update.de_json(payload, context.bot)
+        await direct_historical_forward_handler(update, context)
+    except Exception as exc:
+        error_code = type(exc).__name__
+        log.error("AI retry job %s failed: error_type=%s", job_id, error_code)
+    finally:
+        RETRY_STATE.reset(token)
+    with session_scope() as s:
+        if error_code is None and not state["defer"]:
+            q.mark_done(s, job_id)
+            return
+        new_status = q.reschedule(s, job_id, error_code or "PROVIDER_FAILURE")
+    if new_status == q.EXHAUSTED:
+        try:
+            await update.message.reply_text(EXHAUSTED_NOTE)
+        except Exception as exc:
+            log.error("AI retry exhausted note failed: error_type=%s", type(exc).__name__)
+
+
+async def sweep_job_callback(context) -> None:
+    """Every 30 s: recover jobs a restart left RUNNING, claim due ones, run each as its own short job."""
+    try:
+        with session_scope() as s:
+            q.recover_stale(s)
+            jobs = [(j.id, j.chat_id, j.telegram_user_id) for j in q.claim_due(s)]
+    except Exception as exc:
+        log.error("AI retry sweep failed: error_type=%s", type(exc).__name__)
+        return
+    for job_id, chat_id, user_id in jobs:
+        context.job_queue.run_once(retry_job_callback, when=0, data={"job_id": job_id}, chat_id=chat_id, user_id=user_id,
+                                   name=f"ai-retry-{job_id}")
+
+
+def register_ai_retry_sweeper(application) -> None:
+    jq = getattr(application, "job_queue", None)
+    if jq is None:
+        log.warning("No job queue: AI retry sweeper not scheduled.")
+        return
+    jq.run_repeating(sweep_job_callback, interval=30, first=20, name="ai-retry-sweeper")

@@ -1,3 +1,4 @@
+from collections import OrderedDict
 #--- START OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/main.py ---
 # File: src/capitalguard/interfaces/api/main.py
 # Version: v27.2 - Webapp Portfolio Shortcut & Auto-Backup
@@ -10,6 +11,7 @@ import re
 import html
 import json
 import hmac
+import time
 import traceback
 import uuid
 from time import perf_counter
@@ -437,6 +439,25 @@ def readiness_check():
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}
 
+_SEEN_UPDATES: "OrderedDict[int, float]" = OrderedDict()
+_SEEN_MAX = 2000
+_SEEN_TTL = 3600.0
+
+
+def _already_seen(update_id) -> bool:
+    """True for a Telegram redelivery of an update already taken (marked on entry, so a retry that arrives while the
+    first request is still running is dropped too). In-memory: bounded, one hour."""
+    if not isinstance(update_id, int):
+        return False
+    now = time.monotonic()
+    while _SEEN_UPDATES and (len(_SEEN_UPDATES) > _SEEN_MAX or now - next(iter(_SEEN_UPDATES.values())) > _SEEN_TTL):
+        _SEEN_UPDATES.popitem(last=False)
+    if update_id in _SEEN_UPDATES:
+        return True
+    _SEEN_UPDATES[update_id] = now
+    return False
+
+
 @app.post("/webhook/telegram")
 async def telegram_webhook(
     request: Request,
@@ -455,6 +476,8 @@ async def telegram_webhook(
     if ptb_app:
         try:
             data = await request.json()
+            if _already_seen(data.get("update_id")):
+                return {"status": "ok"}
             update = Update.de_json(data, ptb_app.bot)
             await ptb_app.process_update(update)
         except Exception as _e:

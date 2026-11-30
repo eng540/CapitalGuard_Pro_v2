@@ -40,8 +40,23 @@ def test_ai_http_error_returns_a_coded_failure_without_provider_detail(monkeypat
 
     caplog.set_level(logging.DEBUG)
     out = _run(_svc(monkeypatch, handler))
-    assert out["error_code"] == "ai_http_error" and "PROVIDER-INTERNAL" not in repr(out) and "PROVIDER-INTERNAL" not in caplog.text
+    assert out["error_code"] == "provider_unavailable" and "PROVIDER-INTERNAL" not in repr(out) and "PROVIDER-INTERNAL" not in caplog.text
     assert "SECRET-BOT-TOKEN" not in caplog.text
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("status,code", [(429, "provider_rate_limited"), (503, "provider_unavailable"), (500, "ai_http_error"), (502, "ai_http_error"), (400, "ai_http_error")])
+def test_ai_service_status_keeps_the_busy_cause_and_nothing_else(monkeypatch, caplog, status, code):
+    def handler(request):
+        if "getFile" in request.url.path:
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "p/x.jpg"}})
+        return httpx.Response(status, json={"detail": "PROVIDER-INTERNAL-DETAIL"})
+
+    caplog.set_level(logging.DEBUG)
+    out = _run(_svc(monkeypatch, handler))
+    assert out["error_code"] == code and "PROVIDER-INTERNAL" not in repr(out) and "PROVIDER-INTERNAL" not in caplog.text
 
 
 def test_ai_unreachable_is_coded_and_logs_type_only(monkeypatch, caplog):

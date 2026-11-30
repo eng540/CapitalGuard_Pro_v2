@@ -78,8 +78,11 @@ class ImageParsingService:
             
             if response.status_code >= 400:
                 log.error("AI Service returned HTTP %s", response.status_code)
-                # Provider detail is never returned, logged or stored.
-                return {"status": "error", "error_code": "ai_http_error", "error": "Image analysis failed."}
+                # Provider detail is never returned, logged or stored. 503 and 429 are the ai-service saying its providers are
+                # busy (it answers 503 when every route failed or was limited): keep that cause so the caller can retry once
+                # and word the reply honestly, instead of folding it into a generic HTTP error.
+                code = {503: "provider_unavailable", 429: "provider_rate_limited"}.get(response.status_code, "ai_http_error")
+                return {"status": "error", "error_code": code, "error": "Image analysis failed."}
 
             return response.json()
 

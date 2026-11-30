@@ -1,0 +1,93 @@
+"""Durable retry queue for messages whose AI reading failed on every provider route (pure DB logic, no Telegram).
+
+Claim is an atomic UPDATE guarded by the status (only one worker can move QUEUED to RUNNING). A job left RUNNING by a
+restart is returned to QUEUED by `recover_stale`. Jobs are never deleted: they end DONE or EXHAUSTED."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+
+from sqlalchemy import select, update
+
+from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
+
+QUEUED, RUNNING, DONE, EXHAUSTED = "QUEUED", "RUNNING", "DONE", "EXHAUSTED"
+BACKOFF_SECONDS = (60, 120, 300, 600, 1200, 1800)  # then 1800 every time
+MAX_ATTEMPTS = 100  # about 2 days of half-hourly tries
+STALE_RUNNING_SECONDS = 600
+
+
+def backoff_seconds(attempts: int) -> int:
+    """Wait before the next try, given how many tries have already run (1 = the first retry has just failed)."""
+    i = max(1, int(attempts)) - 1
+    return BACKOFF_SECONDS[i] if i < len(BACKOFF_SECONDS) else BACKOFF_SECONDS[-1]
+
+
+def _now(now: Optional[datetime]) -> datetime:
+    return now or datetime.now(timezone.utc)
+
+
+def get_by_update_id(session, update_id: int) -> Optional[AiRetryJob]:
+    return session.execute(select(AiRetryJob).where(AiRetryJob.update_id == update_id)).scalar_one_or_none()
+
+
+def enqueue(session, *, update_id: int, chat_id: int, telegram_user_id: int, update_json: dict, kind: str = "FORWARD",
+            now: Optional[datetime] = None) -> AiRetryJob:
+    """Idempotent on update_id: a redelivered update returns the existing job."""
+    existing = get_by_update_id(session, update_id)
+    if existing is not None:
+        return existing
+    t = _now(now)
+    job = AiRetryJob(update_id=update_id, chat_id=chat_id, telegram_user_id=telegram_user_id, kind=kind,
+                     update_json=update_json, status=QUEUED, attempts=0,
+                     next_attempt_at=t + timedelta(seconds=BACKOFF_SECONDS[0]))
+    session.add(job)
+    session.flush()
+    return job
+
+
+def recover_stale(session, now: Optional[datetime] = None) -> int:
+    t = _now(now)
+    res = session.execute(
+        update(AiRetryJob)
+        .where(AiRetryJob.status == RUNNING, AiRetryJob.claimed_at < t - timedelta(seconds=STALE_RUNNING_SECONDS))
+        .values(status=QUEUED, next_attempt_at=t)
+        .execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0)
+
+
+def claim_due(session, now: Optional[datetime] = None, limit: int = 5) -> List[AiRetryJob]:
+    t = _now(now)
+    ids = session.execute(
+        select(AiRetryJob.id).where(AiRetryJob.status == QUEUED, AiRetryJob.next_attempt_at <= t)
+        .order_by(AiRetryJob.next_attempt_at).limit(limit)
+    ).scalars().all()
+    claimed: List[AiRetryJob] = []
+    for job_id in ids:
+        res = session.execute(
+            update(AiRetryJob)
+            .where(AiRetryJob.id == job_id, AiRetryJob.status == QUEUED)
+            .values(status=RUNNING, claimed_at=t, attempts=AiRetryJob.attempts + 1)
+        )
+        if res.rowcount == 1:
+            session.expire_all()
+            claimed.append(session.get(AiRetryJob, job_id))
+    return claimed
+
+
+def mark_done(session, job_id: int, now: Optional[datetime] = None) -> None:
+    session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=DONE, done_at=_now(now), last_error_code=None))
+
+
+def reschedule(session, job_id: int, error_code: str, now: Optional[datetime] = None) -> str:
+    """Back to QUEUED with backoff, or EXHAUSTED (kept) once MAX_ATTEMPTS is reached. Returns the new status."""
+    t = _now(now)
+    job = session.get(AiRetryJob, job_id)
+    code = (error_code or "")[:64]
+    if job.attempts >= MAX_ATTEMPTS:
+        session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=EXHAUSTED, last_error_code=code))
+        return EXHAUSTED
+    session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(
+        status=QUEUED, last_error_code=code, next_attempt_at=t + timedelta(seconds=backoff_seconds(job.attempts))))
+    return QUEUED

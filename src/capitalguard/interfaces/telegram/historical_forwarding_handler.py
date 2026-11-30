@@ -14,6 +14,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
+from capitalguard.interfaces.telegram.historical_ai_retry import defer_provider_failure, register_ai_retry_sweeper
 from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -700,7 +701,9 @@ async def direct_historical_forward_handler(
             decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
         if not decision.stage and not (forwarded_input.metadata or {}).get("media"):
-            await _reject_unstaged(message, decision.outcome)
+            if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, None):
+                return
+            await _reject_unstaged(message, decision.outcome, decision.failure_class)
             return
     image_result = None
     file_id = ((forwarded_input.metadata or {}).get("media") or {}).get("file_id")
@@ -709,6 +712,8 @@ async def direct_historical_forward_handler(
         image_decision = await route_image(lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)))
         log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
         if not image_decision.stage:
+            if image_decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, None):
+                return
             await _reject_unstaged(
                 message,
                 image_decision.outcome,
@@ -1204,6 +1209,7 @@ async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DE
 
 
 def register_historical_forwarding_handlers(application: Application):
+    register_ai_retry_sweeper(application)
     conversation = ConversationHandler(
         entry_points=[
             CommandHandler("historical_forward_start", historical_forward_start_cmd),

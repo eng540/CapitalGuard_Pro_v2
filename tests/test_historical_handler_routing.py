@@ -216,3 +216,97 @@ def test_busy_provider_photo_reply_names_the_cause_and_notes_a_non_signal_captio
         assert e.img.calls == 2  # one automatic retry
     assert "نص الرسالة لا يحتوي توصية" in with_caption.replies[0]
     assert "نص الرسالة لا يحتوي توصية" not in no_caption.replies[0]
+
+
+def test_ai_service_503_from_the_real_image_service_is_retried_and_worded_as_busy(monkeypatch):
+    """End to end through the real ImageParsingService mapping: the ai-service answers HTTP 503 (every route busy)."""
+    import functools
+    import httpx
+    from capitalguard.application.services import image_parsing_service as ips
+
+    monkeypatch.setattr(h, "route_image", functools.partial(r.route_image, retry_delay=0))
+    posts = []
+
+    class Svc(ips.ImageParsingService):
+        def __init__(self):
+            self.parse_image_url = "http://ai.invalid/ai/parse_image"
+
+            class C:
+                async def post(s, url, json=None):
+                    posts.append(1)
+                    return httpx.Response(503, json={"detail": "x"}, request=httpx.Request("POST", url))
+
+            self.http_client = C()
+
+        async def _get_telegram_file_url(self, file_id):
+            return "https://api.telegram.org/file/botX/p.jpg"
+
+    e = Env(monkeypatch, "", media=PHOTO, image={"status": "error", "error": "no"})
+    monkeypatch.setattr(h, "ImageParsingService", Svc)
+    e.run()
+    assert len(posts) == 2 and len(e.replies) == 1
+    assert "مشغولة" in e.replies[0] and "غير متاحة" not in e.replies[0]
+
+
+def _queueing_env(monkeypatch, text, media, image, ai=None):
+    import functools
+
+    monkeypatch.setattr(h, "route_image", functools.partial(r.route_image, retry_delay=0))
+    e = Env(monkeypatch, text, ai=ai, media=media, image=image)
+    e.update.update_id = 77
+    e.update.effective_user = SimpleNamespace(id=9)
+    e.update.to_dict = lambda: {"update_id": 77}
+    return e
+
+
+BUSY = {"status": "error", "error_code": "provider_unavailable"}
+
+
+def test_provider_failure_queues_the_message_and_sends_one_processing_note_not_a_failure(monkeypatch, db_session):
+    from capitalguard.application.services import ai_retry_queue as q
+    from capitalguard.interfaces.telegram import historical_ai_retry as hr
+
+    e = _queueing_env(monkeypatch, "", PHOTO, BUSY)
+    asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
+    assert e.replies == [hr.PROCESSING_NOTE] and e.staged == [] and e.discovered == []
+    assert q.get_by_update_id(db_session, 77).status == q.QUEUED
+
+
+def test_text_provider_failure_is_queued_too(monkeypatch, db_session):
+    from capitalguard.application.services import ai_retry_queue as q
+    from capitalguard.interfaces.telegram import historical_ai_retry as hr
+
+    async def boom(text):
+        raise r.AiProviderError("transport")
+
+    e = _queueing_env(monkeypatch, NOISE, None, None, ai=boom)
+    asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
+    assert e.replies == [hr.PROCESSING_NOTE] and q.get_by_update_id(db_session, 77) is not None
+
+
+def test_a_real_non_signal_is_still_answered_immediately_and_not_queued(monkeypatch, db_session):
+    from capitalguard.application.services import ai_retry_queue as q
+
+    e = _queueing_env(monkeypatch, "", PHOTO, {"status": "error", "error": "no signal"})
+    asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
+    assert len(e.replies) == 1 and "لا تحتوي" in e.replies[0] and q.get_by_update_id(db_session, 77) is None
+
+
+def test_failure_during_a_retry_is_silent_and_marks_the_job_for_another_try(monkeypatch, db_session):
+    from capitalguard.application.services import ai_retry_queue as q
+    from capitalguard.interfaces.telegram import historical_ai_retry as hr
+
+    e = _queueing_env(monkeypatch, "", PHOTO, BUSY)
+    state = {"defer": False}
+    tok = hr.RETRY_STATE.set(state)
+    try:
+        asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
+    finally:
+        hr.RETRY_STATE.reset(tok)
+    assert state["defer"] is True and e.replies == [] and e.staged == [] and q.get_by_update_id(db_session, 77) is None
+
+
+def test_queue_unavailable_falls_back_to_the_honest_failure_reply(monkeypatch):
+    e = _queueing_env(monkeypatch, "", PHOTO, BUSY)
+    asyncio.run(RAW(e.update, e.context, SimpleNamespace(), SimpleNamespace(id=3)))  # a session that cannot queue
+    assert len(e.replies) == 1 and "مشغولة" in e.replies[0]
