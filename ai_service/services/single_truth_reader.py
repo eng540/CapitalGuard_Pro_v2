@@ -23,6 +23,7 @@ Rules, in order of importance:
    If it gives a range ("Entry Zone: 76.2 - 66.2", "0.65 - 0.75", "Sell zone") return ONE item with price = the FIRST number as written and price_to = the second (entry_kind "ZONE").
    One price: entry_kind "SINGLE". Do not choose a "better" bound, do not average.
 4. targets: every take-profit price in the order written (a range target uses price and price_to). Targets may be separated by dashes, arrows or lines; "25% Each" is a share, not a price.
+   If the message states the share of the position for a target ("📦40%", "(40%)", "40% each"), return it as that target's pct and quote the exact words in evidence. A percentage that shows the price MOVE next to the price ("(4.0%)" beside a target price) is never a pct. When no share is stated, omit pct.
 5. stop_loss: the stop/invalidation price. If the stop is written like "H4 close above $4" the price is 4 and the evidence is that phrase.
 6. side: set side.source to STATED only if the message contains a direction word (long, short, buy, sell, بيع, شراء). Otherwise, when entries/stop/targets make the direction unambiguous, give it with source INFERRED_FROM_PRICES and leave evidence empty; else null with source NONE. A message with "Spot" and a stop below the entry is LONG; the word "Spot" alone is not a direction.
 7. market: SPOT or FUTURES only if the message says so (spot, futures, perp); otherwise null. Never guess it from the asset or leverage.
@@ -36,7 +37,7 @@ Return exactly this JSON and nothing else:
  "entry_kind":"LADDER",
  "entries":[{"price":"0.3297","price_to":null,"pct":50,"evidence":"Entry 1 - 0.3297 (50%)"}],
  "stop_loss":{"value":"0.2902","evidence":"Stoploss - 0.2902"},
- "targets":[{"price":"0.343","price_to":null,"evidence":"0.343"}],
+ "targets":[{"price":"0.343","price_to":null,"pct":40,"evidence":"TP1: 0.343 (4.0%) 📦40%"}],
  "market":{"value":null,"evidence":""},"leverage":{"value":5,"evidence":"Lev - 5x"}}
 """
 

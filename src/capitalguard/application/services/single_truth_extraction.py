@@ -18,6 +18,10 @@ READ, NEEDS_REVIEW, PENDING, NOT_SIGNAL = "READ", "NEEDS_REVIEW", "PENDING", "NO
 SIDE_STATED, SIDE_INFERRED, SIDE_NONE = "STATED", "INFERRED_FROM_PRICES", "NONE"
 KINDS = {"SIGNAL", "UPDATE", "RESULT", "NOT_SIGNAL"}
 MAX_EVIDENCE = 80
+# Above this no Binance USDⓈ-M perpetual can state a leverage (as of 2025-08-19 BTCUSDT/ETHUSDT tier-1 max is 150x,
+# https://www.binance.com/en/futures/trading-parameters/perpetual/leverage-margin). Review flag only, never a clamp:
+# the leverage is confirmed against the message, never treated as wrong.
+MAX_STATED_LEVERAGE = 150
 
 _DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
 _DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
@@ -280,6 +284,8 @@ def verify(text: str, r: Reading) -> list:
         out.append(Failure("MARKET_NOT_STATED", "market", "a market is accepted only when the message names it"))
     if r.leverage is not None and not (_evidence_in_text(t, r.leverage_evidence) and Decimal(r.leverage) in _candidates(r.leverage_evidence)):
         out.append(Failure("LEVERAGE_DROPPED", "leverage", "no usable evidence; leverage is dropped", blocking=False))
+    if r.leverage is not None and r.leverage > MAX_STATED_LEVERAGE:
+        out.append(Failure("LEVERAGE_UNUSUAL", "leverage", f"stated leverage is above the exchange maximum ({MAX_STATED_LEVERAGE}x); confirm the exact leverage, never clamp it", blocking=False))
     allp = r.entries and all(e["price"] is not None for e in r.entries) and r.stop_loss is not None and r.targets
     if allp and r.side:
         ep = [p for e in r.entries for p in (e["price"], e["price_to"]) if p is not None]

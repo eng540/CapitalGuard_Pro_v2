@@ -337,3 +337,16 @@ def test_a_stuck_provider_call_is_cut_at_the_remaining_deadline():
         return good()
     out = asyncio.run(S.read_single_truth(TEXT, stuck, provider_retries=0, deadline=0.05))
     assert out.status == S.PENDING and out.error == "timeout"
+
+
+def test_leverage_above_exchange_max_is_flagged_review_only_never_clamped():
+    r = good()
+    r["leverage"] = {"value": 200, "evidence": "200x"}
+    out, _ = run([r], text=TEXT + " 200x")
+    assert out.status == S.READ                                    # non-blocking: the reading still lands
+    assert out.reading.leverage == 200                             # never clamped
+    assert any(f.code == "LEVERAGE_UNUSUAL" and not f.blocking for f in out.failures)
+    r2 = good()
+    r2["leverage"] = {"value": 102, "evidence": "102x"}
+    out2, _ = run([r2], text=TEXT + " 102x")
+    assert not any(f.code == "LEVERAGE_UNUSUAL" for f in out2.failures)   # 102x is within the BTCUSDT 150x tier

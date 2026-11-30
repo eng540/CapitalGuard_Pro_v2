@@ -110,3 +110,10 @@ def test_read_once_outcomes(monkeypatch):
     assert out == {"status": "provider_error"}
     out, _ = _run_once(monkeypatch, [_Route(), _Route()], [(False, None, 429, None), (True, '{"a": 1}', 200, None)])
     assert out["status"] == "ok"
+
+
+def test_prompt_teaches_target_share_pct_and_distinguishes_move_percent():
+    p = R.SYSTEM_PROMPT_SINGLE_TRUTH
+    assert "share of the position for a target" in p
+    assert "MOVE" in p and "never a pct" in p          # (4.0%) beside a target price is not the allocation
+    assert "omit pct" in p
