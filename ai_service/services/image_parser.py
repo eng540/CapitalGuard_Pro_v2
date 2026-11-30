@@ -268,6 +268,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                 else:
                     payload = _build_openai_vision_payload(image_b64, mime)
                     payload["model"] = route.model
+                    payload.update(dict(route.extra_body))
                     candidates.append((route.api_url, route.headers(), payload, "openai"))
                     route_by_candidate[(route.api_url, "openai", route.model)] = route
             if not candidates:
@@ -312,7 +313,7 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
         }
         telemetry_log.info(json.dumps({**meta, "attempt": "primary"}))
         
-        with (routed_call() if active_route is not None else contextlib.nullcontext()):
+        with (routed_call(active_route.timeout) if active_route is not None else contextlib.nullcontext()):
             success, resp_json, status, resp_text = await _post_with_retries(api_url, headers, payload)
         attempted.append({
             "route": active_route.route_name if active_route is not None else call_family,
