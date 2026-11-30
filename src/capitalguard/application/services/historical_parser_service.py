@@ -72,13 +72,17 @@ class HistoricalParserService:
         # the price (for example `TP1:78K` or `TP 1 78K`).  Without the
         # lookahead, `TP 78K` consumes the leading `7` as an index and leaves
         # `8K`, corrupting the canonical target value.
-        target_marker = r"(?:(?:TP|TARGET)(?:[ \t]*\d+)?(?=[ \t]*[:=\-])|(?:TP|TARGET)\d+(?=[ \t]+[0-9٠-٩])|(?:TP|TARGET)[ \t]+\d+(?=[ \t]+[0-9٠-٩])|(?:TP|TARGET)(?=[ \t]+[0-9٠-٩]))"
-        matches = re.findall(
-            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}(?:\s*@\s*\S+)?)",
+        target_marker = r"(?:(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)(?:[ \t]*\d+)?(?=[ \t]*[:=\-])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)\d{1,2}(?![\d.,KkMmBb])(?=[ \t]+[0-9٠-٩])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)[ \t]+\d{1,2}(?![\d.,KkMmBb])(?=[ \t]+[0-9٠-٩])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)(?=[ \t]+[0-9٠-٩]))"
+        matches = []
+        for found in re.finditer(
+            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}(?:\s*@\s*\S+)?)((?:[ \t,;]+{self._NUMBER}(?![\w.,:%@]))*)",
             text,
             re.IGNORECASE,
-        )
-        return [re.sub(r"\s+", "", match) for match in matches]
+        ):
+            matches.append(found.group(1))
+            # "tp 60500 61000": bare prices that follow the first target on the same line are more targets.
+            matches.extend(re.findall(self._NUMBER, found.group(2) or ""))
+        return [re.sub(r"\s+", "", match).rstrip(",;") for match in matches]
 
     def parse(self, raw_text: str) -> HistoricalParseResult:
         cleaned = self.parsing_service._normalize_text(raw_text)

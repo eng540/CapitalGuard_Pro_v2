@@ -24,7 +24,7 @@ def test_historical_parser_parses_complete_signal_without_live_creation():
 
 
 def test_historical_parser_supports_arabic_labels_and_reports_partial_data():
-    result = parser().parse("#ETHUSDT شراء دخول 3000 وقف 2900 الهدف 3100")
+    result = parser().parse("#ETHUSDT شراء دخول 3000 وقف 2900")
 
     assert result.data["asset"] == "ETHUSDT"
     assert result.data["side"] == "LONG"
@@ -78,3 +78,19 @@ def test_historical_parser_normalizes_k_suffix_targets_without_truncating_price(
     assert result.data["stop_loss"] == Decimal("76000")
     assert result.data["targets"][0]["price"] == Decimal("78000")
     assert result.data["financial_consistency"]["is_consistent"] is True
+
+
+def test_target_marker_followed_by_a_list_keeps_every_price_and_never_reads_a_price_as_an_index():
+    r = parser().parse("BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000")
+    assert [t["price"] for t in r.data["targets"]] == [Decimal("60500"), Decimal("61000")] and r.parse_status == "PARSED"
+    r = parser().parse("شراء ETHUSDT دخول 3000 وقف 2900 هدف 3100 3200")
+    assert [t["price"] for t in r.data["targets"]] == [Decimal("3100"), Decimal("3200")] and r.parse_status == "PARSED"
+    r = parser().parse("ETHUSDT LONG entry 3000 sl 2900 Targets: 3100, 3200, 3300")
+    assert [t["price"] for t in r.data["targets"]] == [Decimal("3100"), Decimal("3200"), Decimal("3300")]
+
+
+def test_leverage_and_multiplier_words_after_a_target_are_not_targets():
+    r = parser().parse("ETHUSDT LONG entry 100 sl 90 TP 110 leverage 10x")
+    assert [t["price"] for t in r.data["targets"]] == [Decimal("110")]
+    r = parser().parse("ETHUSDT LONG entry 100 sl 90 tp 110 5x")
+    assert [t["price"] for t in r.data["targets"]] == [Decimal("110")]
