@@ -59,7 +59,11 @@ def _h(value) -> str:
 def _extract_leverage_str(notes: str) -> str:
     if not notes: return ""
     match = re.search(r'Lev:?\s*(\d+x?)', notes, re.IGNORECASE)
-    return f" • <b>{match.group(1)}</b>" if match else ""
+    if match:
+        return f" • <b>{match.group(1)}</b>"
+    from capitalguard.interfaces.telegram.leverage_text import extract_leverage
+    found = extract_leverage(notes)
+    return f" • <b>{found}</b>" if found else ""
 
 
 def _record_identity(rec: Any) -> tuple[str, str]:

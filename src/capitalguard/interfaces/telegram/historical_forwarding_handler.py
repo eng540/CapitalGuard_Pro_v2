@@ -41,6 +41,7 @@ from capitalguard.infrastructure.db.models import (
     HistoricalForwardReceipt,
     HistoricalImportBatch,
     HistoricalShadowChannel,
+    HistoricalSignal,
     UserType,
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
@@ -48,6 +49,7 @@ from capitalguard.infrastructure.db.uow import session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin
 from capitalguard.interfaces.telegram.auth import require_active_user
 from capitalguard.interfaces.telegram.handler_flow import consumes_update
+from capitalguard.interfaces.telegram.leverage_text import extract_leverage
 from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary, build_single_result_card
 
 log = logging.getLogger(__name__)
@@ -258,6 +260,37 @@ async def _safe_edit_historical_message(
     )
 
 
+def _label_possible_duplicates(session, extracted_items) -> None:
+    """Label only: mark an item whose signal repeats an earlier signal with the same asset, side, entry and stop.
+
+    Nothing is blocked or merged. Any failure leaves the items unlabeled.
+    """
+    try:
+        for item in extracted_items:
+            signal_id = (item.get("_replay") or {}).get("signal_id")
+            if signal_id is None:
+                continue
+            signal = session.get(HistoricalSignal, int(signal_id))
+            if signal is None or signal.entry is None or signal.stop_loss is None:
+                continue
+            earlier = session.execute(
+                select(HistoricalSignal.public_ref)
+                .where(
+                    HistoricalSignal.id < signal.id,
+                    HistoricalSignal.asset == signal.asset,
+                    HistoricalSignal.side == signal.side,
+                    HistoricalSignal.entry == signal.entry,
+                    HistoricalSignal.stop_loss == signal.stop_loss,
+                )
+                .order_by(HistoricalSignal.id)
+                .limit(1)
+            ).scalar_one_or_none()
+            if earlier:
+                item["_possible_duplicate_of"] = str(earlier)
+    except Exception as exc:
+        log.warning("Possible-duplicate label skipped: error_type=%s", type(exc).__name__)
+
+
 async def _send_historical_html(bot, *, chat_id: int, text: str, reply_markup=None):
     """Send a card built for Telegram HTML. If Telegram rejects the markup, send plain text
     with tags removed and entities decoded, so users never see raw tags or &gt;."""
@@ -347,6 +380,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     parsed_data.get(field) not in (None, "", [])
                     for field in ("asset", "side", "entry", "stop_loss", "targets")
                 )
+                if displayable and not parsed_data.get("leverage"):
+                    _lev = extract_leverage(record.get("raw_text"))
+                    if _lev:
+                        parsed_data["leverage"] = _lev
                 is_complete = parsed_status == "PARSED" or semantic_status == "SUCCESS"
                 if is_complete:
                     parsed_count += 1
@@ -416,6 +453,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 replay = auto_by_receipt.get(receipt_id)
                 if replay:
                     item["_replay"] = replay
+            _label_possible_duplicates(session, extracted_items)
             batch = session.get(HistoricalImportBatch, batch_id)
             metadata = dict(batch.metadata_json or {}) if batch else {}
             metadata["parser_preview"] = {
@@ -516,6 +554,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     replay_result=replay_result,
                     allowed_actions=allowed_actions,
                     callback_data_factory=callback_factory,
+                    possible_duplicate_of=(extracted_items[0].get("_possible_duplicate_of") if extracted_items else None),
                 )
             elif preview.total_records == 1:
                 summary_view = build_single_result_card(

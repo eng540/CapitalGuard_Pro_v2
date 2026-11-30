@@ -16,6 +16,7 @@ from .conversation_handlers import register_conversation_handlers
 from .forward_parsing_handler import register_forward_parsing_handlers
 from .historical_forwarding_handler import register_historical_forwarding_handlers
 from .management_handlers import register_management_handlers
+from .unrecognized_text import register_unrecognized_text_handler
 from .commands import register_commands
 from .log_handler import register_log_handler
 
@@ -54,3 +55,6 @@ def register_all_handlers(application: Application):
     # (R2): This now *only* registers stateless navigation and
     # immediate action callbacks. /myportfolio (command) is also here.
     register_management_handlers(application) # (Group 0 for Command, Group 1 for Callbacks)
+
+    # --- LAST: answer typed text that no flow wants (decided from a pre-handler snapshot) ---
+    register_unrecognized_text_handler(application) # (Group -1 snapshot, group 3 reply)

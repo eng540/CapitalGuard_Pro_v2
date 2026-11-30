@@ -311,6 +311,9 @@ def build_card(
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
         f"وقف الخسارة: <code>{_text(stop_loss)}</code>",
     ]
+    leverage = _value(candidate, "leverage")
+    if leverage:
+        lines.append(f"الرافعة: <code>{_text(leverage)}</code>")
     if conflict:
         lines.extend(["", "توجد قيم متعارضة. راجعها وعدّل القيمة الصحيحة إذا لزم."])
     elif state == VisualCardState.INCOMPLETE:
@@ -340,6 +343,7 @@ def build_single_result_card(
     financial_outcome: Mapping[str, Any] | None = None,
     replay_result: Mapping[str, Any] | None = None,
     callback_data_factory: Callable[[str], str] | None = None,
+    possible_duplicate_of: Any = None,
 ) -> TelegramCardView:
     """Build a single-forward card with extraction and explicitly sourced outcome data."""
 
@@ -355,7 +359,10 @@ def build_single_result_card(
         provenance=provenance,
         callback_data_factory=callback_data_factory,
     )
-    lines = [base.text, "", "<b>نتيجة ما عمله النظام</b>"]
+    lines = [base.text]
+    if possible_duplicate_of:
+        lines.append(f"⚠️ قد تكون مكررة لصفقة سابقة ({_text(possible_duplicate_of)})")
+    lines.extend(["", "<b>نتيجة ما عمله النظام</b>"])
     replay = replay_result or {}
     outcome = dict(financial_outcome or {})
     if outcome.get("exit_price") is None:
@@ -441,7 +448,7 @@ def build_batch_summary(
         lines.append(f"تم الاستلام: {_text(total)}")
     lines.extend(
         [
-            f"مكتملة: {_text(complete)}",
+            f"مكتملة الاستخراج: {_text(complete)}",
             f"تحتاج استكمالًا: {_text(incomplete)}",
             f"تعذر تجهيزها: {_text(unavailable)}",
         ]
@@ -478,7 +485,12 @@ def build_batch_summary(
             entry = _value(item, "entry", _value(item, "entry_price"))
             stop_loss = _value(item, "stop_loss", _value(item, "sl"))
             targets = _value(item, "targets", _value(item, "take_profits"))
-            lines.append(f"{index}. <code>{_text(asset)}</code> · {_text(side)} · دخول {_text(entry)} · وقف {_text(stop_loss)}")
+            leverage = _value(item, "leverage")
+            leverage_part = f" · رافعة {_text(leverage)}" if leverage else ""
+            lines.append(f"{index}. <code>{_text(asset)}</code> · {_text(side)} · دخول {_text(entry)} · وقف {_text(stop_loss)}{leverage_part}")
+            duplicate_of = _value(item, "_possible_duplicate_of")
+            if duplicate_of:
+                lines.append(f"   ⚠️ قد تكون مكررة لصفقة سابقة ({_text(duplicate_of)})")
             if targets:
                 lines.append(f"   الأهداف: {_text(_format_targets(targets).replace(chr(10), '، '))}")
             replay = _value(item, "_replay", {}) or {}

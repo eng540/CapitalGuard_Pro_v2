@@ -38,6 +38,15 @@ from .historical_signal_service import HistoricalSignalService, HistoricalSignal
 logger = logging.getLogger(__name__)
 
 
+
+def _safe_validation_reason(exc: BaseException) -> str:
+    """Static message of our own validation error only; every other exception logs nothing but its type."""
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+
+    if isinstance(exc, HistoricalSignalValidationError):
+        return str(exc)[:200]
+    return "-"
+
 @dataclass(frozen=True)
 class ForwardedMessageInput:
     receiver_chat_id: int
@@ -945,13 +954,14 @@ class HistoricalForwardingService:
                 import logging
                 logging.getLogger(__name__).error(
                     "G6 batch replay failed (%s): receipt_id=%s signal_id=%s materialization_id=%s "
-                    "interval=%s replay_end=%s",
+                    "interval=%s replay_end=%s validation_reason=%s",
                     type(exc).__name__,
                     receipt.id,
                     getattr(signal, "id", None),
                     getattr(materialization, "id", None),
                     interval,
                     end.isoformat(),
+                    _safe_validation_reason(exc),
                 )
                 # Type only: raw provider/runtime exception text is not safe API output.
                 error_message = f"[{type(exc).__name__}] replay failed; G5 evidence was preserved."

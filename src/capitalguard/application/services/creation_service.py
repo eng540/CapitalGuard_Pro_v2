@@ -7,6 +7,7 @@
 #    3. Immediate Commit: Data becomes real BEFORE indexing.
 
 from __future__ import annotations
+import html
 import logging
 import json
 import asyncio
@@ -473,7 +474,7 @@ class CreationService:
                 # 5. إشعار المحلل (فقط إذا نجح التثبيت)
                 try:
                     state_emoji = "▶️" if status_str == "ACTIVE" else "⏳"
-                    msg = f"✅ **تم التثبيت بنجاح!**\nالصفقة #{rec_orm.asset} أصبحت حقيقية.\nالحالة: {state_emoji} **{status_str}**"
+                    msg = f"✅ <b>تم التثبيت بنجاح!</b>\nالصفقة #{html.escape(str(rec_orm.asset))} أصبحت حقيقية.\nالحالة: {state_emoji} <b>{html.escape(str(status_str))}</b>"
                     msg += "\n📤 تسليم القنوات تتم معالجته عبر Publication Outbox؛ حالة QUEUED ليست تأكيداً بالتسليم."
                     
                     await self._notify_user_trade_update(user_id=user_db_id, text=msg)

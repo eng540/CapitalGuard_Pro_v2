@@ -42,7 +42,7 @@ def _creation_conv(app):
 
 
 def _owner_of(app, upd):
-    for group in sorted(app.handlers):
+    for group in sorted(g for g in app.handlers if g >= 0):  # group -1 is a non-owning observer
         for h in app.handlers[group]:
             if h.check_update(upd):
                 return group, h
