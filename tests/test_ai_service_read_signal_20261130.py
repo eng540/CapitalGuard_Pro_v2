@@ -86,6 +86,8 @@ class _Router:
 
 
 def _run_once(monkeypatch, routes, results):
+    monkeypatch.setenv("SINGLE_TRUTH_READER_ENABLED", "1")
+    monkeypatch.setenv("AI_ROUTER_ENABLED", "1")
     router = _Router(routes)
     monkeypatch.setattr(R, "get_provider_router", lambda: router)
     it = iter(results)

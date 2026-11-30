@@ -7,7 +7,7 @@ import os
 from typing import Any, Dict, Optional
 
 from services.parsing_utils import _post_with_retries, _safe_outer_json_extract, routed_call
-from services.provider_router import extract_text_response, get_provider_router
+from services.provider_router import extract_text_response, get_provider_router, router_enabled
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +58,8 @@ def build_payload(text: str, feedback: Optional[str], model: str) -> Dict[str, A
 
 async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]:
     """{"status":"ok","reply":{...},"route":str} | {"status":"provider_error"} | {"status":"malformed"}"""
+    if not enabled() or not router_enabled():
+        return {"status": "provider_error", "error_code": "provider_unavailable"}
     router = get_provider_router()
     routes = router.routes_for("text")
     if not routes:

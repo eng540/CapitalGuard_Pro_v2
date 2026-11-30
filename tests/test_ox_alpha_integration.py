@@ -13,6 +13,15 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OX_ALPHA_MODEL = "stealth/ox-alpha"
 
 
+@pytest.fixture(autouse=True)
+def _explicit_routed_contract(monkeypatch):
+    from services.provider_router import ProviderRoute, ProviderRouter
+    route = ProviderRoute("openrouter", OX_ALPHA_MODEL, OPENROUTER_URL, "test-openrouter-key", "openai", frozenset({"text", "vision"}), 1)
+    for module in (llm_parser, image_parser):
+        monkeypatch.setattr(module, "router_enabled", lambda: True)
+        monkeypatch.setattr(module, "get_provider_router", lambda: ProviderRouter([route]))
+
+
 def _completion_response(payload):
     return {
         "id": "test-generation",
@@ -90,7 +99,7 @@ async def test_ox_alpha_text_rejects_financially_inconsistent_output(monkeypatch
 
     result = await llm_parser.parse_with_llm("invalid LONG signal")
 
-    assert result is None
+    assert result == {"__error_code__": "no_signal"}
 
 
 class _ImageResponse:
@@ -156,6 +165,8 @@ async def test_ox_alpha_vision_uses_existing_openrouter_branch(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_vision_fails_closed_for_unknown_provider(monkeypatch):
+    from services.provider_router import ProviderRouter
+    monkeypatch.setattr(image_parser, "get_provider_router", lambda: ProviderRouter([]))
     monkeypatch.setattr(image_parser, "LLM_PROVIDER", "unknown-provider")
     monkeypatch.setattr(image_parser, "LLM_API_KEY", "test-key")
     monkeypatch.setattr(image_parser, "LLM_API_URL", OPENROUTER_URL)
@@ -169,7 +180,7 @@ async def test_vision_fails_closed_for_unknown_provider(monkeypatch):
 
     result = await image_parser.parse_with_vision("https://telegram.test/file/signal.png")
 
-    assert result is None
+    assert result == {"__error_code__": "provider_unavailable"}
 
 
 @pytest.mark.asyncio
