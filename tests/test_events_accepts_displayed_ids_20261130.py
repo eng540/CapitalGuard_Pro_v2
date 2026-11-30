@@ -11,9 +11,24 @@ from capitalguard.domain.entities import UserTradeStatus
 from capitalguard.infrastructure.db.models import RecommendationEvent, UserTrade, UserTradeEvent, UserType
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 
-from tests.test_reconcile_independent_session import _make_rec, registry  # noqa: F401
+from tests.test_reconcile_independent_session import _make_rec, registry as _base_registry  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture()
+def registry(_base_registry):
+    """The shared fixture removes the scoped session from the teardown context, which is not the async test's own scope,
+    so every test here leaked one pooled connection and the 16th test timed out on the QueuePool. Close what the test opened."""
+    opened = []
+
+    def make():
+        s = _base_registry()
+        opened.append(s)
+        return s
+    yield make
+    for s in opened:
+        s.close()
 
 
 class _Msg:

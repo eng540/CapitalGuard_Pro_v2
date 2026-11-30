@@ -467,6 +467,70 @@ async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_
     await update.message.reply_text("Running the read-only golden audit in the background. The bot stays available; the summary will arrive here.", do_quote=True)
 
 
+_EVAL_TASKS: set = set()
+
+
+async def _run_extract_eval(message, items) -> None:
+    """Background, read-only: reads the given texts with the single-truth reader and replies a counts summary plus a JSON file."""
+    import io
+    import json as _json
+    from capitalguard.application.services import single_truth_eval as ev
+    try:
+        out = await ev.evaluate(items)
+        data = _json.dumps(out["results"], ensure_ascii=False, indent=1).encode("utf-8")
+        await message.reply_text(ev.format_summary(out["summary"]), do_quote=True)
+        await message.reply_document(document=io.BytesIO(data), filename="extracteval_results.json", do_quote=True)
+    except ev.ReaderDisabled:
+        await _safe_reply(message, "The single-truth reader is disabled (SINGLE_TRUTH_READER_ENABLED is not 1 on the AI service).")
+    except Exception as exc:
+        log.warning("extract eval failed: %s", type(exc).__name__)
+        await _safe_reply(message, "The extraction evaluation failed (see the server log). Nothing was changed.")
+
+
+async def _safe_reply(message, text: str) -> None:
+    try:
+        await message.reply_text(text, do_quote=True)
+    except Exception as exc:
+        log.warning("admin reply not delivered: %s", type(exc).__name__)
+
+
+async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /extracteval <text>  or  /extracteval as a reply to a message  or  attach a JSON file
+    [{"id": "...", "text": "..."}] with the command as caption. Nothing is saved and no trade is touched."""
+    import asyncio
+    import json as _json
+    if not _is_admin(update.effective_chat.id):
+        return
+    msg = update.message
+    if _EVAL_TASKS:
+        await msg.reply_text("An extraction evaluation is already running.", do_quote=True)
+        return
+    items = []
+    doc = getattr(msg, "document", None)
+    if doc is not None:
+        if (doc.file_size or 0) > 2_000_000:
+            await msg.reply_text("File too large (2 MB max).", do_quote=True)
+            return
+        raw = bytes(await (await doc.get_file()).download_as_bytearray())
+        try:
+            parsed = _json.loads(raw.decode("utf-8"))
+            items = [{"id": str(x.get("id")), "text": str(x.get("text") or "")} for x in parsed if isinstance(x, dict)]
+        except Exception:
+            await msg.reply_text("Could not read the JSON file: expected [{id, text}].", do_quote=True)
+            return
+    else:
+        text = " ".join(context.args or []).strip() or getattr(getattr(msg, "reply_to_message", None), "text", "") or ""
+        if text:
+            items = [{"id": "single", "text": text}]
+    if not items:
+        await msg.reply_text("Send /extracteval with text, reply to a message, or attach a JSON file [{id, text}].", do_quote=True)
+        return
+    task = asyncio.get_running_loop().create_task(_run_extract_eval(msg, items))   # slot claimed before any further await
+    _EVAL_TASKS.add(task)
+    task.add_done_callback(_EVAL_TASKS.discard)
+    await msg.reply_text(f"Reading {len(items)} message(s) in the background. Read-only; the summary will arrive here.", do_quote=True)
+
+
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
     if not ADMIN_USERNAMES:
@@ -476,6 +540,8 @@ def register_admin_commands(app: Application) -> None:
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("extracteval", extract_eval_cmd, filters=admin_filter))
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/extracteval\b") & admin_filter, extract_eval_cmd))
 
     # أوامر إدارة المستخدمين
     app.add_handler(CommandHandler("grantaccess", grant_access_cmd, filters=admin_filter))

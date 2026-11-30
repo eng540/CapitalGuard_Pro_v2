@@ -1,0 +1,83 @@
+"""Admin-only, read-only evaluation of the single-truth reader. Not wired into any live path.
+Text in -> structured reading out. Calls the ai-service /ai/read_signal (off unless SINGLE_TRUTH_READER_ENABLED=1 there)."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from collections import Counter
+from typing import Any, Optional
+
+import httpx
+
+from capitalguard.application.services import single_truth_extraction as S
+
+log = logging.getLogger(__name__)
+MAX_ITEMS = 120
+MAX_CHARS = 6000
+
+
+class ReaderDisabled(Exception):
+    pass
+
+
+def _url() -> Optional[str]:
+    base = os.getenv("AI_SERVICE_URL")
+    return (base.rsplit("/", 1)[0] + "/read_signal") if base else None
+
+
+async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx.AsyncClient] = None) -> dict:
+    url = _url()
+    if not url:
+        raise S.AiProviderError("no url")
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=45.0)
+    try:
+        resp = await client.post(url, json={"text": text, "feedback": feedback})
+    except Exception as exc:
+        raise S.AiProviderError(type(exc).__name__)
+    finally:
+        if own:
+            await client.aclose()
+    if resp.status_code == 404:
+        raise ReaderDisabled()
+    if resp.status_code != 200:
+        raise S.AiProviderError(str(resp.status_code))
+    body = resp.json()
+    if body.get("status") == "ok" and isinstance(body.get("reply"), dict):
+        return body["reply"]
+    if body.get("status") == "malformed":
+        return {"message_kind": "?"}          # becomes a SCHEMA failure and a re-ask
+    raise S.AiProviderError(str(body.get("status")))
+
+
+def _plain(reading: Optional[S.Reading]) -> Optional[dict]:
+    if reading is None:
+        return None
+    lv = lambda rows: [{k: (str(v) if v is not None else None) for k, v in r.items() if k != "evidence"} for r in rows]
+    return {"kind": reading.kind, "asset": reading.asset, "side": reading.side, "side_source": reading.side_source,
+            "entry_kind": reading.entry_kind, "entries": lv(reading.entries), "stop_loss": str(reading.stop_loss) if reading.stop_loss else None,
+            "targets": lv(reading.targets), "market": reading.market, "leverage": reading.leverage}
+
+
+async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2) -> dict:
+    """items: [{"id": str, "text": str}]. Sequential (free-tier friendly). Returns {"results": [...], "summary": {...}}."""
+    results = []
+    for it in items[:MAX_ITEMS]:
+        text = str(it.get("text") or "")[:MAX_CHARS]
+        if len(text) < 5:
+            results.append({"id": str(it.get("id")), "status": "SKIPPED_EMPTY", "attempts": 0, "failures": [], "reading": None})
+            continue
+        out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks)
+        results.append({"id": str(it.get("id")), "status": out.status, "attempts": out.attempts,
+                        "failures": [{"code": f.code, "field": f.field} for f in out.failures], "reading": _plain(out.reading)})
+    st = Counter(r["status"] for r in results)
+    kinds = Counter((r["reading"] or {}).get("kind") for r in results if r["reading"])
+    codes = Counter(f["code"] for r in results for f in r["failures"])
+    summary = {"total": len(results), "status": dict(st), "kinds": dict(kinds), "failure_codes": dict(codes),
+               "reasked": sum(1 for r in results if r["attempts"] > 1), "first_try_read": sum(1 for r in results if r["status"] == S.READ and r["attempts"] == 1)}
+    return {"results": results, "summary": summary}
+
+
+def format_summary(summary: dict) -> str:
+    return "extracteval: " + json.dumps(summary, ensure_ascii=False, sort_keys=True)

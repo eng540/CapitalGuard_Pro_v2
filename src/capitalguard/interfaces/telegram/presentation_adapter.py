@@ -375,6 +375,8 @@ def build_single_result_card(
     callback_data_factory: Callable[[str], str] | None = None,
     possible_duplicate_of: Any = None,
     needs_review: bool = False,
+    review_reasons: tuple = (),
+    entry_note: Any = None,
 ) -> TelegramCardView:
     """Build a single-forward card with extraction and explicitly sourced outcome data."""
 
@@ -396,7 +398,13 @@ def build_single_result_card(
     if duplicate:
         lines.append("♻️ سبق تسجيل هذه الرسالة من المصدر نفسه. لم تُنشأ توصية جديدة؛ النتيجة أدناه تخص السجل السابق.")
     if needs_review:
-        lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
+        if review_reasons:
+            lines.append("⚠️ تحتاج مراجعة:")
+            lines.extend(f"• {_text(r)}" for r in review_reasons[:4])
+        else:
+            lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
+    if entry_note:
+        lines.append(f"ℹ️ {_text(entry_note)}")
     if possible_duplicate_of:
         lines.append(f"⚠️ قد تكون مكررة لصفقة سابقة ({_text(possible_duplicate_of)})")
     lines.extend(["", "<b>نتيجة ما عمله النظام</b>"])

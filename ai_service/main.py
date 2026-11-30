@@ -153,6 +153,22 @@ async def parse_trade_text(request: ParseRequest):
             detail="AI parsing is temporarily unavailable."
         )
 
+@app.post("/ai/read_signal")
+async def read_signal(request: Request):
+    """Single-truth reader (admin evaluation). Off unless SINGLE_TRUTH_READER_ENABLED=1; returns the model JSON as is."""
+    from services import single_truth_reader as reader
+    if not reader.enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="disabled")
+    try:
+        body = await request.json()
+        text = str(body.get("text") or "")
+        feedback = body.get("feedback")
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad request")
+    if not text.strip() or len(text) > 6000:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad text")
+    return await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+
 @app.post("/ai/parse_image", response_model=ParseResponse)
 async def parse_trade_image(request: ImageParseRequest):
     """

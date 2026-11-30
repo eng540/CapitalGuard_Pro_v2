@@ -15,6 +15,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
+from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, RECORD_MODE as _ST_MODE
 from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -206,6 +207,27 @@ async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
         log.warning("Historical AI shadow task failed: error_type=%s", type(exc).__name__)
 
 
+def _receipt_entry_note(session, receipt_id):
+    try:
+        if not receipt_id:
+            return None
+        receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
+        return entry_note_from_record(dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing"))
+    except Exception:
+        return None
+
+
+def _receipt_review_reasons(session, receipt_id) -> list:
+    """Specific Arabic reasons from the stored single-truth record (empty for other modes). Display only."""
+    try:
+        if not receipt_id:
+            return []
+        receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
+        return review_reasons_ar(dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing"))
+    except Exception:
+        return []
+
+
 def _receipt_needs_review(session, receipt_id) -> bool:
     """True when the receipt was staged in AI_FIRST mode and its record says review (or the record is missing)."""
     try:
@@ -216,7 +238,7 @@ def _receipt_needs_review(session, receipt_id) -> bool:
         if md.get("needs_review") is True:
             return True
         rec = md.get("ai_routing")
-        return isinstance(rec, dict) and rec.get("mode") == "AI_FIRST" and rec.get("needs_review") is True
+        return isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", _ST_MODE) and rec.get("needs_review") is True
     except Exception:
         return False
 
@@ -442,6 +464,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                         extracted_item["_needs_review"] = True  # the card says: not matched with the source yet
                     if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
                         extracted_item["_needs_review"] = True
+                    extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
+                    extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
                     extracted_items.append(extracted_item)
             forwarding_service = HistoricalForwardingService()
             auto_progression = forwarding_service.auto_progress_canonical_batch(
@@ -590,6 +614,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     callback_data_factory=callback_factory,
                     possible_duplicate_of=(extracted_items[0].get("_possible_duplicate_of") if extracted_items else None),
                     needs_review=bool(extracted_items and extracted_items[0].get("_needs_review")),
+                    review_reasons=tuple((extracted_items[0].get("_review_reasons") if extracted_items else None) or ()),
+                    entry_note=(extracted_items[0].get("_entry_note") if extracted_items else None),
                 )
             elif preview.total_records == 1:
                 summary_view = build_single_result_card(
@@ -853,7 +879,14 @@ async def direct_historical_forward_handler(
         # Non-signal and provider failure are separate outcomes and are rejected BEFORE anything is staged.
         ai_url = os.getenv("AI_SERVICE_URL")
         local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
-        if ai_first_live() and ai_url:
+        if single_truth_live() and ai_url:
+            # SINGLE TRUTH (HISTORICAL_AI_ROUTING_MODE=SINGLE_TRUTH, owner directive 2026-11-30): the AI reading is the only
+            # record. The checker verifies it and re-asks the AI; no parser value is merged or compared. Provider failure =
+            # pending (retry queue). The parser result above is unused on this path.
+            decision, live_rec = await route_text_single_truth(forwarded_input.raw_text, make_reader_call(db_user.id), db_user.id)
+            if live_rec is None and decision.stage:
+                live_rec = {"mode": _ST_MODE, "needs_review": True, "reasons": []}
+        elif ai_first_live() and ai_url:
             # AI-first (single setting HISTORICAL_AI_ROUTING_MODE=AI_FIRST): the AI reading leads, the engines validate,
             # the local parser is the fallback when AI is unavailable. Default OFF = the existing local-first path.
             _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
@@ -977,7 +1010,8 @@ async def direct_historical_forward_handler(
                 log.warning("Decision reading not stored: error_type=%s", type(exc).__name__)
     await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
-    _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
+    if not single_truth_live():
+        _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
     if live_rec is not None:
         # Same transaction as staging. A missing or failed record is itself a review state (fail closed).
         stored = store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt) if getattr(receipt, "id", None) else None

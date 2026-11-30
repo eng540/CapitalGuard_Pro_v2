@@ -1,0 +1,108 @@
+import asyncio
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from capitalguard.application.services import single_truth_eval as ev
+from capitalguard.application.services import single_truth_extraction as S
+from capitalguard.interfaces.telegram import admin_commands as ac
+from tests.test_single_truth_extraction_20261130 import TEXT, good
+
+
+def test_evaluate_counts_and_never_touches_other_readers():
+    replies = {"a": [good()], "b": [good(entries=[])] * 3, "c": [S.AiProviderError("x")]}
+
+    async def call(text, fb):
+        r = replies[call.cur].pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    out = []
+    async def go():
+        for k in "abc":
+            call.cur = k
+            out.append((await ev.evaluate([{"id": k, "text": TEXT}], ai_call=call))["results"][0])
+    asyncio.run(go())
+    assert [o["status"] for o in out] == ["READ", "NEEDS_REVIEW", "PENDING"]
+    assert out[1]["failures"] and out[1]["attempts"] == 3
+    assert "evidence" not in str(out[0]["reading"]["entries"])
+
+
+def test_empty_text_is_skipped_and_summary_counts():
+    async def call(t, f):
+        return good()
+    r = asyncio.run(ev.evaluate([{"id": "1", "text": TEXT}, {"id": "2", "text": ""}], ai_call=call))
+    assert r["summary"]["status"] == {"READ": 1, "SKIPPED_EMPTY": 1} and r["summary"]["first_try_read"] == 1
+
+
+def _client(status, body):
+    return httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(status, json=body)))
+
+
+def test_call_reader_maps_disabled_provider_and_malformed(monkeypatch):
+    monkeypatch.setenv("AI_SERVICE_URL", "http://ai:8001/ai/parse")
+    assert ev._url() == "http://ai:8001/ai/read_signal"
+    with pytest.raises(ev.ReaderDisabled):
+        asyncio.run(ev.call_reader("x", None, _client(404, {})))
+    with pytest.raises(S.AiProviderError):
+        asyncio.run(ev.call_reader("x", None, _client(503, {})))
+    with pytest.raises(S.AiProviderError):
+        asyncio.run(ev.call_reader("x", None, _client(200, {"status": "provider_error"})))
+    assert asyncio.run(ev.call_reader("x", None, _client(200, {"status": "ok", "reply": {"a": 1}}))) == {"a": 1}
+    with pytest.raises(S.AiProviderError):
+        asyncio.run(ev.call_reader("x", None, None)) if not monkeypatch.delenv("AI_SERVICE_URL") else None
+
+
+class Msg:
+    def __init__(self, text=None):
+        self.sent = []
+        self.document = None
+        self.reply_to_message = SimpleNamespace(text=text) if text else None
+
+    async def reply_text(self, t, **kw):
+        self.sent.append(t)
+
+    async def reply_document(self, **kw):
+        self.sent.append("DOC")
+
+
+def _upd(chat, msg):
+    return SimpleNamespace(effective_chat=SimpleNamespace(id=chat), message=msg)
+
+
+def test_command_is_admin_only(monkeypatch):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "1", raising=False)
+    m = Msg()
+    asyncio.run(ac.extract_eval_cmd(_upd(2, m), SimpleNamespace(args=["hello"])))
+    assert m.sent == []
+
+
+def test_command_runs_in_background_and_one_at_a_time(monkeypatch):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "1", raising=False)
+    async def fake(items, **kw):
+        await asyncio.sleep(0.05)
+        return {"results": [], "summary": {"total": len(items)}}
+    monkeypatch.setattr(ev, "evaluate", fake)
+    async def go():
+        m1, m2 = Msg(), Msg()
+        await asyncio.gather(ac.extract_eval_cmd(_upd(1, m1), SimpleNamespace(args=["a", "b"])), ac.extract_eval_cmd(_upd(1, m2), SimpleNamespace(args=["c"])))
+        await asyncio.sleep(0.2)
+        return m1, m2
+    m1, m2 = asyncio.run(go())
+    texts = m1.sent + m2.sent
+    assert sum("Reading 1" in t for t in texts) == 1 and sum("already running" in t for t in texts) == 1
+    assert any("extracteval" in t for t in texts) and "DOC" in texts
+
+
+def test_disabled_reader_gives_a_clear_reply(monkeypatch):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "1", raising=False)
+    async def fake(items, **kw):
+        raise ev.ReaderDisabled()
+    monkeypatch.setattr(ev, "evaluate", fake)
+    async def go():
+        m = Msg()
+        await ac.extract_eval_cmd(_upd(1, m), SimpleNamespace(args=["a b"]))
+        await asyncio.sleep(0.1)
+        return m
+    assert any("disabled" in t for t in asyncio.run(go()).sent)
