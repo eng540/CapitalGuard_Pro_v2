@@ -100,7 +100,8 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             payload = {"prompt": SYSTEM_PROMPT_TEXT + "\\n\\nInput Text:\\n" + text}
         else:
             payload = _build_openai_payload(text, model=route.model)
-        with routed_call():
+            payload.update(dict(route.extra_body))
+        with routed_call(route.timeout):
             success, body, status, _ = await _post_with_retries(route.api_url, route.headers(), payload)
         if success:
             raw_text = extract_text_response(body)

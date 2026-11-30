@@ -288,6 +288,8 @@ async def test_fal_vision_route_uses_official_payload_shape(monkeypatch):
         model = "google/gemini-2.5-flash"
         api_url = "https://fal.run/openrouter/router/vision"
         route_name = "fal-gemini-vision"
+        extra_body = ()
+        timeout = None
 
         def headers(self):
             return {"Authorization": "Key test-fal-key"}

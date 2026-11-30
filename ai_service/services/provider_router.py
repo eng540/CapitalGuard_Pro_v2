@@ -24,6 +24,8 @@ class ProviderRoute:
     capabilities: frozenset[str] = frozenset({"text", "vision"})
     priority: int = 100
     name: str = ""
+    extra_body: tuple = ()  # ((key, value), ...) merged into the request body, e.g. (('reasoning_effort', 'low'),)
+    timeout: Optional[float] = None  # per-route request timeout (seconds); None = AI_ROUTE_TIMEOUT_SECONDS
 
     @property
     def route_name(self) -> str:
@@ -148,8 +150,10 @@ def _routes_from_json_env() -> List[ProviderRoute]:
             priority = int(entry.get("priority", index * 10 + 10))
         except (TypeError, ValueError):
             priority = index * 10 + 10
+        extra_body = _safe_extra_body(entry.get("extra_body"))
+        timeout = _safe_route_timeout(entry.get("timeout"))
         if provider and model and api_url and api_key and _is_allowed_route(provider, protocol, api_url):
-            route = ProviderRoute(provider, model, api_url, api_key, protocol, capabilities, priority, str(entry.get("name", "")))
+            route = ProviderRoute(provider, model, api_url, api_key, protocol, capabilities, priority, str(entry.get("name", "")), extra_body, timeout)
             if any(existing.route_name == route.route_name for existing in routes):
                 # Circuits are keyed by route_name; a duplicate would share health state with the first route.
                 log.error("Ignoring AI route with duplicate route name at index=%s", index)
@@ -158,6 +162,25 @@ def _routes_from_json_env() -> List[ProviderRoute]:
         elif provider and api_url and not _is_allowed_route(provider, protocol, api_url):
             log.error("Ignoring disallowed AI route provider=%s url=%s", provider, redact_sensitive_text(api_url))
     return routes
+
+
+_EXTRA_BODY_ALLOWED = {"reasoning_effort": {"none", "minimal", "low", "medium", "high"}}
+
+
+def _safe_extra_body(value: Any) -> tuple:
+    """Only whitelisted request fields with whitelisted values; anything else is dropped (config cannot inject
+    arbitrary body fields such as model or messages)."""
+    if not isinstance(value, dict):
+        return ()
+    return tuple(sorted((k, v) for k, v in value.items() if k in _EXTRA_BODY_ALLOWED and v in _EXTRA_BODY_ALLOWED[k]))
+
+
+def _safe_route_timeout(value: Any) -> Optional[float]:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return max(2.0, min(seconds, 30.0))
 
 
 def _is_allowed_route(provider: str, protocol: str, api_url: str) -> bool:
@@ -182,6 +205,21 @@ def _is_allowed_route(provider: str, protocol: str, api_url: str) -> bool:
             and port in (None, 443)
             and parsed.username is None
             and parsed.password is None
+        )
+    if provider == "google":
+        # Gemini through Google's OpenAI-compatible endpoint: exact host and path, https only, no userinfo.
+        try:
+            parsed = urlparse(api_url)
+            port = parsed.port
+        except ValueError:
+            return False
+        return (
+            parsed.scheme == "https"
+            and host == "generativelanguage.googleapis.com"
+            and port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.path == "/v1beta/openai/chat/completions"
         )
     return os.getenv("AI_ALLOW_CUSTOM_PROVIDER_URLS", "0").lower() in {"1", "true", "yes"}
 
