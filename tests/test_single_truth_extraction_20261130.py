@@ -97,10 +97,17 @@ def test_percentages_that_do_not_add_to_100_are_a_failure():
 
 
 def test_provider_failure_is_pending_not_a_reading():
-    out, _ = run([S.AiProviderError("deadline")])
-    assert out.status == S.PENDING and out.reading is None
-    out, _ = run([good(entries=[]), S.AiProviderError("quota")])
+    out, _ = run([S.AiProviderError("deadline")], provider_retries=0)
+    assert out.status == S.PENDING and out.reading is None and out.error == "deadline"
+    out, _ = run([good(entries=[]), S.AiProviderError("quota")], provider_retries=0)
     assert out.status == S.PENDING and out.attempts == 2        # fails after a re-ask: still pending, reading kept for review only
+
+
+def test_provider_failure_is_retried_then_recovers_or_stays_pending():
+    out, _ = run([S.AiProviderError("429"), good()], provider_backoff=(0,))
+    assert out.status == S.READ                                 # one transient 429 must not lose the item
+    out, _ = run([S.AiProviderError("429")] * 3, provider_backoff=(0,))
+    assert out.status == S.PENDING and out.error == "429"       # persistent failure: PENDING with the cause recorded
 
 
 def test_unreadable_reply_is_reasked_with_the_schema_reason():

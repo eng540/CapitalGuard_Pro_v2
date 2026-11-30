@@ -22,7 +22,7 @@ def jup(**o):
     return r
 
 
-def route(replies, text=JUP):
+def route(replies, text=JUP, **kw):
     it = iter(replies)
 
     async def call(t, fb):
@@ -30,7 +30,7 @@ def route(replies, text=JUP):
         if isinstance(r, Exception):
             raise r
         return r
-    return asyncio.run(H.route_text_single_truth(text, call))
+    return asyncio.run(H.route_text_single_truth(text, call, **kw))
 
 
 def test_jup_inferred_side_is_shown_but_forced_to_review_and_never_activatable():
@@ -86,14 +86,14 @@ def test_a_short_the_text_never_states_is_review_with_a_specific_reason():
 
 
 def test_provider_failure_is_pending_not_parser_values():
-    d, rec = route([S.AiProviderError("x")])
+    d, rec = route([S.AiProviderError("x")] * 3, provider_backoff=(0,))
     assert d.outcome == PROVIDER_FAILURE and not d.stage and d.data == {} and d.failure_class == "SINGLE_TRUTH_PENDING"
-    d, _ = route([jup(entries=[]), S.AiProviderError("x")])
+    d, _ = route([jup(entries=[]), S.AiProviderError("x")] + [S.AiProviderError("x")] * 2, provider_backoff=(0,))
     assert d.outcome == PROVIDER_FAILURE and d.data == {}
 
 
 def test_reader_disabled_is_a_visible_state_not_a_silent_pending():
-    d, rec = route([S.AiProviderError("reader_disabled")])
+    d, rec = route([S.AiProviderError("reader_disabled")] * 3, provider_backoff=(0,))
     assert d.outcome == PROVIDER_FAILURE and not d.stage and d.failure_class == "SINGLE_TRUTH_READER_DISABLED"
     from capitalguard.interfaces.telegram import historical_ai_retry as R
     assert "SINGLE_TRUTH_READER_DISABLED" not in R.TRANSIENT_CLASSES and "SINGLE_TRUTH_PENDING" in R.TRANSIENT_CLASSES

@@ -11,7 +11,7 @@ from tests.test_single_truth_extraction_20261130 import TEXT, good
 
 
 def test_evaluate_counts_and_never_touches_other_readers():
-    replies = {"a": [good()], "b": [good(entries=[])] * 3, "c": [S.AiProviderError("x")]}
+    replies = {"a": [good()], "b": [good(entries=[])] * 3, "c": [S.AiProviderError("x")] * 3}
 
     async def call(text, fb):
         r = replies[call.cur].pop(0)
@@ -22,9 +22,10 @@ def test_evaluate_counts_and_never_touches_other_readers():
     async def go():
         for k in "abc":
             call.cur = k
-            out.append((await ev.evaluate([{"id": k, "text": TEXT}], ai_call=call))["results"][0])
+            out.append((await ev.evaluate([{"id": k, "text": TEXT}], ai_call=call, provider_backoff=(0,)))["results"][0])
     asyncio.run(go())
     assert [o["status"] for o in out] == ["READ", "NEEDS_REVIEW", "PENDING"]
+    assert out[2]["error"] == "x"
     assert out[1]["failures"] and out[1]["attempts"] == 3
     assert "evidence" not in str(out[0]["reading"]["entries"])
 

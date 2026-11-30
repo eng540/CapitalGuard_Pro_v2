@@ -7,6 +7,7 @@ Operators around the model (no local-parser value ever enters the result, no fin
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -309,22 +310,34 @@ def _numbers_present(t: str) -> bool:
 
 Feedback = Optional[str]
 AiCall = Callable[[str, Feedback], Awaitable[dict]]
+_NO_REPLY = object()  # sentinel: the provider never answered (None is a real, malformed reply)
 
 
 def _blocking(fs: list) -> list:
     return [f for f in fs if f.blocking]
 
 
-async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2) -> Outcome:
-    """One reading, re-asked on a failed check. Never falls back to another reader."""
+async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
+                            provider_retries: int = 2, provider_backoff=(1.0, 3.0)) -> Outcome:
+    """One reading, re-asked on a failed check. Never falls back to another reader.
+    Provider errors (transport, deadline, quota) are retried with backoff; only a
+    persistent provider failure becomes PENDING, never a guessed reading."""
     feedback: Feedback = None
     reading: Optional[Reading] = None
     failures: list = []
     for attempt in range(1, max_reasks + 2):
-        try:
-            reply = await ai_call(text, feedback)
-        except AiProviderError as exc:
-            return Outcome(PENDING, reading, failures, attempt, error=str(exc))
+        reply = _NO_REPLY
+        last_error: Optional[Exception] = None
+        for wait in (0.0,) + tuple(provider_backoff)[:provider_retries]:
+            if wait:
+                await asyncio.sleep(wait)
+            try:
+                reply = await ai_call(text, feedback)
+                break
+            except AiProviderError as exc:
+                last_error = exc
+        if reply is _NO_REPLY:
+            return Outcome(PENDING, reading, failures, attempt, error=str(last_error))
         try:
             reading = parse_reading(reply)
         except ValueError as exc:

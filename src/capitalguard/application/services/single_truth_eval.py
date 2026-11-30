@@ -60,7 +60,7 @@ def _plain(reading: Optional[S.Reading]) -> Optional[dict]:
             "targets": lv(reading.targets), "market": reading.market, "leverage": reading.leverage}
 
 
-async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2) -> dict:
+async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, **reader_kw) -> dict:
     """items: [{"id": str, "text": str}]. Sequential (free-tier friendly). Returns {"results": [...], "summary": {...}}."""
     results = []
     accepted = items[:MAX_ITEMS]
@@ -70,14 +70,18 @@ async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2) -> dic
         if len(text) < 5:
             results.append({"id": str(it.get("id")), "status": "SKIPPED_EMPTY", "attempts": 0, "failures": [], "reading": None})
             continue
-        out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks)
+        out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw)
         results.append({"id": str(it.get("id")), "status": out.status, "attempts": out.attempts,
-                        "failures": [{"code": f.code, "field": f.field} for f in out.failures], "reading": _plain(out.reading)})
+                        "failures": [{"code": f.code, "field": f.field} for f in out.failures], "reading": _plain(out.reading),
+                        "error": out.error})
     st = Counter(r["status"] for r in results)
     kinds = Counter((r["reading"] or {}).get("kind") for r in results if r["reading"])
     codes = Counter(f["code"] for r in results for f in r["failures"])
     summary = {"total": len(results), "status": dict(st), "kinds": dict(kinds), "failure_codes": dict(codes),
                "reasked": sum(1 for r in results if r["attempts"] > 1), "first_try_read": sum(1 for r in results if r["status"] == S.READ and r["attempts"] == 1)}
+    pending_errors = Counter(r["error"] for r in results if r["status"] == S.PENDING and r["error"])
+    if pending_errors:
+        summary["pending_errors"] = dict(pending_errors)
     if omitted > 0:
         summary["omitted_over_cap"] = omitted
     return {"results": results, "summary": summary}

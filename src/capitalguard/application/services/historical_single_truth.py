@@ -125,11 +125,11 @@ def _record(out: S.Outcome, needs_review: bool, reasons: list) -> dict[str, Any]
                          "pct": _plain_num(e["pct"])} for e in (r.entries if r else [])]}
 
 
-async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_id: int = 0, max_reasks: int = 2):
+async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_id: int = 0, max_reasks: int = 2, **reader_kw):
     """-> (RoutingDecision, record). The decision shape is the existing one, so staging, retry queue and card code are unchanged."""
     if ai_call is None:
         return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "AI_NOT_CONFIGURED"), None
-    out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks)
+    out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw)
     if out.status == S.PENDING:
         # A genuine provider outage goes to the bounded retry queue; a disabled reader gets a visible honest state.
         failure = "SINGLE_TRUTH_READER_DISABLED" if out.error == "reader_disabled" else "SINGLE_TRUTH_PENDING"
