@@ -211,6 +211,7 @@ def redact_sensitive_text(value: Any) -> str:
     text = re.sub(r"(https?://api\.telegram\.org/file/bot)[^/\s]+", r"\1<redacted>", text)
     text = re.sub(r"(bot)\d{6,}:[A-Za-z0-9_-]+", r"\1<redacted>", text, flags=re.IGNORECASE)
     text = re.sub(r"(Bearer\s+)[A-Za-z0-9._~-]+", r"\1<redacted>", text, flags=re.IGNORECASE)
+    text = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "<redacted>", text)
     return text
 
 

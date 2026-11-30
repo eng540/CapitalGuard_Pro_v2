@@ -14,6 +14,7 @@ Provider text is never returned, logged or stored; only the failure class is.
 from __future__ import annotations
 
 import asyncio
+import time
 import math
 from collections import Counter
 from dataclasses import dataclass
@@ -362,14 +363,15 @@ async def route_image(
 ) -> ImageDecision:
     """Classify one image parse BEFORE anything is staged. `image_call()` returns the service JSON (it never raises
     for service failures; failures carry an error_code). Whole-call deadline; cancellation propagates."""
+    started = time.monotonic()
     first = await _route_image_once(image_call, deadline_seconds)
     if first.outcome == PROVIDER_FAILURE and first.failure_class in IMAGE_BUSY_CLASSES:
         # The free provider is intermittently busy (503/429): one more try after a short pause, inside the same
         # overall deadline. Any other failure, and any non-failure, is returned as is.
-        started_remaining = deadline_seconds - retry_delay
-        if started_remaining > 5:
+        remaining = deadline_seconds - (time.monotonic() - started) - retry_delay
+        if remaining > 5:
             await asyncio.sleep(retry_delay)
-            return await _route_image_once(image_call, started_remaining)
+            return await _route_image_once(image_call, remaining)
     return first
 
 

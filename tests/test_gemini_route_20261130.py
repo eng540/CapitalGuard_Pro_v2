@@ -42,6 +42,11 @@ def test_google_route_loads_with_extra_body_and_timeout(monkeypatch):
     {"api_url": "https://user:pw@generativelanguage.googleapis.com/v1beta/openai/chat/completions"},
     {"api_url": "https://generativelanguage.googleapis.com/v1beta/models/x:generateContent"},
     {"api_url": "https://evil.googleapis.com/v1beta/openai/chat/completions"},
+    {"api_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions?key=AIzaFAKEFAKEFAKEFAKEFAKEFAKE12345"},
+    {"api_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions#frag"},
+    {"api_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions;p=1"},
+    {"protocol": "fal"},
+    {"protocol": "anthropic"},
     {"api_url": "https://generativelanguage.googleapis.com:8443/v1beta/openai/chat/completions"},
 ])
 def test_google_route_url_is_strict(monkeypatch, bad):
@@ -137,3 +142,8 @@ def test_text_route_gets_gemini_body_and_timeout(monkeypatch):
     monkeypatch.setattr(llm_parser, "_post_with_retries", post)
     out = asyncio.run(llm_parser._parse_with_configured_routes("ETH long"))
     assert out["asset"] == "ETHUSDT" and seen == [("low", 20.0)]
+
+
+def test_redactor_masks_google_api_keys():
+    out = parsing_utils.redact_sensitive_text("GET https://x/?key=AIzaSyFAKEFAKEFAKEFAKEFAKEFAKE123456 failed")
+    assert "AIza" not in out and "<redacted>" in out

@@ -220,6 +220,10 @@ def _is_allowed_route(provider: str, protocol: str, api_url: str) -> bool:
             and parsed.username is None
             and parsed.password is None
             and parsed.path == "/v1beta/openai/chat/completions"
+            and not parsed.query
+            and not parsed.fragment
+            and not parsed.params
+            and protocol == "openai"
         )
     return os.getenv("AI_ALLOW_CUSTOM_PROVIDER_URLS", "0").lower() in {"1", "true", "yes"}
 

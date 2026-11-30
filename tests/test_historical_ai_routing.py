@@ -286,3 +286,20 @@ def test_reject_reply_names_the_real_cause():
     assert "لا تحتوي توصية" in run(r.NON_SIGNAL, "AI_NO_SIGNAL")
     assert "نص الرسالة لا يحتوي توصية" in run(r.PROVIDER_FAILURE, "AI_PROVIDER_UNAVAILABLE", text_not_signal=True)
     assert "نص الرسالة لا يحتوي توصية" not in run(r.PROVIDER_FAILURE, "AI_PROVIDER_UNAVAILABLE")
+
+
+def test_image_retry_deadline_accounts_for_time_already_spent():
+    calls = []
+
+    async def slow_busy():
+        calls.append(1)
+        await asyncio.sleep(0.3)
+        return {"status": "error", "error_code": "provider_unavailable"}
+
+    # overall deadline 5.5 s, first call spends 0.3 s, retry_delay 0.1: remaining 5.1 > 5 -> retries
+    d = asyncio.run(r.route_image(slow_busy, deadline_seconds=5.5, retry_delay=0.1))
+    assert len(calls) == 2 and d.failure_class == "AI_PROVIDER_UNAVAILABLE"
+    # deadline 5.3 s: after 0.3 s spent and 0.1 s delay only 4.9 s remain -> no retry
+    calls.clear()
+    asyncio.run(r.route_image(slow_busy, deadline_seconds=5.3, retry_delay=0.1))
+    assert len(calls) == 1
