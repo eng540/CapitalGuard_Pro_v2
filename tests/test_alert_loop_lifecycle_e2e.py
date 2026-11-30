@@ -22,6 +22,7 @@ from capitalguard.application.services.publication_outbox_service import Publica
 from capitalguard.application.strategy.engine import StrategyEngine
 from capitalguard.infrastructure.db.models import (
     PublicationDelivery, PublishedMessage, Recommendation, RecommendationEvent, RecommendationStatusEnum,
+    UserTrade, UserTradeEvent, UserTradeStatus,
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 
@@ -361,5 +362,75 @@ async def test_activation_in_the_same_tick_as_another_trades_close_still_refresh
         assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
         e.s.expire_all()
         assert e.s.get(Recommendation, b.id).status == RecommendationStatusEnum.CLOSED
+    finally:
+        await e.stop()
+
+
+async def test_failing_lifecycle_handler_does_not_trigger_a_rebuild_per_tick(registry):
+    """A lifecycle call that raises changed nothing: it must not mark the symbol, so a persistent failure cannot turn into
+    one full index rebuild per tick (reviewer probe P1)."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        async def boom(item_id):
+            raise RuntimeError("model: persistent failure")
+        e.life.process_activation_event = boom
+        builds = {"n": 0}
+        orig = e.svc._apply_new_index
+
+        def counted(*a, **k):
+            builds["n"] += 1
+            return orig(*a, **k)
+        e.svc._apply_new_index = counted
+        await _burst(e, [("99.5", "101", "100")] * 6)
+        assert e.types() == [] and builds["n"] == 0
+    finally:
+        await e.stop()
+
+
+async def test_inline_refresh_keeps_running_engine_state_of_other_items(registry):
+    """The inline refresh must not reset the strategy engine's running state (highest/lowest, profit zone, trailing stop)
+    of items that stay indexed, for this or any other symbol; a full scheduled rebuild still does (pre-existing)."""
+    e = await _env(registry, False, status=RecommendationStatusEnum.PENDING, real_scheduler=False)
+    try:
+        eng = e.svc.strategy_engine
+        eng.initialize_state_for_recommendation({"id": 987654, "entry": "50", "created_at": 1})
+        eng._state[987654].highest = D("777")
+        eng._state[987654].in_profit_zone = True
+        # keep the other id indexed so only the preservation (not the 'left the index' cleanup) is under test
+        other = Recommendation(analyst_id=e.rec().analyst_id, asset="ETHUSDT", side="LONG", entry=D("50"), stop_loss=D("40"),
+                               targets=[{"price": "60", "close_percent": 100}], status=RecommendationStatusEnum.ACTIVE,
+                               market="Futures")
+        e.s.add(other)
+        e.s.commit()
+        eng.initialize_state_for_recommendation({"id": other.id, "entry": "50", "created_at": 1})
+        eng._state[other.id].highest = D("777")
+        eng._state[other.id].in_profit_zone = True
+        await e.feed("99.5", "101")
+        assert e.types() == ["ACTIVATED"]
+        assert eng._state[other.id].highest == D("777") and eng._state[other.id].in_profit_zone is True
+        assert e.rec_id in eng._state  # the newly active item has an engine state
+        # contrast, pre-existing behavior of the full rebuild: it resets the running state
+        assert await e.svc.build_triggers_index()
+        assert eng._state[other.id].highest != D("777")
+    finally:
+        await e.stop()
+
+
+async def test_user_trade_activation_then_queued_tp_tick_is_not_lost(registry):
+    """User-trade path (activation commits with rebuild_alerts=True; TP hit and close with False): the queued TP tick behind
+    the activation tick is still evaluated against the refreshed index."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.CLOSED, real_scheduler=True)
+    try:
+        user = UserRepository(e.s).find_or_create(telegram_id=7912, first_name="U")
+        t = UserTrade(user_id=user.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"),
+                      targets=[{"price": "110", "close_percent": 100}], status=UserTradeStatus.PENDING_ACTIVATION)
+        e.s.add(t)
+        e.s.commit()
+        assert await e.svc.build_triggers_index()
+        assert any(x.get("item_type") == "user_trade" for x in e.svc.active_triggers.get(KEY, []))
+        await _burst(e, [("99.5", "101", "100.5"), ("105", "111", "110.5")])
+        e.s.expire_all()
+        evs = [x.event_type for x in e.s.query(UserTradeEvent).filter_by(user_trade_id=t.id).order_by(UserTradeEvent.id)]
+        assert evs[0] == "ACTIVATED" and any(x.startswith("TP1") for x in evs), evs
     finally:
         await e.stop()

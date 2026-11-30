@@ -589,7 +589,7 @@ class AlertService:
             return
         self._mutated_keys.discard(key)
         try:
-            await self.build_triggers_index()
+            await self.build_triggers_index_preserving_state()
         except Exception as _e:
             log.error("Inline index refresh failed (%s)", type(_e).__name__)
 
@@ -987,7 +987,22 @@ class AlertService:
                     k: v for k, v in self._recent_patches.items() if floor is not None and v[0] > floor
                 }
 
-    async def _build_triggers_index_inner(self, seq0: int) -> bool:
+    async def build_triggers_index_preserving_state(self) -> bool:
+        """Same read and swap as build_triggers_index, but the strategy engine's running per-item state is kept."""
+        with self._diag_lock:
+            seq0 = self._patch_seq
+            self._inflight_reads.append(seq0)
+        try:
+            return await self._build_triggers_index_inner(seq0, True)
+        finally:
+            with self._diag_lock:
+                self._inflight_reads.remove(seq0)
+                floor = min(self._inflight_reads) if self._inflight_reads else None
+                self._recent_patches = {
+                    k: v for k, v in self._recent_patches.items() if floor is not None and v[0] > floor
+                }
+
+    async def _build_triggers_index_inner(self, seq0: int, preserve_engine_state: bool = False) -> bool:
         try:
             with session_scope() as session:
                 items = self.repo.list_all_active_triggers_data(session)
@@ -1010,10 +1025,10 @@ class AlertService:
 
         if self._triggers_lock is not None:
             async with self._triggers_lock:
-                self._apply_new_index(new_index, seq0)
+                self._apply_new_index(new_index, seq0, preserve_engine_state)
         else:
             with self._sync_lock:
-                self._apply_new_index(new_index, seq0)
+                self._apply_new_index(new_index, seq0, preserve_engine_state)
 
         total = sum(len(v) for v in new_index.values())
         log.info(
@@ -1022,7 +1037,8 @@ class AlertService:
         )
         return True
 
-    def _apply_new_index(self, new_index: Dict, read_started_seq: Optional[int] = None) -> None:
+    def _apply_new_index(self, new_index: Dict, read_started_seq: Optional[int] = None,
+                         preserve_engine_state: bool = False) -> None:
         now = time.monotonic()
         with self._diag_lock:
             # A stop edit that committed (and was patched) after this rebuild started reading may be missing from
@@ -1053,6 +1069,20 @@ class AlertService:
             gen = self._index_generation
             self._trigger_loaded = {(t.get("item_type"), t.get("id")): (gen, "rebuild", now)
                                     for v in new_index.values() for t in v}
+        if preserve_engine_state:
+            # Inline per-tick refresh: keep the running engine state (highest/lowest, profit zone, trailing stop) of items
+            # that are still indexed; initialise only new items; drop only items that left the index.
+            _state = getattr(self.strategy_engine, "_state", None)
+            if isinstance(_state, dict):
+                live = {t.get("id") for v in new_index.values() for t in v
+                        if t.get("item_type") in {"recommendation", "user_trade"}}
+                for gone in [i for i in list(_state) if i not in live]:
+                    self.strategy_engine.clear_state(gone)
+                for triggers in new_index.values():
+                    for t in triggers:
+                        if t.get("item_type") in {"recommendation", "user_trade"} and t.get("id") not in _state:
+                            self.strategy_engine.initialize_state_for_recommendation(t)
+                return
         self.strategy_engine.clear_all_states()
         for triggers in new_index.values():
             for t in triggers:
@@ -1136,13 +1166,13 @@ class AlertService:
                     if "INVALIDATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, sl_price, "SL"
                     ):
-                        self._mark_mutated(trigger)
                         await self.lifecycle_service.process_invalidation_event(item_id)
+                        self._mark_mutated(trigger)
                     elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, entry_price, "ENTRY"
                     ):
-                        self._mark_mutated(trigger)
                         await self.lifecycle_service.process_activation_event(item_id)
+                        self._mark_mutated(trigger)
 
                 elif status == RecommendationStatusEnum.ACTIVE:
                     sl_price = trigger.get("stop_loss")
@@ -1156,8 +1186,8 @@ class AlertService:
                             continue
                         tp_price = Decimal(str(target.get("price")))
                         if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
-                            self._mark_mutated(trigger)
                             await self.lifecycle_service.process_tp_hit_event(item_id, i, tp_price)
+                            self._mark_mutated(trigger)
 
             elif item_type == "user_trade":
                 if status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
@@ -1170,21 +1200,21 @@ class AlertService:
                     if "INVALIDATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, sl_price, "SL"
                     ):
-                        self._mark_mutated(trigger)
                         await self.lifecycle_service.process_user_trade_invalidation_event(item_id, sl_price)
+                        self._mark_mutated(trigger)
                     elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, entry_price, "ENTRY"
                     ):
-                        self._mark_mutated(trigger)
                         await self.lifecycle_service.process_user_trade_activation_event(item_id)
+                        self._mark_mutated(trigger)
 
                 elif status == UserTradeStatusEnum.ACTIVATED:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            self._mark_mutated(trigger)
                             await self.lifecycle_service.process_user_trade_sl_hit_event(
                                 item_id, self._paper_stop_fill(side, sl_price, close_price if trigger.get("close_fill_ok", False) else None))
+                            self._mark_mutated(trigger)
                             return actions
 
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):
@@ -1192,8 +1222,8 @@ class AlertService:
                             continue
                         tp_price = Decimal(str(target.get("price")))
                         if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
-                            self._mark_mutated(trigger)
                             await self.lifecycle_service.process_user_trade_tp_hit_event(item_id, i, tp_price)
+                            self._mark_mutated(trigger)
 
         except Exception as _e:
             log.error("Error evaluating trigger for %s id=%s (%s)", item_type, item_id, type(_e).__name__)
