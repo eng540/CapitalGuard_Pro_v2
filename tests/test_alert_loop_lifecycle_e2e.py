@@ -434,3 +434,174 @@ async def test_user_trade_activation_then_queued_tp_tick_is_not_lost(registry):
         assert evs[0] == "ACTIVATED" and any(x.startswith("TP1") for x in evs), evs
     finally:
         await e.stop()
+
+
+# ---- pin every changed mark site: the scheduled rebuild is NOT honoured (stub), so the index can only change through
+# ---- the worker's inline refresh. Each test mutates through one lifecycle handler and checks the index right after.
+
+def _trig(e, item_type, item_id, key=KEY):
+    for t in e.svc.active_triggers.get(key, []):
+        if t.get("item_type") == item_type and t.get("id") == item_id:
+            return t
+    return None
+
+
+def _ut(e, status, targets=None, entry="100", sl="90", tg=7912):
+    user = UserRepository(e.s).find_or_create(telegram_id=tg, first_name="U")
+    t = UserTrade(user_id=user.id, asset="BTCUSDT", side="LONG", entry=D(entry), stop_loss=D(sl),
+                  targets=targets or [{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 100}],
+                  status=status)
+    e.s.add(t)
+    e.s.commit()
+    return t
+
+
+def _ut_events(e, t):
+    e.s.expire_all()
+    return [x.event_type for x in e.s.query(UserTradeEvent).filter_by(user_trade_id=t.id).order_by(UserTradeEvent.id)]
+
+
+async def test_mark_site_rec_invalidation_refreshes_index_and_clears_state(registry):
+    e = await _env(registry, False, status=RecommendationStatusEnum.PENDING)
+    try:
+        assert _trig(e, "recommendation", e.rec_id) is not None and e.rec_id in e.svc.strategy_engine._state
+        await e.feed("85", "89")  # stop level touched before entry: invalidated
+        assert e.types() == ["INVALIDATED"]
+        assert _trig(e, "recommendation", e.rec_id) is None, "inline refresh must drop the invalidated item"
+        assert e.rec_id not in e.svc.strategy_engine._state, "state of an item that left the index is cleared"
+    finally:
+        await e.stop()
+
+
+async def test_mark_site_rec_tp_hit_refreshes_index(registry):
+    e = await _env(registry, False)
+    try:
+        before = _trig(e, "recommendation", e.rec_id)
+        assert "TP1_HIT" not in (before.get("processed_events") or set())
+        await e.feed("105", "111")
+        assert e.types() == ["TP1_HIT", "PARTIAL"]
+        assert "TP1_HIT" in (_trig(e, "recommendation", e.rec_id).get("processed_events") or set())
+    finally:
+        await e.stop()
+
+
+async def test_mark_site_user_trade_invalidation_refreshes_index(registry):
+    e = await _env(registry, False, status=RecommendationStatusEnum.CLOSED)
+    try:
+        t = _ut(e, UserTradeStatus.PENDING_ACTIVATION)
+        assert await e.svc.build_triggers_index()
+        assert _trig(e, "user_trade", t.id) is not None
+        await e.feed("85", "89")
+        assert _ut_events(e, t) == ["INVALIDATED"]
+        assert _trig(e, "user_trade", t.id) is None
+    finally:
+        await e.stop()
+
+
+async def test_mark_site_user_trade_sl_hit_refreshes_index(registry):
+    e = await _env(registry, False, status=RecommendationStatusEnum.CLOSED)
+    try:
+        t = _ut(e, UserTradeStatus.ACTIVATED)
+        assert await e.svc.build_triggers_index()
+        assert _trig(e, "user_trade", t.id) is not None
+        await e.feed("85", "89")
+        assert any(x in ("SL_HIT", "FINAL_CLOSE") for x in _ut_events(e, t)), _ut_events(e, t)
+        assert _trig(e, "user_trade", t.id) is None
+    finally:
+        await e.stop()
+
+
+async def test_mark_site_user_trade_tp_hit_refreshes_index(registry):
+    e = await _env(registry, False, status=RecommendationStatusEnum.CLOSED)
+    try:
+        t = _ut(e, UserTradeStatus.ACTIVATED)
+        assert await e.svc.build_triggers_index()
+        assert "TP1_HIT" not in (_trig(e, "user_trade", t.id).get("processed_events") or set())
+        await e.feed("105", "111")
+        assert any(x.startswith("TP1") for x in _ut_events(e, t)), _ut_events(e, t)
+        assert "TP1_HIT" in (_trig(e, "user_trade", t.id).get("processed_events") or set())
+    finally:
+        await e.stop()
+
+
+async def test_refresh_runs_once_per_mutation_and_the_flag_is_discarded(registry):
+    e = await _env(registry, False, status=RecommendationStatusEnum.PENDING)
+    try:
+        builds = {"n": 0}
+        orig = e.svc._apply_new_index
+
+        def counted(*a, **k):
+            builds["n"] += 1
+            return orig(*a, **k)
+        e.svc._apply_new_index = counted
+        await e.feed("99.5", "101")  # activation: one inline refresh
+        assert builds["n"] == 1 and e.svc._mutated_keys == set()
+        await e.feed("102", "104")   # no lifecycle change: no refresh
+        await e.feed("102", "104")
+        assert builds["n"] == 1
+    finally:
+        await e.stop()
+
+
+async def test_preserving_builder_initialises_new_ids_keeps_running_state_and_clears_gone_ids(registry):
+    e = await _env(registry, False)
+    try:
+        eng = e.svc.strategy_engine
+        eng._state[e.rec_id].highest = D("555")
+        new = Recommendation(analyst_id=e.rec().analyst_id, asset="ETHUSDT", side="LONG", entry=D("50"), stop_loss=D("40"),
+                             targets=[{"price": "60", "close_percent": 100}], status=RecommendationStatusEnum.ACTIVE,
+                             market="Futures")
+        e.s.add(new)
+        e.s.commit()
+        assert new.id not in eng._state
+        assert await e.svc.build_triggers_index_preserving_state()
+        assert new.id in eng._state, "a new indexed id gets an engine state"
+        assert eng._state[e.rec_id].highest == D("555"), "a still-indexed id keeps its running state"
+        # the other id leaves the index (closed in the DB): its state is cleared, the first id's state stays
+        row = e.s.get(Recommendation, new.id)
+        row.status = RecommendationStatusEnum.CLOSED
+        e.s.commit()
+        assert await e.svc.build_triggers_index_preserving_state()
+        assert new.id not in eng._state and eng._state[e.rec_id].highest == D("555")
+    finally:
+        await e.stop()
+
+
+async def test_multi_symbol_refresh_leaves_other_symbol_state_and_ticks_intact(registry):
+    e = await _env(registry, False, status=RecommendationStatusEnum.PENDING)
+    try:
+        eng = e.svc.strategy_engine
+        other = Recommendation(analyst_id=e.rec().analyst_id, asset="ETHUSDT", side="LONG", entry=D("50"), stop_loss=D("40"),
+                               targets=[{"price": "60", "close_percent": 100}], status=RecommendationStatusEnum.ACTIVE,
+                               market="Futures")
+        e.s.add(other)
+        e.s.commit()
+        e.s.add(PublishedMessage(recommendation_id=other.id, telegram_channel_id=CHANNEL, telegram_message_id=22))
+        e.s.commit()
+        assert await e.svc.build_triggers_index()
+        eng._state[other.id].highest = D("66")
+        await e.feed("99.5", "101")  # BTC activation -> inline refresh
+        assert e.types() == ["ACTIVATED"] and eng._state[other.id].highest == D("66")
+        await e.feed("38", "39", key="ETHUSDT:Futures")  # the other symbol still evaluates and closes
+        e.s.expire_all()
+        assert e.s.get(Recommendation, other.id).status == RecommendationStatusEnum.CLOSED
+    finally:
+        await e.stop()
+
+
+async def test_PROBE_commit_then_notify_raises_boundary_documents_retained_risk(registry, monkeypatch):
+    """Retained risk, documented: the activation commits and requests the scheduled rebuild, then the card update raises, so
+    process_activation_event raises and the post-return mark is not set. A TP tick queued behind it is judged against the
+    old snapshot (the scheduled rebuild has not run yet). It is NOT lost for level-based conditions that persist: the next
+    tick that still reaches the level is seen. Only a touch-then-retreat inside that window can be missed."""
+    e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
+    try:
+        async def boom(*a, **k):
+            raise RuntimeError("model: card update failed after commit")
+        monkeypatch.setattr(e.life, "notify_card_update", boom)
+        await _burst(e, [("99.5", "101", "100.5"), ("105", "111", "110.5")])
+        assert e.types() == ["ACTIVATED"]  # activation committed; the queued TP tick was judged on the old snapshot
+        await _burst(e, [("105", "111", "110.5")])
+        assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]  # recovered by the scheduled rebuild for a persisting level
+    finally:
+        await e.stop()
