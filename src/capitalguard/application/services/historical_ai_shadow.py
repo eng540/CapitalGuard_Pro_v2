@@ -62,6 +62,55 @@ def live_hit_provider_limit(decision: Any) -> bool:
     return getattr(decision, "failure_class", None) in LIVE_PROVIDER_LIMIT_CLASSES
 
 
+AI_FIRST = "AI_FIRST"
+
+
+def ai_first_live() -> bool:
+    """Same single setting as SHADOW. Only the exact value AI_FIRST makes the AI-first reading the live decision.
+    Anything else, including unset, is OFF. Default is the existing behavior."""
+    return (os.getenv(MODE_ENV) or "").strip() == AI_FIRST
+
+
+def make_ai_first_call(ai_call: Callable[[str], Awaitable[dict]], retry_delays: tuple[float, ...] = RETRY_DELAYS):
+    """Live AI-first call: free-model retry with backoff, and the answering model captured for the record.
+    Returns (call, model_info) where model_info is filled when a reply names its route."""
+    model_info: dict[str, str] = {}
+    inner = with_retry(ai_call, retry_delays)
+
+    async def call(text: str) -> dict:
+        reply = await inner(text)
+        info = reply.get("model_info") if isinstance(reply, dict) else None
+        if isinstance(info, dict):
+            model_info.clear()
+            model_info.update({str(k): str(v) for k, v in info.items()})
+        return reply
+
+    return call, model_info
+
+
+def live_record(decision: Any, raw_text: str, local: Any, model_info: Optional[dict]) -> Optional[dict[str, Any]]:
+    """Record (with extraction contract) of a LIVE AI-first decision. Never raises."""
+    try:
+        record = build_routing_record(
+            decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {}, model_info=model_info or None
+        )
+        record["mode"] = AI_FIRST
+        record["needs_review"] = record.get("resolution") != "RESOLVED"
+        record["fallback_used"] = decision.outcome in ("LOCAL_PARSED", "LOCAL_KEPT") and decision.failure_class is not None
+        record["contract"] = build_contract(
+            raw_text, decision.data,
+            method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
+            conflicts=decision.conflicts,
+            allocation_provenance=record.get("allocation_provenance"),
+            model_info=record.get("model_info"),
+            sha256=record.get("raw_text_sha256"),
+        )
+        return record
+    except Exception as exc:
+        log.warning("Live AI-first record skipped: error_type=%s", type(exc).__name__)
+        return None
+
+
 def shadow_enabled() -> bool:
     return (os.getenv(MODE_ENV) or "").strip() == SHADOW
 

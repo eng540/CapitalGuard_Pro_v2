@@ -176,7 +176,8 @@ def test_shadow_task_swallows_any_failure(monkeypatch, caplog):
 def test_handler_decision_path_still_uses_route_text_and_shadow_is_after_staging():
     import inspect
     src = inspect.getsource(h.direct_historical_forward_handler)
-    assert "decision = await route_text(" in src and "route_text_ai_first" not in src
+    # default path is still route_text; AI-first is reachable only behind ai_first_live() (behavior tested below)
+    assert "decision = await route_text(" in src and src.index("if ai_first_live() and ai_url:") < src.index("decision = await route_text(")
     assert src.index("stage_direct_message") < src.index("_spawn_shadow(") < src.index("run_once(")
 
 
@@ -346,6 +347,16 @@ def _run_handler(monkeypatch, mode, failure_class=None):
     async def fake_shadow(*a):
         rec["shadow"].append(a[:2])
 
+    rec["ai_first_calls"] = []
+    rec["live_records"] = []
+
+    async def route_ai_first(local, text, ai_call, *a, **k):
+        rec["ai_first_calls"].append(ai_call is not None)
+        return decision
+
+    async def fake_live_store(receipt_id, record):
+        rec["live_records"].append((receipt_id, record))
+
     async def reply_text(text, **k):
         rec["replies"].append(text)
         return SimpleNamespace(message_id=5)
@@ -358,10 +369,17 @@ def _run_handler(monkeypatch, mode, failure_class=None):
             rec["jobs"].append((cb.__name__, kw["when"], kw["data"], kw["name"]))
 
     monkeypatch.setattr(h, "route_text", route)
+    monkeypatch.setattr(h, "route_text_ai_first", route_ai_first)
+    monkeypatch.setattr(h, "_store_live_record", fake_live_store)
     monkeypatch.setattr(h, "FrictionlessIngestionService", Fake)
     monkeypatch.setattr(h, "_materialize_historical_content", materialize)
     monkeypatch.setattr(h, "_shadow_ai_routing", fake_shadow)
-    monkeypatch.setattr(h, "make_http_ai_call", lambda url, uid: None)
+    rec["http_kwargs"] = []
+
+    def fake_http(url, uid, **k):
+        rec["http_kwargs"].append(k)
+        return None
+    monkeypatch.setattr(h, "make_http_ai_call", fake_http)
     monkeypatch.setenv("AI_SERVICE_URL", "http://ai.internal")
     monkeypatch.delenv(sh.MODE_ENV, raising=False)
     if mode:
@@ -400,3 +418,22 @@ def test_handler_skips_shadow_when_the_live_call_just_hit_a_provider_limit(monke
     assert limited["shadow"] == [] and len(limited["staged"]) == 1
     fine, _ = _run_handler(monkeypatch, "SHADOW", failure_class="AI_NO_SIGNAL")
     assert fine["shadow"] == [(21, BARE)]
+
+
+def test_ai_first_mode_uses_ai_first_routing_records_contract_and_skips_shadow(monkeypatch):
+    off, _ = _run_handler(monkeypatch, None)
+    live, _ = _run_handler(monkeypatch, "AI_FIRST")
+    assert off["ai_first_calls"] == [] and off["live_records"] == []
+    assert live["ai_first_calls"] == [True]  # AI call really is passed
+    assert live["http_kwargs"] == [{"ai_only": True}] and off["http_kwargs"] == [{}]  # live AI-first skips regex in ai-service
+    assert live["shadow"] == []  # shadow is a different mode
+    strip = lambda r: {k: r[k] for k in ("staged", "replies", "jobs", "materialized")}
+    assert strip(live) == strip(off)  # staging, reply and jobs unchanged when the decision is the same
+    (rid, record), = live["live_records"]
+    assert rid == 21 and record["mode"] == "AI_FIRST" and record["contract"]["version"] == "extraction-contract-v1"
+
+
+def test_ai_first_is_off_for_other_values_and_without_ai_url(monkeypatch):
+    for value in ("ai_first", "AI-FIRST", "SHADOW", "OFF", ""):
+        rec, _ = _run_handler(monkeypatch, value)
+        assert rec["ai_first_calls"] == [], value

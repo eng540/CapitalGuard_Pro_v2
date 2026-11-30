@@ -14,8 +14,8 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
-from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_image, route_text
-from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record
+from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
+from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
@@ -202,6 +202,33 @@ async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
         raise
     except Exception as exc:
         log.warning("Historical AI shadow task failed: error_type=%s", type(exc).__name__)
+
+
+async def _store_live_record(receipt_id, record):
+    """Persist the live AI-first record (with contract) under metadata_json["ai_routing"]. Own session, never raises."""
+    try:
+        for delay in (0.0,) + tuple(STORE_RETRY_DELAYS):
+            if delay:
+                await asyncio.sleep(delay)
+            result = await asyncio.to_thread(_shadow_store_once, receipt_id, record)
+            if result != MISSING:
+                return
+        log.warning("Live AI-first record abandoned: error_type=ReceiptNotVisible")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("Live AI-first record task failed: error_type=%s", type(exc).__name__)
+
+
+def _spawn_live_record(receipt, record):
+    try:
+        if record is None or not getattr(receipt, "id", None):
+            return
+        task = asyncio.get_running_loop().create_task(_store_live_record(receipt.id, record))
+        _SHADOW_TASKS.add(task)
+        task.add_done_callback(_SHADOW_TASKS.discard)
+    except Exception as exc:
+        log.warning("Live AI-first record spawn failed: error_type=%s", type(exc).__name__)
 
 
 def _spawn_shadow(receipt, raw_text, local, ai_url, user_id, live_decision=None):
@@ -659,12 +686,20 @@ async def direct_historical_forward_handler(
     decision = None
     local = None
     ai_url = None
+    live_rec = None
     if forwarded_input.raw_text:
         # Routing contract (historical_ai_routing): local parser first, AI service only when local is not PARSED.
         # Non-signal and provider failure are separate outcomes and are rejected BEFORE anything is staged.
         ai_url = os.getenv("AI_SERVICE_URL")
         local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
-        decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
+        if ai_first_live() and ai_url:
+            # AI-first (single setting HISTORICAL_AI_ROUTING_MODE=AI_FIRST): the AI reading leads, the engines validate,
+            # the local parser is the fallback when AI is unavailable. Default OFF = the existing local-first path.
+            _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
+            decision = await route_text_ai_first(local, forwarded_input.raw_text, _call)
+            live_rec = live_record(decision, forwarded_input.raw_text, local, _model_info)
+        else:
+            decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
         if not decision.stage and not (forwarded_input.metadata or {}).get("media"):
             await _reject_unstaged(message, decision.outcome)
@@ -726,6 +761,7 @@ async def direct_historical_forward_handler(
     await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
     _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
+    _spawn_live_record(receipt, live_rec)
     context.user_data[AUTO_BATCH_KEY] = batch.id
 
     if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):

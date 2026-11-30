@@ -50,3 +50,6 @@ R-000012: the source channel's card says stopped at 69,000 (entry 69,158, TP1 70
 6. Keep what is useful and stable. Delete no existing function without proven justification.
 Principle: AI understands, engines verify and operate. Helper tools must not become limits on understanding.
 Effect on the correction plan: step (e) "decide whether AI-first becomes the live order" becomes the target direction, reached through step (b) measured quality on the reference set; the local parser's role in the interim is fallback/helper with recorded extraction method. No code or deploy change in this phase.
+
+## Execution rule (owner, WhatsApp 2026-11-30 15:29:18 +03)
+The local parser is unreliable and the owner does not trust it. AI is the basis of the work: a rule and principle for execution. AI-first is the target and the build direction. The parser is a fallback only when AI is unavailable, only for cases it understands with confidence, recorded as such; unclear cases go to review. Switching the live path to AI-first is a production change: prepared on a branch behind the same single on/off setting, tested and independently reviewed, activated only on the owner's word.
