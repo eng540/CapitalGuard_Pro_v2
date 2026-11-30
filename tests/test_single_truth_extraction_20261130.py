@@ -263,3 +263,13 @@ def test_targets_order_and_duplicate_entries():
 def test_direction_word_must_be_a_whole_word_in_the_message_itself():
     out, _ = run([good(side={"value": "LONG", "source": "STATED", "evidence": "long"})] * 3, text=TEXT + " belonging")
     assert "SIDE_NOT_STATED" in codes(out)
+
+
+def test_partial_target_percentages_reask_then_review_never_fill_remainder():
+    reply = good()
+    reply['targets'][0]['pct'] = 50
+    out, feedback = run([reply] * 3)
+    assert out.status == S.NEEDS_REVIEW and 'PARTIAL_TARGET_PCTS' in codes(out)
+    assert out.reading.targets[0]['pct'] == Decimal('50')
+    assert out.reading.targets[1]['pct'] is None and out.reading.targets[2]['pct'] is None
+    assert feedback[1] and 'PARTIAL_TARGET_PCTS' in feedback[1]
