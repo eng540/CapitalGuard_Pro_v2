@@ -443,14 +443,42 @@ async def analyst_profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_html(f"⚠️ {html.escape(_safe_value_error_text(exc, _PROFILE_ERROR_PATTERNS))}")
 
 
+
+_EVENTS_REF_RE = re.compile(r"^([RT])-(\d{1,9})$", re.IGNORECASE)
+
+
+def _resolve_events_target(session, user, raw):
+    """Map what the bot displays (OWNER/R-000013, R-000013, REC-..., TRD-...) or a bare number to the numeric id.
+    Lookups are scoped to the caller's own records, so another user's reference resolves to None."""
+    from sqlalchemy import select
+    from capitalguard.infrastructure.db.models import Recommendation, UserTrade
+    token = str(raw or "").strip().split("/")[-1].strip()
+    if token.isdigit():
+        return int(token)
+    if not token or len(token) > 40:
+        return None
+    is_analyst = user.user_type == UserType.ANALYST
+    model, owner_col, seq_col = (Recommendation, Recommendation.analyst_id, Recommendation.analyst_sequence) if is_analyst else (UserTrade, UserTrade.user_id, UserTrade.trader_sequence)
+    match = _EVENTS_REF_RE.match(token)
+    if match:
+        if match.group(1).upper() != ("R" if is_analyst else "T"):
+            return None
+        cond = seq_col == int(match.group(2))
+    else:
+        cond = model.public_ref == token
+    return session.execute(select(model.id).where(owner_col == user.id, cond).order_by(model.id).limit(1)).scalar_one_or_none()
+
 # ✅ RESTORED: Events Command
 @uow_transaction
 @require_active_user
 async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    if not context.args or not context.args[0].isdigit():
+    if not context.args:
         await update.message.reply_html("الاستخدام: <code>/events &lt;Recommendation/UserTrade ID&gt;</code>")
         return
-    record_id = int(context.args[0])
+    record_id = _resolve_events_target(db_session, db_user, context.args[0])
+    if record_id is None:
+        await update.message.reply_html("⚠️ لم أجد سجلاً بهذا المعرّف ضمن سجلاتك. استخدم المعرّف كما يظهر في البطاقة (مثل <code>R-000013</code> أو <code>REC-...</code>) أو الرقم.")
+        return
     audit_service = get_service(context, "audit_service", AuditService)
     try:
         if db_user.user_type == UserType.ANALYST:
