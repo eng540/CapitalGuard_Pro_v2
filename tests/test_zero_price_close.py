@@ -55,6 +55,12 @@ def test_partial_close_service_still_accepts_valid_price():
     assert rec.open_size_percent == Decimal("50")
 
 
+def _sender(q):
+    async def send_message(chat_id=None, text=None, **k):
+        q.answers.append((text, False))  # the outcome is now a normal bot message, not a second callback answer
+    return send_message
+
+
 class _Q:
     def __init__(self):
         self.answers = []
@@ -94,7 +100,7 @@ async def test_close_market_handler_refuses_when_no_live_price(monkeypatch, pric
     q = _Q()
     upd = SimpleNamespace(callback_query=q)
     cb = TypedCallback("rec", mh.ManagementAction.CLOSE_MARKET.value, ["1"])
-    await _unwrap(mh.PortfolioController.handle_immediate_action)(upd, SimpleNamespace(user_data={}, bot=None), None,
+    await _unwrap(mh.PortfolioController.handle_immediate_action)(upd, SimpleNamespace(user_data={}, bot=SimpleNamespace(send_message=_sender(q))), None,
                                                                 SimpleNamespace(id=1, telegram_user_id=1), cb)
     assert calls == []
     assert q.answers and "Trusted market price is unavailable" in q.answers[-1][0]
@@ -110,7 +116,7 @@ async def test_partial_close_fixed_handler_refuses_when_no_live_price(monkeypatc
     q = _Q()
     upd = SimpleNamespace(callback_query=q)
     cb = TypedCallback("rec", "pc", ["1", "25"])
-    await _unwrap(mh.PortfolioController.handle_partial_close_fixed)(upd, SimpleNamespace(user_data={}, bot=None), None,
+    await _unwrap(mh.PortfolioController.handle_partial_close_fixed)(upd, SimpleNamespace(user_data={}, bot=SimpleNamespace(send_message=_sender(q))), None,
                                                                     SimpleNamespace(id=1, telegram_user_id=1), cb)
     assert calls == []
     assert any("Trusted market price is unavailable" in (a[0] or "") for a in q.answers)

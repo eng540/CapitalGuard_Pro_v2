@@ -405,6 +405,28 @@ class PortfolioController:
             await update.message.reply_text(_user_error_text(e))
 
     @staticmethod
+    async def _deliver_outcome(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+        """Send the action outcome ONCE as a normal bot message (static text only, no parse mode).
+
+        The immediate "Processing..." callback answer stays as the acknowledgement. The outcome does NOT depend on a
+        second answer of the same callback query (whether Telegram honours one is not established). A failed send is logged
+        by exception type only and never turns a committed action into a reported failure."""
+        try:
+            await context.bot.send_message(chat_id=update.callback_query.message.chat_id, text=text)
+            return True
+        except Exception as _exc:
+            _log_swallowed(log, "management_handlers:outcome_send", _exc, level=logging.WARNING)
+            return False
+
+    @staticmethod
+    async def _refresh_panel_after_action(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, rec_id: int) -> None:
+        """Best-effort panel refresh after a committed action. A failure is logged by type and never reported as a failed action."""
+        try:
+            await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
+        except Exception as _exc:
+            _log_swallowed(log, "management_handlers:panel_refresh", _exc, level=logging.WARNING)
+
+    @staticmethod
     async def handle_immediate_action(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
         query = update.callback_query
         await query.answer("Processing...")
@@ -428,11 +450,15 @@ class PortfolioController:
                     raise ValueError("Trusted market price is unavailable")
                 await lifecycle.close_recommendation_async(rec_id, str(db_user.telegram_user_id), Decimal(str(lp)), db_session, "MANUAL")
                 msg = "💰 Closed Market"
-            if msg: await query.answer(msg, show_alert=True)
-            await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
         except Exception as e:
             _log_swallowed(log, "management_handlers:action", e, level=logging.WARNING)
-            await query.answer(_user_error_text(e), show_alert=True)
+            await PortfolioController._deliver_outcome(update, context, _user_error_text(e))
+            return
+        # The action committed (or there was nothing to do): report it once, then refresh the panel. Neither step can
+        # turn a committed action into a reported failure.
+        if msg:
+            await PortfolioController._deliver_outcome(update, context, msg)
+        await PortfolioController._refresh_panel_after_action(update, context, db_session, db_user, rec_id)
 
     @staticmethod
     async def handle_partial_close_fixed(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
@@ -447,11 +473,12 @@ class PortfolioController:
             if not lp or Decimal(str(lp)) <= 0:
                 raise ValueError("Trusted market price is unavailable")
             await lifecycle.partial_close_async(rec_id, str(db_user.telegram_user_id), Decimal(pct), Decimal(str(lp)), db_session, "MANUAL")
-            await query.answer(f"✅ Closed {pct}%")
-            await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
         except Exception as e:
             _log_swallowed(log, "management_handlers:action", e, level=logging.WARNING)
-            await query.answer(_user_error_text(e), show_alert=True)
+            await PortfolioController._deliver_outcome(update, context, _user_error_text(e))
+            return
+        await PortfolioController._deliver_outcome(update, context, f"✅ Closed {format(Decimal(pct).normalize(), 'f')}%")
+        await PortfolioController._refresh_panel_after_action(update, context, db_session, db_user, rec_id)
 
     # --- ✅ MODIFIED: REFRESH HANDLER (SUBSCRIPTION GATE) ---
     @staticmethod

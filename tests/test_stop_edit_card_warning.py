@@ -85,7 +85,7 @@ async def test_breakeven_committed_card_failed_alert_says_saved_with_warning(db_
     upd = types.SimpleNamespace(callback_query=types.SimpleNamespace(answer=answer, message=types.SimpleNamespace(chat_id=1, message_id=1)))
     cb = TypedCallback.parse(f"mgmt:{mh.ManagementAction.MOVE_TO_BE.value}:{rec.id}")
     user = types.SimpleNamespace(id=1, telegram_user_id=7703)
-    await mh.PortfolioController.handle_immediate_action(upd, _ctx(), db_session, user, cb)
+    await mh.PortfolioController.handle_immediate_action(upd, _ctx(sent=answers), db_session, user, cb)
     assert answers[-1] == "🛡️ SL at Breakeven (saved). ⚠️ The channel card could not be updated."
     assert D(str(rec.stop_loss)) == D("1668.834") and _stop(svc) == D("1668.834")
     assert all(SECRET not in str(a) for a in answers) and SECRET not in caplog.text
@@ -105,5 +105,5 @@ async def test_breakeven_card_ok_alert_unchanged(db_session, monkeypatch):
     monkeypatch.setattr(mh.PortfolioController, "show_position", staticmethod(_noshow))
     upd = types.SimpleNamespace(callback_query=types.SimpleNamespace(answer=answer, message=types.SimpleNamespace(chat_id=1, message_id=1)))
     cb = TypedCallback.parse(f"mgmt:{mh.ManagementAction.MOVE_TO_BE.value}:{rec.id}")
-    await mh.PortfolioController.handle_immediate_action(upd, _ctx(), db_session, types.SimpleNamespace(id=1, telegram_user_id=7703), cb)
+    await mh.PortfolioController.handle_immediate_action(upd, _ctx(sent=answers), db_session, types.SimpleNamespace(id=1, telegram_user_id=7703), cb)
     assert answers[-1] == "🛡️ SL at Breakeven"
