@@ -17,6 +17,7 @@ class ParseRequest(BaseModel):
     """
     text: str = Field(..., min_length=10, description="النص الخام للتوصية المعاد توجيهها")
     user_id: int = Field(..., description="المعرف الداخلي (DB ID) للمستخدم الذي قام بإعادة التوجيه")
+    ai_only: bool = Field(False, description="True: skip the regex parser and use the AI model only (for measuring AI understanding)")
 
 class ImageParseRequest(BaseModel):
     """
@@ -62,6 +63,7 @@ class ParseResponse(BaseModel):
     parser_path_used: Optional[str] = None # 'regex', 'llm', 'vision', 'failed'
     error: Optional[str] = None
     error_code: Optional[str] = None
+    model_info: Optional[Dict[str, str]] = None  # {provider, model, route} of the AI route that answered, when AI answered
 
 # ❌ REMOVED: CorrectionResponse
 # ❌ REMOVED: TemplateSuggestResponse

@@ -25,16 +25,22 @@ log = logging.getLogger(__name__)
 
 # --- الخدمة الأساسية ---
 
+class _SkipRegex(Exception):
+    """Internal: ai_only mode skips the regex parser."""
+
+
 class ParsingManager:
     """
     (v3.1.0 - Decoupled)
     يدير دورة حياة تحليل التوصية (بدون اتصال بقاعدة البيانات).
     """
 
-    def __init__(self, user_id: int, text: Optional[str] = None, image_url: Optional[str] = None):
+    def __init__(self, user_id: int, text: Optional[str] = None, image_url: Optional[str] = None, ai_only: bool = False):
         self.text = text or ""
         self.image_url = image_url or ""
         self.user_id = user_id
+        self.ai_only = bool(ai_only)
+        self.model_info: Optional[Dict[str, str]] = None
         self.start_time = time.monotonic()
         self.parser_path_used: str = "failed"
         self.template_id_used: Optional[int] = None
@@ -55,6 +61,8 @@ class ParsingManager:
         # --- الخطوة 1: المسار السريع (Regex) ---
         # (ملاحظة: هذا المسار لا يزال يتطلب اتصال DB. إذا تم تعطيل DB، سيفشل هذا بهدوء)
         try:
+            if self.ai_only:
+                raise _SkipRegex()
             # ✅ REFACTORED: Regex parser no longer needs a session
             # We pass 'user_id' instead of 'session'
             regex_result = regex_parser.parse_with_regex(self.text, self.user_id) 
@@ -69,6 +77,8 @@ class ParsingManager:
             else:
                 self.parsed_data = None
                 
+        except _SkipRegex:
+            self.parsed_data = None
         except Exception as e:
             log.error("Regex parser failed unexpectedly (%s)", type(e).__name__)
             self.parsed_data = None
@@ -83,6 +93,9 @@ class ParsingManager:
                     self.parser_path_used = self.error_code
                     self.parsed_data = None
                 elif llm_result:
+                    _mi = llm_result.pop("__model_info__", None)
+                    if isinstance(_mi, dict):
+                        self.model_info = {str(k): str(v) for k, v in _mi.items()}
                     if all(k in llm_result for k in required_keys):
                         if not llm_result.get("targets"):
                              log.warning(f"LLM result for user {self.user_id} returned 0 targets. Failing.")
@@ -118,6 +131,7 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                "model_info": self.model_info,
             }
         else:
             return {

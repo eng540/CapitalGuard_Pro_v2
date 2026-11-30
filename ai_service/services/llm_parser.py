@@ -108,6 +108,7 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             if parsed:
                 router.record_success(route)
                 log.info("AI text route succeeded route=%s status=%s", route.route_name, status)
+                parsed["__model_info__"] = {"provider": route.provider, "model": route.model, "route": route.route_name}
                 return parsed
             if (raw_text or "").strip():
                 # Content-vs-provider rule: the provider answered with text but it is not a usable signal

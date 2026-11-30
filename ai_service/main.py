@@ -105,7 +105,7 @@ async def parse_trade_text(request: ParseRequest):
     """
     log.info("Received text parse request user_id=%s chars=%s", request.user_id, len(request.text))
     try:
-        manager = ParsingManager(user_id=request.user_id, text=request.text)
+        manager = ParsingManager(user_id=request.user_id, text=request.text, ai_only=request.ai_only)
         result_dict = await manager.analyze()
         
         if result_dict.get("status") == "success":
@@ -114,7 +114,8 @@ async def parse_trade_text(request: ParseRequest):
             return ParseResponse(
                 status="success",
                 data=ParsedDataResponse(**serialized_data),
-                parser_path_used=result_dict.get("parser_path_used")
+                parser_path_used=result_dict.get("parser_path_used"),
+                model_info=result_dict.get("model_info"),
             )
         else:
             if result_dict.get("error_code") in {"provider_rate_limited", "provider_unavailable"}:

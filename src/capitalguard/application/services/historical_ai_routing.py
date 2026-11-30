@@ -319,13 +319,16 @@ async def route_text_ai_first(
     return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", merged)
 
 
-def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0) -> Callable[[str], Awaitable[dict]]:
+def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False) -> Callable[[str], Awaitable[dict]]:
     import httpx
 
     async def call(text: str) -> dict:
         try:
             async with httpx.AsyncClient() as client:
-                response = await client.post(url, json={"text": text, "user_id": user_id}, timeout=timeout)
+                payload = {"text": text, "user_id": user_id}
+                if ai_only:
+                    payload["ai_only"] = True  # ai-service skips its regex parser (measurement of AI understanding)
+                response = await client.post(url, json=payload, timeout=timeout)
         except httpx.RequestError as exc:
             raise AiProviderError("transport") from None
         if response.status_code >= 400:

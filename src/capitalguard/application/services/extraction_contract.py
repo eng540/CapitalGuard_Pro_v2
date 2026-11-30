@@ -1,0 +1,174 @@
+"""Extraction data contract v1 (pure code, no AI, no network).
+
+An extraction (by the AI component or by the local parser) is described field by field:
+  value   what was extracted (string) or None
+  status  EXTRACTED  the value is found in the source text (a span is recorded)
+          INFERRED   the value is present but cannot be found in the source (derived, defaulted or invented)
+          MISSING    no value
+          CONFLICTING  two readings disagree on this field (decision.conflicts names it)
+  method  "ai" | "local_parser" | "none"
+  source  {"kind": "text", "span": [start, end]} when found, else None
+
+The status is decided by the system by comparing the value with the source text. The model's own claim is never
+trusted for it. The contract holds values and character offsets only: no provider text, no message text. The
+sha256 of the source links it to the staged message so every field is traceable to its place in the original.
+Images: the same shape with source kind "image" is reserved; the AI side of images is not wired here.
+"""
+from __future__ import annotations
+
+import re
+from decimal import Decimal, InvalidOperation
+from typing import Any, Optional
+
+CONTRACT_VERSION = "extraction-contract-v1"
+EXTRACTED, INFERRED, MISSING, CONFLICTING = "EXTRACTED", "INFERRED", "MISSING", "CONFLICTING"
+METHOD_AI, METHOD_LOCAL, METHOD_NONE = "ai", "local_parser", "none"
+STATUSES = frozenset({EXTRACTED, INFERRED, MISSING, CONFLICTING})
+
+_NUM = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)")
+_SIDE_WORDS = {
+    "LONG": ("long", "buy", "شراء", "لونج"),
+    "SHORT": ("short", "sell", "بيع", "شورت"),
+}
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+
+
+def _dec(value: Any) -> Optional[Decimal]:
+    try:
+        return Decimal(str(value).replace(",", "").strip())
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _find_number(text: str, value: Any, used: set) -> Optional[list]:
+    target = _dec(value)
+    if target is None:
+        return None
+    for m in _NUM.finditer(text):
+        if m.start() in used:
+            continue
+        if _dec(m.group(1)) == target:
+            used.add(m.start())
+            return [m.start(), m.end()]
+    return None
+
+
+def _find_asset(text: str, asset: Any) -> Optional[list]:
+    a = str(asset or "").upper()
+    if not a:
+        return None
+    upper = text.upper()
+    for needle in (a, a[:-4] if a.endswith("USDT") and len(a) > 4 else None):
+        if needle:
+            i = upper.find(needle)
+            if i >= 0:
+                return [i, i + len(needle)]
+    return None
+
+
+def _find_side(text: str, side: Any) -> Optional[list]:
+    lower = text.lower()
+    for word in _SIDE_WORDS.get(str(side or "").upper(), ()):
+        i = lower.find(word)
+        if i >= 0:
+            return [i, i + len(word)]
+    return None
+
+
+def _field(value: Any, span: Optional[list], method: str, conflicting: bool = False, derived: bool = False,
+           observed: bool = False) -> dict:
+    if value is None or str(value) == "":
+        return {"value": None, "status": CONFLICTING if conflicting else MISSING, "method": METHOD_NONE, "source": None}
+    status = CONFLICTING if conflicting else (EXTRACTED if ((span or observed) and not derived) else INFERRED)
+    source = {"kind": "text", "span": span} if span else ({"kind": "text", "span": None, "basis": "parser_observed"} if observed else None)
+    return {"value": str(value), "status": status, "method": method, "source": source}
+
+
+def build_contract(
+    raw_text: str,
+    data: Optional[dict],
+    *,
+    method: str,
+    conflicts: tuple = (),
+    allocation_provenance: Optional[list] = None,
+    model_info: Optional[dict] = None,
+    sha256: Optional[str] = None,
+) -> dict:
+    """Describe `data` (asset, side, entry, stop_loss, targets[, leverage]) against `raw_text`."""
+    text = (raw_text or "").translate(_AR_DIGITS)
+    data = data or {}
+    conf = set(conflicts or ())
+    used: set = set()
+    fields: dict[str, Any] = {
+        "asset": _field(data.get("asset"), _find_asset(text, data.get("asset")), method, "asset" in conf),
+        "side": _field(data.get("side"), _find_side(text, data.get("side")), method, "side" in conf),
+        "entry": _field(data.get("entry"), _find_number(text, data.get("entry"), used), method, "entry" in conf),
+        "stop_loss": _field(data.get("stop_loss"), _find_number(text, data.get("stop_loss"), used), method, "stop_loss" in conf),
+    }
+    targets = []
+    prov = allocation_provenance or []
+    for i, t in enumerate(data.get("targets") or []):
+        price = t.get("price") if isinstance(t, dict) else t
+        pct = t.get("close_percent") if isinstance(t, dict) else None
+        p = prov[i] if i < len(prov) else None
+        pct_extracted = p in ("SOURCE_MARKER", "SOURCE_BARE_TOKEN")
+        targets.append({
+            "price": _field(price, _find_number(text, price, used), method, "targets" in conf),
+            "close_percent": _field(pct, None, method, "close_percent" in conf or "close_percent_unbound" in conf,
+                                    derived=not pct_extracted, observed=pct_extracted),
+        })
+    fields["targets"] = targets
+    lev = data.get("leverage")
+    if lev:
+        m = re.search(r"\d+", str(lev))
+        fields["leverage"] = _field(lev, _find_number(text, m.group(0), set()) if m else None, method)
+    missing = [k for k in ("asset", "side", "entry", "stop_loss") if fields[k]["status"] == MISSING]
+    if not targets:
+        missing.append("targets")
+    return {
+        "version": CONTRACT_VERSION,
+        "source_sha256": sha256,
+        "method": method,
+        "model_info": model_info or None,
+        "fields": fields,
+        "missing": missing,
+        "inferred": _names(fields, INFERRED),
+        "conflicting": _names(fields, CONFLICTING),
+    }
+
+
+def _names(fields: dict, status: str) -> list:
+    out = []
+    for k, v in fields.items():
+        if k == "targets":
+            for i, t in enumerate(v, 1):
+                out.extend(f"targets[{i}].{n}" for n, f in t.items() if f["status"] == status)
+        elif v["status"] == status:
+            out.append(k)
+    return out
+
+
+def validate_contract(contract: Any) -> list:
+    """Return a list of problems (empty = well formed). Checked by the system on every contract it receives."""
+    problems: list = []
+    if not isinstance(contract, dict) or contract.get("version") != CONTRACT_VERSION:
+        return ["bad_version"]
+    fields = contract.get("fields")
+    if not isinstance(fields, dict):
+        return ["no_fields"]
+
+    def check(name: str, f: Any) -> None:
+        if not isinstance(f, dict) or f.get("status") not in STATUSES:
+            problems.append(f"{name}:bad_status")
+            return
+        if f["status"] == EXTRACTED and not (f.get("source") and (f["source"].get("span") or f["source"].get("basis"))):
+            problems.append(f"{name}:extracted_without_source")
+        if f["status"] == MISSING and f.get("value") is not None:
+            problems.append(f"{name}:missing_with_value")
+
+    for key in ("asset", "side", "entry", "stop_loss"):
+        check(key, fields.get(key))
+    for i, t in enumerate(fields.get("targets") or [], 1):
+        check(f"targets[{i}].price", t.get("price"))
+        check(f"targets[{i}].close_percent", t.get("close_percent"))
+    return problems

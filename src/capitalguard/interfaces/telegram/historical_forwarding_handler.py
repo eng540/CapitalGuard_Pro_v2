@@ -186,7 +186,7 @@ async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
     """SHADOW only: compute the AI-first reading and store it under metadata_json["ai_routing"]. Own session, never
     raises, never touches staging, routing or the reply."""
     try:
-        record = await run_shadow(local, raw_text, make_http_ai_call(ai_url, user_id))
+        record = await run_shadow(local, raw_text, make_http_ai_call(ai_url, user_id, ai_only=True))
         if record is None:
             return
         # The handler's transaction may not have committed the receipt yet: retry only while it is not visible.

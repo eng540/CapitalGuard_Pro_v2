@@ -24,6 +24,7 @@ from capitalguard.application.services.historical_ai_routing import (
     AiProviderError,
     route_text_ai_first,
 )
+from capitalguard.application.services.extraction_contract import METHOD_AI, METHOD_LOCAL, build_contract
 from capitalguard.application.services.historical_ai_routing_record import build_routing_record
 
 log = logging.getLogger(__name__)
@@ -100,13 +101,37 @@ async def run_shadow(
     cancellation)."""
     if ai_call is None:
         return None
+    model_info: dict[str, str] = {}
+
+    async def capturing(text: str) -> dict:
+        reply = await ai_call(text)
+        info = reply.get("model_info") if isinstance(reply, dict) else None
+        if isinstance(info, dict):
+            model_info.clear()
+            model_info.update({str(k): str(v) for k, v in info.items()})
+        return reply
+
     try:
         async with _semaphore():
             decision = await route_text_ai_first(
-                local, raw_text, with_retry(ai_call, retry_delays), deadline_seconds=deadline_seconds
+                local, raw_text, with_retry(capturing, retry_delays), deadline_seconds=deadline_seconds
             )
-        record = build_routing_record(decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {})
+        record = build_routing_record(
+            decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {}, model_info=model_info or None
+        )
         record["mode"] = SHADOW
+        try:
+            record["contract"] = build_contract(
+                raw_text,
+                decision.data,
+                method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
+                conflicts=decision.conflicts,
+                allocation_provenance=record.get("allocation_provenance"),
+                model_info=record.get("model_info"),
+                sha256=record.get("raw_text_sha256"),
+            )
+        except Exception as exc:  # the contract is additive; never lose the base record
+            log.warning("Extraction contract skipped: error_type=%s", type(exc).__name__)
         return record
     except asyncio.CancelledError:
         raise
