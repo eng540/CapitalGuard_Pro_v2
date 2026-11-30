@@ -14,7 +14,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
-from capitalguard.interfaces.telegram.historical_ai_retry import defer_empty_read, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
+from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -865,6 +865,7 @@ async def direct_historical_forward_handler(
         name=job_name,
         chat_id=message.chat_id,
         user_id=message.from_user.id if message.from_user else None,
+        job_kwargs=MISFIRE_KWARGS,
     )
 
 

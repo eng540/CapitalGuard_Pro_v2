@@ -30,6 +30,11 @@ TRANSIENT_CLASSES = frozenset({
 
 # The AI ANSWERED but read nothing. Not an outage: one retry, then a plain "no trade signal" verdict (nothing saved).
 EMPTY_READ = "AI_EMPTY_READ"
+
+# APScheduler drops a job that starts more than misfire_grace_time (default 1 s) late, silently. A blocked event loop
+# for 2 s then loses a finalize or retry job for good (observed: "Run time of job ... was missed by 0:00:01.7"; the card
+# never arrived). A late job must still run, once.
+MISFIRE_KWARGS = {"misfire_grace_time": 3600, "coalesce": True}
 EMPTY_READ_MAX_ATTEMPTS = 2
 
 
@@ -134,7 +139,7 @@ async def sweep_job_callback(context) -> None:
         return
     for job_id, chat_id, user_id in jobs:
         context.job_queue.run_once(retry_job_callback, when=0, data={"job_id": job_id}, chat_id=chat_id, user_id=user_id,
-                                   name=f"ai-retry-{job_id}")
+                                   name=f"ai-retry-{job_id}", job_kwargs=MISFIRE_KWARGS)
 
 
 def register_ai_retry_sweeper(application) -> None:
@@ -142,4 +147,4 @@ def register_ai_retry_sweeper(application) -> None:
     if jq is None:
         log.warning("No job queue: AI retry sweeper not scheduled.")
         return
-    jq.run_repeating(sweep_job_callback, interval=30, first=20, name="ai-retry-sweeper")
+    jq.run_repeating(sweep_job_callback, interval=30, first=20, name="ai-retry-sweeper", job_kwargs=MISFIRE_KWARGS)
