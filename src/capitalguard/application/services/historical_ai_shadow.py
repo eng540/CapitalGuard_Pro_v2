@@ -1,0 +1,107 @@
+"""SHADOW execution of AI-first routing for historical TEXT (observation only).
+
+The live decision (route_text) is never touched. In SHADOW mode a second reading (route_text_ai_first) is computed
+in the background and stored as values under receipt.metadata_json["ai_routing"] for review and measurement.
+
+Safety contract:
+- Mode comes from one env var, HISTORICAL_AI_ROUTING_MODE. Only the exact value SHADOW activates it. Anything else,
+  including unset, is OFF.
+- Nothing here can change staging, routing, the user's reply or any financial value. Failures are logged by exception
+  class name only (no provider text, no message text) and never raise out of `run_shadow` / `store_record`.
+- Free models only and no call cap by owner decision (2026-11-30 14:19). Provider limits are handled by bounded
+  retry with backoff here plus the ai-service route fallback; failures are recorded, never disable the system.
+  This module never selects a model or a paid service.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from typing import Any, Awaitable, Callable, Optional
+
+from capitalguard.application.services.historical_ai_routing import (
+    AI_FAILURE_ERROR_CODES,
+    AiProviderError,
+    route_text_ai_first,
+)
+from capitalguard.application.services.historical_ai_routing_record import build_routing_record
+
+log = logging.getLogger(__name__)
+
+MODE_ENV = "HISTORICAL_AI_ROUTING_MODE"
+SHADOW = "SHADOW"
+RECORD_KEY = "ai_routing"
+SHADOW_DEADLINE_SECONDS = 90.0  # background task: not on the trader's reply path
+RETRY_DELAYS = (2.0, 5.0)  # up to 3 attempts
+
+
+def shadow_enabled() -> bool:
+    return (os.getenv(MODE_ENV) or "").strip() == SHADOW
+
+
+def with_retry(
+    ai_call: Callable[[str], Awaitable[dict]],
+    delays: tuple[float, ...] = RETRY_DELAYS,
+) -> Callable[[str], Awaitable[dict]]:
+    """Retry transport/provider-limit failures with backoff. A usable reply (including no-signal) returns at once."""
+
+    async def call(text: str) -> dict:
+        attempt = 0
+        while True:
+            try:
+                reply = await ai_call(text)
+                retryable = isinstance(reply, dict) and reply.get("status") != "success" and reply.get("error_code") in AI_FAILURE_ERROR_CODES
+                if not retryable or attempt >= len(delays):
+                    return reply
+            except AiProviderError:
+                if attempt >= len(delays):
+                    raise
+            await asyncio.sleep(delays[attempt])
+            attempt += 1
+
+    return call
+
+
+async def run_shadow(
+    local: Any,
+    raw_text: str,
+    ai_call: Optional[Callable[[str], Awaitable[dict]]],
+    *,
+    retry_delays: tuple[float, ...] = RETRY_DELAYS,
+    deadline_seconds: float = SHADOW_DEADLINE_SECONDS,
+) -> Optional[dict[str, Any]]:
+    """Return the routing record, or None when the shadow reading could not be built. Never raises (except
+    cancellation)."""
+    if ai_call is None:
+        return None
+    try:
+        decision = await route_text_ai_first(
+            local, raw_text, with_retry(ai_call, retry_delays), deadline_seconds=deadline_seconds
+        )
+        record = build_routing_record(decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {})
+        record["mode"] = SHADOW
+        return record
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("Historical AI shadow failed: error_type=%s", type(exc).__name__)
+        return None
+
+
+def store_record(session: Any, receipt_id: Any, record: dict[str, Any], receipt_model: Any) -> bool:
+    """Write the record under metadata_json[RECORD_KEY] in the caller's session. Merge-only: other keys are kept and
+    an existing record is never overwritten. Returns True when written."""
+    try:
+        receipt = session.query(receipt_model).filter(receipt_model.id == receipt_id).with_for_update().one_or_none()
+        if receipt is None:
+            return False
+        metadata = dict(receipt.metadata_json or {})
+        if RECORD_KEY in metadata:
+            return False
+        metadata[RECORD_KEY] = record
+        receipt.metadata_json = metadata
+        session.flush()
+        return True
+    except Exception as exc:
+        log.warning("Historical AI shadow store failed: error_type=%s", type(exc).__name__)
+        return False
