@@ -382,7 +382,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     parsed = parser.parse(record.get("raw_text"))
                     parsed_status = parsed.parse_status
                     parsed_data = dict(parsed.data or {}) if parsed_status == "PARSED" else {}
-                semantic_projection = record_metadata.get("semantic_projection") or duplicate_resolution.get("previous_semantic_projection") or {}
+                semantic_projection = record_metadata.get("semantic_projection") or ({} if canonical_signal else duplicate_resolution.get("previous_semantic_projection")) or {}
                 projection_canonical = semantic_projection.get("canonical") or {}
                 semantic_status = str(semantic_projection.get("status") or "").upper()
                 materialized_data = {
@@ -396,13 +396,13 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 }
                 if semantic_status == "SUCCESS":
                     parsed_data = {**materialized_data, **parsed_data}
-                elif projection_canonical and not any(
+                elif projection_canonical and (not parsed_data or (validation_status == "DUPLICATE" and not any(
                     parsed_data.get(field) not in (None, "", [])
                     for field in ("asset", "side", "entry", "stop_loss", "targets")
-                ):  # a duplicate carries a "_duplicate_resolution" key, so emptiness is judged on the signal fields only
+                ))):  # a duplicate carries a "_duplicate_resolution" key, so emptiness is judged on the signal fields only
                     parsed_data = {**materialized_data, "semantic_status": semantic_status}
                 parsed_data = _card_data_with_reading(
-                    parsed_data, materialized_data, record_metadata.get("decision_reading") or duplicate_resolution.get("previous_decision_reading") or {}, semantic_status
+                    parsed_data, materialized_data, record_metadata.get("decision_reading") or ({} if canonical_signal else duplicate_resolution.get("previous_decision_reading")) or {}, semantic_status
                 )
                 parsed_data = _mark_market_assumption(parsed_data, semantic_projection)
                 displayable = bool(parsed_data) and any(

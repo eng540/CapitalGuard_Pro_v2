@@ -258,6 +258,7 @@ class HistoricalForwardingService:
         *,
         source_chat_id: int,
         source_message_id: int,
+        requesting_user_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Resolve duplicate identity strictly by Telegram source chat + message ID.
 
@@ -331,6 +332,17 @@ class HistoricalForwardingService:
                     "public_ref": signal.public_ref,
                 }
 
+        # The stored reading is a fallback for a first card that never became a signal, and only the same user's own
+        # earlier receipt is used (its market assumption and policy fields belong to that user's request).
+        own_receipt = None
+        if canonical_signal_payload is None and requesting_user_id is not None:
+            own_receipt = session.execute(
+                select(HistoricalForwardReceipt)
+                .join(HistoricalMessageRevision, HistoricalMessageRevision.receipt_id == HistoricalForwardReceipt.id)
+                .where(HistoricalMessageRevision.message_id == canonical.id, HistoricalForwardReceipt.forwarding_user_id == requesting_user_id)
+                .order_by(HistoricalForwardReceipt.id.desc())
+            ).scalars().first()
+
         return {
             "canonical_message_id": canonical.id,
             "previous_receipt_id": previous_receipt.id if previous_receipt else None,
@@ -339,8 +351,8 @@ class HistoricalForwardingService:
             "canonical_signal": canonical_signal_payload,
             # When the first extraction needed completion or had conflicting values, no signal exists yet:
             # the stored reading from the first receipt is the only record of the values, so the duplicate card shows it.
-            "previous_semantic_projection": dict((previous_receipt.metadata_json or {}).get("semantic_projection") or {}) if previous_receipt is not None else {},
-            "previous_decision_reading": dict((previous_receipt.metadata_json or {}).get("decision_reading") or {}) if previous_receipt is not None else {},
+            "previous_semantic_projection": dict((own_receipt.metadata_json or {}).get("semantic_projection") or {}) if own_receipt is not None else {},
+            "previous_decision_reading": dict((own_receipt.metadata_json or {}).get("decision_reading") or {}) if own_receipt is not None else {},
             "status": "ALREADY_REGISTERED",
         }
 
@@ -462,6 +474,7 @@ class HistoricalForwardingService:
                 session,
                 source_chat_id=source_chat_id,
                 source_message_id=int(message.source_message_id),
+                requesting_user_id=message.forwarding_user_id,
             )
             if duplicate_resolution is not None:
                 validation_status = "DUPLICATE"
@@ -743,6 +756,7 @@ class HistoricalForwardingService:
                     refreshed = self._duplicate_resolution(
                         session, source_chat_id=int(receipt.source_chat_id),
                         source_message_id=int(receipt.source_message_id),
+                        requesting_user_id=receipt.forwarding_user_id,
                     )
                     if refreshed is not None:
                         resolution = refreshed
