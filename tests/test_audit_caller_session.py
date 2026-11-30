@@ -140,3 +140,15 @@ async def test_trade_events_only_for_the_trade_owner(registry):
         svc.get_user_trade_events_for_user(t.id, "7932", session=s)
     assert str(ei.value) == f"UserTrade #{t.id} not found."
     assert uow.SessionScoped() is s
+
+
+@pytest.mark.parametrize("method", ["get_recommendation_events_for_user", "get_user_trade_events_for_user"])
+async def test_unknown_user_is_refused_before_any_lookup_for_both_reads(registry, method):
+    """User-not-found guard: an unknown telegram id gets exactly the service message, with the caller session left intact."""
+    s = registry()
+    rec = _make_rec(s, 7941)
+    svc = AuditService(RecommendationRepository(), UserRepository)
+    with pytest.raises(ValueError) as ei:
+        getattr(svc, method)(rec.id, "999000111", session=s)
+    assert str(ei.value) == "User not found."
+    assert uow.SessionScoped() is s
