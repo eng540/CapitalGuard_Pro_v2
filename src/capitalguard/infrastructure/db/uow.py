@@ -5,6 +5,7 @@
 # 🎯 IMPACT: مطلوب بواسطة جميع المعالجات (Handlers) التي تبدأ بـ `@uow_transaction`.
 
 import asyncio
+import contextvars
 import logging
 import threading
 from contextlib import contextmanager
@@ -27,6 +28,10 @@ log = logging.getLogger(__name__)
 # interfaces.telegram.handler_flow.SAFE_FAILURE_TEXT (a test pins the equality); the infrastructure layer
 # must not import from the interface layer.
 SAFE_FAILURE_TEXT = "⚠️ تعذّر إكمال العملية بسبب خطأ غير متوقع. حاول مرة أخرى لاحقًا."
+
+
+# True while a queued message is re-run in the background: a failure there is rescheduled, never announced.
+SUPPRESS_FAILURE_REPLY: contextvars.ContextVar = contextvars.ContextVar("suppress_failure_reply", default=False)
 
 
 def _mark_user_notified(exc: BaseException) -> None:
@@ -170,8 +175,9 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
             
             # Try to inform the user of the error
             try:
-                await update.effective_message.reply_text(SAFE_FAILURE_TEXT)
-                _mark_user_notified(e)
+                if not SUPPRESS_FAILURE_REPLY.get():
+                    await update.effective_message.reply_text(SAFE_FAILURE_TEXT)
+                    _mark_user_notified(e)
             except Exception as notify_e:
                 log.error("Failed to notify user of handler error: error_type=%s", type(notify_e).__name__)
                 

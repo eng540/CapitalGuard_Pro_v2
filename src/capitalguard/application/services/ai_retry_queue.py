@@ -13,7 +13,8 @@ from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
 
 QUEUED, RUNNING, DONE, EXHAUSTED = "QUEUED", "RUNNING", "DONE", "EXHAUSTED"
 BACKOFF_SECONDS = (60, 120, 300, 600, 1200, 1800)  # then 1800 every time
-MAX_ATTEMPTS = 100  # about 2 days of half-hourly tries
+MAX_ATTEMPTS = 100  # about 2 days of half-hourly tries; then EXHAUSTED, retried once a day and kept
+EXHAUSTED_RETRY_SECONDS = 86400
 STALE_RUNNING_SECONDS = 600
 
 
@@ -60,14 +61,14 @@ def recover_stale(session, now: Optional[datetime] = None) -> int:
 def claim_due(session, now: Optional[datetime] = None, limit: int = 5) -> List[AiRetryJob]:
     t = _now(now)
     ids = session.execute(
-        select(AiRetryJob.id).where(AiRetryJob.status == QUEUED, AiRetryJob.next_attempt_at <= t)
+        select(AiRetryJob.id, AiRetryJob.status).where(AiRetryJob.status.in_((QUEUED, EXHAUSTED)), AiRetryJob.next_attempt_at <= t)
         .order_by(AiRetryJob.next_attempt_at).limit(limit)
-    ).scalars().all()
+    ).all()
     claimed: List[AiRetryJob] = []
-    for job_id in ids:
+    for job_id, prior in ids:
         res = session.execute(
             update(AiRetryJob)
-            .where(AiRetryJob.id == job_id, AiRetryJob.status == QUEUED)
+            .where(AiRetryJob.id == job_id, AiRetryJob.status == prior)
             .values(status=RUNNING, claimed_at=t, attempts=AiRetryJob.attempts + 1)
         )
         if res.rowcount == 1:
@@ -77,17 +78,24 @@ def claim_due(session, now: Optional[datetime] = None, limit: int = 5) -> List[A
 
 
 def mark_done(session, job_id: int, now: Optional[datetime] = None) -> None:
-    session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=DONE, done_at=_now(now), last_error_code=None))
+    session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=DONE, done_at=_now(now), last_error_code=None, update_json=None))
 
 
 def reschedule(session, job_id: int, error_code: str, now: Optional[datetime] = None) -> str:
     """Back to QUEUED with backoff, or EXHAUSTED (kept) once MAX_ATTEMPTS is reached. Returns the new status."""
     t = _now(now)
     job = session.get(AiRetryJob, job_id)
+    if job is None:
+        return DONE
     code = (error_code or "")[:64]
     if job.attempts >= MAX_ATTEMPTS:
-        session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=EXHAUSTED, last_error_code=code))
+        session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=EXHAUSTED, last_error_code=code, next_attempt_at=t + timedelta(seconds=EXHAUSTED_RETRY_SECONDS)))
         return EXHAUSTED
     session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(
         status=QUEUED, last_error_code=code, next_attempt_at=t + timedelta(seconds=backoff_seconds(job.attempts))))
     return QUEUED
+
+
+def list_exhausted(session) -> List[AiRetryJob]:
+    """Rows that ran out of fast retries (still retried daily): for an operator to look at."""
+    return list(session.execute(select(AiRetryJob).where(AiRetryJob.status == EXHAUSTED).order_by(AiRetryJob.created_at)).scalars())

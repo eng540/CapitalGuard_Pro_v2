@@ -14,7 +14,7 @@ class AiRetryJob(Base):
     telegram_user_id = Column(BigInteger, nullable=False)
     chat_id = Column(BigInteger, nullable=False)
     kind = Column(String(16), nullable=False, default="FORWARD")
-    update_json = Column(JSON_TYPE, nullable=False)  # the raw Telegram update, rebuilt when the job runs
+    update_json = Column(JSON_TYPE, nullable=True)  # the raw Telegram update; cleared once the job is DONE
     status = Column(String(16), nullable=False, default="QUEUED", server_default="QUEUED")  # QUEUED RUNNING DONE EXHAUSTED
     attempts = Column(Integer, nullable=False, default=0, server_default="0")
     next_attempt_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())

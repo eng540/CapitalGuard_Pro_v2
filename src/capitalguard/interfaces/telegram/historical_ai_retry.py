@@ -13,21 +13,37 @@ from telegram import Update
 
 from capitalguard.application.services import ai_retry_queue as q
 from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
-from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.infrastructure.db.uow import SUPPRESS_FAILURE_REPLY, session_scope
 
 log = logging.getLogger(__name__)
 
 PROCESSING_NOTE = "⏳ جارٍ معالجة الرسالة. سأرد هنا تلقائيًا عند الانتهاء، لا حاجة لإعادة الإرسال."
-EXHAUSTED_NOTE = "⏳ ما زالت معالجة هذه الرسالة متأخرة. هي محفوظة في قائمة الانتظار وستتم المحاولة مرة أخرى، لا حاجة لإعادة الإرسال."
+EXHAUSTED_NOTE = "⏳ لم تتم معالجة هذه الرسالة بعد، فخدمة التحليل ما زالت غير متاحة. هي محفوظة وسأعيد المحاولة مرة كل يوم وأرد هنا عند الانتهاء."
+
+# Only provider-side, passing trouble is retried. Anything else (not configured, file gone, bad data) keeps the honest reply.
+TRANSIENT_CLASSES = frozenset({
+    "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED", "AI_DEADLINE", "AiProviderError",
+    "AI_AI_UNREACHABLE", "AI_AI_HTTP_ERROR", "AI_LLM_UNEXPECTED", "AI_AI_UNEXPECTED",
+})
 
 # Set only while the sweeper re-runs a stored message: the handler then reports "still failing" through this dict
 # instead of enqueuing again or replying.
 RETRY_STATE: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("ai_retry_state", default=None)
 
 
-async def defer_provider_failure(update: Update, db_session, fallback) -> bool:
+def mark_retry_done(db_session) -> None:
+    """During a background retry: mark the job DONE in the caller's transaction (commits with the staging or reply)."""
+    state = RETRY_STATE.get()
+    if state is not None and state.get("job_id") is not None:
+        q.mark_done(db_session, state["job_id"])
+        state["marked"] = True
+
+
+async def defer_provider_failure(update: Update, db_session, failure_class) -> bool:
     """Called by the forward handler when every AI route failed. True = handled here (queued, or marked for the sweeper);
     False = caller must use its normal failure reply (queueing itself failed, so be honest)."""
+    if failure_class not in TRANSIENT_CLASSES:
+        return False
     state = RETRY_STATE.get()
     if state is not None:
         state["defer"] = True
@@ -57,11 +73,15 @@ async def retry_job_callback(context) -> None:
     job_id = context.job.data["job_id"]
     with session_scope() as s:
         job = s.get(AiRetryJob, job_id)
+        if job is None or job.status != q.RUNNING or not job.update_json:
+            return  # gone, already finished, or not claimed: nothing to run
         payload = dict(job.update_json)
         attempts = job.attempts
-    state = {"defer": False}
+    state = {"defer": False, "job_id": job_id, "marked": False}
     token = RETRY_STATE.set(state)
+    suppress = SUPPRESS_FAILURE_REPLY.set(True)
     error_code: Optional[str] = None
+    update = None
     try:
         update = Update.de_json(payload, context.bot)
         await direct_historical_forward_handler(update, context)
@@ -69,13 +89,16 @@ async def retry_job_callback(context) -> None:
         error_code = type(exc).__name__
         log.error("AI retry job %s failed: error_type=%s", job_id, error_code)
     finally:
+        SUPPRESS_FAILURE_REPLY.reset(suppress)
         RETRY_STATE.reset(token)
     with session_scope() as s:
         if error_code is None and not state["defer"]:
-            q.mark_done(s, job_id)
+            q.mark_done(s, job_id)  # idempotent: normally already marked inside the handler's own transaction
             return
+        if state["marked"]:
+            return  # the handler committed its result before failing afterwards: never re-run it
         new_status = q.reschedule(s, job_id, error_code or "PROVIDER_FAILURE")
-    if new_status == q.EXHAUSTED:
+    if new_status == q.EXHAUSTED and attempts == q.MAX_ATTEMPTS and update is not None and update.message is not None:
         try:
             await update.message.reply_text(EXHAUSTED_NOTE)
         except Exception as exc:

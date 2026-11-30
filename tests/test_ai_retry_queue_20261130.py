@@ -10,6 +10,7 @@ from capitalguard.application.services import ai_retry_queue as q
 from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
 from capitalguard.interfaces.telegram import historical_ai_retry as hr
 
+BUSY_CLS = "AI_PROVIDER_UNAVAILABLE"
 T0 = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 
 
@@ -84,7 +85,7 @@ def _update(uid=7, msg=None):
 
 def test_first_failure_queues_and_sends_exactly_one_processing_note(db_session):
     u = _update()
-    assert asyncio.run(hr.defer_provider_failure(u, db_session, None)) is True
+    assert asyncio.run(hr.defer_provider_failure(u, db_session, BUSY_CLS)) is True
     assert u.message.sent == [hr.PROCESSING_NOTE]
     assert q.get_by_update_id(db_session, 7).status == q.QUEUED
     assert "غير متاحة" not in hr.PROCESSING_NOTE and "أعد" not in hr.PROCESSING_NOTE.replace("إعادة الإرسال", "")
@@ -92,15 +93,15 @@ def test_first_failure_queues_and_sends_exactly_one_processing_note(db_session):
 
 def test_redelivered_update_is_queued_once_and_answered_once(db_session):
     u1, u2 = _update(), _update()
-    asyncio.run(hr.defer_provider_failure(u1, db_session, None))
-    asyncio.run(hr.defer_provider_failure(u2, db_session, None))
+    asyncio.run(hr.defer_provider_failure(u1, db_session, BUSY_CLS))
+    asyncio.run(hr.defer_provider_failure(u2, db_session, BUSY_CLS))
     assert u1.message.sent == [hr.PROCESSING_NOTE] and u2.message.sent == []
     assert db_session.query(AiRetryJob).filter_by(update_id=7).count() == 1
 
 
 def test_queue_failure_falls_back_to_the_honest_reply_not_silence():
     u = _update()
-    assert asyncio.run(hr.defer_provider_failure(u, object(), None)) is False  # no usable session
+    assert asyncio.run(hr.defer_provider_failure(u, object(), BUSY_CLS)) is False  # no usable session
     assert u.message.sent == []
 
 
@@ -109,7 +110,7 @@ def test_during_a_retry_the_handler_marks_defer_without_enqueue_or_reply(db_sess
     state = {"defer": False}
     tok = hr.RETRY_STATE.set(state)
     try:
-        assert asyncio.run(hr.defer_provider_failure(u, db_session, None)) is True
+        assert asyncio.run(hr.defer_provider_failure(u, db_session, BUSY_CLS)) is True
     finally:
         hr.RETRY_STATE.reset(tok)
     assert state["defer"] is True and u.message.sent == [] and q.get_by_update_id(db_session, 7) is None
@@ -198,3 +199,120 @@ def test_webhook_redelivery_of_the_same_update_id_is_dropped_and_ring_is_bounded
         m._already_seen(10_000 + i)
     assert len(m._SEEN_UPDATES) <= m._SEEN_MAX + 1
     m._SEEN_UPDATES.clear()
+
+
+def test_permanent_failure_classes_are_not_queued_they_keep_the_honest_reply(db_session):
+    for cls in ("AI_IMAGE_SERVICE_NOT_CONFIGURED", "AI_TELEGRAM_FILE_UNAVAILABLE", "AI_VALIDATION_ERROR", "AI_NOT_CONFIGURED", "BAD_REPLY", None):
+        u = _update(uid=900)
+        assert asyncio.run(hr.defer_provider_failure(u, db_session, cls)) is False
+        assert u.message.sent == [] and q.get_by_update_id(db_session, 900) is None
+
+
+def test_done_job_drops_the_stored_update_text(db_session):
+    job = _enq(db_session)
+    q.mark_done(db_session, job.id)
+    db_session.expire_all()
+    assert db_session.get(AiRetryJob, job.id).update_json is None
+
+
+def test_missing_or_finished_job_returns_quietly_and_never_runs_the_handler(monkeypatch, db_session):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def scope():
+        yield db_session
+
+    monkeypatch.setattr(hr, "session_scope", scope)
+    ran = []
+
+    async def handler(update, context):
+        ran.append(1)
+
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+    monkeypatch.setattr(h, "direct_historical_forward_handler", handler)
+    asyncio.run(hr.retry_job_callback(SimpleNamespace(job=SimpleNamespace(data={"job_id": 99999}), bot=None)))  # no such row
+    job = _enq(db_session, uid=31)
+    q.mark_done(db_session, job.id)
+    asyncio.run(hr.retry_job_callback(SimpleNamespace(job=SimpleNamespace(data={"job_id": job.id}), bot=None)))  # DONE
+    queued = _enq(db_session, uid=32)  # QUEUED, not claimed
+    asyncio.run(hr.retry_job_callback(SimpleNamespace(job=SimpleNamespace(data={"job_id": queued.id}), bot=None)))
+    assert ran == []
+
+
+def test_running_the_retry_twice_does_not_run_the_handler_twice(monkeypatch, db_session):
+    calls = []
+
+    async def handler(update, context):
+        calls.append(1)
+        hr.mark_retry_done(db_session)  # what the real handler does in the staging transaction
+
+    j, _ = _run_job(monkeypatch, db_session, handler)
+    assert j.status == q.DONE and calls == [1]
+    from contextlib import contextmanager
+
+    @contextmanager
+    def scope():
+        yield db_session
+
+    monkeypatch.setattr(hr, "session_scope", scope)
+    asyncio.run(hr.retry_job_callback(SimpleNamespace(job=SimpleNamespace(data={"job_id": j.id}), bot=None)))
+    assert calls == [1]
+
+
+def test_handler_failing_after_its_result_was_committed_is_not_rerun(monkeypatch, db_session):
+    async def handler(update, context):
+        hr.mark_retry_done(db_session)
+        raise RuntimeError("after staging")
+
+    j, msg = _run_job(monkeypatch, db_session, handler)
+    assert j.status == q.DONE and msg.sent == []
+
+
+def test_exhausted_rows_are_retried_daily_and_listed(db_session):
+    job = _enq(db_session)
+    (c,) = q.claim_due(db_session, now=T0 + timedelta(seconds=61))
+    db_session.query(AiRetryJob).filter_by(id=job.id).update({"attempts": q.MAX_ATTEMPTS})
+    assert q.reschedule(db_session, job.id, "X", now=T0) == q.EXHAUSTED
+    assert [j.id for j in q.list_exhausted(db_session)] == [job.id]
+    assert q.claim_due(db_session, now=T0 + timedelta(hours=23)) == []
+    (again,) = q.claim_due(db_session, now=T0 + timedelta(hours=25))
+    assert again.id == job.id and again.status == q.RUNNING
+
+
+def test_the_exhausted_note_is_honest_and_sent_once():
+    assert "لم تتم معالجة" in hr.EXHAUSTED_NOTE and "كل يوم" in hr.EXHAUSTED_NOTE
+
+
+def test_a_handler_error_during_retry_is_not_announced_by_the_unit_of_work(monkeypatch):
+    """The real uow_transaction wrapper: SAFE_FAILURE_TEXT must stay silent while a queued message is retried."""
+    from capitalguard.infrastructure.db import uow
+
+    replies = []
+
+    class Sess:
+        def commit(self): pass
+        def rollback(self): pass
+        def close(self): pass
+
+    monkeypatch.setattr(uow, "SessionScoped", SimpleNamespace(__call__=None, remove=lambda: None), raising=False)
+    monkeypatch.setattr(uow, "SessionScoped", type("S", (), {"__new__": lambda cls: Sess(), "remove": staticmethod(lambda: None)}))
+    monkeypatch.setattr(uow, "UserRepository", lambda s: SimpleNamespace(find_by_telegram_id=lambda i: SimpleNamespace(id=1)))
+
+    class M:
+        async def reply_text(self, t): replies.append(t)
+
+    upd = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=M())
+
+    @uow.uow_transaction
+    async def boom(update, context, db_session=None, db_user=None):
+        raise ValueError("x")
+
+    for suppressed, expect in ((True, []), (False, [uow.SAFE_FAILURE_TEXT])):
+        replies.clear()
+        tok = uow.SUPPRESS_FAILURE_REPLY.set(suppressed)
+        try:
+            with pytest.raises(ValueError):
+                asyncio.run(boom(upd, None))
+        finally:
+            uow.SUPPRESS_FAILURE_REPLY.reset(tok)
+        assert replies == expect
