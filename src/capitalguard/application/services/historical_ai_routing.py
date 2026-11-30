@@ -344,6 +344,9 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
     return call
 
 
+IMAGE_BUSY_CLASSES = frozenset({"AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED"})
+
+
 @dataclass(frozen=True)
 class ImageDecision:
     outcome: str  # AI_PARSED (usable data returned), NON_SIGNAL, PROVIDER_FAILURE
@@ -355,9 +358,22 @@ class ImageDecision:
 async def route_image(
     image_call: Callable[[], Awaitable[dict]],
     deadline_seconds: float = 60.0,
+    retry_delay: float = 4.0,
 ) -> ImageDecision:
     """Classify one image parse BEFORE anything is staged. `image_call()` returns the service JSON (it never raises
     for service failures; failures carry an error_code). Whole-call deadline; cancellation propagates."""
+    first = await _route_image_once(image_call, deadline_seconds)
+    if first.outcome == PROVIDER_FAILURE and first.failure_class in IMAGE_BUSY_CLASSES:
+        # The free provider is intermittently busy (503/429): one more try after a short pause, inside the same
+        # overall deadline. Any other failure, and any non-failure, is returned as is.
+        started_remaining = deadline_seconds - retry_delay
+        if started_remaining > 5:
+            await asyncio.sleep(retry_delay)
+            return await _route_image_once(image_call, started_remaining)
+    return first
+
+
+async def _route_image_once(image_call: Callable[[], Awaitable[dict]], deadline_seconds: float) -> ImageDecision:
     try:
         reply = await asyncio.wait_for(image_call(), timeout=deadline_seconds)
     except AiProviderError as exc:
