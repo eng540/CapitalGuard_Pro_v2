@@ -152,16 +152,18 @@ def test_flag_without_ai_service_url_is_a_visible_state_never_a_parser_fallback(
 
 
 def test_media_caption_not_signal_refuses_before_reader(monkeypatch):
-    e = Env(monkeypatch, TEXT, {"message_kind": "NOT_SIGNAL"}, media={"file_id": "abc"})
+    calls = []
+    e = Env(monkeypatch, TEXT, lambda t, fb: calls.append(t) or {"message_kind": "NOT_SIGNAL"}, media={"file_id": "abc"})
     e.run()
-    assert e.staged == [] and any("غير جاهزة" in r for r in e.replies)
+    assert calls == [] and e.staged == [] and any("غير جاهزة" in r for r in e.replies)
 
 
 def test_media_caption_provider_failure_refuses_before_reader(monkeypatch):
     from capitalguard.application.services.single_truth_extraction import AiProviderError
-    e = Env(monkeypatch, TEXT, AiProviderError("provider_unavailable"), media={"file_id": "abc"})
+    calls = []
+    e = Env(monkeypatch, TEXT, lambda t, fb: calls.append(t) or AiProviderError("provider_unavailable"), media={"file_id": "abc"})
     e.run()
-    assert e.staged == [] and any("غير جاهزة" in r for r in e.replies)
+    assert calls == [] and e.staged == [] and any("غير جاهزة" in r for r in e.replies)
 
 
 def test_suspect_empty_not_signal_shows_review_notice_without_staging(monkeypatch):
