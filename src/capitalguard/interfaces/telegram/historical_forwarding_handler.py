@@ -14,7 +14,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
-from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
+from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
@@ -632,9 +632,14 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop(AUTO_PROGRESS_MESSAGE_KEY, None)
 
 
-async def _reject_unstaged(message, outcome: str) -> None:
+async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_signal: bool = False) -> None:
     if outcome == PROVIDER_FAILURE:
-        await message.reply_text("⚠️ تعذّر تحليل الرسالة الآن (خدمة التحليل غير متاحة). لم يُحفظ شيء. حاول لاحقًا.")
+        if failure_class in ("AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED"):
+            reason = "خدمة الذكاء الاصطناعي مشغولة مؤقتًا"
+        else:
+            reason = "خدمة التحليل غير متاحة"
+        extra = " نص الرسالة لا يحتوي توصية، لكن لم أتمكن من قراءة الصورة." if text_not_signal else ""
+        await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.")
     else:
         await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.")
 
@@ -704,7 +709,12 @@ async def direct_historical_forward_handler(
         image_decision = await route_image(lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)))
         log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
         if not image_decision.stage:
-            await _reject_unstaged(message, image_decision.outcome)
+            await _reject_unstaged(
+                message,
+                image_decision.outcome,
+                image_decision.failure_class,
+                text_not_signal=bool(decision is not None and decision.outcome == NON_SIGNAL),
+            )
             return
         image_result = image_decision.image_result
     service = FrictionlessIngestionService()

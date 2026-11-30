@@ -195,3 +195,24 @@ def test_real_materialize_calls_the_image_service_once_when_no_result_is_supplie
     receipt, session, seen = _real_materialize_env(monkeypatch, calls)
     asyncio.run(h._materialize_historical_content(session, SimpleNamespace(id=3), receipt))
     assert calls == ["F1"] and seen["image_result"]["data"]["asset"] == "X"
+
+
+def test_busy_provider_photo_reply_names_the_cause_and_notes_a_non_signal_caption(monkeypatch):
+    import functools
+
+    monkeypatch.setattr(h, "route_image", functools.partial(r.route_image, retry_delay=0))
+
+    async def no_signal(text):
+        return {"status": "error", "error": "no signal"}
+
+    busy = {"status": "error", "error_code": "provider_unavailable"}
+    with_caption = Env(monkeypatch, NOISE, ai=no_signal, media=PHOTO, image=busy)
+    with_caption.run()
+    no_caption = Env(monkeypatch, "", media=PHOTO, image=busy)
+    no_caption.run()
+    for e in (with_caption, no_caption):
+        assert e.staged == [] and e.discovered == [] and len(e.replies) == 1
+        assert "مشغولة" in e.replies[0] and "غير متاحة" not in e.replies[0]
+        assert e.img.calls == 2  # one automatic retry
+    assert "نص الرسالة لا يحتوي توصية" in with_caption.replies[0]
+    assert "نص الرسالة لا يحتوي توصية" not in no_caption.replies[0]
