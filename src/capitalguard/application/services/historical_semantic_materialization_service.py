@@ -282,22 +282,30 @@ class HistoricalSemanticMaterializationService:
         return format(high, "f")
 
     @staticmethod
+    def _market_statements(raw_text: str | None, image_payload: dict[str, Any] | None) -> tuple[str | None, str | None]:
+        """(market printed in the image, market named in the caption). Only SPOT or FUTURES count; any other image
+        value (a guess, an exchange name) is not a market statement."""
+        image_market = str((image_payload or {}).get("market") or "").strip().upper()
+        image = "SPOT" if image_market == "SPOT" else (
+            "FUTURES" if image_market in ("FUTURES", "FUTURE", "PERP", "PERPETUAL", "USDM", "USD-M") else None)
+        text = (raw_text or "").upper()
+        caption = "FUTURES" if ("FUTURES" in text or "PERP" in text) else ("SPOT" if "SPOT" in text else None)
+        return image, caption
+
+    @classmethod
     def _market_value(
+        cls,
         raw_text: str | None,
         image_payload: dict[str, Any] | None,
         default_market: str | None = None,
     ) -> str | None:
-        image_market = str((image_payload or {}).get("market") or "").strip().upper()
-        if image_market in ("SPOT",):
-            return "SPOT"
-        if image_market in ("FUTURES", "FUTURE", "PERP", "PERPETUAL", "USDM", "USD-M"):
-            return "FUTURES"
-        # any other image value (a guess, an exchange name) is not a market statement: fall through to the caption words
-        text = (raw_text or "").upper()
-        if "FUTURES" in text or "PERP" in text:
-            return "FUTURES"
-        if "SPOT" in text:
-            return "SPOT"
+        """The market the message itself states. Image and caption that both state a market and differ give NO market
+        (the projection marks the conflict); the default is never used to settle a disagreement."""
+        image, caption = cls._market_statements(raw_text, image_payload)
+        if image and caption and image != caption:
+            return None
+        if image or caption:
+            return image or caption
         return str(default_market).strip().upper() if default_market else None
 
     def _build_projection(
@@ -390,6 +398,10 @@ class HistoricalSemanticMaterializationService:
                 continue
             if not grouped.get(field):
                 missing.append(self._FIELD_MAP.get(field, field.lower()))
+        image_market, caption_market = self._market_statements(raw_text, image_payload)
+        market_conflict = bool(image_market and caption_market and image_market != caption_market)
+        if market_conflict:
+            conflicts.append("market")
         if conflicts:
             status = "CONFLICT"
         elif missing:
@@ -404,16 +416,19 @@ class HistoricalSemanticMaterializationService:
         entry_high = self._entry_range_high((image_payload or {}).get("entry_high"), canonical.get("entry"), canonical.get("direction", canonical.get("side")), canonical.get("stop_loss"))
         if entry_high is not None:
             canonical["entry_high"] = entry_high  # display only: the stored entry stays the first value
-        explicit_market = self._market_value(raw_text, image_payload)
-        canonical["market"] = explicit_market or (
+        explicit_market = None if market_conflict else (image_market or caption_market)
+        canonical["market"] = None if market_conflict else (explicit_market or (
             str(default_market).strip().upper() if default_market else None
-        )
+        ))
         market_resolution = {
             "value": canonical["market"],
-            "source": "EXPLICIT" if explicit_market else ("POLICY_DEFAULT" if canonical["market"] else None),
+            "source": "CONFLICT" if market_conflict else (
+                "EXPLICIT" if explicit_market else ("POLICY_DEFAULT" if canonical["market"] else None)),
         }
+        if explicit_market:
+            market_resolution["stated_in"] = "IMAGE" if image_market else "CAPTION"
         unspecified: list[str] = []
-        if canonical["market"] is None:
+        if canonical["market"] is None and not market_conflict:
             from capitalguard.config import settings
             if getattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", False):
                 # Switch ON: a message that states no market is still a complete signal. The card says "unspecified"

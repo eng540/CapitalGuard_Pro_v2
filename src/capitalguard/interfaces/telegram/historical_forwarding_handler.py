@@ -697,6 +697,8 @@ def _mark_market_assumption(parsed_data: dict, semantic_projection: dict) -> dic
     source = str(resolution.get("source") or "").upper()
     market = parsed_data.get("market")
     if market and source == "EXPLICIT":
+        if str(resolution.get("stated_in") or "").upper() == "IMAGE" and parsed_data.get("market_source") != "IMAGE":
+            return {**parsed_data, "market_source": "IMAGE"}  # the card says the market was read from the image
         return parsed_data
     if market and source != "POLICY_DEFAULT" and parsed_data.get("market_source") != "ASSUMED":
         return parsed_data  # stated by the reading itself (the image or text carried it)

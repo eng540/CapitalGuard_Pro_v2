@@ -369,7 +369,9 @@ class HistoricalForwardingService:
             first = dict(((own_receipt_for_range.metadata_json or {}).get("semantic_projection") or {}).get("canonical") or {})
             high = first.get("entry_high")
             try:
-                if high not in (None, "") and Decimal(str(first.get("entry"))) == Decimal(str(canonical_signal_payload.get("entry"))):
+                if (high not in (None, "")
+                        and Decimal(str(first.get("entry"))) == Decimal(str(canonical_signal_payload.get("entry")))
+                        and Decimal(str(first.get("stop_loss"))) == Decimal(str(canonical_signal_payload.get("stop_loss")))):
                     canonical_signal_payload["entry_high"] = str(high)
             except (InvalidOperation, ValueError, TypeError):
                 logging.getLogger(__name__).warning("duplicate entry range skipped: stored prices not numeric")
