@@ -121,18 +121,18 @@ def _default(col):
 def test_store_is_merge_only_and_never_overwrites():
     s = _session()
     rid = _receipt(s, {"semantic_projection": {"k": 1}})
-    assert sh.store_record(s, rid, {"version": "v", "n": 1}, HistoricalForwardReceipt) is True
+    assert sh.store_record(s, rid, {"version": "v", "n": 1}, HistoricalForwardReceipt) == sh.WRITTEN
     row = s.get(HistoricalForwardReceipt, rid)
     assert row.metadata_json["semantic_projection"] == {"k": 1} and row.metadata_json["ai_routing"]["n"] == 1
-    assert sh.store_record(s, rid, {"version": "v", "n": 2}, HistoricalForwardReceipt) is False
+    assert sh.store_record(s, rid, {"version": "v", "n": 2}, HistoricalForwardReceipt) == sh.EXISTS
     assert s.get(HistoricalForwardReceipt, rid).metadata_json["ai_routing"]["n"] == 1
 
 
 def test_store_missing_receipt_returns_false_and_error_logs_type_only(caplog):
     s = _session()
-    assert sh.store_record(s, 999, {"x": 1}, HistoricalForwardReceipt) is False
+    assert sh.store_record(s, 999, {"x": 1}, HistoricalForwardReceipt) == sh.MISSING
     caplog.set_level(logging.WARNING)
-    assert sh.store_record(object(), 1, {"x": 1}, HistoricalForwardReceipt) is False
+    assert sh.store_record(object(), 1, {"x": 1}, HistoricalForwardReceipt) == sh.ERROR
     assert "error_type=" in caplog.text
 
 
@@ -180,28 +180,223 @@ def test_handler_decision_path_still_uses_route_text_and_shadow_is_after_staging
     assert src.index("stage_direct_message") < src.index("_spawn_shadow(") < src.index("run_once(")
 
 
-def test_shadow_task_retries_store_until_receipt_is_committed(monkeypatch):
-    import contextlib
-    results = iter([False, False, True])
+def _patch_store_env(monkeypatch, results, sleeps):
+    async def fast_run(*a, **k):
+        return {"version": "v"}
+
     seen = []
+
+    def fake_once(rid, record):
+        seen.append(rid)
+        return next(results)
+
+    async def fake_sleep(d):
+        sleeps.append(d)
+
+    monkeypatch.setattr(h, "run_shadow", fast_run)
+    monkeypatch.setattr(h, "_shadow_store_once", fake_once)
+    monkeypatch.setattr(h.asyncio, "sleep", fake_sleep)
+    return seen
+
+
+def test_store_retries_only_while_missing_then_stops_on_written(monkeypatch):
+    sleeps = []
+    seen = _patch_store_env(monkeypatch, iter([sh.MISSING, sh.MISSING, sh.WRITTEN]), sleeps)
+    asyncio.run(h._shadow_ai_routing(7, BARE, PARSER.parse(BARE), "http://x", 1))
+    assert seen == [7, 7, 7] and sleeps == list(sh.STORE_RETRY_DELAYS[:2])
+
+
+@pytest.mark.parametrize("stop", [sh.EXISTS, sh.ERROR, sh.WRITTEN])
+def test_store_does_not_retry_on_exists_error_or_written(monkeypatch, stop):
+    seen = _patch_store_env(monkeypatch, iter([stop, sh.MISSING]), [])
+    asyncio.run(h._shadow_ai_routing(7, BARE, PARSER.parse(BARE), "http://x", 1))
+    assert seen == [7]
+
+
+def test_store_abandons_after_schedule_with_one_type_only_log_and_covers_30_seconds(monkeypatch, caplog):
+    sleeps = []
+    seen = _patch_store_env(monkeypatch, iter([sh.MISSING] * 50), sleeps)
+    caplog.set_level(logging.WARNING)
+    asyncio.run(h._shadow_ai_routing(7, BARE, PARSER.parse(BARE), "http://x", 1))
+    assert len(seen) == 1 + len(sh.STORE_RETRY_DELAYS) and sum(sleeps) >= 30
+    assert caplog.text.count("abandoned") == 1 and "ReceiptNotVisible" in caplog.text
+
+
+def test_db_work_runs_off_the_event_loop_thread(monkeypatch):
+    import threading
+    where = {}
 
     async def fast_run(*a, **k):
         return {"version": "v"}
 
-    @contextlib.contextmanager
-    def scope():
-        yield object()
-
-    def fake_store(session, rid, record, model):
-        seen.append(rid)
-        return next(results)
-
-    async def nosleep(_):
-        return None
+    def once(rid, record):
+        where["t"] = threading.get_ident()
+        return sh.WRITTEN
 
     monkeypatch.setattr(h, "run_shadow", fast_run)
-    monkeypatch.setattr(h, "session_scope", scope)
-    monkeypatch.setattr(h, "store_record", fake_store)
-    monkeypatch.setattr(h.asyncio, "sleep", nosleep)
-    asyncio.run(h._shadow_ai_routing(7, BARE, PARSER.parse(BARE), "http://x", 1))
-    assert seen == [7, 7, 7]
+    monkeypatch.setattr(h, "_shadow_store_once", once)
+
+    async def go():
+        where["loop"] = threading.get_ident()
+        await h._shadow_ai_routing(1, BARE, PARSER.parse(BARE), "http://x", 1)
+
+    asyncio.run(go())
+    assert where["t"] != where["loop"]
+
+
+def test_uncommitted_receipt_is_invisible_then_written_after_commit(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path}/t.db")
+    HistoricalForwardReceipt.__table__.create(engine)
+    Sess = sessionmaker(bind=engine)
+    a, b = Sess(), Sess()
+    rid = _receipt(a, {"semantic_projection": {"k": 1}})  # flushed, NOT committed
+    assert sh.store_record(b, rid, {"version": "v"}, HistoricalForwardReceipt) == sh.MISSING
+    b.rollback()
+    a.commit()
+    assert sh.store_record(b, rid, {"version": "v"}, HistoricalForwardReceipt) == sh.WRITTEN
+    b.commit()
+    assert Sess().get(HistoricalForwardReceipt, rid).metadata_json["semantic_projection"] == {"k": 1}
+
+
+def test_shadow_calls_are_serialized_never_parallel():
+    state = {"now": 0, "max": 0}
+
+    async def slow(text):
+        state["now"] += 1
+        state["max"] = max(state["max"], state["now"])
+        await asyncio.sleep(0.02)
+        state["now"] -= 1
+        return _reply()
+
+    async def go():
+        local = PARSER.parse(BARE)
+        return await asyncio.gather(*[sh.run_shadow(local, BARE, slow, retry_delays=(0,)) for _ in range(5)])
+
+    out = asyncio.run(go())
+    assert all(r["resolution"] == "RESOLVED" for r in out) and state["max"] == 1
+
+
+@pytest.mark.parametrize("cls,expected", [("AiProviderError", True), ("AI_DEADLINE", True), ("BAD_REPLY", True),
+                                          ("AI_PROVIDER_RATE_LIMITED", True), ("AI_PROVIDER_UNAVAILABLE", True),
+                                          ("AI_NO_SIGNAL", False), ("AI_INCONSISTENT_DATA", False), (None, False)])
+def test_shadow_skipped_right_after_live_provider_limit(monkeypatch, cls, expected):
+    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
+    called = []
+
+    async def fake(*a):
+        called.append(a)
+
+    monkeypatch.setattr(h, "_shadow_ai_routing", fake)
+    decision = type("D", (), {"failure_class": cls, "outcome": "LOCAL_KEPT"})()
+    rec = type("R", (), {"id": 5})()
+
+    async def go():
+        h._spawn_shadow(rec, BARE, PARSER.parse(BARE), "http://x", 1, decision)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    asyncio.run(go())
+    assert (called == []) is expected
+
+
+def test_shadow_module_never_selects_a_model_or_provider():
+    import inspect
+    src = inspect.getsource(sh)
+    for name in ("AI_MODEL_ROUTES", "AI_PROVIDER_ORDER", "LLM_MODEL", "LLM_API_KEY", "openrouter", "huggingface", "fal", "nvidia"):
+        assert name not in src.replace("fallback", "")
+    calls = []
+
+    async def spy(text):
+        calls.append(text)
+        return _reply()
+
+    asyncio.run(sh.run_shadow(PARSER.parse(BARE), BARE, spy, retry_delays=(0,)))
+    assert calls == [BARE]  # the only outbound call is the injected one (the live ai-service route)
+
+
+# ---- end to end through the real handler: OFF and SHADOW are indistinguishable to staging, reply and jobs ----
+def _run_handler(monkeypatch, mode, failure_class=None):
+    import inspect
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_ai_routing import RoutingDecision, LOCAL_PARSED
+
+    raw = inspect.unwrap(h.direct_historical_forward_handler)
+    local_probe = PARSER.parse(BARE)
+    decision = RoutingDecision(LOCAL_PARSED, True, "PARSED", local_probe.parser_path, local_probe.data, failure_class)
+    rec = {"staged": [], "replies": [], "jobs": [], "shadow": [], "materialized": 0}
+
+    async def route(local, text, ai_call):
+        return decision
+
+    class Fake:
+        def discover_source(self, session, **kw):
+            return SimpleNamespace(id=1)
+
+        def start_or_reuse_auto_batch(self, session, **kw):
+            return SimpleNamespace(id=11)
+
+        def stage_direct_message(self, session, **kw):
+            rec["staged"].append({k: v for k, v in kw.items() if k != "message"} | {"text": kw["message"].raw_text})
+            return SimpleNamespace(id=21, validation_status="STAGED")
+
+    async def materialize(*a, **k):
+        rec["materialized"] += 1
+
+    async def fake_shadow(*a):
+        rec["shadow"].append(a[:2])
+
+    async def reply_text(text, **k):
+        rec["replies"].append(text)
+        return SimpleNamespace(message_id=5)
+
+    class JQ:
+        def get_jobs_by_name(self, n):
+            return []
+
+        def run_once(self, cb, **kw):
+            rec["jobs"].append((cb.__name__, kw["when"], kw["data"], kw["name"]))
+
+    monkeypatch.setattr(h, "route_text", route)
+    monkeypatch.setattr(h, "FrictionlessIngestionService", Fake)
+    monkeypatch.setattr(h, "_materialize_historical_content", materialize)
+    monkeypatch.setattr(h, "_shadow_ai_routing", fake_shadow)
+    monkeypatch.setattr(h, "make_http_ai_call", lambda url, uid: None)
+    monkeypatch.setenv("AI_SERVICE_URL", "http://ai.internal")
+    monkeypatch.delenv(sh.MODE_ENV, raising=False)
+    if mode:
+        monkeypatch.setenv(sh.MODE_ENV, mode)
+    origin_chat = SimpleNamespace(id=-100123, title="Test", username="test")
+    origin = type("MessageOriginChannel", (), {})()
+    origin.chat, origin.date, origin.message_id, origin.author_signature = origin_chat, datetime(2026, 8, 19, tzinfo=timezone.utc), 77, None
+    message = SimpleNamespace(chat_id=500, message_id=700, text=BARE, caption=None, date=datetime(2026, 8, 20, tzinfo=timezone.utc),
+                              edit_date=None, reply_to_message=None, photo=[], forward_origin=origin, reply_text=reply_text,
+                              from_user=SimpleNamespace(id=9))
+    update = SimpleNamespace(message=message, effective_chat=SimpleNamespace(type="private"))
+    context = SimpleNamespace(user_data={}, job_queue=JQ())
+
+    async def go():
+        await raw(update, context, db_session=object(), db_user=SimpleNamespace(id=3))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    asyncio.run(go())
+    return rec, context.user_data
+
+
+def test_off_and_shadow_are_identical_for_staging_reply_and_jobs_and_shadow_fires_once(monkeypatch):
+    off, off_ud = _run_handler(monkeypatch, None)
+    explicit_off, _ = _run_handler(monkeypatch, "OFF")
+    on, on_ud = _run_handler(monkeypatch, "SHADOW")
+    strip = lambda r: {k: r[k] for k in ("staged", "replies", "jobs", "materialized")}
+    assert strip(off) == strip(explicit_off) == strip(on) and off_ud == on_ud
+    assert len(on["staged"]) == 1 and on["staged"][0]["text"] == BARE
+    assert off["shadow"] == [] and explicit_off["shadow"] == []
+    assert on["shadow"] == [(21, BARE)]  # ai_url and local really are assigned: shadow fires with the staged receipt id
+
+
+def test_handler_skips_shadow_when_the_live_call_just_hit_a_provider_limit(monkeypatch):
+    limited, _ = _run_handler(monkeypatch, "SHADOW", failure_class="AI_PROVIDER_RATE_LIMITED")
+    assert limited["shadow"] == [] and len(limited["staged"]) == 1
+    fine, _ = _run_handler(monkeypatch, "SHADOW", failure_class="AI_NO_SIGNAL")
+    assert fine["shadow"] == [(21, BARE)]

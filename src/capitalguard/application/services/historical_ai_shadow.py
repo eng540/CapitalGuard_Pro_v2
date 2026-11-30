@@ -33,6 +33,32 @@ SHADOW = "SHADOW"
 RECORD_KEY = "ai_routing"
 SHADOW_DEADLINE_SECONDS = 90.0  # background task: not on the trader's reply path
 RETRY_DELAYS = (2.0, 5.0)  # up to 3 attempts
+STORE_RETRY_DELAYS = (1.0, 2.0, 3.0, 5.0, 8.0, 11.0)  # ~30 s for the handler transaction to commit
+WRITTEN, EXISTS, MISSING, ERROR = "WRITTEN", "EXISTS", "MISSING", "ERROR"
+# Shadow calls share the ai-service (and its free-tier quota) with the live path. ai-service gives live calls no
+# priority and no separate route, so shadow never competes in parallel: one shadow call at a time per event loop.
+SHADOW_CONCURRENCY = 1
+_SEMAPHORES: dict = {}
+
+
+def _semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _SEMAPHORES.get(loop)
+    if sem is None:
+        _SEMAPHORES.clear()  # drop semaphores of finished loops
+        sem = _SEMAPHORES[loop] = asyncio.Semaphore(SHADOW_CONCURRENCY)
+    return sem
+
+
+# Failure classes of the LIVE call that mean the provider is limited or failing right now.
+LIVE_PROVIDER_LIMIT_CLASSES = frozenset({
+    "AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED", "AI_PROVIDER_UNAVAILABLE",
+    "AI_VALIDATION_ERROR", "AI_LLM_UNEXPECTED",
+})
+
+
+def live_hit_provider_limit(decision: Any) -> bool:
+    return getattr(decision, "failure_class", None) in LIVE_PROVIDER_LIMIT_CLASSES
 
 
 def shadow_enabled() -> bool:
@@ -75,9 +101,10 @@ async def run_shadow(
     if ai_call is None:
         return None
     try:
-        decision = await route_text_ai_first(
-            local, raw_text, with_retry(ai_call, retry_delays), deadline_seconds=deadline_seconds
-        )
+        async with _semaphore():
+            decision = await route_text_ai_first(
+                local, raw_text, with_retry(ai_call, retry_delays), deadline_seconds=deadline_seconds
+            )
         record = build_routing_record(decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {})
         record["mode"] = SHADOW
         return record
@@ -88,20 +115,21 @@ async def run_shadow(
         return None
 
 
-def store_record(session: Any, receipt_id: Any, record: dict[str, Any], receipt_model: Any) -> bool:
+def store_record(session: Any, receipt_id: Any, record: dict[str, Any], receipt_model: Any) -> str:
     """Write the record under metadata_json[RECORD_KEY] in the caller's session. Merge-only: other keys are kept and
-    an existing record is never overwritten. Returns True when written."""
+    an existing record is never overwritten. Returns WRITTEN, EXISTS (a record is already there: stop),
+    MISSING (receipt not visible yet: may retry) or ERROR (type-only log)."""
     try:
         receipt = session.query(receipt_model).filter(receipt_model.id == receipt_id).with_for_update().one_or_none()
         if receipt is None:
-            return False
+            return MISSING
         metadata = dict(receipt.metadata_json or {})
         if RECORD_KEY in metadata:
-            return False
+            return EXISTS
         metadata[RECORD_KEY] = record
         receipt.metadata_json = metadata
         session.flush()
-        return True
+        return WRITTEN
     except Exception as exc:
         log.warning("Historical AI shadow store failed: error_type=%s", type(exc).__name__)
-        return False
+        return ERROR

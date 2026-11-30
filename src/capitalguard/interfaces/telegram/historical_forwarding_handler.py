@@ -15,7 +15,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
 from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_image, route_text
-from capitalguard.application.services.historical_ai_shadow import run_shadow, shadow_enabled, store_record
+from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
@@ -175,6 +175,11 @@ async def _materialize_historical_content(db_session, db_user, receipt: Historic
 _SHADOW_TASKS: set = set()
 
 
+def _shadow_store_once(receipt_id, record):
+    with session_scope() as session:
+        return store_record(session, receipt_id, record, HistoricalForwardReceipt)
+
+
 async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
     """SHADOW only: compute the AI-first reading and store it under metadata_json["ai_routing"]. Own session, never
     raises, never touches staging, routing or the reply."""
@@ -182,21 +187,27 @@ async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
         record = await run_shadow(local, raw_text, make_http_ai_call(ai_url, user_id))
         if record is None:
             return
-        # The handler's transaction may not have committed the receipt yet: retry the store briefly.
-        for attempt in range(4):
-            with session_scope() as session:
-                if store_record(session, receipt_id, record, HistoricalForwardReceipt):
-                    return
-            await asyncio.sleep(1.5)
+        # The handler's transaction may not have committed the receipt yet: retry only while it is not visible.
+        # Only MISSING retries; WRITTEN, EXISTS and ERROR stop. DB work runs off the event loop.
+        for delay in (0.0,) + tuple(STORE_RETRY_DELAYS):
+            if delay:
+                await asyncio.sleep(delay)
+            result = await asyncio.to_thread(_shadow_store_once, receipt_id, record)
+            if result != MISSING:
+                return
+        log.warning("Historical AI shadow abandoned: error_type=ReceiptNotVisible")
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         log.warning("Historical AI shadow task failed: error_type=%s", type(exc).__name__)
 
 
-def _spawn_shadow(receipt, raw_text, local, ai_url, user_id):
+def _spawn_shadow(receipt, raw_text, local, ai_url, user_id, live_decision=None):
     try:
         if not (shadow_enabled() and ai_url and raw_text and local is not None and getattr(receipt, "id", None)):
+            return
+        # The live call just hit a provider limit or failure: do not add load right behind it.
+        if live_hit_provider_limit(live_decision):
             return
         task = asyncio.get_running_loop().create_task(_shadow_ai_routing(receipt.id, raw_text, local, ai_url, user_id))
         _SHADOW_TASKS.add(task)
@@ -656,7 +667,7 @@ async def direct_historical_forward_handler(
     )
     await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
-    _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id)
+    _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
     context.user_data[AUTO_BATCH_KEY] = batch.id
 
     if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):
