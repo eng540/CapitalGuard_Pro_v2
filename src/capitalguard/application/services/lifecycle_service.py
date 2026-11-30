@@ -72,6 +72,15 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
     except (TypeError, ValueError, AttributeError):
         return None
 
+def _require_rec_owner(db_session: Session, rec: Any, user_id: Optional[str]) -> None:
+    """Same ownership rule close_recommendation_async and partial_close_async already apply: when a user id is given,
+    it must resolve to the recommendation's analyst. A falsy user id (system callers) is not checked here."""
+    if not user_id:
+        return
+    user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
+    if not user or rec.analyst_id != user.id:
+        raise ValueError("Access Denied")
+
 # --- ENHANCED VALIDATION WITH BREAKEVEN SUPPORT ---
 def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal, targets: List[Dict[str, Any]], 
                                  is_breakeven_move: bool = False):
@@ -596,6 +605,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
 
@@ -638,6 +648,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
         
@@ -688,6 +699,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         
         updated = False
         if new_entry is not None:
@@ -725,6 +737,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(session, rec, user_id)
         
         candidate = {
             "profit_stop_mode": mode,
@@ -820,10 +833,10 @@ class LifecycleService:
         if (s == "LONG" and price <= new_stop) or (s == "SHORT" and price >= new_stop):
             raise ValueError(self._BE_BEYOND)
 
-    async def move_sl_to_breakeven_async(self, rec_id: int, db_session: Optional[Session] = None):
+    async def move_sl_to_breakeven_async(self, rec_id: int, db_session: Optional[Session] = None, user_id: Optional[str] = None):
         if db_session is None: 
             with session_scope() as s: 
-                return await self.move_sl_to_breakeven_async(rec_id, s)
+                return await self.move_sl_to_breakeven_async(rec_id, s, user_id=user_id)
         
         # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
         pre = db_session.query(Recommendation.asset, Recommendation.market).filter(Recommendation.id == rec_id).first()
@@ -831,6 +844,8 @@ class LifecycleService:
         be_price = await self._fetch_breakeven_price(pre_asset, pre_market or "Futures")
 
         rec = self.repo.get_for_update(db_session, rec_id)
+        if rec:
+            _require_rec_owner(db_session, rec, user_id)
         if not rec or rec.status != RecommendationStatusEnum.ACTIVE: 
             raise ValueError("Only ACTIVE trades.")
             

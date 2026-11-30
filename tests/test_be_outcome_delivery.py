@@ -110,7 +110,7 @@ async def _run(query, s, rec_id, bot, action=None):
     cb = TypedCallback.parse(f"mgmt:{(action or mh.ManagementAction.MOVE_TO_BE.value)}:{rec_id}")
     upd = types.SimpleNamespace(callback_query=query)
     ctx = types.SimpleNamespace(bot_data={}, user_data={}, bot=bot)
-    user = types.SimpleNamespace(id=1, telegram_user_id=1)
+    user = types.SimpleNamespace(id=1, telegram_user_id=7900)
     await mh.PortfolioController.handle_immediate_action(upd, ctx, s, user, cb)
 
 

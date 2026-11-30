@@ -87,7 +87,7 @@ def test_edit_targets_rejects_total_over_100_and_writes_nothing():
     before = rec.targets
     s = _MM()
     with pytest.raises(ValueError) as ei:
-        _asyncio.run(life.update_targets_for_user_async(5, "1", [{"price": "110", "close_percent": 80}, {"price": "120", "close_percent": 80}], s))
+        _asyncio.run(life.update_targets_for_user_async(5, None, [{"price": "110", "close_percent": 80}, {"price": "120", "close_percent": 80}], s))
     assert str(ei.value) == "Invalid Targets: Targets close percentages must total at most 100."
     assert rec.targets is before
     s.add.assert_not_called()
