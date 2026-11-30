@@ -25,7 +25,7 @@ async def _text_edit(life, db_session, monkeypatch, rec_id, text="1667"):
         replies.append(t)
     monkeypatch.setattr(mh, "get_service", lambda ctx, name, cls: life)
     upd = types.SimpleNamespace(message=types.SimpleNamespace(text=text, reply_text=reply_text))
-    ctx = _ctx({"action": mh.ManagementAction.EDIT_SL.value, "rec_id": rec_id, "chat_id": 1, "message_id": 1})
+    ctx = _ctx({"action": mh.ManagementAction.EDIT_SL.value, "rec_id": rec_id, "chat_id": 1, "message_id": 1, "ts": __import__("time").time()})
     user = types.SimpleNamespace(id=1, telegram_user_id=7703)
     await mh.PortfolioController.handle_text_input(upd, ctx, db_session, user)
     return replies

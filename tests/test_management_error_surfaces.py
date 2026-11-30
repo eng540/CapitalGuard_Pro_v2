@@ -19,7 +19,7 @@ def _ctx(state=None, sent=None):
     async def send_message(chat_id=None, text=None, **k):
         if sent is not None:
             sent.append(text)
-    return types.SimpleNamespace(user_data={"last_input_state": state} if state else {}, bot=types.SimpleNamespace(username="bot", send_message=send_message))
+    return types.SimpleNamespace(user_data={"last_input_state": {**state, "ts": __import__("time").time()}} if state else {}, bot=types.SimpleNamespace(username="bot", send_message=send_message))
 
 
 def _lifecycle(exc):
