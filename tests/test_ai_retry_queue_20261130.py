@@ -182,7 +182,7 @@ def test_sweeper_claims_due_jobs_and_schedules_one_run_each(monkeypatch, db_sess
 
     monkeypatch.setattr(hr, "session_scope", scope)
     runs = []
-    jq = SimpleNamespace(run_once=lambda cb, when, data, chat_id, user_id, name: runs.append((cb, data, chat_id, user_id)))
+    jq = SimpleNamespace(run_once=lambda cb, when, data, chat_id, user_id, name, job_kwargs=None: runs.append((cb, data, chat_id, user_id)))
     asyncio.run(hr.sweep_job_callback(SimpleNamespace(job_queue=jq)))
     assert len(runs) == 1 and runs[0][0] is hr.retry_job_callback and runs[0][2:] == (5, 9)
     asyncio.run(hr.sweep_job_callback(SimpleNamespace(job_queue=jq)))
