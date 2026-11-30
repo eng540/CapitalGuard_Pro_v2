@@ -114,3 +114,44 @@ def test_miss_before_start_is_rebuilt_by_the_starting_loop(monkeypatch):
         assert s._rebuild_missed is False
     finally:
         s.stop()
+
+
+def test_real_thread_edit_during_a_loop_rebuild_read_is_not_lost(svc):
+    """Deterministic: the loop thread's rebuild is blocked inside its DB read while another thread commits+patches."""
+    import threading
+    in_read, release = threading.Event(), threading.Event()
+    real = svc.repo_stub.list_all_active_triggers_data
+
+    def slow(session):
+        rows = real(session)  # stale rows (stop 1650)
+        in_read.set()
+        assert release.wait(5)
+        return rows
+    svc.repo_stub.list_all_active_triggers_data = slow
+    svc.repo_stub.stop = "1650"
+    assert svc.schedule_rebuild_index() is True
+    assert in_read.wait(5)
+    svc.apply_committed_stop("recommendation", 1, "1667")  # edit commits while the read is blocked
+    assert ("recommendation", 1) in svc._recent_patches
+    release.set()
+    assert _wait(lambda: _stop(svc) is not None)
+    assert _wait(lambda: str(_stop(svc)) == "1667")
+    assert _wait(lambda: svc._recent_patches == {} and svc._inflight_reads == [])
+
+
+def test_loop_rebuild_repoints_the_streamer(monkeypatch):
+    monkeypatch.setattr(als, "session_scope", contextlib.nullcontext)
+
+    class S(_Streamer):
+        ref = None
+
+        def set_active_triggers_ref(self, d):
+            S.ref = d
+    s = AlertService(MagicMock(), MagicMock(), _Repo(), MagicMock(), streamer=S())
+    s.start()
+    try:
+        assert _wait(lambda: s.is_running())
+        assert s.schedule_rebuild_index() is True
+        assert _wait(lambda: S.ref is not None and S.ref is s.active_triggers and s.active_triggers)
+    finally:
+        s.stop()

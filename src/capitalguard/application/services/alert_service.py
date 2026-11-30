@@ -155,6 +155,12 @@ class AlertService:
         self._index_counts: Dict[str, int] = {"symbols": 0, "recommendation": 0, "user_trade": 0}
         self._worker_stats: Dict[str, Dict[str, Any]] = {}
         self._trigger_loaded: Dict[Any, Any] = {}  # (item_type, id) -> (generation, via, monotonic)
+        # Ordering guard for rebuilds that read the DB before a stop edit committed (all under _diag_lock):
+        # _patch_seq counts committed-stop patches, _recent_patches keeps the latest per item while a rebuild is
+        # reading, _inflight_reads holds the patch sequence at the start of each running rebuild.
+        self._patch_seq: int = 0
+        self._recent_patches: Dict[Any, Any] = {}  # (item_type, id) -> (seq, Decimal stop)
+        self._inflight_reads: List[int] = []
         self._workers_started: int = 0
         self._workers_cleaned: int = 0
         # Set when a post-commit index rebuild could not be scheduled (loop not running yet or already closed).
@@ -873,8 +879,13 @@ class AlertService:
                 return False
             patched = False
             with self._diag_lock:
-                for lst in self.active_triggers.values():
-                    for t in lst:
+                if self._inflight_reads:
+                    self._patch_seq += 1
+                    self._recent_patches[(item_type, item_id)] = (self._patch_seq, stop)
+                # The loop thread may add/remove triggers (dict and list mutation) while this runs on another
+                # thread: iterate snapshots, never the live containers.
+                for lst in list(self.active_triggers.values()):
+                    for t in list(lst):
                         if t.get("id") == item_id and t.get("item_type") == item_type:
                             t["stop_loss"] = stop
                             self._trigger_loaded[(item_type, item_id)] = (
@@ -894,6 +905,20 @@ class AlertService:
 
     async def build_triggers_index(self) -> bool:
         log.info("AlertService: Building triggers index from DB...")
+        with self._diag_lock:
+            seq0 = self._patch_seq
+            self._inflight_reads.append(seq0)
+        try:
+            return await self._build_triggers_index_inner(seq0)
+        finally:
+            with self._diag_lock:
+                self._inflight_reads.remove(seq0)
+                floor = min(self._inflight_reads) if self._inflight_reads else None
+                self._recent_patches = {
+                    k: v for k, v in self._recent_patches.items() if floor is not None and v[0] > floor
+                }
+
+    async def _build_triggers_index_inner(self, seq0: int) -> bool:
         try:
             with session_scope() as session:
                 items = self.repo.list_all_active_triggers_data(session)
@@ -916,10 +941,10 @@ class AlertService:
 
         if self._triggers_lock is not None:
             async with self._triggers_lock:
-                self._apply_new_index(new_index)
+                self._apply_new_index(new_index, seq0)
         else:
             with self._sync_lock:
-                self._apply_new_index(new_index)
+                self._apply_new_index(new_index, seq0)
 
         total = sum(len(v) for v in new_index.values())
         log.info(
@@ -928,10 +953,27 @@ class AlertService:
         )
         return True
 
-    def _apply_new_index(self, new_index: Dict) -> None:
-        self.active_triggers = new_index
+    def _apply_new_index(self, new_index: Dict, read_started_seq: Optional[int] = None) -> None:
         now = time.monotonic()
         with self._diag_lock:
+            # A stop edit that committed (and was patched) after this rebuild started reading may be missing from
+            # the rows it read. Re-apply the latest such patch per item; the swap and the re-apply are atomic with
+            # respect to apply_committed_stop (same lock), so no edit falls between the old and the new dict.
+            if read_started_seq is not None:
+                for (it, iid), (seq, stop) in self._recent_patches.items():
+                    if seq > read_started_seq:
+                        for lst in new_index.values():
+                            for t in lst:
+                                if t.get("id") == iid and t.get("item_type") == it:
+                                    t["stop_loss"] = stop
+            self.active_triggers = new_index
+            # The streamer's safety sweep reads the dict it was handed at start; keep it pointing at the live index.
+            _set_ref = getattr(self.streamer, "set_active_triggers_ref", None) if getattr(self, "streamer", None) else None
+            if callable(_set_ref):
+                try:
+                    _set_ref(new_index)
+                except Exception as _e:
+                    log.error("Streamer index ref refresh failed (%s)", type(_e).__name__)
             self._index_generation += 1
             self._index_built_at = now
             self._index_counts = {

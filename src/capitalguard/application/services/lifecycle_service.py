@@ -139,11 +139,23 @@ class LifecycleService:
         return f"event:{event.id}" if event else fallback
 
     # --- Internal Core Methods ---
-    def _refresh_alert_index_after_commit(self, obj: Any) -> None:
+    @staticmethod
+    def _stop_snapshot(obj: Any):
+        """(item_type, id, stop) read BEFORE commit: after commit the instance is expired and a failing refresh or
+        reload must not be able to lose the stop that was just committed."""
         try:
             item_type = "recommendation" if isinstance(obj, Recommendation) else "user_trade" if isinstance(obj, UserTrade) else None
-            if item_type is not None:
-                self.alert_service.apply_committed_stop(item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None))
+            if item_type is None:
+                return None
+            return (item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None))
+        except Exception as _e:
+            logger.error("Stop snapshot before commit failed (%s)", type(_e).__name__)
+            return None
+
+    def _refresh_alert_index_after_commit(self, snapshot: Any) -> None:
+        try:
+            if snapshot is not None:
+                self.alert_service.apply_committed_stop(*snapshot)
         except Exception as _e:
             logger.error("Stop patch after commit failed (%s)", type(_e).__name__)
         try:
@@ -151,10 +163,19 @@ class LifecycleService:
         except Exception as _e:
             logger.error("Index rebuild scheduling failed after commit (%s)", type(_e).__name__)
 
-    async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True):
-        """✅ ENHANCED: Added Detached Instance Fix from v200."""
+    async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True,
+                                   post_commit_notify_nonfatal: bool = False) -> bool:
+        """✅ ENHANCED: Added Detached Instance Fix from v200.
+
+        Returns True when the channel card update was dispatched (or not needed). With
+        post_commit_notify_nonfatal=True (protective-stop edits), a failure of that card update AFTER the commit is
+        logged (type only) and returns False instead of raising: the edit is committed and the caller must not be
+        told it failed. A commit failure (or anything before the commit) still rolls back and raises."""
+        committed = False
+        snapshot = self._stop_snapshot(obj) if (rebuild_alerts and self.alert_service) else None
         try:
             session.commit()
+            committed = True
             
             # ✅ ADDED FROM v200: Prevent DetachedInstanceError
             try: 
@@ -165,13 +186,20 @@ class LifecycleService:
             if rebuild_alerts and self.alert_service:
                 # The edit is already COMMITTED here. Index refresh is best effort and must never turn into a
                 # failure/rollback of the commit; the in-place stop patch does not depend on the background loop.
-                self._refresh_alert_index_after_commit(obj)
+                self._refresh_alert_index_after_commit(snapshot)
 
             if isinstance(obj, Recommendation):
                 entity = self.repo._to_entity(obj)
                 if entity: 
                     await self.notify_card_update(entity, session)
+            return True
         except Exception as e:
+            if committed and post_commit_notify_nonfatal:
+                logger.warning(
+                    "Stop edit COMMITTED; channel card update failed (%s). The database and alert index are updated.",
+                    type(e).__name__,
+                )
+                return False
             logger.error("Commit dispatch failed (%s)", type(e).__name__)
             session.rollback()
             # ✅ CRITICAL FIX: Re-raise to notify caller of failure
@@ -574,7 +602,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
     async def update_targets_for_user_async(self, rec_id: int, user_id: str, 
@@ -808,7 +836,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"🛡️ Moved to Break-Even: {_format_price(new_sl)}", db_session)
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
     # --- Event Processors (System) ---

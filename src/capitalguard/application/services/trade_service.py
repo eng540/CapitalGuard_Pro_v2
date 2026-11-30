@@ -125,7 +125,6 @@ class TradeService:
             if rebuild_alerts and self.alert_service:
                 try:
                     logger.info(f"Scheduling alert index rebuild for Rec ID {item_id}...")
-                    self.alert_service.apply_committed_stop("recommendation", item_id, getattr(orm_object, "stop_loss", None))
                     self.alert_service.schedule_rebuild_index()
                 except Exception as alert_err:
                     logger.error("Alert rebuild fail Rec ID %s (%s)", item_id, type(alert_err).__name__)
@@ -140,7 +139,6 @@ class TradeService:
              if rebuild_alerts and self.alert_service:
                 try:
                     logger.info(f"Scheduling alert index rebuild for UserTrade ID {item_id}...")
-                    self.alert_service.apply_committed_stop("user_trade", item_id, getattr(orm_object, "stop_loss", None))
                     self.alert_service.schedule_rebuild_index()
                 except Exception as alert_err:
                     logger.error("Alert rebuild fail UserTrade ID %s (%s)", item_id, type(alert_err).__name__)
