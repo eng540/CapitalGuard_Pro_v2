@@ -83,10 +83,16 @@ def test_rebuild_bumps_generation_resets_age_and_records_trigger_load():
     assert r1["trigger_loaded_generation"] == 1 and r1["trigger_loaded_via"] == "rebuild"
     svc._index_built_at -= 100
     assert svc.diagnostics()["index_age_seconds"] >= 100
-    svc._apply_new_index({KEY: [_trig(sl="1668.834")]})
+    svc._apply_new_index({KEY: [_trig(sl="1668.834")], "BTCUSDT:Futures": [_trig(9, asset="BTCUSDT")]})
     d2 = svc.diagnostics(1)
     assert d2["index_generation"] == 2 and d2["index_age_seconds"] < 5
-    assert d2["recommendation"]["cached_stop_loss"] == "1668.834" and d2["recommendation"]["trigger_loaded_generation"] == 2
+    assert d2["recommendation"]["cached_stop_loss"] == "1668.834"
+    # A rebuild must NOT restamp a trigger that was already indexed: restamping
+    # empties replay horizons computed for gaps that started before the rebuild.
+    assert d2["recommendation"]["trigger_loaded_generation"] == 1
+    # A trigger that first appears in this rebuild does get the rebuild's stamp.
+    d9 = svc.diagnostics(9)
+    assert d9["recommendation"]["trigger_loaded_generation"] == 2 and d9["recommendation"]["trigger_loaded_via"] == "rebuild"
 
 
 def test_add_trigger_marks_loaded_via_add():
@@ -305,7 +311,8 @@ async def test_real_breakeven_move_then_rebuild_shows_cached_stop_matching_db(db
     await svc.build_triggers_index()
     fresh = svc.diagnostics(rec.id)["recommendation"]
     assert Decimal(fresh["cached_stop_loss"]) == Decimal(str(rec.stop_loss)) == Decimal("1668.834")
-    assert fresh["trigger_loaded_generation"] == 2
+    # The rebuild realigns the stop but preserves the original load stamp.
+    assert fresh["trigger_loaded_generation"] == 1
 
 
 def test_snapshot_blocks_concurrent_trigger_mutation_deterministic():

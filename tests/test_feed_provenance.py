@@ -498,3 +498,51 @@ async def test_get_live_price_never_falls_back_across_venues(monkeypatch):
     monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
     assert await ui_texts.get_live_price("BTCUSDT", "Futures") is None
     assert await ui_texts.get_live_price("BTCUSDT", "Spot") == 55.0
+
+
+async def test_observed_head_gate_blocks_false_resync_done_after_failed_cycle():
+    """Mutation M2 killer: a failed cycle POPS the live buffer — those ticks
+    were observed but are lost. A later cycle that sees an empty page and no
+    buffer must NOT emit resync_done, because the watermark (10) does not cover
+    the observed head (15). Without the observed-head gate this scenario emits
+    a false resync_done and the symbol silently reports healthy over a hole."""
+    responses = [
+        RuntimeError("cycle1 down"),  # cycle 1: fails; buffer [12..15] popped
+        [],                           # cycle 2: server has nothing new, no buffer
+        [{"a": a, "p": "1", "T": 1000 + a} for a in (11, 12, 13, 14, 15)],
+    ]
+    calls = {"n": 0}
+
+    async def rest(symbol, from_id, limit):
+        calls["n"] += 1
+        r = responses[min(calls["n"] - 1, len(responses) - 1)]
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    client = BinanceWSClient(rest_get=rest)
+    client._BACKFILL_RETRY_SECONDS = 3600  # no auto retry: cycles are driven manually
+    seen = _Collector()
+    client.handler = seen
+
+    await client._route_tick(_tick(agg_id=10))
+    for a in range(12, 16):
+        await client._route_tick(_tick(agg_id=a))  # gap: buffer [12..15], observed head 15
+    await asyncio.sleep(0.02)  # cycle 1 runs and raises
+    assert calls["n"] == 1
+    assert "BTCUSDT" in client._degraded
+
+    client._backfill_not_before.pop("BTCUSDT", None)
+    client._start_resync("BTCUSDT")
+    await asyncio.sleep(0.02)  # cycle 2: empty page, no buffer — gate must refuse
+    assert calls["n"] == 2
+    assert not any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
+    assert "BTCUSDT" in client._degraded
+
+    client._backfill_not_before.pop("BTCUSDT", None)
+    client._start_resync("BTCUSDT")
+    await asyncio.sleep(0.02)  # cycle 3: full fill covers the observed head
+    assert calls["n"] == 3
+    assert any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
+    assert "BTCUSDT" not in client._degraded
+    assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 12, 13, 14, 15]

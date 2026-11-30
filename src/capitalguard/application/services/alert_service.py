@@ -70,6 +70,27 @@ log = logging.getLogger(__name__)
 
 # ── Constants ──────────────────────────────────────────────────────────────
 # حجم الـ routing queue (الطبقة 1)
+def _stop_in_force(points: list, venue_ts_ms: Any):
+    """The stop in force at a venue trade time, from an ordered list of
+    (stamp_ms, stop) points; the first point (stamp 0) is the pre-edit stop.
+    venue_ts None -> the newest (current) stop. Empty history -> None."""
+    if not points:
+        return None
+    if venue_ts_ms is None:
+        return points[-1][1]
+    try:
+        ts_ms = int(float(venue_ts_ms))
+    except (TypeError, ValueError):
+        return points[-1][1]
+    eff = points[0][1]
+    for stamp, stop in points:
+        if stamp <= ts_ms:
+            eff = stop
+        else:
+            break
+    return eff
+
+
 def _created_after_venue_ts(trigger: Dict[str, Any], venue_ts_ms: Any) -> bool:
     """True when the trigger was created AFTER the venue trade time (ms epoch):
     such a trade must never activate or affect the trigger during replay."""
@@ -185,6 +206,11 @@ class AlertService:
         self._index_counts: Dict[str, int] = {"symbols": 0, "recommendation": 0, "user_trade": 0}
         self._worker_stats: Dict[str, Dict[str, Any]] = {}
         self._trigger_loaded: Dict[Any, Any] = {}  # (item_type, id) -> (generation, via, monotonic)
+        # Stop-edit history: (item_type, id) -> ordered [(venue_stamp_ms, stop)],
+        # first point (stamp 0) = stop in force before the first committed edit.
+        self._stop_edits: Dict[Any, list] = {}
+        # Feed watermark per symbol: highest venue_ts (ms) ever observed.
+        self._symbol_last_venue_ts: Dict[str, int] = {}
         # Ordering guard for rebuilds that read the DB before a stop edit committed (all under _diag_lock):
         # _patch_seq counts committed-stop patches, _recent_patches keeps the latest per item while a rebuild is
         # reading, _inflight_reads holds the patch sequence at the start of each running rebuild.
@@ -722,6 +748,21 @@ class AlertService:
                             t for t in triggers_for_key
                             if not _created_after_venue_ts(t, venue_ts)
                         ]
+                    # Stop-edit history: judge this replay tick against the stop
+                    # in force at its venue_ts, never the newest committed stop.
+                    with self._diag_lock:
+                        stop_edits = {k: list(v) for k, v in (getattr(self, "_stop_edits", None) or {}).items()}
+                    if stop_edits:
+                        substituted = []
+                        for t in triggers_for_key:
+                            pts = stop_edits.get((t.get("item_type"), t.get("id")))
+                            if pts:
+                                eff = _stop_in_force(pts, venue_ts)
+                                if eff is not None and eff != t.get("stop_loss"):
+                                    t = dict(t)
+                                    t["stop_loss"] = eff
+                            substituted.append(t)
+                        triggers_for_key = substituted
                 else:
                     triggers_for_key = current
 
@@ -738,6 +779,12 @@ class AlertService:
                     st["tick_started"] = time.monotonic()
                     st["low"], st["high"] = str(low_price), str(high_price)
                     st["n_triggers"] = len(triggers_for_key)
+                    vts = payload.get("venue_ts") if isinstance(payload, dict) else None
+                    wm = getattr(self, "_symbol_last_venue_ts", None)
+                    if isinstance(vts, (int, float)) and wm is not None:
+                        sym = key.split(":")[0]
+                        if vts > wm.get(sym, 0):
+                            wm[sym] = int(vts)
 
                 _TICK_COMMITS.set(set())
                 # ── Evaluation ────────────────────────────────────────
@@ -1129,13 +1176,24 @@ class AlertService:
                     self._recent_patches[(item_type, item_id)] = (self._patch_seq, stop)
                 # The loop thread may add/remove triggers (dict and list mutation) while this runs on another
                 # thread: iterate snapshots, never the live containers.
-                for lst in list(self.active_triggers.values()):
+                for k, lst in list(self.active_triggers.items()):
                     for t in list(lst):
                         if t.get("id") == item_id and t.get("item_type") == item_type:
+                            # Stamp the edit at the symbol's last observed venue
+                            # trade time (feed watermark) so replay judges each gap
+                            # tick against the stop in force at its venue_ts; the
+                            # wall clock is used only when no tick was ever observed
+                            # for the symbol (host clock skew must not move the boundary).
+                            stamp = self._symbol_last_venue_ts.get(k.split(":")[0])
+                            if stamp is None:
+                                stamp = int(time.time() * 1000)
+                            pts = self._stop_edits.setdefault((item_type, item_id), [])
+                            if not pts:
+                                pts.append((0, t["stop_loss"]))  # stop in force before the first edit
                             t["stop_loss"] = stop
-                            self._trigger_loaded[(item_type, item_id)] = (
-                                self._index_generation, "stop_patch", time.monotonic(),
-                            )
+                            pts.append((max(stamp, pts[-1][0]), stop))
+                            # _trigger_loaded keeps its ORIGINAL stamp: an edit must
+                            # not empty replay horizons computed for an open gap.
                             patched = True
             return patched
         except Exception as _e:
@@ -1272,6 +1330,13 @@ class AlertService:
                                 if t.get("id") == iid and t.get("item_type") == it:
                                     t["stop_loss"] = stop
             self.active_triggers = new_index
+            # Stop-edit history lives on the service (the worker reads it, not
+            # the dicts): only PRUNE entries for triggers that left the index.
+            # Re-applying the newest point here would override a fresher DB read;
+            # edits a rebuild missed are already covered by _recent_patches above.
+            live_ids = {(t.get("item_type"), t.get("id")) for v in new_index.values() for t in v}
+            for gone in [k for k in self._stop_edits if k not in live_ids]:
+                self._stop_edits.pop(gone, None)
             # The streamer's safety sweep reads the dict it was handed at start; keep it pointing at the live index.
             _set_ref = getattr(self.streamer, "set_active_triggers_ref", None) if getattr(self, "streamer", None) else None
             if callable(_set_ref):
@@ -1287,8 +1352,18 @@ class AlertService:
                 "user_trade": sum(1 for v in new_index.values() for t in v if t.get("item_type") == "user_trade"),
             }
             gen = self._index_generation
-            self._trigger_loaded = {(t.get("item_type"), t.get("id")): (gen, "rebuild", now)
-                                    for v in new_index.values() for t in v}
+            # Preserve the ORIGINAL load stamp for triggers that were already
+            # indexed: a rebuild must not restamp them, or a replay horizon
+            # computed for a gap that started before the rebuild silently
+            # empties and real gap touches are lost. Only genuinely new
+            # triggers get the rebuild's stamp.
+            prev_loaded = self._trigger_loaded
+            self._trigger_loaded = {
+                (t.get("item_type"), t.get("id")): prev_loaded.get(
+                    (t.get("item_type"), t.get("id")), (gen, "rebuild", now)
+                )
+                for v in new_index.values() for t in v
+            }
         if preserve_engine_state:
             # Inline per-tick refresh: keep the running engine state (highest/lowest, profit zone, trailing stop) of items
             # that are still indexed; initialise only new items; drop only items that left the index.
