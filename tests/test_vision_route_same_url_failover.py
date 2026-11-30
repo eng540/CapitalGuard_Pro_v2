@@ -210,3 +210,26 @@ def test_download_failure_logs_no_token_url(monkeypatch):
     monkeypatch.setattr(image_parser.httpx, "AsyncClient", lambda *a, **k: _Boom())
     assert asyncio.run(image_parser.parse_with_vision(TOKEN_URL)) is None
     assert logged and not any("SECRETTOKEN" in x for x in logged)
+
+
+def _chat(obj):
+    return {"choices": [{"message": {"content": obj if isinstance(obj, str) else json.dumps(obj)}}]}
+
+
+@pytest.mark.parametrize("bad", [
+    {"asset": "ETHUSDT", "side": "UP", "entry": 1, "stop_loss": 1, "targets": [2]},
+    {"asset": "ETHUSDT", "side": "LONG", "entry": "soon", "stop_loss": 1, "targets": [2]},
+    {"asset": "ETHUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": "2,3"},
+    {"asset": "ETHUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": [2, None]},
+])
+def test_schema_breaking_object_from_primary_switches_route_and_never_feeds_the_circuit(monkeypatch, bad):
+    result, calls, circuit = _run(monkeypatch, first_status=200, first_body=_chat(bad), first_ok=True)
+    assert calls == ["m-primary", "m-secondary"]          # next route answered
+    assert result is not None and result["asset"] == "ETHUSDT"
+    assert circuit["m-primary"] is False                   # a bad answer is not a 5xx: circuit stays closed
+
+
+def test_buy_alias_is_normalised_to_long(monkeypatch):
+    ok = {"asset": "ETHUSDT", "side": "buy", "entry": 100, "stop_loss": 90, "targets": [110]}
+    result, calls, circuit = _run(monkeypatch, first_status=200, first_body=_chat(ok), first_ok=True)
+    assert calls == ["m-primary"] and result["side"] == "LONG"
