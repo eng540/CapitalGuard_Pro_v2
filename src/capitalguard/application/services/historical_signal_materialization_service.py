@@ -76,7 +76,7 @@ class HistoricalSignalMaterializationService:
         from capitalguard.application.services.historical_single_truth import single_truth_record, projection_from_record
         from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
         st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
-        st_projection = projection_from_record(st_record, {}, "FUTURES") if st_record is not None else None
+        st_projection = projection_from_record(st_record, {}, None) if st_record is not None else None
         if st_projection is not None and st_projection.get("status") != "SUCCESS":
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED")
 
@@ -131,8 +131,10 @@ class HistoricalSignalMaterializationService:
             r = st_record["reading"]
             values = {"ASSET": r.get("asset"), "DIRECTION": r.get("side"), "ENTRY": r.get("entry"),
                       "STOP_LOSS": r.get("stop_loss")}
-            target_values = [{"price": value, "close_percent": 0, "index": i}
-                             for i, value in enumerate(r.get("targets") or [], 1)]
+            levels = r.get("target_levels") or [{"price": value, "pct": None} for value in r.get("targets") or []]
+            target_values = [{"price": level["price"], "close_percent": float(level["pct"]) if level.get("pct") is not None else 0,
+                              "pct_observed": level.get("pct") is not None, "index": i}
+                             for i, level in enumerate(levels, 1)]
             stated_market = r.get("market")
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",

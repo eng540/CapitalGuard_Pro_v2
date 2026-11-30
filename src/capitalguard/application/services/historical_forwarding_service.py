@@ -907,7 +907,7 @@ class HistoricalForwardingService:
                     from capitalguard.application.services.historical_single_truth import single_truth_record, projection_from_record
                     st_record = single_truth_record(session, receipt.id, HistoricalForwardReceipt)
                     st_mode = st_record is not None
-                    if st_mode and projection_from_record(st_record, {}, "FUTURES").get("status") != "SUCCESS":
+                    if st_mode and projection_from_record(st_record, {}, None).get("status") != "SUCCESS":
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED")
                     candidate_ids = self.materialization_service._flatten_candidate_ids(draft.evidence_chain_json)
                     candidates = session.execute(

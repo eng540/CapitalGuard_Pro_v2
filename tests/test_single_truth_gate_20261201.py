@@ -122,3 +122,52 @@ def test_materialized_and_replayed_values_follow_ai_not_regex_candidates(db_sess
     assert run.signal_id == signal.id
     assert result["items"][0]["replay_status"] != "COMPLETED"  # candles high 111 cannot hit AI target 115
     assert db_session.execute(select(Recommendation)).scalars().all() == []
+
+
+def test_missing_market_switch_off_blocks_auto_progress_and_direct_g5(db_session, monkeypatch):
+    from capitalguard.config import settings
+    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService, HistoricalSignalMaterializationBlocked
+    from capitalguard.infrastructure.db.models import HistoricalRecommendationDraft, HistoricalSignalEvidence
+    import pytest
+    monkeypatch.setattr(settings, 'HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED', False)
+    record = _record(dict(CLEAN_READING, market=None), False)
+    batch, receipt, revision, projection = _batch_with_record(db_session, record)
+    assert projection['status'] == 'INCOMPLETE' and 'market' in projection['missing_fields']
+    result = _run(db_session, batch)
+    assert result['progressed'] == 0
+    draft = db_session.execute(select(HistoricalRecommendationDraft).where(HistoricalRecommendationDraft.revision_id == revision.id)).scalar_one()
+    draft.status = 'ACCEPTED'
+    # Direct G5 needs real evidence provenance before the market gate.
+    evidence = HistoricalForwardingService().evidence_ingestion_service.ingest_automatic_forward_receipt(db_session, batch_id=batch.id, receipt=receipt, policy_version='TEST')
+    revision.evidence_id = evidence.id
+    db_session.flush()
+    with pytest.raises(HistoricalSignalMaterializationBlocked, match='SINGLE_TRUTH_REVIEW_REQUIRED'):
+        HistoricalSignalMaterializationService().materialize(db_session, draft_id=draft.id)
+    assert db_session.execute(select(HistoricalSignal)).scalars().all() == []
+    assert db_session.execute(select(HistoricalReplayRun)).scalars().all() == []
+
+
+def test_missing_market_switch_on_passes_as_assumed(db_session, monkeypatch):
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, 'HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED', True)
+    monkeypatch.setattr(settings, 'HISTORICAL_ASSUMED_MARKET', 'FUTURES')
+    batch, receipt, revision, projection = _batch_with_record(db_session, _record(dict(CLEAN_READING, market=None), False))
+    assert projection['status'] == 'SUCCESS' and projection['market_resolution']['source'] == 'POLICY_DEFAULT'
+    result = _run(db_session, batch)
+    assert result['progressed'] == 1 and result['items'][0]['replay_status'] == 'COMPLETED'
+    assert db_session.execute(select(HistoricalSignal)).scalar_one().market is None
+
+
+def test_ai_target_hit_completes_at_expected_exit_and_preserves_stated_allocation(db_session):
+    reading = dict(CLEAN_READING, target_levels=[{'price': '110', 'pct': '100'}])
+    batch, receipt, revision, projection = _batch_with_record(db_session, _record(reading, False))
+    result = _run(db_session, batch)
+    assert result['items'][0]['replay_status'] == 'COMPLETED'
+    signal = db_session.execute(select(HistoricalSignal)).scalar_one()
+    assert signal.targets[0]['close_percent'] == 100 and signal.targets[0]['pct_observed'] is True
+    run = db_session.execute(select(HistoricalReplayRun)).scalar_one()
+    events = (run.result_json or {}).get('events') or []
+    terminal = [e for e in events if e['type'].startswith('TP')]
+    assert terminal and str(terminal[-1]['price']).startswith('110')
+    from decimal import Decimal
+    assert (Decimal(str(terminal[-1]['price'])) - signal.entry) / signal.entry * 100 == Decimal('10')

@@ -108,7 +108,8 @@ def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
     d = _data(r)
     return {"asset": d.get("asset"), "side": d.get("side"), "entry": _plain_num(d.get("entry")),
             "stop_loss": _plain_num(d.get("stop_loss")),
-            "targets": [_plain_num(t["price"]) for t in d.get("targets", [])], "market": d.get("market"),
+            "targets": [_plain_num(t["price"]) for t in d.get("targets", [])],
+            "target_levels": [{"price": _plain_num(t["price"]), "price_to": _plain_num(t.get("price_to")), "pct": _plain_num(t.get("pct"))} for t in r.targets], "market": d.get("market"),
             "entry_high": (_plain_num(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
             "leverage": d.get("leverage")}
 
@@ -197,6 +198,14 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Op
 _REQUIRED = ("asset", "side", "entry", "stop_loss", "targets")
 
 
+def assumed_market(default_market: Optional[str] = None) -> Optional[str]:
+    """One policy check for projection, auto-progress and direct G5. The switch OFF never invents a market."""
+    from capitalguard.config import settings
+    if not getattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", False):
+        return None
+    return str(default_market or getattr(settings, "HISTORICAL_ASSUMED_MARKET", "FUTURES") or "FUTURES").strip().upper()
+
+
 def projection_from_record(record: dict, base: dict, default_market: Optional[str]) -> dict:
     """The semantic projection of a single-truth receipt: the AI reading is the canonical record. The text/image candidate
     rows stay as evidence only; they can neither override a value nor create a conflict. Format-only operator."""
@@ -207,7 +216,7 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
         canonical["entry_high"] = r["entry_high"]
     missing = [k for k in _REQUIRED if not canonical.get(k)]
     explicit = r.get("market")
-    market = explicit or (str(default_market).strip().upper() if default_market else None)
+    market = explicit or assumed_market(default_market)
     canonical["market"] = market
     resolution = {"value": market, "source": "EXPLICIT" if explicit else ("POLICY_DEFAULT" if market else None)}
     if explicit:
