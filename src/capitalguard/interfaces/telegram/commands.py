@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse
 
-from telegram import Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
+from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
 from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandler, filters, CallbackQueryHandler
 
 from capitalguard.infrastructure.db.uow import uow_transaction
@@ -341,13 +341,27 @@ async def portfolio_webapp_handler(update: Update, context: ContextTypes.DEFAULT
         parse_mode="HTML"
     )
 
-@uow_transaction
-@require_active_user
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    help_text = "<b>Help & Commands</b>\n/start - Restart\n/portfolio - Visual Dashboard\n/export - Download CSV"
-    if db_user.user_type == UserType.ANALYST:
-        help_text += "\n/newrec - Create Signal\n/channels - Manage Channels"
-    await update.message.reply_html(help_text)
+HELP_TEXT = (
+    "<b>المساعدة وطريقة إرسال توصية</b>\n"
+    "أعد توجيه التوصية من قناتها الأصلية، نصًا أو صورة، للحصول على القراءة والتحليل.\n"
+    "يمكنك أيضًا إرسال نص أو صورة مباشرة؛ ستصلك قراءة فقط دون حفظ توصية أو تنفيذ تداول.\n\n"
+    "مثال نصي:\n"
+    "<code>BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000</code>\n"
+    "اذكر الأصل والاتجاه والدخول ووقف الخسارة والأهداف.\n"
+    "إذا ظهرت رسالة جارٍ المعالجة، لا تعِد الإرسال؛ سأرد على الرسالة نفسها عند الانتهاء.\n\n"
+    "/start - البداية\n/portfolio - المحفظة\n/export - تصدير CSV\n"
+    "للمحللين: /newrec - توصية جديدة، /channels - إدارة القنوات"
+)
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Static help contains no account data and needs no DB lookup or account transaction. In particular, a busy DB
+    # must not make the user wait to learn how to send a signal. Protected commands retain their own authorization.
+    if update.message:
+        await update.message.reply_html(
+            HELP_TEXT,
+            reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True),
+        )
 
 @uow_transaction
 @require_active_user

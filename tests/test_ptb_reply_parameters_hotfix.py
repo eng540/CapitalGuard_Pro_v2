@@ -74,3 +74,19 @@ def test_eight_rapid_noise_messages_through_real_sdk_get_three_hints_and_one_thr
         assert all('allow_sending_without_reply' not in d for d in sent)
     finally:
         ut._HINTS.pop(55555, None)
+
+
+def test_static_arabic_help_uses_no_database_and_quotes_its_command():
+    from types import SimpleNamespace
+    from capitalguard.interfaces.telegram.commands import help_cmd
+    sent = []
+
+    async def post(self, endpoint, data, **kwargs):
+        sent.append(data)
+        return {'message_id': 12, 'date': 1796054400, 'chat': {'id': 5, 'type': 'private'}, 'text': 'test'}
+
+    with patch.object(Bot, '_post', post):
+        asyncio.run(help_cmd(SimpleNamespace(message=_message()), SimpleNamespace()))
+    assert len(sent) == 1
+    assert sent[0]['reply_parameters'].message_id == 11
+    assert '60000' in sent[0]['text'] and 'إرسال توصية' in sent[0]['text']
