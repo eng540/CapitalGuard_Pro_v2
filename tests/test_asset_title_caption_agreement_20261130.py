@@ -93,9 +93,51 @@ def test_asset_conflict_logs_the_disagreeing_values(caplog):
     def row(i, ft, val, mod):
         return NS(id=i, field_type=ft, value_json=val, normalized_value=val, span_text=str(val), status="CANDIDATE", review_status="PENDING",
                   provenance_json={"modality": mod}, extractor_version="t")
-    rows = [row(1, "ASSET", "SHELL", "TEXT"), row(2, "ASSET", "SHELLUSDT", "IMAGE")]
+    rows = [row(1, "ASSET", "SHELL", "TEXT"), row(2, "ASSET", "SHELLX", "IMAGE")]
     with caplog.at_level(logging.WARNING):
         out = S()._build_projection(rows, raw_text="#shell", image_payload=None)
     assert "asset" in out["conflicting_fields"]
     msgs = [r.getMessage() for r in caplog.records if "asset conflict" in r.getMessage()]
-    assert msgs and "SHELL" in msgs[0] and "SHELLUSDT" in msgs[0] and "IMAGE" in msgs[0]
+    assert msgs and "SHELL" in msgs[0] and "SHELLX" in msgs[0] and "IMAGE" in msgs[0]
+
+
+def _proj(values):
+    from types import SimpleNamespace as NS
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService as S
+    rows = [NS(id=i, field_type="ASSET", value_json=v, normalized_value=v, span_text=v, status="CANDIDATE", review_status="PENDING",
+               provenance_json={"modality": "IMAGE" if i else "TEXT"}, extractor_version="t") for i, v in enumerate(values)]
+    return S()._build_projection(rows, raw_text="x", image_payload=None)
+
+
+import pytest
+
+@pytest.mark.parametrize("values,expected", [
+    (["SHELL", "SHELLUSDT"], "SHELLUSDT"),
+    (["SHELL/USDT", "SHELL"], "SHELL/USDT"),
+    (["BTCUSDT", "BTC"], "BTCUSDT"),
+    (["ETHUSDC", "ETH"], "ETHUSDC"),
+    (["SOLTETHERUS", "SOL"], "SOLTETHERUS"),
+])
+def test_same_base_and_one_quote_agree(values, expected):
+    out = _proj(values)
+    assert "asset" not in out["conflicting_fields"] and out["canonical"]["asset"] == expected
+
+
+@pytest.mark.parametrize("values", [
+    ["SHELL", "SHELX"],            # different base
+    ["BTCUSDT", "BTCUSDC"],        # different quote
+    ["SHELL", "SHELLX"],           # extra letters are a different asset
+    ["BTCUSDT", "ETHUSDT"],
+    ["SHELL", "SHELLUSDT", "SHELLUSDC"],
+])
+def test_different_base_or_quote_stays_a_conflict(values):
+    out = _proj(values)
+    assert "asset" in out["conflicting_fields"] and out["canonical"]["asset"] is None
+
+
+def test_conflict_log_truncates_each_value_to_20_chars(caplog):
+    import logging
+    with caplog.at_level(logging.WARNING):
+        _proj(["A" * 40, "B" * 40])
+    msg = [r.getMessage() for r in caplog.records if "asset conflict" in r.getMessage()][0]
+    assert "A" * 20 in msg and "A" * 21 not in msg and "B" * 21 not in msg

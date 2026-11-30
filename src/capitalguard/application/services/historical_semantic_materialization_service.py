@@ -227,6 +227,30 @@ class HistoricalSemanticMaterializationService:
         session.flush()
         return candidates
 
+    _QUOTE_SUFFIXES = ("TETHERUS", "USDT", "USDC", "BUSD")
+
+    @classmethod
+    def _collapse_asset_values(cls, values: list[str]) -> str | None:
+        """Several readings of one asset agree when they have the same base and at most one distinct quote
+        (SHELL, SHELLUSDT, SHELL/USDT). Different bases or different quotes stay a conflict. Returns the single
+        value to use (the quoted form when one exists) or None."""
+        parsed = []
+        for raw in values:
+            text = str(raw).upper().replace("/", "").replace("-", "").replace(" ", "")
+            base, quote = text, None
+            for suffix in cls._QUOTE_SUFFIXES:
+                if text.endswith(suffix) and len(text) - len(suffix) >= 2:
+                    base, quote = text[: -len(suffix)], suffix
+                    break
+            parsed.append((base, quote, str(raw)))
+        if len({b for b, _, _ in parsed}) != 1:
+            return None
+        quotes = {q for _, q, _ in parsed if q}
+        if len(quotes) > 1:
+            return None
+        quoted = [raw for _, q, raw in parsed if q]
+        return quoted[0] if quoted else parsed[0][2]
+
     @staticmethod
     def _distinct_values(items: list[HistoricalFinancialCandidate]) -> list[str]:
         return sorted({str(item.normalized_value) for item in items})
@@ -308,13 +332,17 @@ class HistoricalSemanticMaterializationService:
         for field, output in self._FIELD_MAP.items():
             rows = grouped.get(field, [])
             values = self._distinct_values(rows)
+            if field == "ASSET" and len(values) > 1:
+                collapsed = self._collapse_asset_values(values)
+                if collapsed is not None:
+                    values = [collapsed]
             if len(values) > 1:
                 conflicts.append(output)
                 if field == "ASSET":
                     # Ticker symbols are public; log which readings disagree and where each came from.
                     logging.getLogger(__name__).warning(
                         "asset conflict: values=%s modalities=%s",
-                        sorted(str(v) for v in values)[:4],
+                        sorted(str(v)[:20] for v in values)[:4],
                         sorted({str((r.provenance_json or {}).get("modality", "TEXT")) for r in rows}),
                     )
                 canonical[output] = None

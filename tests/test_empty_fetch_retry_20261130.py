@@ -60,8 +60,8 @@ def test_still_empty_stays_partial_and_other_partial_runs_are_not_refetched(db_s
 
 
 class _EndRecorder(_Flaky):
-    def __init__(self):
-        super().__init__(empty_calls=1)
+    def __init__(self, empty_calls=1):
+        super().__init__(empty_calls=empty_calls)
         self.ends = []
 
     def fetch(self, **kw):
@@ -85,3 +85,30 @@ def _receipt_id(db_session, sig):
     rec = db_session.execute(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.evidence_id == sig.evidence_id)).scalars().first()
     assert rec is not None
     return rec.id
+
+
+def _first_run(db_session, status, version=None):
+    sig, br, start, _ = _setup(db_session)
+    short_end = datetime(2026, 11, 30, 10, 0, 35, tzinfo=timezone.utc)
+    prov, svc = _EndRecorder(empty_calls=0), HistoricalMarketReplayService()
+    first = svc.replay_g6(db_session, signal_id=sig.id, materialization_id=br.id, start=start, replay_end=short_end, interval="5m", provider=prov)
+    run = first["run"]
+    run.status = status
+    if version:
+        run.replay_version = version
+    db_session.flush()
+    prov.ends.clear()
+    svc.retry_g6(db_session, receipt_id=_receipt_id(db_session, sig), provider=prov)
+    return prov, short_end
+
+
+def test_completed_run_reprocessed_for_stale_engine_keeps_its_stored_window(db_session):
+    prov, short_end = _first_run(db_session, "COMPLETED", version="old-engine")
+    assert prov.ends, "a stale engine version must be reprocessed"
+    assert all(e == short_end for e in prov.ends)
+
+
+def test_failed_run_refresh_is_extended_to_now(db_session):
+    prov, short_end = _first_run(db_session, "FAILED")
+    assert prov.ends and prov.ends[-1] > short_end
+    assert prov.ends[-1] >= datetime.now(timezone.utc) - timedelta(minutes=5)
