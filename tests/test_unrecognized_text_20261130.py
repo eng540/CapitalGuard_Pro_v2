@@ -237,3 +237,36 @@ def test_typed_photo_reaches_the_reader_instead_of_silence(monkeypatch):
     upd = Update.de_json({"update_id": _uid[0], "message": msg}, app.bot)
     _run(app, upd)
     assert calls == [msg["message_id"]]
+
+
+def test_photo_limiter_is_per_user_counted_once_per_read_with_one_notice_per_window():
+    ut._RATE.clear(); ut._PHOTO_DAY.clear(); ut._NOTICE.clear()
+    seq = [ut.photo_read_decision(7, now=1000.0 + i) for i in range(8)]
+    assert seq[:5] == ["ok"] * 5 and seq[5] == "notice" and seq[6:] == ["silent", "silent"]  # album of 8: 5 read, one notice
+    assert ut.photo_read_decision(8, now=1000.0) == "ok"                                    # another user is unaffected
+    assert ut.photo_read_decision(7, now=1000.0 + 61) == "ok"                               # window passed
+    ut._RATE.clear(); ut._PHOTO_DAY.clear(); ut._NOTICE.clear()
+    out = [ut.photo_read_decision(9, now=t * 100.0) for t in range(45)]                      # spread out: only the day cap bites
+    assert out[:40] == ["ok"] * 40 and out[40] == "notice"
+
+
+def test_photo_taken_by_another_handler_is_not_read(monkeypatch):
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hh
+    calls = []
+
+    async def fake(update, context):
+        calls.append(1)
+
+    monkeypatch.setattr(hh, "direct_historical_forward_handler", fake)
+    app, bot = _build()
+    ut._RATE.clear(); ut._PHOTO_DAY.clear(); ut._NOTICE.clear()
+    _uid[0] += 1
+    msg = {"message_id": _uid[0], "date": 1700000000, "chat": {"id": 5, "type": "private"},
+           "from": {"id": 5, "is_bot": False, "first_name": "u"},
+           "photo": [{"file_id": "f", "file_unique_id": "u", "width": 10, "height": 10}]}
+    upd = Update.de_json({"update_id": _uid[0], "message": msg}, app.bot)
+    app.user_data[5]["last_input_state"] = 1  # a flow is waiting for input: it owns the update
+    import os; _ctl = os.environ.get("CTL")
+    if _ctl: app.user_data[5].clear()
+    _run(app, upd)
+    assert calls == []

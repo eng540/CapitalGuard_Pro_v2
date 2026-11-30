@@ -724,6 +724,57 @@ def _price_text(v) -> str:
     return "-"
 
 
+def checked_reading(data):
+    """The reading shown for a message with no channel: the same fixed schema as the ai-service (asset text, side
+    LONG/SHORT, finite numbers, targets a list of numbers or {price}); anything else is not shown. Returns a clean dict
+    or None."""
+    import math
+    from decimal import Decimal
+
+    if not isinstance(data, dict):
+        return None
+
+    def num(v):
+        if isinstance(v, bool) or v is None:
+            return None
+        try:
+            d = Decimal(str(v.get("price") if isinstance(v, dict) else v))
+        except Exception:
+            return None
+        return d if d.is_finite() else None
+
+    out = {}
+    asset = data.get("asset")
+    if asset not in (None, ""):
+        if not isinstance(asset, str) or not re.fullmatch(r"[A-Za-z0-9/_\-]{2,20}", asset.strip()):
+            return None
+        out["asset"] = asset.strip().upper()
+    side = data.get("side")
+    if side not in (None, ""):
+        side = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG", "SHORT": "SHORT", "SELL": "SHORT", "بيع": "SHORT"}.get(str(side).strip().upper())
+        if side is None:
+            return None
+        out["side"] = side
+    for key in ("entry", "stop_loss"):
+        if data.get(key) not in (None, ""):
+            d = num(data[key])
+            if d is None:
+                return None
+            out[key] = d
+    targets = data.get("targets")
+    if targets not in (None, ""):
+        if not isinstance(targets, list):
+            return None
+        clean = []
+        for t in targets:
+            d = num(t)
+            if d is None:
+                return None
+            clean.append(d)
+        out["targets"] = clean
+    return out if not _all_empty(out) else None
+
+
 def unverified_reading_text(data) -> str:
     """Reply for a signal that has no verifiable channel origin (typed text, a typed photo, a hidden-origin forward).
     It is shown as a reading only: nothing is staged, replayed or executed, so it never goes through the channel card
@@ -814,12 +865,12 @@ async def direct_historical_forward_handler(
     if details.get("source_chat_id") is None:
         # No verifiable channel origin: never stage (staging rejects it and the card came out empty). Show the reading.
         reading = None
-        if decision is not None and decision.stage and decision.data and not _all_empty(decision.data):
-            reading = decision.data
-        elif image_result is not None:
-            reading = image_result if isinstance(image_result, dict) else getattr(image_result, "__dict__", None)
+        if decision is not None and decision.stage and decision.data:
+            reading = checked_reading(decision.data)
+        if reading is None and isinstance(image_result, dict):
+            reading = checked_reading(image_result.get("data"))
         mark_retry_done(db_session)
-        if reading and not _all_empty(reading):
+        if reading:
             await message.reply_text(unverified_reading_text(reading), do_quote=True)
         else:
             await _reject_unstaged(message, NON_SIGNAL)

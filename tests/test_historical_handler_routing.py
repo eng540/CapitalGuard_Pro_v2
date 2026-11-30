@@ -426,3 +426,20 @@ def test_unverified_reading_text_never_prints_placeholders_as_values():
     t = h.unverified_reading_text({"asset": "SOLUSDT", "side": "SHORT", "entry": 150, "stop_loss": 155,
                                    "targets": [{"price": 145}, {"price": 140}, 135]})
     assert "1) 145  2) 140  3) 135" in t and "المصدر" not in t
+
+
+def test_checked_reading_enforces_the_schema_before_anything_is_shown():
+    ok = h.checked_reading({"asset": "btcusdt", "side": "buy", "entry": "100", "stop_loss": 90, "targets": [110, {"price": 120}]})
+    assert ok["asset"] == "BTCUSDT" and ok["side"] == "LONG" and len(ok["targets"]) == 2
+    for bad in ({"asset": "BTC", "side": "UP"}, {"entry": "soon"}, {"entry": float("nan")}, {"targets": "1,2"},
+                {"targets": [1, None]}, {"asset": {"x": 1}}, {}, None, {"asset": None, "targets": []}):
+        assert h.checked_reading(bad) is None
+
+
+def test_image_without_channel_shows_the_data_not_the_envelope(monkeypatch):
+    img = {"status": "success", "data": {"asset": "ZKCUSDT", "side": "LONG", "entry": 0.15, "stop_loss": 0.14, "targets": [0.17]}}
+    e = Env(monkeypatch, "", media={"file_id": "f"}, image=img)
+    _no_origin(monkeypatch)
+    e.run()
+    assert e.staged == [] and len(e.replies) == 1 and "ZKCUSDT" in e.replies[0] and "0.17" in e.replies[0]
+    assert "status" not in e.replies[0] and "__" not in e.replies[0]
