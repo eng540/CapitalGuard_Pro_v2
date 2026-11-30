@@ -516,3 +516,16 @@ def test_glossary_definition_lines_are_not_unpriced_entries():
     r = _celr([{"price": "0.0019", "pct": None, "evidence": "Entry - 0.0019"}])
     out, _ = run([r], text=text)
     assert out.status == S.READ and "UNPRICED_ENTRY" not in codes(out)
+
+
+def test_number_cut_off_by_an_ellipsis_is_never_a_price_4193_regression():
+    text = "#ABC Short Entry - 0.5000 Stop - 0.6000 Targets TP1: 0.4"
+    text = "#ABC Short Entry - 0.5000 Stop - 0.6000 Targets TP1: 0.4\u2026"
+    r = {"message_kind": "RESULT", "asset": {"value": "ABC", "evidence": "#ABC"},
+         "side": {"value": "SHORT", "source": "STATED", "evidence": "Short"},
+         "entries": [{"price": "0.5000", "evidence": "Entry - 0.5000"}],
+         "stop_loss": {"value": "0.6000", "evidence": "Stop - 0.6000"},
+         "targets": [{"price": "0.4", "evidence": "TP1: 0.4"}],
+         "market": {"value": None, "evidence": ""}}
+    out, _ = run([r] * 3, text=text)
+    assert out.status == S.NEEDS_REVIEW and "TRUNCATED_VALUE" in codes(out)

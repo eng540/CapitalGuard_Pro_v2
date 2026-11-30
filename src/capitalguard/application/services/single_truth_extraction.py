@@ -288,6 +288,14 @@ def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: l
     if len(_norm(evidence)) > MAX_EVIDENCE:
         out.append(Failure("EVIDENCE_TOO_LONG", label, f"evidence must be one short phrase of at most {MAX_EVIDENCE} characters"))
         return
+    ev_n = _norm(evidence)
+    start = text_n.find(ev_n)
+    while start != -1:
+        tail = text_n[start + len(ev_n): start + len(ev_n) + 3]
+        if ev_n[-1:].isdigit() and (tail.startswith("\u2026") or tail.startswith("...")):
+            out.append(Failure("TRUNCATED_VALUE", label, "the message is cut off right after this number; a truncated figure is not a price"))
+            return
+        start = text_n.find(ev_n, start + 1)
     for m in _MULT_SFX.finditer(_norm(evidence)):
         d = _to_decimal(m.group(1))
         if d is not None and d * {"k": 1000, "m": 1000000}.get(m.group(2), 1) in prices:
