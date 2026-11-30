@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, text
 
 # Infrastructure & Domain Imports
-from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
 from capitalguard.infrastructure.db.models import (
     Recommendation, RecommendationEvent, UserTradeEvent,
     Channel,
@@ -260,7 +260,7 @@ class CreationService:
     async def _notify_user_trade_update(self, user_id: int, text: str):
         """إشعار المحلل بحالة النشر."""
         try:
-            with session_scope() as session:
+            with independent_read_session() as session:
                 user = UserRepository(session).find_by_id(user_id)
                 if user: 
                     await self._call_notifier_maybe_async(self.notifier.send_private_text, chat_id=user.telegram_user_id, text=text)

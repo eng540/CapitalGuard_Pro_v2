@@ -123,7 +123,7 @@ async def test_notify_user_trade_update_propagates_baseexception(monkeypatch, ex
         def __exit__(self, *a):
             return False
 
-    monkeypatch.setattr(cs, "session_scope", lambda: Boom())
+    monkeypatch.setattr(cs, "independent_read_session", lambda: Boom())
     with pytest.raises(exc):
         await svc._notify_user_trade_update(1, "x")
 
@@ -139,7 +139,7 @@ async def test_notify_user_trade_update_ordinary_error_still_swallowed(monkeypat
         def __exit__(self, *a):
             return False
 
-    monkeypatch.setattr(cs, "session_scope", lambda: Boom())
+    monkeypatch.setattr(cs, "independent_read_session", lambda: Boom())
     assert await svc._notify_user_trade_update(1, "x") is None
 
 

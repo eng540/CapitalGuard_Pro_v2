@@ -20,7 +20,7 @@ from sqlalchemy import func, select, and_
 from sqlalchemy.orm import selectinload
 
 # Infrastructure & Domain Imports
-from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
 from capitalguard.infrastructure.db.models import (
     PublishedMessage, Recommendation, RecommendationEvent, User,
     RecommendationStatusEnum, UserTrade, 
@@ -167,7 +167,7 @@ class TradeService:
 
     async def _notify_user_trade_update(self, user_id: int, text: str):
         try:
-            with session_scope() as session:
+            with independent_read_session() as session:
                 user = UserRepository(session).find_by_id(user_id)
                 if not user:
                     logger.warning(f"Cannot notify UserTrade update, user DB ID {user_id} not found.")

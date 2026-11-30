@@ -126,7 +126,7 @@ def test_private_notification_failure_logs_type_only(caplog, monkeypatch):
         raise TimeoutError(SECRET)
         yield
 
-    monkeypatch.setattr(ts, "session_scope", boom)
+    monkeypatch.setattr(ts, "independent_read_session", boom)
     with caplog.at_level(logging.DEBUG):
         asyncio.run(s._notify_user_trade_update(1, "hi"))
     _clean(caplog, "TimeoutError")
