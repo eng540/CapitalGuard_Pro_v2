@@ -47,7 +47,10 @@ def test_non_signal_text_is_a_content_result_not_a_provider_failure(monkeypatch)
     assert [r.model for r in router.routes_for("text")] == ["m0", "m1"]
 
 
-@pytest.mark.parametrize("content", [json.dumps({"error": "Missing data"})])
+@pytest.mark.parametrize("content", [
+    json.dumps({"error": "Missing data"}), "no trading signal here", "[]",
+    json.dumps({"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []}),
+])
 def test_every_non_signal_form_is_content_not_failure(monkeypatch, content):
     router = _router(monkeypatch)
     calls = _install(monkeypatch, router, {"choices": [{"message": {"content": content}}]})
@@ -57,23 +60,36 @@ def test_every_non_signal_form_is_content_not_failure(monkeypatch, content):
 
 
 @pytest.mark.parametrize("content", [
-    "no trading signal here", "[]", "{not json",
-    json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1, "stop_loss": 1, "targets": []}),   # side not in the schema
-    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": "soon", "stop_loss": 1, "targets": []}),  # entry not a number
-    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": "95,94"}),  # targets not a list
+    "{not json",
+    json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1, "stop_loss": 1, "targets": []}),            # side not in the schema
+    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": "soon", "stop_loss": 1, "targets": []}),     # entry not a number
+    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": "95,94"}),     # targets not a list
+    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": [{"price": "x"}]}),
+    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": [95, None]}),
+    '{"asset": "BTCUSDT", "side": "LONG", "entry": NaN, "stop_loss": 1, "targets": []}',
+    '{"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": Infinity, "targets": []}',
 ])
-def test_prose_or_schema_breaking_output_is_never_parsed_it_switches_route(monkeypatch, content):
+def test_schema_breaking_output_is_never_parsed_it_switches_route_without_feeding_the_circuit(monkeypatch, content):
     router = _router(monkeypatch)
     calls = _install(monkeypatch, router, {"choices": [{"message": {"content": content}}]})
     out = asyncio.run(llm_parser._parse_with_configured_routes("hello"))
-    assert calls[:2] == ["m0", "m1"]                      # the next route was tried
-    assert out == {"__error_code__": "provider_unavailable"}  # every route malformed: not a verdict, the queue retries
+    assert calls[:2] == ["m0", "m1"]                           # the next route was tried
+    assert out == {"__error_code__": "provider_unavailable"}   # every route malformed: not a verdict, the queue retries
+    assert router._circuits == {}                              # a bad answer is not a 5xx: the circuit is untouched
+
+
+def test_partial_and_targets_only_objects_are_valid_and_not_rejected():
+    from services import llm_parser as lp
+    assert lp._schema_ok({"asset": "BTCUSDT", "side": "LONG", "entry": 60000})
+    assert lp._schema_ok({"targets": [{"price": 95000}, 94000]})
+    assert lp._classify_llm_output(json.dumps({"targets": [95000, 94000]}))[0] in {"ok", "content"}  # never "malformed"
+    assert lp._classify_llm_output(json.dumps({"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []}))[0] == "content"
 
 
 def test_a_valid_object_after_a_malformed_route_is_used(monkeypatch):
     router = _router(monkeypatch)
     good = {"asset": "BTCUSDT", "side": "LONG", "entry": 60000, "stop_loss": 59500, "targets": [60500, 61000]}
-    answers = iter(["Sure! the signal is long btc", json.dumps(good)])
+    answers = iter([json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1}), json.dumps(good)])
     async def post(url, headers, payload):
         return True, {"choices": [{"message": {"content": next(answers)}}]}, 200, ""
     monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)

@@ -92,42 +92,62 @@ def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
 def _is_number(value) -> bool:
     if isinstance(value, bool):
         return False
-    if isinstance(value, (int, float)):
-        return True
     try:
-        float(str(value).replace(",", ""))
-        return True
-    except ValueError:
+        number = float(str(value).replace(",", "")) if not isinstance(value, (int, float)) else float(value)
+    except (TypeError, ValueError):
         return False
+    return number == number and number not in (float("inf"), float("-inf"))  # no nan, no inf
+
+
+def _present(value) -> bool:
+    return value is not None and value != "" and value != []
 
 
 def _schema_ok(data: Dict[str, Any]) -> bool:
-    """The fixed signal schema: asset (string), side (LONG or SHORT), entry and stop_loss (numbers), targets (list)."""
+    """The fixed signal schema. Every field may be null or missing (a partial signal still saves); a field that IS
+    present must have the right type: asset string, side LONG or SHORT, entry and stop_loss finite numbers, targets a
+    list whose items are finite numbers or objects with a finite price."""
     if not isinstance(data, dict):
         return False
-    if not isinstance(data.get("asset"), str) or not data["asset"].strip():
+    if _present(data.get("asset")) and not (isinstance(data["asset"], str) and data["asset"].strip()):
         return False
-    if str(data.get("side", "")).strip().upper() not in {"LONG", "SHORT"}:
+    if _present(data.get("side")) and str(data["side"]).strip().upper() not in {"LONG", "SHORT"}:
         return False
     for key in ("entry", "stop_loss"):
-        if not _is_number(data.get(key)):
+        if _present(data.get(key)) and not _is_number(data[key]):
             return False
     targets = data.get("targets")
-    return isinstance(targets, list)
+    if targets is None:
+        return True
+    if not isinstance(targets, list):
+        return False
+    for item in targets:
+        price = item.get("price") if isinstance(item, dict) else item
+        if not _is_number(price):
+            return False
+    return True
+
+
+def _all_null(data: Dict[str, Any]) -> bool:
+    return not any(_present(data.get(key)) for key in ("asset", "side", "entry", "stop_loss", "targets"))
 
 
 def _classify_llm_output(raw: str):
     """("ok", data) | ("content", None) | ("malformed", None).
-    malformed = not a JSON object, or an object that breaks the schema: the route is counted as failed and the next
-    route answers. content = valid JSON that says there is no signal (or inconsistent numbers): a verdict."""
+    content = the model answered "no signal": plain prose without a JSON object, [], {"error": ...} or an all-null
+    object. malformed = text that holds a JSON object that does not parse or breaks the types: the next route answers
+    (this is not a provider failure and does not feed the circuit)."""
+    text = (raw or "").strip()
+    if "{" not in text:
+        return "content", None  # prose or []: a verdict, never parsed for numbers
     try:
         json_str = _safe_outer_json_extract(raw)
         data = json.loads(json_str) if json_str else None
     except Exception:
-        data = None
+        return "malformed", None
     if not isinstance(data, dict):
         return "malformed", None
-    if data.get("error"):
+    if data.get("error") or _all_null(data):
         return "content", None
     if not _schema_ok(data):
         return "malformed", None
@@ -153,8 +173,8 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             raw_text = extract_text_response(body)
             verdict, parsed = _classify_llm_output(raw_text)
             if verdict == "malformed" and (raw_text or "").strip():
-                # Prose or a schema-breaking object is never parsed: count the route as failed and try the next one.
-                router.record_failure(route, 200)
+                # A schema-breaking object is never parsed: try the next route. Not a provider failure, so the circuit
+                # is not fed (a 5xx and a bad answer are different things).
                 log.warning("AI text route returned malformed output route=%s status=%s", route.route_name, status)
                 continue
             if parsed:
