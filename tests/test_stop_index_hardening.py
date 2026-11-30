@@ -391,6 +391,8 @@ async def test_refresh_failure_after_commit_cannot_lose_the_committed_stop(db_se
     fails afterwards must not skip the patch, and must not turn the committed edit into a failure."""
     _, rec, svc, life, closer = await _setup(db_session, monkeypatch)
     rid = rec.id
+    rec.stop_loss = Decimal("1667")  # the value "committed" by the stand-in session below
+    db_session.commit()
     st = {"dead": False}
 
     class FakeRec:

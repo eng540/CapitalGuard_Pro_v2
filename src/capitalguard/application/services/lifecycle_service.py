@@ -140,24 +140,37 @@ class LifecycleService:
 
     # --- Internal Core Methods ---
     @staticmethod
-    def _stop_snapshot(obj: Any):
-        """(item_type, id, stop) read BEFORE commit: after commit the instance is expired and a failing refresh or
-        reload must not be able to lose the stop that was just committed."""
+    def _stop_snapshot(session: Any, obj: Any):
+        """[(item_type, id, stop), ...] read BEFORE commit: the edited item plus every tracked follower whose stop was
+        mirrored in this same commit scope (recorded by _sync_tracked_trades_from_recommendation). After commit the
+        instances are expired, and a failing refresh or reload must not be able to lose what was just committed."""
+        entries = []
         try:
             item_type = "recommendation" if isinstance(obj, Recommendation) else "user_trade" if isinstance(obj, UserTrade) else None
-            if item_type is None:
-                return None
-            return (item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None))
+            if item_type is not None:
+                entries.append((item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None)))
         except Exception as _e:
             logger.error("Stop snapshot before commit failed (%s)", type(_e).__name__)
-            return None
+        info = getattr(session, "info", None)
+        if isinstance(info, dict):
+            latest = {}
+            for ent in info.pop("cg_follower_stops", []):
+                latest[(ent[0], ent[1])] = ent  # a retried edit in the same session: the last one wins
+            entries.extend(latest.values())
+        return entries or None
 
     def _refresh_alert_index_after_commit(self, snapshot: Any) -> None:
-        try:
-            if snapshot is not None:
-                self.alert_service.apply_committed_stop(*snapshot)
-        except Exception as _e:
-            logger.error("Stop patch after commit failed (%s)", type(_e).__name__)
+        for entry in (snapshot or []):
+            try:
+                self.alert_service.apply_committed_stop(*entry)
+            except Exception as _e:
+                logger.error("Stop patch after commit failed (%s)", type(_e).__name__)
+            try:
+                verdict = self.alert_service.reconcile_stop_from_db(entry[0], entry[1])
+                if verdict in ("read_failed", "unsettled"):
+                    logger.error("Stop reconcile after commit: %s; relying on the scheduled rebuild.", verdict)
+            except Exception as _e:
+                logger.error("Stop reconcile after commit failed (%s)", type(_e).__name__)
         try:
             self.alert_service.schedule_rebuild_index()
         except Exception as _e:
@@ -172,7 +185,7 @@ class LifecycleService:
         logged (type only) and returns False instead of raising: the edit is committed and the caller must not be
         told it failed. A commit failure (or anything before the commit) still rolls back and raises."""
         committed = False
-        snapshot = self._stop_snapshot(obj) if (rebuild_alerts and self.alert_service) else None
+        snapshot = self._stop_snapshot(session, obj) if (rebuild_alerts and self.alert_service) else None
         try:
             session.commit()
             committed = True
@@ -202,6 +215,8 @@ class LifecycleService:
                 return False
             logger.error("Commit dispatch failed (%s)", type(e).__name__)
             session.rollback()
+            if isinstance(getattr(session, "info", None), dict):
+                session.info.pop("cg_follower_stops", None)
             # ✅ CRITICAL FIX: Re-raise to notify caller of failure
             raise
 
@@ -410,6 +425,9 @@ class LifecycleService:
             else:
                 if "stop_loss" in event_data:
                     trade.stop_loss = event_data["stop_loss"]
+                    _info = getattr(session, "info", None)
+                    if isinstance(_info, dict):  # same commit scope: patched with the source edit after commit
+                        _info.setdefault("cg_follower_stops", []).append(("user_trade", trade.id, trade.stop_loss))
                 if "targets" in event_data:
                     trade.targets = event_data["targets"]
                 if "entry" in event_data and trade.status != UserTradeStatusEnum.ACTIVATED:

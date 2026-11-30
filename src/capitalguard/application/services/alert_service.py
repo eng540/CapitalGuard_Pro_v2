@@ -903,6 +903,49 @@ class AlertService:
             lambda: self.add_trigger_data(item_data), "add_trigger_data"
         )
 
+    def _cached_stop(self, item_type: str, item_id: Any) -> Optional[Decimal]:
+        with self._diag_lock:
+            for lst in list(self.active_triggers.values()):
+                for t in list(lst):
+                    if t.get("id") == item_id and t.get("item_type") == item_type:
+                        try:
+                            return t["stop_loss"] if isinstance(t["stop_loss"], Decimal) else Decimal(str(t["stop_loss"]))
+                        except Exception:
+                            return None
+        return None
+
+    def reconcile_stop_from_db(self, item_type: str, item_id: Any, max_rounds: int = 3) -> str:
+        """Patch-then-verify. After a patch, read the committed stop and, if the cache differs, patch the DB value
+        and verify again. Whichever patcher applies last verifies AFTER its own apply, so a late, out-of-order patch
+        of an older commit is corrected by its own verification, and a commit after the verification read brings its
+        own patch and verification. Returns 'ok', 'not_in_index', 'read_failed' or 'unsettled'. Never raises.
+        On 'read_failed' nothing is claimed: the scheduled rebuild (bounded retry) is the only remaining correction."""
+        try:
+            from capitalguard.infrastructure.db.models import Recommendation as _Rec, UserTrade as _UT
+            model = _Rec if item_type == "recommendation" else _UT if item_type == "user_trade" else None
+            if model is None:
+                return "not_in_index"
+            for _ in range(max_rounds):
+                try:
+                    with session_scope() as session:
+                        row = session.query(model.stop_loss).filter(model.id == item_id).first()
+                    db_stop = None if row is None else row[0]
+                except Exception as _e:
+                    log.error("Stop reconcile read failed (%s)", type(_e).__name__)
+                    return "read_failed"
+                if db_stop is None:
+                    return "not_in_index"
+                cached = self._cached_stop(item_type, item_id)
+                if cached is None:
+                    return "not_in_index"
+                if cached == (db_stop if isinstance(db_stop, Decimal) else Decimal(str(db_stop))):
+                    return "ok"
+                self.apply_committed_stop(item_type, item_id, db_stop)
+            return "unsettled"
+        except Exception as _e:
+            log.error("Stop reconcile failed (%s)", type(_e).__name__)
+            return "read_failed"
+
     async def build_triggers_index(self) -> bool:
         log.info("AlertService: Building triggers index from DB...")
         with self._diag_lock:
