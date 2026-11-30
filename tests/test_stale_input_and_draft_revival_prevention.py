@@ -228,3 +228,119 @@ def test_lookup_failure_fails_closed():
     with patch.object(ch, "show_review_card", new_callable=AsyncMock) as card:
         asyncio.run(ch.standalone_reply_handler(upd, ctx))
     card.assert_not_awaited()
+
+
+# ---- reply-path contract: a Telegram "reply" to the edit prompt goes group 0 (master) THEN group 2 (handle_text_input) ----
+def _reply_path(ctx, text="new notes"):
+    """Group 0 reply handler first, then the group-2 text input, as PTB runs one handler per group for one update."""
+    life = MagicMock(); life.update_entry_and_notes_async = AsyncMock()
+    upd, msg = _upd(text)
+    real = ch.master_reply_handler
+    async def via(update, context):
+        return await _unwrap(real)(update, context, MagicMock(), SimpleNamespace(id=1, user_type=None))
+    async def both():
+        with patch.object(ch, "master_reply_handler", via):
+            await ch.standalone_reply_handler(upd, ctx)
+        with patch.object(mh, "get_service", return_value=life):
+            try:
+                await mh.PortfolioController.handle_text_input(upd, ctx, MagicMock(), SimpleNamespace(telegram_user_id=UID))
+            except Exception:
+                pass
+    asyncio.run(both())
+    return life
+
+
+def test_reply_to_the_edit_prompt_still_applies_through_the_group2_fallback():
+    state = {"action": "edit_notes", "rec_id": 4242, "chat_id": 1, "message_id": 2}
+    ctx = SimpleNamespace(user_data={ch.AWAITING_INPUT_KEY: dict(state), ch.LAST_INPUT_STATE_KEY: dict(state)},
+                          application=_live_app(), bot=SimpleNamespace(username="b"))
+    life = _reply_path(ctx)
+    life.update_entry_and_notes_async.assert_awaited_once()
+    assert life.update_entry_and_notes_async.await_args.args[0] == 4242
+
+
+def test_management_timeout_cleanup_keeps_last_input_state_for_the_reply_path():
+    ctx = SimpleNamespace(user_data={ch.AWAITING_INPUT_KEY: {"a": 1}, ch.LAST_INPUT_STATE_KEY: {"b": 2}})
+    ch.clean_management_state(ctx)
+    assert ch.AWAITING_INPUT_KEY not in ctx.user_data and ctx.user_data[ch.LAST_INPUT_STATE_KEY] == {"b": 2}
+
+
+# ---- differing chat/user ids, PTB contract, startup reset ----
+CHAT = 555000111
+
+
+def _upd_chat(text="x"):
+    upd, msg = _upd(text)
+    upd.effective_chat = SimpleNamespace(id=CHAT)
+    return upd, msg
+
+
+def test_gate_uses_the_chat_and_user_key_when_the_ids_differ():
+    conv = _creation_conv(_live_app())
+    # live conversation stored under the real (chat, user) key
+    conv._conversations[(CHAT, UID)] = ch.AWAITING_REVIEW
+    try:
+        ctx = _draft_ctx(5)
+        upd, _ = _upd_chat("note")
+        with patch.object(ch, "show_review_card", new_callable=AsyncMock):
+            _standalone(upd, ctx)
+        assert ctx.user_data[ch.DRAFT_KEY]["notes"] == "note"
+    finally:
+        conv._conversations.pop((CHAT, UID), None)
+    # a state stored under (user, user) or (chat, chat) must NOT activate it
+    for wrong in ((UID, UID), (CHAT, CHAT)):
+        conv._conversations[wrong] = ch.AWAITING_REVIEW
+        try:
+            ctx = _draft_ctx(5)
+            upd, _ = _upd_chat("note")
+            with patch.object(ch, "show_review_card", new_callable=AsyncMock) as card:
+                _standalone(upd, ctx)
+            card.assert_not_awaited()
+            assert ctx.user_data[ch.DRAFT_KEY]["notes"] == "orig"
+        finally:
+            conv._conversations.pop(wrong, None)
+
+
+def test_ptb_contract_the_gate_depends_on():
+    """Upgrade contract: the gate reads ConversationHandler._conversations keyed by _get_key(update).
+    If PTB is upgraded, this test must be re-read before the gate is trusted."""
+    import telegram
+    assert telegram.__version__ == "21.4"  # requirements.txt pins python-telegram-bot==21.4
+    conv = _creation_conv(_live_app())
+    assert isinstance(conv._conversations, dict)
+    upd, _ = _upd_chat()
+    from telegram import Update
+    real = SimpleNamespace(effective_chat=SimpleNamespace(id=CHAT), effective_user=SimpleNamespace(id=UID))
+    assert conv._get_key(real) == (CHAT, UID)
+    assert conv.per_chat and conv.per_user and not conv.per_message
+
+
+def test_requirements_pin_matches_the_tested_ptb_version():
+    import pathlib
+    req = (pathlib.Path(__file__).resolve().parents[1] / "requirements.txt").read_text()
+    assert "python-telegram-bot[persistence,job-queue]==21.4" in req
+
+
+def test_startup_deletes_the_persisted_conversation_states_before_the_app_is_built():
+    import inspect
+    from capitalguard.interfaces.api import main as api_main
+    src = inspect.getsource(api_main)
+    delete = src.index("redis_client.delete(persistence.conversations_key)")
+    build = src.index("bootstrap_app(persistence=persistence)")
+    assert delete < build
+    # and that key is the one RedisPersistence loads conversation states from
+    class R:
+        def __init__(self): self.h = {}
+        def hset(self, n, k, v): self.h.setdefault(n, {})[k] = v
+        def hgetall(self, n): return dict(self.h.get(n, {}))
+        def hget(self, n, k): return self.h.get(n, {}).get(k)
+        def hdel(self, n, k): self.h.get(n, {}).pop(k, None)
+        def delete(self, n): self.h.pop(n, None)
+        def get(self, k): return None
+        def set(self, k, v): pass
+    r = R()
+    p = api_main.RedisPersistence(r)
+    asyncio.run(p.update_conversation("recommendation_creation", (CHAT, UID), ch.AWAITING_REVIEW))
+    assert asyncio.run(p.get_conversations("recommendation_creation")) == {(CHAT, UID): ch.AWAITING_REVIEW}
+    r.delete(p.conversations_key)
+    assert asyncio.run(p.get_conversations("recommendation_creation")) == {}

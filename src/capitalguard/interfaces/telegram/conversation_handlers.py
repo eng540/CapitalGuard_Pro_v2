@@ -201,7 +201,6 @@ def clean_management_state(context: ContextTypes.DEFAULT_TYPE):
     ]
     for key in keys_to_pop:
         context.user_data.pop(key, None)
-    context.user_data.pop(LAST_INPUT_STATE_KEY, None)
     log.debug(f"All management conversation states cleared for user {getattr(context, '_user_id', '<unknown>')}.")
 
 def update_management_activity(context: ContextTypes.DEFAULT_TYPE):
@@ -1090,6 +1089,7 @@ async def cancel_management_conversation(update: Update, context: ContextTypes.D
     message_id = context.user_data.get(ORIGINAL_MESSAGE_MESSAGE_ID_KEY)
     
     clean_management_state(context)
+    clear_stray_input_state(context)  # explicit cancel only; timeout cleanup must keep the fallback (reply path)
 
     if update.callback_query:
         try: await update.callback_query.answer("Cancelled")
