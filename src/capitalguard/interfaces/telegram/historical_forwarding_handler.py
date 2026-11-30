@@ -15,7 +15,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
 from capitalguard.application.services.historical_ai_routing import PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
-from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call
+from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
@@ -204,31 +204,19 @@ async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
         log.warning("Historical AI shadow task failed: error_type=%s", type(exc).__name__)
 
 
-async def _store_live_record(receipt_id, record):
-    """Persist the live AI-first record (with contract) under metadata_json["ai_routing"]. Own session, never raises."""
+def _receipt_needs_review(session, receipt_id) -> bool:
+    """True when the receipt was staged in AI_FIRST mode and its record says review (or the record is missing)."""
     try:
-        for delay in (0.0,) + tuple(STORE_RETRY_DELAYS):
-            if delay:
-                await asyncio.sleep(delay)
-            result = await asyncio.to_thread(_shadow_store_once, receipt_id, record)
-            if result != MISSING:
-                return
-        log.warning("Live AI-first record abandoned: error_type=ReceiptNotVisible")
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        log.warning("Live AI-first record task failed: error_type=%s", type(exc).__name__)
-
-
-def _spawn_live_record(receipt, record):
-    try:
-        if record is None or not getattr(receipt, "id", None):
-            return
-        task = asyncio.get_running_loop().create_task(_store_live_record(receipt.id, record))
-        _SHADOW_TASKS.add(task)
-        task.add_done_callback(_SHADOW_TASKS.discard)
-    except Exception as exc:
-        log.warning("Live AI-first record spawn failed: error_type=%s", type(exc).__name__)
+        if not receipt_id:
+            return False
+        receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
+        md = dict(getattr(receipt, "metadata_json", None) or {})
+        if md.get("needs_review") is True:
+            return True
+        rec = md.get("ai_routing")
+        return isinstance(rec, dict) and rec.get("mode") == "AI_FIRST" and rec.get("needs_review") is True
+    except Exception:
+        return False
 
 
 def _spawn_shadow(receipt, raw_text, local, ai_url, user_id, live_decision=None):
@@ -440,6 +428,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     extracted_item = dict(parsed_data)
                     extracted_item["_receipt_id"] = record_metadata.get("forwarding_receipt_id")
                     extracted_item["_semantic_status"] = semantic_projection.get("status")
+                    if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
+                        extracted_item["_needs_review"] = True
                     extracted_items.append(extracted_item)
             forwarding_service = HistoricalForwardingService()
             auto_progression = forwarding_service.auto_progress_canonical_batch(
@@ -586,6 +576,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     allowed_actions=allowed_actions,
                     callback_data_factory=callback_factory,
                     possible_duplicate_of=(extracted_items[0].get("_possible_duplicate_of") if extracted_items else None),
+                    needs_review=bool(extracted_items and extracted_items[0].get("_needs_review")),
                 )
             elif preview.total_records == 1:
                 summary_view = build_single_result_card(
@@ -697,7 +688,9 @@ async def direct_historical_forward_handler(
             # the local parser is the fallback when AI is unavailable. Default OFF = the existing local-first path.
             _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
             decision = await route_text_ai_first(local, forwarded_input.raw_text, _call)
-            live_rec = live_record(decision, forwarded_input.raw_text, local, _model_info)
+            # Verify the AI reading against the source BEFORE staging: an unbound price makes it PARTIAL (review).
+            decision, _contract = gate_ai_decision(decision, forwarded_input.raw_text, local)
+            live_rec = live_record(decision, forwarded_input.raw_text, local, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
         else:
             decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
@@ -761,7 +754,18 @@ async def direct_historical_forward_handler(
     await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
     _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
-    _spawn_live_record(receipt, live_rec)
+    if live_rec is not None:
+        # Same transaction as staging. A missing or failed record is itself a review state (fail closed).
+        stored = store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt) if getattr(receipt, "id", None) else None
+        if stored != WRITTEN:
+            log.warning("Live AI-first record not written: result=%s", stored)
+            try:
+                md = dict(getattr(receipt, "metadata_json", None) or {})
+                md["needs_review"] = True
+                receipt.metadata_json = md
+                db_session.flush()
+            except Exception as exc:
+                log.warning("Live AI-first review flag failed: error_type=%s", type(exc).__name__)
     context.user_data[AUTO_BATCH_KEY] = batch.id
 
     if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):

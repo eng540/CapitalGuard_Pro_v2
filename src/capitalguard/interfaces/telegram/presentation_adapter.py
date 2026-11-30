@@ -344,6 +344,7 @@ def build_single_result_card(
     replay_result: Mapping[str, Any] | None = None,
     callback_data_factory: Callable[[str], str] | None = None,
     possible_duplicate_of: Any = None,
+    needs_review: bool = False,
 ) -> TelegramCardView:
     """Build a single-forward card with extraction and explicitly sourced outcome data."""
 
@@ -360,6 +361,8 @@ def build_single_result_card(
         callback_data_factory=callback_data_factory,
     )
     lines = [base.text]
+    if needs_review:
+        lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
     if possible_duplicate_of:
         lines.append(f"⚠️ قد تكون مكررة لصفقة سابقة ({_text(possible_duplicate_of)})")
     lines.extend(["", "<b>نتيجة ما عمله النظام</b>"])
@@ -488,6 +491,8 @@ def build_batch_summary(
             leverage = _value(item, "leverage")
             leverage_part = f" · رافعة {_text(leverage)}" if leverage else ""
             lines.append(f"{index}. <code>{_text(asset)}</code> · {_text(side)} · دخول {_text(entry)} · وقف {_text(stop_loss)}{leverage_part}")
+            if _value(item, "_needs_review"):
+                lines.append("   ⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
             duplicate_of = _value(item, "_possible_duplicate_of")
             if duplicate_of:
                 lines.append(f"   ⚠️ قد تكون مكررة لصفقة سابقة ({_text(duplicate_of)})")

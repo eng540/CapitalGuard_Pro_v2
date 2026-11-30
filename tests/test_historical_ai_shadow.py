@@ -316,7 +316,7 @@ def test_shadow_module_never_selects_a_model_or_provider():
 
 
 # ---- end to end through the real handler: OFF and SHADOW are indistinguishable to staging, reply and jobs ----
-def _run_handler(monkeypatch, mode, failure_class=None):
+def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, store_result="WRITTEN"):
     import inspect
     from datetime import datetime, timezone
     from types import SimpleNamespace
@@ -325,6 +325,8 @@ def _run_handler(monkeypatch, mode, failure_class=None):
     raw = inspect.unwrap(h.direct_historical_forward_handler)
     local_probe = PARSER.parse(BARE)
     decision = RoutingDecision(LOCAL_PARSED, True, "PARSED", local_probe.parser_path, local_probe.data, failure_class)
+    if decision_override is not None:
+        decision = decision_override
     rec = {"staged": [], "replies": [], "jobs": [], "shadow": [], "materialized": 0}
 
     async def route(local, text, ai_call):
@@ -339,7 +341,9 @@ def _run_handler(monkeypatch, mode, failure_class=None):
 
         def stage_direct_message(self, session, **kw):
             rec["staged"].append({k: v for k, v in kw.items() if k != "message"} | {"text": kw["message"].raw_text})
-            return SimpleNamespace(id=21, validation_status="STAGED")
+            r = SimpleNamespace(id=21, validation_status="STAGED", metadata_json={})
+            rec["receipt"] = r
+            return r
 
     async def materialize(*a, **k):
         rec["materialized"] += 1
@@ -354,8 +358,9 @@ def _run_handler(monkeypatch, mode, failure_class=None):
         rec["ai_first_calls"].append(ai_call is not None)
         return decision
 
-    async def fake_live_store(receipt_id, record):
+    def fake_store(session, receipt_id, record, model):
         rec["live_records"].append((receipt_id, record))
+        return store_result
 
     async def reply_text(text, **k):
         rec["replies"].append(text)
@@ -370,7 +375,7 @@ def _run_handler(monkeypatch, mode, failure_class=None):
 
     monkeypatch.setattr(h, "route_text", route)
     monkeypatch.setattr(h, "route_text_ai_first", route_ai_first)
-    monkeypatch.setattr(h, "_store_live_record", fake_live_store)
+    monkeypatch.setattr(h, "store_record", fake_store)
     monkeypatch.setattr(h, "FrictionlessIngestionService", Fake)
     monkeypatch.setattr(h, "_materialize_historical_content", materialize)
     monkeypatch.setattr(h, "_shadow_ai_routing", fake_shadow)
@@ -437,3 +442,52 @@ def test_ai_first_is_off_for_other_values_and_without_ai_url(monkeypatch):
     for value in ("ai_first", "AI-FIRST", "SHADOW", "OFF", ""):
         rec, _ = _run_handler(monkeypatch, value)
         assert rec["ai_first_calls"] == [], value
+
+
+def _ai_decision(stop):
+    from capitalguard.application.services.historical_ai_routing import RoutingDecision, AI_PARSED
+    data = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": stop,
+            "targets": [{"price": "110", "close_percent": 30.0}, {"price": "120", "close_percent": 70.0}]}
+    return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", data)
+
+
+def test_ai_first_unbound_price_is_staged_incomplete_and_marked_for_review(monkeypatch):
+    from capitalguard.application.services.temporal_decision_service import TemporalDecisionService as T
+    bad, _ = _run_handler(monkeypatch, "AI_FIRST", decision_override=_ai_decision("85"))  # 85 is not in the message
+    good, _ = _run_handler(monkeypatch, "AI_FIRST", decision_override=_ai_decision("90"))
+    (g_rid, g_rec), = good["live_records"]
+    (b_rid, b_rec), = bad["live_records"]
+    assert g_rec["needs_review"] is False and g_rec["gate"]["applied"] is False
+    assert b_rec["needs_review"] is True and b_rec["gate"] == {"applied": True, "unverified": ["stop_loss"]}
+    assert len(bad["staged"]) == 1
+
+
+def test_ai_first_record_write_failure_fails_closed(monkeypatch):
+    rec, _ = _run_handler(monkeypatch, "AI_FIRST", decision_override=_ai_decision("90"), store_result="ERROR")
+    assert len(rec["staged"]) == 1  # staging is not blocked
+    assert rec["receipt"].metadata_json.get("needs_review") is True
+    ok, _ = _run_handler(monkeypatch, "AI_FIRST", decision_override=_ai_decision("90"))
+    assert not ok["receipt"].metadata_json.get("needs_review")
+
+
+def test_receipt_needs_review_reads_record_and_flag():
+    from types import SimpleNamespace
+    class S:
+        def __init__(self, md): self.md = md
+        def get(self, model, rid): return SimpleNamespace(metadata_json=self.md)
+    f = h._receipt_needs_review
+    assert f(S({"needs_review": True}), 1) is True
+    assert f(S({"ai_routing": {"mode": "AI_FIRST", "needs_review": True}}), 1) is True
+    assert f(S({"ai_routing": {"mode": "AI_FIRST", "needs_review": False}}), 1) is False
+    assert f(S({"ai_routing": {"mode": "SHADOW", "needs_review": True}}), 1) is False
+    assert f(S({}), 1) is False and f(S({}), None) is False
+
+
+def test_cards_show_review_line_only_when_flagged():
+    from capitalguard.interfaces.telegram import presentation_adapter as pa
+    cand = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110", "percentage": 100}]}
+    assert "تحتاج مراجعة" in pa.build_single_result_card(cand, needs_review=True).text
+    assert "تحتاج مراجعة" not in pa.build_single_result_card(cand).text
+    summary = {"total_records": 1, "complete_records": 1, "incomplete_records": 0}
+    assert "تحتاج مراجعة" in pa.build_batch_summary(summary, extracted_items=[dict(cand, _needs_review=True)]).text
+    assert "تحتاج مراجعة" not in pa.build_batch_summary(summary, extracted_items=[cand]).text

@@ -40,38 +40,71 @@ def _dec(value: Any) -> Optional[Decimal]:
         return None
 
 
-def _find_number(text: str, value: Any, used: set) -> Optional[list]:
+_ROLE_PATTERNS = {
+    "entry": r"entry|enter|buy|sell|at|@|دخول|الدخول|شراء|بيع",
+    "stop_loss": r"sl|stop\s*loss|stoploss|stop|وقف|ستوب|إيقاف|ايقاف",
+    "target": r"tp\s*\d*|targets?|tgt|take\s*profit|هدف|اهداف|أهداف|الهدف",
+}
+_ROLE_RE = re.compile(
+    "|".join(f"(?P<{k}>(?<![A-Za-z]){v}(?![A-Za-z]))" for k, v in _ROLE_PATTERNS.items()), re.IGNORECASE
+)
+_WINDOW = 45
+
+
+def _role_of_number(text: str, start: int) -> Optional[str]:
+    """Role named by the nearest marker before the number (entry, stop_loss or target), or None."""
+    last = None
+    for m in _ROLE_RE.finditer(text[max(0, start - _WINDOW):start]):
+        last = m
+    return last.lastgroup if last else None
+
+
+def _find_number(text: str, value: Any, used: set, role: Optional[str] = None, local_value: Any = None) -> tuple:
+    """Return (span, basis). With a role, the number must sit under that role's marker, or equal the local parser's
+    own observed value for the field. A number that only appears somewhere else in the text does not count."""
     target = _dec(value)
     if target is None:
-        return None
+        return None, None
+    anywhere = None
     for m in _NUM.finditer(text):
-        if m.start() in used:
+        if m.start() in used or _dec(m.group(1)) != target:
             continue
-        if _dec(m.group(1)) == target:
+        if role is None or _role_of_number(text, m.start()) == role:
             used.add(m.start())
-            return [m.start(), m.end()]
-    return None
+            return [m.start(), m.end()], "role_marker" if role else "text"
+        anywhere = anywhere or m
+    if anywhere is not None and local_value is not None and _dec(local_value) == target:
+        used.add(anywhere.start())
+        return [anywhere.start(), anywhere.end()], "local_parser_agreement"
+    return None, None
+
+
+def _word(text: str, needle: str) -> Optional[list]:
+    m = re.search(r"(?<![A-Za-z0-9])" + re.escape(needle) + r"(?![A-Za-z0-9])", text, re.IGNORECASE)
+    return [m.start(), m.end()] if m else None
 
 
 def _find_asset(text: str, asset: Any) -> Optional[list]:
     a = str(asset or "").upper()
     if not a:
         return None
-    upper = text.upper()
     for needle in (a, a[:-4] if a.endswith("USDT") and len(a) > 4 else None):
         if needle:
-            i = upper.find(needle)
-            if i >= 0:
-                return [i, i + len(needle)]
+            span = _word(text, needle)
+            if span:
+                return span
     return None
 
 
 def _find_side(text: str, side: Any) -> Optional[list]:
-    lower = text.lower()
     for word in _SIDE_WORDS.get(str(side or "").upper(), ()):
-        i = lower.find(word)
-        if i >= 0:
-            return [i, i + len(word)]
+        if word.isascii():
+            span = _word(text, word)
+        else:
+            i = text.find(word)
+            span = [i, i + len(word)] if i >= 0 else None
+        if span:
+            return span
     return None
 
 
@@ -93,17 +126,22 @@ def build_contract(
     allocation_provenance: Optional[list] = None,
     model_info: Optional[dict] = None,
     sha256: Optional[str] = None,
+    local_data: Optional[dict] = None,
 ) -> dict:
     """Describe `data` (asset, side, entry, stop_loss, targets[, leverage]) against `raw_text`."""
     text = (raw_text or "").translate(_AR_DIGITS)
     data = data or {}
     conf = set(conflicts or ())
     used: set = set()
+    local = local_data or {}
+    local_targets = [t.get("price") if isinstance(t, dict) else t for t in (local.get("targets") or [])]
+    entry_span, _ = _find_number(text, data.get("entry"), used, "entry", local.get("entry"))
+    stop_span, _ = _find_number(text, data.get("stop_loss"), used, "stop_loss", local.get("stop_loss"))
     fields: dict[str, Any] = {
         "asset": _field(data.get("asset"), _find_asset(text, data.get("asset")), method, "asset" in conf),
         "side": _field(data.get("side"), _find_side(text, data.get("side")), method, "side" in conf),
-        "entry": _field(data.get("entry"), _find_number(text, data.get("entry"), used), method, "entry" in conf),
-        "stop_loss": _field(data.get("stop_loss"), _find_number(text, data.get("stop_loss"), used), method, "stop_loss" in conf),
+        "entry": _field(data.get("entry"), entry_span, method, "entry" in conf),
+        "stop_loss": _field(data.get("stop_loss"), stop_span, method, "stop_loss" in conf),
     }
     targets = []
     prov = allocation_provenance or []
@@ -112,8 +150,9 @@ def build_contract(
         pct = t.get("close_percent") if isinstance(t, dict) else None
         p = prov[i] if i < len(prov) else None
         pct_extracted = p in ("SOURCE_MARKER", "SOURCE_BARE_TOKEN")
+        t_span, _ = _find_number(text, price, used, "target", local_targets[i] if i < len(local_targets) else None)
         targets.append({
-            "price": _field(price, _find_number(text, price, used), method, "targets" in conf),
+            "price": _field(price, t_span, method, "targets" in conf),
             "close_percent": _field(pct, None, method, "close_percent" in conf or "close_percent_unbound" in conf,
                                     derived=not pct_extracted, observed=pct_extracted),
         })
@@ -121,7 +160,7 @@ def build_contract(
     lev = data.get("leverage")
     if lev:
         m = re.search(r"\d+", str(lev))
-        fields["leverage"] = _field(lev, _find_number(text, m.group(0), set()) if m else None, method)
+        fields["leverage"] = _field(lev, _find_number(text, m.group(0), set())[0] if m else None, method)
     missing = [k for k in ("asset", "side", "entry", "stop_loss") if fields[k]["status"] == MISSING]
     if not targets:
         missing.append("targets")
@@ -172,3 +211,21 @@ def validate_contract(contract: Any) -> list:
         check(f"targets[{i}].price", t.get("price"))
         check(f"targets[{i}].close_percent", t.get("close_percent"))
     return problems
+
+
+PRICE_FIELDS = ("entry", "stop_loss")
+
+
+def unverified_price_fields(contract: dict) -> list:
+    """Names of price fields (entry, stop_loss, targets[i]) whose value is present but not EXTRACTED."""
+    out = []
+    fields = (contract or {}).get("fields") or {}
+    for k in PRICE_FIELDS:
+        f = fields.get(k) or {}
+        if f.get("value") is not None and f.get("status") != EXTRACTED:
+            out.append(k)
+    for i, t in enumerate(fields.get("targets") or [], 1):
+        f = (t or {}).get("price") or {}
+        if f.get("value") is not None and f.get("status") != EXTRACTED:
+            out.append(f"targets[{i}]")
+    return out
