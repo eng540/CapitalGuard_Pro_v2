@@ -98,12 +98,14 @@ def _partial_reason_line(replay: dict) -> str:
     reason = str(replay.get("failure_reason") or "")
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:
-        return "لا محاكاة بعد: لا توجد شموع مكتملة من المنصة للفترة المطلوبة؛ ستُعاد المحاولة عند إعادة التوجيه."
+        return "لا محاكاة بعد: لا توجد شموع مكتملة من المنصة للفترة المطلوبة."
     if termination == "DATA_TRUNCATED_WHILE_ACTIVE":
         return "النتيجة غير نهائية: الصفقة ما زالت مفتوحة عند آخر شمعة متاحة، أو البيانات انتهت قبل إغلاقها."
-    if replay.get("coverage_status") in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"}:
+    if replay.get("coverage_status") == "UNAVAILABLE":
+        return "لا تتوفر بيانات تغطي الفترة المطلوبة"
+    if replay.get("coverage_status") in {"PARTIAL_WINDOW", "GAPPED"}:
         return "التغطية جزئية: النتيجة قد تتغير."
-    return "لا نتيجة نهائية بعد: التغطية أو البيانات غير مكتملة؛ التفاصيل محفوظة مع الاستخراج."
+    return "لا نتيجة نهائية بعد؛ التفاصيل محفوظة مع الاستخراج."
 NO_ASSET_REPLAY_LINE = "لا محاكاة: الأصل غير مؤكد"
 
 def _value(source: Any, key: str, default: Any = None) -> Any:

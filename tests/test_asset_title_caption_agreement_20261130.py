@@ -75,11 +75,12 @@ def test_card_with_asset_keeps_the_real_failure_reason():
     ({"replay_status": "REPLAY_PARTIAL", "failure_reason": "Historical candle provider returned no evidence"}, "لا توجد شموع مكتملة"),
     ({"replay_status": "REPLAY_PARTIAL", "termination_reason": "DATA_TRUNCATED_WHILE_ACTIVE"}, "ما زالت مفتوحة"),
     ({"replay_status": "REPLAY_PARTIAL", "coverage_status": "GAPPED"}, "التغطية جزئية"),
-    ({"replay_status": "REPLAY_PARTIAL"}, "لا نتيجة نهائية بعد"),
-    ({"replay_status": "SOMETHING_NEW"}, "لا نتيجة نهائية بعد"),
+    ({"replay_status": "REPLAY_PARTIAL", "coverage_status": "UNAVAILABLE"}, "لا تتوفر بيانات تغطي الفترة المطلوبة"),
+    ({"replay_status": "REPLAY_PARTIAL"}, "لا نتيجة نهائية بعد؛ التفاصيل محفوظة"),
+    ({"replay_status": "SOMETHING_NEW"}, "لا نتيجة نهائية بعد؛ التفاصيل محفوظة"),
 ])
 def test_partial_replay_card_shows_a_specific_reason_never_the_generic_line(replay, needle):
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     cand = {"asset": "SOLUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}], "market": "FUTURES"}
     text = build_single_result_card(cand, replay_result=replay).text
-    assert needle in text and "لم تكتمل بعد" not in text
+    assert needle in text and "لم تكتمل بعد" not in text and "ستُعاد" not in text
