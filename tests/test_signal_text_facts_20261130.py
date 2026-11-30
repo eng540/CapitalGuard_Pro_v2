@@ -143,3 +143,26 @@ def test_unit_fix_output_is_a_plain_decimal():
     out, _ = f.fix_units("Short entry 96000 stop 98.5K targets 95", {"entry": 96000, "stop_loss": 98.5, "targets": [{"price": 95, "close_percent": 100}]})
     assert out["stop_loss"] == D(98500) and isinstance(out["stop_loss"], D) and str(out["stop_loss"]) == "98500"
     assert str(out["targets"][0]["price"]) == "95000"
+
+
+@pytest.mark.parametrize("text,data", [
+    ("entry 96000 sl 3 percent", {"entry": 96000, "stop_loss": 3}),
+    ("entry 96000 sl 3 بالمئة", {"entry": 96000, "stop_loss": 3}),
+    ("entry 96000 sl 3٪", {"entry": 96000, "stop_loss": 3}),
+    ("entry 96000 leverage: 100", {"entry": 96000, "stop_loss": 100}),
+    ("entry 96000 lev=100", {"entry": 96000, "stop_loss": 100}),
+    ("entry 96000 الرافعة : 100", {"entry": 96000, "stop_loss": 100}),
+    ("entry 96000 رافعة 100", {"entry": 96000, "stop_loss": 100}),
+])
+def test_unit_fix_percent_words_and_leverage_labels_are_guarded(text, data):
+    out, notes = f.fix_units(text, data)
+    assert out == data and notes == []
+
+
+def test_unit_fix_never_expands_a_list_partially():
+    data = {"entry": 3000, "targets": [{"price": 3, "close_percent": 50}, {"price": 3.1, "close_percent": 50}]}
+    out, notes = f.fix_units("entry 3000 tp 3 3.1", data)
+    assert out["targets"] == data["targets"] and notes == []
+    full = {"entry": 3000, "targets": [{"price": 3, "close_percent": 50}, {"price": 4, "close_percent": 50}]}
+    out, notes = f.fix_units("entry 3000 tp 3 4", full)
+    assert [t["price"] for t in out["targets"]] == [D(3000), D(4000)] and len(notes) == 2

@@ -141,8 +141,9 @@ def rescale_to_entry(entry: Any, value: Any) -> tuple[Any, bool]:
     return value, False
 
 
-_NOT_PRICE_AFTER = re.compile(r"\s*(?:%|x\b|×|lev\b|leverage|pips?\b|نقطة|نقاط|مرة|رافعة)", re.IGNORECASE)
-_NOT_PRICE_BEFORE = re.compile(r"(?:lev|leverage|x|×|رافعة)\s*$", re.IGNORECASE)
+_NOT_PRICE_AFTER = re.compile(
+    r"\s*(?:%|٪|x\b|×|lev\b|leverage|pips?\b|percent\b|pct\b|per\s*cent\b|بالمئة|بالمائة|في\s*المئة|نقطة|نقاط|مرة|رافعة)", re.IGNORECASE)
+_NOT_PRICE_BEFORE = re.compile(r"(?:lev|leverage|x|×|رافعة|الرافعة)\s*[:=：\-]?\s*$", re.IGNORECASE)
 
 
 def _plain_price_literal(raw: str, literal: Any) -> bool:
@@ -156,7 +157,7 @@ def _plain_price_literal(raw: str, literal: Any) -> bool:
         tok = text[a:b]
         if "." in tok or "," in tok:
             continue
-        if _NOT_PRICE_AFTER.match(text[b:b + 12]) or _NOT_PRICE_BEFORE.search(text[max(0, a - 10):a]):
+        if _NOT_PRICE_AFTER.match(text[b:b + 12]) or _NOT_PRICE_BEFORE.search(text[max(0, a - 16):a]):
             continue
         return True
     return False
@@ -196,11 +197,18 @@ def fix_units(raw: str, data: dict) -> tuple[dict, list]:
     if out.get("stop_loss") is not None:
         out["stop_loss"] = one("stop_loss", out["stop_loss"])
     targets = []
+    list_notes: list = []
+    n_before = len(notes)
     for t in out.get("targets") or []:
         if isinstance(t, dict):
             targets.append({**t, "price": one("target", t.get("price"))})
         else:
             targets.append(one("target", t))
+    n_changed = len(notes) - n_before
+    if n_changed and n_changed != len(targets):
+        # Partial expansion of a list ("tp 3 3.1" with entry 3000) is never applied: keep the whole list as the AI read it.
+        del notes[n_before:]
+        targets = list(out.get("targets") or [])
     if targets:
         out["targets"] = targets
     return out, notes
