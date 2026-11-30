@@ -98,6 +98,8 @@ async def defer_provider_failure(update: Update, db_session, failure_class, no_s
     try:
         if q.get_by_update_id(db_session, update.update_id) is not None:
             return True  # a redelivered update: already queued and already acknowledged, do not answer twice
+        album = getattr(message, "media_group_id", None)
+        sibling = q.album_has_other_job(db_session, chat_id=message.chat_id, media_group_id=album, exclude_update_id=update.update_id)
         q.enqueue(
             db_session,
             update_id=update.update_id,
@@ -105,6 +107,8 @@ async def defer_provider_failure(update: Update, db_session, failure_class, no_s
             telegram_user_id=update.effective_user.id,
             update_json=update.to_dict(),
         )
+        if sibling:
+            return True  # one processing note per album: every part is still queued and ends with its own result
     except Exception as exc:  # type only: the update can hold user text
         log.error("AI retry enqueue failed: error_type=%s", type(exc).__name__)
         return False

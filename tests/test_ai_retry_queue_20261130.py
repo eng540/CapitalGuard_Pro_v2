@@ -346,3 +346,25 @@ def test_without_a_prior_verdict_the_plain_verdict_still_goes_out(monkeypatch, d
 
 def test_verdict_already_sent_is_false_outside_a_retry(db_session):
     assert hr.verdict_already_sent(db_session) is False
+
+
+def _album_update(uid, group):
+    msg = _Msg()
+    msg.media_group_id = group
+    return SimpleNamespace(update_id=uid, message=msg, effective_user=SimpleNamespace(id=9),
+                           to_dict=lambda: {"update_id": uid, "message": {"text": "x", "media_group_id": group}})
+
+
+def test_an_album_gets_one_processing_note_and_every_part_is_still_queued(db_session):
+    parts = [_album_update(u, "ALB1") for u in (31, 32, 33)]
+    for p in parts:
+        assert asyncio.run(hr.defer_provider_failure(p, db_session, BUSY_CLS)) is True
+    assert [p.message.sent for p in parts] == [[hr.PROCESSING_NOTE], [], []]
+    assert all(q.get_by_update_id(db_session, u).status == q.QUEUED for u in (31, 32, 33))
+
+
+def test_two_different_albums_or_single_photos_each_keep_their_own_note(db_session):
+    a, b, c, d = _album_update(41, "A"), _album_update(42, "B"), _update(uid=43), _update(uid=44)
+    for p in (a, b, c, d):
+        asyncio.run(hr.defer_provider_failure(p, db_session, BUSY_CLS))
+    assert all(p.message.sent == [hr.PROCESSING_NOTE] for p in (a, b, c, d))

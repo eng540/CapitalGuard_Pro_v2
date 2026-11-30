@@ -48,6 +48,24 @@ def enqueue(session, *, update_id: int, chat_id: int, telegram_user_id: int, upd
     return job
 
 
+ALBUM_WINDOW_SECONDS = 900
+
+
+def album_has_other_job(session, *, chat_id: int, media_group_id, exclude_update_id: int, now: Optional[datetime] = None) -> bool:
+    """True when another recent job in this chat belongs to the same Telegram album (media_group_id)."""
+    if not media_group_id:
+        return False
+    since = _now(now) - timedelta(seconds=ALBUM_WINDOW_SECONDS)
+    rows = session.execute(
+        select(AiRetryJob.update_json).where(AiRetryJob.chat_id == chat_id, AiRetryJob.update_id != exclude_update_id, AiRetryJob.created_at >= since)
+    ).scalars().all()
+    for payload in rows:
+        msg = (payload or {}).get("message") if isinstance(payload, dict) else None
+        if isinstance(msg, dict) and str(msg.get("media_group_id") or "") == str(media_group_id):
+            return True
+    return False
+
+
 def recover_stale(session, now: Optional[datetime] = None) -> int:
     t = _now(now)
     res = session.execute(
