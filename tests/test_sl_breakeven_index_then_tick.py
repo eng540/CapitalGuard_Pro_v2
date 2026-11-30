@@ -38,6 +38,7 @@ async def _setup(db_session, monkeypatch):
     def sc():
         yield db_session
     monkeypatch.setattr(als, "session_scope", sc)
+    monkeypatch.setattr(als, "independent_read_session", sc)  # reconcile reads use the independent session
     user = UserRepository(db_session).find_or_create(telegram_id=7702, first_name="A")
     rec = Recommendation(analyst_id=user.id, asset="ETHUSDT", side="LONG", entry=Decimal("1668"), stop_loss=Decimal("1650"),
                          targets=[{"price": "1673", "close_percent": 0}, {"price": "1678", "close_percent": 100}],

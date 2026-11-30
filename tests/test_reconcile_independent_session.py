@@ -1,0 +1,147 @@
+"""Regression: the post-commit stop verification read must not tear down the CALLER's unit of work.
+
+Defect seen live (private paper, 2026-11-30): AlertService.reconcile_stop_from_db read through session_scope(). In the
+same asyncio task that call shares the caller's task-scoped session and its finally block removes it from the registry,
+so the recommendation the caller just committed became detached. _to_entity then hit DetachedInstanceError, returned
+None, and _commit_and_dispatch silently skipped notify_card_update: no UPDATE outbox row, stale channel card.
+
+These tests use the REAL task-scoped registry, the REAL session_scope, the REAL reconcile, the REAL _to_entity and the
+REAL outbox service on the SQLite test DB. Nothing patches session_scope. Offline; this is not live-runtime proof."""
+import asyncio
+from decimal import Decimal
+from unittest.mock import MagicMock
+
+import pytest
+from sqlalchemy.orm import scoped_session, sessionmaker
+
+from capitalguard.application.services.alert_service import AlertService
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+from capitalguard.infrastructure.db import uow
+from capitalguard.infrastructure.db.models import (
+    Base,
+    PublicationDelivery,
+    PublishedMessage,
+    Recommendation,
+    RecommendationEvent,
+    RecommendationStatusEnum,
+)
+from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+
+pytestmark = pytest.mark.asyncio
+
+CHANNEL = -1001234567890
+
+
+@pytest.fixture()
+def registry(db_engine, monkeypatch):
+    factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    reg = scoped_session(factory, scopefunc=uow._session_scope_key)
+    monkeypatch.setattr(uow, "SessionScoped", reg)
+    monkeypatch.setattr(uow, "_session_factory", factory)
+    yield reg
+    reg.remove()
+    # These tests COMMIT on the session-scoped test DB; leave it empty for tests that assume a clean database.
+    with db_engine.begin() as conn:
+        for table in reversed(Base.metadata.sorted_tables):
+            conn.execute(table.delete())
+
+
+def _make_rec(session, telegram_id):
+    user = UserRepository(session).find_or_create(telegram_id=telegram_id, first_name="A")
+    rec = Recommendation(
+        analyst_id=user.id, asset="BTCUSDT", side="LONG", entry=Decimal("60165"), stop_loss=Decimal("59565"),
+        targets=[{"price": "60950", "close_percent": 100}], status=RecommendationStatusEnum.ACTIVE, market="Futures",
+    )
+    session.add(rec)
+    session.commit()
+    session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=CHANNEL, telegram_message_id=20))
+    session.commit()
+    session.refresh(rec)
+    return rec
+
+
+def _service(repo, outbox=None):
+    svc = AlertService(MagicMock(), MagicMock(), repo, MagicMock())
+    svc.schedule_rebuild_index = lambda: True
+    life = LifecycleService(repo=repo, notifier=MagicMock(), outbox_service=outbox)
+    life.alert_service = svc
+    return svc, life
+
+
+async def test_reconcile_leaves_the_callers_session_and_objects_attached(registry):
+    s = registry()
+    rec = _make_rec(s, 7801)
+    repo = RecommendationRepository()
+    svc, _ = _service(repo)
+    svc.active_triggers = {"BTCUSDT:Futures": [{"id": rec.id, "item_type": "recommendation", "stop_loss": Decimal("59565")}]}
+
+    verdict = svc.reconcile_stop_from_db("recommendation", rec.id)
+
+    assert verdict in ("ok", "not_in_index")
+    assert registry.registry.has(), "the caller's registered session must not be removed"
+    assert registry() is s
+    assert rec in s, "the caller's committed object must stay attached"
+    assert repo._to_entity(rec) is not None, "lazy loads on the caller's object must still work"
+
+
+async def test_commit_and_dispatch_enqueues_the_card_update_row_with_a_real_registry(registry):
+    s = registry()
+    repo = RecommendationRepository()
+    outbox = PublicationOutboxService(repo, MagicMock())
+    rec = _make_rec(s, 7802)
+    svc, life = _service(repo, outbox)
+    svc.active_triggers = {"BTCUSDT:Futures": [{"id": rec.id, "item_type": "recommendation", "stop_loss": Decimal("59565")}]}
+
+    rec.stop_loss = Decimal("59700")
+    s.add(RecommendationEvent(recommendation_id=rec.id, event_type="SL_UPDATED", event_data={"new": "59700.0", "mode": "MANUAL"}))
+    ok = await life._commit_and_dispatch(s, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
+
+    assert ok is True
+    assert s.info.get("cg_card_update_failed") is None
+    event_id = s.query(RecommendationEvent).filter_by(recommendation_id=rec.id, event_type="SL_UPDATED").one().id
+    rows = s.query(PublicationDelivery).filter_by(recommendation_id=rec.id, operation="UPDATE").all()
+    assert len(rows) == 1, "a committed stop edit must enqueue exactly one card UPDATE row"
+    assert rows[0].telegram_channel_id == CHANNEL
+    assert rows[0].idempotency_key == f"recommendation:{rec.id}:channel:{CHANNEL}:operation:UPDATE:event:event:{event_id}"
+    assert rows[0].status == "PENDING"
+
+
+async def test_a_failing_independent_read_is_read_failed_and_does_not_disturb_the_caller(registry, monkeypatch):
+    s = registry()
+    rec = _make_rec(s, 7803)
+    repo = RecommendationRepository()
+    svc, _ = _service(repo)
+    svc.active_triggers = {"BTCUSDT:Futures": [{"id": rec.id, "item_type": "recommendation", "stop_loss": Decimal("59565")}]}
+
+    def boom():
+        raise RuntimeError("factory down")
+    monkeypatch.setattr(uow, "_session_factory", boom)
+
+    assert svc.reconcile_stop_from_db("recommendation", rec.id) == "read_failed"
+    assert registry.registry.has() and registry() is s and rec in s
+    assert repo._to_entity(rec) is not None
+
+
+async def test_independent_read_session_never_commits_rolls_back_or_removes_the_callers_work(registry):
+    s = registry()
+    rec = _make_rec(s, 7804)
+    rec.notes = "uncommitted caller edit"  # pending, not committed
+    assert rec in s.dirty
+
+    with uow.independent_read_session() as other:
+        assert other is not s
+        assert other.query(Recommendation.notes).filter(Recommendation.id == rec.id).scalar() is None  # not visible: uncommitted
+
+    assert registry.registry.has() and registry() is s
+    assert rec in s.dirty and rec.notes == "uncommitted caller edit", "the caller's pending work must be untouched"
+    s.rollback()
+
+
+async def test_independent_read_session_is_closed_on_error(registry):
+    seen = {}
+    with pytest.raises(ValueError):
+        with uow.independent_read_session() as other:
+            seen["s"] = other
+            raise ValueError("x")
+    assert not seen["s"].in_transaction()

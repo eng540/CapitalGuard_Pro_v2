@@ -52,6 +52,7 @@ class FakeDB:
 
 def mk(monkeypatch, db, start="1650"):
     monkeypatch.setattr(als, "session_scope", db.scope)
+    monkeypatch.setattr(als, "independent_read_session", db.scope)  # reconcile reads use the independent session
     s = AlertService(MagicMock(), MagicMock(), MagicMock(), MagicMock())
     s.active_triggers = {KEY: [{"id": 1, "item_type": "recommendation", "asset": "ETHUSDT", "market": "Futures",
                                 "stop_loss": D(start)}]}

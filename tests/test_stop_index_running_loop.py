@@ -32,6 +32,7 @@ class _Repo:
 @pytest.fixture
 def svc(monkeypatch):
     monkeypatch.setattr(als, "session_scope", contextlib.nullcontext)
+    monkeypatch.setattr(als, "independent_read_session", contextlib.nullcontext)  # reconcile reads use the independent session
     monkeypatch.setattr(als, "_REBUILD_RETRY_DELAYS", (0, 0.05, 0.05))
     repo = _Repo()
     s = AlertService(MagicMock(), MagicMock(), repo, MagicMock(), streamer=_Streamer())
@@ -103,6 +104,7 @@ def test_dead_loop_scheduling_returns_false_marks_missed_and_patch_still_applies
 
 def test_miss_before_start_is_rebuilt_by_the_starting_loop(monkeypatch):
     monkeypatch.setattr(als, "session_scope", contextlib.nullcontext)
+    monkeypatch.setattr(als, "independent_read_session", contextlib.nullcontext)  # reconcile reads use the independent session
     repo = _Repo()
     repo.stop = "1667"
     s = AlertService(MagicMock(), MagicMock(), repo, MagicMock(), streamer=_Streamer())
@@ -141,6 +143,7 @@ def test_real_thread_edit_during_a_loop_rebuild_read_is_not_lost(svc):
 
 def test_loop_rebuild_repoints_the_streamer(monkeypatch):
     monkeypatch.setattr(als, "session_scope", contextlib.nullcontext)
+    monkeypatch.setattr(als, "independent_read_session", contextlib.nullcontext)  # reconcile reads use the independent session
 
     class S(_Streamer):
         ref = None

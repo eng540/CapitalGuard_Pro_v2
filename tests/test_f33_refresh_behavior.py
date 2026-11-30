@@ -29,6 +29,7 @@ async def _setup(db_session, monkeypatch, sl="95", targets=True):
     def sc():
         yield db_session
     monkeypatch.setattr(als, "session_scope", sc)
+    monkeypatch.setattr(als, "independent_read_session", sc)  # reconcile reads use the independent session
     user = UserRepository(db_session).find_or_create(telegram_id=7701, first_name="R")
     t = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"), stop_loss=Decimal(sl),
                   targets=[{"price": "200", "close_percent": 100}], status=UserTradeStatus.ACTIVATED)

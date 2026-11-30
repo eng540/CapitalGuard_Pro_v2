@@ -104,6 +104,27 @@ def session_scope() -> Generator[Session, None, None]:
         SessionScoped.remove()
         log.debug(f"Session {id(session)} closed and removed.")
 
+@contextmanager
+def independent_read_session() -> Generator[Session, None, None]:
+    """A short-lived read session that is NOT in the task-scoped SessionScoped registry.
+
+    session_scope() shares the caller's session when called from the same asyncio task and its finally block removes
+    it from the registry, which closes the caller's session and detaches the caller's ORM objects. Code that runs
+    inside another unit of work (for example a post-commit verification read) must use this instead: it opens its own
+    connection, never commits, rolls back and closes in finally, and never touches SessionScoped or the caller."""
+    session = _session_factory()
+    try:
+        yield session
+    finally:
+        try:
+            session.rollback()
+        except Exception as exc:
+            log.debug("Independent read session rollback failed: error_type=%s", type(exc).__name__)
+        try:
+            session.close()
+        except Exception as exc:
+            log.debug("Independent read session close failed: error_type=%s", type(exc).__name__)
+
 # --- PTB Handler Decorator ---
 
 def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:

@@ -16,7 +16,7 @@ class Repo:
         if s.fail_after and snap=="1700": raise ConnectionError("x")
         return [{"id":1,"item_type":"recommendation","asset":"ETHUSDT","market":"Futures","stop_loss":snap}]
 def mk(mp):
-    mp.setattr(als,"session_scope",contextlib.nullcontext); mp.setattr(als,"_REBUILD_RETRY_DELAYS",(0,0.05,0.05))
+    mp.setattr(als,"session_scope",contextlib.nullcontext); mp.setattr(als,"independent_read_session",contextlib.nullcontext); mp.setattr(als,"_REBUILD_RETRY_DELAYS",(0,0.05,0.05))
     r=Repo(); s=AlertService(MagicMock(),MagicMock(),r,MagicMock(),streamer=_St()); s.start()
     t=time.monotonic()+5
     while not s.is_running() and time.monotonic()<t: time.sleep(.02)

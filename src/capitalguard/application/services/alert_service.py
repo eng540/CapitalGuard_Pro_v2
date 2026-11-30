@@ -42,7 +42,7 @@ import os
 import time
 from datetime import datetime, timezone
 
-from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
 from capitalguard.infrastructure.db.repository import RecommendationRepository, user_trade_close_fill_ok
 from capitalguard.infrastructure.db.models import (
     Recommendation,
@@ -927,7 +927,8 @@ class AlertService:
                 return "not_in_index"
             for _ in range(max_rounds):
                 try:
-                    with session_scope() as session:
+                    # Never session_scope() here: it would remove the CALLER's task-scoped session (post-commit path).
+                    with independent_read_session() as session:
                         row = session.query(model.stop_loss).filter(model.id == item_id).first()
                     db_stop = None if row is None else row[0]
                 except Exception as _e:

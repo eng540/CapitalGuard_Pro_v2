@@ -275,6 +275,7 @@ async def test_real_breakeven_move_then_rebuild_shows_cached_stop_matching_db(db
     def sc():
         yield db_session
     monkeypatch.setattr(als, "session_scope", sc)
+    monkeypatch.setattr(als, "independent_read_session", sc)  # reconcile reads use the independent session
     user = UserRepository(db_session).find_or_create(telegram_id=7703, first_name="A")
     rec = Recommendation(analyst_id=user.id, asset="ETHUSDT", side="LONG", entry=Decimal("1668"), stop_loss=Decimal("1650"),
                          targets=[{"price": "1673", "close_percent": 0}, {"price": "1678", "close_percent": 100}],
