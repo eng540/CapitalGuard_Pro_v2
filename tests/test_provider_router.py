@@ -236,3 +236,29 @@ def test_nvidia_malformed_port_or_userinfo_is_ignored_and_valid_sibling_survives
         ]))
         from services.provider_router import _routes_from_json_env
         assert [r.provider for r in _routes_from_json_env()] == ["openrouter"], bad
+
+
+def _route(model, key="k"):
+    from services.provider_router import ProviderRoute
+    return ProviderRoute("gemini", model, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", key, "openai", frozenset({"text"}), 10, model, (), None)
+
+
+def test_a_429_rests_that_route_at_once_and_the_next_key_or_model_answers(monkeypatch):
+    monkeypatch.setenv("AI_RATE_LIMIT_COOLDOWN_SECONDS", "45")
+    a, b = _route("m-a", "key1"), _route("m-b", "key2")
+    r = ProviderRouter([a, b])
+    assert len(r.routes_for("text")) == 2
+    r.record_failure(r.routes[0], 429)
+    left = r.routes_for("text")
+    assert len(left) == 2 and left[0] is r.routes[1] and left[1] is r.routes[0]  # demoted, not removed
+    # control: a 503 needs the failure threshold before it rests the route
+    r2 = ProviderRouter([_route("m-b")])
+    r2.record_failure(r2.routes[0], 503)
+    assert len(r2.routes_for("text")) == 1
+
+
+def test_min_interval_spaces_out_uses_of_one_route(monkeypatch):
+    monkeypatch.setenv("AI_ROUTE_MIN_INTERVAL_SECONDS", "30")
+    r = ProviderRouter([_route("m-a"), _route("m-b")])
+    assert [x.model for x in r.routes_for("text")][0] == "m-a"
+    assert [x.model for x in r.routes_for("text")] == ["m-b"]

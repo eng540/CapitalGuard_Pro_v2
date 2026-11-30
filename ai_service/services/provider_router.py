@@ -43,6 +43,13 @@ class _Circuit:
     opened_until: float = 0.0
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
 class ProviderRouter:
     """Select enabled routes and temporarily isolate unhealthy providers."""
 
@@ -58,6 +65,13 @@ class ProviderRouter:
         except ValueError:
             self.permanent_cooldown_seconds = max(self.cooldown_seconds, 900.0)
         self._circuits: Dict[str, _Circuit] = {}
+        # Client-side throttling so we do not burn a free quota ourselves: after a 429 a route rests for a while
+        # (the next route, possibly on another key or model, answers meanwhile), and an optional minimum gap between
+        # two uses of the same route.
+        self.rate_limit_cooldown_seconds = _env_float("AI_RATE_LIMIT_COOLDOWN_SECONDS", 45.0)
+        self.min_interval_seconds = _env_float("AI_ROUTE_MIN_INTERVAL_SECONDS", 0.0)
+        self._last_used: Dict[str, float] = {}
+        self._resting: Dict[str, float] = {}
 
     @classmethod
     def from_env(cls) -> "ProviderRouter":
@@ -86,7 +100,14 @@ class ProviderRouter:
             if circuit and circuit.opened_until:
                 circuit.opened_until = 0.0
                 circuit.failures = 0
+            if self.min_interval_seconds and now - self._last_used.get(route.route_name, -1e9) < self.min_interval_seconds:
+                continue
             selected.append(route)
+        # Routes that just answered 429 go last: other keys and models answer first, and they are still tried if
+        # nothing else works. sorted() is stable, so the priority order is kept inside each group.
+        selected = sorted(selected, key=lambda r: self._resting.get(r.route_name, 0.0) > now)
+        for route in selected[:1]:
+            self._last_used[route.route_name] = now
         return selected
 
     def record_success(self, route: ProviderRoute) -> None:
@@ -96,6 +117,9 @@ class ProviderRouter:
         circuit = self._circuits.setdefault(route.route_name, _Circuit())
         circuit.failures += 1
         permanent_failure = status in {400, 401, 402, 403, 404, 422}
+        if status == 429:
+            # Not an open circuit (a 429 counts once, as before): the route is only demoted to last place for a while.
+            self._resting[route.route_name] = time.monotonic() + self.rate_limit_cooldown_seconds
         if permanent_failure or circuit.failures >= self.failure_threshold:
             cooldown = self.permanent_cooldown_seconds if permanent_failure else self.cooldown_seconds
             circuit.opened_until = time.monotonic() + cooldown

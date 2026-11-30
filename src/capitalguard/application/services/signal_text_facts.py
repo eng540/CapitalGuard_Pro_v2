@@ -143,7 +143,7 @@ def rescale_to_entry(entry: Any, value: Any) -> tuple[Any, bool]:
 
 _NOT_PRICE_AFTER = re.compile(
     r"\s*(?:%|٪|x\b|×|lev\b|leverage|pips?\b|percent\b|pct\b|per\s*cent\b|بالمئة|بالمائة|في\s*المئة|نقطة|نقاط|مرة|رافعة)", re.IGNORECASE)
-_NOT_PRICE_BEFORE = re.compile(r"(?:lev|leverage|x|×|رافعة|الرافعة)\s*[:=：\-]?\s*$", re.IGNORECASE)
+_NOT_PRICE_BEFORE = re.compile(r"(?:\blev\b\.?|leverage|رافعة|الرافعة|×|\bx)[^\d]{0,20}$", re.IGNORECASE)
 
 
 def _plain_price_literal(raw: str, literal: Any) -> bool:
@@ -157,7 +157,7 @@ def _plain_price_literal(raw: str, literal: Any) -> bool:
         tok = text[a:b]
         if "." in tok or "," in tok:
             continue
-        if _NOT_PRICE_AFTER.match(text[b:b + 12]) or _NOT_PRICE_BEFORE.search(text[max(0, a - 16):a]):
+        if _NOT_PRICE_AFTER.match(text[b:b + 12]) or _NOT_PRICE_BEFORE.search(text[max(0, a - 28):a]):
             continue
         return True
     return False
@@ -197,18 +197,31 @@ def fix_units(raw: str, data: dict) -> tuple[dict, list]:
     if out.get("stop_loss") is not None:
         out["stop_loss"] = one("stop_loss", out["stop_loss"])
     targets = []
-    list_notes: list = []
     n_before = len(notes)
-    for t in out.get("targets") or []:
+    originals = list(out.get("targets") or [])
+    for t in originals:
         if isinstance(t, dict):
             targets.append({**t, "price": one("target", t.get("price"))})
         else:
             targets.append(one("target", t))
-    n_changed = len(notes) - n_before
-    if n_changed and n_changed != len(targets):
-        # Partial expansion of a list ("tp 3 3.1" with entry 3000) is never applied: keep the whole list as the AI read it.
-        del notes[n_before:]
-        targets = list(out.get("targets") or [])
+    entry_d = _d(str(out.get("entry"))) if out.get("entry") is not None else None
+    if entry_d and any(n["basis"] == "SCALE_VS_ENTRY" for n in notes[n_before:]):
+        def small(t):
+            p = t.get("price") if isinstance(t, dict) else t
+            d = _d(str(p)) if p is not None else None
+            return d is not None and 0 < d < entry_d / 100
+        if any(small(t) for t in targets):
+            # A scale guess left part of the list still tiny ("tp 3 3.1" with entry 3000): drop the guesses of this
+            # list, keep the explicit K/الف expansions.
+            keep = [n for n in notes[n_before:] if n["basis"] != "SCALE_VS_ENTRY"]
+            del notes[n_before:]
+            notes.extend(keep)
+            targets = []
+            for t in originals:
+                v = t.get("price") if isinstance(t, dict) else t
+                v2, span = expand_value(raw, v)
+                nv = _norm(v2) if span is not None else v
+                targets.append({**t, "price": nv} if isinstance(t, dict) else nv)
     if targets:
         out["targets"] = targets
     return out, notes

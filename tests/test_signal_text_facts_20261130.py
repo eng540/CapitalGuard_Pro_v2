@@ -166,3 +166,17 @@ def test_unit_fix_never_expands_a_list_partially():
     full = {"entry": 3000, "targets": [{"price": 3, "close_percent": 50}, {"price": 4, "close_percent": 50}]}
     out, notes = f.fix_units("entry 3000 tp 3 4", full)
     assert [t["price"] for t in out["targets"]] == [D(3000), D(4000)] and len(notes) == 2
+
+
+@pytest.mark.parametrize("text", ["entry 96000 leverage up to 100", "entry 96000 lev. 100", "entry 96000 leverage up to 20 stop 5"])
+def test_leverage_phrases_with_filler_words_are_guarded(text):
+    data = {"entry": 96000, "stop_loss": 100 if "100" in text else 5}
+    out, notes = f.fix_units(text, data)
+    assert out == data and notes == []
+
+
+def test_partial_scale_guess_is_dropped_but_explicit_k_is_kept():
+    out, notes = f.fix_units("entry 3000 tp 3k 3200", {"entry": 3000, "targets": [{"price": 3, "close_percent": 50}, {"price": 3200, "close_percent": 50}]})
+    assert [t["price"] for t in out["targets"]] == [D(3000), 3200] and [n["basis"] for n in notes] == ["UNIT_TOKEN"]
+    out, notes = f.fix_units("entry 3000 tp 3k 3.1", {"entry": 3000, "targets": [{"price": 3, "close_percent": 50}, {"price": 3.1, "close_percent": 50}]})
+    assert out["targets"][0]["price"] == D(3000) and out["targets"][1]["price"] == 3.1
