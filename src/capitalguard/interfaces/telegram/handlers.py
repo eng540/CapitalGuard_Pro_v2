@@ -18,6 +18,7 @@ from .historical_forwarding_handler import register_historical_forwarding_handle
 from .management_handlers import register_management_handlers
 from .unrecognized_text import register_unrecognized_text_handler
 from .commands import register_commands
+from .role_request_handlers import register_role_request_handlers
 from .log_handler import register_log_handler
 
 def register_all_handlers(application: Application):
@@ -45,6 +46,7 @@ def register_all_handlers(application: Application):
 
     # --- PRIORITY GROUP 0: SIMPLE COMMANDS ---
     # (Excludes /myportfolio which is now the main entry for management)
+    register_role_request_handlers(application) # (Group 0: before the legacy upgrade button handler)
     register_commands(application) # (Group 0)
 
     # --- PRIORITY GROUP 1: SPECIALIZED MESSAGE HANDLERS ---
