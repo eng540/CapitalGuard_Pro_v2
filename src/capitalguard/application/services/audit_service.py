@@ -11,11 +11,22 @@ It provides read-only access to system events.
 ✅ READY FOR PRODUCTION.
 """
 
+from contextlib import contextmanager
 from typing import List, Dict, Any
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent
 from capitalguard.domain.ports import RecommendationRepoPort
+
+@contextmanager
+def _use_session(session=None):
+    """Use the caller's open session as is (no commit, no close), or open session_scope() when none is given."""
+    if session is not None:
+        yield session
+    else:
+        with session_scope() as own:
+            yield own
+
 
 class AuditService:
     # ✅ FIX: Use precise type hints that reflect the architectural intent in boot.py
@@ -23,12 +34,12 @@ class AuditService:
         self.rec_repo = rec_repo
         self.user_repo_class = user_repo_class
 
-    def get_recommendation_events_for_user(self, rec_id: int, user_telegram_id: str) -> List[Dict[str, Any]]:
+    def get_recommendation_events_for_user(self, rec_id: int, user_telegram_id: str, session=None) -> List[Dict[str, Any]]:
         """
         Retrieves all events for a given recommendation if the user has permission.
         Only the recommendation’s owning analyst can view its event log.
         """
-        with session_scope() as session:
+        with _use_session(session) as session:
             # Instantiate the UserRepository using the class reference
             user_repo = self.user_repo_class(session)
             user = user_repo.find_by_telegram_id(int(user_telegram_id))
@@ -56,9 +67,9 @@ class AuditService:
                 })
             return formatted_events
 
-    def get_user_trade_events_for_user(self, trade_id: int, user_telegram_id: str) -> List[Dict[str, Any]]:
+    def get_user_trade_events_for_user(self, trade_id: int, user_telegram_id: str, session=None) -> List[Dict[str, Any]]:
         """Retrieve a trader's own UserTrade event history for transparent tracking."""
-        with session_scope() as session:
+        with _use_session(session) as session:
             user = self.user_repo_class(session).find_by_telegram_id(int(user_telegram_id))
             if not user:
                 raise ValueError("User not found.")
