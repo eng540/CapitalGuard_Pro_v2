@@ -14,6 +14,7 @@ Provider text is never returned, logged or stored; only the failure class is.
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Optional
@@ -51,6 +52,10 @@ class RoutingDecision:
     parser_path: str
     data: dict[str, Any]
     failure_class: Optional[str] = None
+    # On AI_LOCAL_CONFLICT only: the model's hydrated candidate (values only, never provider text) and the names
+    # of the locally observed fields it disagrees with, so review keeps both readings with provenance.
+    ai_candidate: Optional[dict[str, Any]] = None
+    conflicts: tuple[str, ...] = ()
 
 
 def _dec(value: Any) -> Optional[Decimal]:
@@ -80,10 +85,52 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
             pct = float(t.get("close_percent") or 0.0)
         except (TypeError, ValueError):
             return None
+        if not math.isfinite(pct):  # NaN/inf close_percent would crash or fool the consistency arithmetic
+            return None
         targets.append({"price": price, "close_percent": pct})
     if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or entry is None or stop is None or not targets:
         return None
     return {"asset": asset.strip().upper(), "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+
+
+def _consistency_report(consistency: FinancialConsistencyService | None, hydrated: dict[str, Any]) -> Optional[Any]:
+    """Run the deterministic consistency check. Provider-controlled numerics must never crash intake: any
+    arithmetic/type failure inside the check is treated as inconsistent data, not an uncaught exception."""
+    try:
+        return (consistency or FinancialConsistencyService()).check(
+            side=hydrated["side"], entry=hydrated["entry"], stop_loss=hydrated["stop_loss"], targets=hydrated["targets"]
+        )
+    except (ArithmeticError, ValueError, TypeError):
+        return None
+
+
+def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any], check_identity: bool) -> list:
+    """Fields where a value the local parser actually observed disagrees with the model's reading. Only observed
+    fields are compared (a missing local field is a gap to fill, not a conflict); asset/side identity is checked
+    only for a complete local parse."""
+    fields: list = []
+    if check_identity:
+        local_asset = str(local_data.get("asset") or "").upper()
+        local_side = str(local_data.get("side") or "").upper()
+        if local_asset and local_asset != hydrated["asset"]:
+            fields.append("asset")
+        if local_side and local_side != hydrated["side"]:
+            fields.append("side")
+    local_entry = _dec(local_data.get("entry"))
+    if local_entry is not None and local_entry != hydrated["entry"]:
+        fields.append("entry")
+    local_stop = _dec(local_data.get("stop_loss"))
+    if local_stop is not None and local_stop != hydrated["stop_loss"]:
+        fields.append("stop_loss")
+    ai_target_prices = {t["price"] for t in hydrated["targets"]}
+    local_target_prices = [
+        price
+        for price in (_dec(t.get("price")) if isinstance(t, dict) else _dec(t) for t in (local_data.get("targets") or []))
+        if price is not None
+    ]
+    if any(price not in ai_target_prices for price in local_target_prices):
+        fields.append("targets")
+    return fields
 
 
 async def route_text(
@@ -123,10 +170,8 @@ async def route_text(
     hydrated = _hydrate(reply.get("data"))
     if hydrated is None:
         return fallback("AI_UNUSABLE_DATA", True)
-    report = (consistency or FinancialConsistencyService()).check(
-        side=hydrated["side"], entry=hydrated["entry"], stop_loss=hydrated["stop_loss"], targets=hydrated["targets"]
-    )
-    if not report.is_consistent:
+    report = _consistency_report(consistency, hydrated)
+    if report is None or not report.is_consistent:
         return fallback("AI_INCONSISTENT_DATA", True)
     merged = dict(local.data)
     merged.update(hydrated)
@@ -147,9 +192,11 @@ async def route_text_ai_first(
 
     Order:
     1. `ai_call` is None (AI not configured) -> legacy local-first `route_text` semantics, unchanged.
-    2. AI success + hydrated + financially consistent -> AI_PARSED (model data wins on overlap).
-       Asset/side disagreement with a complete local parse is a CONFLICT: the local result is staged for review
-       with failure_class AI_LOCAL_CONFLICT; the model's reading is not silently preferred and not silently dropped.
+    2. AI success + hydrated + financially consistent -> AI_PARSED; the model fills gaps in the local reading.
+       Any disagreement on a field the local parser actually observed (entry, stop or target prices for any
+       staged local; asset/side identity for a complete local parse) is a CONFLICT, never a silent override:
+       the local result is staged for review with failure_class AI_LOCAL_CONFLICT, the conflicting fields are
+       named in `conflicts`, and the model's full candidate reading is retained in `ai_candidate`.
     3. AI explicit no-signal -> a local result with any real price field is still staged for review
        (failure_class AI_NO_SIGNAL_LOCAL_PARSED / AI_NO_SIGNAL); with nothing local, NON_SIGNAL.
     4. AI failure (transport, deadline, unreadable/unusable/inconsistent reply) -> deterministic fallback: the
@@ -197,16 +244,19 @@ async def route_text_ai_first(
     hydrated = _hydrate(reply.get("data"))
     if hydrated is None:
         return failed("AI_UNUSABLE_DATA")
-    report = (consistency or FinancialConsistencyService()).check(
-        side=hydrated["side"], entry=hydrated["entry"], stop_loss=hydrated["stop_loss"], targets=hydrated["targets"]
-    )
-    if not report.is_consistent:
+    report = _consistency_report(consistency, hydrated)
+    if report is None or not report.is_consistent:
         return failed("AI_INCONSISTENT_DATA")
-    if local_complete:
-        la = str(d.get("asset") or "").upper()
-        ls = str(d.get("side") or "").upper()
-        if (la and la != hydrated["asset"]) or (ls and ls != hydrated["side"]):
-            return RoutingDecision(LOCAL_KEPT, True, local.parse_status, local.parser_path, local.data, "AI_LOCAL_CONFLICT")
+    if local_complete or local_keeper:
+        conflict_fields = _observed_conflicts(d, hydrated, check_identity=local_complete)
+        if conflict_fields:
+            # The model may never silently override a deterministic observation: stage the local reading and keep
+            # the model's candidate values with provenance for review.
+            return RoutingDecision(
+                LOCAL_KEPT, True, local.parse_status, local.parser_path, local.data, "AI_LOCAL_CONFLICT",
+                ai_candidate=hydrated, conflicts=tuple(conflict_fields),
+            )
+    # No observed-field disagreement: the model fills the gaps; overlapping keys agree by construction.
     merged = dict(local.data)
     merged.update(hydrated)
     merged["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}

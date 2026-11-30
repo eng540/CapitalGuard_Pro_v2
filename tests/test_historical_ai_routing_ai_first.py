@@ -138,3 +138,128 @@ def test_failure_class_carries_no_provider_text():
     d = go(NOISE, Spy(leaky))
     assert d.failure_class == "AI_LLM_UNEXPECTED"
     assert "secret" not in str(d)
+
+
+def _reply(**over):
+    data = {"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90,
+            "targets": [{"price": 110, "close_percent": 50}, {"price": 120, "close_percent": 50}]}
+    data.update(over)
+    return {"status": "success", "data": data}
+
+
+# A consistent reply whose prices all disagree with SIGNAL (local 100/90/110/120): model reads a different scale.
+HIGHER = _reply(entry=200, stop_loss=190, targets=[{"price": 210, "close_percent": 50}, {"price": 220, "close_percent": 50}])
+
+
+# --- F1: numeric entry/SL/TP disagreement is a flagged conflict, never a silent AI override ---
+
+def test_entry_disagreement_with_complete_local_is_flagged_conflict_not_silent_override():
+    # Reviewer probe F1: local complete signal entry=100, AI reply entry=200, same asset/side.
+    d = go(SIGNAL, Spy(HIGHER))
+    assert d.outcome == r.LOCAL_KEPT and d.stage is True
+    assert d.failure_class == "AI_LOCAL_CONFLICT"
+    assert d.data["entry"] == Decimal("100"), "staged data must remain the local reading"
+    assert "entry" in d.conflicts
+
+
+def test_stop_disagreement_with_complete_local_is_flagged_conflict():
+    d = go(SIGNAL, Spy(_reply(stop_loss=95, targets=[{"price": 110, "close_percent": 50}, {"price": 120, "close_percent": 50}])))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "stop_loss" in d.conflicts
+
+
+def test_target_price_disagreement_is_flagged_conflict():
+    d = go(SIGNAL, Spy(_reply(targets=[{"price": 115, "close_percent": 50}, {"price": 125, "close_percent": 50}])))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert "targets" in d.conflicts
+
+
+def test_price_disagreement_with_partial_local_is_conflict_not_silent_override():
+    # Partial local observed entry=100; the model may not silently replace it even though local is incomplete.
+    d = go(PARTIAL, Spy(HIGHER))
+    assert d.outcome == r.LOCAL_KEPT and d.stage is True
+    assert d.failure_class == "AI_LOCAL_CONFLICT"
+    assert d.data["entry"] == Decimal("100")
+    assert "entry" in d.conflicts
+
+
+def test_observed_fields_agreeing_model_fills_gaps():
+    # Partial local observed entry=100/sl=90 and no targets; the model agrees on both and supplies targets.
+    d = go(PARTIAL, Spy(_reply()))
+    assert d.outcome == r.AI_PARSED and d.parser_path == "ai_service"
+    assert d.data["entry"] == Decimal("100") and d.data["stop_loss"] == Decimal("90")
+    assert [t["price"] for t in d.data["targets"]] == [Decimal("110"), Decimal("120")], "model targets fill the gap"
+    assert d.data["raw_text"] == PARTIAL, "local-only fields survive the merge (merge-direction pin)"
+    assert d.conflicts == () and d.ai_candidate is None
+
+
+def test_local_targets_that_are_a_subset_of_model_targets_are_not_a_conflict():
+    partial_tps = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110"
+    d = go(partial_tps, Spy(_reply()))
+    assert d.outcome == r.AI_PARSED
+    assert [t["price"] for t in d.data["targets"]] == [Decimal("110"), Decimal("120")]
+
+
+# --- F2: a conflict retains both candidate interpretations with provenance ---
+
+def test_conflict_retains_model_candidate_values_with_provenance():
+    d = go(SIGNAL, Spy(HIGHER))
+    assert d.ai_candidate is not None, "the model's reading must not be dropped"
+    assert d.ai_candidate["entry"] == Decimal("200") and d.ai_candidate["asset"] == "BTCUSDT"
+    assert "entry" in d.conflicts
+    assert d.data["entry"] == Decimal("100"), "staged local reading unchanged"
+
+
+def test_asset_conflict_retains_model_candidate_and_names_fields():
+    d = go(SIGNAL, Spy(_reply(asset="ETHUSDT")))
+    assert d.outcome == r.LOCAL_KEPT and d.failure_class == "AI_LOCAL_CONFLICT"
+    assert d.ai_candidate is not None and d.ai_candidate["asset"] == "ETHUSDT"
+    assert "asset" in d.conflicts
+    assert d.data["asset"] == "BTCUSDT"
+
+
+# --- F3: provider-controlled non-finite numerics never crash intake ---
+
+def test_nan_close_percent_is_safely_rejected_with_complete_local():
+    # Reviewer probe P1: decimal.InvalidOperation used to escape uncaught.
+    d = go(SIGNAL, Spy(_reply(targets=[{"price": 110, "close_percent": float("nan")}])))
+    assert d.outcome == r.LOCAL_PARSED and d.stage is True
+    assert d.failure_class == "AI_UNUSABLE_DATA"
+
+
+def test_nan_close_percent_with_nothing_local_is_provider_failure_not_crash():
+    d = go(NOISE, Spy(_reply(targets=[{"price": 110, "close_percent": float("nan")}])))
+    assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
+    assert d.failure_class == "AI_UNUSABLE_DATA"
+
+
+def test_inf_close_percent_is_safely_rejected():
+    d = go(SIGNAL, Spy(_reply(targets=[{"price": 110, "close_percent": "1e999"}])))
+    assert d.outcome == r.LOCAL_PARSED and d.stage is True
+    assert d.failure_class in ("AI_UNUSABLE_DATA", "AI_INCONSISTENT_DATA")
+
+
+def test_nan_entry_is_safely_rejected():
+    d = go(NOISE, Spy(_reply(entry="NaN")))
+    assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
+    assert d.failure_class == "AI_UNUSABLE_DATA"
+
+
+def test_legacy_route_text_nan_close_percent_never_crashes():
+    # Reviewer probe P1b: the inherited hole in legacy route_text is closed by the shared hydration guard.
+    d = asyncio.run(r.route_text(PARSER.parse(PARTIAL), PARTIAL, Spy(_reply(targets=[{"price": 110, "close_percent": float("nan")}]))))
+    assert d.outcome == r.LOCAL_KEPT and d.stage is True
+    assert d.failure_class == "AI_UNUSABLE_DATA"
+
+
+def test_consistency_check_raising_is_treated_as_inconsistent_never_crashes():
+    class RaisingConsistency:
+        def check(self, **kwargs):
+            raise ArithmeticError("non-finite slipped through")
+
+    d = asyncio.run(r.route_text_ai_first(PARSER.parse(SIGNAL), SIGNAL, Spy(_reply()), consistency=RaisingConsistency()))
+    assert d.outcome == r.LOCAL_PARSED and d.stage is True
+    assert d.failure_class == "AI_INCONSISTENT_DATA"
+    d2 = asyncio.run(r.route_text(PARSER.parse(NOISE), NOISE, Spy(_reply()), consistency=RaisingConsistency()))
+    assert (d2.outcome, d2.stage) == (r.PROVIDER_FAILURE, False)
+    assert d2.failure_class == "AI_INCONSISTENT_DATA"
