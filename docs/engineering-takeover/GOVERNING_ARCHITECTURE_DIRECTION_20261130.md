@@ -40,3 +40,13 @@ Assessment and a correction plan only. No rebuild, wide edit, merge or deploy in
 
 ## Open item (unproven, low priority)
 R-000012: the source channel's card says stopped at 69,000 (entry 69,158, TP1 70,000) with no target hit, while the bot's replay of the same trade (signals 9 and 10) shows TP1 and TP2 hit. Cause not established. Candidates: candle window, intrabar order, entry fill time. Check it under the reference-set step (build a hand-checked reference set, include this trade, compare against public candles).
+
+## Refinement (owner, WhatsApp 2026-11-30 15:24:23 +03), replaces the earlier hedge about the local parser
+1. AI is the primary component for understanding messages, recommendations, context and extraction, including complex formats, updates and close percentages.
+2. The local parser stays as a fallback or helper only. It is not the primary understanding path just because it handles traditional formats.
+3. Checking completeness and consistency belongs to the engines, not to a parser that guesses meaning.
+4. When AI is unavailable, the local parser may be used only if the case is within what it understands with confidence. Record the source and the method of extraction. Unclear cases go to review.
+5. Evaluation uses real, varied messages and measures the accuracy of every field, the understanding of updates and their linking to the original recommendations. Passing code tests is not enough.
+6. Keep what is useful and stable. Delete no existing function without proven justification.
+Principle: AI understands, engines verify and operate. Helper tools must not become limits on understanding.
+Effect on the correction plan: step (e) "decide whether AI-first becomes the live order" becomes the target direction, reached through step (b) measured quality on the reference set; the local parser's role in the interim is fallback/helper with recorded extraction method. No code or deploy change in this phase.
