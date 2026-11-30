@@ -327,3 +327,19 @@ def test_retry_that_succeeds_marks_the_job_done_in_the_staging_transaction(monke
         hr.RETRY_STATE.reset(tok)
     db_session.expire_all()
     assert e.staged and db_session.get(q.AiRetryJob, job.id).status == q.DONE
+
+
+def test_an_all_empty_extraction_is_never_saved_it_is_queued_as_not_read(monkeypatch, db_session):
+    from capitalguard.application.services import ai_retry_queue as q
+    from capitalguard.interfaces.telegram import historical_ai_retry as hr
+
+    empty = r.RoutingDecision(r.LOCAL_KEPT, True, "PARTIAL", "x", {"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []})
+
+    async def fake_route_text(local, text, ai_call, *a, **k):
+        return empty
+
+    monkeypatch.setattr(h, "route_text", fake_route_text)
+    e = _queueing_env(monkeypatch, "some analyst post", None, None, ai=lambda t: None)
+    asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
+    assert e.staged == [] and e.discovered == [] and e.replies == [hr.PROCESSING_NOTE]
+    assert q.get_by_update_id(db_session, 77) is not None

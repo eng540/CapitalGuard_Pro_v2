@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 import math
+import os
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -93,6 +94,23 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
     if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or entry is None or stop is None or not targets:
         return None
     return {"asset": asset.strip().upper(), "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+
+
+def unit_fix_on() -> bool:
+    """Engine-side K/الف and scale expansion of the AI reading. Default OFF until the owner enables it."""
+    return os.getenv("HISTORICAL_UNIT_EXPANSION", "").strip().lower() in {"1", "on", "true", "yes"}
+
+
+def _apply_unit_fix(text: str, hydrated: dict) -> dict:
+    if not unit_fix_on():
+        return hydrated
+    from capitalguard.application.services.signal_text_facts import fix_units
+
+    fixed, notes = fix_units(text, hydrated)
+    if notes:
+        fixed = dict(fixed)
+        fixed["unit_fix"] = [f"{n['field']}:{n['basis']}" for n in notes]
+    return fixed
 
 
 def _consistency_report(consistency: FinancialConsistencyService | None, hydrated: dict[str, Any]) -> Optional[Any]:
@@ -224,6 +242,8 @@ async def route_text(
             return fallback("AI_" + str(reply.get("error_code")).upper(), True)
         return fallback("AI_NO_SIGNAL", False)
     hydrated = _hydrate(reply.get("data"))
+    if hydrated is not None:
+        hydrated = _apply_unit_fix(text, hydrated)
     if hydrated is None:
         return fallback("AI_UNUSABLE_DATA", True)
     report = _consistency_report(consistency, hydrated)
@@ -299,6 +319,8 @@ async def route_text_ai_first(
             return kept
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data, "AI_NO_SIGNAL")
     hydrated = _hydrate(reply.get("data"))
+    if hydrated is not None:
+        hydrated = _apply_unit_fix(text, hydrated)
     if hydrated is None:
         return failed("AI_UNUSABLE_DATA")
     report = _consistency_report(consistency, hydrated)

@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 _AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 _UNIT = r"(?:k|K|ك|الف|ألف|آلاف|الاف|الآف)"
-_N = r"\d[\d,]*(?:\.\d+)?"
+_N = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _DASH = r"\s*(?:-|–|—|~|to|إلى|الى|حتى)\s*"
 # "89-93K" / "89 - 93 الف": one shared unit for both ends. Checked before the single-number pattern.
 _RANGE = re.compile(rf"(?<![\w.])({_N}){_DASH}({_N})\s*({_UNIT})?(?![\w])", re.IGNORECASE)
@@ -23,6 +23,8 @@ _TF = {"daily": "DAILY", "weekly": "WEEKLY", "monthly": "MONTHLY", "يومي": "
        "شهري": "MONTHLY", "4h": "H4", "hourly": "H1", "ساعة": "H1"}
 _ABOVE = ("above", "over", "beyond", "فوق", "أعلى", "اعلى")
 _BELOW = ("below", "under", "تحت", "أسفل", "اسفل", "بتحت")
+_STOP_CTX = re.compile(r"stop(?:\s*loss)?|\bsl\b|invalid\w*|fails?|وقف|ستوب|الوقف|يفشل|ويفشل|فشل|خسارة", re.IGNORECASE)
+_CLOSE_TF_BEFORE = re.compile(r"(?:daily|weekly|monthly|4h|يومي|اسبوعي|أسبوعي|شهري)", re.IGNORECASE)
 _CLOSE = re.compile(
     rf"(?P<tf1>daily|weekly|monthly|4h|hourly)?\s*(?:candle\s*)?closes?\b\s*(?:on\s*(?:a\s*)?(?:daily|weekly|monthly)\s*)?(?P<dir>above|over|beyond|below|under)\s*(?P<num>{_N})\s*(?P<unit>{_UNIT})?"
     rf"|(?:[إا]غلاق|يغلق)\s*(?P<tf2>يومي|اسبوعي|أسبوعي|شهري|ساعة)?\s*(?P<dir2>فوق|أعلى|اعلى|تحت|أسفل|اسفل|بتحت)\s*(?P<num2>{_N})\s*(?P<unit2>{_UNIT})?",
@@ -91,6 +93,11 @@ def entry_zone(raw: str) -> Optional[dict]:
         if a is None or b is None or a == b:
             continue
         low, high = sorted((_x(a, unit), _x(b, unit)))
+        around = text[max(0, m.start() - 1):m.end() + 1]
+        if re.search(r"(?<![\d.])(?:\d{4}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{1,2}|\d{1,2}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{2,4})(?![\d.])", text[max(0, m.start() - 1):m.end() + 6]):
+            continue  # a date, not a zone
+        if low <= 0 or high / low > 3:
+            continue  # ends of different magnitude are not one zone
         return {"low": low, "high": high, "span": [m.start(1), m.end(2)]}
     return None
 
@@ -99,8 +106,15 @@ def close_stop(raw: str) -> Optional[dict]:
     """A stop that fires on a candle CLOSE, not on touch: {"timeframe", "direction": ABOVE|BELOW, "price", "span"}.
     Never the same as a plain stop price: touching the level must not stop the trade out."""
     text = (raw or "").translate(_AR)
-    m = _CLOSE.search(text)
-    if not m:
+    m = None
+    for cand in _CLOSE.finditer(text):
+        pre = text[max(0, cand.start() - 30):cand.start()]
+        sw = list(_STOP_CTX.finditer(pre))
+        # a stop word shortly before, with no price in between ("stop 59000 and closes above 60000" is not a close stop)
+        if (sw and not re.search(r"\d", pre[sw[-1].end():])) or _CLOSE_TF_BEFORE.search(text[cand.start():cand.end()]):
+            m = cand
+            break
+    if m is None:
         return None
     tf_raw = (m.group("tf1") or m.group("tf2") or "").lower()
     direction = m.group("dir") or m.group("dir2")
@@ -113,3 +127,49 @@ def close_stop(raw: str) -> Optional[dict]:
         pre = text[max(0, m.start() - 25):m.start()].lower()
         tf_raw = next((k for k in _TF if k in pre), "")
     return {"timeframe": _TF.get(tf_raw, "UNSPECIFIED"), "direction": d, "price": _x(num, unit), "span": [m.start(), m.end()]}
+
+
+def rescale_to_entry(entry: Any, value: Any) -> tuple[Any, bool]:
+    """Scale check against the entry price: when `value` is a thousand times too small for the entry (the "95 94 93"
+    targets of a 96000 entry) and x1000 lands within 0.2 to 5 times the entry, return (value x 1000, True). The caller
+    only applies this when the literal also sits in the source text."""
+    e, v = _d(str(entry)) if entry is not None else None, _d(str(value)) if value is not None else None
+    if e is None or v is None or e <= 0 or v <= 0:
+        return value, False
+    if v < e / 100 and e * Decimal("0.2") <= v * 1000 <= e * 5:
+        return v * 1000, True
+    return value, False
+
+
+def fix_units(raw: str, data: dict) -> tuple[dict, list]:
+    """Engine-side unit expansion of an AI reading (entry, stop_loss, targets): first by an explicit K/الف token in the
+    text, then by scale against the entry when the literal is in the text. Returns (new data, notes). Never adds a
+    value that is not already in the reading and in the text."""
+    notes: list = []
+    out = dict(data)
+    in_text = {t["literal"] for t in price_tokens(raw)}
+
+    def one(field: str, value: Any) -> Any:
+        v2, span = expand_value(raw, value)
+        if span is not None:
+            notes.append({"field": field, "from": str(value), "to": str(v2), "basis": "UNIT_TOKEN"})
+            return v2
+        d = _d(str(value)) if value is not None else None
+        if d is not None and d in in_text:
+            v3, changed = rescale_to_entry(out.get("entry"), value)
+            if changed:
+                notes.append({"field": field, "from": str(value), "to": str(v3), "basis": "SCALE_VS_ENTRY"})
+                return v3
+        return value
+
+    if out.get("stop_loss") is not None:
+        out["stop_loss"] = one("stop_loss", out["stop_loss"])
+    targets = []
+    for t in out.get("targets") or []:
+        if isinstance(t, dict):
+            targets.append({**t, "price": one("target", t.get("price"))})
+        else:
+            targets.append(one("target", t))
+    if targets:
+        out["targets"] = targets
+    return out, notes

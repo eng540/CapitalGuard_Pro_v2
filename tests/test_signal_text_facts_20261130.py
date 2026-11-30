@@ -64,3 +64,64 @@ def test_close_conditioned_stop(text, tf, d, price):
 
 def test_plain_stop_is_not_a_close_stop():
     assert f.close_stop("stop 98000 target 95000") is None
+
+
+def test_commas_separate_numbers_unless_they_are_thousands_separators():
+    assert [t["literal"] for t in f.price_tokens("TP: 3100,3200,3300")] == [D(3100), D(3200), D(3300)]
+    assert [t["literal"] for t in f.price_tokens("entry 96,000 stop 98,500")] == [D(96000), D(98500)]
+    assert [t["literal"] for t in f.price_tokens("TP1 3100, TP2 3200")] == [D(3100), D(3200)]
+
+
+@pytest.mark.parametrize("text", ["Entry 2024-11-30", "entry 30-11-2024 stop 5", "entry 11/30/2024", "entry 5 - 50000"])
+def test_dates_and_wild_ratios_are_not_zones(text):
+    assert f.entry_zone(text) is None
+
+
+def test_close_stop_needs_a_stop_word_before_it():
+    assert f.close_stop("stop 59000 and closes above 60000 for target") is None
+    assert f.close_stop("BTC closes above 78K") is None
+    assert f.close_stop("stop: daily close above 3100")["price"] == D(3100)
+    assert f.close_stop("وقف الخسارة إغلاق يومي تحت 0.00975")["direction"] == "BELOW"
+
+
+def test_scale_check_against_the_entry():
+    assert f.rescale_to_entry(96000, 95) == (D(95000), True)
+    assert f.rescale_to_entry(96000, 95000) == (95000, False)
+    assert f.rescale_to_entry(96000, 5) == (5, False)        # x1000 = 5000: not near 96000
+    assert f.rescale_to_entry(0.0111, 0.0105) == (0.0105, False)
+
+
+def test_fix_units_on_the_real_btc_post_expands_stop_and_targets_from_the_text_only():
+    text = "Short #BTC مناطق الدخول 96000-96500 ايقاف خسارة 98K الاهداف 95 94 93 90 85"
+    data = {"entry": 96000, "stop_loss": 98, "targets": [{"price": p, "close_percent": 20} for p in (95, 94, 93, 90, 85)]}
+    out, notes = f.fix_units(text, data)
+    assert out["stop_loss"] == D(98000) and [t["price"] for t in out["targets"]] == [D(p * 1000) for p in (95, 94, 93, 90, 85)]
+    assert {n["basis"] for n in notes} == {"UNIT_TOKEN", "SCALE_VS_ENTRY"}
+    # a number the text does not contain is never rescaled
+    out, notes = f.fix_units("entry 96000 stop 98000 target 100", {"entry": 96000, "stop_loss": 98000, "targets": [{"price": 77, "close_percent": 100}]})
+    assert out["targets"][0]["price"] == 77 and notes == []
+    # nothing to fix: untouched
+    d2 = {"entry": 96000, "stop_loss": 98000, "targets": [{"price": 95000, "close_percent": 100}]}
+    assert f.fix_units("entry 96000 stop 98000 tp 95000", d2) == (d2, [])
+
+
+def test_routing_applies_the_unit_fix_only_when_the_flag_is_on(monkeypatch):
+    import asyncio
+    from capitalguard.application.services import historical_ai_routing as r
+    from types import SimpleNamespace
+
+    text = "Short #BTC entry 96000-96500 stop 98K targets 95 94 93"
+    ai = {"status": "success", "data": {"asset": "BTCUSDT", "side": "SHORT", "entry": 96000, "stop_loss": 98,
+                                          "targets": [{"price": p, "close_percent": 33.3} for p in (95, 94, 93)]}}
+
+    async def call(t):
+        return ai
+
+    local = SimpleNamespace(parse_status="UNPARSED", data={}, parser_path="x")
+    monkeypatch.delenv("HISTORICAL_UNIT_EXPANSION", raising=False)
+    off = asyncio.run(r.route_text(local, text, call))
+    assert off.outcome != r.AI_PARSED or off.data["targets"][0]["price"] == D(95)
+    monkeypatch.setenv("HISTORICAL_UNIT_EXPANSION", "on")
+    on = asyncio.run(r.route_text(local, text, call))
+    assert on.outcome == r.AI_PARSED and on.data["stop_loss"] == D(98000) and on.data["targets"][0]["price"] == D(95000)
+    assert on.data["unit_fix"]

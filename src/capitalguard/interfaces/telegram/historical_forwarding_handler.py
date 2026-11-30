@@ -633,6 +633,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop(AUTO_PROGRESS_MESSAGE_KEY, None)
 
 
+def _all_empty(data) -> bool:
+    d = data or {}
+    return not (d.get("asset") or d.get("side") or d.get("entry") is not None or d.get("stop_loss") is not None or d.get("targets"))
+
+
 async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_signal: bool = False) -> None:
     if outcome == PROVIDER_FAILURE:
         if failure_class in ("AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED"):
@@ -700,6 +705,13 @@ async def direct_historical_forward_handler(
         else:
             decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
+        if decision.stage and not (forwarded_input.metadata or {}).get("media") and _all_empty(decision.data):
+            # Never save an extraction with nothing in it: it is "the reader did not read it", not a recommendation.
+            if await defer_provider_failure(update, db_session, "AI_PROVIDER_UNAVAILABLE"):
+                return
+            mark_retry_done(db_session)
+            await _reject_unstaged(message, PROVIDER_FAILURE, "AI_PROVIDER_UNAVAILABLE")
+            return
         if not decision.stage and not (forwarded_input.metadata or {}).get("media"):
             if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, decision.failure_class):
                 return
