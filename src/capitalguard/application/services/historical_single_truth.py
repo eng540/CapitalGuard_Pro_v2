@@ -92,14 +92,24 @@ def _data(reading: S.Reading) -> dict[str, Any]:
     return {k: v for k, v in data.items() if v is not None and v != []}
 
 
+def _plain_num(v: Any) -> Optional[str]:
+    """Plain decimal string (no 1E+2) for JSON records."""
+    if v is None:
+        return None
+    try:
+        return format(Decimal(str(v)), "f")
+    except Exception:
+        return str(v)
+
+
 def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
     if r is None:
         return None
     d = _data(r)
-    return {"asset": d.get("asset"), "side": d.get("side"), "entry": str(d["entry"]) if d.get("entry") is not None else None,
-            "stop_loss": str(d["stop_loss"]) if d.get("stop_loss") is not None else None,
-            "targets": [str(t["price"]) for t in d.get("targets", [])], "market": d.get("market"),
-            "entry_high": (str(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
+    return {"asset": d.get("asset"), "side": d.get("side"), "entry": _plain_num(d.get("entry")),
+            "stop_loss": _plain_num(d.get("stop_loss")),
+            "targets": [_plain_num(t["price"]) for t in d.get("targets", [])], "market": d.get("market"),
+            "entry_high": (_plain_num(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
             "leverage": d.get("leverage")}
 
 
@@ -108,8 +118,8 @@ def _record(out: S.Outcome, needs_review: bool, reasons: list) -> dict[str, Any]
     return {"mode": RECORD_MODE, "needs_review": needs_review, "attempts": out.attempts, "status": out.status,
             "reasons": [{"code": c, "field": f} for c, f in reasons],
             "reading": _reading_json(r), "entry_note": entry_note(r) if r else None, "side_source": r.side_source if r else None, "entry_kind": r.entry_kind if r else None,
-            "entries": [{"price": str(e["price"]), "price_to": str(e["price_to"]) if e["price_to"] is not None else None,
-                         "pct": str(e["pct"]) if e["pct"] is not None else None} for e in (r.entries if r else [])]}
+            "entries": [{"price": _plain_num(e["price"]), "price_to": _plain_num(e["price_to"]),
+                         "pct": _plain_num(e["pct"])} for e in (r.entries if r else [])]}
 
 
 async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_id: int = 0, max_reasks: int = 2):

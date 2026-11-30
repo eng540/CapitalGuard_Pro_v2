@@ -25,10 +25,13 @@ TEXT = "#ETH long futures entry 100 stop 90 target 110"
 
 
 class Env:
-    def __init__(self, monkeypatch, text, reader):
+    def __init__(self, monkeypatch, text, reader, media=None, ai_url=True):
         self.replies, self.staged, self.records = [], [], []
         env = self
-        monkeypatch.setenv("AI_SERVICE_URL", "http://ai.invalid/ai/parse")
+        if ai_url:
+            monkeypatch.setenv("AI_SERVICE_URL", "http://ai.invalid/ai/parse")
+        else:
+            monkeypatch.delenv("AI_SERVICE_URL", raising=False)
         monkeypatch.setenv("HISTORICAL_AI_ROUTING_MODE", "SINGLE_TRUTH")
 
         async def fake_reader(t, feedback, client=None):
@@ -64,7 +67,7 @@ class Env:
 
         monkeypatch.setattr(h, "FrictionlessIngestionService", Svc)
         monkeypatch.setattr(h, "_origin_details", lambda m: {"source_chat_id": -100, "source_title": "T", "source_username": None})
-        monkeypatch.setattr(h, "_forwarded_input", lambda m, user_id, details: SimpleNamespace(raw_text=text, source_message_timestamp=None, metadata={}))
+        monkeypatch.setattr(h, "_forwarded_input", lambda m, user_id, details: SimpleNamespace(raw_text=text, source_message_timestamp=None, metadata={"media": media} if media else {}))
 
         async def mat(session, user, receipt, image_result=None):
             pass
@@ -118,3 +121,31 @@ def test_inferred_side_stages_as_partial_review_with_the_record(monkeypatch):
     assert len(e.staged) == 1 and e.staged[0].get("side") == "LONG"
     assert e.records and e.records[0].get("needs_review") is True
     assert any(r.get("code") == "SIDE_INFERRED" for r in e.records[0].get("reasons") or [])
+
+
+def test_image_with_caption_is_refused_plainly_and_never_stages(monkeypatch):
+    calls = []
+
+    def counting_reader(t, fb):
+        calls.append(t)
+        return GOOD_REPLY
+
+    e = Env(monkeypatch, TEXT, counting_reader, media={"file_id": "abc"})
+    e.run()
+    assert e.staged == [] and e.records == []
+    assert any("غير جاهزة" in r for r in e.replies)
+
+
+def test_image_without_caption_is_refused_plainly_and_the_reader_is_not_called(monkeypatch):
+    def shouting_reader(t, fb):
+        raise AssertionError("reader called for an image-only message")
+
+    e = Env(monkeypatch, None, shouting_reader, media={"file_id": "abc"})
+    e.run()
+    assert e.staged == [] and any("غير جاهزة" in r for r in e.replies)
+
+
+def test_flag_without_ai_service_url_is_a_visible_state_never_a_parser_fallback(monkeypatch):
+    e = Env(monkeypatch, TEXT, GOOD_REPLY, ai_url=False)
+    e.run()
+    assert e.staged == [] and any("غير مهيّأة" in r for r in e.replies)

@@ -16,7 +16,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
-from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, make_http_ai_call, route_image, route_text, route_text_ai_first
+from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
@@ -887,7 +887,10 @@ async def direct_historical_forward_handler(
     live_rec = None
     if forwarded_input.raw_text:
         ai_url = os.getenv("AI_SERVICE_URL")
-        if single_truth_live() and ai_url:
+        if single_truth_live() and not ai_url:
+            # SINGLE_TRUTH set but the reader is not configured: a visible honest state, never a silent parser fallback.
+            decision = RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "SINGLE_TRUTH_NOT_CONFIGURED")
+        elif single_truth_live() and ai_url:
             # SINGLE TRUTH (HISTORICAL_AI_ROUTING_MODE=SINGLE_TRUTH): the AI reading is the only
             # record. The checker verifies it and re-asks the AI; the local parser does not run at all, so no
             # parser value can be merged or compared. Provider failure = pending (bounded retry queue).
@@ -926,6 +929,12 @@ async def direct_historical_forward_handler(
                 mark_retry_done(db_session)
                 await message.reply_text("⚠️ خدمة القراءة الذكية غير مفعّلة حالياً، فلم أستطع قراءة الرسالة. لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
                 return
+            if decision.failure_class == "SINGLE_TRUTH_NOT_CONFIGURED":
+                if verdict_already_sent(db_session):
+                    return
+                mark_retry_done(db_session)
+                await message.reply_text("⚠️ خدمة القراءة الذكية غير مهيّأة بعد (عنوان الخدمة غير مضبوط). لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                return
             if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, decision.failure_class):
                 return
             if decision.outcome == NON_SIGNAL and decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):
@@ -935,6 +944,14 @@ async def direct_historical_forward_handler(
             mark_retry_done(db_session)
             await _reject_unstaged(message, decision.outcome, decision.failure_class)
             return
+    if single_truth_live() and ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
+        # Reviewer gate B: the unified reader is text-only for now. Never run the old image path and never stage a
+        # caption-only reading: refuse plainly, nothing is saved, and a retry job (if any) ends here.
+        if verdict_already_sent(db_session):
+            return
+        mark_retry_done(db_session)
+        await message.reply_text("⚠️ قراءة صور التوصيات بنمط القراءة الموحّدة غير جاهزة بعد. لم يُحفظ شيء؛ أرسل نص التوصية فقط.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+        return
     image_result = None
     file_id = ((forwarded_input.metadata or {}).get("media") or {}).get("file_id")
     if file_id and (decision is None or not decision.stage):
