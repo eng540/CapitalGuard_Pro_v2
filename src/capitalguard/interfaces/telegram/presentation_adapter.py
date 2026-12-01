@@ -364,6 +364,18 @@ def build_card(
     )
 
 
+def closed_result_lines(closed_result: Mapping[str, Any] | None) -> list[str]:
+    """Label for a message that reports an already finished trade. It is recorded and simulated, never rejected."""
+    if not closed_result:
+        return []
+    out = ["🔒 هذه الرسالة نتيجة صفقة مغلقة منشورة، وتُسجَّل وتُحاكى كأي توصية."]
+    pct = closed_result.get("stated_result_pct")
+    if pct not in (None, ""):
+        out.append(f"النتيجة المعلنة في المصدر: <code>{_text(pct)}%</code> (للمقارنة مع نتيجة المحاكاة).")
+    out.append("⏱ تبدأ المحاكاة من وقت نشر البطاقة، لا من دخول الصفقة؛ وقت الإشارة الأصلي غير معروف، فقد تختلف النتيجة.")
+    return out
+
+
 def build_single_result_card(
     candidate: Any,
     *,
@@ -382,6 +394,8 @@ def build_single_result_card(
     needs_review: bool = False,
     review_reasons: tuple = (),
     entry_note: Any = None,
+    closed_result: Mapping[str, Any] | None = None,
+    value_warnings: tuple = (),
 ) -> TelegramCardView:
     """Build a single-forward card with extraction and explicitly sourced outcome data."""
 
@@ -410,6 +424,8 @@ def build_single_result_card(
             lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
     if entry_note:
         lines.append(f"ℹ️ {_text(entry_note)}")
+    lines.extend(closed_result_lines(closed_result))
+    lines.extend(f"⚠️ {_text(w)}" for w in value_warnings[:3])
     if possible_duplicate_of:
         lines.append(f"⚠️ قد تكون مكررة لصفقة سابقة ({_text(possible_duplicate_of)})")
     lines.extend(["", "<b>نتيجة ما عمله النظام</b>"])
@@ -519,6 +535,9 @@ def build_batch_summary(
             f"تعذر تجهيزها: {_text(unavailable)}",
         ]
     )
+    closed_n = int(_value(summary, "closed_result_records", 0) or 0)
+    if closed_n:
+        lines.append(f"نتائج صفقات مغلقة منشورة: {_text(closed_n)} (تُسجَّل وتُحاكى، ولا تُرفض)")
     if duplicate:
         lines.append(f"مكررة، سبق تسجيلها من المصدر نفسه: {_text(duplicate)} (لا توصيات جديدة لهذه الرسائل)")
     replay_status = str(_value(summary, "replay_status", "") or "").upper()
@@ -575,6 +594,10 @@ def build_batch_summary(
             lines.append(f"{index}. <code>{_text(asset)}</code> · {_text(side)} · دخول {_text(entry)} · وقف {_text(stop_loss)}{leverage_part}")
             if _value(item, "_needs_review"):
                 lines.append("   ⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
+            if _value(item, "_closed_result"):
+                lines.append("   🔒 نتيجة صفقة مغلقة منشورة؛ تُحاكى من وقت نشر البطاقة (وقت الإشارة الأصلي غير معروف)")
+            for _w in (_value(item, "_value_warnings", []) or [])[:2]:
+                lines.append(f"   ⚠️ {_text(_w)}")
             duplicate_of = _value(item, "_possible_duplicate_of")
             if duplicate_of:
                 lines.append(f"   ⚠️ قد تكون مكررة لصفقة سابقة ({_text(duplicate_of)})")

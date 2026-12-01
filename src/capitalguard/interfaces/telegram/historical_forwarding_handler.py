@@ -12,6 +12,7 @@ from sqlalchemy import select
 from telegram import ReplyParameters, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters
 
+from capitalguard.application.services.closed_result import classify_closed_result
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
@@ -429,6 +430,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             replay_gate_reasons = Counter()
             review_actions_by_mode = {}
             replay_gate = HistoricalReplayGateService()
+            closed_result_count = 0
             live_review = LiveReviewService()
             for record in preview.manifest.get("records", []):
                 if _cancel.is_set():
@@ -534,6 +536,13 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                         extracted_item["_needs_review"] = True
                     extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
                     extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
+                    _closed = classify_closed_result(record.get("raw_text"))
+                    if _closed:
+                        extracted_item["_closed_result"] = _closed
+                        closed_result_count += 1
+                    extracted_item["_value_warnings"] = [
+                        str(i.get("reason_ar")) for i in (semantic_projection.get("semantic_issues") or []) if isinstance(i, dict) and i.get("reason_ar")
+                    ][:3]
                     extracted_items.append(extracted_item)
             forwarding_service = HistoricalForwardingService()
             auto_progression = forwarding_service.auto_progress_canonical_batch(
@@ -639,6 +648,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 "replay_failed_records": replay_failed,
                 "replay_pending_records": replay_pending,
                 "replay_market_assumed_records": sum(1 for item in progression_items if item.get("market_assumed")),
+                "closed_result_records": closed_result_count,
             }
             callback_factory = lambda action: f"{PREVIEW_ACTION_PREFIX}:{batch_id}:{action}"
             if preview.total_records == 1 and len(parsed_results) == 1:
@@ -685,6 +695,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     needs_review=bool(extracted_items and extracted_items[0].get("_needs_review")),
                     review_reasons=tuple((extracted_items[0].get("_review_reasons") if extracted_items else None) or ()),
                     entry_note=(extracted_items[0].get("_entry_note") if extracted_items else None),
+                    closed_result=(extracted_items[0].get("_closed_result") if extracted_items else None),
+                    value_warnings=tuple((extracted_items[0].get("_value_warnings") if extracted_items else None) or ()),
                 )
             elif preview.total_records == 1:
                 summary_view = build_single_result_card(

@@ -703,6 +703,46 @@ class HistoricalForwardingService:
             return "ACTIVE_POSITION"
         return "PENDING_ORDER"
 
+    @staticmethod
+    def _item_from_db(session: Session, receipt: HistoricalForwardReceipt) -> dict[str, Any]:
+        """A summary item rebuilt from stored rows: the newest replay run of the receipt's materialization, if any."""
+        item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REVIEW_REQUIRED", "recovered_from_db": True}
+        revision = session.execute(
+            select(HistoricalMessageRevision)
+            .where(HistoricalMessageRevision.receipt_id == receipt.id)
+            .order_by(HistoricalMessageRevision.revision_number.desc())
+        ).scalars().first()
+        materialization = None
+        if revision is not None:
+            materialization = session.execute(
+                select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.revision_id == revision.id)
+            ).scalars().first()
+        if materialization is None:
+            item.update({"materialization_status": "NONE", "reason": "NO_MATERIALIZATION_RECORD"})
+            return item
+        item.update({"materialization_status": "MATERIALIZED", "signal_id": getattr(materialization, "signal_id", None)})
+        run = session.execute(
+            select(HistoricalReplayRun)
+            .where(HistoricalReplayRun.materialization_id == materialization.id)
+            .order_by(HistoricalReplayRun.id.desc())
+        ).scalars().first()
+        if run is None:
+            item.update({"status": "REPLAY_NOT_RUN", "replay_status": "REPLAY_PENDING", "reason": "NO_REPLAY_RUN_RECORDED"})
+            return item
+        result = dict(run.result_json or {})
+        events = result.get("events") or []
+        status = str(run.status)
+        item.update({
+            "status": "REPLAYED" if status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} else "REPLAY_PARTIAL" if status == "REPLAY_PARTIAL" else "REPLAY_FAILED",
+            "replay_status": status,
+            "event_count": result.get("event_count", len(events)),
+            "last_event": events[-1].get("type") if events else None,
+            "lifecycle_status": result.get("lifecycle_status"),
+            "coverage_status": run.coverage_status,
+            "replay_run_id": run.id,
+        })
+        return item
+
     def _canonical_auto_batch(self, session: Session, batch: HistoricalImportBatch) -> bool:
         """Allow historical replay from genuine forwards without claiming trust.
 
@@ -873,6 +913,10 @@ class HistoricalForwardingService:
             if receipt.validation_status != "STAGED":
                 if receipt.id in previous_by_receipt:
                     items.append(previous_by_receipt[receipt.id])
+                elif receipt.validation_status == "INGESTED":
+                    # Already ingested by an earlier pass whose summary was not kept: report what the database holds
+                    # instead of an empty list (which printed 0 / 0 / 0 for items that had in fact been simulated).
+                    items.append(self._item_from_db(session, receipt))
                 continue
             item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REVIEW_REQUIRED"}
             signal = None
