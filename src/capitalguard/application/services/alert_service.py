@@ -761,10 +761,20 @@ class AlertService:
                     # in force at its venue_ts, never the newest committed stop.
                     with self._diag_lock:
                         stop_edits = {k: list(v) for k, v in (getattr(self, "_stop_edits", None) or {}).items()}
+                    window_end = payload.get("venue_ts_end") if isinstance(payload, dict) else None
                     if stop_edits:
                         substituted = []
                         for t in triggers_for_key:
                             pts = stop_edits.get((t.get("item_type"), t.get("id")))
+                            if pts and window_end is not None and venue_ts is not None and any(
+                                int(venue_ts) < int(st_) <= int(window_end) for st_, _ in pts
+                            ):
+                                # A stop edit lies INSIDE a collapsed window: the stop
+                                # in force is unknowable for its extremes. Never judge
+                                # it with either stop; the live tick after resync
+                                # evaluates the current index.
+                                self._unverified_windows = getattr(self, "_unverified_windows", 0) + 1
+                                continue
                             if pts:
                                 eff = _stop_in_force(pts, venue_ts)
                                 if eff is not None and eff != t.get("stop_loss"):

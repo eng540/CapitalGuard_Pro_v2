@@ -387,10 +387,12 @@ class PriceStreamer:
         await self.price_queue.put({
             "symbol":   symbol,
             "market":   "Futures",
-            "low":      price,
-            "high":     price,
-            "close":    price,
+            "low":      payload.get("low", price),     # replay WINDOW: extremes; live tick: the point
+            "high":     payload.get("high", price),
+            "close":    payload.get("close", price),
             "venue_ts": payload.get("venue_ts"),
+            "venue_ts_end": payload.get("venue_ts_end"),
+            "window":   payload.get("window"),
             "agg_id":   payload.get("agg_id"),
             "replay":   bool(payload.get("replay")),
         })

@@ -607,3 +607,65 @@ async def test_symbol_recovers_after_capped_backfill_without_reconnect():
     assert any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
     replayed = [p["agg_id"] for p in seen.payloads if p.get("replay")]
     assert replayed == sorted(replayed) and replayed[:2] == [11, 12]
+
+
+async def test_large_gap_collapses_to_windows_keeping_extremes_and_continuity():
+    """Past the exact-replay pages, each REST page becomes ONE window carrying
+    the low/high/close of every trade in it; continuity and resync_done are
+    unchanged."""
+    prices = {i: 100.0 + (i % 7) for i in range(11, 31)}   # ids 11..30
+    prices[22] = 50.0     # a deep wick inside a collapsed page
+    prices[27] = 200.0
+
+    async def rest(symbol, from_id, limit):
+        return [{"a": i, "p": str(prices[i]), "T": 1000 + i} for i in range(from_id, min(from_id + limit, 31))]
+
+    client = BinanceWSClient(rest_get=rest)
+    client._BACKFILL_PAGE_LIMIT = 4
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 1
+    seen = _Collector()
+    client.handler = seen
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=30))
+    await _drain(client)
+
+    ctl = [p["control"] for p in seen.payloads if "control" in p]
+    assert ctl == ["resync_start", "resync_done"]
+    assert "BTCUSDT" not in client._degraded
+    exact = [p for p in seen.payloads if p.get("replay") and not p.get("window")]
+    wins = [p for p in seen.payloads if p.get("window")]
+    assert [p["agg_id"] for p in exact][:4] == [11, 12, 13, 14]       # page 1 exact
+    assert wins, "later pages must be collapsed"
+    assert all(p["low"] <= p["close"] <= p["high"] for p in wins)
+    assert min(p["low"] for p in wins) == 50.0 and max(p["high"] for p in wins) == 200.0  # no wick lost
+    assert sum(p["window"] for p in wins) + len(exact) >= 19        # every trade accounted for (+ flushed buffer)
+    assert all(p["venue_ts"] <= p["venue_ts_end"] for p in wins)
+
+
+async def test_replay_window_evaluates_extremes_and_skips_window_spanning_a_stop_edit(monkeypatch):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    win = {"symbol": "BTCUSDT", "market": "Futures", "low": 90, "high": 110, "close": 100,
+           "replay": True, "venue_ts": 1000, "venue_ts_end": 2000, "window": 50, "agg_id": 50}
+    # no stop edit: the window's extremes reach the evaluator
+    svc = _svc()
+    svc.active_triggers = {"BTCUSDT:Futures": [_trig(1)]}
+    svc.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": {1}})
+    await _run_router(svc, [dict(win)])
+    assert len(svc.core_eval_calls) == 1
+    assert svc.core_eval_calls[0][1:4] == (Decimal("110"), Decimal("90"), Decimal("100")) or \
+        (svc.core_eval_calls[0][1], svc.core_eval_calls[0][2]) in ((Decimal("110"), Decimal("90")), (Decimal("90"), Decimal("110")))
+    # a stop edit INSIDE the window: that trigger is not judged by either stop
+    svc2 = _svc()
+    svc2.active_triggers = {"BTCUSDT:Futures": [_trig(1)]}
+    svc2.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": {1}})
+    svc2._stop_edits = {("recommendation", 1): [(0, Decimal("95")), (1500, Decimal("99"))]}
+    await _run_router(svc2, [dict(win)])
+    assert svc2.core_eval_calls == []
+    assert svc2._unverified_windows == 1
+    # an edit OUTSIDE the window still substitutes the stop in force at venue_ts
+    svc3 = _svc()
+    svc3.active_triggers = {"BTCUSDT:Futures": [_trig(1)]}
+    svc3.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": {1}})
+    svc3._stop_edits = {("recommendation", 1): [(0, Decimal("90")), (500, Decimal("95"))]}
+    await _run_router(svc3, [dict(win)])
+    assert len(svc3.core_eval_calls) == 1

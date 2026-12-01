@@ -43,6 +43,12 @@ class BinanceWSClient:
     AGGTRADES_REST = "https://fapi.binance.com/fapi/v1/aggTrades"
     _BACKFILL_PAGE_LIMIT = 1000          # request size; the loop follows actual rows returned
     _BACKFILL_MAX_PAGES = 50             # absurd-gap guard: stay degraded beyond this
+    # Large gaps: the first pages replay trade-by-trade (exact); later pages are
+    # collapsed into one low/high/close WINDOW each, so a long outage cannot
+    # outlast the replay throughput. A window keeps the extremes (no touch is
+    # lost) and loses only the order of trades inside it.
+    _BACKFILL_COLLAPSE_AFTER_PAGES = 5
+    _BACKFILL_MAX_PAGES_COLLAPSED = 2000
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
     _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
     _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
@@ -435,6 +441,8 @@ class BinanceWSClient:
                     return  # state cleared (unsubscribed) — abort quietly
                 rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
                 pages += 1
+                collapse = pages > self._BACKFILL_COLLAPSE_AFTER_PAGES
+                window = None
                 for row in rows:
                     last = self._last_agg_id.get(symbol)
                     if last is None:
@@ -443,16 +451,42 @@ class BinanceWSClient:
                     if agg_id <= last:
                         continue
                     self._last_agg_id[symbol] = agg_id
+                    price = float(row["p"])
+                    ts = int(row["T"])
+                    if collapse:
+                        if window is None:
+                            window = {"low": price, "high": price, "t0": ts, "n": 0}
+                        window["low"] = min(window["low"], price)
+                        window["high"] = max(window["high"], price)
+                        window.update(close=price, t1=ts, last_id=agg_id)
+                        window["n"] += 1
+                        continue
                     await self._emit({
                         "symbol": symbol,
-                        "price": float(row["p"]),
-                        "venue_ts": int(row["T"]),
+                        "price": price,
+                        "venue_ts": ts,
                         "agg_id": agg_id,
                         "replay": True,
                     })
+                if window is not None:
+                    # One window per page: extremes of every trade in it, the
+                    # first trade time as venue_ts (conservative creation
+                    # horizon) and the last as venue_ts_end.
+                    await self._emit({
+                        "symbol": symbol,
+                        "price": window["close"],
+                        "low": window["low"],
+                        "high": window["high"],
+                        "close": window["close"],
+                        "venue_ts": window["t0"],
+                        "venue_ts_end": window["t1"],
+                        "agg_id": window["last_id"],
+                        "replay": True,
+                        "window": window["n"],
+                    })
                 if len(rows) < self._BACKFILL_PAGE_LIMIT:
                     break  # server returned everything it has up to the head
-                if pages >= self._BACKFILL_MAX_PAGES:
+                if pages >= (self._BACKFILL_MAX_PAGES_COLLAPSED if collapse else self._BACKFILL_MAX_PAGES):
                     raise RuntimeError("backfill page guard exceeded")
 
             # Flush live ticks buffered during the backfill. The drain loop
