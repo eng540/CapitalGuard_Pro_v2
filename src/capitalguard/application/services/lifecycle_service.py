@@ -19,7 +19,7 @@ import asyncio
 import inspect
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
 
@@ -63,7 +63,20 @@ def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
 
 def _format_price(price: Any) -> str:
     price_dec = _to_decimal(price)
-    return "N/A" if not price_dec.is_finite() else f"{price_dec:g}"
+    if not price_dec.is_finite():
+        return "N/A"
+    # Plain notation only: 'g' printed 1.234e-7 / 1e+3, unreadable in a user notice.
+    return format(price_dec.normalize(), "f") if price_dec != 0 else "0"
+
+_STOP_QUANTUM = Decimal("0.00000001")  # recommendations.stop_loss is Numeric(20, 8)
+
+def _breakeven_stop(side: Any, entry: Decimal) -> Decimal:
+    """Entry plus/minus the 0.05% buffer, rounded to the stored 8-decimal scale toward entry so the value
+    shown in the notice is exactly the value stored and can never exceed the validation tolerance."""
+    buffer = entry * Decimal("0.0005")
+    if str(getattr(side, "value", side)).upper() == "LONG":
+        return (entry + buffer).quantize(_STOP_QUANTUM, rounding=ROUND_FLOOR)
+    return (entry - buffer).quantize(_STOP_QUANTUM, rounding=ROUND_CEILING)
 
 def _parse_int_user_id(user_id: Any) -> Optional[int]:
     # ✅ IMPROVED: Simplified version from v200 for better performance
@@ -855,8 +868,7 @@ class LifecycleService:
             raise ValueError("Only ACTIVE trades.")
             
         entry = _to_decimal(rec.entry)
-        buffer = entry * Decimal('0.0005') 
-        new_sl = entry + buffer if rec.side == 'LONG' else entry - buffer
+        new_sl = _breakeven_stop(rec.side, entry)
         
         try:
             targets_list = [
