@@ -81,7 +81,7 @@ def test_invalid_protection_policy_mapping_blocks_handoff(valid_facts):
                 "profit_stop_active": True,
                 "side": "LONG",
                 "entry": "100",
-                "stop_loss": "101",
+                "stop_loss": "0",
                 "profit_stop_trailing_value": "5",
             },
         }
