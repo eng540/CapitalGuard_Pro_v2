@@ -88,3 +88,20 @@ def test_geometry_broken_flagged():
         {"price": "62000", "role": "target", "level_class": "LABELED"}]}
     res = run(evaluate_chart_plausibility(cl, NOW, price_service=PS(60000), now=NOW))
     assert res["status"] == "FLAGGED" and res["geometry"] == "broken"
+
+
+def test_header_numbers_seen_and_no_trade_levels():  # LOW 5
+    t = build_chart_levels_card(CL, {"status": "OK", "reference_price": "60000", "market": "Futures"})
+    assert "أرقام شوهدت على صورة شارت" in t and "غير مؤكدة" in t
+
+
+def test_missing_timestamp_is_unverifiable():  # LOW 4
+    res = run(evaluate_chart_plausibility(CL, None, price_service=PS(60000), now=NOW))
+    assert res["status"] == "UNVERIFIABLE" and res["reason"] == "no_timestamp"
+    assert "لا طابع زمني" in build_chart_levels_card(CL, res)
+
+
+def test_idempotency_unique_key():  # MEDIUM 3
+    from capitalguard.infrastructure.db.models import ChartLevelsRecord
+    names = {c.name for c in ChartLevelsRecord.__table__.constraints if hasattr(c, "name")}
+    assert "uq_chart_levels_records_chat_message" in names

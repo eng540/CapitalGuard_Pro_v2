@@ -26,6 +26,7 @@ def upgrade() -> None:
         sa.Column("levels_blob", _JSON, nullable=False),
         sa.Column("plausibility_blob", _JSON, nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.UniqueConstraint("chat_id", "message_id", name="uq_chart_levels_records_chat_message"),
     )
 
 

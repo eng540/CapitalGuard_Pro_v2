@@ -939,20 +939,31 @@ def checked_reading(data):
 
 async def _reply_chart_levels(message, db_session, db_user, reply, forwarded_input) -> None:
     """Lab-only: show the image levels with plausibility and store an isolated CHART_LEVELS record.
-    Never stages, replays or executes. Failures here degrade to the plain no-signal verdict path."""
+    Never stages, replays or executes. Idempotent per delivered message (reviewer MEDIUM 3): a redelivery
+    writes no second record and sends no second card. Any other failure propagates to the caller, which
+    rolls back and falls to the plain no-signal verdict."""
+    from sqlalchemy.exc import IntegrityError
+
     from capitalguard.application.services.chart_plausibility import evaluate_chart_plausibility
     from capitalguard.application.services.chart_levels_card import build_chart_levels_card, build_record_blobs
     from capitalguard.infrastructure.db.models import ChartLevelsRecord
 
+    if db_session.query(ChartLevelsRecord).filter_by(chat_id=message.chat_id, message_id=message.message_id).first() is not None:
+        return
     levels = reply.get("chart_levels") or {}
-    as_of = getattr(forwarded_input, "source_message_timestamp", None) or datetime.now(timezone.utc)
+    # Reviewer LOW 4: no timestamp => UNVERIFIABLE, never "now" (an old chart must not meet today's price).
+    as_of = getattr(forwarded_input, "source_message_timestamp", None)
     plaus = await evaluate_chart_plausibility(levels, as_of, price_service=PriceService())
     levels_blob, plaus_blob = build_record_blobs(levels, plaus)
     db_session.add(ChartLevelsRecord(
         chat_id=message.chat_id, message_id=message.message_id, telegram_user_id=getattr(db_user, "telegram_user_id", None),
         levels_blob=levels_blob, plausibility_blob=plaus_blob,
     ))
-    db_session.flush()
+    try:
+        db_session.flush()
+    except IntegrityError:
+        db_session.rollback()
+        return  # unique (chat_id, message_id) backstop: a concurrent duplicate already recorded it
     await message.reply_text(
         build_chart_levels_card(levels, plaus),
         reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
@@ -1082,7 +1093,18 @@ async def direct_historical_forward_handler(
         )
         log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
         if image_decision.outcome == CHART_LEVELS:
-            await _reply_chart_levels(message, db_session, db_user, image_decision.image_result, forwarded_input)
+            # Same lifecycle as the no-signal verdict path (reviewer MEDIUM 2): a background retry whose shortened
+            # verdict already went out ends quietly; otherwise the retry job (if any) is DONE with this reply.
+            if verdict_already_sent(db_session):
+                return
+            try:
+                await _reply_chart_levels(message, db_session, db_user, image_decision.image_result, forwarded_input)
+            except Exception as exc:  # reviewer MEDIUM 1: no failure escapes the handler
+                log.warning("chart levels card failed, falling back to the plain verdict: error_type=%s", type(exc).__name__)
+                db_session.rollback()
+                mark_retry_done(db_session)
+                await _reject_unstaged(message, NON_SIGNAL)
+                return
             mark_retry_done(db_session)
             return
         if not image_decision.stage:

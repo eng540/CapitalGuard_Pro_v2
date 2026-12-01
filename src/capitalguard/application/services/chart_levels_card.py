@@ -10,7 +10,8 @@ from typing import Any
 
 ROLE_AR = {"entry": "دخول", "stop_loss": "وقف", "target": "هدف", "unknown": "بدون وصف"}
 CLEAN_LINE = "لا تعارض ظاهر مع السعر وقت المنشور"
-HEADER = "📊 مستويات مقروءة من صورة شارت (غير مؤكدة)"
+# Reviewer LOW 5: "numbers seen on a chart", never trade levels.
+HEADER = "📊 أرقام شوهدت على صورة شارت (غير مؤكدة)"
 FOOTER = "المصدر: صورة. للمراجعة فقط: لم تُحفظ كتوصية ولم تُحاكَ ولم تُنفّذ."
 
 
@@ -52,6 +53,8 @@ def _reason_line(plaus: dict) -> str:
         return f"{CLEAN_LINE} (مرجع {market}: {plaus.get('reference_price')})"
     if status == "NO_ASSET":
         return "تعذّر التحقق: الأصل غير مقروء أو غير قابل للتحويل"
+    if plaus.get("reason") == "no_timestamp":
+        return "تعذّر التحقق: لا طابع زمني للمنشور"
     return "تعذّر التحقق: لا سعر مرجعي وقت المنشور"
 
 

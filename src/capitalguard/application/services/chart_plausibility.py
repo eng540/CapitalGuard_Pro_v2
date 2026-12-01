@@ -155,8 +155,16 @@ async def evaluate_chart_plausibility(
         "market": REFERENCE_MARKET,
         "geometry": "not_checked",
         "out_of_band": [],
+        "reason": None,
     }
     try:
+        if as_of is None:
+            # Reviewer LOW 4: never fall back to "now" — that would compare an old chart to today's price.
+            result["reason"] = "no_timestamp"
+            result["geometry"] = geometry_check(chart_levels.get("levels") if isinstance(chart_levels, dict) else [])
+            if result["geometry"] == "broken":
+                result["status"] = _STATUS_FLAGGED
+            return result
         levels = chart_levels.get("levels") if isinstance(chart_levels, dict) else None
         if not isinstance(levels, list):
             levels = []
