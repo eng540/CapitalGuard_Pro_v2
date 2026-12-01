@@ -22,6 +22,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 AI_FIRST = "AI_FIRST"
+# SHADOW records (the AI reading stored beside the local parser) carry the same fields and extraction contract.
+CONSUMABLE_MODES = frozenset({"AI_FIRST", "SHADOW"})
 ADAPTED_FROM = "AI_FIRST_VERIFIED"
 ALLOCATION_ONLY = frozenset({"allocation_model_inferred", "allocation_unknown_provenance"})
 
@@ -67,7 +69,7 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     from capitalguard.application.services.extraction_contract import EXTRACTED, unverified_price_fields
     from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
 
-    if not isinstance(record, dict) or record.get("mode") != AI_FIRST:
+    if not isinstance(record, dict) or record.get("mode") not in CONSUMABLE_MODES:
         return [("NOT_AI_FIRST", "record")]
     out: list = []
     if raw_text is not None and record.get("raw_text_sha256") != raw_text_sha256(raw_text):
@@ -142,6 +144,10 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None) 
 
     if blockers(record, raw_text):
         return None
+    if any(str(p).startswith("SOURCE_") for p in record.get("allocation_provenance") or []):
+        # The message itself states close percentages: the existing text path reads them as stated. Consuming the
+        # record here would drop them (this adapter carries prices only), so it steps aside.
+        return None
     reading = record["final_reading"]
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
     return {
@@ -180,6 +186,6 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
 
 def assumption_lines(record: Any) -> list:
     """Display-only assumptions of a consumed record."""
-    if isinstance(record, dict) and ("TARGET_ALLOCATION_DEFAULT" in (record.get("assumptions") or []) or (record.get("mode") == AI_FIRST and record.get("unresolved_reasons"))):
+    if isinstance(record, dict) and ("TARGET_ALLOCATION_DEFAULT" in (record.get("assumptions") or []) or (record.get("mode") in CONSUMABLE_MODES and record.get("unresolved_reasons"))):
         return ["نسب الإغلاق عند كل هدف غير مذكورة في الرسالة؛ تُطبَّق النسب الافتراضية للنظام ولم تُؤخذ من النموذج"]
     return []

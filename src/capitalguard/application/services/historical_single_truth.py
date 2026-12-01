@@ -197,7 +197,7 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Op
         rec = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
         if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE:
             return rec
-        if isinstance(rec, dict) and rec.get("mode") == "AI_FIRST":
+        if isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", "SHADOW"):
             # An AI-first record whose every price was found in the message text is consumed as the one reading
             # (historical_ai_first_adapter); anything else stays on the review path with named reasons.
             from capitalguard.application.services.historical_ai_first_adapter import adapt

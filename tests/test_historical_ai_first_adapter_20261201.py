@@ -94,3 +94,27 @@ def test_end_to_end_ai_first_reading_becomes_a_replayed_signal_without_rules_pro
     assert result["progressed"] == 1 and result["failed"] == 0 and result["items"][0]["status"] == "REPLAYED"
     assert len(db_session.execute(select(HistoricalSignal)).scalars().all()) == 1
     assert db_session.execute(select(Recommendation)).scalars().all() == [] and db_session.execute(select(UserTrade)).scalars().all() == []
+
+
+def test_shadow_record_is_consumed_under_the_same_strict_rules():
+    rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50]))
+    rec = {k: v for k, v in rec.items() if k not in ("gate", "needs_review")}
+    rec["mode"] = "SHADOW"
+    assert adapt(rec, FET) is not None
+    assert adapt(rec, FET + " edited") is None
+    bad = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.19], [50, 50]))
+    bad = {k: v for k, v in bad.items() if k not in ("gate", "needs_review")}
+    bad["mode"] = "SHADOW"
+    assert adapt(bad, FET) is None
+
+
+def test_other_modes_are_never_consumed():
+    rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50]))
+    for mode in ("OFF", "SINGLE_TRUTH", None):
+        assert adapt(dict(rec, mode=mode), FET) is None
+
+
+def test_source_stated_allocations_stay_on_the_text_path():
+    text = "FETUSDT LONG\nEntry: 0.151\nSL: 0.14\nTP1: 0.16 30%\nTP2: 0.17 70%"
+    rec = _rec(text, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [30, 70]))
+    assert adapt(rec, text) is None
