@@ -623,6 +623,7 @@ async def test_large_gap_collapses_to_windows_keeping_extremes_and_continuity():
     client = BinanceWSClient(rest_get=rest)
     client._BACKFILL_PAGE_LIMIT = 4
     client._BACKFILL_COLLAPSE_AFTER_PAGES = 1
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 0
     seen = _Collector()
     client.handler = seen
     await client._route_tick(_tick(agg_id=10))
@@ -642,7 +643,7 @@ async def test_large_gap_collapses_to_windows_keeping_extremes_and_continuity():
     assert all(p["venue_ts"] <= p["venue_ts_end"] for p in wins)
 
 
-async def test_replay_window_evaluates_extremes_and_skips_window_spanning_a_stop_edit(monkeypatch):
+async def test_replay_window_evaluates_extremes_and_skips_window_spanning_a_stop_edit(monkeypatch, caplog):
     monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
     win = {"symbol": "BTCUSDT", "market": "Futures", "low": 90, "high": 110, "close": 100,
            "replay": True, "venue_ts": 1000, "venue_ts_end": 2000, "window": 50, "agg_id": 50}
@@ -659,9 +660,13 @@ async def test_replay_window_evaluates_extremes_and_skips_window_spanning_a_stop
     svc2.active_triggers = {"BTCUSDT:Futures": [_trig(1)]}
     svc2.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": {1}})
     svc2._stop_edits = {("recommendation", 1): [(0, Decimal("95")), (1500, Decimal("99"))]}
-    await _run_router(svc2, [dict(win)])
+    import logging
+    with caplog.at_level(logging.WARNING):
+        await _run_router(svc2, [dict(win)])
     assert svc2.core_eval_calls == []
-    assert svc2._unverified_windows == 1
+    assert svc2._unverified_windows == 1 and svc2.unverified_windows() == 1
+    msgs = [r.getMessage() for r in caplog.records if "UNVERIFIED replay window" in r.getMessage()]
+    assert len(msgs) == 1 and "BTCUSDT:Futures" in msgs[0] and "id=1" in msgs[0] and "1000..2000" in msgs[0]
     # an edit OUTSIDE the window still substitutes the stop in force at venue_ts
     svc3 = _svc()
     svc3.active_triggers = {"BTCUSDT:Futures": [_trig(1)]}
@@ -669,3 +674,34 @@ async def test_replay_window_evaluates_extremes_and_skips_window_spanning_a_stop
     svc3._stop_edits = {("recommendation", 1): [(0, Decimal("90")), (500, Decimal("95"))]}
     await _run_router(svc3, [dict(win)])
     assert len(svc3.core_eval_calls) == 1
+
+
+async def test_collapsed_pages_are_paced_under_the_rest_weight_budget():
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(d, *a, **k):
+        sleeps.append(d)
+        await real_sleep(0)
+
+    async def rest(symbol, from_id, limit):
+        return [{"a": i, "p": "100", "T": 1000 + i} for i in range(from_id, min(from_id + limit, 31))]
+
+    client = BinanceWSClient(rest_get=rest)
+    client._BACKFILL_PAGE_LIMIT = 4
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 1
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 1.0
+    client.handler = _Collector()
+    import capitalguard.infrastructure.market.ws_client as wc
+    orig = wc.asyncio.sleep
+    wc.asyncio.sleep = fake_sleep
+    try:
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(agg_id=30))
+        await _drain(client)
+    finally:
+        wc.asyncio.sleep = orig
+    pace = [d for d in sleeps if d == 1.0]
+    assert len(pace) >= 3            # every collapsed page waits; the exact page does not
+    # 60 calls/min x ~20 weight = 1200 = half of the ~2400/min budget
+    assert 60 / client._BACKFILL_COLLAPSED_PAGE_PACE * 20 <= 2400 / 2

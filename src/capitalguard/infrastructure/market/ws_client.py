@@ -49,6 +49,13 @@ class BinanceWSClient:
     # lost) and loses only the order of trades inside it.
     _BACKFILL_COLLAPSE_AFTER_PAGES = 5
     _BACKFILL_MAX_PAGES_COLLAPSED = 2000
+    # REST budget arithmetic (assumption to re-verify against Binance docs before
+    # deploy): fapi aggTrades costs ~20 weight/call against a ~2400 weight/min
+    # IP limit shared with the rest of the bot. One collapsed page per second is
+    # 60 calls/min = ~1200 weight/min, i.e. half the budget; the worst case of
+    # 2000 pages then takes ~33 min instead of bursting the limit (~17 min,
+    # ban risk exactly while degraded).
+    _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # seconds between collapsed pages
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
     _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
     _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
@@ -439,6 +446,11 @@ class BinanceWSClient:
                 last = self._last_agg_id.get(symbol)
                 if last is None:
                     return  # state cleared (unsubscribed) — abort quietly
+                if pages > self._BACKFILL_COLLAPSE_AFTER_PAGES and self._BACKFILL_COLLAPSED_PAGE_PACE > 0:
+                    await asyncio.sleep(self._BACKFILL_COLLAPSED_PAGE_PACE)
+                    last = self._last_agg_id.get(symbol)
+                    if last is None:
+                        return  # state cleared while pacing
                 rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
                 pages += 1
                 collapse = pages > self._BACKFILL_COLLAPSE_AFTER_PAGES

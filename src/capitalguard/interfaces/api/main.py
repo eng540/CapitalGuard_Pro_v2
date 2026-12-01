@@ -434,6 +434,7 @@ def readiness_check():
         "alert_stream": "binance-um-futures-aggtrade",
         "alert_symbols_watched": len(symbol_ages),
         "alert_degraded_symbols": len(degraded_symbols),
+        "alert_unverified_windows": (alert_service.unverified_windows() if alert_service else 0),
     }
     if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})

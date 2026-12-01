@@ -255,6 +255,10 @@ class AlertService:
             return None
         return time.monotonic() - self._last_tick_at
 
+    def unverified_windows(self) -> int:
+        """Count of collapsed replay windows whose stop judgment was skipped."""
+        return int(getattr(self, "_unverified_windows", 0))
+
     def degraded_symbols(self) -> List[str]:
         """Symbols whose price stream is degraded (evaluation suspended)."""
         return sorted(self._degraded_symbols)
@@ -669,6 +673,11 @@ class AlertService:
                         self._replay_snapshot_map().pop(key, None)
                         self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
+                        if self.unverified_windows():
+                            log.warning(
+                                "AlertService: %s resync complete with %d unverified replay window(s) so far; review stop edits made during the outage.",
+                                key, self.unverified_windows(),
+                            )
                         if not any(k.split(":")[0] == sym for k in self._replay_snapshot_map()):
                             self._degraded_symbols.discard(sym)
                     elif ctrl == "unsubscribed":
@@ -774,6 +783,10 @@ class AlertService:
                                 # it with either stop; the live tick after resync
                                 # evaluates the current index.
                                 self._unverified_windows = getattr(self, "_unverified_windows", 0) + 1
+                                log.warning(
+                                    "AlertService: UNVERIFIED replay window for %s trigger id=%s: stop edited inside window [%s..%s] ms; stop judgment skipped, current index evaluates on the next live tick (total unverified: %d).",
+                                    key, t.get("id"), venue_ts, window_end, self._unverified_windows,
+                                )
                                 continue
                             if pts:
                                 eff = _stop_in_force(pts, venue_ts)
