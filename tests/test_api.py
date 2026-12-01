@@ -69,6 +69,7 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "alert_stream": "binance-um-futures-aggtrade",
             "alert_symbols_watched": 0,
             "alert_degraded_symbols": 0,
+            "alert_feed_blind": False,
             "historical_stuck_receipts": None,
             "historical_ai_left_receipts": None,
         },
