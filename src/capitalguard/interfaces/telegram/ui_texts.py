@@ -11,7 +11,7 @@ import logging
 import html
 import re
 from typing import Optional, Dict, Any
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_EVEN
 from datetime import datetime
 
 # --- ✅ FIXED: Added Missing Telegram Imports ---
@@ -42,13 +42,28 @@ def _format_pnl_display(pnl: float) -> str:
     if pnl < 0: return f"🔻 {pnl:.2f}%"
     return "⚪ 0.00%"
 
+_PRICE_STORED_PLACES = Decimal("0.00000001")  # prices are stored as Numeric(20, 8)
+
 def _format_price_clean(price) -> str:
+    """Plain-decimal price for cards. Shows every stored digit (up to 8 decimals) and never more, so two
+    different stored prices (entry vs stop, TP vs TP) cannot render identically. Keeps the familiar minimum
+    decimals (2 from 1000 up, 3 from 1, else 5), thousands separators from 1000 up, and never uses scientific
+    notation. Unusable input is returned as text, never raised."""
     try:
-        num = float(price)
-        if num >= 1000: return f"{num:,.2f}"
-        if num >= 1: return f"{num:.3f}"
-        return f"{num:.5f}" # More precision for small assets
-    except: return str(price)
+        if isinstance(price, float):
+            price = repr(price)
+        d = Decimal(str(price).strip())
+        if not d.is_finite():
+            return str(price)
+        q = d.quantize(_PRICE_STORED_PLACES, rounding=ROUND_HALF_EVEN)
+        mag = abs(q)
+        min_places = 2 if mag >= 1000 else 3 if mag >= 1 else 5
+        text = format(mag, ",f" if mag >= 1000 else "f")
+        whole, _, frac = text.partition(".")
+        frac = frac.rstrip("0").ljust(min_places, "0")
+        return ("-" if q < 0 else "") + whole + "." + frac
+    except Exception:
+        return str(price)
 
 # ✅ FIX: Removed default '20x'. Returns empty string if not found.
 def _h(value) -> str:
