@@ -427,13 +427,17 @@ class PortfolioViews:
         try:
             from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
             header = f"📊 <b>CapitalGuard Portfolio</b>\nWelcome, {_h(user_name)}."
-            win_rate = report.get('win_rate_pct', 'N/A')
-            total_pnl = report.get('total_pnl_pct', '0%')
+            win_rate = _h(report.get('win_rate_pct', 'Unavailable'))
+            aggregate = _h(report.get('aggregate_score', 'Unavailable'))
+            sample = report.get('total_trades')
+            sample_text = str(sample) if isinstance(sample, int) and sample >= 0 else 'Unavailable'
             stats_card = (
                 "────────────────\n"
                 "📈 <b>Performance Summary</b>\n"
                 f"• Win Rate: <b>{win_rate}</b>\n"
-                f"• Total PnL: <b>{total_pnl}</b>\n"
+                f"• Sum of closed-trade price returns: <b>{aggregate}</b>\n"
+                f"• Closed activated personal trades: <b>{sample_text}</b>\n"
+                "<i>Additive, unleveraged trade returns. Not portfolio PnL.</i>\n"
                 f"• Active Trades: <b>{active_count}</b>\n"
                 "────────────────\n"
                 "<b>Quick Access:</b>"
