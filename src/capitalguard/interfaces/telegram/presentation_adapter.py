@@ -545,6 +545,8 @@ def build_batch_summary(
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل.")
         elif replay_pending:
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل بعد.")
+        if not (replay_completed or replay_failed or replay_pending) and replay_status != "ALREADY_REGISTERED":
+            lines.append("لم تُرسل أي رسالة إلى المحاكاة: لا توجد عناصر مؤهلة الآن (قد تكون مسجّلة سابقًا أو تحتاج استكمالًا). الاستخراج محفوظ.")
     if extracted_items:
         lines.extend(["", "<b>عينات مما استُخرج:</b>"])
         for index, item in enumerate(extracted_items[:3], start=1):
