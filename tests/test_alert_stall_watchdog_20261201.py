@@ -48,7 +48,7 @@ def test_health_line_logged_without_stall(monkeypatch, caplog):
     import logging
     monkeypatch.setattr(w, "CHECK_SECONDS", 0.05)
     monkeypatch.setattr(w, "HEALTH_SECONDS", 0.0)
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.WARNING):
         w.start_watchdog(lambda: 0.1, lambda: None, lambda: None, health=lambda: "AlertHealth: price_queue=3/5000 router_lag_s=0.2")
         deadline = time.time() + 3
         while "AlertHealth" not in caplog.text and time.time() < deadline:

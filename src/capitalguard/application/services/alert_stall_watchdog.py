@@ -85,7 +85,7 @@ def start_watchdog(get_age: Callable[[], Optional[float]], get_loop: Callable[[]
             try:
                 if health is not None and time.monotonic() - last_health >= HEALTH_SECONDS:
                     last_health = time.monotonic()
-                    log.info(health()[:600])
+                    log.warning(health()[:600])  # warning so it prints at any production log level (1 line/min)
                 age = get_age()
                 if age is None or age < STALL_SECONDS:
                     last_dump = 0.0

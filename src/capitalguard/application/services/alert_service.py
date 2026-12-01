@@ -257,6 +257,7 @@ class AlertService:
         sq = sorted(((k, q.qsize()) for k, q in list(self._symbol_queues.items()) if q.qsize()), key=lambda kv: -kv[1])[:5]
         return (f"AlertHealth: price_queue={self.price_queue.qsize() if self.price_queue else None}/{ROUTER_QUEUE_SIZE} "
                 f"router_lag_s={None if lag is None else round(lag, 1)} router_lag_max_s={round(lag_max, 1)} "
+                f"since_last_pull_s={None if getattr(self, '_last_pull_at', None) is None else round(time.monotonic() - self._last_pull_at, 1)} "
                 f"symbol_queues={dict(sq)} degraded={sorted(self._degraded_symbols)}")
 
     def last_tick_age_seconds(self) -> Optional[float]:
@@ -486,6 +487,7 @@ class AlertService:
         while True:
             try:
                 payload = await self.price_queue.get()
+                self._last_pull_at = time.monotonic()
 
                 # ── Stream control messages (not ticks; never counted as liveness) ──
                 # Controls are dispatched INTO the per-symbol worker queues, in
