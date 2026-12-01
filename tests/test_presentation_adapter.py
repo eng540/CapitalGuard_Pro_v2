@@ -129,7 +129,7 @@ _ZERO_NOTE = "لم يُرسل أي عنصر إلى المحاكاة"
 
 def _zero_summary(**over):
     base = {"total_records": 5, "processed_records": 5, "complete_records": 5, "replay_status": "PARTIAL",
-            "replay_completed_records": 0, "replay_failed_records": 0, "replay_pending_records": 0}
+            "replay_completed_records": 0, "replay_failed_records": 0, "replay_pending_records": 0, "replay_cycle_completed": True}
     base.update(over)
     return base
 
@@ -151,7 +151,21 @@ def test_zero_eligible_note_hidden_with_duplicates_or_review():
 
 
 def test_zero_eligible_note_never_says_extraction_complete_on_partial_card():
-    assert "اكتمل الاستخراج" not in build_batch_summary(_zero_summary(processed_records=3)).text
+    assert "اكتمل الاستخراج" not in build_batch_summary(_zero_summary(processed_records=3, complete_records=3)).text
+
+
+def test_zero_eligible_incomplete_records_replace_complete_sentence():
+    text = build_batch_summary(_zero_summary(complete_records=3, incomplete_records=2)).text
+    assert "اكتمل الاستخراج" not in text
+    assert "بعض العناصر تحتاج استكمالًا" in text
+
+
+def test_zero_eligible_note_hidden_when_no_progression_cycle_completed():
+    for over in ({"replay_cycle_completed": False}, {"replay_cycle_completed": None}):
+        s = _zero_summary(**over)
+        assert _ZERO_NOTE not in build_batch_summary(s).text
+    s = _zero_summary(); del s["replay_cycle_completed"]
+    assert _ZERO_NOTE not in build_batch_summary(s).text
 
 
 def test_zero_eligible_note_absent_when_something_replayed():

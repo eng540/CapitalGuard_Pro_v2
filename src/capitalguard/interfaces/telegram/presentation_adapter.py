@@ -550,6 +550,7 @@ def build_batch_summary(
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل بعد.")
         elif (
             replay_status in _LOOKED_NOTHING_SENT_STATUSES
+            and _value(summary, "replay_cycle_completed", False) is True
             and replay_completed == 0
             and replay_failed == 0
             and replay_pending == 0
@@ -557,7 +558,9 @@ def build_batch_summary(
             and not _value(summary, "review_required_records", 0)
         ):
             lines.append("لم يُرسل أي عنصر إلى المحاكاة: لا توجد عناصر مؤهلة الآن (قد تكون مسجّلة سابقًا أو تحتاج استكمالًا).")
-            if int(_value(summary, "processed_records", 0) or 0) >= int(total or 0):
+            if int(incomplete or 0) > 0:
+                lines.append("بعض العناصر تحتاج استكمالًا.")
+            elif int(_value(summary, "complete_records", 0) or 0) >= int(total or 0):
                 lines.append("اكتمل الاستخراج.")
     if extracted_items:
         lines.extend(["", "<b>عينات مما استُخرج:</b>"])

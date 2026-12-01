@@ -634,6 +634,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 "unavailable_records": preview.rejected_records,
                 "duplicate_records": preview.duplicate_records,
                 "replay_status": auto_progression.get("status"),
+                "replay_cycle_completed": bool(auto_progression.get("cycle_completed")),
                 "replay_completed_records": replay_completed,
                 "replay_failed_records": replay_failed,
                 "replay_pending_records": replay_pending,

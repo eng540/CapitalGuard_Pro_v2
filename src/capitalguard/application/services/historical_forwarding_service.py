@@ -1136,6 +1136,7 @@ class HistoricalForwardingService:
             "partial": partial,
             "duplicate_count": duplicate_count,
             "items": items,
+            "cycle_completed": True,
         }
 
     def validate_batch(self, session: Session, *, batch_id: int, owner_note: str) -> HistoricalImportBatch:
