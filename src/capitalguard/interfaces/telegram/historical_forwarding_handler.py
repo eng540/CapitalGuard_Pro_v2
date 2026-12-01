@@ -238,6 +238,10 @@ def _receipt_needs_review(session, receipt_id) -> bool:
         if md.get("needs_review") is True:
             return True
         rec = md.get("ai_routing")
+        if isinstance(rec, dict) and rec.get("mode") == "AI_FIRST" and rec.get("needs_review") is True:
+            # Complete, text-verified readings are consumed (and replayed); only the rest still needs review.
+            from capitalguard.application.services.historical_ai_first_adapter import blockers
+            return bool(blockers(rec, getattr(receipt, "raw_text", None)))
         return isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", _ST_MODE) and rec.get("needs_review") is True
     except Exception:
         return False
@@ -442,7 +446,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     parsed_data.get(field) not in (None, "", [])
                     for field in ("asset", "side", "entry", "stop_loss", "targets")
                 )
-                if displayable and not parsed_data.get("leverage") and st_rec is None:
+                if displayable and not parsed_data.get("leverage") and (st_rec is None or st_rec.get("adapted_from")):
                     _lev = extract_leverage(record.get("raw_text"))
                     if _lev:
                         parsed_data["leverage"] = _lev

@@ -72,6 +72,11 @@ class HistoricalMessageFoundationService:
             HistoricalMessageRevision.content_hash == receipt.content_hash,
         )).scalar_one_or_none()
         if existing is not None:
+            if existing.evidence_id is None and receipt.id is not None and existing.receipt_id != receipt.id:
+                # The same message text was observed before but never became evidence: the new receipt carries the
+                # current full reading, so it takes over the revision (nothing registered is touched).
+                existing.receipt_id = receipt.id
+                session.flush()
             return existing
         classification, confidence = self._safe_classify(receipt.raw_text, receipt.source_origin_type, receipt.source_reply_to_message_id)
         revision = HistoricalMessageRevision(

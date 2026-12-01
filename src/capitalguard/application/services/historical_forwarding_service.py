@@ -316,6 +316,16 @@ class HistoricalForwardingService:
             .order_by(HistoricalForwardReceipt.id.desc())
         ).scalars().first()
 
+        registered = session.execute(
+            select(HistoricalMessageRevision.id)
+            .where(HistoricalMessageRevision.message_id == canonical.id, HistoricalMessageRevision.evidence_id.is_not(None))
+            .limit(1)
+        ).first()
+        if registered is None and replay is None:
+            # The earlier observation never became evidence (no signal, no replay): there is nothing registered to
+            # reuse, so this forward is a new observation of the message and is processed from its own full reading.
+            return None
+
         replay_payload = None
         canonical_signal_payload = None
         if replay is not None:
@@ -826,6 +836,14 @@ class HistoricalForwardingService:
                             else:
                                 failed += 1
                                 replay_statuses.append(healed_status)
+                    except HistoricalSignalValidationError as exc:
+                        # The earlier receipt never became a replayable signal: say so honestly (review), not "failed".
+                        review_required += 1
+                        replay = {**replay, "replay_status": "REVIEW_REQUIRED", "retry_error_type": type(exc).__name__,
+                                  "reason": "PREVIOUS_RECEIPT_NOT_MATERIALIZED"}
+                        resolution["replay"] = replay
+                        receipt.metadata_json = {**(receipt.metadata_json or {}), "duplicate_resolution": resolution}
+                        session.flush()
                     except Exception as exc:
                         failed += 1
                         replay = {**replay, "replay_status": "FAILED", "retry_error_type": type(exc).__name__}

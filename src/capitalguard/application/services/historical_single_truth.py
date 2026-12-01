@@ -169,6 +169,9 @@ async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_i
 
 def review_reasons_ar(record: Any) -> list:
     """Specific Arabic lines for a stored record (display only)."""
+    if isinstance(record, dict) and record.get("mode") == "AI_FIRST":
+        from capitalguard.application.services.historical_ai_first_adapter import review_reason_lines
+        return review_reason_lines(record)
     if not isinstance(record, dict) or record.get("mode") != RECORD_MODE:
         return []
     lines, seen = [], set()
@@ -192,7 +195,16 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Op
             return None
         receipt = session.get(receipt_model, int(receipt_id))
         rec = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
-        return rec if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE else None
+        if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE:
+            return rec
+        if isinstance(rec, dict) and rec.get("mode") == "AI_FIRST":
+            # An AI-first record whose every price was found in the message text is consumed as the one reading
+            # (historical_ai_first_adapter); anything else stays on the review path with named reasons.
+            from capitalguard.application.services.historical_ai_first_adapter import adapt
+            raw = getattr(receipt, "raw_text", None)
+            if raw:
+                return adapt(rec, raw)
+        return None
     except Exception:
         return None
 

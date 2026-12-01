@@ -15,24 +15,28 @@ def _duplicate(db_session, batch):
         raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", metadata={"source_title": "Canonical historical source"}))
 
 
-def test_duplicate_without_signal_carries_first_receipts_stored_reading(db_session):
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
-    receipt.metadata_json = {**(receipt.metadata_json or {}), "semantic_projection": PROJECTION, "decision_reading": {"k": "v"}}
+def test_forward_of_a_post_that_never_became_evidence_is_a_new_observation_not_a_duplicate(db_session):
+    """Before the fix this was marked DUPLICATE and could only show the first, older reading."""
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "semantic_projection": PROJECTION}
     db_session.flush()
+    assert revision.evidence_id is None
     dup = _duplicate(db_session, batch)
-    res = dup.metadata_json["duplicate_resolution"]
-    assert dup.validation_status == "DUPLICATE"
-    assert res["canonical_signal"] is None and res["replay"] is None
-    assert res["previous_semantic_projection"] == PROJECTION
-    assert res["previous_decision_reading"] == {"k": "v"}
+    assert dup.validation_status != "DUPLICATE"
+    assert "duplicate_resolution" not in (dup.metadata_json or {})
 
 
-def test_duplicate_of_a_receipt_with_no_stored_reading_has_empty_fallback(db_session):
-    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
-    receipt.metadata_json = {"event_kind": "INITIAL_SIGNAL"}
-    db_session.flush()
-    res = _duplicate(db_session, batch).metadata_json["duplicate_resolution"]
-    assert res["previous_semantic_projection"] == {} and res["previous_decision_reading"] == {}
+def test_new_observation_adopts_the_evidence_less_revision(db_session):
+    from sqlalchemy import select
+    from capitalguard.infrastructure.db.models import HistoricalMessageRevision
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    first = _duplicate(db_session, batch)
+    assert first.validation_status == "STAGED"
+    again = _duplicate(db_session, batch)  # same text, same hash, the earlier revision never got evidence
+    assert again.validation_status == "STAGED"
+    rev = db_session.execute(select(HistoricalMessageRevision).where(
+        HistoricalMessageRevision.content_hash == again.content_hash)).scalar_one()
+    assert rev.evidence_id is None and rev.receipt_id == again.id
 
 
 def _finalize_dup_card(monkeypatch, resolution, real_card=False, db_session=None, validation_status="DUPLICATE"):
@@ -123,8 +127,9 @@ def test_another_users_stored_reading_is_not_used(db_session):
     receipt.metadata_json = {**(receipt.metadata_json or {}), "semantic_projection": PROJECTION}
     receipt.forwarding_user_id = 999  # the first card belonged to someone else; the re-forwarder is user 77
     db_session.flush()
-    res = _duplicate(db_session, batch).metadata_json["duplicate_resolution"]
-    assert res["previous_semantic_projection"] == {} and res["previous_decision_reading"] == {}
+    md = _duplicate(db_session, batch).metadata_json or {}
+    # it is now a new observation: nothing of the other user's stored reading is carried over
+    assert "duplicate_resolution" not in md and "semantic_projection" not in md
 
 
 def test_duplicate_card_with_real_builder_has_no_action_buttons_and_creates_no_rows(monkeypatch, db_session):

@@ -25,7 +25,17 @@ EXTRACTED, INFERRED, MISSING, CONFLICTING = "EXTRACTED", "INFERRED", "MISSING", 
 METHOD_AI, METHOD_LOCAL, METHOD_NONE = "ai", "local_parser", "none"
 STATUSES = frozenset({EXTRACTED, INFERRED, MISSING, CONFLICTING})
 
-_NUM = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)")
+_NUM = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)(?:\s?([kKmM])(?![A-Za-z0-9]))?")
+_SUFFIX = {"k": Decimal(1000), "m": Decimal(1000000)}
+
+
+def _num_value(m: "re.Match") -> Optional[Decimal]:
+    """Numeric value of a _NUM match; a k or m suffix (64.5k) multiplies it, so the span binds the written price."""
+    base = _dec(m.group(1))
+    if base is None:
+        return None
+    suffix = (m.group(2) or "").lower()
+    return base * _SUFFIX[suffix] if suffix else base
 _SIDE_WORDS = {
     "LONG": ("long", "buy", "شراء", "لونج"),
     "SHORT": ("short", "sell", "بيع", "شورت"),
@@ -42,7 +52,7 @@ def _dec(value: Any) -> Optional[Decimal]:
 
 _ROLE_PATTERNS = {
     "entry": r"entry|enter|buy|sell|at|@|دخول|الدخول|شراء|بيع",
-    "stop_loss": r"sl|stop\s*loss|stoploss|stop|وقف|ستوب|إيقاف|ايقاف",
+    "stop_loss": r"sl|stop\s*loss|stoploss|stop|invalidation|invalidated|close\s+(?:below|above)|وقف|ستوب|إيقاف|ايقاف",
     "target": r"tp\s*\d*|targets?|tgt|take\s*profit|هدف|اهداف|أهداف|الهدف",
 }
 _ROLE_RE = re.compile(
@@ -67,7 +77,7 @@ def _find_number(text: str, value: Any, used: set, role: Optional[str] = None, l
         return None, None
     anywhere = None
     for m in _NUM.finditer(text):
-        if m.start() in used or _dec(m.group(1)) != target:
+        if m.start() in used or _num_value(m) != target:
             continue
         if role is None or _role_of_number(text, m.start()) == role:
             used.add(m.start())

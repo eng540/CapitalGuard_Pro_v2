@@ -95,6 +95,8 @@ _KNOWN_REPLAY_STATUSES = {"ALREADY_REGISTERED", "BLOCKED", "REVIEW_REQUIRED", "R
 
 def _partial_reason_line(replay: dict) -> str:
     """One specific Arabic reason for a replay that has no final result. Never the generic 'not finished' line."""
+    if str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or str(replay.get("materialization_status") or "").upper() == "BLOCKED":
+        return "لا محاكاة بعد: القراءة تحتاج مراجعة قبل المحاكاة (الأسباب أعلاه)."
     reason = str(replay.get("failure_reason") or "")
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:
