@@ -949,7 +949,7 @@ async def direct_historical_forward_handler(
                 mark_retry_done(db_session)
                 await message.reply_text("⚠️ خدمة القراءة الذكية غير مهيّأة بعد (عنوان الخدمة غير مضبوط). لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
                 return
-            if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, decision.failure_class):
+            if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, decision.failure_class, retry_after=decision.retry_after):
                 return
             if decision.outcome == NON_SIGNAL and decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):
                 return
@@ -966,7 +966,7 @@ async def direct_historical_forward_handler(
         log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
         if not image_decision.stage:
             if image_decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(
-                update, db_session, image_decision.failure_class, no_signal_routes=image_decision.no_signal_routes
+                update, db_session, image_decision.failure_class, no_signal_routes=image_decision.no_signal_routes, retry_after=image_decision.retry_after
             ):
                 return
             if image_decision.outcome == NON_SIGNAL and image_decision.failure_class == "AI_MALFORMED_OUTPUT" and await defer_empty_read(update, db_session):

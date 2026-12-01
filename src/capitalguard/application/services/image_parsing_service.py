@@ -84,6 +84,10 @@ class ImageParsingService:
                 sc = response.status_code
                 code = "provider_rate_limited" if sc == 429 else "provider_unavailable" if (sc >= 500 or sc == 408) else "ai_http_error"  # 4xx stays permanent
                 out = {"status": "error", "error_code": code, "error": "Image analysis failed."}
+                from .retry_delay import retry_seconds
+                delay=retry_seconds(response.headers.get("retry-after"))
+                if delay is not None:
+                    out["retry_after"]=delay
                 try:
                     nsr = int(response.headers.get("x-no-signal-routes") or 0)
                 except (TypeError, ValueError):

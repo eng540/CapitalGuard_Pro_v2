@@ -45,11 +45,8 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
     if resp.status_code == 404:
         raise ReaderDisabled()
     if resp.status_code != 200:
-        ra = None
-        try:
-            ra = max(0.0, float(resp.headers.get("retry-after"))) if resp.headers.get("retry-after") else None
-        except (TypeError, ValueError):
-            ra = None
+        from .retry_delay import retry_seconds
+        ra=retry_seconds(resp.headers.get("retry-after"))
         raise S.AiProviderError(str(resp.status_code), transient=resp.status_code == 429 or resp.status_code >= 500, retry_after=ra)
     try:
         body = resp.json()

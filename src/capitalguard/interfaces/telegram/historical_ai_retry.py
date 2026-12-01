@@ -83,7 +83,7 @@ def mark_retry_done(db_session) -> None:
         state["marked"] = True
 
 
-async def defer_provider_failure(update: Update, db_session, failure_class, no_signal_routes: int = 0) -> bool:
+async def defer_provider_failure(update: Update, db_session, failure_class, no_signal_routes: int = 0, retry_after=None) -> bool:
     """Called by the forward handler when every AI route failed. True = handled here (queued, or marked for the sweeper);
     False = caller must use its normal failure reply (queueing itself failed, so be honest). `no_signal_routes` is the
     ai-service's count of independent routes that answered "no complete signal in this image" (0 = unknown)."""
@@ -92,6 +92,8 @@ async def defer_provider_failure(update: Update, db_session, failure_class, no_s
     state = RETRY_STATE.get()
     if state is not None:
         state["defer"] = True
+        from capitalguard.application.services.retry_delay import retry_seconds
+        state["retry_after"] = max(state.get("retry_after") or 0, retry_seconds(retry_after) or 0)
         try:
             state["no_signal_routes"] = int(no_signal_routes or 0)
         except (TypeError, ValueError):
@@ -112,6 +114,7 @@ async def defer_provider_failure(update: Update, db_session, failure_class, no_s
             chat_id=message.chat_id,
             telegram_user_id=update.effective_user.id,
             update_json=update.to_dict(),
+            retry_after=retry_after,
         )
         if sibling:
             return True  # one processing note per album: every part is still queued and ends with its own result
@@ -191,7 +194,7 @@ async def retry_job_callback(context) -> None:
             return
         if state["marked"]:
             return  # the handler committed its result before failing afterwards: never re-run it
-        new_status = q.reschedule(s, job_id, VERDICT_SENT if verdict_sent else (error_code or "PROVIDER_FAILURE"))
+        new_status = q.reschedule(s, job_id, VERDICT_SENT if verdict_sent else (error_code or "PROVIDER_FAILURE"), retry_after=state.get("retry_after"))
     note = EXHAUSTED_NOTE if (new_status == q.EXHAUSTED and attempts == q.MAX_ATTEMPTS) else ABANDONED_NOTE if new_status == q.ABANDONED else None
     if note and update is not None and update.message is not None:
         try:

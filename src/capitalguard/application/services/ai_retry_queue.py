@@ -34,15 +34,17 @@ def get_by_update_id(session, update_id: int) -> Optional[AiRetryJob]:
 
 
 def enqueue(session, *, update_id: int, chat_id: int, telegram_user_id: int, update_json: dict, kind: str = "FORWARD",
-            now: Optional[datetime] = None) -> AiRetryJob:
+            now: Optional[datetime] = None, retry_after=None) -> AiRetryJob:
     """Idempotent on update_id: a redelivered update returns the existing job."""
     existing = get_by_update_id(session, update_id)
     if existing is not None:
         return existing
     t = _now(now)
+    from .retry_delay import retry_seconds
+    delay=max(BACKOFF_SECONDS[0], retry_seconds(retry_after) or 0)
     job = AiRetryJob(update_id=update_id, chat_id=chat_id, telegram_user_id=telegram_user_id, kind=kind,
                      update_json=update_json, status=QUEUED, attempts=0,
-                     next_attempt_at=t + timedelta(seconds=BACKOFF_SECONDS[0]))
+                     next_attempt_at=t + timedelta(seconds=delay))
     session.add(job)
     session.flush()
     return job
@@ -101,21 +103,23 @@ def mark_done(session, job_id: int, now: Optional[datetime] = None) -> None:
     session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=DONE, done_at=_now(now), last_error_code=None, update_json=None))
 
 
-def reschedule(session, job_id: int, error_code: str, now: Optional[datetime] = None) -> str:
+def reschedule(session, job_id: int, error_code: str, now: Optional[datetime] = None, retry_after=None) -> str:
     """Back to QUEUED with backoff, or EXHAUSTED (kept) once MAX_ATTEMPTS is reached. Returns the new status."""
     t = _now(now)
     job = session.get(AiRetryJob, job_id)
     if job is None:
         return DONE
+    from .retry_delay import retry_seconds
+    delay=retry_seconds(retry_after) or 0
     code = (error_code or "")[:64]
     if job.attempts >= MAX_ATTEMPTS + EXHAUSTED_DAILY_TRIES:
         session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=ABANDONED, last_error_code=code, update_json=None, done_at=t))
         return ABANDONED
     if job.attempts >= MAX_ATTEMPTS:
-        session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=EXHAUSTED, last_error_code=code, next_attempt_at=t + timedelta(seconds=EXHAUSTED_RETRY_SECONDS)))
+        session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(status=EXHAUSTED, last_error_code=code, next_attempt_at=t + timedelta(seconds=max(EXHAUSTED_RETRY_SECONDS,delay))))
         return EXHAUSTED
     session.execute(update(AiRetryJob).where(AiRetryJob.id == job_id).values(
-        status=QUEUED, last_error_code=code, next_attempt_at=t + timedelta(seconds=backoff_seconds(job.attempts))))
+        status=QUEUED, last_error_code=code, next_attempt_at=t + timedelta(seconds=max(backoff_seconds(job.attempts),delay))))
     return QUEUED
 
 

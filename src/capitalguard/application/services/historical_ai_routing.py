@@ -18,7 +18,7 @@ import time
 import math
 import os
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Optional
 
@@ -45,6 +45,9 @@ AI_FAILURE_ERROR_CODES = frozenset({
 
 class AiProviderError(Exception):
     """The AI service could not give a usable reply (class only; no provider text)."""
+    def __init__(self, message="", retry_after=None):
+        super().__init__(message)
+        self.retry_after=retry_after
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,7 @@ class RoutingDecision:
     # of the locally observed fields it disagrees with, so review keeps both readings with provenance.
     ai_candidate: Optional[dict[str, Any]] = None
     conflicts: tuple[str, ...] = ()
+    retry_after: Optional[float] = None
 
 
 def _dec(value: Any) -> Optional[Decimal]:
@@ -232,7 +236,7 @@ async def route_text(
     try:
         reply = await asyncio.wait_for(ai_call(text), timeout=deadline_seconds)
     except AiProviderError as exc:
-        return fallback(type(exc).__name__, True)
+        return replace(fallback(type(exc).__name__, True), retry_after=exc.retry_after)
     except asyncio.TimeoutError:
         return fallback("AI_DEADLINE", True)
     if not isinstance(reply, dict):
@@ -308,7 +312,7 @@ async def route_text_ai_first(
     try:
         reply = await asyncio.wait_for(ai_call(text), timeout=deadline_seconds)
     except AiProviderError as exc:
-        return failed(type(exc).__name__)
+        return replace(failed(type(exc).__name__), retry_after=exc.retry_after)
     except asyncio.TimeoutError:
         return failed("AI_DEADLINE")
     if not isinstance(reply, dict):
@@ -362,7 +366,8 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
         except httpx.RequestError as exc:
             raise AiProviderError("transport") from None
         if response.status_code >= 400:
-            raise AiProviderError("http_error")
+            from .retry_delay import retry_seconds
+            raise AiProviderError("http_error", retry_after=retry_seconds(getattr(response,"headers",{}).get("retry-after")))
         try:
             body = response.json()
         except ValueError:
@@ -386,6 +391,7 @@ class ImageDecision:
     # On PROVIDER_FAILURE only: distinct AI routes that read the image and answered "no complete signal" while the
     # rest were only busy (429/503). The retry queue uses it for the shortened honest verdict after enough tries.
     no_signal_routes: int = 0
+    retry_after: Optional[float] = None
 
 
 async def route_image(
@@ -400,6 +406,7 @@ async def route_image(
     if first.outcome == PROVIDER_FAILURE and first.failure_class in IMAGE_BUSY_CLASSES:
         # The free provider is intermittently busy (503/429): one more try after a short pause, inside the same
         # overall deadline. Any other failure, and any non-failure, is returned as is.
+        retry_delay=max(retry_delay, first.retry_after or 0)
         remaining = deadline_seconds - (time.monotonic() - started) - retry_delay
         if remaining > 5:
             await asyncio.sleep(retry_delay)
@@ -411,11 +418,11 @@ async def _route_image_once(image_call: Callable[[], Awaitable[dict]], deadline_
     try:
         reply = await asyncio.wait_for(image_call(), timeout=deadline_seconds)
     except AiProviderError as exc:
-        return ImageDecision(PROVIDER_FAILURE, False, None, type(exc).__name__)
+        return ImageDecision(PROVIDER_FAILURE, False, None, type(exc).__name__, retry_after=getattr(exc,"retry_after",None))
     except asyncio.TimeoutError:
         return ImageDecision(PROVIDER_FAILURE, False, None, "AI_DEADLINE")
     except Exception as exc:  # type only
-        return ImageDecision(PROVIDER_FAILURE, False, None, type(exc).__name__)
+        return ImageDecision(PROVIDER_FAILURE, False, None, type(exc).__name__, retry_after=getattr(exc,"retry_after",None))
     if not isinstance(reply, dict):
         return ImageDecision(PROVIDER_FAILURE, False, None, "BAD_REPLY")
     if reply.get("status") == "success":
@@ -431,5 +438,6 @@ async def _route_image_once(image_call: Callable[[], Awaitable[dict]], deadline_
             nsr = int(reply.get("no_signal_routes") or 0)
         except (TypeError, ValueError):
             nsr = 0
-        return ImageDecision(PROVIDER_FAILURE, False, None, "AI_" + str(code).upper(), max(0, nsr))
+        from .retry_delay import retry_seconds
+        return ImageDecision(PROVIDER_FAILURE, False, None, "AI_" + str(code).upper(), max(0, nsr), retry_seconds(reply.get("retry_after")))
     return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
