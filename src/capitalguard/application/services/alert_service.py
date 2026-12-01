@@ -590,10 +590,11 @@ class AlertService:
 
     async def _price_cache_flush_loop(self) -> None:
         """Writes the latest price per symbol to the WebApp cache every PRICE_CACHE_FLUSH_INTERVAL_S.
-        Each write is bounded by a timeout; a failure is logged and the next cycle retries with a newer price."""
-        from capitalguard.infrastructure.core_engine import core_cache
+        Each write is bounded by a timeout. After the first timeout the rest of the cycle is skipped (one warning per
+        cycle); the next cycle retries with newer prices. Any other error is logged and the loop continues."""
         while True:
             try:
+                from capitalguard.infrastructure.core_engine import core_cache
                 await asyncio.sleep(PRICE_CACHE_FLUSH_INTERVAL_S)
                 if not self._price_cache_pending:
                     continue
@@ -602,11 +603,15 @@ class AlertService:
                     try:
                         await asyncio.wait_for(core_cache.set(key, value, ttl=10), PRICE_CACHE_WRITE_TIMEOUT_S)
                     except asyncio.TimeoutError:
-                        log.warning("AlertService: price cache write timed out; skipped until the next cycle.")
+                        log.warning("AlertService: price cache write timed out; %d price(s) skipped this cycle.", len(batch))
+                        break
                     except Exception as _exc:
                         _log_swallowed(log, "alert_service:price_cache_flush", _exc, level=logging.WARNING)
             except asyncio.CancelledError:
                 break
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:price_cache_flush_loop", _exc, level=logging.WARNING)
+                await asyncio.sleep(1.0)
 
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
         """
