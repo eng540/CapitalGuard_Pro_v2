@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import logging
 import os
 import re
@@ -393,6 +394,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         # SHADOW: the stored AI reading and its rebuild must land before the gate decides (bounded wait).
         await asyncio.wait(pending, timeout=SHADOW_WAIT_SECONDS)
 
+    _cancel = threading.Event()
+
     def _compute():
         # Synchronous DB, gate and replay work. It runs in a worker thread so a slow provider or query can never freeze the
         # update loop, /ready or other users; the caller bounds it with FINALIZE_TIMEOUT_SECONDS.
@@ -416,6 +419,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             replay_gate = HistoricalReplayGateService()
             live_review = LiveReviewService()
             for record in preview.manifest.get("records", []):
+                if _cancel.is_set():
+                    raise RuntimeError("finalize cancelled after timeout")  # timed out: roll the session back, write nothing more
                 record_metadata = record.get("metadata") or {}
                 temporal_decision = record_metadata.get("temporal_decision") or {}
                 if temporal_decision.get("mode"):
@@ -685,6 +690,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     allowed_actions=allowed_actions,
                     callback_data_factory=callback_factory,
                 )
+            if _cancel.is_set():
+                raise RuntimeError("finalize cancelled after timeout")
             return summary_view.text, summary_view.reply_markup
 
     try:
@@ -703,9 +710,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         if not edited:
             await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY))
     except Exception as exc:
+        _cancel.set()  # a still-running worker stops at its next record and rolls back
         log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
         error_text = (
-            "⏱ استغرق تجهيز النتيجة أكثر من الحد المسموح، فأُغلقت المعالجة. تم حفظ الرسالة ولم تُنشأ أي صفقة؛ أعد إرسالها بعد قليل."
+            "⏱ استغرق تجهيز النتيجة أكثر من الحد المسموح، فأُغلقت المعالجة. تم حفظ الرسالة، وإن اكتملت المعالجة لاحقًا سيظهر أثرها في سجل الاستلام. لا تُعد الإرسال قبل مراجعة السجل."
             if isinstance(exc, asyncio.TimeoutError)
             else "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."
         )
