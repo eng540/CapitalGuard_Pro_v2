@@ -132,12 +132,15 @@ def render(spec: dict) -> dict:
     fig.savefig(OUT_IMG / f'{spec["name"]}.png', facecolor=theme["bg"])
     plt.close(fig)
 
+    level_price_set = {l["price"] for l in truth_levels}
+    # A distractor that equals a real level price is a truth bug (reviewer LOW 7): drop it.
+    distractors = [p for p in [_fmt(t, dp) for t in ticks] + [_fmt(last, dp)] if p not in level_price_set]
     truth = {
         "name": spec["name"],
         "kind": spec.get("kind", "chart"),
         "asset": spec["asset"] if spec.get("asset_printed", True) else None,
         "levels": truth_levels,
-        "distractors": [_fmt(t, dp) for t in ticks] + [_fmt(last, dp)],
+        "distractors": distractors,
         "expect": spec.get("expect", "levels"),
     }
     (OUT_TRUTH / f'{spec["name"]}.json').write_text(json.dumps(truth, indent=2))

@@ -137,6 +137,23 @@ class ProviderRouter:
                 permanent_failure,
             )
 
+    def capability_busy(self, capability: str) -> bool:
+        """True only when at least one route serves the capability and EVERY such route is circuit-open
+        or resting after a 429. Used by the chart-levels second pass so image reads never spend capacity
+        while text extraction has none."""
+        now = time.monotonic()
+        routes = [r for r in self.routes if capability in r.capabilities and r.api_key and r.api_url and r.model]
+        if not routes:
+            return False
+        for route in routes:
+            circuit = self._circuits.get(route.route_name)
+            if circuit and circuit.opened_until > now:
+                continue
+            if self._resting.get(route.route_name, 0.0) > now:
+                continue
+            return False
+        return True
+
     def public_status(self) -> List[Dict[str, Any]]:
         now = time.monotonic()
         return [

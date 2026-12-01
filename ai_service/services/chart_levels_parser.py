@@ -14,6 +14,7 @@ import base64
 import json
 import logging
 import os
+import re
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
@@ -48,13 +49,18 @@ OUTPUT SHAPE:
 "labeled" is true only when a role word is printed with the price.
 """
 
+# Only true entry markers map to entry. Sell/Short/Long are NOT entries (on a long setup Sell is an
+# exit/profit marker): they stay unknown rather than become a wrong LABELED role (reviewer MEDIUM 3).
 _ROLE_WORDS = {
-    "entry": "entry", "buy": "entry", "long": "entry", "شراء": "entry", "دخول": "entry",
-    "sell": "entry", "short": "entry", "بيع": "entry",
+    "entry": "entry", "buy": "entry", "شراء": "entry", "دخول": "entry",
     "sl": "stop_loss", "stop": "stop_loss", "stop_loss": "stop_loss", "وقف": "stop_loss",
     "tp": "target", "target": "target", "هدف": "target",
 }
 _VALID_ROLES = {"entry", "stop_loss", "target", "unknown"}
+
+# Ticker shape only: letters/digits 2-20 with an optional quote suffix. Free text from the model is an
+# injection path onto the review card, so anything else becomes null (reviewer MEDIUM 4).
+_TICKER_RE = re.compile(r"^[A-Z0-9]{2,20}([./-][A-Z0-9]{2,10})?$")
 
 
 def chart_reading_enabled() -> bool:
@@ -69,7 +75,26 @@ def _canonical_role(value: Any) -> str:
 
 
 def _norm_price(value: Any) -> Optional[Decimal]:
-    return parse_decimal_token(str(value).replace(",", "").strip())
+    """Commas are accepted ONLY as unambiguous thousands grouping (3-digit groups, decimal point elsewhere
+    or absent). Anything else (decimal comma as in 0,2280 or 1.234,5) is unreadable and the level is dropped
+    rather than guessed (reviewer HIGH 1)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if "," not in text:
+        return parse_decimal_token(text)
+    if "." in text:
+        int_part, _, frac = text.rpartition(".")
+        if not frac.isdigit():
+            return None
+    else:
+        int_part = text
+    groups = int_part.split(",")
+    if len(groups) < 2 or not groups[0].isdigit() or not 1 <= len(groups[0]) <= 3:
+        return None
+    if any(not g.isdigit() or len(g) != 3 for g in groups[1:]):
+        return None
+    return parse_decimal_token(text.replace(",", ""))
 
 
 def _extract_levels(payload: Any) -> Optional[Dict[str, Any]]:
@@ -97,6 +122,8 @@ def _extract_levels(payload: Any) -> Optional[Dict[str, Any]]:
         return None
     asset = payload.get("asset")
     asset = str(asset).strip().upper() if asset not in (None, "") else None
+    if asset is not None and not _TICKER_RE.match(asset):
+        asset = None
     return {"asset": asset, "levels": levels}
 
 
@@ -117,13 +144,19 @@ def _agree(first: Dict[str, Any], second: Dict[str, Any]) -> Dict[str, Any]:
     return {"asset": asset, "levels": agreed}
 
 
-async def _read_once(image_b64: str, mime: str) -> Optional[Dict[str, Any]]:
-    """One chart-levels read over the configured vision routes. None on any failure."""
+async def _read_once(image_b64: str, mime: str, exclude_route: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """One chart-levels read over the configured vision routes. None on any failure.
+    exclude_route skips the route a prior read used, so the dual read is over two different
+    routes (two models) whenever more than one is configured (reviewer MEDIUM 2)."""
     router = get_provider_router()
-    routes = router.routes_for("vision")
+    routes = [r for r in router.routes_for("vision") if r.protocol != "fal"]
+    if exclude_route is not None and len(routes) > 1:
+        routes = [r for r in routes if r.route_name != exclude_route]
     if not routes:
         return None
     for route in routes:
+        if route.protocol == "fal":
+            continue  # unreachable after the filter above; kept as a guard
         if route.protocol == "fal":
             continue  # fal path not wired for this prompt; openai-style routes only
         payload = _build_openai_vision_payload(image_b64, mime)
@@ -148,6 +181,7 @@ async def _read_once(image_b64: str, mime: str) -> Optional[Dict[str, Any]]:
             continue
         block = _safe_outer_json_extract(raw_text or "")
         if not block:
+            log.warning("chart-levels: no JSON block in the route answer")
             continue
         try:
             parsed = json.loads(block)
@@ -164,19 +198,37 @@ async def _read_once(image_b64: str, mime: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _sniff_mime(image_bytes: bytes) -> str:
+    """Real type from magic bytes; the lab set is PNG and JPEG (reviewer LOW 8)."""
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
 async def parse_chart_levels(image_url: str) -> Dict[str, Any]:
     """Dual-read chart-levels extraction. Never raises for provider/content failures."""
     safe_url = redact_sensitive_url(image_url).split("/file/")[0]
     if not router_enabled():
         return {"__error_code__": "provider_unavailable"}
+    router = get_provider_router()
+    # Charts never starve text extraction: when every text route is resting or circuit-open,
+    # the second pass skips instead of spending the same limited capacity (reviewer LOW 6).
+    if hasattr(router, "capability_busy") and router.capability_busy("text"):
+        return {"__error_code__": "provider_unavailable"}
+    vision_routes = [r for r in router.routes_for("vision") if r.protocol != "fal"]
+    if not vision_routes:
+        # Declared, not silent: the eval header and the caller see why no chart read happened.
+        return {"__error_code__": "no_openai_vision_route"}
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.get(image_url, timeout=20.0)
             resp.raise_for_status()
             image_bytes = resp.content
-        mime = "image/jpeg"
         if len(image_bytes) > 4_500_000:
             return {"__error_code__": "image_too_large"}
+        mime = _sniff_mime(image_bytes)
         image_b64 = base64.b64encode(image_bytes).decode("utf-8")
     except Exception as exc:
         log.warning("chart-levels download failed (%s) source=%s", type(exc).__name__, safe_url)
@@ -185,12 +237,13 @@ async def parse_chart_levels(image_url: str) -> Dict[str, Any]:
     first = await _read_once(image_b64, mime)
     if first is None:
         return {"__error_code__": "no_levels"}
-    second = await _read_once(image_b64, mime)
+    second = await _read_once(image_b64, mime, exclude_route=first.get("route"))
     if second is None:
         return {"__error_code__": "no_levels"}
     agreed = _agree(first, second)
     if not agreed["levels"]:
         return {"__error_code__": "no_levels"}
+    independent = first.get("route") != second.get("route")
     return {
         "status": "success",
         "chart_levels": {
@@ -199,6 +252,13 @@ async def parse_chart_levels(image_url: str) -> Dict[str, Any]:
             "levels": agreed["levels"],
             "source": "image",
             "dual_read": True,
+            "independent_routes": independent,
         },
-        "model_info": {"route": first.get("route"), "model": first.get("model")},
+        # Both reads recorded (reviewer MEDIUM 2): agreement over one route proves stability,
+        # over two routes is a wider check; the report states which.
+        "model_info": {
+            "first": {"route": first.get("route"), "model": first.get("model")},
+            "second": {"route": second.get("route"), "model": second.get("model")},
+            "independent": independent,
+        },
     }
