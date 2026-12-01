@@ -83,6 +83,7 @@ def test_ready_503_when_feed_blind_after_grace(ready_state, monkeypatch):
     ready_state.symbol_tick_ages.return_value = {}
     ready_state.active_trigger_count.return_value = 3
     monkeypatch.setattr(main_mod, "_BOOT_MONO", main_mod.time.monotonic() - 1000)
+    main_mod._BLIND_FIRST_SEEN[0] = main_mod.time.monotonic() - 120  # blind condition already held past the debounce
     r = TestClient(app).get("/ready")
     assert r.status_code == 503
     assert r.json()["detail"]["checks"]["alert_feed_blind"] is True
@@ -93,7 +94,29 @@ def test_ready_green_during_startup_grace_or_without_triggers(ready_state, monke
     ready_state.symbol_tick_ages.return_value = {}
     ready_state.active_trigger_count.return_value = 3
     monkeypatch.setattr(main_mod, "_BOOT_MONO", main_mod.time.monotonic())  # inside grace
+    main_mod._BLIND_FIRST_SEEN[0] = None
     assert TestClient(app).get("/ready").status_code == 200
     monkeypatch.setattr(main_mod, "_BOOT_MONO", main_mod.time.monotonic() - 1000)
     ready_state.active_trigger_count.return_value = 0  # nothing to watch
+    assert TestClient(app).get("/ready").status_code == 200
+
+
+def test_ready_feed_blind_needs_two_spaced_observations(ready_state, monkeypatch):
+    import capitalguard.interfaces.api.main as main_mod
+    ready_state.symbol_tick_ages.return_value = {}
+    ready_state.active_trigger_count.return_value = 3
+    monkeypatch.setattr(main_mod, "_BOOT_MONO", main_mod.time.monotonic() - 1000)
+    main_mod._BLIND_FIRST_SEEN[0] = None
+    assert TestClient(app).get("/ready").status_code == 200  # first sighting only starts the clock
+    main_mod._BLIND_FIRST_SEEN[0] = main_mod.time.monotonic() - 61
+    assert TestClient(app).get("/ready").status_code == 503
+    ready_state.symbol_tick_ages.return_value = {"BTCUSDT:Futures": 1.0}
+    assert TestClient(app).get("/ready").status_code == 200  # a tick clears it
+    assert main_mod._BLIND_FIRST_SEEN[0] is None
+
+
+def test_ready_green_with_symbols_and_triggers(ready_state, monkeypatch):
+    import capitalguard.interfaces.api.main as main_mod
+    ready_state.active_trigger_count.return_value = 3
+    monkeypatch.setattr(main_mod, "_BOOT_MONO", main_mod.time.monotonic() - 1000)
     assert TestClient(app).get("/ready").status_code == 200

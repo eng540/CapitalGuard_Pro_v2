@@ -476,20 +476,35 @@ def _stuck_receipt_count() -> int | None:
 
 _BOOT_MONO = time.monotonic()
 FEED_BLIND_GRACE_SECONDS = 180.0
+FEED_BLIND_CONFIRM_SECONDS = 60.0
+_BLIND_FIRST_SEEN: list = [None]
 
 
 def _alert_feed_blind(alert_service, symbol_ages: dict) -> bool:
-    """True when the index holds active triggers but no symbol has produced a tick, after the startup grace.
-    A feed that is silently watching nothing must turn /ready red (it did once: 0 symbols for 13 minutes)."""
+    """True when the index holds active triggers but no symbol has produced a tick, after the startup grace
+    (counted from the alert service start when known) AND the condition has held for FEED_BLIND_CONFIRM_SECONDS across
+    calls. A feed that silently watches nothing must turn /ready red (it did once: 0 symbols for 13 minutes).
+    Known limit: triggers only on very thin symbols with no trade for that long can read blind; a quiet market is
+    debounced, not excluded. Service-wide only; never per symbol."""
+    now = time.monotonic()
     if alert_service is None or symbol_ages:
+        _BLIND_FIRST_SEEN[0] = None
         return False
-    if time.monotonic() - _BOOT_MONO < FEED_BLIND_GRACE_SECONDS:
+    started = getattr(alert_service, "_started_mono", None)
+    base = started if isinstance(started, (int, float)) else _BOOT_MONO
+    if now - base < FEED_BLIND_GRACE_SECONDS:
+        _BLIND_FIRST_SEEN[0] = None
         return False
     try:
-        return int(alert_service.active_trigger_count()) > 0
+        if int(alert_service.active_trigger_count()) <= 0:
+            _BLIND_FIRST_SEEN[0] = None
+            return False
     except Exception as _exc:
         _log_swallowed(log, "main:feed_blind_check", _exc, level=logging.WARNING)
         return False
+    if _BLIND_FIRST_SEEN[0] is None:
+        _BLIND_FIRST_SEEN[0] = now
+    return now - _BLIND_FIRST_SEEN[0] >= FEED_BLIND_CONFIRM_SECONDS
 
 
 @app.get("/ready", status_code=200, tags=["System"])

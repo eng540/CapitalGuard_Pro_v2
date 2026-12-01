@@ -423,6 +423,7 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
 
     def start(self) -> None:
+        self._started_mono = time.monotonic()
         if self._bg_thread and self._bg_thread.is_alive():
             log.warning("AlertService already running.")
             return
