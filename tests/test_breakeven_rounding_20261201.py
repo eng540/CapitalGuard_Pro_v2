@@ -46,3 +46,28 @@ def test_breakeven_uses_side_enum_value_and_string():
 ])
 def test_notice_price_never_uses_scientific_notation(raw, shown):
     assert _format_price(D(raw)) == shown
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_off_grid_entry_is_refused_not_rounded_to_the_loss_side(side):
+    # 1.5E-8 is finer than Numeric(20,8): the stop interval holds no 8-place value on the safe side for one side
+    e = D("0.000000015")
+    try:
+        sl = _breakeven_stop(side, e)
+    except ValueError as exc:
+        assert "not representable" in str(exc)
+    else:
+        assert (sl >= e) if side == "LONG" else (sl <= e)
+
+
+def test_long_off_grid_entry_raises_explicitly():
+    with pytest.raises(ValueError, match="not representable"):
+        _breakeven_stop("LONG", D("0.000000015"))
+    with pytest.raises(ValueError, match="not representable"):
+        _breakeven_stop("SHORT", D("0.000000025"))
+
+
+def test_grid_entries_never_hit_the_refusal():
+    for e in ["0.00000001", "0.00000002", "0.12345678", "99999999.99999999"]:
+        for side in ("LONG", "SHORT"):
+            _breakeven_stop(side, D(e))
