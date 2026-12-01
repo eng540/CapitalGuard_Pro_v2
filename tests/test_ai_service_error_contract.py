@@ -32,7 +32,7 @@ async def test_image_provider_rate_limit_is_exposed_as_503(monkeypatch):
         )
 
     assert caught.value.status_code == 503
-    assert caught.value.headers["Retry-After"] == "5"
+    assert caught.value.headers["Retry-After"] == str(ai_main.POST_GATE.retry_after())
 
 
 @pytest.mark.asyncio

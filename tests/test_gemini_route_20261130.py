@@ -87,6 +87,11 @@ def test_vision_failover_nvidia_then_gemini_with_gemini_body_and_timeout(monkeyp
 
 
 def test_per_route_timeout_reaches_the_http_call_and_resets(monkeypatch):
+    from services.provider_gate import PostGate
+    from datetime import datetime, timedelta, timezone
+    gate = PostGate(gap=0)
+    gate.approve_budget(10, datetime.now(timezone.utc)+timedelta(hours=1))
+    monkeypatch.setattr(parsing_utils, "POST_GATE", gate)
     used = []
 
     class C:

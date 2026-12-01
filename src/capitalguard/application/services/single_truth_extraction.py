@@ -99,7 +99,7 @@ class ProviderGate:
             return True
 
     def failed(self, retry_after: Optional[float] = None) -> float:
-        cool = retry_after if retry_after else self.cooldowns[min(self._streak, len(self.cooldowns) - 1)]
+        cool = max(retry_after or 0.0, self.cooldowns[min(self._streak, len(self.cooldowns) - 1)])
         self._streak += 1
         self._next_at = max(self._next_at, self.clock() + cool)
         return cool

@@ -13,6 +13,7 @@ import json
 import logging
 import asyncio
 import httpx
+from services.provider_gate import POST_GATE
 from decimal import Decimal, InvalidOperation
 from typing import Callable, Awaitable
 from typing import Dict, Any, List, Optional, Tuple
@@ -275,8 +276,18 @@ async def _post_with_retries(url, headers, payload):
     last_text = ""
     for attempt in range(max_attempts):
         try:
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(url, headers=headers, json=payload, timeout=request_timeout)
+            if _ROUTED_CALL.get():
+                async with POST_GATE.slot() as admitted:
+                    if not admitted:
+                        return False, None, 429, "provider_paused"
+                    async with httpx.AsyncClient() as client:
+                        resp = await client.post(url, headers=headers, json=payload, timeout=request_timeout)
+                    if resp.status_code == 429:
+                        POST_GATE.pause(POST_GATE.server_delay(resp.headers.get("Retry-After")))
+                        return False, None, 429, "provider_rate_limited"
+            else:
+                async with httpx.AsyncClient() as client:
+                    resp = await client.post(url, headers=headers, json=payload, timeout=request_timeout)
             last_status = resp.status_code
             last_text = redact_sensitive_text(resp.text)
             try:

@@ -133,6 +133,11 @@ class _Cap:
 
 
 def _real_post(monkeypatch, routed):
+    from services.provider_gate import PostGate
+    from datetime import datetime, timedelta, timezone
+    gate = PostGate(gap=0)
+    gate.approve_budget(10, datetime.now(timezone.utc)+timedelta(hours=1))
+    monkeypatch.setattr(parsing_utils, "POST_GATE", gate)
     _Cap.timeouts, _Cap.n = [], 0
     monkeypatch.setattr(parsing_utils.httpx, "AsyncClient", _Cap)
     real_sleep = asyncio.sleep

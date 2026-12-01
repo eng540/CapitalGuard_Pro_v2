@@ -8,6 +8,7 @@
 # 🎯 IMPACT: هذا الملف الآن يتوافق تمامًا مع مخرجات v5.1 Engine.
 
 import logging
+from services.provider_gate import POST_GATE
 import os
 import json
 from typing import Dict, Any, Optional, List # ✅ ADDED
@@ -127,7 +128,7 @@ async def parse_trade_text(request: ParseRequest):
                         if result_dict.get("error_code") == "provider_rate_limited"
                         else "AI provider routes are unavailable; retry later."
                     ),
-                    headers={"Retry-After": "5"},
+                    headers={"Retry-After": str(POST_GATE.retry_after())},
                 )
             return ParseResponse(
                 status="error",
@@ -167,7 +168,11 @@ async def read_signal(request: Request):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad request")
     if not text.strip() or len(text) > 6000:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad text")
-    return await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+    result = await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+    if result.get("status") == "provider_error":
+        raise HTTPException(status_code=503, detail="AI provider unavailable or paused; retry later.",
+                            headers={"Retry-After": str(POST_GATE.retry_after())})
+    return result
 
 @app.post("/ai/parse_image", response_model=ParseResponse)
 async def parse_trade_image(request: ImageParseRequest):
@@ -179,7 +184,7 @@ async def parse_trade_image(request: ImageParseRequest):
         manager = ParsingManager(user_id=request.user_id, image_url=str(request.image_url))
         result_dict = await manager.analyze_image()
         if result_dict.get("error_code") in {"provider_rate_limited", "provider_unavailable"}:
-            headers = {"Retry-After": "5"}
+            headers = {"Retry-After": str(POST_GATE.retry_after())}
             try:
                 nsr = int(result_dict.get("no_signal_routes") or 0)
             except (TypeError, ValueError):
