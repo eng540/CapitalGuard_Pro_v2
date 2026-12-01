@@ -397,7 +397,7 @@ class AlertService:
                         self._stall_watchdog = start_watchdog(
                             self.last_tick_age_seconds, lambda: self._bg_loop, lambda: self._bg_thread,
                             lambda: f" (price_queue={self.price_queue.qsize() if self.price_queue else None}, "
-                                    f"symbol_queues={ {k: q.qsize() for k, q in list(self._symbol_queues.items())} }, "
+                                    f"symbol_queues_top10={ dict(sorted(((k, q.qsize()) for k, q in list(self._symbol_queues.items()) if q.qsize()), key=lambda kv: -kv[1])[:10]) }, "
                                     f"degraded={sorted(self._degraded_symbols)})",
                         )
                 except Exception as _exc:

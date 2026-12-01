@@ -15,7 +15,9 @@ def test_dump_names_the_await_and_has_no_payload(caplog):
         ev["id"] = threading.get_ident()
         loop.run_forever()
 
-    th = threading.Thread(target=run, daemon=True); th.start(); time.sleep(0.3)
+    ready = threading.Event()
+    th = threading.Thread(target=run, daemon=True); th.start()
+    loop.call_soon_threadsafe(ready.set); assert ready.wait(2); time.sleep(0.05)
     with caplog.at_level(logging.ERROR):
         w.dump_once(loop, ev["id"], 200.0, " (price_queue=3)")
     loop.call_soon_threadsafe(loop.stop)
@@ -35,5 +37,8 @@ def test_start_watchdog_fires_only_when_stalled(monkeypatch, caplog):
         except StopIteration: pass
         return last["v"]
     w.start_watchdog(age, lambda: None, lambda: None)
-    time.sleep(0.6)
+    deadline = time.time() + 3
+    while not calls and time.time() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.15)
     assert len(calls) == 1

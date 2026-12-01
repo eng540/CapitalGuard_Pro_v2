@@ -7,6 +7,7 @@ no behavior: no cancel, no restart, no lock release. Its job is to turn the next
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import logging
 import sys
 import threading
@@ -21,6 +22,8 @@ REPEAT_SECONDS = 600.0
 CHECK_SECONDS = 30.0
 MAX_FRAMES = 6
 MAX_TASKS = 40
+MAX_OTHER_THREADS = 10
+MAX_NAME = 40
 
 
 def _frames(frame_summaries) -> str:
@@ -33,24 +36,41 @@ def describe_tasks(loop: asyncio.AbstractEventLoop) -> list:
         try:
             stack = t.get_stack(limit=MAX_FRAMES)
             summ = [traceback.FrameSummary(f.f_code.co_filename, f.f_lineno, f.f_code.co_name) for f in stack]
-            out.append(f"{t.get_name()} {'done' if t.done() else 'pending'}: {_frames(summ) or 'no frames'}")
+            out.append(f"{str(t.get_name())[:MAX_NAME]} {'done' if t.done() else 'pending'}: {_frames(summ) or 'no frames'}")
         except Exception as exc:  # diagnostics must never raise
             out.append(f"task: unreadable ({type(exc).__name__})")
     return out
 
 
 def dump_once(loop, thread_ident: Optional[int], age: float, extra: str = "") -> None:
-    parts = [f"AlertStallWatchdog: no tick routed for {age:.0f}s{extra}."]
-    frame = sys._current_frames().get(thread_ident) if thread_ident else None
+    """Two short log lines (line 1: state, line 2: tasks) plus a raw faulthandler dump to stderr that bypasses the
+    logging lock. Never raises."""
+    head = [f"AlertStallWatchdog: no tick routed for {age:.0f}s{extra[:600]}."]
+    frames = sys._current_frames()
+    frame = frames.get(thread_ident) if thread_ident else None
     if frame is not None:
-        summ = traceback.extract_stack(frame)
-        parts.append("loop thread now in: " + _frames(summ))
+        head.append("loop thread now in: " + _frames(traceback.extract_stack(frame)))
+    others = []
+    for ident, fr in list(frames.items()):
+        if ident == thread_ident or ident == threading.get_ident():
+            continue
+        top = traceback.extract_stack(fr, limit=1)
+        if top:
+            others.append(f"{top[-1].filename.rsplit('/', 1)[-1]}:{top[-1].lineno}:{top[-1].name}")
+        if len(others) >= MAX_OTHER_THREADS:
+            break
+    if others:
+        head.append("other threads top frame: " + "; ".join(others))
     try:
-        if loop is not None:
-            parts.extend(describe_tasks(loop))
+        log.error(" | ".join(head))
+        tasks = describe_tasks(loop) if loop is not None else []
+        log.error("AlertStallWatchdog tasks: " + " | ".join(tasks)[:6000])
     except Exception as exc:
-        parts.append(f"tasks unreadable ({type(exc).__name__})")
-    log.error(" | ".join(parts))
+        log.error("AlertStallWatchdog: tasks unreadable (%s)", type(exc).__name__)
+    try:
+        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+    except Exception:
+        pass
 
 
 def start_watchdog(get_age: Callable[[], Optional[float]], get_loop: Callable[[], Optional[asyncio.AbstractEventLoop]],
