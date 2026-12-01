@@ -84,3 +84,15 @@ def test_card_states_where_the_simulation_started():
     assert "نص الرسالة" in text and "2026" in text
     assert "تيليجرام" in fwd
     assert _simulation_start_line({}) == "" and _simulation_start_line({"decision_time_source": "X", "decision_timestamp": "t"}) == ""
+
+
+def test_edited_message_anchors_at_creation_time(db_session):
+    # Owner rule 45862882: the simulation start is the original CREATE time, never the EDIT time.
+    draft, revision = accepted_g5_draft(db_session)
+    revision.source_edit_date = revision.source_timestamp + timedelta(hours=6)
+    signal = HistoricalSignalMaterializationService().materialize(db_session, draft_id=draft.id)
+    bridge = db_session.execute(select(HistoricalSignalMaterialization)).scalar_one()
+    assert signal.decision_timestamp.replace(tzinfo=revision.source_timestamp.tzinfo) == revision.source_timestamp
+    assert bridge.source_timestamp.replace(tzinfo=revision.source_timestamp.tzinfo) == revision.source_timestamp
+    assert signal.decision_timestamp != revision.source_edit_date
+    assert bridge.provenance_json["decision_time_source"] == "FORWARD"
