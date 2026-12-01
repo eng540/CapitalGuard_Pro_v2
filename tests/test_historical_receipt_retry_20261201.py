@@ -12,7 +12,8 @@ from capitalguard.infrastructure.db.models.historical_forwarding import Historic
 from capitalguard.interfaces.telegram import historical_receipt_retry as rr
 
 FAIL_REC = {"mode": "SHADOW", "failure_class": "AI_PROVIDER_UNAVAILABLE"}
-OK_REC = {"mode": "SHADOW", "failure_class": None, "outcome": "AI_PARSED"}
+OK_REC = {"mode": "SHADOW", "failure_class": None, "outcome": "AI_PARSED", "resolution": "RESOLVED", "unresolved_reasons": []}
+CANON = {"asset": "BTCUSDT", "direction": "LONG", "entry": "1", "stop_loss": "0.9", "targets": [{"price": "1.1"}]}
 
 
 def _now():
@@ -40,7 +41,7 @@ def db(monkeypatch):
 
 
 def _add(db, rid=1, status="STAGED", age=900, meta=None, text="BTC long"):
-    base = {"intake_mode": "DIRECT_AUTO", "ai_routing": FAIL_REC}
+    base = {"intake_mode": "DIRECT_AUTO", "ai_routing": FAIL_REC, "semantic_projection": {"status": "SUCCESS", "canonical": CANON}}
     db.add(R(id=rid, batch_id=1, receiver_chat_id=7, receiver_message_id=70 + rid, source_origin_type="X", content_hash=f"h{rid}",
              validation_status=status, raw_text=text, forwarding_user_id=5, metadata_json=meta if meta is not None else base,
              created_at=_now() - timedelta(seconds=age)))
@@ -142,3 +143,63 @@ def test_old_failed_receipt_is_marked_left_without_message(db):
     _add(db, age=100000)
     assert rr._abandon_old() == 1
     assert db.get(R, 1).metadata_json["ai_retry"]["notified"] == "LEFT"
+
+
+def test_incomplete_or_inferred_reading_is_a_review_note_without_values(db, monkeypatch):
+    _add(db, meta={"intake_mode": "DIRECT_AUTO", "ai_routing": FAIL_REC, "semantic_projection": {"status": "PARTIAL", "canonical": {"asset": "BTCUSDT"}}})
+    _patch_ai(monkeypatch, OK_REC)
+    bot = Bot()
+    assert asyncio.run(rr.attempt(1, bot)) == "LANDED_REVIEW"
+    assert bot.sent == [rr.FOLLOWUP_REVIEW_AR] and "BTCUSDT" not in bot.sent[0]
+    inferred = {**OK_REC, "resolution": "UNRESOLVED", "unresolved_reasons": ["allocation_model_inferred"]}
+    assert rr.reading_is_trustworthy({"semantic_projection": {"status": "SUCCESS", "canonical": CANON}, "ai_routing": inferred}) is False
+    assert rr.reading_is_trustworthy({"semantic_projection": {"status": "SUCCESS", "canonical": CANON}, "ai_routing": OK_REC}) is True
+
+
+def test_exception_on_last_try_still_sends_the_final_note_once(db, monkeypatch):
+    _add(db, meta={"intake_mode": "DIRECT_AUTO", "ai_routing": FAIL_REC, "ai_retry": {"n": 2, "last_at": (_now() - timedelta(seconds=3600)).isoformat()}})
+    import capitalguard.application.services.historical_ai_shadow as sh
+
+    async def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setenv("AI_SERVICE_URL", "http://ai")
+    monkeypatch.setattr(sh, "run_shadow", boom)
+    monkeypatch.setattr("capitalguard.application.services.historical_parser_service.HistoricalParserService.parse", lambda self, t: SimpleNamespace(data={}))
+    bot = Bot()
+    assert asyncio.run(rr.attempt(1, bot)) == "ERROR"
+    assert bot.sent == [rr.FOLLOWUP_FAIL_AR]
+    assert asyncio.run(rr.attempt(1, bot)) == "SKIPPED" and len(bot.sent) == 1
+
+
+def test_image_error_other_than_file_gone_is_temporary(db, monkeypatch):
+    meta = {"intake_mode": "DIRECT_AUTO", "ai_read_failure": {"class": "provider_unavailable"}, "media": {"file_id": "F"}}
+    _add(db, meta=meta)
+
+    async def odd(self, user_id, file_id):
+        return {"status": "error", "error_code": "ai_http_error"}
+
+    monkeypatch.setattr("capitalguard.application.services.image_parsing_service.ImageParsingService.parse_image_from_file_id", odd)
+    bot = Bot()
+    assert asyncio.run(rr.attempt(1, bot)) == "RETRY_LATER" and bot.sent == []
+
+
+def test_staging_marks_image_provider_failure_with_the_real_function(monkeypatch):
+    import capitalguard.interfaces.telegram.historical_forwarding_handler as h
+
+    class Svc:
+        message_foundation_service = SimpleNamespace(record_receipt=lambda s, receipt: SimpleNamespace(id=1))
+
+    class Mat:
+        def materialize_revision(self, *a, **k):
+            return {"status": "PARTIAL", "canonical": {}}
+
+    monkeypatch.setattr(h, "HistoricalForwardingService", Svc)
+    monkeypatch.setattr(h, "HistoricalSemanticMaterializationService", Mat)
+    receipt = SimpleNamespace(id=9, validation_status="STAGED", metadata_json={"media": {"file_id": "F"}, "intake_mode": "DIRECT_AUTO"}, source_chat_id=1, source_message_id=2,
+                              evidence_id=None, raw_text="x")
+    session = SimpleNamespace(flush=lambda: None)
+    err = {"status": "error", "error_code": "provider_unavailable"}
+    asyncio.run(h._materialize_historical_content(session, SimpleNamespace(id=5), receipt, err))
+    assert receipt.metadata_json["ai_read_failure"] == {"class": "provider_unavailable"}
+    assert receipt.metadata_json["media"] == {"file_id": "F"}  # nothing else was lost

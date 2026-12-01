@@ -35,7 +35,7 @@ def test_count_only_old_auto_staged_receipts():
 def test_stuck_count_is_cached_and_never_raises(monkeypatch):
     calls = []
     monkeypatch.setattr(m, "_refresh_stuck_receipts", lambda: calls.append(1))
-    monkeypatch.setattr(m, "_STUCK_CACHE", {"value": 3, "at": 0.0, "running": False})
+    monkeypatch.setattr(m, "_STUCK_CACHE", {"value": 3, "at": None, "running": False})
     assert m._stuck_receipt_count() == 3  # returns the cached value at once
     import time
     for _ in range(50):
@@ -48,6 +48,20 @@ def test_stuck_count_is_cached_and_never_raises(monkeypatch):
 def test_refresh_failure_leaves_unknown(monkeypatch):
     import capitalguard.infrastructure.db.uow as uow
     monkeypatch.setattr(uow, "session_scope", lambda: (_ for _ in ()).throw(RuntimeError("db down")))
-    monkeypatch.setattr(m, "_STUCK_CACHE", {"value": 5, "at": 0.0, "running": True})
+    monkeypatch.setattr(m, "_STUCK_CACHE", {"value": 5, "at": None, "running": True})
     m._refresh_stuck_receipts()
     assert m._STUCK_CACHE["value"] is None and m._STUCK_CACHE["running"] is False
+
+
+def test_left_receipts_counted_for_seven_days():
+    e = create_engine("sqlite://")
+    R.__table__.create(e)
+    auto = {"intake_mode": "DIRECT_AUTO"}
+    with Session(e) as s:
+        s.add_all([
+            _row(1, "STAGED", 90000, {**auto, "ai_retry": {"notified": "LEFT"}}),
+            _row(2, "STAGED", 90000, {**auto, "ai_retry": {"notified": "OK"}}),
+            _row(3, "STAGED", 90000 * 9, {**auto, "ai_retry": {"notified": "LEFT"}}),  # older than 7 days
+        ])
+        s.commit()
+        assert m._count_left_receipts(s) == 1

@@ -406,7 +406,7 @@ def liveness_check():
 STUCK_RECEIPT_AFTER_SECONDS = 600
 STUCK_RECEIPT_MAX_AGE_SECONDS = 86400
 STUCK_RECEIPT_CACHE_SECONDS = 60
-_STUCK_CACHE: dict = {"value": None, "at": 0.0, "running": False}
+_STUCK_CACHE: dict = {"value": None, "left": None, "at": None, "running": False}
 
 
 def _count_stuck_receipts(session, now=None) -> int:
@@ -426,6 +426,17 @@ def _count_stuck_receipts(session, now=None) -> int:
     return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and "ai_routing" not in meta)
 
 
+def _count_left_receipts(session, now=None) -> int:
+    """Auto-intake receipts the deferred AI re-read gave up on (marked LEFT after 24h) in the last 7 days. Counts only."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
+    from sqlalchemy import select
+
+    since = (now or datetime.now(timezone.utc)) - timedelta(days=7)
+    rows = session.execute(select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at > since).limit(1000)).all()
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and (meta.get("ai_retry") or {}).get("notified") == "LEFT")
+
+
 def _refresh_stuck_receipts() -> None:
     """Background thread: /ready never waits for the DB. A 1s statement timeout bounds the query on Postgres."""
     import time
@@ -438,8 +449,10 @@ def _refresh_stuck_receipts() -> None:
             if session.get_bind().dialect.name == "postgresql":
                 session.execute(text("SET LOCAL statement_timeout = 1000"))
             cache["value"] = _count_stuck_receipts(session)
+            cache["left"] = _count_left_receipts(session)
     except Exception:
         cache["value"] = None
+        cache["left"] = None
     finally:
         cache["at"] = time.monotonic()
         cache["running"] = False
@@ -450,7 +463,8 @@ def _stuck_receipt_count() -> int | None:
     import threading
     import time
     try:
-        stale = time.monotonic() - float(_STUCK_CACHE["at"]) > STUCK_RECEIPT_CACHE_SECONDS
+        at = _STUCK_CACHE["at"]
+        stale = at is None or time.monotonic() - float(at) > STUCK_RECEIPT_CACHE_SECONDS
         if stale and not _STUCK_CACHE["running"]:
             _STUCK_CACHE["running"] = True
             threading.Thread(target=_refresh_stuck_receipts, name="stuck-receipts", daemon=True).start()
@@ -493,6 +507,7 @@ def readiness_check():
         "alert_degraded_symbols": len(degraded_symbols),
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
         "historical_stuck_receipts": _stuck_receipt_count(),
+        "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
     }
     if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})

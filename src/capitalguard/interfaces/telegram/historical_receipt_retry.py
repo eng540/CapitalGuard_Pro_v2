@@ -30,7 +30,8 @@ _PAUSE = {"until": 0.0}
 TEXT_PROVIDER_CLASSES = frozenset({"AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED", "AI_PROVIDER_UNAVAILABLE", "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED"})
 IMAGE_PROVIDER_CODES = frozenset({"provider_unavailable", "provider_rate_limited"})
 
-FOLLOWUP_OK_AR = "✅ تمت قراءة الرسالة بعد أن كانت خدمة الذكاء الاصطناعي غير متاحة.\n{values}\nلم تُنشأ أي صفقة. للاعتماد استخدم مسار المراجعة المعتاد."
+FOLLOWUP_OK_AR = "✅ تمت قراءة الرسالة بعد أن كانت خدمة الذكاء الاصطناعي غير متاحة.\n{values}\nهذه قراءة آلية غير معتمدة بعد. لم تُنشأ أي صفقة؛ للاعتماد استخدم مسار المراجعة المعتاد."
+FOLLOWUP_REVIEW_AR = "ℹ️ قُرئت الرسالة بعد توقف خدمة الذكاء الاصطناعي، لكن القراءة غير مكتملة أو مستنتجة وتحتاج مراجعة. لم تُنشأ أي صفقة."
 FOLLOWUP_FAIL_AR = "⚠️ ما زالت خدمة القراءة غير متاحة بعد عدة محاولات تلقائية. الرسالة محفوظة، ويمكنك إعادة إرسالها لاحقًا."
 
 
@@ -147,6 +148,24 @@ def _values_line(meta) -> str:
     return " | ".join(parts) or "—"
 
 
+IMAGE_FINAL_CODES = frozenset({"telegram_file_unavailable"})
+CORE_FIELDS = ("asset", "direction", "entry", "stop_loss")
+
+
+def reading_is_trustworthy(meta) -> bool:
+    """True only when the core values are all present AND the reading carries no inferred or unresolved part.
+    Anything else is shown as 'needs review' with no values (owner rule: inferred values go to review)."""
+    meta = meta or {}
+    c = ((meta.get("semantic_projection") or {}).get("canonical")) or {}
+    if not all(c.get(k) is not None for k in CORE_FIELDS) or not (c.get("targets") or []):
+        return False
+    rec = meta.get("ai_routing")
+    if isinstance(rec, dict) and (rec.get("resolution") != "RESOLVED" or rec.get("unresolved_reasons")):
+        return False
+    proj = meta.get("semantic_projection") or {}
+    return str(proj.get("status") or "").upper() in ("SUCCESS", "")
+
+
 def _finish_text(job, record) -> bool:
     """Replace the failed record only when it was a provider failure; rebuild the projection. True = a reading landed."""
     from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
@@ -170,6 +189,7 @@ async def attempt(receipt_id: int, bot) -> str:
     """One claimed retry. Returns a short status word for logs and tests. Never raises."""
     import asyncio
 
+    job = None
     try:
         job = await asyncio.to_thread(_claim, receipt_id)
         if job is None:
@@ -182,17 +202,25 @@ async def attempt(receipt_id: int, bot) -> str:
             from capitalguard.interfaces.telegram.historical_forwarding_handler import _materialize_historical_content
 
             result = await ImageParsingService().parse_image_from_file_id(job["user_id"], str(job["file_id"]))
-            if isinstance(result, dict) and result.get("status") == "error" and result.get("error_code") not in IMAGE_PROVIDER_CODES:
-                terminal = True  # file expired / not retrievable: final, no endless retry
+            if isinstance(result, dict) and result.get("status") == "error" and result.get("error_code") in IMAGE_FINAL_CODES:
+                terminal = True  # the file is gone: final, no endless retry (any other error is temporary and counts as a try)
             elif not (isinstance(result, dict) and result.get("status") == "error"):
-                with session_scope() as s:
-                    r = s.get(R, job["id"])
-                    if r is not None and r.validation_status == "STAGED" and r.evidence_id is None:
-                        meta = dict(r.metadata_json or {})
-                        meta.pop("ai_read_failure", None)
-                        r.metadata_json = meta
-                        await _materialize_historical_content(s, SimpleNamespace(id=job["user_id"]), r, result)
-                        landed = True
+                def _apply():
+                    # Own thread and own loop: the DB work never blocks the bot's event loop (no network inside: the
+                    # reading is passed in).
+                    async def go():
+                        with session_scope() as s:
+                            r = s.get(R, job["id"])
+                            if r is None or r.validation_status != "STAGED" or r.evidence_id is not None:
+                                return False
+                            meta = dict(r.metadata_json or {})
+                            meta.pop("ai_read_failure", None)
+                            r.metadata_json = meta
+                            await _materialize_historical_content(s, SimpleNamespace(id=job["user_id"]), r, result)
+                            return True
+                    return asyncio.run(go())
+
+                landed = await asyncio.to_thread(_apply)
         elif job["kind"] == "TEXT" and job["raw_text"]:
             from capitalguard.application.services.historical_ai_routing import make_http_ai_call
             from capitalguard.application.services.historical_ai_shadow import run_shadow
@@ -214,9 +242,11 @@ async def attempt(receipt_id: int, bot) -> str:
                     return dict(r.metadata_json or {}) if r is not None else {}
 
             meta = await asyncio.to_thread(_meta)
-            if await asyncio.to_thread(_mark_notified, job["id"], "OK"):
-                await bot.send_message(chat_id=job["chat_id"], text=FOLLOWUP_OK_AR.format(values=_values_line(meta)), reply_to_message_id=job["message_id"], allow_sending_without_reply=True)
-            return "LANDED"
+            trusted = reading_is_trustworthy(meta)
+            if await asyncio.to_thread(_mark_notified, job["id"], "OK" if trusted else "REVIEW"):
+                text = FOLLOWUP_OK_AR.format(values=_values_line(meta)) if trusted else FOLLOWUP_REVIEW_AR
+                await bot.send_message(chat_id=job["chat_id"], text=text, reply_to_message_id=job["message_id"], allow_sending_without_reply=True)
+            return "LANDED" if trusted else "LANDED_REVIEW"
         if terminal or job["n"] >= len(DELAYS_SECONDS):
             if await asyncio.to_thread(_mark_notified, job["id"], "FAIL"):
                 await bot.send_message(chat_id=job["chat_id"], text=FOLLOWUP_FAIL_AR, reply_to_message_id=job["message_id"], allow_sending_without_reply=True)
@@ -225,6 +255,13 @@ async def attempt(receipt_id: int, bot) -> str:
         return "RETRY_LATER"
     except Exception as exc:
         log.warning("Receipt AI retry failed: error_type=%s", type(exc).__name__)
+        if job is not None and job.get("n", 0) >= len(DELAYS_SECONDS):
+            # Last try died on an exception: the user still gets the one honest final note.
+            try:
+                if await asyncio.to_thread(_mark_notified, job["id"], "FAIL"):
+                    await bot.send_message(chat_id=job["chat_id"], text=FOLLOWUP_FAIL_AR, reply_to_message_id=job["message_id"], allow_sending_without_reply=True)
+            except Exception as exc2:
+                log.warning("Receipt AI retry final note failed: error_type=%s", type(exc2).__name__)
         return "ERROR"
 
 
