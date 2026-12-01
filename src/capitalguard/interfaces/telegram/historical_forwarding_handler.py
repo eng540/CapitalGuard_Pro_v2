@@ -61,6 +61,7 @@ BATCH_KEY = "historical_forward_batch_id"
 AUTO_BATCH_KEY = "frictionless_auto_batch_id"
 AUTO_JOB_PREFIX = "frictionless-historical"
 AUTO_DEBOUNCE_SECONDS = 3
+SHADOW_WAIT_SECONDS = 45
 PREVIEW_ACTION_PREFIX = "historical-preview"
 AUTO_PROGRESS_MESSAGE_KEY = "frictionless_auto_progress_message_id"
 AUTO_REPLY_TO_KEY = "frictionless_auto_reply_to_message_id"
@@ -185,6 +186,31 @@ def _shadow_store_once(receipt_id, record):
         return store_record(session, receipt_id, record, HistoricalForwardReceipt)
 
 
+def _rematerialize_after_shadow(receipt_id):
+    """The SHADOW record arrives after staging, when the draft projection was already built from the rules reading.
+    Rebuild the projection once, for a still-staged receipt with no evidence, so a verified reading is seen by the gate.
+    Same strict conditions as the adapter (an unqualified record changes nothing). Never raises."""
+    try:
+        with session_scope() as session:
+            receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
+            if receipt is None or receipt.validation_status != "STAGED" or receipt.evidence_id is not None:
+                return "SKIPPED"
+            if single_truth_record(session, receipt.id, HistoricalForwardReceipt) is None:
+                return "NOT_QUALIFIED"
+            media = (receipt.metadata_json or {}).get("media") or {}
+            revision = HistoricalForwardingService().message_foundation_service.record_receipt(session, receipt=receipt)
+            HistoricalSemanticMaterializationService().materialize_revision(
+                session,
+                revision_id=revision.id,
+                default_market=("FUTURES" if (receipt.metadata_json or {}).get("intake_mode") == "DIRECT_AUTO" else None),
+                image_provenance={"media_id": media.get("media_unique_id"), "file_id": media.get("file_id"), "media_type": media.get("media_type")},
+            )
+            return "REMATERIALIZED"
+    except Exception as exc:
+        log.warning("Historical shadow rematerialize failed: error_type=%s", type(exc).__name__)
+        return "ERROR"
+
+
 async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
     """SHADOW only: compute the AI-first reading and store it under metadata_json["ai_routing"]. Own session, never
     raises, never touches staging, routing or the reply."""
@@ -199,6 +225,8 @@ async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
                 await asyncio.sleep(delay)
             result = await asyncio.to_thread(_shadow_store_once, receipt_id, record)
             if result != MISSING:
+                if result == WRITTEN:
+                    log.info("Historical shadow rematerialize: %s", await asyncio.to_thread(_rematerialize_after_shadow, receipt_id))
                 return
         log.warning("Historical AI shadow abandoned: error_type=ReceiptNotVisible")
     except asyncio.CancelledError:
@@ -359,6 +387,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     chat_id = data.get("chat_id")
     if not batch_id or not chat_id:
         return
+    pending = [t for t in list(_SHADOW_TASKS) if not t.done()]
+    if pending:
+        # SHADOW: the stored AI reading and its rebuild must land before the gate decides (bounded wait).
+        await asyncio.wait(pending, timeout=SHADOW_WAIT_SECONDS)
     try:
         with session_scope() as session:
             preview = FrictionlessIngestionService().preview(session, batch_id=batch_id)

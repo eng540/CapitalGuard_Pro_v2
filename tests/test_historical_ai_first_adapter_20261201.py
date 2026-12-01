@@ -118,3 +118,33 @@ def test_source_stated_allocations_stay_on_the_text_path():
     text = "FETUSDT LONG\nEntry: 0.151\nSL: 0.14\nTP1: 0.16 30%\nTP2: 0.17 70%"
     rec = _rec(text, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [30, 70]))
     assert adapt(rec, text) is None
+
+
+def test_shadow_record_arriving_after_staging_rebuilds_the_projection_so_the_gate_passes(db_session, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import timedelta
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
+    from capitalguard.config import settings
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+    from tests.test_historical_forwarding_auto_progression import SOURCE_TIME, FakeProvider, _auto_batch, _candles
+
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
+    text = "FETUSDT\nlong zone\nstop below\ntargets"  # the rules reading cannot complete this text
+    text = "FETUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120"
+    batch, receipt, revision, projection = _auto_batch(db_session, raw_text=text)
+
+    @contextmanager
+    def scope():
+        yield db_session
+
+    monkeypatch.setattr(h, "session_scope", scope)
+    assert h._rematerialize_after_shadow(receipt.id) == "NOT_QUALIFIED"  # no record yet: nothing changes
+    record = _rec(text, _reply("FETUSDT", "LONG", 100, 90, [110, 120], [50, 50]))
+    record = {k: v for k, v in record.items() if k not in ("gate", "needs_review")}
+    record["mode"] = "SHADOW"
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": record}
+    db_session.flush()
+    assert h._rematerialize_after_shadow(receipt.id) == "REMATERIALIZED"
+    result = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(_candles(high=111)))
+    assert result["progressed"] == 1 and result["items"][0]["status"] == "REPLAYED"
