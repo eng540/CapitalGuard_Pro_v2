@@ -782,3 +782,14 @@ def test_health_snapshot_reports_pull_rate_and_samples_loop_thread_only_when_bac
     assert "pulls_last_interval=7" in svc._health_snapshot()
     hot = svc._sample_loop_thread(samples=3, interval_s=0.001)
     assert hot.startswith("loop_hot=[(")
+
+
+def test_trigger_index_counts_are_counts_only_and_logged_hourly():
+    svc = _svc()
+    svc.active_triggers = {"BTCUSDT:Futures": [_trig(1)], "ADAUSDT:Spot": [_trig(2)]}
+    svc.streamer = SimpleNamespace(_subscribed_symbols={"BTCUSDT", "ADAUSDT"}, active_triggers_ref=svc.active_triggers)
+    line = svc._health_snapshot()
+    assert "TriggerIndex: keys=2 triggers=2" in line and "subscribed_with_futures_trigger=1" in line
+    assert "streamer_ref_is_current_index=True" in line
+    assert "BTCUSDT" not in line and "100" not in line.split("TriggerIndex")[1].split("|")[0]
+    assert "TriggerIndex" not in svc._health_snapshot()  # once per hour

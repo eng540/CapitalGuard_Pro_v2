@@ -272,6 +272,26 @@ class AlertService:
         top = sorted(counts.items(), key=lambda kv: -kv[1])[:4]
         return f"loop_hot={top} "
 
+    def _trigger_index_counts(self) -> str:
+        """Diagnostic, counts only (no symbols, prices, users): shape of the trigger index vs the streamer subscriptions.
+        Reads a list(keys) snapshot WITHOUT _triggers_lock (watchdog thread); logs only the exception type on failure."""
+        try:
+            keys = list(self.active_triggers.keys())
+            per_market: Dict[str, int] = {}
+            for k in keys:
+                m = k.split(":", 1)[1] if ":" in k else "?"
+                per_market[m] = per_market.get(m, 0) + 1
+            streamer = getattr(self, "streamer", None)
+            subscribed = set(getattr(streamer, "_subscribed_symbols", None) or [])
+            with_fut = sum(1 for sym in subscribed if f"{sym}:Futures" in self.active_triggers)
+            same_ref = getattr(streamer, "active_triggers_ref", None) is self.active_triggers
+            n_trig = sum(len(v) for v in list(self.active_triggers.values()))
+            return (f"TriggerIndex: keys={len(keys)} triggers={n_trig} keys_by_market={per_market} "
+                    f"streamer_subscribed={len(subscribed)} subscribed_with_futures_trigger={with_fut} "
+                    f"streamer_ref_is_current_index={same_ref}")
+        except Exception as _exc:
+            return f"TriggerIndex: unavailable ({type(_exc).__name__})"
+
     def _health_snapshot(self) -> str:
         """Diagnostic line: price_queue depth, router lag (now and max since last line), non-empty symbol queues."""
         lag = getattr(self, "_router_lag_s", None)
@@ -282,7 +302,12 @@ class AlertService:
         pulls = pulled - getattr(self, "_router_pulled_prev", 0)
         self._router_pulled_prev = pulled
         hot = self._sample_loop_thread() if (self.price_queue is not None and self.price_queue.qsize() > 1000) else ""
-        return (f"AlertHealth: pulls_last_interval={pulls} {hot}price_queue={self.price_queue.qsize() if self.price_queue else None}/{ROUTER_QUEUE_SIZE} "
+        idx = ""
+        _now = time.monotonic()
+        if _now - getattr(self, "_trigger_index_logged_at", -1e9) >= 3600:
+            self._trigger_index_logged_at = _now
+            idx = self._trigger_index_counts() + " | "
+        return (f"AlertHealth: {idx}pulls_last_interval={pulls} {hot}price_queue={self.price_queue.qsize() if self.price_queue else None}/{ROUTER_QUEUE_SIZE} "
                 f"router_lag_s={None if lag is None else round(lag, 1)} router_lag_max_s={round(lag_max, 1)} "
                 f"since_last_pull_s={None if getattr(self, '_last_pull_at', None) is None else round(time.monotonic() - self._last_pull_at, 1)} "
                 f"symbol_queues={dict(sq)} degraded={sorted(self._degraded_symbols)}")
