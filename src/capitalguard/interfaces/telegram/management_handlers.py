@@ -92,6 +92,7 @@ _LIST_HEADER_TITLES = {
 _SAFE_VALIDATION_MESSAGES = frozenset({
     'Cannot move to BE: live price unavailable, try again.',
     'Cannot move to BE: price is already beyond the breakeven level.',
+    'Cannot move to BE: this entry cannot be matched at the supported price precision. No change was made.',
     'BREAK_EVEN requires a positive profit threshold',
     'FIXED requires a positive profit stop price',
     'LONG stop_loss must be below entry',
