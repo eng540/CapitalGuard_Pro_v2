@@ -372,7 +372,7 @@ def closed_result_lines(closed_result: Mapping[str, Any] | None) -> list[str]:
     pct = closed_result.get("stated_result_pct")
     if pct not in (None, ""):
         out.append(f"النتيجة المعلنة في المصدر: <code>{_text(pct)}%</code> (للمقارنة مع نتيجة المحاكاة).")
-    out.append("⏱ تبدأ المحاكاة من وقت نشر البطاقة، لا من دخول الصفقة؛ وقت الإشارة الأصلي غير معروف، فقد تختلف النتيجة.")
+    out.append("⏱ إن حوكيت، تبدأ المحاكاة من وقت نشر الرسالة في المصدر، لا من دخول الصفقة؛ وقت الإشارة الأصلي غير معروف، فقد تختلف النتيجة.")
     return out
 
 
@@ -596,7 +596,7 @@ def build_batch_summary(
             if _value(item, "_needs_review"):
                 lines.append("   ⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
             if _value(item, "_closed_result"):
-                lines.append("   🔒 تبدو نتيجة صفقة مغلقة منشورة؛ إن حوكيت فمن وقت نشر البطاقة (وقت الإشارة الأصلي غير معروف)")
+                lines.append("   🔒 تبدو نتيجة صفقة مغلقة منشورة؛ إن حوكيت فمن وقت نشر الرسالة في المصدر (وقت الإشارة الأصلي غير معروف)")
             for _w in (_value(item, "_value_warnings", []) or [])[:2]:
                 lines.append(f"   ⚠️ {_text(_w)}")
             duplicate_of = _value(item, "_possible_duplicate_of")
