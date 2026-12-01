@@ -526,8 +526,8 @@ class AlertService:
                     try:  # diagnostic only: how long this tick waited in price_queue
                         self._router_lag_s = max(0.0, self._last_tick_at - float(payload["enq_mono"]))
                         self._router_lag_max_s = max(getattr(self, "_router_lag_max_s", 0.0), self._router_lag_s)
-                    except (TypeError, ValueError):
-                        pass
+                    except (TypeError, ValueError) as _exc:
+                        _log_swallowed(log, "alert_service:router_lag", _exc, level=logging.DEBUG)
 
                 # ── استخراج الرمز ──────────────────────────────────────
                 if isinstance(payload, dict):
