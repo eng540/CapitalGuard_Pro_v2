@@ -77,3 +77,19 @@ class ProtectionPolicy:
         except ProtectionPolicyError:
             return False
         return True
+
+
+TRAILING_PERCENT_MAX = Decimal("10")  # same default as the engine (boot config percentage_threshold)
+
+
+def describe_trailing(value: Decimal | None, side: str, percent_max: Decimal = TRAILING_PERCENT_MAX) -> str:
+    """Plain-language reading of a trailing value exactly as the engine interprets it: up to percent_max is a
+    percent of the best price reached, above it is an absolute price distance."""
+    if value is None or not value.is_finite() or value <= 0:
+        return "Trailing distance not set"
+    shown = format(value.normalize(), "f")
+    extreme = "highest" if str(side).upper() == "LONG" else "lowest"
+    where = "below" if str(side).upper() == "LONG" else "above"
+    if value <= percent_max:
+        return f"Trailing stop follows {shown}% {where} the {extreme} price reached"
+    return f"Trailing stop follows {shown} (price distance) {where} the {extreme} price reached"
