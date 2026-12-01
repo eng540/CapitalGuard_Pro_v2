@@ -391,6 +391,17 @@ class AlertService:
                 # B3b: a dead router means no tick ever reaches a worker.
                 # Make it fail-visible instead of leaving /ready green.
                 self._routing_task.add_done_callback(self._on_critical_task_done)
+                try:  # diagnostic only: logs where the loop waits when ticks stop; changes no behavior
+                    from capitalguard.application.services.alert_stall_watchdog import start_watchdog
+                    if not getattr(self, "_stall_watchdog", None):
+                        self._stall_watchdog = start_watchdog(
+                            self.last_tick_age_seconds, lambda: self._bg_loop, lambda: self._bg_thread,
+                            lambda: f" (price_queue={self.price_queue.qsize() if self.price_queue else None}, "
+                                    f"symbol_queues={ {k: q.qsize() for k, q in list(self._symbol_queues.items())} }, "
+                                    f"degraded={sorted(self._degraded_symbols)})",
+                        )
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:stall_watchdog", _exc, level=logging.WARNING)
 
                 # ── PriceStreamer start ────────────────────────────────────
                 try:
