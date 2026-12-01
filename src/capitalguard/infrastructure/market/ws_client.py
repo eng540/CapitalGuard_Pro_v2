@@ -44,7 +44,8 @@ class BinanceWSClient:
     _BACKFILL_PAGE_LIMIT = 1000          # request size; the loop follows actual rows returned
     _BACKFILL_MAX_PAGES = 50             # absurd-gap guard: stay degraded beyond this
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
-    _BACKFILL_MAX_FAILURES = 3           # then stay degraded until the next reconnect
+    _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
+    _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
     _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer, stay degraded; chain re-detects
     _WS_MAX_QUEUE = 10_000               # transport-level backpressure bound (synthetic sizing)
     _REQUEST_TIMEOUT = 8.0
@@ -395,6 +396,15 @@ class BinanceWSClient:
         if symbol in self._resync_buffers:
             self._start_resync(symbol)
 
+    def _retry_exhausted(self, symbol: str) -> None:
+        """Cooldown elapsed after the retry budget ran out: grant a fresh budget."""
+        self._retry_timers.pop(symbol, None)
+        if symbol not in self._degraded or symbol not in self._last_agg_id:
+            return  # recovered or unsubscribed meanwhile
+        self._backfill_failures.pop(symbol, None)
+        self._backfill_not_before.pop(symbol, None)
+        self._start_resync(symbol)
+
     def _launch_backfill(self, symbol: str) -> None:
         task = asyncio.ensure_future(self._backfill_symbol(symbol))
         self._backfill_running.add(symbol)
@@ -527,9 +537,17 @@ class BinanceWSClient:
             self._backfill_not_before[symbol] = time.monotonic() + self._BACKFILL_RETRY_SECONDS
             if failures >= self._BACKFILL_MAX_FAILURES:
                 log.error(
-                    "BinanceWSClient: backfill for %s failed %d times (%s); retries exhausted, symbol stays degraded until reconnect.",
-                    symbol, failures, type(e).__name__,
+                    "BinanceWSClient: backfill for %s failed %d times (%s); retries exhausted, symbol stays degraded, fresh attempt in %.0fs.",
+                    symbol, failures, type(e).__name__, self._BACKFILL_EXHAUSTED_COOLDOWN,
                 )
+                # A live connection never reconnects, so exhaustion must not be
+                # terminal: after a cooldown the budget resets and one bounded
+                # retry cycle starts. The symbol stays degraded (fail-closed)
+                # until a verified resync_done.
+                if symbol not in self._retry_timers:
+                    self._retry_timers[symbol] = asyncio.get_running_loop().call_later(
+                        self._BACKFILL_EXHAUSTED_COOLDOWN, self._retry_exhausted, symbol,
+                    )
             else:
                 retry_armed = True
                 log.warning(

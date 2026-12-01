@@ -546,3 +546,64 @@ async def test_observed_head_gate_blocks_false_resync_done_after_failed_cycle():
     assert any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
     assert "BTCUSDT" not in client._degraded
     assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 12, 13, 14, 15]
+
+
+async def test_no_horizon_replay_never_drops_triggers_and_warns_once_per_key(monkeypatch, caplog):
+    """Out-of-band replay (no horizon entry) evaluates every current trigger on
+    every replayed tick; only the log is rate-limited (once per key per resync)."""
+    import logging
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    svc.active_triggers = {"BTCUSDT:Futures": [_trig(1), _trig(2)]}
+    svc.streamer = SimpleNamespace(replay_snapshot={})
+    ticks = [{"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99,
+              "replay": True, "venue_ts": 100 + i, "agg_id": i} for i in range(5)]
+    with caplog.at_level(logging.WARNING):
+        await _run_router(svc, ticks)
+    assert len(svc.core_eval_calls) == 10         # 5 ticks x 2 triggers: nothing skipped
+    assert {c[0]["id"] for c in svc.core_eval_calls} == {1, 2}
+    warns = [r for r in caplog.records if "without a horizon entry" in r.getMessage()]
+    assert len(warns) == 1                        # noise bounded
+    # after resync_done the next out-of-band episode warns again
+    await _run_router(svc, [{"control": "resync_done", "symbol": "BTCUSDT"}])
+    with caplog.at_level(logging.WARNING):
+        await _run_router(svc, ticks[:1])
+    assert len([r for r in caplog.records if "without a horizon entry" in r.getMessage()]) == 2
+
+
+async def test_symbol_recovers_after_capped_backfill_without_reconnect():
+    """After the failure budget is exhausted the symbol stays degraded, then a
+    cooldown grants a fresh budget and a verified resync clears it. No reconnect."""
+    state = {"fail": True}
+
+    async def rest(symbol, from_id, limit):
+        if state["fail"]:
+            raise RuntimeError("boom")
+        # healthy venue REST returns everything from fromId up to the head
+        return [{"a": i, "p": "100", "T": 1000 + i} for i in range(from_id, 15)]
+
+    client = BinanceWSClient(rest_get=rest)
+    client._BACKFILL_RETRY_SECONDS = 0.01
+    client._BACKFILL_EXHAUSTED_COOLDOWN = 0.05
+    seen = _Collector()
+    client.handler = seen
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=13))
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if client._backfill_failures.get("BTCUSDT", 0) >= client._BACKFILL_MAX_FAILURES:
+            break
+    assert "BTCUSDT" in client._degraded          # exhausted: fail-closed, still degraded
+    assert not any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
+
+    state["fail"] = False                          # venue REST healthy again; WS never reconnects
+    await client._route_tick(_tick(agg_id=14))     # live tick keeps flowing into the buffer
+    for _ in range(300):
+        await asyncio.sleep(0.01)
+        if "BTCUSDT" not in client._degraded:
+            break
+    await _drain(client)
+    assert "BTCUSDT" not in client._degraded
+    assert any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
+    replayed = [p["agg_id"] for p in seen.payloads if p.get("replay")]
+    assert replayed == sorted(replayed) and replayed[:2] == [11, 12]

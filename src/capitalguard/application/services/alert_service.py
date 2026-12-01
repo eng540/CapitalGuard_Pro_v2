@@ -645,6 +645,9 @@ class AlertService:
         for k in [k for k in self._worker_degraded if k.split(":")[0] == symbol]:
             self._worker_degraded.discard(k)
         self._degraded_symbols.discard(symbol)
+        self.__dict__.get("_no_horizon_warned", set()).difference_update(
+            {k for k in self.__dict__.get("_no_horizon_warned", set()) if k.split(":")[0] == symbol}
+        )
 
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
@@ -665,6 +668,7 @@ class AlertService:
                     elif ctrl == "resync_done":
                         self._replay_snapshot_map().pop(key, None)
                         self._worker_degraded.discard(key)
+                        self.__dict__.get("_no_horizon_warned", set()).discard(key)
                         if not any(k.split(":")[0] == sym for k in self._replay_snapshot_map()):
                             self._degraded_symbols.discard(sym)
                     elif ctrl == "unsubscribed":
@@ -738,7 +742,12 @@ class AlertService:
                     else:
                         # No horizon information (out-of-band replay): never
                         # silently drop — evaluate the current index.
-                        log.warning("AlertService: replay tick for %s without a horizon entry; evaluating current index.", key)
+                        # Fail-open stays (nothing is dropped); the warning is once
+                        # per key per resync, not once per replayed tick.
+                        _warned = self.__dict__.setdefault("_no_horizon_warned", set())
+                        if key not in _warned:
+                            _warned.add(key)
+                            log.warning("AlertService: replay tick for %s without a horizon entry; evaluating current index (further ticks this resync not logged).", key)
                         triggers_for_key = current
                     venue_ts = payload.get("venue_ts")
                     if venue_ts is not None:
