@@ -122,3 +122,38 @@ def test_mixed_new_and_duplicate_batch_never_claims_every_message_already_exists
         text = build_batch_summary({"total_records": 5, "complete_records": 3, "duplicate_records": 2, "replay_status": status}).text
         assert "كل الرسائل مسجلة" not in text
         assert "سبق تسجيلها من المصدر نفسه: 2" in text
+
+
+_ZERO_NOTE = "لم يُرسل أي عنصر إلى المحاكاة"
+
+
+def _zero_summary(**over):
+    base = {"total_records": 5, "processed_records": 5, "complete_records": 5, "replay_status": "PARTIAL",
+            "replay_completed_records": 0, "replay_failed_records": 0, "replay_pending_records": 0}
+    base.update(over)
+    return base
+
+
+def test_zero_eligible_note_shown_for_explicit_partial():
+    text = build_batch_summary(_zero_summary()).text
+    assert _ZERO_NOTE in text
+    assert "اكتمل الاستخراج" in text
+
+
+def test_zero_eligible_note_hidden_for_missing_or_other_status():
+    for status in ("", None, "PENDING", "NOT_STARTED", "BLOCKED", "REVIEW_REQUIRED", "COMPLETED", "ALREADY_REGISTERED"):
+        assert _ZERO_NOTE not in build_batch_summary(_zero_summary(replay_status=status)).text
+
+
+def test_zero_eligible_note_hidden_with_duplicates_or_review():
+    assert _ZERO_NOTE not in build_batch_summary(_zero_summary(duplicate_records=2)).text
+    assert _ZERO_NOTE not in build_batch_summary(_zero_summary(review_required_records=1)).text
+
+
+def test_zero_eligible_note_never_says_extraction_complete_on_partial_card():
+    assert "اكتمل الاستخراج" not in build_batch_summary(_zero_summary(processed_records=3)).text
+
+
+def test_zero_eligible_note_absent_when_something_replayed():
+    text = build_batch_summary(_zero_summary(replay_status="COMPLETED", replay_completed_records=5)).text
+    assert _ZERO_NOTE not in text

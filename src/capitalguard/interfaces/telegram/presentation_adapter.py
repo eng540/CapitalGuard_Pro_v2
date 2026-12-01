@@ -138,6 +138,9 @@ _REPLAY_EVENT_AR = {
 }
 
 
+_LOOKED_NOTHING_SENT_STATUSES = frozenset({"PARTIAL", "SKIPPED", "NO_ELIGIBLE"})
+
+
 def _replay_status_ar(value: Any) -> str:
     key = str(value or "").upper()
     return _text(_REPLAY_STATUS_AR.get(key, value))
@@ -545,6 +548,17 @@ def build_batch_summary(
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل.")
         elif replay_pending:
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل بعد.")
+        elif (
+            replay_status in _LOOKED_NOTHING_SENT_STATUSES
+            and replay_completed == 0
+            and replay_failed == 0
+            and replay_pending == 0
+            and not duplicate
+            and not _value(summary, "review_required_records", 0)
+        ):
+            lines.append("لم يُرسل أي عنصر إلى المحاكاة: لا توجد عناصر مؤهلة الآن (قد تكون مسجّلة سابقًا أو تحتاج استكمالًا).")
+            if int(_value(summary, "processed_records", 0) or 0) >= int(total or 0):
+                lines.append("اكتمل الاستخراج.")
     if extracted_items:
         lines.extend(["", "<b>عينات مما استُخرج:</b>"])
         for index, item in enumerate(extracted_items[:3], start=1):
