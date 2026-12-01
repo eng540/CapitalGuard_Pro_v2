@@ -203,3 +203,26 @@ def test_staging_marks_image_provider_failure_with_the_real_function(monkeypatch
     asyncio.run(h._materialize_historical_content(session, SimpleNamespace(id=5), receipt, err))
     assert receipt.metadata_json["ai_read_failure"] == {"class": "provider_unavailable"}
     assert receipt.metadata_json["media"] == {"file_id": "F"}  # nothing else was lost
+
+
+def test_image_success_runs_materialization_in_a_worker_thread_with_its_own_loop(db, monkeypatch):
+    import threading
+    import capitalguard.interfaces.telegram.historical_forwarding_handler as h
+
+    meta = {"intake_mode": "DIRECT_AUTO", "ai_read_failure": {"class": "provider_unavailable"}, "media": {"file_id": "F"},
+            "semantic_projection": {"status": "SUCCESS", "canonical": CANON}}
+    _add(db, meta=meta)
+    seen = {}
+
+    async def ok(self, user_id, file_id):
+        return {"status": "success", "data": {}}
+
+    async def fake_materialize(session, user, receipt, image_result=None):
+        seen["thread"] = threading.current_thread() is not threading.main_thread()
+        seen["loop"] = asyncio.get_running_loop()
+
+    monkeypatch.setattr("capitalguard.application.services.image_parsing_service.ImageParsingService.parse_image_from_file_id", ok)
+    monkeypatch.setattr(h, "_materialize_historical_content", fake_materialize)
+    bot = Bot()
+    assert asyncio.run(rr.attempt(1, bot)) == "LANDED"
+    assert seen["thread"] is True and "ai_read_failure" not in db.get(R, 1).metadata_json
