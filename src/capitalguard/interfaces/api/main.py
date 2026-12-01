@@ -7,6 +7,7 @@ from collections import OrderedDict
 import logging
 import asyncio
 import os
+from capitalguard.infrastructure.market.market_venue import spot_feed_enabled
 import re
 import html
 import json
@@ -478,33 +479,49 @@ _BOOT_MONO = time.monotonic()
 FEED_BLIND_GRACE_SECONDS = 180.0
 FEED_BLIND_CONFIRM_SECONDS = 60.0
 _BLIND_FIRST_SEEN: list = [None]
+_BLIND_FIRST_SEEN_SPOT: list = [None]
 
 
-def _alert_feed_blind(alert_service, symbol_ages: dict) -> bool:
+def _alert_feed_blind(alert_service, symbol_ages: dict, market: Optional[str] = None, state: Optional[list] = None) -> bool:
     """True when the index holds active triggers but no symbol has produced a tick, after the startup grace
     (counted from the alert service start when known) AND the condition has held for FEED_BLIND_CONFIRM_SECONDS across
     calls. A feed that silently watches nothing must turn /ready red (it did once: 0 symbols for 13 minutes).
     Known limit: triggers only on very thin symbols with no trade for that long can read blind; a quiet market is
     debounced, not excluded. Service-wide only; never per symbol."""
+    _st = _BLIND_FIRST_SEEN if state is None else state
     now = time.monotonic()
     if alert_service is None or symbol_ages:
-        _BLIND_FIRST_SEEN[0] = None
+        _st[0] = None
         return False
     started = getattr(alert_service, "_started_mono", None)
     base = started if isinstance(started, (int, float)) else _BOOT_MONO
     if now - base < FEED_BLIND_GRACE_SECONDS:
-        _BLIND_FIRST_SEEN[0] = None
+        _st[0] = None
         return False
     try:
-        if int(alert_service.active_trigger_count()) <= 0:
-            _BLIND_FIRST_SEEN[0] = None
+        if int(alert_service.active_trigger_count() if market is None else alert_service.active_trigger_count(market)) <= 0:
+            _st[0] = None
             return False
     except Exception as _exc:
         _log_swallowed(log, "main:feed_blind_check", _exc, level=logging.WARNING)
         return False
-    if _BLIND_FIRST_SEEN[0] is None:
-        _BLIND_FIRST_SEEN[0] = now
-    return now - _BLIND_FIRST_SEEN[0] >= FEED_BLIND_CONFIRM_SECONDS
+    if _st[0] is None:
+        _st[0] = now
+    return now - _st[0] >= FEED_BLIND_CONFIRM_SECONDS
+
+
+SPOT_SILENT_SECONDS = 600.0
+
+
+def _spot_silent_count(alert_service, spot_ages: dict) -> int:
+    """Informational count: Spot index keys with triggers whose last tick is missing or older than SPOT_SILENT_SECONDS
+    (a symbol that does not trade on Spot, e.g. a futures-only 1000-prefixed name, looks like this). Counts only."""
+    try:
+        keys = [k for k in list(alert_service.active_triggers.keys()) if k.endswith(":Spot") and alert_service.active_triggers.get(k)]
+    except Exception as _exc:
+        _log_swallowed(log, "main:spot_silent", _exc, level=logging.WARNING)
+        return 0
+    return sum(1 for k in keys if spot_ages.get(k) is None or spot_ages[k] > SPOT_SILENT_SECONDS)
 
 
 @app.get("/ready", status_code=200, tags=["System"])
@@ -524,7 +541,25 @@ def readiness_check():
     tick_age = alert_service.last_tick_age_seconds() if alert_service else None
     degraded_symbols = alert_service.degraded_symbols() if alert_service else []
     symbol_ages = alert_service.symbol_tick_ages() if alert_service else {}
-    feed_blind = _alert_feed_blind(alert_service, symbol_ages)
+    spot_checks, spot_red = {}, False
+    if spot_feed_enabled():
+        # Per-market view, only when the Spot feed is on (flag off keeps the exact contract above).
+        # A Futures tick must never make a dead Spot feed look healthy: ages, degraded and blind are split per market.
+        futures_ages = {k: v for k, v in symbol_ages.items() if k.endswith(":Futures")}
+        spot_ages = {k: v for k, v in symbol_ages.items() if k.endswith(":Spot")}
+        spot_degraded = [d for d in degraded_symbols if d.endswith(":Spot")]
+        degraded_symbols = [d for d in degraded_symbols if not d.endswith(":Spot")]
+        symbol_ages = futures_ages
+        spot_blind = _alert_feed_blind(alert_service, spot_ages, market="Spot", state=_BLIND_FIRST_SEEN_SPOT)
+        silent = _spot_silent_count(alert_service, spot_ages)
+        spot_checks = {
+            "alert_spot_symbols_watched": len(spot_ages),
+            "alert_spot_degraded_symbols": len(spot_degraded),   # informational: one lost Spot symbol never turns /ready red
+            "alert_spot_silent_symbols": silent,                  # informational: Spot triggers with no recent tick
+            "alert_spot_feed_blind": spot_blind,                  # service-wide per market, debounced
+        }
+        spot_red = spot_blind
+    feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_feed_enabled() else None))
     checks = {
         "startup_complete": bool(app.state.ready),
         "telegram": bool(app.state.ptb_app),
@@ -537,15 +572,16 @@ def readiness_check():
         # positions and stay on the authenticated diagnostics route.
         # Any-symbol tick age alone never proves a subscribed symbol is live,
         # and any degraded symbol must go red.
-        "alert_stream": "binance-um-futures-aggtrade",
+        "alert_stream": ("binance-um-futures-aggtrade+binance-spot-aggtrade" if spot_feed_enabled() else "binance-um-futures-aggtrade"),
         "alert_symbols_watched": len(symbol_ages),
         "alert_degraded_symbols": len(degraded_symbols),
         "alert_feed_blind": feed_blind,
+        **spot_checks,
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
         "historical_stuck_receipts": _stuck_receipt_count(),
         "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
     }
-    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind:
+    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind or spot_red:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}
 

@@ -611,6 +611,13 @@ class BinanceWSClient:
         if self.handler:
             await self.handler(payload)
 
+    # Venue hooks. Futures keeps today's behaviour (no gate, payloads unchanged).
+    async def _rest_gate(self) -> None:
+        return None
+
+    def _note_rest_response(self, response: Any) -> None:
+        return None
+
     # ─────────────────────────────────────────────────────────────
     # REST backfill transport (fapi aggTrades; public market data)
     # ─────────────────────────────────────────────────────────────
@@ -618,14 +625,66 @@ class BinanceWSClient:
     async def _http_get_agg_trades(self, symbol: str, from_id: int, limit: int) -> List[dict]:
         import httpx  # local import: keeps the module importable without httpx in minimal envs
 
+        await self._rest_gate()
         url = (
             f"{self.AGGTRADES_REST}?symbol={symbol}"
             f"&fromId={from_id}&limit={limit}"
         )
         async with httpx.AsyncClient(timeout=self._REQUEST_TIMEOUT) as client:
             response = await client.get(url)
+            self._note_rest_response(response)
             response.raise_for_status()
             rows = response.json()
         if not isinstance(rows, list):
             raise RuntimeError("unexpected aggTrades response shape")
         return rows
+
+
+class BinanceSpotWSClient(BinanceWSClient):
+    """Binance Spot aggTrade stream. Same integrity machinery as the Futures client, separate state
+    (agg ids are a separate sequence per market). Every payload it emits carries market="Spot".
+
+    REST budget (Binance Spot docs: GET /api/v3/aggTrades weight 4; 429 = back off, 418 = IP ban,
+    Retry-After gives the seconds): Spot shares one per-IP budget with price lookups on execution paths,
+    so backfill is paced hard and a 429/418 stops ALL Spot backfill until Retry-After has passed.
+    """
+
+    MARKET = "Spot"
+    BASE = "wss://stream.binance.com:9443/stream"
+    AGGTRADES_REST = "https://api.binance.com/api/v3/aggTrades"
+    _BACKFILL_PAGE_LIMIT = 1000
+    _BACKFILL_COLLAPSE_AFTER_PAGES = 3
+    _BACKFILL_MAX_PAGES = 20
+    _BACKFILL_MAX_PAGES_COLLAPSED = 300
+    _BACKFILL_COLLAPSED_PAGE_PACE = 3.0   # <= 20 calls/min = 80 weight/min, ~1.3% of the 6000/min budget
+    _MIN_CALL_SPACING = 1.5               # seconds between ANY two Spot backfill calls (<= 40 weight/min sustained)
+    _DEFAULT_BAN_SECONDS = 120.0
+
+    def __init__(self, rest_get: Optional[Callable] = None):
+        super().__init__(rest_get=rest_get)
+        self._rest_not_before: float = 0.0
+        self._last_rest_call: float = 0.0
+
+    async def _emit(self, payload: dict) -> None:
+        out = dict(payload)
+        out["market"] = self.MARKET
+        await super()._emit(out)
+
+    async def _rest_gate(self) -> None:
+        now = time.monotonic()
+        if now < self._rest_not_before:
+            raise RuntimeError("spot REST paused until Retry-After has passed")
+        wait = self._MIN_CALL_SPACING - (now - self._last_rest_call)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._last_rest_call = time.monotonic()
+
+    def _note_rest_response(self, response: Any) -> None:
+        status = getattr(response, "status_code", 200)
+        if status in (418, 429):
+            try:
+                wait = float(response.headers.get("Retry-After", self._DEFAULT_BAN_SECONDS))
+            except (TypeError, ValueError):
+                wait = self._DEFAULT_BAN_SECONDS
+            self._rest_not_before = time.monotonic() + max(wait, 1.0)
+            log.critical("BinanceSpotWSClient: HTTP %s from Spot REST; all Spot backfill paused for %.0fs.", status, wait)

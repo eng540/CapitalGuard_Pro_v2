@@ -312,8 +312,22 @@ class AlertService:
                 f"since_last_pull_s={None if getattr(self, '_last_pull_at', None) is None else round(time.monotonic() - self._last_pull_at, 1)} "
                 f"symbol_queues={dict(sq)} degraded={sorted(self._degraded_symbols)}")
 
-    def active_trigger_count(self) -> int:
+    @staticmethod
+    def _scope_of_key(key: str) -> str:
+        """Stream-state scope of a 'SYMBOL:Market' key. Futures keeps the plain symbol (unchanged behaviour);
+        any other market is scoped to the full key, so a Futures tick, gap or control never touches a Spot
+        symbol of the same name (and the reverse)."""
+        sym, _, market = str(key).partition(":")
+        return sym if market in ("", "Futures") else f"{sym}:{market}"
+
+    @staticmethod
+    def _scope(symbol: str, market: Any) -> str:
+        return symbol if market in (None, "", "Futures") else f"{symbol}:{market}"
+
+    def active_trigger_count(self, market: Optional[str] = None) -> int:
         """Number of triggers in the in-memory index (lock-free snapshot, for /ready)."""
+        if market is not None:
+            return sum(len(v) for k, v in list(self.active_triggers.items()) if (k.partition(":")[2] or "Futures") == market)
         return sum(len(v) for v in list(self.active_triggers.values()))
 
     def last_tick_age_seconds(self) -> Optional[float]:
@@ -555,7 +569,7 @@ class AlertService:
                 # all are handled inline (nothing queued exists to race with).
                 if isinstance(payload, dict) and payload.get("control"):
                     ctrl = str(payload.get("control"))
-                    sym = str(payload.get("symbol") or "").upper()
+                    sym = self._scope(str(payload.get("symbol") or "").upper(), payload.get("market"))
                     if ctrl == "resync_start" and sym:
                         # Compute the per-id replay horizon NOW (FIFO point):
                         # ids loaded into the index at or before the gap start.
@@ -570,10 +584,10 @@ class AlertService:
                             "AlertService: %s stream degraded — evaluation of live ticks suspended until resync.",
                             sym,
                         )
-                        for k in [k for k in list(self._symbol_queues) if k.split(":")[0] == sym]:
+                        for k in [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]:
                             await self._dispatch_to_symbol(k, payload)
                     elif ctrl in ("resync_done", "unsubscribed") and sym:
-                        keys = [k for k in list(self._symbol_queues) if k.split(":")[0] == sym]
+                        keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             for k in keys:
                                 await self._dispatch_to_symbol(k, payload)
@@ -680,7 +694,7 @@ class AlertService:
                 self._symbol_queues[key] = q
                 # A worker created mid-resync inherits the symbol's degraded
                 # state until the ordered resync_done reaches it.
-                if key.split(":")[0] in self._degraded_symbols:
+                if self._scope_of_key(key) in self._degraded_symbols:
                     self._worker_degraded.add(key)
                 task = asyncio.ensure_future(self._symbol_worker(key, q))
                 self._symbol_workers[key] = task
@@ -704,13 +718,16 @@ class AlertService:
             # evaluation gap — degrade the symbol (loud, /ready goes red) and
             # ask the stream to resync from the dropped tick's id so the gap
             # is backfilled and replayed instead of silently continuing.
-            symbol = key.split(":")[0]
+            symbol = self._scope_of_key(key)
             self._degraded_symbols.add(symbol)
             try:
                 agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
-                client = getattr(getattr(self, "streamer", None), "client", None)
+                _plain, _mkt = (key.split(":", 1) + [None])[:2]
+                _streamer = getattr(self, "streamer", None)
+                _pick = getattr(_streamer, "client_for_market", None)
+                client = _pick(_mkt) if callable(_pick) and _mkt not in (None, "Futures") else getattr(_streamer, "client", None)
                 if client is not None and agg_id is not None:
-                    client.request_resync(symbol, int(agg_id))
+                    client.request_resync(_plain, int(agg_id))
             except Exception as _exc:
                 _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
             log.critical(
@@ -743,7 +760,7 @@ class AlertService:
         unknown is included (fail-open beats a silently skipped evaluation)."""
         horizons: Dict[str, set] = {}
         for k, trigs in self.active_triggers.items():
-            if k.split(":")[0] != symbol:
+            if self._scope_of_key(k) != symbol:
                 continue
             ids = set()
             for t in trigs:
@@ -756,13 +773,13 @@ class AlertService:
 
     def _clear_symbol_resync_state(self, symbol: str) -> None:
         snap = self._replay_snapshot_map()
-        for k in [k for k in snap if k.split(":")[0] == symbol]:
+        for k in [k for k in snap if self._scope_of_key(k) == symbol]:
             snap.pop(k, None)
-        for k in [k for k in self._worker_degraded if k.split(":")[0] == symbol]:
+        for k in [k for k in self._worker_degraded if self._scope_of_key(k) == symbol]:
             self._worker_degraded.discard(k)
         self._degraded_symbols.discard(symbol)
         self.__dict__.get("_no_horizon_warned", set()).difference_update(
-            {k for k in self.__dict__.get("_no_horizon_warned", set()) if k.split(":")[0] == symbol}
+            {k for k in self.__dict__.get("_no_horizon_warned", set()) if self._scope_of_key(k) == symbol}
         )
 
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
@@ -778,7 +795,7 @@ class AlertService:
                 # ── Ordered stream controls (in FIFO with this key's ticks) ──
                 if isinstance(payload, dict) and payload.get("control"):
                     ctrl = str(payload.get("control"))
-                    sym = key.split(":")[0]
+                    sym = self._scope_of_key(key)
                     if ctrl == "resync_start":
                         self._worker_degraded.add(key)
                     elif ctrl == "resync_done":
@@ -790,7 +807,7 @@ class AlertService:
                                 "AlertService: %s resync complete with %d unverified replay window(s) so far; review stop edits made during the outage.",
                                 key, self.unverified_windows(),
                             )
-                        if not any(k.split(":")[0] == sym for k in self._replay_snapshot_map()):
+                        if not any(self._scope_of_key(k) == sym for k in self._replay_snapshot_map()):
                             self._degraded_symbols.discard(sym)
                     elif ctrl == "unsubscribed":
                         self._clear_symbol_resync_state(sym)
@@ -926,7 +943,7 @@ class AlertService:
                     vts = payload.get("venue_ts") if isinstance(payload, dict) else None
                     wm = getattr(self, "_symbol_last_venue_ts", None)
                     if isinstance(vts, (int, float)) and wm is not None:
-                        sym = key.split(":")[0]
+                        sym = self._scope_of_key(key)
                         if vts > wm.get(sym, 0):
                             wm[sym] = int(vts)
 
@@ -1328,7 +1345,7 @@ class AlertService:
                             # tick against the stop in force at its venue_ts; the
                             # wall clock is used only when no tick was ever observed
                             # for the symbol (host clock skew must not move the boundary).
-                            stamp = self._symbol_last_venue_ts.get(k.split(":")[0])
+                            stamp = self._symbol_last_venue_ts.get(self._scope_of_key(k))
                             if stamp is None:
                                 stamp = int(time.time() * 1000)
                             pts = self._stop_edits.setdefault((item_type, item_id), [])

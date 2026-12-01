@@ -44,7 +44,8 @@ import logging
 import os
 from typing import Set, Dict, Optional
 
-from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+from capitalguard.infrastructure.market.ws_client import BinanceWSClient, BinanceSpotWSClient
+from capitalguard.infrastructure.market.market_venue import spot_feed_enabled, venue_for_market, venue_of_key, FUTURES, SPOT
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.repository import RecommendationRepository
 from capitalguard.infrastructure.db.models import (
@@ -78,6 +79,10 @@ class PriceStreamer:
         self.price_queue = price_queue
         self.repo = repo
         self.client = BinanceWSClient()
+        # Spot venue: only exists when ALERT_SPOT_FEED_ENABLED is on. Off = exactly the Futures-only behaviour.
+        self.spot_enabled: bool = spot_feed_enabled()
+        self.spot_client: Optional[BinanceSpotWSClient] = BinanceSpotWSClient() if self.spot_enabled else None
+        self._subscribed_spot: Set[str] = set()
 
         # مجموعة الرموز المُشترَك بها حالياً
         self._subscribed_symbols: Set[str] = set()
@@ -99,6 +104,12 @@ class PriceStreamer:
 
         # ✅ FIX BUG-W2: نحفظ مرجع الـ loop لاستخدامه في stop()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def client_for_market(self, market: Optional[str]):
+        """The stream client of a venue (Futures client unless the market is Spot and the Spot feed is on)."""
+        if self.spot_client is not None and venue_for_market(market) == SPOT:
+            return self.spot_client
+        return self.client
 
     def set_active_triggers_ref(self, triggers_dict: Dict) -> None:
         """
@@ -125,9 +136,13 @@ class PriceStreamer:
 
         if loop:
             loop.create_task(self.client.start(self._handle_price))
+            if self.spot_client is not None:
+                loop.create_task(self.spot_client.start(self._handle_price))
             loop.create_task(self._startup_sequence())
         else:
             asyncio.create_task(self.client.start(self._handle_price))
+            if self.spot_client is not None:
+                asyncio.create_task(self.spot_client.start(self._handle_price))
             asyncio.create_task(self._startup_sequence())
 
         log.info("PriceStreamer v8 (Pub/Sub mode) started.")
@@ -150,6 +165,12 @@ class PriceStreamer:
                         self.client.stop(), loop=self._loop,
                     )
                 )
+                if self.spot_client is not None:
+                    self._loop.call_soon_threadsafe(
+                        lambda: asyncio.ensure_future(
+                            self.spot_client.stop(), loop=self._loop,
+                        )
+                    )
             except Exception as e:
                 log.warning("PriceStreamer.stop (%s)", type(e).__name__)
         else:
@@ -210,12 +231,25 @@ class PriceStreamer:
                     ])
                 ).all()
 
+                spot_symbols: Set[str] = set()
                 for r in recs:
                     if r.asset:
+                        if self.spot_enabled:
+                            venue = venue_for_market(getattr(r, "market", None))
+                            if venue == SPOT:
+                                spot_symbols.add(r.asset.upper())
+                                continue
+                            if venue is None:
+                                continue  # unknown market: never subscribed to the wrong venue
                         symbols.add(r.asset.upper())
                 for t in trades:
                     if t.asset:
                         symbols.add(t.asset.upper())
+
+            if spot_symbols and self.spot_client is not None:
+                await self.spot_client.update_subscriptions(list(spot_symbols))
+                self._subscribed_spot = spot_symbols
+                log.info("PriceStreamer: initial load: Spot venue subscribed to %d symbols.", len(spot_symbols))
 
             if symbols:
                 await self.client.update_subscriptions(list(symbols))
@@ -287,6 +321,10 @@ class PriceStreamer:
                         if not symbol:
                             continue
 
+                        if self.spot_client is not None and venue_for_market(data.get("market")) == SPOT:
+                            await self._spot_event(action, symbol)
+                            continue
+
                         if action == "ADD" and symbol not in self._subscribed_symbols:
                             await self.client.update_subscriptions(
                                 list(self._subscribed_symbols | {symbol})
@@ -309,6 +347,18 @@ class PriceStreamer:
                 )
                 await asyncio.sleep(30)
 
+    async def _spot_event(self, action: str, symbol: str) -> None:
+        """Spot venue add/remove. Refcounted per (symbol, market): a Spot symbol is dropped only when no Spot
+        trigger for it remains, whatever Futures triggers exist for the same name."""
+        if action == "ADD" and symbol not in self._subscribed_spot:
+            await self.spot_client.update_subscriptions(list(self._subscribed_spot | {symbol}))
+            self._subscribed_spot.add(symbol)
+            log.info("PriceStreamer: [Pub/Sub] Spot venue subscribed to a new symbol.")
+        elif action == "REMOVE" and self.active_triggers_ref is not None:
+            if f"{symbol}:{SPOT}" not in self.active_triggers_ref and symbol in self._subscribed_spot:
+                await self.spot_client.update_subscriptions(list(self._subscribed_spot - {symbol}))
+                self._subscribed_spot.discard(symbol)
+
     async def _maybe_unsubscribe(self, symbol: str) -> None:
         """
         يُلغي الاشتراك من رمز فقط إذا لم يعد له triggers نشطة.
@@ -318,7 +368,7 @@ class PriceStreamer:
             return
         # فحص: هل لا يزال الرمز في active_triggers؟
         still_needed = any(
-            key.startswith(f"{symbol}:")
+            key.startswith(f"{symbol}:") and (not self.spot_enabled or venue_of_key(key) != SPOT)
             for key in self.active_triggers_ref.keys()
         )
         if not still_needed and symbol in self._subscribed_symbols:
@@ -348,10 +398,20 @@ class PriceStreamer:
 
                 # الرموز النشطة حالياً في الذاكرة
                 needed: Set[str] = set()
-                for key in self.active_triggers_ref.keys():
+                needed_spot: Set[str] = set()
+                for key in list(self.active_triggers_ref.keys()):
                     symbol = key.split(":")[0]
                     if symbol:
-                        needed.add(symbol)
+                        if self.spot_client is not None and venue_of_key(key) == SPOT:
+                            needed_spot.add(symbol)
+                        else:
+                            needed.add(symbol)
+
+                if self.spot_client is not None and needed_spot != self._subscribed_spot:
+                    log.info("PriceStreamer: [Safety Sweep] syncing Spot subscriptions (%d needed, %d subscribed).",
+                             len(needed_spot), len(self._subscribed_spot))
+                    await self.spot_client.update_subscriptions(list(needed_spot))
+                    self._subscribed_spot = needed_spot
 
                 if needed != self._subscribed_symbols:
                     log.info(
@@ -387,7 +447,7 @@ class PriceStreamer:
         price = payload["price"]
         await self.price_queue.put({
             "symbol":   symbol,
-            "market":   "Futures",
+            "market":   payload.get("market") or "Futures",
             "low":      payload.get("low", price),     # replay WINDOW: extremes; live tick: the point
             "high":     payload.get("high", price),
             "close":    payload.get("close", price),
