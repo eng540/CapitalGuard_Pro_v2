@@ -71,3 +71,21 @@ def test_grid_entries_never_hit_the_refusal():
     for e in ["0.00000001", "0.00000002", "0.12345678", "99999999.99999999"]:
         for side in ("LONG", "SHORT"):
             _breakeven_stop(side, D(e))
+
+
+def test_off_grid_entry_failure_path_is_fixed_message_and_mutates_nothing():
+    import asyncio
+    from tests.test_breakeven_price_guard import _PS, _rec, _rec_life
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.interfaces.telegram.management_handlers import _user_error_text
+    rec = _rec()
+    rec.entry = D("0.000000015")
+    life, sess, order = _rec_life(_PS(1.0), rec)
+    with pytest.raises(ValueError) as e:
+        asyncio.run(life.move_sl_to_breakeven_async(1, sess))
+    assert str(e.value) == LifecycleService._BE_OFFGRID
+    assert rec.stop_loss == D("95") and rec.entry == D("0.000000015")
+    sess.add.assert_not_called()
+    sess.commit.assert_not_called()
+    assert _user_error_text(e.value) == "❌ Error: " + LifecycleService._BE_OFFGRID
+    assert "No change was made" in _user_error_text(e.value)

@@ -793,6 +793,7 @@ class LifecycleService:
     _BE_PRICE_TIMEOUT_SECONDS = 6.0
     _BE_UNAVAILABLE = "Cannot move to BE: live price unavailable, try again."
     _BE_BEYOND = "Cannot move to BE: price is already beyond the breakeven level."
+    _BE_OFFGRID = "Cannot move to BE: this entry cannot be matched at the supported price precision. No change was made."
 
     async def _fetch_breakeven_price(self, asset: Any, market: Any = "Futures") -> Optional[Decimal]:
         """Binance-only live price for the BE guard, fetched BEFORE any row lock and time-bounded.
@@ -875,7 +876,10 @@ class LifecycleService:
             raise ValueError("Only ACTIVE trades.")
             
         entry = _to_decimal(rec.entry)
-        new_sl = _breakeven_stop(rec.side, entry)
+        try:
+            new_sl = _breakeven_stop(rec.side, entry)
+        except ValueError:
+            raise ValueError(self._BE_OFFGRID)
         
         try:
             targets_list = [
