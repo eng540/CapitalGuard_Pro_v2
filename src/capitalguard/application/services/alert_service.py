@@ -113,6 +113,8 @@ ROUTER_QUEUE_SIZE = 5_000
 # حجم كل symbol queue (الطبقة 2)
 # كل رمز يحصل على تيك واحد في الثانية → 10 تيكات كافية
 SYMBOL_QUEUE_SIZE = 1000
+PRICE_CACHE_FLUSH_INTERVAL_S = 0.25  # latest-price WebApp cache writer period
+PRICE_CACHE_WRITE_TIMEOUT_S = 0.5
 
 
 def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
@@ -186,6 +188,8 @@ class AlertService:
         # ── Tasks ─────────────────────────────────────────────────────────
         self._routing_task: Optional[asyncio.Task] = None    # Router (Tier 1)
         self._index_sync_task: Optional[asyncio.Task] = None
+        self._price_cache_pending: Dict[str, float] = {}
+        self._price_cache_task: Optional[asyncio.Task] = None
         self._bg_thread: Optional[threading.Thread] = None
         self._bg_loop: Optional[asyncio.AbstractEventLoop] = None
         self.streamer: Optional[PriceStreamer] = None
@@ -399,6 +403,7 @@ class AlertService:
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
                 self._routing_task   = loop.create_task(self._route_ticks())
                 self._index_sync_task = loop.create_task(self._run_index_sync())
+                self._price_cache_task = loop.create_task(self._price_cache_flush_loop())
                 # B3b: a dead router means no tick ever reaches a worker.
                 # Make it fail-visible instead of leaving /ready green.
                 self._routing_task.add_done_callback(self._on_critical_task_done)
@@ -556,11 +561,9 @@ class AlertService:
                         else (payload[4] if len(payload) > 4 else payload[3])
                     )
                     if close_raw:
-                        await core_cache.set(
-                            f"price:{str(market).upper()}:{symbol_upper}",
-                            float(close_raw),
-                            ttl=10,
-                        )
+                        # Redis is OFF the live path: the router only records the latest price (a dict write).
+                        # _price_cache_flush_loop writes it, with a timeout, so a slow or hung Redis cannot stall ticks.
+                        self._price_cache_pending[f"price:{str(market).upper()}:{symbol_upper}"] = float(close_raw)
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:266", _exc, level=logging.WARNING)
 
@@ -584,6 +587,26 @@ class AlertService:
                 break
             except Exception as _e:
                 log.error("AlertService: Router unexpected error. (%s)", type(_e).__name__)
+
+    async def _price_cache_flush_loop(self) -> None:
+        """Writes the latest price per symbol to the WebApp cache every PRICE_CACHE_FLUSH_INTERVAL_S.
+        Each write is bounded by a timeout; a failure is logged and the next cycle retries with a newer price."""
+        from capitalguard.infrastructure.core_engine import core_cache
+        while True:
+            try:
+                await asyncio.sleep(PRICE_CACHE_FLUSH_INTERVAL_S)
+                if not self._price_cache_pending:
+                    continue
+                batch, self._price_cache_pending = self._price_cache_pending, {}
+                for key, value in batch.items():
+                    try:
+                        await asyncio.wait_for(core_cache.set(key, value, ttl=10), PRICE_CACHE_WRITE_TIMEOUT_S)
+                    except asyncio.TimeoutError:
+                        log.warning("AlertService: price cache write timed out; skipped until the next cycle.")
+                    except Exception as _exc:
+                        _log_swallowed(log, "alert_service:price_cache_flush", _exc, level=logging.WARNING)
+            except asyncio.CancelledError:
+                break
 
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
         """
@@ -1610,6 +1633,8 @@ class AlertService:
                 # إلغاء Router
                 if self._routing_task:
                     self._bg_loop.call_soon_threadsafe(self._routing_task.cancel)
+                if self._price_cache_task:
+                    self._bg_loop.call_soon_threadsafe(self._price_cache_task.cancel)
                 if self._index_sync_task:
                     self._bg_loop.call_soon_threadsafe(self._index_sync_task.cancel)
                 # إلغاء كل symbol workers

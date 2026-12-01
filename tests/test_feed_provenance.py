@@ -377,6 +377,20 @@ async def test_router_writes_single_venue_cache_key_with_short_ttl(monkeypatch):
     monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
     svc = _svc()
     await _run_router(svc, [{"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1}])
+    # The router only records the latest price; the flush loop owns the Redis write (same key, value and ttl as before).
+    assert svc._price_cache_pending == {"price:FUTURES:BTCUSDT": 1.0}
+    import capitalguard.application.services.alert_service as mod
+    mod.PRICE_CACHE_FLUSH_INTERVAL_S, _old = 0.01, mod.PRICE_CACHE_FLUSH_INTERVAL_S
+    try:
+        flusher = asyncio.ensure_future(svc._price_cache_flush_loop())
+        await asyncio.sleep(0.1)
+        flusher.cancel()
+        try:
+            await flusher
+        except asyncio.CancelledError:
+            pass
+    finally:
+        mod.PRICE_CACHE_FLUSH_INTERVAL_S = _old
     assert fake.set_calls == [("price:FUTURES:BTCUSDT", 1.0, 10)]
     assert "BTCUSDT:Futures" in svc.symbol_tick_ages()
 
@@ -705,3 +719,54 @@ async def test_collapsed_pages_are_paced_under_the_rest_weight_budget():
     assert len(pace) >= 3            # every collapsed page waits; the exact page does not
     # 60 calls/min x ~20 weight = 1200 = half of the ~2400/min budget
     assert 60 / client._BACKFILL_COLLAPSED_PAGE_PACE * 20 <= 2400 / 2
+
+
+async def test_router_never_awaits_redis_and_flush_loop_writes_latest_price_with_timeout(monkeypatch):
+    """Redis is off the live path: a hung cache cannot stall the router; the flush loop writes the LATEST price and a hung write times out."""
+    import capitalguard.application.services.alert_service as mod
+    monkeypatch.setattr(mod, "PRICE_CACHE_FLUSH_INTERVAL_S", 0.02)
+    monkeypatch.setattr(mod, "PRICE_CACHE_WRITE_TIMEOUT_S", 0.05)
+    writes = []
+
+    class _HungCache:
+        async def set(self, key, value, ttl=60):
+            writes.append((key, value))
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _HungCache())
+    svc = _svc()
+    router = asyncio.ensure_future(svc._route_ticks())
+    flusher = asyncio.ensure_future(svc._price_cache_flush_loop())
+    for i in range(1, 501):
+        await svc.price_queue.put({"symbol": "BTCUSDT", "market": "Futures", "low": i, "high": i, "close": i})
+    await asyncio.wait_for(svc.price_queue.join(), 2)  # drains although every cache write hangs
+    await asyncio.sleep(0.2)
+    for t in (router, flusher):
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+    assert writes and writes[0][0] == "price:FUTURES:BTCUSDT"
+    assert writes[0][1] <= 500
+
+
+async def test_flush_loop_writes_last_price_after_burst(monkeypatch):
+    import capitalguard.application.services.alert_service as mod
+    monkeypatch.setattr(mod, "PRICE_CACHE_FLUSH_INTERVAL_S", 0.02)
+    cache = _FakeCache()
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", cache)
+    svc = _svc()
+    router = asyncio.ensure_future(svc._route_ticks())
+    flusher = asyncio.ensure_future(svc._price_cache_flush_loop())
+    for i in (1, 2, 3):
+        await svc.price_queue.put({"symbol": "BTCUSDT", "market": "Futures", "low": i, "high": i, "close": i})
+    await asyncio.wait_for(svc.price_queue.join(), 2)
+    await asyncio.sleep(0.15)
+    for t in (router, flusher):
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+    assert cache.set_calls and cache.set_calls[-1][1] == 3.0
