@@ -69,8 +69,8 @@ def dump_once(loop, thread_ident: Optional[int], age: float, extra: str = "") ->
         log.error("AlertStallWatchdog: tasks unreadable (%s)", type(exc).__name__)
     try:
         faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("AlertStallWatchdog: faulthandler dump failed (%s)", type(exc).__name__)
 
 
 def start_watchdog(get_age: Callable[[], Optional[float]], get_loop: Callable[[], Optional[asyncio.AbstractEventLoop]],
