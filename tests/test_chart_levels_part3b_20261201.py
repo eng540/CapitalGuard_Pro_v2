@@ -105,3 +105,24 @@ def test_idempotency_unique_key():  # MEDIUM 3
     from capitalguard.infrastructure.db.models import ChartLevelsRecord
     names = {c.name for c in ChartLevelsRecord.__table__.constraints if hasattr(c, "name")}
     assert "uq_chart_levels_records_chat_message" in names
+
+
+def test_savepoint_rolls_back_only_the_record():  # reviewer: begin_nested, not session rollback
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from capitalguard.infrastructure.db.models.base import Base
+    from capitalguard.infrastructure.db.models import ChartLevelsRecord
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _write_chart_levels_record
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[ChartLevelsRecord.__table__])
+    s = sessionmaker(bind=engine)()
+    kw = dict(chat_id=5, message_id=1, telegram_user_id=9, levels_blob={"levels": []}, plausibility_blob={})
+    assert _write_chart_levels_record(s, **kw) is True
+    s.flush()
+    # a pending sibling write in the same transaction must survive a duplicate conflict
+    assert _write_chart_levels_record(s, **dict(kw, message_id=2)) is True
+    assert _write_chart_levels_record(s, **kw) is False  # duplicate: savepoint rollback only
+    s.flush()
+    assert s.query(ChartLevelsRecord).count() == 2
+    assert _write_chart_levels_record(s, **dict(kw, message_id=2)) is False

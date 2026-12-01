@@ -942,32 +942,48 @@ async def _reply_chart_levels(message, db_session, db_user, reply, forwarded_inp
     Never stages, replays or executes. Idempotent per delivered message (reviewer MEDIUM 3): a redelivery
     writes no second record and sends no second card. Any other failure propagates to the caller, which
     rolls back and falls to the plain no-signal verdict."""
-    from sqlalchemy.exc import IntegrityError
-
     from capitalguard.application.services.chart_plausibility import evaluate_chart_plausibility
     from capitalguard.application.services.chart_levels_card import build_chart_levels_card, build_record_blobs
-    from capitalguard.infrastructure.db.models import ChartLevelsRecord
 
-    if db_session.query(ChartLevelsRecord).filter_by(chat_id=message.chat_id, message_id=message.message_id).first() is not None:
-        return
     levels = reply.get("chart_levels") or {}
     # Reviewer LOW 4: no timestamp => UNVERIFIABLE, never "now" (an old chart must not meet today's price).
     as_of = getattr(forwarded_input, "source_message_timestamp", None)
     plaus = await evaluate_chart_plausibility(levels, as_of, price_service=PriceService())
     levels_blob, plaus_blob = build_record_blobs(levels, plaus)
-    db_session.add(ChartLevelsRecord(
-        chat_id=message.chat_id, message_id=message.message_id, telegram_user_id=getattr(db_user, "telegram_user_id", None),
-        levels_blob=levels_blob, plausibility_blob=plaus_blob,
-    ))
-    try:
-        db_session.flush()
-    except IntegrityError:
-        db_session.rollback()
-        return  # unique (chat_id, message_id) backstop: a concurrent duplicate already recorded it
+    if not _write_chart_levels_record(
+        db_session,
+        chat_id=message.chat_id,
+        message_id=message.message_id,
+        telegram_user_id=getattr(db_user, "telegram_user_id", None),
+        levels_blob=levels_blob,
+        plausibility_blob=plaus_blob,
+    ):
+        return  # already recorded for this delivered message: no second card
     await message.reply_text(
         build_chart_levels_card(levels, plaus),
         reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
     )
+
+
+def _write_chart_levels_record(db_session, *, chat_id, message_id, telegram_user_id, levels_blob, plausibility_blob) -> bool:
+    """False = already recorded (idempotent). The write sits in a SAVEPOINT so a unique conflict rolls back
+    only this record, never anything else pending in the handler's transaction."""
+    from sqlalchemy.exc import IntegrityError
+
+    from capitalguard.infrastructure.db.models import ChartLevelsRecord
+
+    if db_session.query(ChartLevelsRecord).filter_by(chat_id=chat_id, message_id=message_id).first() is not None:
+        return False
+    try:
+        with db_session.begin_nested():
+            db_session.add(ChartLevelsRecord(
+                chat_id=chat_id, message_id=message_id, telegram_user_id=telegram_user_id,
+                levels_blob=levels_blob, plausibility_blob=plausibility_blob,
+            ))
+            db_session.flush()
+    except IntegrityError:
+        return False  # unique (chat_id, message_id) backstop: a concurrent duplicate already recorded it
+    return True
 
 
 def unverified_reading_text(data) -> str:
