@@ -312,6 +312,10 @@ class AlertService:
                 f"since_last_pull_s={None if getattr(self, '_last_pull_at', None) is None else round(time.monotonic() - self._last_pull_at, 1)} "
                 f"symbol_queues={dict(sq)} degraded={sorted(self._degraded_symbols)}")
 
+    def active_trigger_count(self) -> int:
+        """Number of triggers in the in-memory index (lock-free snapshot, for /ready)."""
+        return sum(len(v) for v in list(self.active_triggers.values()))
+
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
         if self._last_tick_at is None:

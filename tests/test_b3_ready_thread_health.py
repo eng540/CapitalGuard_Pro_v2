@@ -75,3 +75,25 @@ def test_alert_service_health_surface():
     svc._last_tick_at = None
     assert svc.is_running() is False
     assert svc.last_tick_age_seconds() is None
+
+
+def test_ready_503_when_feed_blind_after_grace(ready_state, monkeypatch):
+    """Active triggers in the index but no symbol has ticked, after the startup grace: /ready must be red."""
+    import capitalguard.interfaces.api.main as main_mod
+    ready_state.symbol_tick_ages.return_value = {}
+    ready_state.active_trigger_count.return_value = 3
+    monkeypatch.setattr(main_mod, "_BOOT_MONO", main_mod.time.monotonic() - 1000)
+    r = TestClient(app).get("/ready")
+    assert r.status_code == 503
+    assert r.json()["detail"]["checks"]["alert_feed_blind"] is True
+
+
+def test_ready_green_during_startup_grace_or_without_triggers(ready_state, monkeypatch):
+    import capitalguard.interfaces.api.main as main_mod
+    ready_state.symbol_tick_ages.return_value = {}
+    ready_state.active_trigger_count.return_value = 3
+    monkeypatch.setattr(main_mod, "_BOOT_MONO", main_mod.time.monotonic())  # inside grace
+    assert TestClient(app).get("/ready").status_code == 200
+    monkeypatch.setattr(main_mod, "_BOOT_MONO", main_mod.time.monotonic() - 1000)
+    ready_state.active_trigger_count.return_value = 0  # nothing to watch
+    assert TestClient(app).get("/ready").status_code == 200

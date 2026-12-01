@@ -225,7 +225,7 @@ class PriceStreamer:
                     len(symbols), symbols,
                 )
             else:
-                log.info("PriceStreamer: no active symbols at startup.")
+                log.warning("PriceStreamer: no active symbols at startup (the stream watches nothing until a subscription arrives).")
 
         except Exception as e:
             log.error("PriceStreamer: initial load failed (%s)", type(e).__name__)

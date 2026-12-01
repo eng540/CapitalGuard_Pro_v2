@@ -12,6 +12,7 @@ import html
 import json
 import hmac
 import time
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 import traceback
 import uuid
 from time import perf_counter
@@ -473,6 +474,24 @@ def _stuck_receipt_count() -> int | None:
     return _STUCK_CACHE["value"]
 
 
+_BOOT_MONO = time.monotonic()
+FEED_BLIND_GRACE_SECONDS = 180.0
+
+
+def _alert_feed_blind(alert_service, symbol_ages: dict) -> bool:
+    """True when the index holds active triggers but no symbol has produced a tick, after the startup grace.
+    A feed that is silently watching nothing must turn /ready red (it did once: 0 symbols for 13 minutes)."""
+    if alert_service is None or symbol_ages:
+        return False
+    if time.monotonic() - _BOOT_MONO < FEED_BLIND_GRACE_SECONDS:
+        return False
+    try:
+        return int(alert_service.active_trigger_count()) > 0
+    except Exception as _exc:
+        _log_swallowed(log, "main:feed_blind_check", _exc, level=logging.WARNING)
+        return False
+
+
 @app.get("/ready", status_code=200, tags=["System"])
 def readiness_check():
     """Dependency readiness with explicit degraded background-task reporting.
@@ -490,6 +509,7 @@ def readiness_check():
     tick_age = alert_service.last_tick_age_seconds() if alert_service else None
     degraded_symbols = alert_service.degraded_symbols() if alert_service else []
     symbol_ages = alert_service.symbol_tick_ages() if alert_service else {}
+    feed_blind = _alert_feed_blind(alert_service, symbol_ages)
     checks = {
         "startup_complete": bool(app.state.ready),
         "telegram": bool(app.state.ptb_app),
@@ -505,11 +525,12 @@ def readiness_check():
         "alert_stream": "binance-um-futures-aggtrade",
         "alert_symbols_watched": len(symbol_ages),
         "alert_degraded_symbols": len(degraded_symbols),
+        "alert_feed_blind": feed_blind,
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
         "historical_stuck_receipts": _stuck_receipt_count(),
         "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
     }
-    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols:
+    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}
 
