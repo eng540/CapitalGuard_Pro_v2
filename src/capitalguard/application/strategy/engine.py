@@ -27,7 +27,7 @@ from decimal import Decimal, getcontext, Context
 from dataclasses import dataclass, asdict, field
 from typing import Dict, Any, List, Optional, Callable, Iterable, Tuple
 
-from capitalguard.domain.protection_policy import ProtectionPolicy, ProtectionPolicyError
+from capitalguard.domain.protection_policy import ProtectionPolicy, ProtectionPolicyError, TRAILING_PERCENT_MAX
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 # Types for lifecycle_service and storage are loosely typed to avoid circular imports.
@@ -391,7 +391,7 @@ class StrategyEngine:
 
         # Determine if trailing_value is percentage
         is_percentage = False
-        heuristic_threshold = self.config.get("percentage_threshold", Decimal("10"))
+        heuristic_threshold = self.config.get("percentage_threshold", TRAILING_PERCENT_MAX)
         try:
             if trailing_value <= Decimal(str(heuristic_threshold)):
                 is_percentage = True
