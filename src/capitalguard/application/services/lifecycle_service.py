@@ -38,7 +38,7 @@ from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
 from capitalguard.application.services.identity_service import IdentityService
-from capitalguard.domain.protection_policy import ProtectionPolicy
+from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -783,7 +783,12 @@ class LifecycleService:
         if trailing_value is not None:
             rec.profit_stop_trailing_value = trailing_value
 
-        msg = f"📈 Strategy: {rec.profit_stop_mode}" if active else "❌ Strategy Cancelled"
+        if not active:
+            msg = "❌ Strategy Cancelled"
+        elif rec.profit_stop_mode == "TRAILING":
+            msg = f"📈 Strategy: TRAILING. {describe_trailing(_to_decimal(rec.profit_stop_trailing_value), rec.side)}"
+        else:
+            msg = f"📈 Strategy: {rec.profit_stop_mode}"
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, msg, session)

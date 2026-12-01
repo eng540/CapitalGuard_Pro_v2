@@ -364,7 +364,7 @@ class PortfolioController:
         prompt = {
             ManagementAction.EDIT_SL.value: "🔢 Enter new <b>Stop Loss</b>:",
             ManagementAction.SET_FIXED.value: "🎯 Enter <b>Profit Stop</b> price:",
-            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Step</b>:",
+            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Distance</b>: up to 10 is a percent (0.5 = 0.5%) of the best price reached, above 10 is a price distance.",
             ManagementAction.EDIT_TP.value: "🎯 Enter Targets (e.g. <code>91k 50%</code> or <code>@</code>):",
             ManagementAction.EDIT_NOTES.value: "📝 Enter <b>Notes</b>:",
             ManagementAction.CLOSE_MANUAL.value: "💸 Enter <b>Exit Price</b>:",
