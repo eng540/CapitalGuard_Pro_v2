@@ -34,17 +34,20 @@ def test_count_only_old_auto_staged_receipts():
 
 def test_stuck_count_is_cached_and_never_raises(monkeypatch):
     calls = []
-    monkeypatch.setattr(m, "_refresh_stuck_receipts", lambda: (calls.append(1), m._STUCK_CACHE.update(running=False)))
-    m._STUCK_CACHE.update(value=3, at=0.0, running=False)
+    monkeypatch.setattr(m, "_refresh_stuck_receipts", lambda: calls.append(1))
+    monkeypatch.setattr(m, "_STUCK_CACHE", {"value": 3, "at": 0.0, "running": False})
     assert m._stuck_receipt_count() == 3  # returns the cached value at once
     import time
-    time.sleep(0.2)
+    for _ in range(50):
+        if calls:
+            break
+        time.sleep(0.05)
     assert calls  # and kicked a background refresh
 
 
 def test_refresh_failure_leaves_unknown(monkeypatch):
     import capitalguard.infrastructure.db.uow as uow
     monkeypatch.setattr(uow, "session_scope", lambda: (_ for _ in ()).throw(RuntimeError("db down")))
-    m._STUCK_CACHE.update(value=5, at=0.0, running=True)
+    monkeypatch.setattr(m, "_STUCK_CACHE", {"value": 5, "at": 0.0, "running": True})
     m._refresh_stuck_receipts()
     assert m._STUCK_CACHE["value"] is None and m._STUCK_CACHE["running"] is False

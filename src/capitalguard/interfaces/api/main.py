@@ -429,6 +429,7 @@ def _count_stuck_receipts(session, now=None) -> int:
 def _refresh_stuck_receipts() -> None:
     """Background thread: /ready never waits for the DB. A 1s statement timeout bounds the query on Postgres."""
     import time
+    cache = _STUCK_CACHE  # bound at start: a late thread never writes into a different cache
     try:
         from capitalguard.infrastructure.db.uow import session_scope
         from sqlalchemy import text
@@ -436,12 +437,12 @@ def _refresh_stuck_receipts() -> None:
         with session_scope() as session:
             if session.get_bind().dialect.name == "postgresql":
                 session.execute(text("SET LOCAL statement_timeout = 1000"))
-            _STUCK_CACHE["value"] = _count_stuck_receipts(session)
+            cache["value"] = _count_stuck_receipts(session)
     except Exception:
-        _STUCK_CACHE["value"] = None
+        cache["value"] = None
     finally:
-        _STUCK_CACHE["at"] = time.monotonic()
-        _STUCK_CACHE["running"] = False
+        cache["at"] = time.monotonic()
+        cache["running"] = False
 
 
 def _stuck_receipt_count() -> int | None:
