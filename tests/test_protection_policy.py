@@ -98,3 +98,35 @@ def test_engine_keeps_trailing_after_stop_ratcheted_into_profit():
         "profit_stop_active": True, "profit_stop_mode": "TRAILING", "profit_stop_trailing_value": "5",
     }, {"high": "130", "low": "128", "close": "129", "ts": 1}))
     assert actions, "trailing must keep working once the stop is above entry"
+
+
+def test_engine_keeps_short_trailing_after_stop_ratcheted_into_profit():
+    engine = StrategyEngine(lifecycle_service=None)
+    actions = asyncio.run(engine.evaluate({
+        "id": 905, "status": "ACTIVATED", "side": "SHORT", "entry": "100", "stop_loss": "99",
+        "profit_stop_active": True, "profit_stop_mode": "TRAILING", "profit_stop_trailing_value": "5",
+    }, {"high": "72", "low": "70", "close": "71", "ts": 1}))
+    assert actions and isinstance(actions[0], MoveSLAction)
+    assert actions[0].new_sl < Decimal("99")
+
+
+# Direction rules removed from profit-protection validation still live at their own layers.
+@pytest.mark.parametrize("side,sl,msg", [
+    ("LONG", 100, "LONG SL must be < Entry"),
+    ("LONG", 103, "LONG SL must be < Entry"),
+    ("SHORT", 100, "SHORT SL must be > Entry"),
+    ("SHORT", 97, "SHORT SL must be > Entry"),
+])
+def test_manual_and_creation_sl_direction_rule_still_enforced(side, sl, msg):
+    from capitalguard.application.services.lifecycle_service import _validate_recommendation_data
+    tp = [{"price": Decimal("110") if side == "LONG" else Decimal("90"), "close_percent": 100}]
+    with pytest.raises(ValueError, match=msg):
+        _validate_recommendation_data(side, Decimal("100"), Decimal(sl), tp, is_breakeven_move=False)
+
+
+def test_breakeven_move_path_still_allows_stop_at_entry_but_not_far_beyond():
+    from capitalguard.application.services.lifecycle_service import _validate_recommendation_data
+    tp = [{"price": Decimal("110"), "close_percent": 100}]
+    _validate_recommendation_data("LONG", Decimal("100"), Decimal("100"), tp, is_breakeven_move=True)
+    with pytest.raises(ValueError, match="breakeven SL cannot be more than"):
+        _validate_recommendation_data("LONG", Decimal("100"), Decimal("103"), tp, is_breakeven_move=True)
