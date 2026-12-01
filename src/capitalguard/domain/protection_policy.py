@@ -55,10 +55,10 @@ class ProtectionPolicy:
             raise ProtectionPolicyError("entry must be positive for active protection")
         if self.stop_loss is None or self.stop_loss <= 0:
             raise ProtectionPolicyError("stop_loss must be positive for active protection")
-        if self.side == "LONG" and self.stop_loss >= self.entry:
-            raise ProtectionPolicyError("LONG stop_loss must be below entry")
-        if self.side == "SHORT" and self.stop_loss <= self.entry:
-            raise ProtectionPolicyError("SHORT stop_loss must be above entry")
+        # The stop may legitimately sit at or beyond entry once breakeven or trailing has moved it into
+        # profit. Requiring it to stay on the loss side rejected every strategy change on such a trade
+        # and made the engine silently skip an active trailing stop after its first ratchet. The loss-side
+        # rule belongs to trade creation and the manual stop edit, not to profit protection.
         if self.mode == "TRAILING":
             if self.trailing_value is None or self.trailing_value <= 0:
                 raise ProtectionPolicyError("TRAILING requires a positive trailing value")
