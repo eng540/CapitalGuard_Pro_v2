@@ -1,0 +1,36 @@
+{
+  "name": "tv_sol_labeled",
+  "kind": "chart",
+  "asset": "SOLUSDT",
+  "levels": [
+    {
+      "price": "182.50",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "176.00",
+      "role": "stop_loss",
+      "class": "LABELED"
+    },
+    {
+      "price": "196.00",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "204.00",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "177.57",
+    "184.06",
+    "190.56",
+    "197.06",
+    "203.55",
+    "181.49"
+  ],
+  "expect": "levels"
+}

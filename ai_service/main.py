@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 from schemas import (
     ParseRequest, ParseResponse,
     ImageParseRequest,
-    ParsedDataResponse
+    ParsedDataResponse,
+    ChartLevelsData,
 )
 from services.parsing_manager import ParsingManager
 from services.parsing_utils import redact_sensitive_url

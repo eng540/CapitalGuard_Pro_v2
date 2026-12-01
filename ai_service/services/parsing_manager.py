@@ -20,6 +20,7 @@ from decimal import Decimal
 from services import regex_parser # (ملاحظة: regex_parser لا يزال يستخدم DB)
 from services import llm_parser
 from services import image_parser
+from services import chart_levels_parser
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +48,8 @@ class ParsingManager:
         self.parsed_data: Optional[Dict[str, Any]] = None
         self.error_code: Optional[str] = None
         self.no_signal_routes: int = 0  # vision: distinct routes that answered 2xx "no complete signal" (429/503 the rest)
+        self.chart_levels: Optional[Dict[str, Any]] = None  # design v5 Part 3: chart-image level read, image-only, never a trade
+        self.chart_model_info: Optional[Dict[str, str]] = None
 
     # ❌ REMOVED: _create_initial_attempt (DB logic)
     # ❌ REMOVED: _update_final_attempt (DB logic)
@@ -184,7 +187,20 @@ class ParsingManager:
             self.parser_path_used = "failed"
             self.parsed_data = None
 
-        if not self.parsed_data:
+        # --- Chart-levels second pass (design v5 Part 3) ---
+        # Deterministic trigger: the strict parse ended in the structured `no_signal` content verdict.
+        if not self.parsed_data and self.error_code == "no_signal" and chart_levels_parser.chart_reading_enabled():
+            try:
+                chart = await chart_levels_parser.parse_chart_levels(self.image_url)
+            except Exception as exc:
+                log.warning("chart-levels pass failed unexpectedly (%s)", type(exc).__name__)
+                chart = {}
+            if chart.get("status") == "success":
+                self.chart_levels = chart.get("chart_levels")
+                self.chart_model_info = chart.get("model_info")
+                self.parser_path_used = "chart_levels"
+
+        if not self.parsed_data and not self.chart_levels:
             self.parser_path_used = "failed"
 
         # --- الخطوة 2: التحديث النهائي والرد ---
@@ -194,6 +210,17 @@ class ParsingManager:
             return {
                 "status": "success",
                 "data": self.parsed_data, # (يحتوي على Decimals)
+                "parser_path_used": self.parser_path_used,
+                "latency_ms": latency_ms,
+                "error_code": self.error_code,
+            }
+        elif self.chart_levels:
+            # Image-only chart levels: never ParsedData, never a trade. The bot keeps this needs-review.
+            return {
+                "status": "success",
+                "data": None,
+                "chart_levels": self.chart_levels,
+                "model_info": self.chart_model_info,
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,

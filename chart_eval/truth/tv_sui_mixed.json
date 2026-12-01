@@ -1,0 +1,41 @@
+{
+  "name": "tv_sui_mixed",
+  "kind": "chart",
+  "asset": "SUIUSDT",
+  "levels": [
+    {
+      "price": "0.6500",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.6270",
+      "role": "stop_loss",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "0.8300",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.9600",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "1.1500",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "0.6563",
+    "0.7776",
+    "0.8990",
+    "1.0203",
+    "1.1416",
+    "0.6967"
+  ],
+  "expect": "levels"
+}

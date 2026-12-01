@@ -1,0 +1,26 @@
+{
+  "name": "tv_2z_labeled",
+  "kind": "chart",
+  "asset": "2ZUSDT",
+  "levels": [
+    {
+      "price": "0.0145",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.0150",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "0.0138",
+    "0.0141",
+    "0.0145",
+    "0.0148",
+    "0.0151",
+    "0.0141"
+  ],
+  "expect": "levels"
+}

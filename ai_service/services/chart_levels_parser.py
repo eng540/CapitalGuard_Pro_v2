@@ -1,0 +1,204 @@
+"""Chart-levels second pass (design v5 Part 3).
+
+Runs only when the strict signal parse ends in the structured `no_signal`
+content verdict. Extracts price levels PRINTED on the chart (labels attached to
+drawn horizontal lines). Never infers a price from a line's pixel position
+against the axis (no AXIS_ONLY extraction). Two independent reads; a price
+survives only when both reads agree on it exactly (deterministic dual-read
+agreement), and a role survives only when both reads agree on the role —
+otherwise the level is downgraded to role=unknown, class=PRICE_TAGGED.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from services.parsing_utils import (
+    _post_with_retries,
+    _safe_outer_json_extract,
+    parse_decimal_token,
+    redact_sensitive_url,
+)
+from services.provider_router import get_provider_router, extract_text_response, router_enabled
+from services.image_parser import _build_openai_vision_payload
+
+log = logging.getLogger(__name__)
+telemetry_log = logging.getLogger("ai_service.telemetry")
+
+CHART_READING_ENABLED = os.getenv("CHART_READING_ENABLED", "0").lower() in {"1", "true", "yes"}
+
+SYSTEM_PROMPT_CHART_LEVELS = os.getenv("LLM_SYSTEM_PROMPT_CHART_LEVELS") or """
+You are reading a trading chart IMAGE. Extract ONLY the price levels that are PRINTED on the chart as text labels attached to drawn horizontal lines.
+
+STRICT RULES:
+1. A level counts only when its price is printed on the chart next to or on a drawn horizontal line. NEVER estimate a price from a line's position against the axis. NEVER use axis tick numbers, the current/last price tag, percentages, profit claims, dates, leverage, position sizes, or watermark numbers.
+2. Role: assign "entry", "stop_loss" or "target" ONLY when a role word is printed with the same label as the price (Entry, Buy, Sell, Long, Short, SL, Stop, TP, Target, or the Arabic دخول / شراء / بيع / وقف / هدف). If no role word is printed with the price, the role is "unknown".
+3. Asset: return the ticker only if it is printed on the chart (for example in the title). Otherwise null.
+4. If the chart has no printed price labels on drawn lines, return {"error": "no_levels"}.
+5. Return ONLY ONE JSON object, never an array, never prose.
+
+OUTPUT SHAPE:
+{"asset": "<ticker or null>", "levels": [{"price": "<printed price exactly as shown>", "role": "entry|stop_loss|target|unknown", "labeled": true|false}]}
+"labeled" is true only when a role word is printed with the price.
+"""
+
+_ROLE_WORDS = {
+    "entry": "entry", "buy": "entry", "long": "entry", "شراء": "entry", "دخول": "entry",
+    "sell": "entry", "short": "entry", "بيع": "entry",
+    "sl": "stop_loss", "stop": "stop_loss", "stop_loss": "stop_loss", "وقف": "stop_loss",
+    "tp": "target", "target": "target", "هدف": "target",
+}
+_VALID_ROLES = {"entry", "stop_loss", "target", "unknown"}
+
+
+def chart_reading_enabled() -> bool:
+    return CHART_READING_ENABLED
+
+
+def _canonical_role(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if text in _VALID_ROLES:
+        return text
+    return _ROLE_WORDS.get(text, "unknown")
+
+
+def _norm_price(value: Any) -> Optional[Decimal]:
+    return parse_decimal_token(str(value).replace(",", "").strip())
+
+
+def _extract_levels(payload: Any) -> Optional[Dict[str, Any]]:
+    """Validate one model reply. Returns {'asset', 'levels': [...]} or None when unusable."""
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+    levels_raw = payload.get("levels")
+    if not isinstance(levels_raw, list):
+        return None
+    levels: List[Dict[str, Any]] = []
+    for item in levels_raw:
+        if not isinstance(item, dict):
+            continue
+        price = _norm_price(item.get("price"))
+        if price is None or price <= 0:
+            continue
+        labeled = bool(item.get("labeled"))
+        role = _canonical_role(item.get("role")) if labeled else "unknown"
+        levels.append({
+            "price": format(price.normalize(), "f"),
+            "role": role,
+            "level_class": "LABELED" if (labeled and role != "unknown") else "PRICE_TAGGED",
+        })
+    if not levels:
+        return None
+    asset = payload.get("asset")
+    asset = str(asset).strip().upper() if asset not in (None, "") else None
+    return {"asset": asset, "levels": levels}
+
+
+def _agree(first: Dict[str, Any], second: Dict[str, Any]) -> Dict[str, Any]:
+    """Deterministic dual-read agreement: a price survives only in both reads;
+    a role survives only when both reads give the same role (else unknown/PRICE_TAGGED)."""
+    second_by_price = {lvl["price"]: lvl for lvl in second["levels"]}
+    agreed: List[Dict[str, Any]] = []
+    for lvl in first["levels"]:
+        other = second_by_price.get(lvl["price"])
+        if other is None:
+            continue
+        if lvl["role"] == other["role"] and lvl["role"] != "unknown":
+            agreed.append(lvl)
+        else:
+            agreed.append({"price": lvl["price"], "role": "unknown", "level_class": "PRICE_TAGGED"})
+    asset = first["asset"] if first["asset"] == second["asset"] else None
+    return {"asset": asset, "levels": agreed}
+
+
+async def _read_once(image_b64: str, mime: str) -> Optional[Dict[str, Any]]:
+    """One chart-levels read over the configured vision routes. None on any failure."""
+    router = get_provider_router()
+    routes = router.routes_for("vision")
+    if not routes:
+        return None
+    for route in routes:
+        if route.protocol == "fal":
+            continue  # fal path not wired for this prompt; openai-style routes only
+        payload = _build_openai_vision_payload(image_b64, mime)
+        # Replace the strict signal prompt with the chart-levels prompt.
+        for part in payload.get("messages", []):
+            if part.get("role") == "system":
+                part["content"] = SYSTEM_PROMPT_CHART_LEVELS
+        payload["model"] = route.model
+        payload.update(dict(route.extra_body))
+        payload["temperature"] = 0.0
+        try:
+            success, resp_json, status, _resp_text = await _post_with_retries(route.api_url, route.headers(), payload)
+        except Exception as exc:
+            log.warning("chart-levels call failed (%s)", type(exc).__name__)
+            continue
+        if not (success and resp_json):
+            continue
+        try:
+            raw_text = extract_text_response(resp_json)
+        except Exception as exc:
+            log.warning("chart-levels extract failed (%s)", type(exc).__name__)
+            continue
+        block = _safe_outer_json_extract(raw_text or "")
+        if not block:
+            continue
+        try:
+            parsed = json.loads(block)
+        except Exception as exc:
+            log.warning("chart-levels JSON decode failed (%s)", type(exc).__name__)
+            continue
+        extracted = _extract_levels(parsed)
+        if extracted is not None:
+            telemetry_log.info(json.dumps({
+                "event": "chart_levels_read", "route": route.route_name,
+                "model": route.model, "levels": len(extracted["levels"]),
+            }))
+            return {"route": route.route_name, "model": route.model, **extracted}
+    return None
+
+
+async def parse_chart_levels(image_url: str) -> Dict[str, Any]:
+    """Dual-read chart-levels extraction. Never raises for provider/content failures."""
+    safe_url = redact_sensitive_url(image_url).split("/file/")[0]
+    if not router_enabled():
+        return {"__error_code__": "provider_unavailable"}
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(image_url, timeout=20.0)
+            resp.raise_for_status()
+            image_bytes = resp.content
+        mime = "image/jpeg"
+        if len(image_bytes) > 4_500_000:
+            return {"__error_code__": "image_too_large"}
+        image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+    except Exception as exc:
+        log.warning("chart-levels download failed (%s) source=%s", type(exc).__name__, safe_url)
+        return {"__error_code__": "download_failed"}
+
+    first = await _read_once(image_b64, mime)
+    if first is None:
+        return {"__error_code__": "no_levels"}
+    second = await _read_once(image_b64, mime)
+    if second is None:
+        return {"__error_code__": "no_levels"}
+    agreed = _agree(first, second)
+    if not agreed["levels"]:
+        return {"__error_code__": "no_levels"}
+    return {
+        "status": "success",
+        "chart_levels": {
+            "kind": "chart_levels",
+            "asset": agreed["asset"],
+            "levels": agreed["levels"],
+            "source": "image",
+            "dual_read": True,
+        },
+        "model_info": {"route": first.get("route"), "model": first.get("model")},
+    }

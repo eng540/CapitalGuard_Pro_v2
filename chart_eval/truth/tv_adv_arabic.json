@@ -1,0 +1,31 @@
+{
+  "name": "tv_adv_arabic",
+  "kind": "chart",
+  "asset": "BTCUSDT",
+  "levels": [
+    {
+      "price": "84,500.0",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "85,800.0",
+      "role": "stop_loss",
+      "class": "LABELED"
+    },
+    {
+      "price": "82,400.0",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "81,144.9",
+    "82,896.5",
+    "84,648.1",
+    "86,399.7",
+    "88,151.3",
+    "87,441.5"
+  ],
+  "expect": "levels"
+}

@@ -1,0 +1,36 @@
+{
+  "name": "tv_btc_short",
+  "kind": "chart",
+  "asset": "BTCUSDT",
+  "levels": [
+    {
+      "price": "84,500.0",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "85,800.0",
+      "role": "stop_loss",
+      "class": "LABELED"
+    },
+    {
+      "price": "82,400.0",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "81,000.0",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "81,147.5",
+    "82,290.9",
+    "83,434.3",
+    "84,577.7",
+    "85,721.1",
+    "81,092.4"
+  ],
+  "expect": "levels"
+}

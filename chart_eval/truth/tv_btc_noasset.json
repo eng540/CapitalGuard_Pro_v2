@@ -1,0 +1,31 @@
+{
+  "name": "tv_btc_noasset",
+  "kind": "chart",
+  "asset": null,
+  "levels": [
+    {
+      "price": "90,000",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "88,500",
+      "role": "stop_loss",
+      "class": "LABELED"
+    },
+    {
+      "price": "93,000",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "88,787",
+    "89,976",
+    "91,165",
+    "92,353",
+    "93,542",
+    "89,877"
+  ],
+  "expect": "levels"
+}

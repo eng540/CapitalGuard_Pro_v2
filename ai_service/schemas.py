@@ -54,6 +54,19 @@ class ParsedDataResponse(BaseModel):
     order_type: Optional[str] = "LIMIT"
     notes: Optional[str] = None
 
+class ChartLevelItem(BaseModel):
+    """مستوى سعري مقروء من صورة شارت (تصميم v5 الجزء 3). مصدره صورة دائمًا ولا يبني صفقة."""
+    price: str
+    role: str  # entry | stop_loss | target | unknown
+    level_class: str  # LABELED | PRICE_TAGGED
+
+class ChartLevelsData(BaseModel):
+    kind: str = "chart_levels"
+    asset: Optional[str] = None
+    levels: List[ChartLevelItem] = []
+    source: str = "image"
+    dual_read: bool = True
+
 class ParseResponse(BaseModel):
     """
     الرد القياسي لنقطة النهاية /ai/parse أو /ai/parse_image
@@ -65,6 +78,7 @@ class ParseResponse(BaseModel):
     error: Optional[str] = None
     error_code: Optional[str] = None
     model_info: Optional[Dict[str, str]] = None  # {provider, model, route} of the AI route that answered, when AI answered
+    chart_levels: Optional[ChartLevelsData] = None  # image-only levels read; present only when data is None
 
 # ❌ REMOVED: CorrectionResponse
 # ❌ REMOVED: TemplateSuggestResponse

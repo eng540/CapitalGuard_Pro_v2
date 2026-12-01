@@ -470,6 +470,64 @@ async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_
 _EVAL_TASKS: set = set()
 
 
+async def chart_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /charteval as the caption of a photo, or as a reply to a photo.
+    Runs the image through the ai-service (strict signal parse, then the chart-levels pass when enabled)
+    and replies with the raw result. Nothing is saved, no trade is touched, no card is sent.
+    Shares the single eval slot with /extracteval so an in-flight eval is never interrupted."""
+    import asyncio
+    import json as _json
+    if not _is_admin(update.effective_chat.id):
+        return
+    msg = update.message
+    photo_source = msg
+    if not getattr(msg, "photo", None) and getattr(msg, "reply_to_message", None) is not None:
+        photo_source = msg.reply_to_message
+    photos = list(getattr(photo_source, "photo", None) or [])
+    if not photos:
+        await msg.reply_text("Send /charteval as the caption of a chart image, or as a reply to one.", do_quote=True)
+        return
+    if _EVAL_TASKS:
+        await msg.reply_text("An evaluation is already running. The result will arrive here when it finishes.", do_quote=True)
+        return
+    _EVAL_TASKS.add("PENDING")  # claim the single slot BEFORE any await
+    try:
+        file_id = str(getattr(photos[-1], "file_id", ""))
+        if not file_id:
+            await msg.reply_text("No readable image file on that message.", do_quote=True)
+            return
+        task = asyncio.get_running_loop().create_task(_run_chart_eval(msg, file_id))
+        _EVAL_TASKS.add(task)
+        task.add_done_callback(_EVAL_TASKS.discard)
+        await msg.reply_text("Reading the chart in the background. Read-only; the result will arrive here.", do_quote=True)
+    finally:
+        _EVAL_TASKS.discard("PENDING")
+
+
+async def _run_chart_eval(message, file_id: str) -> None:
+    """Background, read-only: image -> ai-service -> raw JSON result to the admin."""
+    import io
+    import json as _json
+    from capitalguard.application.services.image_parsing_service import ImageParsingService
+    try:
+        result = await ImageParsingService().parse_image_from_file_id(message.chat_id, file_id)
+        data = _json.dumps(result, ensure_ascii=False, indent=1, default=str).encode("utf-8")
+        chart = (result or {}).get("chart_levels") or {}
+        levels = chart.get("levels") or []
+        if result.get("status") == "success" and result.get("data"):
+            head = "Strict parse: a full signal was read (no chart pass needed)."
+        elif levels:
+            labeled = sum(1 for l in levels if l.get("level_class") == "LABELED")
+            head = f"Chart levels: {len(levels)} level(s), {labeled} labeled, asset={chart.get('asset') or '-'}, dual_read={chart.get('dual_read')}."
+        else:
+            head = f"No signal and no chart levels ({result.get('error_code') or result.get('error') or 'unknown'})."
+        await _safe_reply(message, head)
+        await message.reply_document(document=io.BytesIO(data), filename="charteval_result.json", do_quote=True)
+    except Exception as exc:
+        log.warning("chart eval failed: %s", type(exc).__name__)
+        await _safe_reply(message, "The chart evaluation failed (see the server log). Nothing was changed.")
+
+
 async def _run_extract_eval(message, items) -> None:
     """Background, read-only: reads the given texts with the single-truth reader and replies a counts summary plus a JSON file."""
     import io
@@ -547,6 +605,8 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("extracteval", extract_eval_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("charteval", chart_eval_cmd, filters=admin_filter))
+    app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"^/charteval\b") & admin_filter, chart_eval_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/extracteval\b") & admin_filter, extract_eval_cmd))
 
     # أوامر إدارة المستخدمين

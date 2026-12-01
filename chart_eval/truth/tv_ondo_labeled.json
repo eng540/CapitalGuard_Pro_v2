@@ -1,0 +1,41 @@
+{
+  "name": "tv_ondo_labeled",
+  "kind": "chart",
+  "asset": "ONDOUSDT",
+  "levels": [
+    {
+      "price": "0.3650",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.3300",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.3100",
+      "role": "stop_loss",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.4200",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.4650",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "0.3187",
+    "0.3546",
+    "0.3906",
+    "0.4266",
+    "0.4625",
+    "0.3492"
+  ],
+  "expect": "levels"
+}
