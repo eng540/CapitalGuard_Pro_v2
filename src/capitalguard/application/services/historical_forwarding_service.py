@@ -706,7 +706,7 @@ class HistoricalForwardingService:
     @staticmethod
     def _item_from_db(session: Session, receipt: HistoricalForwardReceipt) -> dict[str, Any]:
         """A summary item rebuilt from stored rows: the newest replay run of the receipt's materialization, if any."""
-        item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REVIEW_REQUIRED", "recovered_from_db": True}
+        item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REPLAY_PENDING", "recovered_from_db": True}
         revision = session.execute(
             select(HistoricalMessageRevision)
             .where(HistoricalMessageRevision.receipt_id == receipt.id)
@@ -718,7 +718,9 @@ class HistoricalForwardingService:
                 select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.revision_id == revision.id)
             ).scalars().first()
         if materialization is None:
-            item.update({"materialization_status": "NONE", "reason": "NO_MATERIALIZATION_RECORD"})
+            # Nothing was ever materialized for this receipt. It is shown with its reason; it is not queued for review.
+            item.update({"status": "NOT_MATERIALIZED", "replay_status": "NOT_MATERIALIZED",
+                         "materialization_status": "NONE", "reason": "NO_MATERIALIZATION_RECORD"})
             return item
         item.update({"materialization_status": "MATERIALIZED", "signal_id": getattr(materialization, "signal_id", None)})
         run = session.execute(
@@ -732,8 +734,18 @@ class HistoricalForwardingService:
         result = dict(run.result_json or {})
         events = result.get("events") or []
         status = str(run.status)
+        if status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
+            item_status = "REPLAYED"
+        elif status == "REPLAY_PARTIAL":
+            item_status = "REPLAY_PARTIAL"
+        elif status in {"FAILED", "REPLAY_FAILED"}:
+            item_status = "REPLAY_FAILED"
+        else:
+            # Running, queued or any status this code does not know is pending, never reported as a failure.
+            item_status = "REPLAY_PENDING"
+            status = "REPLAY_PENDING"
         item.update({
-            "status": "REPLAYED" if status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} else "REPLAY_PARTIAL" if status == "REPLAY_PARTIAL" else "REPLAY_FAILED",
+            "status": item_status,
             "replay_status": status,
             "event_count": result.get("event_count", len(events)),
             "last_event": events[-1].get("type") if events else None,

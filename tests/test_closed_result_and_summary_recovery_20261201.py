@@ -56,7 +56,7 @@ def test_single_card_shows_closed_label_stated_result_and_start_caveat():
     card = build_single_result_card({"asset": "BTCUSDT", "side": "LONG", "entry": "88246", "stop_loss": "87000", "targets": ["89000"]},
                                     closed_result={"stated_result_pct": "1.76", "exit_price": "90000"},
                                     value_warnings=("هدف في عكس اتجاه الصفقة بالنسبة للدخول",))
-    assert "نتيجة صفقة مغلقة" in card.text and "1.76%" in card.text and "وقت الإشارة الأصلي غير معروف" in card.text
+    assert "تبدو هذه الرسالة نتيجة صفقة مغلقة" in card.text and "1.76%" in card.text and "وقت الإشارة الأصلي غير معروف" in card.text
     assert "هدف في عكس اتجاه الصفقة" in card.text
     assert "رفض" not in card.text.replace("لا تُرفض", "")
 
@@ -66,4 +66,38 @@ def test_batch_summary_counts_closed_results_and_never_calls_them_rejected():
                                 "closed_result_records": 5, "replay_status": "PARTIAL"},
                                extracted_items=[{"asset": "BTCUSDT", "side": "LONG", "entry": "1", "stop_loss": "0.5", "targets": [2],
                                                  "_closed_result": {"stated_result_pct": "1"}, "_value_warnings": ["تحذير قيمة"]}])
-    assert "نتائج صفقات مغلقة منشورة: 5" in view.text and "تحذير قيمة" in view.text
+    assert "تبدو نتائج صفقات مغلقة منشورة: 5" in view.text and "تحذير قيمة" in view.text
+
+
+def test_open_signal_with_exit_price_wording_is_not_labeled():
+    assert classify_closed_result("#BTCUSDT LONG Entry 100 Stop 90 TP1 110 (exit price target 110)") is None
+    assert classify_closed_result("Exit price: 110 planned. Entry 100, SL 90") is None
+
+
+def test_finalize_path_reads_label_and_warnings_from_the_real_manifest_record(db_session):
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import closed_label_and_warnings
+    text = "#BTCUSDT LONG Entry 100 Stop 90 TP1 95 Futures\nTRADE CLOSED\nResult: +1.76%\nExit price: 95"
+    batch, receipt, revision, projection = _auto_batch(db_session, raw_text=text)
+    md = dict(receipt.metadata_json or {}); md["semantic_projection"] = projection; receipt.metadata_json = md
+    db_session.flush()
+    preview = FrictionlessIngestionService().preview(db_session, batch_id=batch.id)
+    record = preview.manifest["records"][0]
+    assert "raw_text" in record and "semantic_projection" in (record.get("metadata") or {})
+    closed, warnings = closed_label_and_warnings(record, record["metadata"]["semantic_projection"])
+    assert closed == {"stated_result_pct": "+1.76", "exit_price": "95"}
+    assert any("عكس اتجاه" in w for w in warnings)  # TP1 95 is below a LONG entry of 100
+
+
+def test_unknown_run_status_is_pending_not_failed_and_missing_materialization_is_not_review(db_session):
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    _pass(db_session, batch)
+    run = db_session.query(HistoricalReplayRun).one(); run.status = "RUNNING"; db_session.flush()
+    item = HistoricalForwardingService._item_from_db(db_session, receipt)
+    assert item["replay_status"] == "REPLAY_PENDING" and item["status"] == "REPLAY_PENDING"
+    run.status = "FAILED"; db_session.flush()
+    assert HistoricalForwardingService._item_from_db(db_session, receipt)["status"] == "REPLAY_FAILED"
+    from capitalguard.infrastructure.db.models import HistoricalSignalMaterialization
+    db_session.execute(delete(HistoricalReplayRun)); db_session.execute(delete(HistoricalSignalMaterialization)); db_session.flush()
+    gone = HistoricalForwardingService._item_from_db(db_session, receipt)
+    assert gone["status"] == "NOT_MATERIALIZED" and gone["reason"] == "NO_MATERIALIZATION_RECORD"

@@ -90,7 +90,7 @@ _INTERNAL_FIELDS = {
 }
 
 
-_KNOWN_REPLAY_STATUSES = {"ALREADY_REGISTERED", "BLOCKED", "REVIEW_REQUIRED", "REPLAY_PENDING", "FAILED", "REPLAY_FAILED", "PROGRESSION_FAILED", "PROVIDER_UNAVAILABLE", "PARTIAL_WINDOW", "PARTIAL"}
+_KNOWN_REPLAY_STATUSES = {"NOT_MATERIALIZED", "ALREADY_REGISTERED", "BLOCKED", "REVIEW_REQUIRED", "REPLAY_PENDING", "FAILED", "REPLAY_FAILED", "PROGRESSION_FAILED", "PROVIDER_UNAVAILABLE", "PARTIAL_WINDOW", "PARTIAL"}
 
 
 def _partial_reason_line(replay: dict) -> str:
@@ -368,7 +368,7 @@ def closed_result_lines(closed_result: Mapping[str, Any] | None) -> list[str]:
     """Label for a message that reports an already finished trade. It is recorded and simulated, never rejected."""
     if not closed_result:
         return []
-    out = ["🔒 هذه الرسالة نتيجة صفقة مغلقة منشورة، وتُسجَّل وتُحاكى كأي توصية."]
+    out = ["🔒 تبدو هذه الرسالة نتيجة صفقة مغلقة منشورة. لا تُرفض، وحالة المحاكاة موضحة أدناه."]
     pct = closed_result.get("stated_result_pct")
     if pct not in (None, ""):
         out.append(f"النتيجة المعلنة في المصدر: <code>{_text(pct)}%</code> (للمقارنة مع نتيجة المحاكاة).")
@@ -457,6 +457,7 @@ def build_single_result_card(
             "PROVIDER_UNAVAILABLE": "تعذر جلب بيانات السوق الآن؛ تم حفظ الاستخراج ويمكن إعادة المحاولة لاحقًا.",
             "PARTIAL_WINDOW": "⚠️ وصلت المحاكاة إلى G6، لكن التغطية التاريخية جزئية؛ لن يتم احتساب إغلاق أو ربح كامل دون تغطية زمنية كافية.",
             "PARTIAL": "المحاكاة التاريخية جزئية؛ تم حفظ ما توفر.",
+            "NOT_MATERIALIZED": "لم تُنشأ إشارة لهذه الرسالة بعد؛ تم حفظ الاستخراج.",
         }.get(replay_status, "المحاكاة التاريخية لم تكتمل بعد؛ تم حفظ الاستخراج.")
         if replay_status in {"REPLAY_PARTIAL", ""} or replay_status not in _KNOWN_REPLAY_STATUSES:
             replay_message = _partial_reason_line(replay)
@@ -537,7 +538,7 @@ def build_batch_summary(
     )
     closed_n = int(_value(summary, "closed_result_records", 0) or 0)
     if closed_n:
-        lines.append(f"نتائج صفقات مغلقة منشورة: {_text(closed_n)} (تُسجَّل وتُحاكى، ولا تُرفض)")
+        lines.append(f"تبدو نتائج صفقات مغلقة منشورة: {_text(closed_n)} (لا تُرفض؛ حالة المحاكاة لكل عنصر أدناه)")
     if duplicate:
         lines.append(f"مكررة، سبق تسجيلها من المصدر نفسه: {_text(duplicate)} (لا توصيات جديدة لهذه الرسائل)")
     replay_status = str(_value(summary, "replay_status", "") or "").upper()
@@ -595,7 +596,7 @@ def build_batch_summary(
             if _value(item, "_needs_review"):
                 lines.append("   ⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
             if _value(item, "_closed_result"):
-                lines.append("   🔒 نتيجة صفقة مغلقة منشورة؛ تُحاكى من وقت نشر البطاقة (وقت الإشارة الأصلي غير معروف)")
+                lines.append("   🔒 تبدو نتيجة صفقة مغلقة منشورة؛ إن حوكيت فمن وقت نشر البطاقة (وقت الإشارة الأصلي غير معروف)")
             for _w in (_value(item, "_value_warnings", []) or [])[:2]:
                 lines.append(f"   ⚠️ {_text(_w)}")
             duplicate_of = _value(item, "_possible_duplicate_of")

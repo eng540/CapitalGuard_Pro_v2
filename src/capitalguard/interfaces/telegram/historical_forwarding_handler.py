@@ -396,6 +396,16 @@ async def _send_historical_html(bot, *, chat_id: int, text: str, reply_markup=No
         return await bot.send_message(chat_id=chat_id, text=plain, reply_markup=reply_markup, reply_to_message_id=reply_to_message_id, allow_sending_without_reply=True)
 
 
+def closed_label_and_warnings(record, semantic_projection):
+    """(closed-result label or None, up to 3 plain warnings from the recorded sanity issues). Display only."""
+    closed = classify_closed_result((record or {}).get("raw_text"))
+    warnings = [
+        str(i.get("reason_ar")) for i in ((semantic_projection or {}).get("semantic_issues") or [])
+        if isinstance(i, dict) and i.get("reason_ar")
+    ][:3]
+    return closed, warnings
+
+
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     batch_id = data.get("batch_id")
@@ -536,13 +546,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                         extracted_item["_needs_review"] = True
                     extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
                     extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
-                    _closed = classify_closed_result(record.get("raw_text"))
+                    _closed, _warn = closed_label_and_warnings(record, semantic_projection)
                     if _closed:
                         extracted_item["_closed_result"] = _closed
                         closed_result_count += 1
-                    extracted_item["_value_warnings"] = [
-                        str(i.get("reason_ar")) for i in (semantic_projection.get("semantic_issues") or []) if isinstance(i, dict) and i.get("reason_ar")
-                    ][:3]
+                    extracted_item["_value_warnings"] = _warn
                     extracted_items.append(extracted_item)
             forwarding_service = HistoricalForwardingService()
             auto_progression = forwarding_service.auto_progress_canonical_batch(
