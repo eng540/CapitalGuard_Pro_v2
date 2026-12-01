@@ -752,6 +752,8 @@ class HistoricalForwardingService:
             "lifecycle_status": result.get("lifecycle_status"),
             "coverage_status": run.coverage_status,
             "replay_run_id": run.id,
+            "decision_time_source": (getattr(materialization, "provenance_json", None) or {}).get("decision_time_source"),
+            "decision_timestamp": HistoricalForwardingService._utc(materialization.signal.decision_timestamp).isoformat() if getattr(materialization, "signal", None) is not None else None,
         })
         return item
 
@@ -1089,6 +1091,8 @@ class HistoricalForwardingService:
                         "coverage_ratio": coverage_ratio,
                         "coverage_start": actual_start.isoformat() if actual_start else None,
                         "coverage_end": actual_end.isoformat() if actual_end else None,
+                        "decision_time_source": (getattr(materialization, "provenance_json", None) or {}).get("decision_time_source"),
+                        "decision_timestamp": self._utc(signal.decision_timestamp).isoformat(),
                     })
                     replay_statuses.append(result_status)
                     if result_status == "FAILED":

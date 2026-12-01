@@ -93,6 +93,16 @@ _INTERNAL_FIELDS = {
 _KNOWN_REPLAY_STATUSES = {"NOT_MATERIALIZED", "ALREADY_REGISTERED", "BLOCKED", "REVIEW_REQUIRED", "REPLAY_PENDING", "FAILED", "REPLAY_FAILED", "PROGRESSION_FAILED", "PROVIDER_UNAVAILABLE", "PARTIAL_WINDOW", "PARTIAL"}
 
 
+def _simulation_start_line(replay: dict) -> str:
+    """Where the simulation started and why: the time the message states, or the forward time."""
+    source = str(replay.get("decision_time_source") or "").upper()
+    stamp = replay.get("decision_timestamp")
+    if source not in {"TEXT_POSTED", "FORWARD"} or not stamp:
+        return ""
+    label = "من وقت مذكور في نص الرسالة لعدم توفر وقت تيليجرام" if source == "TEXT_POSTED" else "من وقت الرسالة الأصلية في تيليجرام"
+    return f"🕒 بداية المحاكاة: {_source_time_text(stamp)} ({label})"
+
+
 def _partial_reason_line(replay: dict) -> str:
     """One specific Arabic reason for a replay that has no final result. Never the generic 'not finished' line."""
     if str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or str(replay.get("materialization_status") or "").upper() == "BLOCKED":
@@ -439,6 +449,9 @@ def build_single_result_card(
             replay = dict(replay)
             replay["lifecycle_status"] = "ACTIVE_POSITION" if replay_status == "ACTIVE" else "PENDING_ORDER"
         lines.extend(format_financial_replay_result(replay))
+        _start_line = _simulation_start_line(replay)
+        if _start_line:
+            lines.append(_start_line)
         if replay.get("market_assumed"):
             series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             if replay.get("market_fallback"):

@@ -108,7 +108,11 @@ def build_routing_record(
     text (the source of provenance); `model_info` is optional {model, provider, version} recorded as given."""
     local = local_data if local_data is not None else {}
     resolved_clean = decision.outcome in (AI_PARSED, LOCAL_PARSED) and not decision.conflicts and decision.failure_class is None
-    final_targets = [t for t in ((decision.data or {}).get("targets") or []) if isinstance(t, dict)]
+    from capitalguard.application.services.range_top_targets import drop_range_tops
+
+    _all_targets = [t for t in ((decision.data or {}).get("targets") or []) if isinstance(t, dict)]
+    _kept = drop_range_tops([t.get("price") for t in _all_targets], raw_text)
+    final_targets = [t for t in _all_targets if t.get("price") in _kept] if len(_kept) != len(_all_targets) else _all_targets
     record: dict[str, Any] = {
         "version": ROUTING_RECORD_VERSION,
         "resolution": RESOLVED if resolved_clean else UNRESOLVED,
@@ -119,7 +123,7 @@ def build_routing_record(
         "raw_text_sha256": raw_text_sha256(raw_text),
         "local_reading": _plain({k: local.get(k) for k in ("asset", "side", "entry", "stop_loss", "targets", "unbound_pct_tokens")}),
         "ai_candidate": _plain(decision.ai_candidate) if decision.ai_candidate is not None else None,
-        "final_reading": _plain({k: (decision.data or {}).get(k) for k in ("asset", "side", "entry", "stop_loss", "targets")}),
+        "final_reading": _plain({**{k: (decision.data or {}).get(k) for k in ("asset", "side", "entry", "stop_loss")}, "targets": final_targets if final_targets is not _all_targets else (decision.data or {}).get("targets")}),
         "allocation_provenance": allocation_provenance(local, final_targets),
         "model_info": {str(k): str(v) for k, v in (model_info or {}).items()} or None,
     }

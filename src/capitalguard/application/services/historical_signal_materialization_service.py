@@ -71,7 +71,16 @@ class HistoricalSignalMaterializationService:
         revision = session.get(HistoricalMessageRevision, draft.revision_id)
         if revision is None or revision.message_id is None or revision.evidence_id is None:
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:PROVENANCE_INCOMPLETE")
-        source_timestamp = self._utc(revision.source_timestamp)
+        source_timestamp = self._utc(revision.source_timestamp) if revision.source_timestamp is not None else None
+        from capitalguard.application.services.claimed_post_time import SOURCE_FORWARD, SOURCE_TEXT, claimed_post_time
+        if source_timestamp is not None:
+            # Telegram's original message time is always the simulation start.
+            decision_time, decision_time_source = source_timestamp, SOURCE_FORWARD
+        else:
+            claimed_time = claimed_post_time(revision.raw_text, None)
+            if claimed_time is None:
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SOURCE_TIMESTAMP_MISSING")
+            decision_time, decision_time_source = claimed_time, SOURCE_TEXT
 
         from capitalguard.application.services.historical_single_truth import single_truth_record, projection_from_record
         from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
@@ -145,7 +154,7 @@ class HistoricalSignalMaterializationService:
             stop_loss=Decimal(str(values["STOP_LOSS"])) if "STOP_LOSS" in values else None,
             targets=target_values,
             market=stated_market,
-            decision_timestamp=source_timestamp,
+            decision_timestamp=decision_time,
             status="MATERIALIZED",
             trust_tier="UNVERIFIED",
             confidence_score=Decimal(str(draft.confidence_score or 0)),
@@ -162,14 +171,16 @@ class HistoricalSignalMaterializationService:
                 revision_id=revision.id,
                 evidence_id=revision.evidence_id,
                 materialization_kind=draft.draft_kind,
-                source_timestamp=source_timestamp,
+                source_timestamp=decision_time,
                 provenance_json={
                     "draft_id": draft.id,
                     "candidate_ids": candidate_ids,
                     "revision_id": revision.id,
                     "canonical_message_id": revision.message_id,
                     "evidence_id": revision.evidence_id,
-                    "source_timestamp": source_timestamp.isoformat(),
+                    "source_timestamp": source_timestamp.isoformat() if source_timestamp is not None else None,
+                    "decision_time_source": decision_time_source,
+                    "decision_timestamp": decision_time.isoformat(),
                 },
             )
             session.add(materialization)
