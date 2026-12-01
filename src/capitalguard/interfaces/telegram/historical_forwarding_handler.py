@@ -804,6 +804,10 @@ def _card_data_with_reading(parsed_data: dict, materialized_data: dict, reading:
     market = (materialized_data or {}).get("market")
     if market and not merged.get("market"):
         merged["market"] = market
+    if not merged.get("market") and parsed_data.get("market"):
+        # A duplicate notice carries the stored signal's market and no projection; the reading (routing record) has no
+        # market key, so without this the card says "unspecified" for a market the first card showed.
+        merged["market"] = parsed_data["market"]
     high = (materialized_data or {}).get("entry_high")
     if high and not merged.get("entry_high") and str((materialized_data or {}).get("entry")) == str(merged.get("entry")):
         merged["entry_high"] = high  # same entry in both sources: the stated range's second price is display-only
