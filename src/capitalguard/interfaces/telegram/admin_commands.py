@@ -472,9 +472,9 @@ _EVAL_TASKS: set = set()
 
 async def chart_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only, read-only. /charteval as the caption of a photo, or as a reply to a photo.
-    Runs the image through the ai-service (strict signal parse, then the chart-levels pass when enabled)
-    and replies with the raw result. Nothing is saved, no trade is touched, no card is sent.
-    Shares the single eval slot with /extracteval so an in-flight eval is never interrupted."""
+    Calls the ai-service /ai/chart_levels eval endpoint (gated there by CHART_EVAL_ENDPOINT_ENABLED,
+    Telegram file hosts only) and replies with the raw result. Nothing is saved, no trade is touched,
+    no card is sent. Shares the single eval slot with /extracteval so an in-flight eval is never interrupted."""
     import asyncio
     import json as _json
     if not _is_admin(update.effective_chat.id):

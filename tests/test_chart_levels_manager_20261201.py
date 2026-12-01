@@ -177,3 +177,63 @@ def test_chart_levels_proxy_passes_chart_levels_through():
 
     out2 = _run(service.parse_image_from_file_id(1, "fid"))
     assert out2["chart_levels"]["asset"] == "FETUSDT"  # parse_image pass-through keeps chart_levels too
+
+
+# --- reviewer HIGH: the real endpoint builds a valid ParseResponse from the real reader dict ---
+
+def _reader_success_dict():
+    """Byte-shape of what chart_levels_parser.parse_chart_levels returns on success (nested model_info, bools)."""
+    return {
+        "status": "success",
+        "chart_levels": {
+            "kind": "chart_levels", "asset": "FETUSDT",
+            "levels": [{"price": "0.228", "role": "target", "level_class": "LABELED"}],
+            "source": "image", "dual_read": True, "independent_routes": True,
+        },
+        "model_info": {"first": {"route": "r1", "model": "m1"},
+                       "second": {"route": "r2", "model": "m2"}, "independent": True},
+    }
+
+
+def test_parse_response_accepts_real_chart_success_dict():
+    """Direct pydantic construction with the exact reader dict (reviewer could not run pydantic; this is the real call)."""
+    schemas = importlib.import_module("schemas")
+    d = _reader_success_dict()
+    resp = schemas.ParseResponse(
+        status="success", data=None,
+        chart_levels=schemas.ChartLevelsData(**d["chart_levels"]),
+        model_info=d["model_info"], parser_path_used="chart_levels",
+    )
+    assert resp.chart_levels.independent_routes is True
+    assert resp.model_info["second"]["model"] == "m2"
+    assert resp.chart_levels.levels[0].level_class == "LABELED"
+
+
+def test_chart_levels_endpoint_real_call_success(monkeypatch):
+    """Through the endpoint function itself; only the network boundary is patched."""
+    monkeypatch.setenv("CHART_EVAL_ENDPOINT_ENABLED", "1")
+    main_mod = importlib.import_module("main")
+    schemas = importlib.import_module("schemas")
+    import services.chart_levels_parser as clp2
+    req = schemas.ImageParseRequest(user_id=1, image_url="https://api.telegram.org/file/bot123/photos/x.jpg")
+    with patch.object(clp2, "parse_chart_levels", new=AsyncMock(return_value=_reader_success_dict())):
+        resp = _run(main_mod.chart_levels_eval(req))
+    assert resp.status == "success"
+    assert resp.data is None
+    assert resp.chart_levels.independent_routes is True
+    assert resp.model_info["independent"] is True
+
+
+def test_chart_levels_endpoint_gate_and_host_check(monkeypatch):
+    main_mod = importlib.import_module("main")
+    schemas = importlib.import_module("schemas")
+    req = schemas.ImageParseRequest(user_id=1, image_url="https://api.telegram.org/file/bot123/photos/x.jpg")
+    monkeypatch.delenv("CHART_EVAL_ENDPOINT_ENABLED", raising=False)
+    with pytest.raises(Exception) as off:
+        _run(main_mod.chart_levels_eval(req))
+    assert "404" in str(off.value)
+    monkeypatch.setenv("CHART_EVAL_ENDPOINT_ENABLED", "1")
+    bad = schemas.ImageParseRequest(user_id=1, image_url="https://evil.example.com/x.jpg")
+    with pytest.raises(Exception) as host:
+        _run(main_mod.chart_levels_eval(bad))
+    assert "400" in str(host.value)

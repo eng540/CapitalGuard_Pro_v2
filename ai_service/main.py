@@ -174,11 +174,18 @@ async def read_signal(request: Request):
 async def chart_levels_eval(request: ImageParseRequest):
     """Lab/eval only (design v5 Part 3): run the chart-levels pass directly, independent of
     CHART_READING_ENABLED, so prod /parse_image stays byte-identical while the lab measures.
-    Read-only: nothing is stored, no trade is touched. The ai-service is internal-only on the
-    private network; the bot exposes this to admins as /charteval."""
+    Gated by CHART_EVAL_ENDPOINT_ENABLED (default off = 404, prod exposure exactly as today) and
+    accepts only Telegram file hosts. Read-only: nothing is stored, no trade is touched."""
+    from urllib.parse import urlparse
     from services import chart_levels_parser
+    if os.getenv("CHART_EVAL_ENDPOINT_ENABLED", "0").lower() not in {"1", "true", "yes"}:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if (urlparse(str(request.image_url)).hostname or "").lower() != "api.telegram.org":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only Telegram file URLs are accepted.")
     try:
         result = await chart_levels_parser.parse_chart_levels(str(request.image_url))
+    except HTTPException:
+        raise
     except Exception as exc:
         log.error("chart-levels eval failed type=%s", type(exc).__name__)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="chart levels eval failed")

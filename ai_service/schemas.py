@@ -66,6 +66,7 @@ class ChartLevelsData(BaseModel):
     levels: List[ChartLevelItem] = []
     source: str = "image"
     dual_read: bool = True
+    independent_routes: bool = False  # True only when the two reads used different routes
 
 class ParseResponse(BaseModel):
     """
@@ -77,7 +78,7 @@ class ParseResponse(BaseModel):
     parser_path_used: Optional[str] = None # 'regex', 'llm', 'vision', 'failed'
     error: Optional[str] = None
     error_code: Optional[str] = None
-    model_info: Optional[Dict[str, str]] = None  # {provider, model, route} of the AI route that answered, when AI answered
+    model_info: Optional[Dict[str, Any]] = None  # {provider, model, route} when flat; nested {first, second, independent} for chart dual-reads
     chart_levels: Optional[ChartLevelsData] = None  # image-only levels read; present only when data is None
 
 # ❌ REMOVED: CorrectionResponse
