@@ -402,6 +402,31 @@ def liveness_check():
     return {"status": "ok", "runtime_status": app.state.runtime_status}
 
 
+
+STUCK_RECEIPT_AFTER_SECONDS = 600
+
+
+def _stuck_receipt_count() -> int | None:
+    """Count of forwarded-signal receipts still STAGED after STUCK_RECEIPT_AFTER_SECONDS (no card, no verdict).
+    Counts only, no content. None when the count could not be read; never raises."""
+    try:
+        from datetime import datetime, timedelta, timezone
+        from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
+        from capitalguard.infrastructure.db.uow import session_scope
+        from sqlalchemy import func, select
+
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=STUCK_RECEIPT_AFTER_SECONDS)
+        with session_scope() as session:
+            return int(session.execute(
+                select(func.count()).select_from(HistoricalForwardReceipt).where(
+                    HistoricalForwardReceipt.validation_status == "STAGED",
+                    HistoricalForwardReceipt.created_at < cutoff,
+                )
+            ).scalar() or 0)
+    except Exception:
+        return None
+
+
 @app.get("/ready", status_code=200, tags=["System"])
 def readiness_check():
     """Dependency readiness with explicit degraded background-task reporting.
@@ -434,6 +459,8 @@ def readiness_check():
         "alert_stream": "binance-um-futures-aggtrade",
         "alert_symbols_watched": len(symbol_ages),
         "alert_degraded_symbols": len(degraded_symbols),
+        # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
+        "historical_stuck_receipts": _stuck_receipt_count(),
     }
     if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
