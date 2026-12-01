@@ -25,6 +25,8 @@ def test_count_only_old_auto_staged_receipts():
             _row(3, "INGESTED", 900, auto),    # finished
             _row(4, "STAGED", 900, {}),        # manual batch waits for the user by design
             _row(5, "STAGED", 5000, auto),     # stuck
+            _row(6, "STAGED", 900, {**auto, "ai_routing": {"outcome": "LOCAL_KEPT"}}),  # has a verdict, waits for the user
+            _row(7, "STAGED", 200000, auto),   # older than a day: not a recent failure
         ])
         s.commit()
         assert m._count_stuck_receipts(s) == 2

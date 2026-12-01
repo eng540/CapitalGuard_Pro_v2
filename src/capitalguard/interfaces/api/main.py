@@ -404,22 +404,26 @@ def liveness_check():
 
 
 STUCK_RECEIPT_AFTER_SECONDS = 600
+STUCK_RECEIPT_MAX_AGE_SECONDS = 86400
 STUCK_RECEIPT_CACHE_SECONDS = 60
 _STUCK_CACHE: dict = {"value": None, "at": 0.0, "running": False}
 
 
 def _count_stuck_receipts(session, now=None) -> int:
-    """Auto-intake (DIRECT_AUTO) receipts still STAGED after STUCK_RECEIPT_AFTER_SECONDS: no card and no verdict.
-    Manual batches wait for the user by design and are not counted. Counts only, no content."""
+    """Auto-intake (DIRECT_AUTO) receipts from the last STUCK_RECEIPT_MAX_AGE_SECONDS that are still STAGED after
+    STUCK_RECEIPT_AFTER_SECONDS with no AI routing record at all: the reading never arrived and no verdict was
+    stored (like receipt 98). A receipt that has a record (even LOCAL_KEPT or REVIEW_REQUIRED) got its verdict and
+    waits for the user by design, so it is not counted. Manual batches are not counted. Counts only, no content."""
     from datetime import datetime, timedelta, timezone
     from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
     from sqlalchemy import select
 
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=STUCK_RECEIPT_AFTER_SECONDS)
+    oldest = (now or datetime.now(timezone.utc)) - timedelta(seconds=STUCK_RECEIPT_MAX_AGE_SECONDS)
     rows = session.execute(
-        select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at < cutoff).limit(500)
+        select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at < cutoff, R.created_at > oldest).limit(500)
     ).all()
-    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO")
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and "ai_routing" not in meta)
 
 
 def _refresh_stuck_receipts() -> None:
