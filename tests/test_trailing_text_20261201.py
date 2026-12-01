@@ -23,18 +23,38 @@ def test_describe_trailing_unset(bad):
     assert describe_trailing(bad, "LONG") == "Trailing distance not set"
 
 
-def test_boundary_matches_engine_actual_behaviour():
+def _engine(config=None):
     from capitalguard.application.strategy.engine import StrategyEngine
-    eng = StrategyEngine(lifecycle_service=None, config={"percentage_threshold": 10}) if "config" in StrategyEngine.__init__.__code__.co_varnames else None
-    if eng is None:
-        pytest.skip("engine config not injectable")
-    def sl(val):
-        a = asyncio.run(eng.evaluate({"id": 1, "status": "ACTIVATED", "side": "LONG", "entry": "100", "stop_loss": "50",
-            "profit_stop_active": True, "profit_stop_mode": "TRAILING", "profit_stop_trailing_value": val},
-            {"high": "200", "low": "199", "close": "200", "ts": 1}))
-        return a[0].new_sl
-    assert sl("10") == D("180")      # 10% of 200
-    assert sl("12") == D("188")      # 12 as a price distance
+    return StrategyEngine(lifecycle_service=None, config=config)  # fails loudly if the signature changes
+
+
+def _sl(eng, val):
+    a = asyncio.run(eng.evaluate({"id": 1, "status": "ACTIVATED", "side": "LONG", "entry": "100", "stop_loss": "50",
+        "profit_stop_active": True, "profit_stop_mode": "TRAILING", "profit_stop_trailing_value": val},
+        {"high": "200", "low": "199", "close": "200", "ts": 1}))
+    return a[0].new_sl
+
+
+def test_boundary_matches_engine_actual_behaviour_default_and_production_config():
+    from capitalguard.domain.protection_policy import TRAILING_PERCENT_MAX
+    for eng in (_engine(), _engine({"percentage_threshold": TRAILING_PERCENT_MAX, "min_sl_move": "0"})):
+        assert _sl(eng, "10") == D("180")      # 10% of 200
+        assert _sl(eng, "12") == D("188")      # 12 as a price distance
+
+
+def test_production_config_threshold_is_the_displayed_constant():
+    """boot.py must pass the same threshold the prompt/notice describe; a literal there would let them drift."""
+    import re, capitalguard.boot as boot
+    from capitalguard.domain.protection_policy import TRAILING_PERCENT_MAX
+    src = open(boot.__file__, encoding="utf-8").read()
+    m = re.search(r'"percentage_threshold":\s*([^,}]+)', src)
+    assert m and m.group(1).strip() == "TRAILING_PERCENT_MAX", "boot.py must use the shared constant, found: %r" % (m and m.group(1))
+    assert TRAILING_PERCENT_MAX == D("10")
+
+
+def test_a_different_configured_threshold_would_change_engine_but_not_the_text():
+    # documents the coupling: text uses the constant, so any other config value must fail the test above
+    assert _sl(_engine({"percentage_threshold": 5}), "10") == D("190")  # 10 > 5 -> price distance
 
 
 def test_prompt_and_notice_text_in_handlers():
