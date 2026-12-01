@@ -64,6 +64,8 @@ AUTO_JOB_PREFIX = "frictionless-historical"
 AUTO_DEBOUNCE_SECONDS = 3
 SHADOW_WAIT_SECONDS = 45
 FINALIZE_TIMEOUT_SECONDS = 150
+PROVIDER_FAILURE_CLASSES = frozenset({"AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED", "AI_PROVIDER_UNAVAILABLE", "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED"})
+AI_UNAVAILABLE_REASON_AR = "خدمة قراءة الصور/النصوص بالذكاء الاصطناعي كانت غير متاحة وقت المعالجة، لذلك لم تُقرأ القيم. الرسالة محفوظة؛ أعد إرسالها لاحقًا."
 PREVIEW_ACTION_PREFIX = "historical-preview"
 AUTO_PROGRESS_MESSAGE_KEY = "frictionless_auto_progress_message_id"
 AUTO_REPLY_TO_KEY = "frictionless_auto_reply_to_message_id"
@@ -253,7 +255,12 @@ def _receipt_review_reasons(session, receipt_id) -> list:
         if not receipt_id:
             return []
         receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
-        return review_reasons_ar(dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing"))
+        record = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
+        reasons = review_reasons_ar(record)
+        if not reasons and isinstance(record, dict) and record.get("failure_class") in PROVIDER_FAILURE_CLASSES:
+            # The AI service was busy or down: say so, instead of the misleading "values did not match the text".
+            return [AI_UNAVAILABLE_REASON_AR]
+        return reasons
     except Exception:
         return []
 

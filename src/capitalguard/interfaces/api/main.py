@@ -404,27 +404,54 @@ def liveness_check():
 
 
 STUCK_RECEIPT_AFTER_SECONDS = 600
+STUCK_RECEIPT_CACHE_SECONDS = 60
+_STUCK_CACHE: dict = {"value": None, "at": 0.0, "running": False}
+
+
+def _count_stuck_receipts(session, now=None) -> int:
+    """Auto-intake (DIRECT_AUTO) receipts still STAGED after STUCK_RECEIPT_AFTER_SECONDS: no card and no verdict.
+    Manual batches wait for the user by design and are not counted. Counts only, no content."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
+    from sqlalchemy import select
+
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=STUCK_RECEIPT_AFTER_SECONDS)
+    rows = session.execute(
+        select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at < cutoff).limit(500)
+    ).all()
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO")
+
+
+def _refresh_stuck_receipts() -> None:
+    """Background thread: /ready never waits for the DB. A 1s statement timeout bounds the query on Postgres."""
+    import time
+    try:
+        from capitalguard.infrastructure.db.uow import session_scope
+        from sqlalchemy import text
+
+        with session_scope() as session:
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(text("SET LOCAL statement_timeout = 1000"))
+            _STUCK_CACHE["value"] = _count_stuck_receipts(session)
+    except Exception:
+        _STUCK_CACHE["value"] = None
+    finally:
+        _STUCK_CACHE["at"] = time.monotonic()
+        _STUCK_CACHE["running"] = False
 
 
 def _stuck_receipt_count() -> int | None:
-    """Count of forwarded-signal receipts still STAGED after STUCK_RECEIPT_AFTER_SECONDS (no card, no verdict).
-    Counts only, no content. None when the count could not be read; never raises."""
+    """Cached count (None = unknown). Starts a background refresh when the cache is older than 60s; never blocks, never raises."""
+    import threading
+    import time
     try:
-        from datetime import datetime, timedelta, timezone
-        from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
-        from capitalguard.infrastructure.db.uow import session_scope
-        from sqlalchemy import func, select
-
-        cutoff = datetime.now(timezone.utc) - timedelta(seconds=STUCK_RECEIPT_AFTER_SECONDS)
-        with session_scope() as session:
-            return int(session.execute(
-                select(func.count()).select_from(HistoricalForwardReceipt).where(
-                    HistoricalForwardReceipt.validation_status == "STAGED",
-                    HistoricalForwardReceipt.created_at < cutoff,
-                )
-            ).scalar() or 0)
+        stale = time.monotonic() - float(_STUCK_CACHE["at"]) > STUCK_RECEIPT_CACHE_SECONDS
+        if stale and not _STUCK_CACHE["running"]:
+            _STUCK_CACHE["running"] = True
+            threading.Thread(target=_refresh_stuck_receipts, name="stuck-receipts", daemon=True).start()
     except Exception:
-        return None
+        _STUCK_CACHE["running"] = False
+    return _STUCK_CACHE["value"]
 
 
 @app.get("/ready", status_code=200, tags=["System"])
