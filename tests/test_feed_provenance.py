@@ -770,3 +770,15 @@ async def test_flush_loop_writes_last_price_after_burst(monkeypatch):
         except asyncio.CancelledError:
             pass
     assert cache.set_calls and cache.set_calls[-1][1] == 3.0
+
+
+def test_health_snapshot_reports_pull_rate_and_samples_loop_thread_only_when_backed_up():
+    import threading
+    svc = _svc()
+    svc._bg_thread = threading.main_thread()
+    line = svc._health_snapshot()
+    assert "pulls_last_interval=0" in line and "loop_hot" not in line
+    svc._router_pulled = 7
+    assert "pulls_last_interval=7" in svc._health_snapshot()
+    hot = svc._sample_loop_thread(samples=3, interval_s=0.001)
+    assert hot.startswith("loop_hot=[(")

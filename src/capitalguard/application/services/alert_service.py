@@ -253,13 +253,36 @@ class AlertService:
             if loop is not None and loop.is_running():
                 loop.stop()
 
+    def _sample_loop_thread(self, samples: int = 40, interval_s: float = 0.025) -> str:
+        """Diagnostic only (runs in the watchdog thread, about 1s, only while price_queue is backed up): where the
+        alert loop thread spends its time. Returns the top innermost frames by sample count; changes no behavior."""
+        thread = getattr(self, "_bg_thread", None)
+        ident = getattr(thread, "ident", None)
+        if ident is None:
+            return ""
+        import sys
+        counts: Dict[str, int] = {}
+        for _ in range(samples):
+            frame = sys._current_frames().get(ident)
+            if frame is not None:
+                code = frame.f_code
+                key = f"{code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}:{code.co_name}"
+                counts[key] = counts.get(key, 0) + 1
+            time.sleep(interval_s)
+        top = sorted(counts.items(), key=lambda kv: -kv[1])[:4]
+        return f"loop_hot={top} "
+
     def _health_snapshot(self) -> str:
         """Diagnostic line: price_queue depth, router lag (now and max since last line), non-empty symbol queues."""
         lag = getattr(self, "_router_lag_s", None)
         lag_max = getattr(self, "_router_lag_max_s", 0.0)
         self._router_lag_max_s = 0.0
         sq = sorted(((k, q.qsize()) for k, q in list(self._symbol_queues.items()) if q.qsize()), key=lambda kv: -kv[1])[:5]
-        return (f"AlertHealth: price_queue={self.price_queue.qsize() if self.price_queue else None}/{ROUTER_QUEUE_SIZE} "
+        pulled = getattr(self, "_router_pulled", 0)
+        pulls = pulled - getattr(self, "_router_pulled_prev", 0)
+        self._router_pulled_prev = pulled
+        hot = self._sample_loop_thread() if (self.price_queue is not None and self.price_queue.qsize() > 1000) else ""
+        return (f"AlertHealth: pulls_last_interval={pulls} {hot}price_queue={self.price_queue.qsize() if self.price_queue else None}/{ROUTER_QUEUE_SIZE} "
                 f"router_lag_s={None if lag is None else round(lag, 1)} router_lag_max_s={round(lag_max, 1)} "
                 f"since_last_pull_s={None if getattr(self, '_last_pull_at', None) is None else round(time.monotonic() - self._last_pull_at, 1)} "
                 f"symbol_queues={dict(sq)} degraded={sorted(self._degraded_symbols)}")
@@ -493,6 +516,7 @@ class AlertService:
             try:
                 payload = await self.price_queue.get()
                 self._last_pull_at = time.monotonic()
+                self._router_pulled = getattr(self, "_router_pulled", 0) + 1
 
                 # ── Stream control messages (not ticks; never counted as liveness) ──
                 # Controls are dispatched INTO the per-symbol worker queues, in
