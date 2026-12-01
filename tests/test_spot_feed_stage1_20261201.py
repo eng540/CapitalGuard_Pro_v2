@@ -244,3 +244,21 @@ def test_unlisted_spot_symbol_counts_as_silent_not_red():
     assert m._spot_silent_count(svc, ages) == 1
     ages_old = {"BTCUSDT:Spot": 2.0, "1000PEPEUSDT:Spot": m.SPOT_SILENT_SECONDS + 1}
     assert m._spot_silent_count(svc, ages_old) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["spot", "SPOT", "Spot", " spot "])
+async def test_real_builder_and_index_key_canonical_for_any_stored_spot_case(stored):
+    """Builder-level: a real Recommendation ORM object with a non-canonical stored market goes through
+    build_trigger_data_from_orm and add_trigger_data and lands under ADAUSDT:Spot."""
+    from decimal import Decimal
+    from capitalguard.infrastructure.db.models import Recommendation, User
+    svc = _svc()
+    svc.active_triggers = {}
+    rec = Recommendation(id=15, asset="ADAUSDT", side="LONG", entry=Decimal("0.15"), stop_loss=Decimal("0.14"),
+                         targets=[{"price": "0.17", "close_percent": 100.0}], market=stored, analyst_id=1)
+    rec.analyst = User(telegram_user_id=111)
+    data = svc.build_trigger_data_from_orm(rec)
+    assert data is not None and data["market"] == "Spot"
+    await svc.add_trigger_data(data)
+    assert list(svc.active_triggers.keys()) == ["ADAUSDT:Spot"]
