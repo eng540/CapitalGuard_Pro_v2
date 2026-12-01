@@ -77,10 +77,11 @@ def recover_stale(session, now: Optional[datetime] = None) -> int:
     return int(res.rowcount or 0)
 
 
-def claim_due(session, now: Optional[datetime] = None, limit: int = 5) -> List[AiRetryJob]:
+def claim_due(session, now: Optional[datetime] = None, limit: int = 5, max_age_seconds: Optional[int] = None) -> List[AiRetryJob]:
     t = _now(now)
+    age_filter = [AiRetryJob.created_at >= t-timedelta(seconds=max_age_seconds)] if max_age_seconds is not None else []
     ids = session.execute(
-        select(AiRetryJob.id, AiRetryJob.status).where(AiRetryJob.status.in_((QUEUED, EXHAUSTED)), AiRetryJob.next_attempt_at <= t)
+        select(AiRetryJob.id, AiRetryJob.status).where(AiRetryJob.status.in_((QUEUED, EXHAUSTED)), AiRetryJob.next_attempt_at <= t, *age_filter)
         .order_by(AiRetryJob.next_attempt_at).limit(limit)
     ).all()
     claimed: List[AiRetryJob] = []

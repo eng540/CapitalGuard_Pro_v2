@@ -70,7 +70,7 @@ class Msg:
 
 
 def _upd(chat, msg):
-    return SimpleNamespace(effective_chat=SimpleNamespace(id=chat), message=msg)
+    return SimpleNamespace(effective_chat=SimpleNamespace(id=chat, type="private"), message=msg)
 
 
 def test_command_is_admin_only(monkeypatch):
@@ -319,9 +319,9 @@ def _reader_error(code, headers, monkeypatch):
     return ei.value
 
 
-def test_retry_after_header_is_honored_and_capped_at_120(monkeypatch):
+def test_retry_after_header_is_honored_without_shortening_server_cooldown(monkeypatch):
     assert _reader_error(429, {"retry-after": "7"}, monkeypatch).retry_after == 7.0
-    assert _reader_error(429, {"retry-after": "9999"}, monkeypatch).retry_after == 120.0
+    assert _reader_error(429, {"retry-after": "9999"}, monkeypatch).retry_after == 9999.0
     assert _reader_error(429, {}, monkeypatch).retry_after is None
     assert _reader_error(429, {"retry-after": "soon"}, monkeypatch).retry_after is None
 

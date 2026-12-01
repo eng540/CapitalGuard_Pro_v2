@@ -47,7 +47,7 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
     if resp.status_code != 200:
         ra = None
         try:
-            ra = min(120.0, float(resp.headers.get("retry-after"))) if resp.headers.get("retry-after") else None
+            ra = max(0.0, float(resp.headers.get("retry-after"))) if resp.headers.get("retry-after") else None
         except (TypeError, ValueError):
             ra = None
         raise S.AiProviderError(str(resp.status_code), transient=resp.status_code == 429 or resp.status_code >= 500, retry_after=ra)
@@ -162,7 +162,7 @@ def _journal(path: Optional[str], row: dict) -> None:
 
 
 async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, sink: Optional[list] = None,
-                   item_timeout: float = ITEM_TIMEOUT, journal: Optional[str] = None, inflight: Optional[list] = None, **reader_kw) -> dict:
+                   item_timeout: float = ITEM_TIMEOUT, progress=None, journal: Optional[str] = None, inflight: Optional[list] = None, **reader_kw) -> dict:
     """items: [{"id": str, "text": str}] with unique ids (duplicates raise ValueError). Sequential, paced by the bot-process
     provider gate (the live path does not use it).
     Every finished item is appended to `sink` and to the private journal as it completes, so an abort or a failed
@@ -193,6 +193,8 @@ async def evaluate(items: list, ai_call=call_reader, max_reasks: int = 2, sink: 
                    "error": out.error}
         results.append(row)
         _journal(journal, row)
+        if progress is not None:
+            progress(results)
         if inflight is not None:
             inflight[:] = []
         if n % PROGRESS_EVERY == 0:

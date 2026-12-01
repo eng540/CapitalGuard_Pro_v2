@@ -14,6 +14,13 @@ BUSY_CLS = "AI_PROVIDER_UNAVAILABLE"
 T0 = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _explicit_retry_release(monkeypatch):
+    # Tests exercise retry machinery under an explicit synthetic useful-age policy, not production defaults.
+    monkeypatch.setenv("AI_RETRY_RELEASE_ENABLED", "1")
+    monkeypatch.setenv("AI_RETRY_MAX_AGE_SECONDS", "999999999")
+
+
 def _enq(s, uid=1, now=T0):
     return q.enqueue(s, update_id=uid, chat_id=5, telegram_user_id=9, update_json={"update_id": uid}, now=now)
 
@@ -377,3 +384,28 @@ def test_a_failed_album_lookup_never_stops_the_job_from_being_queued(db_session,
     p = _album_update(51, "ALB9")
     assert asyncio.run(hr.defer_provider_failure(p, db_session, BUSY_CLS)) is True
     assert q.get_by_update_id(db_session, 51).status == q.QUEUED and p.message.sent == [hr.PROCESSING_NOTE]
+
+
+def test_paused_sweeper_preserves_payload_status_attempts(monkeypatch,db_session):
+    monkeypatch.delenv('AI_RETRY_RELEASE_ENABLED',raising=False)
+    j=_enq(db_session,uid=902)
+    before=(j.status,j.attempts,dict(j.update_json))
+    monkeypatch.setattr(hr,'session_scope',lambda:(_ for _ in ()).throw(AssertionError('paused must not touch DB')))
+    asyncio.run(hr.sweep_job_callback(SimpleNamespace(job_queue=None)))
+    asyncio.run(hr.retry_job_callback(SimpleNamespace(job=SimpleNamespace(data={'job_id':j.id}))))
+    assert (j.status,j.attempts,j.update_json)==before
+
+
+def test_age_filter_holds_old_rows_without_mutation(db_session):
+    j=_enq(db_session,uid=903)
+    j.created_at=T0
+    db_session.flush()
+    assert q.claim_due(db_session,now=T0+timedelta(days=2),max_age_seconds=3600)==[]
+    assert j.status==q.QUEUED and j.attempts==0 and j.update_json is not None
+
+
+def test_release_requires_explicit_positive_age(monkeypatch):
+    monkeypatch.setenv('AI_RETRY_RELEASE_ENABLED','1')
+    for value in ('0','bad','-1',''):
+        monkeypatch.setenv('AI_RETRY_MAX_AGE_SECONDS',value)
+        assert hr.retry_release_age_seconds() is None

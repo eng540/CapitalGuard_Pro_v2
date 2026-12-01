@@ -4,6 +4,7 @@ First attempt: when every AI route failed, the message is stored (raw update) an
 note instead of a failure message. A sweeper claims due jobs and re-runs the same forward handler on the rebuilt update;
 the normal reply (card, or "not a trade idea") arrives when a route finally answers."""
 from __future__ import annotations
+import os
 
 import contextvars
 import logging
@@ -121,15 +122,37 @@ async def defer_provider_failure(update: Update, db_session, failure_class, no_s
     return True
 
 
+def retry_release_age_seconds():
+    """Default hold. No useful-age policy is invented; existing payloads remain intact.
+    An operator must approve both release and a positive useful-age limit before retries run.
+    """
+    if os.getenv("AI_RETRY_RELEASE_ENABLED", "0") != "1":
+        return None
+    try:
+        value = int(os.getenv("AI_RETRY_MAX_AGE_SECONDS", "0"))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
 async def retry_job_callback(context) -> None:
     """Runs one claimed job: rebuild the update, run the same handler, then finish or reschedule the job."""
     from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
 
+    max_age = retry_release_age_seconds()
+    if max_age is None:
+        return
     job_id = context.job.data["job_id"]
     with session_scope() as s:
         job = s.get(AiRetryJob, job_id)
         if job is None or job.status != q.RUNNING or not job.update_json:
             return  # gone, already finished, or not claimed: nothing to run
+        from datetime import datetime, timezone
+        created = job.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc)-created).total_seconds() > max_age:
+            return  # hold stale work intact, not a deletion or an automatic final verdict
         payload = dict(job.update_json)
         attempts = job.attempts
         verdict_sent = (job.last_error_code or "") == VERDICT_SENT
@@ -179,10 +202,13 @@ async def retry_job_callback(context) -> None:
 
 async def sweep_job_callback(context) -> None:
     """Every 30 s: recover jobs a restart left RUNNING, claim due ones, run each as its own short job."""
+    max_age = retry_release_age_seconds()
+    if max_age is None:
+        return  # no attempt increments or payload changes while deliberately paused
     try:
         with session_scope() as s:
             q.recover_stale(s)
-            jobs = [(j.id, j.chat_id, j.telegram_user_id) for j in q.claim_due(s)]
+            jobs = [(j.id, j.chat_id, j.telegram_user_id) for j in q.claim_due(s, max_age_seconds=max_age)]
     except Exception as exc:
         log.error("AI retry sweep failed: error_type=%s", type(exc).__name__)
         return

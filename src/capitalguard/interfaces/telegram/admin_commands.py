@@ -518,11 +518,17 @@ async def _run_extract_eval(message, items) -> None:
     sink: list = []
     inflight: list = []
     journal = ev.open_journal(ids=[str(i.get('id')) for i in items])
+    checkpoint = None
+    if (getattr(getattr(message, "chat", None), "type", None) == "private"
+            and _is_admin(getattr(message, "chat_id", None))):
+        import secrets
+        from capitalguard.application.services.eval_checkpoints import Checkpoints
+        checkpoint = Checkpoints(message, secrets.token_hex(6), [str(i.get('id')) for i in items]).start()
     aborted = None
     out = None
     try:
         try:
-            out = await asyncio.wait_for(ev.evaluate(items, sink=sink, journal=journal, inflight=inflight), timeout=ev.ITEM_TIMEOUT * n + _EVAL_JOB_MARGIN)
+            out = await asyncio.wait_for(ev.evaluate(items, sink=sink, journal=journal, inflight=inflight, progress=checkpoint.submit if checkpoint else None), timeout=ev.ITEM_TIMEOUT * n + _EVAL_JOB_MARGIN)
         except asyncio.TimeoutError:
             aborted = "job_timeout"
             log.warning("extract eval whole-job timeout after %.0fs with %d/%d item(s) done", time.monotonic() - started, len(sink), n)
@@ -542,6 +548,9 @@ async def _run_extract_eval(message, items) -> None:
         log.warning("extract eval failed: %s", type(exc).__name__)
         await _safe_reply(message, "The extraction evaluation failed (see the server log). Nothing was changed.")
         return
+    finally:
+        if checkpoint:
+            await checkpoint.close()
     delivered = []
     try:
         data = _json.dumps(out["results"], ensure_ascii=False, indent=1).encode("utf-8")
@@ -573,6 +582,8 @@ async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     import asyncio
     import json as _json
     if not _is_admin(update.effective_chat.id):
+        return
+    if getattr(update.effective_chat, "type", None) != "private":
         return
     msg = update.message
     if _EVAL_TASKS:

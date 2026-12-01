@@ -30,6 +30,12 @@ URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 T0 = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _explicit_retry_release(monkeypatch):
+    monkeypatch.setenv("AI_RETRY_RELEASE_ENABLED", "1")
+    monkeypatch.setenv("AI_RETRY_MAX_AGE_SECONDS", "999999999")
+
+
 def _body(obj):
     return {"choices": [{"message": {"content": json.dumps(obj)}}]}
 
