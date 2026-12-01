@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import time
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
@@ -30,6 +31,18 @@ from services.provider_router import get_provider_router, extract_text_response,
 from services.image_parser import _build_openai_vision_payload
 
 log = logging.getLogger(__name__)
+
+# Failure batches must not flood the logs (reviewer 2026-12-01: logging fixes accepted with rate limiting).
+# One WARNING per reason class per window; counts stay in telemetry.
+_LOG_THROTTLE_SECONDS = 60.0
+_log_throttle: Dict[str, float] = {}
+
+
+def _throttled_warning(key: str, msg: str, *args: Any) -> None:
+    now = time.monotonic()
+    if now - _log_throttle.get(key, -1e9) >= _LOG_THROTTLE_SECONDS:
+        _log_throttle[key] = now
+        log.warning(msg, *args)
 telemetry_log = logging.getLogger("ai_service.telemetry")
 
 CHART_READING_ENABLED = os.getenv("CHART_READING_ENABLED", "0").lower() in {"1", "true", "yes"}
@@ -127,6 +140,19 @@ def _extract_levels(payload: Any) -> Optional[Dict[str, Any]]:
     return {"asset": asset, "levels": levels}
 
 
+def _extract_rejection_reason(payload: Any) -> str:
+    """Reason class only (never provider text): why _extract_levels rejects this reply.
+    A model-declared no_levels is a content verdict, not a route failure; a mass price drop
+    (e.g. a currency prefix the parser refuses) is a parser limitation. Logs must tell them apart."""
+    if not isinstance(payload, dict):
+        return "bad_shape"
+    if payload.get("error"):
+        return "model_declared_no_levels"
+    if not isinstance(payload.get("levels"), list):
+        return "bad_shape"
+    return "prices_all_dropped"
+
+
 def _agree(first: Dict[str, Any], second: Dict[str, Any]) -> Dict[str, Any]:
     """Deterministic dual-read agreement: a price survives only in both reads;
     a role survives only when both reads give the same role (else unknown/PRICE_TAGGED)."""
@@ -169,6 +195,8 @@ async def _read_once(image_b64: str, mime: str, exclude_route: Optional[str] = N
             log.warning("chart-levels call failed (%s)", type(exc).__name__)
             continue
         if not (success and resp_json):
+            # Was silent: k1 failure bursts were invisible without telemetry (2026-12-01 incident).
+            _throttled_warning("route_no_reply", "chart-levels route returned no usable reply (route=%s status=%s)", route.route_name, status)
             continue
         try:
             raw_text = extract_text_response(resp_json)
@@ -191,6 +219,13 @@ async def _read_once(image_b64: str, mime: str, exclude_route: Optional[str] = N
                 "model": route.model, "levels": len(extracted["levels"]),
             }))
             return {"route": route.route_name, "model": route.model, **extracted}
+        # Was silent: the reply parsed but no level survived (model verdict or parser drop).
+        _throttled_warning(
+            _extract_rejection_reason(parsed),
+            "chart-levels read rejected (%s) route=%s",
+            _extract_rejection_reason(parsed),
+            route.route_name,
+        )
     return None
 
 

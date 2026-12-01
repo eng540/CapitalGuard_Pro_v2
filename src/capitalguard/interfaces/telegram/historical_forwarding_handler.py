@@ -18,7 +18,8 @@ from capitalguard.application.services.frictionless_ingestion_service import (
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
-from capitalguard.application.services.historical_ai_routing import NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first
+from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first
+from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
@@ -936,6 +937,28 @@ def checked_reading(data):
     return out if not _all_empty(out) else None
 
 
+async def _reply_chart_levels(message, db_session, db_user, reply, forwarded_input) -> None:
+    """Lab-only: show the image levels with plausibility and store an isolated CHART_LEVELS record.
+    Never stages, replays or executes. Failures here degrade to the plain no-signal verdict path."""
+    from capitalguard.application.services.chart_plausibility import evaluate_chart_plausibility
+    from capitalguard.application.services.chart_levels_card import build_chart_levels_card, build_record_blobs
+    from capitalguard.infrastructure.db.models import ChartLevelsRecord
+
+    levels = reply.get("chart_levels") or {}
+    as_of = getattr(forwarded_input, "source_message_timestamp", None) or datetime.now(timezone.utc)
+    plaus = await evaluate_chart_plausibility(levels, as_of, price_service=PriceService())
+    levels_blob, plaus_blob = build_record_blobs(levels, plaus)
+    db_session.add(ChartLevelsRecord(
+        chat_id=message.chat_id, message_id=message.message_id, telegram_user_id=getattr(db_user, "telegram_user_id", None),
+        levels_blob=levels_blob, plausibility_blob=plaus_blob,
+    ))
+    db_session.flush()
+    await message.reply_text(
+        build_chart_levels_card(levels, plaus),
+        reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+    )
+
+
 def unverified_reading_text(data) -> str:
     """Reply for a signal that has no verifiable channel origin (typed text, a typed photo, a hidden-origin forward).
     It is shown as a reading only: nothing is staged, replayed or executed, so it never goes through the channel card
@@ -1053,8 +1076,15 @@ async def direct_historical_forward_handler(
     file_id = ((forwarded_input.metadata or {}).get("media") or {}).get("file_id")
     if file_id and (decision is None or not decision.stage):
         # Photo whose text (if any) did not carry the signal: classify the image BEFORE staging.
-        image_decision = await route_image(lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)))
+        image_decision = await route_image(
+            lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)),
+            chart_levels_allowed=chart_levels_allowed_for(message.chat_id),  # lab review chats only; decision layer
+        )
         log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
+        if image_decision.outcome == CHART_LEVELS:
+            await _reply_chart_levels(message, db_session, db_user, image_decision.image_result, forwarded_input)
+            mark_retry_done(db_session)
+            return
         if not image_decision.stage:
             if image_decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(
                 update, db_session, image_decision.failure_class, no_signal_routes=image_decision.no_signal_routes

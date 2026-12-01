@@ -376,6 +376,8 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
 
 IMAGE_BUSY_CLASSES = frozenset({"AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED"})
 
+CHART_LEVELS = "CHART_LEVELS"  # success + empty signal data + levels-only reading; gated, lab review chats only
+
 
 @dataclass(frozen=True)
 class ImageDecision:
@@ -392,22 +394,27 @@ async def route_image(
     image_call: Callable[[], Awaitable[dict]],
     deadline_seconds: float = 60.0,
     retry_delay: float = 4.0,
+    chart_levels_allowed: bool = False,
 ) -> ImageDecision:
     """Classify one image parse BEFORE anything is staged. `image_call()` returns the service JSON (it never raises
     for service failures; failures carry an error_code). Whole-call deadline; cancellation propagates."""
     started = time.monotonic()
-    first = await _route_image_once(image_call, deadline_seconds)
+    first = await _route_image_once(image_call, deadline_seconds, chart_levels_allowed=chart_levels_allowed)
     if first.outcome == PROVIDER_FAILURE and first.failure_class in IMAGE_BUSY_CLASSES:
         # The free provider is intermittently busy (503/429): one more try after a short pause, inside the same
         # overall deadline. Any other failure, and any non-failure, is returned as is.
         remaining = deadline_seconds - (time.monotonic() - started) - retry_delay
         if remaining > 5:
             await asyncio.sleep(retry_delay)
-            return await _route_image_once(image_call, remaining)
+            return await _route_image_once(image_call, remaining, chart_levels_allowed=chart_levels_allowed)
     return first
 
 
-async def _route_image_once(image_call: Callable[[], Awaitable[dict]], deadline_seconds: float) -> ImageDecision:
+async def _route_image_once(
+    image_call: Callable[[], Awaitable[dict]],
+    deadline_seconds: float,
+    chart_levels_allowed: bool = False,
+) -> ImageDecision:
     try:
         reply = await asyncio.wait_for(image_call(), timeout=deadline_seconds)
     except AiProviderError as exc:
@@ -422,6 +429,11 @@ async def _route_image_once(image_call: Callable[[], Awaitable[dict]], deadline_
         data = reply.get("data")
         if isinstance(data, dict) and any(data.get(k) not in (None, "", [], {}) for k in ("asset", "side", "entry", "stop_loss", "targets")):
             return ImageDecision(AI_PARSED, True, reply)
+        # A levels-only reading is never a trade signal. The gate is applied here, at the decision layer, before the
+        # outcome exists (reviewer 2026-12-01): a chat outside the list gets today's exact NON_SIGNAL behavior and
+        # the chart_levels payload never leaves routing.
+        if chart_levels_allowed and isinstance(reply.get("chart_levels"), dict) and reply["chart_levels"].get("levels"):
+            return ImageDecision(CHART_LEVELS, False, reply)
         return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
     code = reply.get("error_code")
     if code == "malformed_output":
