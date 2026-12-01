@@ -41,3 +41,18 @@ def venue_for_market(value: Any) -> Optional[str]:
 def venue_of_key(key: str) -> str:
     """Market part of a 'SYMBOL:Market' index/queue key (Futures when absent)."""
     return key.split(":", 1)[1] if ":" in key else FUTURES
+
+
+def canonical_market(value: Any) -> Any:
+    """Canonical market for index keys: a stored 'spot'/'SPOT'/'future' becomes 'Spot'/'Futures'.
+    NULL and unknown values are returned unchanged (NULL keeps its current key; unknown stays unmatched and is
+    never subscribed), so only non-canonical spellings of a known market change."""
+    if value is None or isinstance(value, bool):
+        return value
+    text = str(getattr(value, "value", value)).strip()
+    low = text.lower()
+    if low in {"futures", "future", "um futures", "usdm", "usd-m"}:
+        return FUTURES
+    if low == "spot":
+        return SPOT
+    return value

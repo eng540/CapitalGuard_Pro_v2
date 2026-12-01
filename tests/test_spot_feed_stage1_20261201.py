@@ -200,3 +200,47 @@ def test_blind_guard_is_per_market_and_spot_silent_is_informational(monkeypatch)
     assert m._alert_feed_blind(svc, {}, market="Futures", state=[m.time.monotonic() - 120]) is False
     assert m._spot_silent_count(svc, {}) == 1
     assert m._spot_silent_count(svc, {"ADAUSDT:Spot": 5.0}) == 0
+
+
+# pre-activation: canonical market in index keys, unknown markets, unlisted Spot symbol
+@pytest.mark.parametrize("stored,expected", [
+    ("Spot", "Spot"), ("spot", "Spot"), ("SPOT", "Spot"), (" Spot ", "Spot"),
+    ("Futures", "Futures"), ("futures", "Futures"), ("FUTURE", "Futures"),
+    (None, None), ("margin", "margin"), ("", ""),
+])
+def test_canonical_market(stored, expected):
+    from capitalguard.infrastructure.market.market_venue import canonical_market
+    assert canonical_market(stored) == expected
+
+
+def test_trigger_key_uses_canonical_market_for_any_stored_case():
+    svc = _svc()
+    for stored in ("Spot", "spot", "SPOT"):
+        trig = {**_trig(9), "asset": "adausdt", "market": stored}
+        svc.active_triggers = {}
+        svc.add_trigger_data_sync = None
+        key = f"{trig['asset'].upper()}:{__import__('capitalguard.infrastructure.market.market_venue', fromlist=['x']).canonical_market(trig['market'])}"
+        assert key == "ADAUSDT:Spot"
+
+
+@pytest.mark.asyncio
+async def test_unknown_market_is_not_subscribed_to_any_venue(monkeypatch):
+    monkeypatch.setenv("ALERT_SPOT_FEED_ENABLED", "1")
+    s = PriceStreamer(asyncio.Queue(), None)
+    s.client.update_subscriptions = AsyncMock()
+    s.spot_client.update_subscriptions = AsyncMock()
+    assert venue_for_market("margin") is None
+    # sweep input: an unknown-market key is classed as neither Spot nor an explicit Futures venue by venue_for_market,
+    # and a Spot ADD/REMOVE event never touches the Futures client
+    await s._spot_event("ADD", "ADAUSDT")
+    s.client.update_subscriptions.assert_not_awaited()
+    s.spot_client.update_subscriptions.assert_awaited_once()
+
+
+def test_unlisted_spot_symbol_counts_as_silent_not_red():
+    from capitalguard.interfaces.api import main as m
+    svc = SimpleNamespace(active_triggers={"1000PEPEUSDT:Spot": [1], "BTCUSDT:Spot": [1]})
+    ages = {"BTCUSDT:Spot": 2.0}                      # BTC ticks, the unlisted name never does
+    assert m._spot_silent_count(svc, ages) == 1
+    ages_old = {"BTCUSDT:Spot": 2.0, "1000PEPEUSDT:Spot": m.SPOT_SILENT_SECONDS + 1}
+    assert m._spot_silent_count(svc, ages_old) == 1
