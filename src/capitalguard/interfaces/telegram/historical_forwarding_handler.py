@@ -62,6 +62,7 @@ AUTO_BATCH_KEY = "frictionless_auto_batch_id"
 AUTO_JOB_PREFIX = "frictionless-historical"
 AUTO_DEBOUNCE_SECONDS = 3
 SHADOW_WAIT_SECONDS = 45
+FINALIZE_TIMEOUT_SECONDS = 150
 PREVIEW_ACTION_PREFIX = "historical-preview"
 AUTO_PROGRESS_MESSAGE_KEY = "frictionless_auto_progress_message_id"
 AUTO_REPLY_TO_KEY = "frictionless_auto_reply_to_message_id"
@@ -391,7 +392,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     if pending:
         # SHADOW: the stored AI reading and its rebuild must land before the gate decides (bounded wait).
         await asyncio.wait(pending, timeout=SHADOW_WAIT_SECONDS)
-    try:
+
+    def _compute():
+        # Synchronous DB, gate and replay work. It runs in a worker thread so a slow provider or query can never freeze the
+        # update loop, /ready or other users; the caller bounds it with FINALIZE_TIMEOUT_SECONDS.
         with session_scope() as session:
             preview = FrictionlessIngestionService().preview(session, batch_id=batch_id)
             parser = HistoricalParserService(ParsingService(ParsingRepository))
@@ -681,9 +685,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     allowed_actions=allowed_actions,
                     callback_data_factory=callback_factory,
                 )
-            text = summary_view.text
-            markup = summary_view.reply_markup
-            progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
+            return summary_view.text, summary_view.reply_markup
+
+    try:
+        text, markup = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
+        progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
         if progress_message_id:
             edited = await _safe_edit_historical_message(
                 context.bot,
@@ -698,7 +704,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY))
     except Exception as exc:
         log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
-        error_text = "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."
+        error_text = (
+            "⏱ استغرق تجهيز النتيجة أكثر من الحد المسموح، فأُغلقت المعالجة. تم حفظ الرسالة ولم تُنشأ أي صفقة؛ أعد إرسالها بعد قليل."
+            if isinstance(exc, asyncio.TimeoutError)
+            else "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."
+        )
         progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
         if progress_message_id:
             edited = await _safe_edit_historical_message(
