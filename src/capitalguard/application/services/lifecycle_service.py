@@ -74,9 +74,16 @@ def _breakeven_stop(side: Any, entry: Decimal) -> Decimal:
     """Entry plus/minus the 0.05% buffer, rounded to the stored 8-decimal scale toward entry so the value
     shown in the notice is exactly the value stored and can never exceed the validation tolerance."""
     buffer = entry * Decimal("0.0005")
-    if str(getattr(side, "value", side)).upper() == "LONG":
-        return (entry + buffer).quantize(_STOP_QUANTUM, rounding=ROUND_FLOOR)
-    return (entry - buffer).quantize(_STOP_QUANTUM, rounding=ROUND_CEILING)
+    is_long = str(getattr(side, "value", side)).upper() == "LONG"
+    if is_long:
+        stop = (entry + buffer).quantize(_STOP_QUANTUM, rounding=ROUND_FLOOR)
+    else:
+        stop = (entry - buffer).quantize(_STOP_QUANTUM, rounding=ROUND_CEILING)
+    # An entry finer than the stored scale has no 8-place stop inside [entry, entry + buffer] (LONG) or
+    # [entry - buffer, entry] (SHORT); rounding would land on the loss side. Refuse, never shift the entry.
+    if (is_long and stop < entry) or (not is_long and stop > entry):
+        raise ValueError("entry is not representable at the stored price scale")
+    return stop
 
 def _parse_int_user_id(user_id: Any) -> Optional[int]:
     # ✅ IMPROVED: Simplified version from v200 for better performance
