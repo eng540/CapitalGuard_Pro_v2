@@ -203,3 +203,19 @@ def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
     data.setdefault("market", "Futures")
     data.setdefault("order_type", "LIMIT")
     return data
+
+def normalize_edit_targets_text(text: str) -> List[str]:
+    """Tokens for the Telegram target edit. Accepts '91k@50 93k@50', '91k @ 50, 93k @ 50' and
+    '91k 50% 93k 50%' (a bare 'N%' after a price is that target's close share). The old handler put spaces
+    around '@', which turned every 'price@share' into a price token plus a phantom target priced at the share
+    (50 -> a target at 50). Output tokens are 'price' or 'price@share', ready for parse_targets_list."""
+    import re
+    s = (text or "").replace(",", " ")
+    s = re.sub(r"\s*@\s*", "@", s)
+    tokens: List[str] = []
+    for raw in s.split():
+        if re.fullmatch(r"\d+(?:\.\d+)?%", raw) and tokens and "@" not in tokens[-1]:
+            tokens[-1] = tokens[-1] + "@" + raw
+        else:
+            tokens.append(raw)
+    return tokens
