@@ -24,6 +24,46 @@ from capitalguard.infrastructure.db.models import (
 from capitalguard.infrastructure.db.repository import ParsingRepository
 
 
+
+def semantic_sanity_enforced() -> bool:
+    import os
+    return os.environ.get("HISTORICAL_SEMANTIC_SANITY_ENFORCE", "0").strip() == "1"
+
+
+def semantic_sanity_issues(canonical: dict) -> list[dict]:
+    """Structural checks on one extracted signal. Returns issue codes with the field and a plain Arabic reason.
+    Never raises; a value that cannot be read as a number is left to the other layers.
+    Recorded always; it blocks only when HISTORICAL_SEMANTIC_SANITY_ENFORCE=1."""
+    from decimal import Decimal, InvalidOperation
+
+    def num(v):
+        try:
+            return Decimal(str(v).replace(",", ""))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+
+    out: list[dict] = []
+    try:
+        side = str(canonical.get("direction") or canonical.get("side") or "").upper()
+        entry = num(canonical.get("entry"))
+        stop = num(canonical.get("stop_loss"))
+        targets = [t for t in (num(x) for x in (canonical.get("targets") or [])) if t is not None]
+        if entry is None or entry <= 0 or side not in ("LONG", "SHORT"):
+            return out
+        if stop is not None and ((side == "LONG" and stop >= entry) or (side == "SHORT" and stop <= entry)):
+            out.append({"code": "STOP_WRONG_SIDE", "field": "stop_loss", "reason_ar": "الوقف في الجهة الخاطئة من الدخول بالنسبة للاتجاه"})
+        for t in targets:
+            if t < entry * Decimal("0.2") or t > entry * Decimal("5"):
+                out.append({"code": "TARGET_IMPLAUSIBLE", "field": "targets", "reason_ar": "قيمة هدف بعيدة جدًا عن سعر الدخول وغالبًا ليست سعرًا"})
+                break
+        wrong = [t for t in targets if (side == "LONG" and t <= entry) or (side == "SHORT" and t >= entry)]
+        if wrong:
+            out.append({"code": "TARGET_WRONG_SIDE", "field": "targets", "reason_ar": "هدف في عكس اتجاه الصفقة بالنسبة للدخول"})
+    except Exception:  # a diagnostic must not break extraction
+        return out
+    return out
+
+
 class HistoricalSemanticMaterializationError(ValueError):
     """Raised when source semantics cannot be materialized safely."""
 
@@ -405,6 +445,9 @@ class HistoricalSemanticMaterializationService:
         market_conflict = caption_market == "BOTH" or bool(image_market and caption_market and image_market != caption_market)
         if market_conflict:
             conflicts.append("market")
+        issues = semantic_sanity_issues(canonical)
+        if issues and semantic_sanity_enforced() and not conflicts:
+            conflicts.append("semantic_sanity")
         if conflicts:
             status = "CONFLICT"
         elif missing:
@@ -452,6 +495,7 @@ class HistoricalSemanticMaterializationService:
             "missing_fields": missing,
             "unspecified_fields": unspecified,
             "conflicting_fields": conflicts,
+            **({"semantic_issues": issues} if issues else {}),
             "market_resolution": market_resolution,
             **({"asset_source_issue": asset_source_issue} if asset_source_issue else {}),
         }
