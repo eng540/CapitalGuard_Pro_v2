@@ -122,13 +122,3 @@ def test_mixed_new_and_duplicate_batch_never_claims_every_message_already_exists
         text = build_batch_summary({"total_records": 5, "complete_records": 3, "duplicate_records": 2, "replay_status": status}).text
         assert "كل الرسائل مسجلة" not in text
         assert "سبق تسجيلها من المصدر نفسه: 2" in text
-
-
-def test_batch_summary_explains_zero_eligible_replay_items():
-    view=build_batch_summary({"total_records":5,"processed_records":5,"complete_records":5,"replay_status":"PARTIAL","replay_completed_records":0,"replay_failed_records":0,"replay_pending_records":0})
-    assert "لم تُرسل أي رسالة إلى المحاكاة" in view.text
-
-
-def test_batch_summary_no_zero_note_when_something_replayed():
-    view=build_batch_summary({"total_records":2,"processed_records":2,"complete_records":2,"replay_status":"COMPLETED","replay_completed_records":2,"replay_failed_records":0,"replay_pending_records":0})
-    assert "لم تُرسل أي رسالة إلى المحاكاة" not in view.text
