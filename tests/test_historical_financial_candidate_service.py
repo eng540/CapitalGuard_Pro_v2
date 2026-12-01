@@ -103,3 +103,15 @@ def test_g3_clock_hour_directly_after_tp_marker_variants(db_session):
     interpretation = HistoricalContentUnderstandingService().interpret_revision(db_session, revision_id=revision.id)
     candidates = HistoricalFinancialCandidateService().extract(db_session, interpretation_id=interpretation.id)
     assert sorted(float(i.normalized_value) for i in candidates if i.field_type == "TARGET") == [89000.0, 90000.0]
+
+
+def test_g3_clock_line_before_real_tp_does_not_shift_index(db_session):
+    _, receipt = make_reviewed_batch(db_session)
+    receipt.raw_text = "#BTCUSDT LONG Entry 88000 Stop 87000\n`11:54` Tp2 ✅\nTP3: 91000\nTp4: 11:54"
+    receipt.content_hash = "j-clock-index" * 4 + "abcdefgh"
+    revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=receipt)
+    interpretation = HistoricalContentUnderstandingService().interpret_revision(db_session, revision_id=revision.id)
+    candidates = HistoricalFinancialCandidateService().extract(db_session, interpretation_id=interpretation.id)
+    rows = [(i.raw_value_json if hasattr(i, "raw_value_json") else i.value_json, i.normalized_value) for i in candidates if i.field_type == "TARGET"]
+    assert [v for _, v in rows] == ["91000"]
+    assert rows[0][0].get("index") == 1
