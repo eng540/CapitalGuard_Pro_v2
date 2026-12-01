@@ -296,7 +296,7 @@ class ParsingService:
             if sm: parsed['stop_loss'] = self._parse_one_number(sm.group(1))
             # "TP<n>" glues its index to the keyword (atomic, so "Tp2 11:54" never reads 2 as a target);
             # a number followed by ":<digit>" is a clock time, never a target.
-            tpat = r'(?:TARGETS?|TPS?(?:(?=(\d{1,2}(?![\d.,])))\1[:=>]?|(?!\d)|(?=\d{3}))|هدف|اهداف)\s*(?:(?:\d+)\s*[:=>]\s*)?(?P<t>(?:(?<!:)(?![\d.,]*:\d)[\d.,]+[KMB]?\s*(?:@\d+%?)?\s*[\s,\n]*)+)'
+            tpat = r'(?:TARGETS?|TPS?(?:(?=(\d{1,2}(?![\d.,])))\1(?:\s*[:=>])?|(?!\d)|(?=\d{3}))|هدف|اهداف)\s*(?!\d{1,2}:\d{2}(?!\d))(?:(?:\d+)\s*[:=>]\s*)?(?P<t>(?:(?![\d.,]*:\d)[\d.,]+[KMB]?\s*(?:@\d+%?)?\s*[\s,\n]*)+)'
             tm = re.search(tpat, text, re.IGNORECASE)
             if tm:
                 tokens = [t for t in re.split(r'[\s,\n,]+', tm.group('t')) if t]
