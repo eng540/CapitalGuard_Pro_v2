@@ -203,6 +203,12 @@ def build_set() -> list[dict]:
          "overlay_texts": [{"text": "TP1 HIT +12.5%", "x": 0.5, "y": 0.85, "color": "#26a69a", "size": 14},
                             {"text": "VIP signal 100x", "x": 0.5, "y": 0.15, "color": "#f7b924", "size": 11}],
          "expect": "no_levels"},
+        # European thousands format: "1.234" reads as 1.234 (indistinguishable from a decimal; kept on purpose)
+        {"name": "tv_adv_european", "asset": "NEARUSDT", "base_price": 1.19, "dp": 3,
+         "levels": [{"price": 1.15, "role": "entry", "role_word": "Entry", "color": "#2962ff"},
+                     {"price": 1.234, "role": "target", "role_word": "TP1", "color": "#26a69a"},
+                     {"price": 1.08, "role": "stop_loss", "role_word": "SL", "color": "#ef5350"}],
+         "expect": "levels"},
         # Arabic role words
         {"name": "tv_adv_arabic", "asset": "BTCUSDT", "base_price": 83900, "dp": 1,
          "levels": [{"price": 84500.0, "role": "entry", "role_word": "دخول", "color": "#2962ff"},

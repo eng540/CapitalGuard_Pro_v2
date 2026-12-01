@@ -134,3 +134,46 @@ def test_mime_sniffing():
     assert clp._sniff_mime(b"\x89PNG\r\n\x1a\n" + b"0" * 20) == "image/png"
     assert clp._sniff_mime(b"RIFF" + b"0" * 4 + b"WEBP" + b"0" * 10) == "image/webp"
     assert clp._sniff_mime(b"\xff\xd8\xff" + b"0" * 10) == "image/jpeg"
+
+
+# --- reviewer follow-ups on the ACCEPT ---
+
+def test_content_verdict_no_signal_only_when_all_routes_answered():
+    """Real code, not a mock (reviewer): error_code=no_signal requires EVERY attempted route to have
+    answered 2xx with a content verdict; a 429, 5xx, or provider-side failure anywhere keeps it unavailable."""
+    ip = importlib.import_module("services.image_parser")
+    answered = [{"status": 200}, {"status": 200}]
+    assert ip._content_verdict(answered, ["llm_reported:missing_fields", "no_json_family_openai_status_200"]) == "no_signal"
+    mixed_429 = [{"status": 200}, {"status": 429}]
+    assert ip._content_verdict(mixed_429, ["llm_reported:missing_fields"]) is None
+    mixed_5xx = [{"status": 200}, {"status": 503}]
+    assert ip._content_verdict(mixed_5xx, ["llm_reported:missing_fields"]) is None
+    provider_side = [{"status": 200}, {"status": 200}]
+    assert ip._content_verdict(provider_side, ["llm_reported:missing_fields", "empty_text_family_openai_status_200"]) is None
+    assert ip._content_verdict(answered, ["llm_reported:financial_validation"]) == "invalid_signal"
+
+
+def test_chart_levels_proxy_passes_chart_levels_through():
+    """The lab command reads chart_levels from the proxy's verbatim pass-through (reviewer: otherwise
+    /charteval prints 'no signal' for every chart)."""
+    import capitalguard.application.services.image_parsing_service as svc
+
+    payload = {"status": "success", "data": None,
+               "chart_levels": {"kind": "chart_levels", "asset": "FETUSDT",
+                                "levels": [{"price": "0.228", "role": "target", "level_class": "LABELED"}]}}
+
+    class _Resp:
+        status_code = 200
+        def json(self):
+            return payload
+
+    service = svc.ImageParsingService.__new__(svc.ImageParsingService)
+    service.base_ai_url = "http://ai.invalid"
+    service.parse_image_url = "http://ai.invalid/parse_image"
+    service.http_client = type("C", (), {"post": staticmethod(AsyncMock(return_value=_Resp()))})()
+    service._get_telegram_file_url = AsyncMock(return_value="https://files.invalid/x.png")
+    out = _run(service.chart_levels_from_file_id(1, "fid"))
+    assert out["chart_levels"]["levels"][0]["price"] == "0.228"
+
+    out2 = _run(service.parse_image_from_file_id(1, "fid"))
+    assert out2["chart_levels"]["asset"] == "FETUSDT"  # parse_image pass-through keeps chart_levels too

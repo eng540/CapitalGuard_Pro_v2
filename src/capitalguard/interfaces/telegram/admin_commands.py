@@ -510,13 +510,11 @@ async def _run_chart_eval(message, file_id: str) -> None:
     import json as _json
     from capitalguard.application.services.image_parsing_service import ImageParsingService
     try:
-        result = await ImageParsingService().parse_image_from_file_id(message.chat_id, file_id)
+        result = await ImageParsingService().chart_levels_from_file_id(message.chat_id, file_id)
         data = _json.dumps(result, ensure_ascii=False, indent=1, default=str).encode("utf-8")
         chart = (result or {}).get("chart_levels") or {}
         levels = chart.get("levels") or []
-        if result.get("status") == "success" and result.get("data"):
-            head = "Strict parse: a full signal was read (no chart pass needed)."
-        elif levels:
+        if levels:
             labeled = sum(1 for l in levels if l.get("level_class") == "LABELED")
             head = f"Chart levels: {len(levels)} level(s), {labeled} labeled, asset={chart.get('asset') or '-'}, dual_read={chart.get('dual_read')}."
         else:

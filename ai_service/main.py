@@ -170,6 +170,34 @@ async def read_signal(request: Request):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad text")
     return await reader.read_once(text, str(feedback)[:2000] if feedback else None)
 
+@app.post("/ai/chart_levels", response_model=ParseResponse)
+async def chart_levels_eval(request: ImageParseRequest):
+    """Lab/eval only (design v5 Part 3): run the chart-levels pass directly, independent of
+    CHART_READING_ENABLED, so prod /parse_image stays byte-identical while the lab measures.
+    Read-only: nothing is stored, no trade is touched. The ai-service is internal-only on the
+    private network; the bot exposes this to admins as /charteval."""
+    from services import chart_levels_parser
+    try:
+        result = await chart_levels_parser.parse_chart_levels(str(request.image_url))
+    except Exception as exc:
+        log.error("chart-levels eval failed type=%s", type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="chart levels eval failed")
+    if result.get("status") == "success":
+        return ParseResponse(
+            status="success",
+            data=None,
+            chart_levels=ChartLevelsData(**result["chart_levels"]),
+            model_info=result.get("model_info"),
+            parser_path_used="chart_levels",
+        )
+    return ParseResponse(
+        status="error",
+        error="No chart levels could be read from the image.",
+        error_code=result.get("__error_code__"),
+        parser_path_used="chart_levels",
+    )
+
+
 @app.post("/ai/parse_image", response_model=ParseResponse)
 async def parse_trade_image(request: ImageParseRequest):
     """

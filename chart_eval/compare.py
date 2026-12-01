@@ -62,20 +62,25 @@ def main(results_dir: str) -> int:
 
         totals["levels_truth"] += len(truth_prices)
         for p, l in got_prices.items():
-            totals["extracted"] += 1
             if p in distractors:
                 totals["distractor_hits"] += 1
                 rows.append(f"DISTRACTOR {truth['name']}: {p} is an axis/last-price value")
             if p in truth_prices:
-                totals["correct"] += 1
                 t = truth_prices[p]
+                # The gate counts wrong ROLES as wrong reads (reviewer): a LABELED read with the wrong role,
+                # and a LABELED read on a level whose truth has no printed role, are both wrong_labeled.
+                if l.get("level_class") == "LABELED" and (t["class"] != "LABELED" or l.get("role") != t["role"]):
+                    totals["extracted"] += 1
+                    totals["wrong_labeled"] += 1
+                    rows.append(f"WRONG-ROLE {truth['name']}: {p} read {l.get('role')}/LABELED, truth {t['role']}/{t['class']}")
+                    continue
+                totals["correct"] += 1
+                totals["extracted"] += 1
                 if t["class"] == "LABELED" and l.get("level_class") == "LABELED":
                     totals["role_total"] += 1
-                    if l.get("role") == t["role"]:
-                        totals["role_correct"] += 1
-                    else:
-                        rows.append(f"ROLE {truth['name']}: {p} read {l.get('role')} != {t['role']}")
+                    totals["role_correct"] += 1
             else:
+                totals["extracted"] += 1
                 key = "wrong_labeled" if l.get("level_class") == "LABELED" else "wrong_tagged"
                 totals[key] += 1
                 rows.append(f"WRONG {truth['name']}: {p} ({l.get('level_class')}) not in truth")

@@ -154,11 +154,7 @@ async def _read_once(image_b64: str, mime: str, exclude_route: Optional[str] = N
         routes = [r for r in routes if r.route_name != exclude_route]
     if not routes:
         return None
-    for route in routes:
-        if route.protocol == "fal":
-            continue  # unreachable after the filter above; kept as a guard
-        if route.protocol == "fal":
-            continue  # fal path not wired for this prompt; openai-style routes only
+    for route in routes:  # fal already filtered out above (openai-style routes only)
         payload = _build_openai_vision_payload(image_b64, mime)
         # Replace the strict signal prompt with the chart-levels prompt.
         for part in payload.get("messages", []):

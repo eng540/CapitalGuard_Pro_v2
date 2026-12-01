@@ -1,0 +1,31 @@
+{
+  "name": "tv_adv_european",
+  "kind": "chart",
+  "asset": "NEARUSDT",
+  "levels": [
+    {
+      "price": "1.150",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "1.234",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "1.080",
+      "role": "stop_loss",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "1.092",
+    "1.140",
+    "1.189",
+    "1.238",
+    "1.286",
+    "1.270"
+  ],
+  "expect": "levels"
+}
