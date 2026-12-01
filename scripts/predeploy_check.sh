@@ -10,7 +10,7 @@ run "3 AI routing and SHADOW record" tests/test_historical_ai_routing.py tests/t
 run "4 semantic gate / single truth" tests/test_historical_single_truth_20261130.py tests/test_historical_ai_first_adapter_20261201.py tests/test_historical_handler_single_truth_20261201.py tests/test_historical_semantic_materialization_service.py
 run "5 auto-progress and replay"    tests/test_historical_forwarding_auto_progression.py tests/test_historical_replay_gate_service.py tests/test_historical_market_replay_service.py tests/test_historical_reconstruction_e2e.py
 run "6 card and review wording"     tests/test_duplicate_card_keeps_stored_data_20261130.py tests/test_ai_unavailable_reason_20261201.py
-run "7 finalize timeout / no silent failure" tests/test_finalize_offloop_timeout_20261201.py
+run "7 finalize timeout and deferred AI re-read" tests/test_finalize_offloop_timeout_20261201.py tests/test_historical_receipt_retry_20261201.py
 run "8 /ready contract"             tests/test_api.py tests/test_ready_stuck_receipts_20261201.py tests/test_alert_diagnostics.py
 echo "== 9 full suite"; PYTHONPATH=src "$PY" -m pytest -q -p no:cacheprovider tests 2>&1 | tail -1
 cat <<'LIST'

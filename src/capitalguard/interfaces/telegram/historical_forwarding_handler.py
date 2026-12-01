@@ -138,6 +138,11 @@ async def _materialize_historical_content(db_session, db_user, receipt: Historic
     try:
         if file_id and image_result is None:
             image_result = await ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id))
+        if file_id and isinstance(image_result, dict) and image_result.get("status") == "error" and image_result.get("error_code") in ("provider_unavailable", "provider_rate_limited"):
+            # Marker only (a class, never provider text): lets the deferred re-read find a receipt the provider could not read.
+            _m = dict(receipt.metadata_json or {})
+            _m["ai_read_failure"] = {"class": image_result.get("error_code")}
+            receipt.metadata_json = _m
         forwarding = HistoricalForwardingService()
         revision = forwarding.message_foundation_service.record_receipt(db_session, receipt=receipt)
         projection = HistoricalSemanticMaterializationService().materialize_revision(
@@ -1562,6 +1567,8 @@ async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DE
 
 def register_historical_forwarding_handlers(application: Application):
     register_ai_retry_sweeper(application)
+    from capitalguard.interfaces.telegram.historical_receipt_retry import register_receipt_retry_sweeper
+    register_receipt_retry_sweeper(application)  # dark unless HISTORICAL_AI_RECEIPT_RETRY_ENABLED=1
     conversation = ConversationHandler(
         entry_points=[
             CommandHandler("historical_forward_start", historical_forward_start_cmd),
