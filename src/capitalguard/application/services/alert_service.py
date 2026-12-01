@@ -249,6 +249,16 @@ class AlertService:
             if loop is not None and loop.is_running():
                 loop.stop()
 
+    def _health_snapshot(self) -> str:
+        """Diagnostic line: price_queue depth, router lag (now and max since last line), non-empty symbol queues."""
+        lag = getattr(self, "_router_lag_s", None)
+        lag_max = getattr(self, "_router_lag_max_s", 0.0)
+        self._router_lag_max_s = 0.0
+        sq = sorted(((k, q.qsize()) for k, q in list(self._symbol_queues.items()) if q.qsize()), key=lambda kv: -kv[1])[:5]
+        return (f"AlertHealth: price_queue={self.price_queue.qsize() if self.price_queue else None}/{ROUTER_QUEUE_SIZE} "
+                f"router_lag_s={None if lag is None else round(lag, 1)} router_lag_max_s={round(lag_max, 1)} "
+                f"symbol_queues={dict(sq)} degraded={sorted(self._degraded_symbols)}")
+
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
         if self._last_tick_at is None:
@@ -396,7 +406,8 @@ class AlertService:
                     if not getattr(self, "_stall_watchdog", None):
                         self._stall_watchdog = start_watchdog(
                             self.last_tick_age_seconds, lambda: self._bg_loop, lambda: self._bg_thread,
-                            lambda: f" (price_queue={self.price_queue.qsize() if self.price_queue else None}, "
+                            health=self._health_snapshot,
+                            extra=lambda: f" (price_queue={self.price_queue.qsize() if self.price_queue else None}, "
                                     f"symbol_queues_top10={ dict(sorted(((k, q.qsize()) for k, q in list(self._symbol_queues.items()) if q.qsize()), key=lambda kv: -kv[1])[:10]) }, "
                                     f"degraded={sorted(self._degraded_symbols)})",
                         )
@@ -511,6 +522,12 @@ class AlertService:
                     continue
 
                 self._last_tick_at = time.monotonic()
+                if isinstance(payload, dict) and payload.get("enq_mono") is not None:
+                    try:  # diagnostic only: how long this tick waited in price_queue
+                        self._router_lag_s = max(0.0, self._last_tick_at - float(payload["enq_mono"]))
+                        self._router_lag_max_s = max(getattr(self, "_router_lag_max_s", 0.0), self._router_lag_s)
+                    except (TypeError, ValueError):
+                        pass
 
                 # ── استخراج الرمز ──────────────────────────────────────
                 if isinstance(payload, dict):

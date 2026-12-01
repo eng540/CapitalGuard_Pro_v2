@@ -38,6 +38,7 @@
 # Reviewed-by: Guardian Protocol v1 — 2026-03-17
 
 import asyncio
+import time
 import json
 import logging
 import os
@@ -395,6 +396,7 @@ class PriceStreamer:
             "window":   payload.get("window"),
             "agg_id":   payload.get("agg_id"),
             "replay":   bool(payload.get("replay")),
+            "enq_mono": time.monotonic(),  # diagnostic: lets the router measure its own lag
         })
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/sched/price_streamer.py ---

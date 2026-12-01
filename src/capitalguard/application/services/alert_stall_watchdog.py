@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 STALL_SECONDS = 120.0
 REPEAT_SECONDS = 600.0
 CHECK_SECONDS = 30.0
+HEALTH_SECONDS = 60.0
 MAX_FRAMES = 6
 MAX_TASKS = 40
 MAX_OTHER_THREADS = 10
@@ -74,12 +75,17 @@ def dump_once(loop, thread_ident: Optional[int], age: float, extra: str = "") ->
 
 
 def start_watchdog(get_age: Callable[[], Optional[float]], get_loop: Callable[[], Optional[asyncio.AbstractEventLoop]],
-                   get_thread: Callable[[], Optional[threading.Thread]], extra: Callable[[], str] = lambda: "") -> threading.Thread:
+                   get_thread: Callable[[], Optional[threading.Thread]], extra: Callable[[], str] = lambda: "",
+                   health: Optional[Callable[[], str]] = None) -> threading.Thread:
     def _run():
         last_dump = 0.0
+        last_health = 0.0
         while True:
             time.sleep(CHECK_SECONDS)
             try:
+                if health is not None and time.monotonic() - last_health >= HEALTH_SECONDS:
+                    last_health = time.monotonic()
+                    log.info(health()[:600])
                 age = get_age()
                 if age is None or age < STALL_SECONDS:
                     last_dump = 0.0
