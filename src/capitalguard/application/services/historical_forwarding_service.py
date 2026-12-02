@@ -1124,6 +1124,7 @@ class HistoricalForwardingService:
                 interval = "1m"
             adaptive_fallback_used = False
             while True:
+                replay_returned = False
                 try:
                     with session.begin_nested():
                         replay = self.replay_service.replay_g6(
@@ -1136,6 +1137,7 @@ class HistoricalForwardingService:
                             limit=limit,
                             provider=provider,
                         )
+                        replay_returned = True  # a retry is only safe when replay_g6 itself raised: nothing after it ran
                         item["market_assumed"] = bool(replay.get("market_assumed"))
                         item["assumed_market"] = replay.get("assumed_market")
                         item["market_fallback"] = bool(replay.get("market_fallback"))
@@ -1185,8 +1187,9 @@ class HistoricalForwardingService:
                             failed += 1
                     break
                 except Exception as exc:
-                    if not adaptive_fallback_used and interval != "1m" and not isinstance(exc, HistoricalSignalValidationError):
+                    if not replay_returned and not adaptive_fallback_used and interval != "1m" and not isinstance(exc, HistoricalSignalValidationError):
                         adaptive_fallback_used = True
+                        item["adaptive_fallback"] = True  # internal flag for counting, not shown on the card
                         logging.getLogger(__name__).warning("G6 replay retry on adaptive path: receipt_id=%s from_interval=%s detail=%s", receipt.id, interval, _safe_error_detail(exc))
                         interval = "1m"
                         continue

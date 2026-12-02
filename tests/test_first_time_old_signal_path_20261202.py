@@ -59,3 +59,31 @@ def test_error_on_adaptive_path_is_not_retried_and_reports_internal_error(db_ses
     item = _run(db_session, svc, 300)
     assert calls == ["1m"]
     assert item["status"] == "REPLAY_FAILED" and item["error_type"] == "ValueError"
+
+
+def test_error_after_replay_returns_is_not_retried_and_state_is_clean(db_session):
+    svc = HistoricalForwardingService()
+    calls = _spy(svc)
+
+    def boom(*a, **k):
+        raise ValueError("after")
+    svc._attach_measurement = boom
+    now = datetime.now(timezone.utc)
+    batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=now - timedelta(days=20))
+    res = svc.auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=now, limit=3, provider=FakeProvider())
+    assert calls == ["1h"]
+    item = res["items"][0]
+    assert item["status"] == "REPLAY_FAILED" and "adaptive_fallback" not in item
+    assert res["failed"] == 1 and len(res["items"]) == 1
+
+
+def test_fallback_marks_item_and_counts_once(db_session):
+    svc = HistoricalForwardingService()
+    _spy(svc, fail_on={"1h"}, exc=ValueError("boom"))
+    now = datetime.now(timezone.utc)
+    batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=now - timedelta(days=20))
+    res = svc.auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=now, limit=3, provider=FakeProvider())
+    item = res["items"][0]
+    assert item["adaptive_fallback"] is True and item["interval"] == "1m"
+    assert len(res["items"]) == 1 and res["failed"] == 0
+    assert len([s for s in (res.get("replay_statuses") or [])]) <= 1
