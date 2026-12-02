@@ -5,9 +5,12 @@ The AI reading is the only record. The checker (single_truth_extraction) verifie
 local parser is merged or compared. Provider failure = pending (the existing retry queue), never parser values."""
 from __future__ import annotations
 
+import logging
 import os
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Optional
+
+log = logging.getLogger(__name__)
 
 from capitalguard.application.services import single_truth_extraction as S
 from capitalguard.application.services.historical_ai_routing import (
@@ -203,7 +206,17 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Op
             from capitalguard.application.services.historical_ai_first_adapter import adapt
             raw = getattr(receipt, "raw_text", None)
             if raw:
-                return adapt(rec, raw)
+                out = adapt(rec, raw)
+                if out is None:
+                    # Names only, never values: says which check kept the AI reading off the replay path.
+                    try:
+                        from capitalguard.application.services.historical_ai_first_adapter import blockers
+                        log.warning("AI reading not consumed: receipt_id=%s mode=%s blockers=%s", receipt_id, str(rec.get("mode"))[:16],
+                                    [f"{c}:{str(f)[:24]}" for c, f in blockers(rec, raw)][:10])
+                    except Exception as exc:
+                        log.warning("AI reading diagnostic skipped: error_type=%s", type(exc).__name__)
+                return out
+            log.warning("AI reading not consumed: receipt_id=%s no_raw_text", receipt_id)
         return None
     except Exception:
         return None
