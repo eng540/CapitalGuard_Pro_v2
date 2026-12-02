@@ -51,6 +51,17 @@ def _str(value: Decimal | None) -> str | None:
     return None if value is None else str(value.quantize(Q))
 
 
+def _price(value: Decimal | None) -> str | None:
+    """A price keeps every significant digit (PEPE 0.0000036 must not become 0.00). Prices with at most two
+    decimals keep the two-decimal form used before; percentages and R values stay on _str."""
+    if value is None:
+        return None
+    d = value.normalize()
+    if d.as_tuple().exponent >= -2:
+        return str(value.quantize(Q))
+    return format(d, "f")
+
+
 @dataclass(frozen=True)
 class Levels:
     side: str
@@ -68,7 +79,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     evs = sorted(((str(_ev(e, "type") or "").upper(), _t(_ev(e, "timestamp")), _d(_ev(e, "price"))) for e in events),
                  key=lambda x: x[1] or datetime.max.replace(tzinfo=timezone.utc))
     entry_ev = next((e for e in evs if e[0] in {"ACTIVATED", "ENTRY", "ENTRY_HIT"}), None)
-    out: dict[str, Any] = {"side": levels.side.upper(), "entry_planned": _str(levels.entry), "stop": _str(levels.stop),
+    out: dict[str, Any] = {"side": levels.side.upper(), "entry_planned": _price(levels.entry), "stop": _price(levels.stop),
                            "risk_pct": _str(risk / levels.entry * 100) if levels.entry else None}
     if entry_ev is None:
         out.update(status="NOT_ENTERED", targets=[], timeline=[], ambiguous=any(e[0] == "AMBIGUOUS" for e in evs))
@@ -77,16 +88,16 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     entry_price = entry_ev[2] or levels.entry
     hits: dict[int, tuple[datetime | None, Decimal | None]] = {}
     stop_ev = None
-    timeline = [{"event": "ENTRY", "time": entry_time.isoformat() if entry_time else None, "price": _str(entry_price),
+    timeline = [{"event": "ENTRY", "time": entry_time.isoformat() if entry_time else None, "price": _price(entry_price),
                  "minutes_from_start": _minutes(window_start, entry_time)}]
     for kind, when, price in evs:
         if kind.startswith("TP") and kind[2:].isdigit() and int(kind[2:]) not in hits:
             hits[int(kind[2:])] = (when, price or levels.targets[int(kind[2:]) - 1])
-            timeline.append({"event": kind, "time": when.isoformat() if when else None, "price": _str(hits[int(kind[2:])][1]),
+            timeline.append({"event": kind, "time": when.isoformat() if when else None, "price": _price(hits[int(kind[2:])][1]),
                              "minutes_from_entry": _minutes(entry_time, when)})
         elif kind in {"SL", "SL_HIT", "STOP_LOSS"} and stop_ev is None:
             stop_ev = (when, price or levels.stop)
-            timeline.append({"event": "SL", "time": when.isoformat() if when else None, "price": _str(stop_ev[1]),
+            timeline.append({"event": "SL", "time": when.isoformat() if when else None, "price": _price(stop_ev[1]),
                              "minutes_from_entry": _minutes(entry_time, when)})
     ambiguous = any(e[0] == "AMBIGUOUS" for e in evs)
     closed_by_targets = bool(levels.targets) and len(hits) >= len(levels.targets)
@@ -114,13 +125,13 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                 out["pnl_note"] = "REALIZED_PART_ONLY"
     first_tp_min = min((_minutes(entry_time, h[0]) for h in hits.values() if h[0]), default=None)
     planned_rr = (abs(levels.targets[-1] - entry_price) / risk) if (levels.targets and risk) else None
-    out.update(status=status, entry_price=_str(entry_price), pnl_pct=_str(pnl_pct), r_multiple=_str(r_mult),
+    out.update(status=status, entry_price=_price(entry_price), pnl_pct=_str(pnl_pct), r_multiple=_str(r_mult),
                planned_rr=_str(planned_rr), time_to_first_target_min=first_tp_min,
                ambiguity_count=sum(1 for e in evs if e[0] == "AMBIGUOUS"),
                ambiguous=ambiguous, timeline=timeline, close_time=close_time.isoformat() if close_time else None,
                duration_min=_minutes(entry_time, close_time),
                time_to_entry_min=_minutes(window_start, entry_time),
-               targets=[{"n": i + 1, "level": _str(level), "planned_pct": _str(sign * (level - entry_price) / entry_price * 100),
+               targets=[{"n": i + 1, "level": _price(level), "planned_pct": _str(sign * (level - entry_price) / entry_price * 100),
                          "planned_r": _str(sign * (level - entry_price) / risk) if risk else None,
                          "hit": (i + 1) in hits, "time": hits[i + 1][0].isoformat() if (i + 1) in hits and hits[i + 1][0] else None,
                          "minutes_from_entry": _minutes(entry_time, hits[i + 1][0]) if (i + 1) in hits else None}

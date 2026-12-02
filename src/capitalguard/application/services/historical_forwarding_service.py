@@ -725,6 +725,13 @@ class HistoricalForwardingService:
                     from .entry_zone_overlay import MAX_PAGES
                     prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
                 z = compute_overlay(prov, **kw)
+                # The replay itself redoes a run on SPOT when FUTURES cannot serve the symbol (PEPE and other micro
+                # assets trade as 1000x contracts on futures). An unstated market must give the zones the same series.
+                if (isinstance(z, dict) and z.get("status") in ("UNAVAILABLE", "NO_DATA") and kw.get("market") == "FUTURES"
+                        and not getattr(signal, "market", None)):
+                    z2 = compute_overlay(prov, **dict(kw, market="SPOT"))
+                    if isinstance(z2, dict) and z2.get("status") == "OK":
+                        z = z2
             if z:
                 item["zones"] = z
         except Exception as exc:  # noqa: BLE001 - never breaks the replay item; only the type is logged
