@@ -135,3 +135,22 @@ def test_one_bare_symbol_header_counts():
 @_pytest.mark.parametrize("line", ["LONG SL 2x", "SHORT NOW 5x", "SELL ALL 5x", "LONG ATR 2x", "BUY MAX 10x", "LONG DCA 3x"])
 def test_caps_word_is_not_the_asset_base(line):
     assert _ml(line, "BTCUSDT") is None and _ml(line) is None
+
+
+def _e2e(raw):
+    from types import SimpleNamespace as NS
+
+    def row(i, ft, val):
+        return NS(id=i, field_type=ft, value_json=val, normalized_value=val, span_text=str(val), status="CANDIDATE",
+                  review_status="PENDING", provenance_json={"modality": "TEXT"}, extractor_version="t")
+    rows = [row(1, "ASSET", "BTCUSDT"), row(2, "DIRECTION", "LONG"), row(3, "ENTRY", "91500"), row(4, "STOP_LOSS", "90000"), row(5, "TARGET", "93000")]
+    return S()._build_projection(rows, raw_text=raw, image_payload=None, default_market=None)
+
+
+def test_e2e_bare_caps_header_counts_only_with_the_parsed_asset_read():
+    """"BTC LONG 10x" through _build_projection with the asset read as BTCUSDT: FUTURES; caps words like SL never."""
+    p = _e2e("BTC LONG 10x\nentry 91500")
+    assert p["canonical"].get("asset") == "BTCUSDT"
+    assert (p["market_resolution"]["source"], p["canonical"]["market"]) == ("INFERRED_FROM_LEVERAGE", "FUTURES")
+    q = _e2e("BTC LONG SL 10x\nentry 91500")
+    assert q["market_resolution"]["source"] != "INFERRED_FROM_LEVERAGE" and q["canonical"]["market"] is None
