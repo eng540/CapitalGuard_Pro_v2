@@ -42,3 +42,27 @@ def test_binance_historical_ohlcv_rejects_invalid_bounds_before_request(symbol, 
             start=datetime(2023, 1, 1, tzinfo=timezone.utc),
             end=datetime(2023, 1, 2, tzinfo=timezone.utc),
         )
+
+
+def test_zero_volume_quiet_minute_is_a_valid_candle_but_zero_price_is_not(monkeypatch):
+    """AXLUSDT 2024-04-22 had zero-volume 1m candles; they used to fail the whole replay."""
+    class Response:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.rows
+
+    def run(rows):
+        monkeypatch.setattr("capitalguard.infrastructure.market.binance_client.requests.get", lambda url, params, timeout: Response(rows))
+        return BinanceClient().get_historical_ohlcv(
+            symbol="AXLUSDT", interval="1m", market="spot", limit=1,
+            start=datetime(2024, 4, 22, 2, 0, tzinfo=timezone.utc), end=datetime(2024, 4, 22, 3, 0, tzinfo=timezone.utc))
+
+    candles = run([[1_713_754_560_000, "1.2215", "1.2215", "1.2215", "1.2215", "0.00000000", 0]])
+    assert candles[0].volume == Decimal("0")
+    with pytest.raises(HistoricalMarketProviderError):
+        run([[1_713_754_560_000, "0", "1.2", "1.2", "1.2", "5", 0]])

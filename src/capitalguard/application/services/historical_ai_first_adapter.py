@@ -41,6 +41,7 @@ REASON_AR = {
     "NOT_IN_TEXT": "القيمة لا تظهر في نص الرسالة بدور واضح",
     "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
     "NO_CONTRACT": "لا يوجد فحص مطابقة للنص",
+    "UNREAD": "رقم في نص الرسالة لم تحمله القراءة (لم يُقرأ كل ما في المنشور)",
 }
 
 _FIELD_AR = {
@@ -87,6 +88,8 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     for reason in record.get("unresolved_reasons") or []:
         if reason not in ALLOCATION_ONLY and not (reason == "AI_LOCAL_CONFLICT" and record.get("conflicts")):
             out.append(("UNRESOLVED", str(reason)))
+    for _n in record.get("unread_numbers") or []:
+        out.append(("UNREAD", "reading"))
     contract = record.get("contract")
     if not isinstance(contract, dict):
         out.append(("NO_CONTRACT", "contract"))

@@ -112,29 +112,9 @@ Last Price: 87,000.00
 """
 
 
-def test_stored_signal_takes_the_local_shares_even_when_candidates_have_none():
+def test_no_share_is_taken_from_the_local_reader_any_more():
+    # Owner 50594998: the rules reader is stopped, so the package shares are never read locally.
     from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
     cands = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "87000.00", "close_percent": 0, "index": 2}]
-    out = M._with_local_package_shares(TEXT_141, cands)
-    assert [(t["price"], t["close_percent"], t["pct_observed"]) for t in out] == [("86900.00", 30.0, True), ("87000.00", 70.0, True)]
-
-
-def test_shares_not_applied_when_incomplete_or_prices_differ():
-    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
-    cands = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "87000.00", "close_percent": 0, "index": 2}]
-    assert M._with_local_package_shares(TEXT_141.replace(" 📦70%", ""), cands) == cands
-    other = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "88000.00", "close_percent": 0, "index": 2}]
-    assert M._with_local_package_shares(TEXT_141, other) == other
+    assert M._with_local_package_shares(TEXT_141, cands) == cands
     assert M._with_local_package_shares("", cands) == cands
-
-
-def test_shares_skipped_when_prices_repeat_and_failures_log_only_the_type(caplog):
-    import logging
-    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
-    dup_text = TEXT_141.replace("87,000.00 (0.7%)", "86,900.00 (0.7%)")
-    dup = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "86900.00", "close_percent": 0, "index": 2}]
-    assert M._with_local_package_shares(dup_text, dup) == dup
-    bad = [{"price": "not-a-number", "close_percent": 0, "index": 1}]
-    with caplog.at_level(logging.WARNING):
-        assert M._with_local_package_shares(TEXT_141, bad) == bad
-    assert "error_type=" in caplog.text and "not-a-number" not in caplog.text

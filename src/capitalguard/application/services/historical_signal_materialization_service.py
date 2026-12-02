@@ -30,29 +30,9 @@ class HistoricalSignalMaterializationService:
 
     @staticmethod
     def _with_local_package_shares(raw_text, target_values):
-        """The regex candidates carry no per-target share (close_percent 0). When the deterministic parser read a full set of
-        shares from the message itself (every target has one, summing to 100) and its target prices are the same ones,
-        the shares are the source's own allocation: keep them even if a model reading disagrees (that stays a note)."""
+        """Kept as a no-op seam. The local rules reader is stopped (owner 50594998), so no per-target share is taken from it;
+        shares come from the AI reading only."""
         return target_values  # rules reader stopped (owner 50594998): allocations never come from it
-        try:
-            from capitalguard.application.services.historical_parser_service import HistoricalParserService
-            from capitalguard.application.services.parsing_service import ParsingService
-            from capitalguard.infrastructure.db.repository import ParsingRepository
-            local = HistoricalParserService(ParsingService(ParsingRepository)).parse(raw_text or "")
-            lt = (local.data or {}).get("targets") or []
-            if not lt or any(not isinstance(t, dict) for t in lt):
-                return target_values
-            shares = [Decimal(str(t.get("close_percent") or 0)) for t in lt]
-            prices = [Decimal(str(t["price"])) for t in lt]
-            mine = [Decimal(str(t["price"])) for t in target_values]
-            if prices != mine or len(set(prices)) != len(prices):
-                return target_values   # different targets, or duplicate prices (the engine drops those, shares would not sum to 100)
-            if any(x <= 0 for x in shares) or abs(sum(shares) - Decimal(100)) > Decimal("0.1"):
-                return target_values
-            return [{**t, "close_percent": float(shares[i]), "pct_observed": True} for i, t in enumerate(target_values)]
-        except Exception as exc:  # never block a materialization on the optional share read
-            logging.getLogger(__name__).warning("package_share_read_failed error_type=%s", type(exc).__name__)
-            return target_values
 
     @staticmethod
     def _utc(value: datetime | None) -> datetime:

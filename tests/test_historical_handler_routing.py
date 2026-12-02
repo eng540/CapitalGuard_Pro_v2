@@ -72,7 +72,7 @@ class Env:
             monkeypatch.delenv("AI_SERVICE_URL", raising=False)
         else:
             monkeypatch.setenv("AI_SERVICE_URL", "http://ai.invalid/ai/parse")
-            monkeypatch.setattr(h, "make_http_ai_call", lambda url, uid: ai)
+            monkeypatch.setattr(h, "make_http_ai_call", lambda url, uid, **k: ai)
 
     def run(self):
         asyncio.run(RAW(self.update, self.context, SimpleNamespace(), SimpleNamespace(id=3)))
@@ -105,7 +105,7 @@ def test_ai_parsed_text_is_staged_with_the_ai_payload(monkeypatch):
     assert e.discovered == [1]
 
 
-def test_complete_local_signal_is_staged_without_calling_ai(monkeypatch):
+def test_complete_text_signal_is_always_read_by_the_ai_never_by_a_local_reader(monkeypatch):  # owner 50594998
     calls = []
 
     async def ai(text):
@@ -114,7 +114,7 @@ def test_complete_local_signal_is_staged_without_calling_ai(monkeypatch):
 
     e = Env(monkeypatch, "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120", ai=ai)
     e.run()
-    assert calls == [] and len(e.staged) == 1 and e.staged[0]["asset"] == "BTCUSDT"
+    assert calls == [1] and len(e.staged) == 1 and e.staged[0]["asset"] == "ETHUSDT"  # the AI payload, not a local parse
 
 
 PHOTO = {"media_type": "PHOTO", "file_id": "F1"}
@@ -143,7 +143,10 @@ def test_photo_with_usable_data_is_staged_and_the_same_result_is_reused_for_mate
 
 
 def test_photo_whose_caption_is_a_complete_signal_does_not_need_the_image_call_before_staging(monkeypatch):
-    e = Env(monkeypatch, "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120", media=PHOTO, image=IMG_OK)
+    async def ok(text):
+        return GOOD
+
+    e = Env(monkeypatch, "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120", ai=ok, media=PHOTO, image=IMG_OK)
     e.run()
     assert e.discovered == [1] and e.img.calls == 0 and e.materialized == [None]
 
@@ -205,7 +208,7 @@ def test_busy_provider_photo_reply_names_the_cause_and_notes_a_non_signal_captio
     monkeypatch.setattr(h, "route_image", functools.partial(r.route_image, retry_delay=0))
 
     async def no_signal(text):
-        return {"status": "error", "error": "no signal"}
+        return {"status": "error", "error_code": "no_signal", "error": "no signal"}
 
     busy = {"status": "error", "error_code": "provider_unavailable"}
     with_caption = Env(monkeypatch, NOISE, ai=no_signal, media=PHOTO, image=busy)
@@ -338,9 +341,9 @@ def test_an_all_empty_extraction_is_never_saved_it_is_queued_as_not_read(monkeyp
     empty = r.RoutingDecision(r.LOCAL_KEPT, True, "PARTIAL", "x", {"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []})
 
     async def fake_route_text(local, text, ai_call, *a, **k):
-        return empty
+        return empty, []
 
-    monkeypatch.setattr(h, "route_text", fake_route_text)
+    monkeypatch.setattr(h, "route_text_ai_first_verified", fake_route_text)
     e = _queueing_env(monkeypatch, "some analyst post", None, None, ai=lambda t: None)
     asyncio.run(RAW(e.update, e.context, db_session, SimpleNamespace(id=3)))
     assert e.staged == [] and e.discovered == [] and e.replies == [hr.PROCESSING_NOTE]
@@ -353,9 +356,9 @@ def _empty_retry(monkeypatch, db_session, attempts):
     empty = r.RoutingDecision(r.LOCAL_KEPT, True, "PARTIAL", "x", {"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []})
 
     async def fake_route_text(local, text, ai_call, *a, **k):
-        return empty
+        return empty, []
 
-    monkeypatch.setattr(h, "route_text", fake_route_text)
+    monkeypatch.setattr(h, "route_text_ai_first_verified", fake_route_text)
     e = _queueing_env(monkeypatch, "just a chat post", None, None, ai=lambda t: None)
     state = {"defer": False, "job_id": None, "marked": False, "attempts": attempts}
     tok = hr.RETRY_STATE.set(state)
@@ -407,7 +410,10 @@ def _no_origin(monkeypatch):
 
 
 def test_typed_signal_without_channel_replies_with_the_reading_and_stages_nothing(monkeypatch):
-    e = Env(monkeypatch, "BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000")
+    async def ok(text):
+        return {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "entry": 60000, "stop_loss": 59500, "targets": [{"price": 60500}, {"price": 61000}]}}
+
+    e = Env(monkeypatch, "BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000", ai=ok)
     _no_origin(monkeypatch)
     e.run()
     assert e.staged == [] and e.discovered == []
@@ -418,7 +424,10 @@ def test_typed_signal_without_channel_replies_with_the_reading_and_stages_nothin
 
 
 def test_typed_non_signal_without_channel_gets_the_plain_verdict(monkeypatch):
-    e = Env(monkeypatch, "what is the price of bitcoin today?")
+    async def no_signal(text):
+        return {"status": "error", "error_code": "no_signal", "error": "no signal"}
+
+    e = Env(monkeypatch, "what is the price of bitcoin today?", ai=no_signal)
     _no_origin(monkeypatch)
     e.run()
     assert e.staged == [] and len(e.replies) == 1 and "لا تحتوي توصية" in e.replies[0]

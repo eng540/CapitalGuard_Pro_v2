@@ -64,14 +64,13 @@ def test_ai_conflict_with_complete_local_parse_stages_local_for_review():
 
 def test_ai_no_signal_but_local_complete_is_staged_not_dropped():
     d = go(SIGNAL, Spy(NO_SIGNAL))
-    assert d.outcome in (r.LOCAL_PARSED, r.LOCAL_KEPT) and d.stage is True
-    assert d.failure_class == "AI_NO_SIGNAL_LOCAL_PARSED"
-    assert d.data["entry"] is not None
+    assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
+    assert d.failure_class == "AI_NO_SIGNAL"  # owner 50594998: the local reader never rescues
 
 
 def test_ai_no_signal_with_partial_local_keeps_partial_for_review():
     d = go(PARTIAL, Spy(NO_SIGNAL))
-    assert (d.outcome, d.stage) == (r.LOCAL_KEPT, True)
+    assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
     assert d.failure_class == "AI_NO_SIGNAL"
 
 
@@ -83,7 +82,7 @@ def test_ai_no_signal_with_nothing_local_is_non_signal():
 def test_provider_failure_falls_back_to_complete_local_parse_with_flag():
     s = Spy(exc=r.AiProviderError("transport"))
     d = go(SIGNAL, s)
-    assert (d.outcome, d.stage, d.parser_path) == (r.LOCAL_PARSED, True, "shared_normalization_regex")
+    assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
     assert d.failure_class == "AiProviderError"
 
 
@@ -95,14 +94,14 @@ def test_provider_failure_with_nothing_local_is_provider_failure_not_non_signal(
 
 def test_deadline_falls_back_to_partial_local():
     d = go(PARTIAL, Spy(GOOD, delay=2.0), deadline=0.05)
-    assert (d.outcome, d.stage) == (r.LOCAL_KEPT, True)
+    assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
     assert d.failure_class == "AI_DEADLINE"
 
 
 def test_inconsistent_ai_output_falls_back_to_local():
     bad = {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 110, "targets": [{"price": 120, "close_percent": 100}]}}
     d = go(SIGNAL, Spy(bad))
-    assert d.outcome == r.LOCAL_PARSED and d.stage is True
+    assert d.outcome == r.PROVIDER_FAILURE and d.stage is False
     assert d.failure_class == "AI_INCONSISTENT_DATA"
 
 
@@ -221,9 +220,9 @@ def test_asset_conflict_retains_model_candidate_and_names_fields():
 # --- F3: provider-controlled non-finite numerics never crash intake ---
 
 def test_nan_close_percent_is_safely_rejected_with_complete_local():
-    # Reviewer probe P1: decimal.InvalidOperation used to escape uncaught.
+    # Owner 50594998: no local rescue. Reviewer probe P1: decimal.InvalidOperation used to escape uncaught.
     d = go(SIGNAL, Spy(_reply(targets=[{"price": 110, "close_percent": float("nan")}])))
-    assert d.outcome == r.LOCAL_PARSED and d.stage is True
+    assert d.outcome == r.PROVIDER_FAILURE and d.stage is False
     assert d.failure_class == "AI_UNUSABLE_DATA"
 
 
@@ -235,7 +234,7 @@ def test_nan_close_percent_with_nothing_local_is_provider_failure_not_crash():
 
 def test_inf_close_percent_is_safely_rejected():
     d = go(SIGNAL, Spy(_reply(targets=[{"price": 110, "close_percent": "1e999"}])))
-    assert d.outcome == r.LOCAL_PARSED and d.stage is True
+    assert d.outcome == r.PROVIDER_FAILURE and d.stage is False
     assert d.failure_class in ("AI_UNUSABLE_DATA", "AI_INCONSISTENT_DATA")
 
 
@@ -258,7 +257,7 @@ def test_consistency_check_raising_is_treated_as_inconsistent_never_crashes():
             raise ArithmeticError("non-finite slipped through")
 
     d = asyncio.run(r.route_text_ai_first(PARSER.parse(SIGNAL), SIGNAL, Spy(_reply()), consistency=RaisingConsistency()))
-    assert d.outcome == r.LOCAL_PARSED and d.stage is True
+    assert d.outcome == r.PROVIDER_FAILURE and d.stage is False
     assert d.failure_class == "AI_INCONSISTENT_DATA"
     d2 = asyncio.run(r.route_text(PARSER.parse(NOISE), NOISE, Spy(_reply()), consistency=RaisingConsistency()))
     assert (d2.outcome, d2.stage) == (r.PROVIDER_FAILURE, False)
@@ -539,3 +538,11 @@ import pytest as _pt
 def _legacy_local_authority(monkeypatch):
     """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
     monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")
+
+
+def test_unread_number_blocks_the_record_and_the_card_says_so():
+    from capitalguard.application.services import historical_ai_first_adapter as a
+    rec = {"mode": "AI_FIRST", "unread_numbers": ["0.115"]}
+    codes = [c for c, _ in a.blockers(rec)]
+    assert "UNREAD" in codes
+    assert any("لم تحمله القراءة" in line for line in a.review_reason_lines(rec))

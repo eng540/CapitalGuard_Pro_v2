@@ -91,6 +91,17 @@ class BinanceClient:
         return decimal
 
     @staticmethod
+    def _non_negative_decimal(value: object) -> Decimal:
+        """Volume of a quiet minute is legitimately 0; only prices must be positive."""
+        try:
+            decimal = Decimal(str(value))
+        except (InvalidOperation, ValueError) as exc:
+            raise HistoricalMarketProviderError("Historical candle contains invalid numeric value") from exc
+        if not decimal.is_finite() or decimal < 0:
+            raise HistoricalMarketProviderError("Historical candle contains negative numeric value")
+        return decimal
+
+    @staticmethod
     def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
         if retry_after:
             try:
@@ -270,5 +281,5 @@ class BinanceClient:
             if not start_utc <= open_time <= end_utc or open_time in seen:
                 raise HistoricalMarketProviderError("Historical candle range is inconsistent")
             seen.add(open_time)
-            candles.append(BinanceHistoricalCandle(symbol=normalized_symbol, market=normalized_market, interval=normalized_interval, open_time=open_time, open=self._positive_decimal(row[1]), high=self._positive_decimal(row[2]), low=self._positive_decimal(row[3]), close=self._positive_decimal(row[4]), volume=self._positive_decimal(row[5]), provider_endpoint=endpoint))
+            candles.append(BinanceHistoricalCandle(symbol=normalized_symbol, market=normalized_market, interval=normalized_interval, open_time=open_time, open=self._positive_decimal(row[1]), high=self._positive_decimal(row[2]), low=self._positive_decimal(row[3]), close=self._positive_decimal(row[4]), volume=self._non_negative_decimal(row[5]), provider_endpoint=endpoint))
         return sorted(candles, key=lambda candle: candle.open_time)

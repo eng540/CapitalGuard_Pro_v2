@@ -562,7 +562,7 @@ def build_single_result_card(
         lines.append("تم حفظ الاستخراج، وتحتاج النتيجة إلى بيانات السوق وReplay قبل اعتبارها محققة.")
     if replay_status in {"FAILED", "REPLAY_FAILED"} and replay.get("error_type"):
         # A code error inside the replay is not a data problem and must not be reported as one.
-        lines.append("⚠️ تعذر تشغيل المحاكاة (خطأ داخلي)")
+        lines.append(f"⚠️ تعذر تشغيل المحاكاة (خطأ داخلي: <code>{_text(replay.get('error_type'))}</code>)")
     elif _value(candidate, "market_source") == "INFERRED_LEVERAGE" and (
         replay_status == "PROVIDER_UNAVAILABLE" or replay.get("failure_code") == "PROVIDER_UNAVAILABLE"
     ):
