@@ -213,3 +213,18 @@ def test_entry_range_without_side_word_and_target_equal_to_entry():
     eq = "#AR\nEntry 32.7\nTP1 32.7\nTP2 43\nSL 31.7"
     rec = _rec(eq, _reply("ARUSDT", "LONG", 32.7, 31.7, [32.7, 43], [0, 0]))
     assert blockers(rec, eq) and adapt(rec, eq) is None
+
+
+def test_model_side_none_is_refused_never_inferred_by_the_adapter():
+    t = "#AR\nالدخول: 32.7\nهدف 1: 36\nوقف الخسارة : 31.7"
+    rec = _rec(t, _reply("ARUSDT", None, 32.7, 31.7, [36], [0]))
+    assert blockers(rec, t) and adapt(rec, t) is None  # a missing side stays MISSING; only a model-stated side is checked against the prices
+
+
+def test_adapter_market_none_resolves_to_futures_never_spot(monkeypatch):
+    from capitalguard.application.services import historical_single_truth as H
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True, raising=False)
+    t = "#AR\nالدخول: 32.7\nهدف 1: 30\nهدف 2: 28\nوقف الخسارة : 34"
+    out = adapt(_rec(t, _reply("ARUSDT", "SHORT", 32.7, 34, [30, 28], [0, 0])), t)
+    assert out["reading"]["market"] is None and H.assumed_market(out["reading"]["market"]) == "FUTURES"
