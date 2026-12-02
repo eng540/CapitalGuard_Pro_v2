@@ -297,6 +297,33 @@ class HistoricalSemanticMaterializationService:
     def _distinct_values(items: list[HistoricalFinancialCandidate]) -> list[str]:
         return sorted({str(item.normalized_value) for item in items})
 
+    _ENTRY_LINE = re.compile(
+        r"^\W*(?:entry(?:\s*zone|\s*range|\s*price)?|buy(?:\s*zone)?|الدخول|دخول|منطقة\s*الدخول)\s*[:：=]\s*"
+        r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:-|–|—|to|إلى|الى)\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*$",
+        re.IGNORECASE)
+
+    @classmethod
+    def _text_entry_range_second(cls, raw_text, entry) -> str | None:
+        """Second price of a range stated on an entry line of the message text ("Entry: a - b"). Strict: the whole line is
+        the label plus two numbers, and the first number must equal the entry already read. Validation of the second price
+        stays with _entry_range_high. Display only: the stored entry is unchanged."""
+        from decimal import Decimal, InvalidOperation
+        if not raw_text or entry in (None, ""):
+            return None
+        try:
+            want = Decimal(str(entry))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+        pairs = set()
+        for line in str(raw_text).splitlines():
+            m = cls._ENTRY_LINE.match(line.strip(" \t*_`•-"))
+            if m:  # every range line counts, whatever its first number
+                pairs.add((Decimal(m.group(1).replace(",", "")), Decimal(m.group(2).replace(",", ""))))  # digits only
+        if len(pairs) != 1:
+            return None
+        a, b = next(iter(pairs))
+        return format(b, "f") if a == want else None
+
     @staticmethod
     def _entry_range_high(raw_high, entry, side=None, stop_loss=None) -> str | None:
         """Second price of a stated entry range. Kept only when it is a finite number, different from the entry, within
@@ -459,7 +486,10 @@ class HistoricalSemanticMaterializationService:
         for rows in evidence.values():
             for item in rows:
                 item["final_semantic_status"] = status
-        entry_high = self._entry_range_high((image_payload or {}).get("entry_high"), canonical.get("entry"), canonical.get("direction", canonical.get("side")), canonical.get("stop_loss"))
+        raw_high = (image_payload or {}).get("entry_high")
+        if raw_high in (None, ""):
+            raw_high = self._text_entry_range_second(raw_text, canonical.get("entry"))
+        entry_high = self._entry_range_high(raw_high, canonical.get("entry"), canonical.get("direction", canonical.get("side")), canonical.get("stop_loss"))
         if entry_high is not None:
             canonical["entry_high"] = entry_high  # display only: the stored entry stays the first value
         explicit_market = None if market_conflict else (image_market or caption_market)
