@@ -154,3 +154,24 @@ def test_e2e_bare_caps_header_counts_only_with_the_parsed_asset_read():
     assert (p["market_resolution"]["source"], p["canonical"]["market"]) == ("INFERRED_FROM_LEVERAGE", "FUTURES")
     q = _e2e("BTC LONG SL 10x\nentry 91500")
     assert q["market_resolution"]["source"] != "INFERRED_FROM_LEVERAGE" and q["canonical"]["market"] is None
+
+
+def test_card_label_matches_the_failure_kind():
+    res = {"source": "INFERRED_FROM_LEVERAGE", "value": "FUTURES"}
+    out = _mark_market_assumption({"market": None}, {"market_resolution": res})
+    card = lambda r: build_single_result_card({**BASE, **out}, replay_result=r).text
+    code_error = card({"replay_status": "FAILED", "error_type": "ValueError"})
+    assert "تعذر تشغيل المحاكاة (خطأ داخلي)" in code_error and "بيانات العقود غير متاحة" not in code_error
+    provider = card({"replay_status": "FAILED", "failure_reason": "Historical candle provider is unavailable"})
+    assert "بيانات العقود غير متاحة" in provider and "خطأ داخلي" not in provider
+    partial = card({"replay_status": "REPLAY_PARTIAL"})
+    assert "بيانات العقود غير متاحة" not in partial and "خطأ داخلي" not in partial
+
+
+def test_replay_error_detail_has_location_and_masks_values():
+    from capitalguard.application.services.historical_forwarding_service import _safe_error_detail
+    try:
+        raise ValueError("bad value 'secret-token' at 1764633600000 for 91850.9")
+    except ValueError as exc:
+        d = _safe_error_detail(exc)
+    assert d.startswith("ValueError@test_market_from_leverage_20261202.py:test_replay_error_detail") and "secret" not in d and "91850" not in d and "cannot" not in d.split(" msg=")[0] and "1764633600000" not in d

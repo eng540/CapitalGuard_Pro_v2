@@ -53,6 +53,23 @@ def _safe_validation_reason(exc: BaseException) -> str:
         return str(exc)[:200]  # only our own static bounds/interval messages, so a failed replay is diagnosable
     return "-"
 
+
+def _safe_error_detail(exc: BaseException) -> str:
+    """Where a replay error was raised (module:function:line of the innermost frame) and its message with quoted text and
+    long digit runs masked. For diagnosing a code error without logging prices, ids or provider bodies."""
+    import re
+    import traceback
+
+    try:
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        where = f"{frame.filename.rsplit('/', 1)[-1]}:{frame.name}:{frame.lineno}"
+    except (IndexError, AttributeError):
+        where = "-"
+    # Whitelist: only short plain lowercase words survive. Anything with digits, capitals, hyphens or quotes is masked.
+    words = [w if re.fullmatch(r"[a-z]{1,16}", w) else "#" for w in re.split(r"\s+", str(exc).strip())[:24]]
+    text = " ".join(words)[:160]
+    return f"{type(exc).__name__}@{where} msg={text or '-'}"
+
 @dataclass(frozen=True)
 class ForwardedMessageInput:
     receiver_chat_id: int
@@ -1157,7 +1174,7 @@ class HistoricalForwardingService:
             except Exception as exc:
                 logging.getLogger(__name__).error(
                     "G6 batch replay failed (%s): receipt_id=%s signal_id=%s materialization_id=%s "
-                    "interval=%s replay_end=%s validation_reason=%s",
+                    "interval=%s replay_end=%s validation_reason=%s detail=%s",
                     type(exc).__name__,
                     receipt.id,
                     getattr(signal, "id", None),
@@ -1165,6 +1182,7 @@ class HistoricalForwardingService:
                     interval,
                     end.isoformat(),
                     _safe_validation_reason(exc),
+                    _safe_error_detail(exc),
                 )
                 # Type only: raw provider/runtime exception text is not safe API output.
                 error_message = f"[{type(exc).__name__}] replay failed; G5 evidence was preserved."
