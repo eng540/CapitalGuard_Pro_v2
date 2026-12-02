@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -38,15 +39,18 @@ class HistoricalSignalMaterializationService:
             from capitalguard.infrastructure.db.repository import ParsingRepository
             local = HistoricalParserService(ParsingService(ParsingRepository)).parse(raw_text or "")
             lt = (local.data or {}).get("targets") or []
-            shares = [float(t.get("close_percent") or 0) for t in lt if isinstance(t, dict)]
-            prices = [float(t["price"]) for t in lt if isinstance(t, dict)]
-            mine = [float(t["price"]) for t in target_values]
-            if len(shares) != len(lt) or not shares or prices != mine:
+            if not lt or any(not isinstance(t, dict) for t in lt):
                 return target_values
-            if any(x <= 0 for x in shares) or abs(sum(shares) - 100.0) > 0.1:
+            shares = [Decimal(str(t.get("close_percent") or 0)) for t in lt]
+            prices = [Decimal(str(t["price"])) for t in lt]
+            mine = [Decimal(str(t["price"])) for t in target_values]
+            if prices != mine or len(set(prices)) != len(prices):
+                return target_values   # different targets, or duplicate prices (the engine drops those, shares would not sum to 100)
+            if any(x <= 0 for x in shares) or abs(sum(shares) - Decimal(100)) > Decimal("0.1"):
                 return target_values
-            return [{**t, "close_percent": shares[i], "pct_observed": True} for i, t in enumerate(target_values)]
-        except Exception:  # never block a materialization on the optional share read
+            return [{**t, "close_percent": float(shares[i]), "pct_observed": True} for i, t in enumerate(target_values)]
+        except Exception as exc:  # never block a materialization on the optional share read
+            logging.getLogger(__name__).warning("package_share_read_failed error_type=%s", type(exc).__name__)
             return target_values
 
     @staticmethod

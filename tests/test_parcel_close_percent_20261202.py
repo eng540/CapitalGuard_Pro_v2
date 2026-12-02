@@ -126,3 +126,15 @@ def test_shares_not_applied_when_incomplete_or_prices_differ():
     other = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "88000.00", "close_percent": 0, "index": 2}]
     assert M._with_local_package_shares(TEXT_141, other) == other
     assert M._with_local_package_shares("", cands) == cands
+
+
+def test_shares_skipped_when_prices_repeat_and_failures_log_only_the_type(caplog):
+    import logging
+    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
+    dup_text = TEXT_141.replace("87,000.00 (0.7%)", "86,900.00 (0.7%)")
+    dup = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "86900.00", "close_percent": 0, "index": 2}]
+    assert M._with_local_package_shares(dup_text, dup) == dup
+    bad = [{"price": "not-a-number", "close_percent": 0, "index": 1}]
+    with caplog.at_level(logging.WARNING):
+        assert M._with_local_package_shares(TEXT_141, bad) == bad
+    assert "error_type=" in caplog.text and "not-a-number" not in caplog.text
