@@ -41,9 +41,12 @@ def test_long_entry_below_range_never_fills(db_session):
     assert _run(db_session, "LONG", _t(13), 80000, 79500, [82000], candles) == []
 
 
-def test_long_entry_above_range_never_fills(db_session):
+def test_long_entry_above_market_is_immediate_execution_when_enabled(db_session, monkeypatch):
+    import capitalguard.application.services.historical_market_replay_service as m
+    monkeypatch.setattr(m, 'IMMEDIATE_EXECUTION_ENABLED', True)
+    # Owner rule (47849975): a buy entry at or above the decision price executes at once, at the decision candle open.
     candles = [_candle(_t(13, 1), 81600, 81650, 81490, 81600)]
-    assert _run(db_session, "LONG", _t(13), 82000, 79500, [83000], candles) == []
+    assert _run(db_session, "LONG", _t(13), 82000, 79500, [83000], candles) == ["ACTIVATED"]
 
 
 def test_short_entry_inside_range_activates(db_session):
@@ -57,9 +60,11 @@ def test_short_entry_above_range_never_fills(db_session):
     assert _run(db_session, "SHORT", _t(13), 81600, 82000, [81400], candles) == []
 
 
-def test_short_entry_below_range_never_fills(db_session):
+def test_short_entry_below_market_is_immediate_execution_when_enabled(db_session, monkeypatch):
+    import capitalguard.application.services.historical_market_replay_service as m
+    monkeypatch.setattr(m, 'IMMEDIATE_EXECUTION_ENABLED', True)
     candles = [_candle(_t(13, 1), 81500, 81550, 81400, 81450)]
-    assert _run(db_session, "SHORT", _t(13), 81000, 82000, [80500], candles) == []
+    assert _run(db_session, "SHORT", _t(13), 81000, 82000, [80500], candles) == ["ACTIVATED"]
 
 
 def test_long_entry_at_low_edge_fills(db_session):
@@ -91,3 +96,97 @@ def test_forming_candle_after_completed_ones_is_ignored(db_session):
     fetched_at = _t(13, 5) + timedelta(seconds=30)
     types = _run(db_session, "LONG", _t(13), 81550, 81000, [82000], [completed, forming], fetched_at=fetched_at)
     assert types == ["ACTIVATED"], types
+
+
+def _events(db_session, side, posted, entry, stop, targets, candles, fetched_at=None, initial_state=None):
+    svc = HistoricalSignalService()
+    ev = svc.ingest_evidence(db_session, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=posted, raw_text="g6-truth2")
+    sig = svc.create_signal(
+        db_session, evidence_id=ev.id, decision_timestamp=posted, analyst_id=1, asset="BTCUSDT", side=side,
+        entry=Decimal(str(entry)), stop_loss=Decimal(str(stop)),
+        targets=[{"price": str(p), "close_percent": 0} for p in targets],
+    )
+    return HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=sig.id, replay_end=_t(23, 59), candles=candles, fetched_at=fetched_at, initial_state=initial_state)
+
+
+def test_gap_through_a_long_entry_fills_at_the_open(db_session):
+    # Buy limit 81000 below the market 81600. The next candle gaps entirely below it (open 80500, high 80900): the
+    # range never contains 81000, but price crossed it, so the owner rule fills at the open (GAP_OPEN).
+    candles = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 80500, 80900, 80400, 80600)]
+    ev = _events(db_session, "LONG", _t(13), 81000, 79000, [83000], candles)
+    assert [e.event_type for e in ev] == ["ACTIVATED"]
+    assert ev[0].event_data["fill_kind"] == "GAP_OPEN" and ev[0].event_data["fill_price"] == "80500"
+
+
+def test_gap_through_a_short_entry_fills_at_the_open(db_session):
+    candles = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 82500, 82700, 82400, 82600)]
+    ev = _events(db_session, "SHORT", _t(13), 82000, 83500, [80000], candles)
+    assert ev[0].event_data["fill_kind"] == "GAP_OPEN" and ev[0].event_data["fill_price"] == "82500"
+
+
+def test_touch_fill_kind_and_immediate_kind(db_session, monkeypatch):
+    import capitalguard.application.services.historical_market_replay_service as m
+    monkeypatch.setattr(m, 'IMMEDIATE_EXECUTION_ENABLED', True)
+    ev = _events(db_session, "LONG", _t(13), 81500, 81000, [83000], [_candle(_t(13, 0), 81600, 81650, 81490, 81600)])
+    assert ev[0].event_data["fill_kind"] == "TOUCH"
+    ev = _events(db_session, "LONG", _t(13), 81600, 81000, [83000], [_candle(_t(13, 0), 81600, 81650, 81490, 81600)])
+    assert ev[0].event_data["fill_kind"] == "IMMEDIATE" and ev[0].event_data["fill_price"] == "81600"  # equal = fill
+
+
+def test_never_reached_from_market_side_fills_nothing_even_across_candles(db_session):
+    candles = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 81550, 81700, 81520, 81650)]
+    assert _events(db_session, "LONG", _t(13), 81000, 79000, [83000], candles) == []
+
+
+def test_two_rounds_resume_keeps_the_excluded_forming_candle(db_session):
+    # Round 1: the candle that touches the entry is still forming (fetched mid-candle), so nothing fires.
+    first = _candle(_t(13, 0), 81600, 81650, 81500, 81550)
+    touch = _candle(_t(13, 1), 81550, 81560, 80950, 81000)
+    svc = HistoricalSignalService()
+    ev = svc.ingest_evidence(db_session, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=_t(13), raw_text="g6-resume")
+    sig = svc.create_signal(db_session, evidence_id=ev.id, decision_timestamp=_t(13), analyst_id=1, asset="BTCUSDT", side="LONG",
+                            entry=Decimal("81000"), stop_loss=Decimal("79000"), targets=[{"price": "83000", "close_percent": 0}])
+    from capitalguard.application.services.adaptive_historical_replay import LifecycleState
+    r = HistoricalMarketReplayService()
+    mid = _t(13, 1) + timedelta(seconds=30)
+    assert r.replay_candles(db_session, signal_id=sig.id, replay_end=_t(23, 59), candles=[first, touch], fetched_at=mid) == []
+    # Round 2: same candles, fetched after completion, with the reference price carried from round 1.
+    state = LifecycleState(reference_price=Decimal("81600"))
+    out = r.replay_candles(db_session, signal_id=sig.id, replay_end=_t(23, 59), candles=[first, touch],
+                           fetched_at=_t(13, 5), initial_state=state)
+    assert [e.event_type for e in out] == ["ACTIVATED"]
+
+
+def test_candle_step_comes_from_open_times_not_the_label(db_session):
+    # Hourly candles labelled "1m": the 13:00 candle is complete at 14:00. Fetched 13:30 it must NOT decide.
+    h = [_candle(_t(13, 0), 81600, 81650, 80900, 81000)]
+    svc = HistoricalSignalService()
+    ev = svc.ingest_evidence(db_session, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=_t(13), raw_text="g6-step")
+    sig = svc.create_signal(db_session, evidence_id=ev.id, decision_timestamp=_t(13), analyst_id=1, asset="BTCUSDT", side="LONG",
+                            entry=Decimal("81000"), stop_loss=Decimal("79000"), targets=[{"price": "83000", "close_percent": 0}])
+    two = h + [_candle(_t(14, 0), 81000, 81100, 80950, 81050)]
+    out = HistoricalMarketReplayService().replay_candles(db_session, signal_id=sig.id, replay_end=_t(23, 59), candles=two,
+                                                       interval="1m", fetched_at=_t(13, 30))
+    assert out == []  # step derived = 1h, so the 13:00 candle completes at 14:00, after the fetch time
+
+
+def test_stored_fetch_time_is_honoured_on_rerun(db_session):
+    c = [_candle(_t(13, 0), 81600, 81650, 80900, 81000), _candle(_t(13, 1), 81000, 81050, 80950, 81000)]
+    assert _run(db_session, "LONG", _t(13), 81000, 79000, [83000], c, fetched_at=_t(12, 0)) == []
+    assert _run(db_session, "LONG", _t(13), 81000, 79000, [83000], c, fetched_at=_t(13, 30)) == ["ACTIVATED"]
+
+
+def test_strict_mode_far_side_entry_waits_then_fills_when_price_gets_there(db_session):
+    # Flag off (live): LONG 82000 above the market 81600 does not fill at once; it fills when price travels to it.
+    wait = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 81550, 81700, 81520, 81650)]
+    assert _events(db_session, "LONG", _t(13), 82000, 79000, [83000], wait) == []
+    go = wait + [_candle(_t(13, 2), 81650, 82100, 81600, 82050)]
+    ev = _events(db_session, "LONG", _t(13), 82000, 79000, [83000], go)
+    assert ev[0].event_data["fill_kind"] == "TOUCH"
+
+
+def test_strict_mode_gap_over_a_far_side_entry_fills_at_the_open(db_session):
+    c = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 82500, 82700, 82400, 82600)]
+    ev = _events(db_session, "LONG", _t(13), 82000, 79000, [84000], c)
+    assert ev[0].event_data["fill_kind"] == "GAP_OPEN" and ev[0].event_data["fill_price"] == "82500"
