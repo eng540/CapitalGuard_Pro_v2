@@ -51,3 +51,36 @@ def test_daily_fallback_behind_the_stop_is_not_activated(db_session):
     days = [candle(d0, 101, 99), candle(datetime(2025, 3, 2, tzinfo=UTC), 96, 40), candle(datetime(2025, 3, 3, tzinfo=UTC), 101, 99)]
     result = _run(db_session, "95", days, {})
     assert "ACTIVATED" not in [e.event_type for e in result["events"]]
+
+
+def test_daily_fallback_entry_and_stop_in_one_candle_is_ambiguous(db_session):
+    d0 = datetime(2025, 3, 1, tzinfo=UTC)
+    days = [candle(d0, 101, 99), candle(datetime(2025, 3, 2, tzinfo=UTC), 101, 40), candle(datetime(2025, 3, 3, tzinfo=UTC), 101, 99)]
+    result = _run(db_session, "95", days, {})
+    types = [e.event_type for e in result["events"]]
+    assert "AMBIGUOUS" in types and "ACTIVATED" not in types
+
+
+def test_daily_fallback_activation_is_flagged_coarse(db_session):
+    d0 = datetime(2025, 3, 1, tzinfo=UTC)
+    days = [candle(d0, 101, 99), candle(datetime(2025, 3, 2, tzinfo=UTC), 101, 94), candle(datetime(2025, 3, 3, tzinfo=UTC), 101, 99)]
+    result = _run(db_session, "95", days, {})
+    act = [e for e in result["events"] if e.event_type == "ACTIVATED"]
+    assert act and act[0].event_data.get("coarse_series") is True and act[0].replay_status == "INFERRED"
+
+
+def test_ranking_pnl_uses_the_fill_price_for_gap_fills():
+    from types import SimpleNamespace as NS
+    from capitalguard.application.services.historical_reputation_service import HistoricalReputationService as R
+    t = datetime(2025, 3, 1, 13, tzinfo=UTC)
+    sig = NS(entry=Decimal("81000"), side="LONG", targets=[{"price": "83000", "close_percent": 100}], stop_loss=Decimal("79000"))
+    evs = [NS(event_type="ACTIVATED", event_timestamp=t, price=Decimal("80500")), NS(event_type="TP1", event_timestamp=t + timedelta(hours=1), price=Decimal("83000"))]
+    gap = R._pnl_percent(sig, evs)
+    evs[0].price = Decimal("81000")
+    touch = R._pnl_percent(sig, evs)
+    assert gap > touch and abs(gap - Decimal("3.1056")) < Decimal("0.01")
+    # far-side gap up for a SHORT: fill at the higher open is better for the seller
+    s2 = NS(entry=Decimal("82000"), side="SHORT", targets=[{"price": "80000", "close_percent": 100}], stop_loss=Decimal("84000"))
+    e2 = [NS(event_type="ACTIVATED", event_timestamp=t, price=Decimal("82500")), NS(event_type="TP1", event_timestamp=t + timedelta(hours=1), price=Decimal("80000"))]
+    e2b = [NS(event_type="ACTIVATED", event_timestamp=t, price=Decimal("82000")), e2[1]]
+    assert R._pnl_percent(s2, e2) > R._pnl_percent(s2, e2b)
