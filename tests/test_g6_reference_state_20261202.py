@@ -32,8 +32,22 @@ def test_reference_from_day_zero_is_kept_for_later_days(db_session):
     d0 = datetime(2025, 3, 1, tzinfo=UTC)
     d1 = datetime(2025, 3, 2, tzinfo=UTC)
     days = [candle(d0, 101, 99), candle(d1, 101, 94), candle(datetime(2025, 3, 3, tzinfo=UTC), 101, 99)]
+    # day 1 gaps entirely below the buy limit 95 (open 94, high 94, low 90): only a kept reference lets it fill (GAP_OPEN).
+    def _gap(t):
+        from capitalguard.application.services.historical_market_replay_service import MarketCandle
+        return MarketCandle(asset="BTCUSDT", market="Futures", open_time=t, open=Decimal("94"), high=Decimal("94"), low=Decimal("90"), close=Decimal("92"), volume=Decimal("1"), data_source="FAKE")
+    days[1] = candle(d1, 94, 90)
     minutes = {d0: minute_series(datetime(2025, 3, 1, 12, 0, tzinfo=UTC), d1, 101, 99),
-               d1: minute_series(d1, d1 + timedelta(days=1), 101, 94)}
+               d1: [_gap(d1 + timedelta(minutes=i)) for i in range(1440)]}
     result = _run(db_session, "95", days, minutes)
     assert result["run"].result_json["reference_price_status"] == "KNOWN"
     assert [e.event_type for e in result["events"]][:1] == ["ACTIVATED"]
+    assert result["events"][0].event_data["fill_kind"] == "GAP_OPEN"
+
+
+def test_daily_fallback_behind_the_stop_is_not_activated(db_session):
+    # No minutes anywhere: the daily candle opens below the stop and touches the entry. It must not become ACTIVATED.
+    d0 = datetime(2025, 3, 1, tzinfo=UTC)
+    days = [candle(d0, 101, 99), candle(datetime(2025, 3, 2, tzinfo=UTC), 96, 40), candle(datetime(2025, 3, 3, tzinfo=UTC), 101, 99)]
+    result = _run(db_session, "95", days, {})
+    assert "ACTIVATED" not in [e.event_type for e in result["events"]]

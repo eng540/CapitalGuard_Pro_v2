@@ -201,7 +201,7 @@ def test_gap_through_the_stop_means_no_entry(db_session):
 def test_gap_fill_event_price_is_the_fill_price(db_session):
     c = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 80500, 80900, 80400, 80600)]
     ev = _events(db_session, "LONG", _t(13), 81000, 79000, [83000], c)
-    assert str(ev[0].price) in ("80500", "80500.00000000") or ev[0].price == Decimal("80500")
+    assert Decimal(str(ev[0].price)) == Decimal("80500")
 
 
 def test_late_first_candle_gives_unknown_reference_and_no_immediate(db_session, monkeypatch):
@@ -210,3 +210,25 @@ def test_late_first_candle_gives_unknown_reference_and_no_immediate(db_session, 
     # first candle is 3 hours after the decision: it is not the decision candle, so nothing is immediate.
     c = [_candle(_t(16, 0), 81600, 81650, 81500, 81550)]
     assert _events(db_session, "LONG", _t(13), 82000, 79000, [83000], c) == []
+
+
+def test_two_rounds_with_state_derived_from_round_one(db_session):
+    # Round 2 takes the reference from the production helper applied to round 1's candles, not a hand-built number.
+    from capitalguard.application.services.adaptive_historical_replay import LifecycleState
+    r = HistoricalMarketReplayService()
+    first = _candle(_t(13, 0), 100, 101, 99, 100)
+    gap = _candle(_t(13, 1), 94, 94, 90, 92)  # entirely below the buy limit 95: with a lost reference there is no entry
+    ref = r._first_open_after([first], _t(13))
+    assert ref == Decimal("100")
+    ev = _events(db_session, "LONG", _t(13), 95, 80, [110], [first, gap], initial_state=LifecycleState(reference_price=ref))
+    assert ev and ev[0].event_data["fill_kind"] == "GAP_OPEN" and Decimal(str(ev[0].price)) == Decimal("94")
+    assert _events(db_session, "LONG", _t(13), 95, 80, [110], [gap], initial_state=LifecycleState(reference_price=None)) == []
+
+
+def test_measure_uses_the_gap_fill_price_for_pnl():
+    from capitalguard.application.services.replay_measurement import Levels, measure
+    lv = Levels("LONG", Decimal("81000"), Decimal("79000"), (Decimal("83000"),))
+    evs = [{"type": "ACTIVATED", "timestamp": _t(13, 1), "price": Decimal("80500")}, {"type": "TP1", "timestamp": _t(14), "price": Decimal("83000")}]
+    out = measure(lv, evs)
+    assert Decimal(out["entry_price"]) == Decimal("80500")
+    assert Decimal(out["pnl_pct"]) > Decimal("3.1")  # (83000-80500)/80500 = 3.106%, not (83000-81000)/81000 = 2.469%
