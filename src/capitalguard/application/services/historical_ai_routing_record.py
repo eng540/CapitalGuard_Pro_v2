@@ -97,6 +97,11 @@ def allocation_provenance(local_data: dict[str, Any], final_targets: list[dict[s
     return out
 
 
+def _legacy_local_authority() -> bool:
+    from capitalguard.application.services.historical_ai_routing import local_authority_on
+    return local_authority_on()
+
+
 def build_routing_record(
     decision: RoutingDecision,
     *,
@@ -124,7 +129,8 @@ def build_routing_record(
         "local_reading": _plain({k: local.get(k) for k in ("asset", "side", "entry", "stop_loss", "targets", "unbound_pct_tokens")}),
         "ai_candidate": _plain(decision.ai_candidate) if decision.ai_candidate is not None else None,
         "final_reading": _plain({**{k: (decision.data or {}).get(k) for k in ("asset", "side", "entry", "stop_loss")}, "targets": final_targets if final_targets is not _all_targets else (decision.data or {}).get("targets")}),
-        "allocation_provenance": allocation_provenance(local, final_targets),
+        "allocation_provenance": (allocation_provenance(local, final_targets) if _legacy_local_authority()
+                                  else [SOURCE_MARKER if t.get("pct_observed") is True else PARSER_DEFAULT for t in final_targets]),
         "model_info": {str(k): str(v) for k, v in (model_info or {}).items()} or None,
     }
     from capitalguard.application.services.historical_ai_routing import local_authority_on

@@ -136,12 +136,56 @@ _CARRY_KEYS = ("exit_price", "reported_pnl_pct")   # facts of a closing post, no
 _PCT_IN_TEXT = re.compile(r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)\s*%")
 
 
+def _carry_closing_facts(local_data: dict[str, Any], hydrated: dict[str, Any]) -> dict[str, Any]:
+    """exit_price / reported_pnl_pct of a closing post (stated by the post). Carried only when they agree with the AI
+    record: a reported result must have the sign that the exit price gives for the AI's side and entry. Otherwise both
+    are dropped."""
+    try:
+        exit_price = local_data.get("exit_price")
+        pnl = local_data.get("reported_pnl_pct")
+        out: dict[str, Any] = {}
+        if exit_price is None and pnl is None:
+            return out
+        ep = float(exit_price) if exit_price is not None else None
+        if ep is not None and not (math.isfinite(ep) and ep > 0):
+            return {}
+        pv = float(pnl) if pnl is not None else None
+        if pv is not None and not math.isfinite(pv):
+            return {}
+        if pv is not None:
+            if ep is None:
+                return {}   # a result with no exit price cannot be checked against the AI side
+            direction = 1.0 if hydrated["side"] == "LONG" else -1.0
+            gain = (ep - float(hydrated["entry"])) * direction
+            if (gain > 0 and pv < 0) or (gain < 0 and pv > 0):
+                return {}
+        if exit_price is not None:
+            out["exit_price"] = exit_price
+        if pnl is not None:
+            out["reported_pnl_pct"] = pnl
+        return out
+    except (TypeError, ValueError):
+        return {}
+
+
 def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
     """The AI's close_percent set is marked `pct_observed` only when it is a complete set (sums to 100, not the trivial
     0..0/100 default) and every non-zero value is printed as N% in the message. Otherwise the set stays an AI default and
     no consumer treats it as a stated split. The model reports, code verifies."""
-    targets = [dict(t) for t in hydrated["targets"]]
-    vals = [float(t["close_percent"]) for t in targets]
+    targets = [dict(t) for t in (hydrated.get("targets") or [])]
+    if not targets:
+        return dict(hydrated)
+    vals = []
+    for t in targets:
+        try:
+            v = float(t.get("close_percent"))
+        except (TypeError, ValueError):
+            v = float("nan")
+        vals.append(v)
+    if not all(math.isfinite(v) for v in vals):   # None / NaN = not stated
+        for t in targets:
+            t["pct_observed"] = False
+        return {**hydrated, "targets": targets}
     printed = Counter(float(m.group(1)) for m in _PCT_IN_TEXT.finditer(str(text or "")))
     trivial = all(v == 0.0 for v in vals[:-1]) and vals[-1] == 100.0
     stated = False
@@ -322,10 +366,12 @@ async def route_text_ai_first(
 
     authority_local = local_authority_on()
 
-    def keep_local(failure: str) -> Optional[RoutingDecision]:
+    def keep_local(failure: str, ai_answered: bool = False) -> Optional[RoutingDecision]:
         # Stage the deterministic local result for review; never drop it silently on the model's word.
-        if not authority_local:
-            return None   # the AI reading is the single record: local values are never shown or staged
+        # Single-record mode: the local reading is used ONLY as a labelled fallback when the AI failed to produce a
+        # result (failure_class names the cause, outcome LOCAL_*). When the AI answered (no signal), local never overrides.
+        if not authority_local and ai_answered:
+            return None
         if local_complete:
             return RoutingDecision(LOCAL_PARSED, True, "PARSED", local.parser_path, local.data, failure)
         if local_keeper:
@@ -336,7 +382,7 @@ async def route_text_ai_first(
         kept = keep_local(failure)
         if kept is not None:
             return kept
-        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, failure)
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", local.parser_path, local.data, failure)
 
     try:
         reply = await asyncio.wait_for(ai_call(text), timeout=deadline_seconds)
@@ -348,13 +394,13 @@ async def route_text_ai_first(
         return failed("BAD_REPLY")
     if reply.get("status") != "success" or not reply.get("data"):
         if reply.get("error_code") == "malformed_output":
-            kept = keep_local("AI_MALFORMED_OUTPUT")
+            kept = keep_local("AI_MALFORMED_OUTPUT")  # the AI failed to produce a result: labelled local fallback
             if kept is not None:
                 return kept
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, "AI_MALFORMED_OUTPUT")
         if reply.get("error_code") in AI_FAILURE_ERROR_CODES:
             return failed("AI_" + str(reply.get("error_code")).upper())
-        kept = keep_local("AI_NO_SIGNAL_LOCAL_PARSED" if local_complete else "AI_NO_SIGNAL")
+        kept = keep_local("AI_NO_SIGNAL_LOCAL_PARSED" if local_complete else "AI_NO_SIGNAL", ai_answered=True)
         if kept is not None:
             return kept
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, "AI_NO_SIGNAL")
@@ -369,7 +415,7 @@ async def route_text_ai_first(
     if not authority_local:
         # Single record: the model's reading, as is. Nothing from the local reading is merged, compared or flagged;
         # only the facts of a closing post (exit price, reported result) are carried over.
-        record = {k: d[k] for k in _CARRY_KEYS if d.get(k) is not None}
+        record = _carry_closing_facts(d, hydrated)
         record.update(_mark_stated_splits(hydrated, text))
         record["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
         return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)

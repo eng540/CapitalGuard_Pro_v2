@@ -28,11 +28,19 @@ def test_conflict_does_not_flag(monkeypatch):
     assert d.data["side"] == "LONG" and d.data["entry"] == 100
 
 
-def test_ai_failure_has_no_local_values(monkeypatch):
+def test_ai_failure_uses_labelled_local_fallback(monkeypatch):
     monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
     loc = local({"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 100}]})
     d = run(loc, r.AiProviderError("transport"))
-    assert d.outcome == r.PROVIDER_FAILURE and d.data == {} and not d.stage
+    assert d.outcome == r.LOCAL_PARSED and d.failure_class == "AiProviderError" and d.stage
+    assert run(local(None, "UNPARSED"), r.AiProviderError("transport")).outcome == r.PROVIDER_FAILURE
+
+
+def test_ai_no_signal_is_not_overridden_by_local(monkeypatch):
+    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
+    loc = local({"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 100}]})
+    d = run(loc, {"status": "success", "data": None})
+    assert d.outcome == r.NON_SIGNAL and d.data == {}
 
 
 def test_closed_post_keys_carried(monkeypatch):
@@ -55,3 +63,40 @@ def test_flag_on_restores_conflict(monkeypatch):
     loc = local({"asset": "BTCUSDT", "side": "SHORT", "entry": 99, "stop_loss": 95, "targets": [{"price": 80, "close_percent": 100, "pct_observed": True}]})
     d = run(loc, AI)
     assert d.failure_class == "AI_LOCAL_CONFLICT"
+
+
+def _conflicting_local():
+    return local({"asset": "BTCUSDT", "side": "SHORT", "entry": 99, "stop_loss": 95,
+                  "targets": [{"price": 80, "close_percent": 100, "pct_observed": True}], "unbound_pct_tokens": [33.0, 67.0]})
+
+
+def test_record_and_gate_have_no_conflict_or_review_from_local(monkeypatch):
+    from capitalguard.application.services.historical_ai_routing_record import build_routing_record, needs_review
+    from capitalguard.application.services.historical_ai_shadow import gate_ai_decision, live_record
+    from capitalguard.application.services.historical_ai_first_adapter import blockers
+    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
+    loc = _conflicting_local()
+    d = run(loc, AI)
+    d2, contract = gate_ai_decision(d, TEXT, loc)
+    assert d2.outcome == r.AI_PARSED
+    rec = build_routing_record(d2, raw_text=TEXT, local_data=loc.data)
+    assert rec["conflicts"] == [] and rec["resolution"] == "RESOLVED" and not needs_review(rec)
+    assert not any(p in ("MODEL_INFERRED", "UNKNOWN_PROVENANCE") for p in rec["allocation_provenance"])
+    live = live_record(d2, TEXT, loc, None, contract)
+    assert live["needs_review"] is False
+    assert contract["conflicting"] == []
+
+
+def test_empty_targets_and_none_percent_do_not_crash():
+    assert r._mark_stated_splits({"targets": []}, "x") == {"targets": []}
+    out = r._mark_stated_splits({"targets": [{"price": 1, "close_percent": None}, {"price": 2, "close_percent": float("nan")}]}, "x")
+    assert not any(t["pct_observed"] for t in out["targets"])
+
+
+def test_closing_facts_carried_only_when_consistent(monkeypatch):
+    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
+    ok = r._carry_closing_facts({"exit_price": 110.0, "reported_pnl_pct": 10.0}, {"side": "LONG", "entry": 100})
+    assert ok == {"exit_price": 110.0, "reported_pnl_pct": 10.0}
+    assert r._carry_closing_facts({"exit_price": 110.0, "reported_pnl_pct": 10.0}, {"side": "SHORT", "entry": 100}) == {}
+    assert r._carry_closing_facts({"reported_pnl_pct": 10.0}, {"side": "LONG", "entry": 100}) == {}
+    assert r._carry_closing_facts({"exit_price": -1, "reported_pnl_pct": None}, {"side": "LONG", "entry": 100}) == {}

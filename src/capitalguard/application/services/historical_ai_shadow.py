@@ -88,6 +88,11 @@ def make_ai_first_call(ai_call: Callable[[str], Awaitable[dict]], retry_delays: 
     return call, model_info
 
 
+def _local_authority() -> bool:
+    from capitalguard.application.services.historical_ai_routing import local_authority_on
+    return local_authority_on()
+
+
 def gate_ai_decision(decision: Any, raw_text: str, local: Any):
     """Verify an AI_PARSED decision against the source BEFORE staging. Any price field (entry, stop, a target price)
     that cannot be bound to its role in the source text is removed and the result is staged as PARTIAL for review:
@@ -99,7 +104,7 @@ def gate_ai_decision(decision: Any, raw_text: str, local: Any):
             method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
             conflicts=decision.conflicts,
             allocation_provenance=None,
-            local_data=getattr(local, "data", None) or {},
+            local_data=(getattr(local, "data", None) or {}) if _local_authority() else {},
         )
         if decision.outcome != "AI_PARSED":
             return decision, contract
