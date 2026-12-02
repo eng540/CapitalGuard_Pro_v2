@@ -553,7 +553,7 @@ def build_single_result_card(
         # A code error inside the replay is not a data problem and must not be reported as one.
         lines.append("⚠️ تعذر تشغيل المحاكاة (خطأ داخلي)")
     elif _value(candidate, "market_source") == "INFERRED_LEVERAGE" and (
-        replay_status == "PROVIDER_UNAVAILABLE" or (replay_status in {"FAILED", "REPLAY_FAILED"} and replay.get("failure_reason"))
+        replay_status == "PROVIDER_UNAVAILABLE" or replay.get("failure_code") == "PROVIDER_UNAVAILABLE"
     ):
         lines.append("⚠️ بيانات العقود غير متاحة (السوق فيوتشر مستنتج من الرافعة؛ لم تُستبدل ببيانات السوق الفوري)")
     return TelegramCardView(

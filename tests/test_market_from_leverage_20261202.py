@@ -162,7 +162,7 @@ def test_card_label_matches_the_failure_kind():
     card = lambda r: build_single_result_card({**BASE, **out}, replay_result=r).text
     code_error = card({"replay_status": "FAILED", "error_type": "ValueError"})
     assert "تعذر تشغيل المحاكاة (خطأ داخلي)" in code_error and "بيانات العقود غير متاحة" not in code_error
-    provider = card({"replay_status": "FAILED", "failure_reason": "Historical candle provider is unavailable"})
+    provider = card({"replay_status": "FAILED", "failure_code": "PROVIDER_UNAVAILABLE", "failure_reason": "x"})
     assert "بيانات العقود غير متاحة" in provider and "خطأ داخلي" not in provider
     partial = card({"replay_status": "REPLAY_PARTIAL"})
     assert "بيانات العقود غير متاحة" not in partial and "خطأ داخلي" not in partial
@@ -175,3 +175,33 @@ def test_replay_error_detail_has_location_and_masks_values():
     except ValueError as exc:
         d = _safe_error_detail(exc)
     assert d.startswith("ValueError@test_market_from_leverage_20261202.py:test_replay_error_detail") and "secret" not in d and "91850" not in d and "cannot" not in d.split(" msg=")[0] and "1764633600000" not in d
+
+
+def test_failure_reason_alone_does_not_trigger_data_label():
+    res = {"source": "INFERRED_FROM_LEVERAGE", "value": "FUTURES"}
+    out = _mark_market_assumption({"market": None}, {"market_resolution": res})
+    t = build_single_result_card({**BASE, **out}, replay_result={"replay_status": "FAILED", "failure_reason": "something"}).text
+    assert "بيانات العقود غير متاحة" not in t
+
+
+def _run_batch(db_session, caplog, error):
+    import logging
+    from datetime import timedelta
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
+    from tests.test_historical_forwarding_auto_progression import SOURCE_TIME, FakeProvider, _auto_batch
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    with caplog.at_level(logging.DEBUG):
+        res = HistoricalForwardingService().auto_progress_canonical_batch(
+            db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(error=error))
+    return res["items"][0]
+
+
+def test_except_path_value_error_sets_error_type_card_and_log(db_session, caplog):
+    item = _run_batch(db_session, caplog, ValueError("boom 'secret-9999' 123456"))
+    assert item["error_type"] == "ValueError" and item["replay_status"] == "FAILED"
+    res = {"source": "INFERRED_FROM_LEVERAGE", "value": "FUTURES"}
+    out = _mark_market_assumption({"market": None}, {"market_resolution": res})
+    text = build_single_result_card({**BASE, **out}, replay_result=item).text
+    assert "تعذر تشغيل المحاكاة (خطأ داخلي)" in text and "بيانات العقود غير متاحة" not in text
+    rec = [r.getMessage() for r in caplog.records if "G6 batch replay failed" in r.getMessage()]
+    assert rec and "detail=ValueError@" in rec[0] and " app=" in rec[0] and "secret" not in rec[0] and "123456" not in rec[0]

@@ -68,7 +68,12 @@ def _safe_error_detail(exc: BaseException) -> str:
     # Whitelist: only short plain lowercase words survive. Anything with digits, capitals, hyphens or quotes is masked.
     words = [w if re.fullmatch(r"[a-z]{1,16}", w) else "#" for w in re.split(r"\s+", str(exc).strip())[:24]]
     text = " ".join(words)[:160]
-    return f"{type(exc).__name__}@{where} msg={text or '-'}"
+    try:
+        app = [f for f in traceback.extract_tb(exc.__traceback__) if "capitalguard" in f.filename.replace("\\", "/")]
+        app_where = f"{app[-1].filename.rsplit('/', 1)[-1]}:{app[-1].name}:{app[-1].lineno}" if app else "-"
+    except (IndexError, AttributeError):
+        app_where = "-"
+    return f"{type(exc).__name__}@{where} app={app_where} msg={text or '-'}"
 
 @dataclass(frozen=True)
 class ForwardedMessageInput:
@@ -1160,6 +1165,8 @@ class HistoricalForwardingService:
                         # The provider/validation message is one of our own static strings (never a raw upstream body).
                         failure_reason = str(replay.get("failure_reason") or getattr(run, "failure_reason", None) or "")[:200]
                         item["failure_reason"] = failure_reason or None
+                        # Only a provider failure reaches here (other exceptions are re-raised by the replay service).
+                        item["failure_code"] = "PROVIDER_UNAVAILABLE"
                         logging.getLogger(__name__).warning(
                             "G6 replay run failed: receipt_id=%s signal_id=%s interval=%s reason=%s",
                             receipt.id, signal.id, interval, failure_reason or "-")
