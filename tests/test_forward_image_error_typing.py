@@ -186,6 +186,36 @@ async def test_forward_ai_http_error_drops_response_body(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected", [
+    (503, "The analysis service is busy right now. Please try again in a few minutes."),
+    (429, "The analysis service is busy right now. Please try again in a few minutes."),
+    (504, "The analysis service is busy right now. Please try again in a few minutes."),
+    (400, "Error 400: Analysis service failed."),
+    (422, "Error 422: Analysis service failed."),
+    (500, "Error 500: Analysis service failed."),
+])
+async def test_forward_ai_busy_statuses_get_an_honest_busy_text(monkeypatch, caplog, status, expected):
+    """Only busy statuses (429/502/503/504) read as busy; 4xx and 500 keep the plain error; the body never leaks."""
+    bot = FakeBot()
+    update, context, _ = _make_update_and_context(bot)
+    _install_common_fakes(monkeypatch, ai_response={}, ai_status=status, ai_text=SECRET)
+    handler = fph.forwarded_message_handler.__wrapped__.__wrapped__
+    with caplog.at_level(logging.DEBUG):
+        await handler(update, context, db_session=types.SimpleNamespace(commit=lambda: None),
+                      db_user=types.SimpleNamespace(id=1))
+    stored = FakeParsingRepo.attempts["result_data"]["error"]
+    assert stored == expected
+    assert SECRET not in stored
+    # Still a recorded failure (never a verdict, never an empty result), and the user is shown that same text.
+    assert FakeParsingRepo.attempts["was_successful"] is False
+    assert FakeParsingRepo.attempts["result_data"] == {"error": expected}
+    edited = " ".join(str(c.get("text")) for c in bot.calls)
+    assert expected in edited
+    assert SECRET not in edited
+    _assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
 async def test_smart_safe_edit_telegram_error_exhaustion_typed(caplog, monkeypatch):
     from telegram.error import TelegramError
 

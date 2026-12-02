@@ -272,7 +272,11 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
         
         if response.status_code >= 400:
             log.error(f"AI Service returned HTTP {response.status_code}.")
-            final_error_message = f"Error {response.status_code}: Analysis service failed."
+            if response.status_code in (429, 502, 503, 504):
+                # The analysis service is only busy (all its providers failed or were limited): say so, nothing was saved as a verdict.
+                final_error_message = "The analysis service is busy right now. Please try again in a few minutes."
+            else:
+                final_error_message = f"Error {response.status_code}: Analysis service failed."
         else:
             parser_path_used = json_data.get("parser_path_used", "ai_service")
 
