@@ -81,3 +81,22 @@ def test_new_card_gain_percent_with_package_share_is_not_a_share():
             "TP1: 86,900.00 (0.6%) \U0001F4E630%\nTP2: 87,000.00 (0.7%) \U0001F4E670%\n")
     t, _ = _targets(text)
     assert t == [("86900.00", 30.0, True), ("87000.00", 70.0, True)]
+
+
+def test_leveraged_roi_brackets_are_not_shares():
+    # entry 100, 10x: gains 1/2/3/4% x10 = 10/20/30/40 (sum 100), a model of ROI printed in brackets
+    text = "BTCUSDT LONG 10x entry 100 stop 90\nTP1: 101 (10%)\nTP2: 102 (20%)\nTP3: 103 (30%)\nTP4: 104 (40%)\n"
+    t, unbound = _targets(text)
+    assert not any(o for _, _, o in t if o)
+    assert 10.0 in unbound
+
+
+def test_gain_brackets_without_leverage_are_not_shares():
+    text = "BTCUSDT LONG entry 86406.5 stop 85000\nTP1: 86,900.00 (0.6%)\nTP2: 87,000.00 (0.7%)\n"
+    t, _ = _targets(text)
+    assert not any(o for _, _, o in t if o)
+
+
+def test_real_card_shares_still_apply_with_entry_present():
+    t, _ = _targets(CARD)
+    assert t == [("71600.00", 40.0, True), ("71700.00", 60.0, True)]

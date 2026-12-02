@@ -130,6 +130,34 @@ class HistoricalParserService:
         value = Decimal(m.group(1))
         return value if Decimal("0") < value <= Decimal("100") else None
 
+    def _brackets_are_gains(self, raw_text: str, matches: list) -> bool:
+        """True when the bracketed percentages on the target lines are each the target's own gain
+        (|price-entry|/entry*100, or that times a stated leverage) and so are not shares."""
+        try:
+            norm = self.parsing_service._normalize_text(raw_text)
+            entry = self._number_after(norm, r"ENTRY|IN|دخول")
+            if not entry:
+                return False
+            lev = re.search(r"(?<![\w.])([0-9]{1,3})\s*[xX\u00d7](?![\w])", raw_text)
+            factors = [Decimal(1)] + ([Decimal(lev.group(1))] if lev else [])
+            for factor in factors:
+                ok = True
+                for m in matches:
+                    price = self.parsing_service._parse_one_number(re.sub(r"^[A-Za-z]+[ \t]*\d{1,2}[ \t]*[:=][ \t]*", "", m.group(1)))
+                    if not price:
+                        ok = False
+                        break
+                    gain = abs(price - entry) / entry * 100 * factor
+                    pct = Decimal(m.group(2))
+                    if abs(pct - gain) > max(Decimal("0.15"), pct * Decimal("0.05")):
+                        ok = False
+                        break
+                if ok:
+                    return True
+            return False
+        except Exception:  # noqa: BLE001 - a failed check must not turn a bracket into a share
+            return True
+
     def parse(self, raw_text: str) -> HistoricalParseResult:
         # The package emoji is dropped by normalization, so keep its share as a plain-ASCII marker for _target_tokens.
         original_text = raw_text
@@ -140,10 +168,12 @@ class HistoricalParserService:
         card_share = re.compile(
             r"((?:TP|TARGET)[ \t]*\d{1,2}[ \t]*[:=][ \t]*[0-9][0-9.,]*[Kk]?)[ \t]*\([ \t]*([0-9]+(?:\.[0-9]+)?)[ \t]*%[ \t]*\)",
             re.IGNORECASE)
-        marked = "\n".join(
-            line if "PKGSHARE" in line else card_share.sub(r"\1 PKGSHARE\2PCT ", line)
-            for line in marked.split("\n")
-        )
+        card_lines = [l for l in marked.split("\n") if "PKGSHARE" not in l and card_share.search(l)]
+        if card_lines and not self._brackets_are_gains(raw_text or "", [card_share.search(l) for l in card_lines]):
+            marked = "\n".join(
+                line if "PKGSHARE" in line else card_share.sub(r"\1 PKGSHARE\2PCT ", line)
+                for line in marked.split("\n")
+            )
         cleaned = self.parsing_service._normalize_text(marked)
         asset, side = self.parsing_service._find_asset_and_side(cleaned)
         if not side:
