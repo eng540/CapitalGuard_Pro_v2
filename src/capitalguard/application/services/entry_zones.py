@@ -134,9 +134,9 @@ def simulate_zones(
     ref = _d(ordered[0].open)
     # Same validity window as the replay: the reference is only the first candle's open when that candle starts within
     # max(2 candle steps, 2 minutes) of the decision; otherwise it is unknown and entries are judged by containment.
-    _step = timedelta(minutes=1)
-    if len(ordered) > 1 and ordered[1].open_time > ordered[0].open_time:
-        _step = ordered[1].open_time - ordered[0].open_time
+    _opens = sorted({c.open_time for c in ordered})
+    _gaps = [b - a for a, b in zip(_opens, _opens[1:]) if b > a]
+    _step = min(_gaps) if _gaps else timedelta(minutes=1)   # same helper rule as the replay: smallest gap
     if ordered[0].open_time > decision_time + max(_step * 2, timedelta(minutes=2)):
         ref = None
     tr = [_Tranche(n, lv) for n, lv in levels]
@@ -281,7 +281,8 @@ def simulate_zones(
         "zones_filled": n,
         "zones_total": 3,
         "state": state,
-        "reference_price": str(ref),
+        "reference_price": str(ref) if ref is not None else None,
+        "reference_unknown": ref is None,
         "average_entry": str(avg) if avg is not None else None,
         "r_unit_points": str(r_unit),
         "split_stated": stated,

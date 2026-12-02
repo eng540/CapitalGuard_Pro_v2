@@ -208,3 +208,26 @@ def test_target_reached_before_any_entry_is_missed_and_zones_cancel():
 def test_gap_across_zones_and_stop_is_not_entered_and_flagged():
     r = run([C(0, 70600, 70650, 70550, 70600), C(1, 69300, 69350, 69200, 69300)])
     assert r["state"] == "NOT_ENTERED" and r["gap_through_stop_no_entry"] is True
+
+
+def _late(i, o, h, l, c):
+    return SimpleNamespace(open_time=T0 + timedelta(minutes=30 + i), open=o, high=h, low=l, close=c)
+
+
+def test_unknown_reference_fills_at_the_entry_never_the_open_and_card_renders():
+    from capitalguard.interfaces.telegram.zones_card import zones_lines
+    # LONG buy limit 95 (single level via override), candle opens 94 / high 97 / low 93: TOUCH at exactly 95
+    lv = Decimal(95)
+    ov = [("UPPER", lv), ("MIDDLE", lv), ("LOWER", lv)]
+    r = simulate_zones("LONG", lv, lv, "90", [{"price": "100", "close_percent": 100}], [_late(0, 94, 97, 93, 96)], T0,
+                       r_unit_override=Decimal(5), levels_override=ov)
+    assert r["reference_unknown"] is True and r["reference_price"] is None
+    assert {z["kind"] for z in r["zones"]} == {"TOUCH"} and {z["fill_price"] for z in r["zones"]} == {"95"}
+    # far-side mirror: SHORT sell level 95, candle opens 96 / high 97 / low 93: TOUCH at 95, no GAP_OPEN
+    r2 = simulate_zones("SHORT", lv, lv, "100", [{"price": "90", "close_percent": 100}], [_late(0, 96, 97, 93, 94)], T0,
+                        r_unit_override=Decimal(5), levels_override=ov)
+    assert {z["kind"] for z in r2["zones"]} == {"TOUCH"} and {z["fill_price"] for z in r2["zones"]} == {"95"}
+    # a real ranged entry with unknown reference renders without "None" and carries the approximation line
+    r3 = simulate_zones("LONG", "70000", "70300", "69500", TG, [_late(0, 70100, 70400, 69900, 70300)], T0)
+    txt = "\n".join(zones_lines(r3))
+    assert "None" not in txt and "غير معروف" in txt

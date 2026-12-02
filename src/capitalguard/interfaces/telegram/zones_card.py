@@ -1,4 +1,4 @@
-"""Card lines for the three-zone entry simulation (owner decision 48990658). Text only; every line says it is a
+"""Card lines for the three-zone entry simulation . Text only; every line says it is a
 simulation with equal weights (an assumption), never the channel's own accounting."""
 from __future__ import annotations
 
@@ -85,6 +85,8 @@ def zones_lines(z: Any) -> list:
             notes.append("سعر بداية المحاكاة" + (f" <code>{_t(gp or z.get('reference_price'))}</code>" if (gp or z.get("reference_price")) else "") + " عند الوقف أو دونه: لم يدخل (الوقف يغلب)")
         else:
             notes.append("فجوة: فتحت الشمعة عند" + (f" <code>{_t(gp)}</code>" if gp else "") + (f" ({gt} UTC)" if gt else "") + " عند الوقف أو دونه قبل أي دخول (الوقف يغلب)")
+    if z.get("reference_unknown"):
+        notes.append("سعر بداية المحاكاة غير معروف: الدخول يُحتسب عند مستواه نفسه وقد يكون تقريبياً")
     if str(z.get("market_used") or "").upper() == "SPOT":
         notes.append("سلسلة SPOT")
     if z.get("interval") and z.get("interval") not in ("1m",):

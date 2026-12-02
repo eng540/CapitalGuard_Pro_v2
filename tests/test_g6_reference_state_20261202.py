@@ -84,3 +84,5 @@ def test_ranking_pnl_uses_the_fill_price_for_gap_fills():
     e2 = [NS(event_type="ACTIVATED", event_timestamp=t, price=Decimal("82500")), NS(event_type="TP1", event_timestamp=t + timedelta(hours=1), price=Decimal("80000"))]
     e2b = [NS(event_type="ACTIVATED", event_timestamp=t, price=Decimal("82000")), e2[1]]
     assert R._pnl_percent(s2, e2) > R._pnl_percent(s2, e2b)
+    assert abs(R._pnl_percent(s2, e2) - Decimal("3.0303")) < Decimal("0.001")
+    assert abs(R._pnl_percent(s2, e2b) - Decimal("2.4390")) < Decimal("0.001")
