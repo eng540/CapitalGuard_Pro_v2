@@ -1025,6 +1025,7 @@ class HistoricalForwardingService:
                         session.flush()
                     except Exception as exc:
                         failed += 1
+                        logging.getLogger(__name__).warning("G6 duplicate retry failed: receipt_id=%s previous_receipt_id=%s detail=%s", receipt.id, previous_receipt_id, _safe_error_detail(exc))
                         replay = {**replay, "replay_status": "FAILED", "retry_error_type": type(exc).__name__}
                         resolution["replay"] = replay
                         receipt.metadata_json = {**(receipt.metadata_json or {}), "duplicate_resolution": resolution}
