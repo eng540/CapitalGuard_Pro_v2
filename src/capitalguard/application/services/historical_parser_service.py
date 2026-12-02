@@ -85,6 +85,8 @@ class HistoricalParserService:
             text,
             re.IGNORECASE,
         ):
+            if re.match(r"[0-9٠-٩]{1,2}[:：][0-9٠-٩]{2}(?![0-9٠-٩])", text[found.start(1):]):
+                continue  # a clock time (17:46 in a "Latest Updates" line), not a target price
             matches.append(found.group(1))
             shares.append(self._package_share(text, found.end()) if "@" not in found.group(1) else None)
             # "tp 60500 61000": bare prices that follow the first target on the same line are more targets, unless a
