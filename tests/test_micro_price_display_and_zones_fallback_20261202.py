@@ -123,3 +123,23 @@ def test_four_x_and_a_quarter_are_mismatches():
     for price in (300000, 17000):
         item, _ = _attach(SeriesProvider(spot_price=price), None, {"assumed_market": "SPOT"})
         assert item["zones"].get("reason") == "SCALE_MISMATCH"
+
+
+def test_a_candle_still_forming_gives_no_verdict_and_a_completed_one_does():
+    from capitalguard.application.services.entry_zone_overlay import compute_overlay
+    now = T + timedelta(seconds=90)
+
+    class Fresh:
+        def fetch_with_coverage(self, **kw):
+            # minute 0 is completed at T+60s; minute 1 is still forming at now=T+90s and has a wild low
+            return [C(0, 70600, 70650, 70550, 70600), C(1, 70600, 70620, 60000, 70000)], "ep", SimpleNamespace(status=SimpleNamespace(value="FULL"))
+
+    kw = dict(asset="BTCUSDT", market="SPOT", side="LONG", entry="70000", entry_high="70300", stop_loss="69500",
+              targets=[{"price": "71000", "close_percent": 100}], decision_time=T, end_time=T + timedelta(hours=1), now=now)
+    z = compute_overlay(Fresh(), **kw)
+    assert z["status"] == "OK" and z["zones_filled"] == 0  # the forming candle's 60000 low is ignored
+    only_forming = dict(kw, now=T + timedelta(seconds=30))
+    z = compute_overlay(Fresh(), **only_forming)
+    assert z == {"status": "NO_DATA", "reason": "NO_COMPLETE_CANDLE", "interval": "1m"}
+    from capitalguard.interfaces.telegram.zones_card import zones_lines
+    assert "لا توجد شمعة مكتملة منذ وقت النشر بعد" in "\n".join(zones_lines(z))

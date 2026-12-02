@@ -37,6 +37,8 @@ def zones_lines(z: Any) -> list:
     status = z.get("status")
     if status in ("UNAVAILABLE", "NO_DATA"):
         why = "لم تُحسب في هذه الدفعة (حد الجلب)" if z.get("reason") == "BUDGET" else "تعذّر حساب المناطق الآن (بيانات الأسعار غير متاحة)"
+        if z.get("reason") == "NO_COMPLETE_CANDLE":
+            why = "لا توجد شمعة مكتملة منذ وقت النشر بعد"
         if z.get("reason") == "SCALE_MISMATCH":
             why = "قد تكون سلسلة السعر بمقياس مختلف عن نطاق الدخول"
         return ["", "<b>الدخول من ثلاث مناطق</b> (محاكاة، أوزان متساوية (افتراض))", "ℹ️ " + why + "."]

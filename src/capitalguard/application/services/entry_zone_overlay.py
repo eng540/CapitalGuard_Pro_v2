@@ -96,6 +96,16 @@ def compute_overlay(
         except Exception as exc:  # noqa: BLE001 - an overlay problem never breaks the replay item; only the type is logged
             logging.getLogger(__name__).warning("entry zones fetch failed: error_type=%s", type(exc).__name__)
             return {"status": "UNAVAILABLE"}
+    # Only completed candles decide anything: the candle still forming (open_time + step is after now) carries a
+    # partial high/low and must not produce a "target reached" or a fill. None completed since the post: no verdict.
+    try:
+        step_s = int(interval[:-1]) * {"m": 60, "h": 3600, "d": 86400}[interval[-1]]
+    except (KeyError, ValueError, IndexError):
+        step_s = 60
+    if candles:
+        candles = [c for c in candles if getattr(c, "open_time", None) is not None and c.open_time + timedelta(seconds=step_s) <= now]
+        if not candles:
+            return {"status": "NO_DATA", "reason": "NO_COMPLETE_CANDLE", "interval": interval}
     if not candles:
         return {"status": "NO_DATA", "interval": interval}
     # Scale guard: a first candle priced 4x or more above, or 0.25x or less below, the entry range is another scale
