@@ -674,6 +674,33 @@ class HistoricalForwardingService:
             raise HistoricalSignalValidationError("Unsupported replay interval")
 
     @staticmethod
+    def _attach_measurement(item: dict, signal, events, replay: dict, status: str, start) -> None:
+        """Engine-computed measurement for the card; or a static reason code when there is nothing to measure."""
+        from decimal import Decimal
+        from .replay_measurement import Levels, measure
+
+        try:
+            targets = [t for t in (signal.targets or []) if isinstance(t, dict) and t.get("price") is not None]
+            levels = [Decimal(str(t["price"])) for t in targets]
+            pcts = [Decimal(str(t["close_percent"])) / 100 for t in targets] if targets and all(t.get("close_percent") for t in targets) else None
+            if pcts is not None and abs(sum(pcts) - 1) > Decimal("0.001"):
+                pcts = None
+            if events and signal.entry is not None and signal.stop_loss is not None and signal.side and levels:
+                item["measurement"] = measure(
+                    Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)), tuple(levels), tuple(pcts) if pcts else None),
+                    events, replay.get("measurement_candles"), window_start=start)
+                return
+        except Exception as exc:  # noqa: BLE001 - a measurement problem must not break the replay item; only the type is logged
+            logging.getLogger(__name__).warning("measurement failed: error_type=%s", type(exc).__name__)
+        reason = str(replay.get("failure_reason") or "")
+        if status == "FAILED":
+            item["measurement_unavailable"] = "PROVIDER_ERROR"
+        elif status == "REPLAY_PARTIAL" and "no evidence" in reason:
+            item["measurement_unavailable"] = "NO_COMPLETED_CANDLE"
+        elif status == "REPLAY_PARTIAL":
+            item["measurement_unavailable"] = "PARTIAL_COVERAGE"
+
+    @staticmethod
     def _auto_replay_interval(start: datetime, end: datetime) -> str:
         age_seconds = max(0, int((end - start).total_seconds()))
         if age_seconds <= 2 * 24 * 60 * 60:
@@ -1095,6 +1122,7 @@ class HistoricalForwardingService:
                         "decision_timestamp": self._utc(signal.decision_timestamp).isoformat(),
                     })
                     replay_statuses.append(result_status)
+                    self._attach_measurement(item, signal, events, replay, result_status, start)
                     if result_status == "FAILED":
                         # The provider/validation message is one of our own static strings (never a raw upstream body).
                         failure_reason = str(replay.get("failure_reason") or getattr(run, "failure_reason", None) or "")[:200]

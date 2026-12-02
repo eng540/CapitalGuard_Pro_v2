@@ -444,7 +444,35 @@ def build_single_result_card(
     if outcome.get("exit_price") is None:
         outcome["exit_price"] = _value(candidate, "exit_price")
     replay_status = str(replay.get("replay_status") or "").upper()
-    if replay_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "ACTIVE", "PENDING_ORDER", "ACTIVE_POSITION"}:
+    if replay.get("measurement"):
+        from .measurement_card import measurement_card
+        meas = replay["measurement"]
+        parts = []
+        if replay.get("interval"):
+            parts.append(f"الفاصل {replay['interval']}")
+        if meas.get("candles_used"):
+            parts.append(f"{int(meas['candles_used'])} شمعة")
+        _cov = replay.get("coverage_ratio")
+        if isinstance(_cov, (int, float)) and not isinstance(_cov, bool):
+            parts.append(f"تغطية {float(_cov) * 100:.0f}%")
+        from ...application.services.replay_measurement import claim_from_stated, claim_verdict
+        # A verdict line only exists when the source stated a result (stored closed-result label). No stated result: no line.
+        _claim = claim_from_stated(closed_result, _value(candidate, "stop_loss"))
+        lines.append(measurement_card(meas, data_line=("البيانات: " + " · ".join(parts)) if parts else None,
+                                      verdict=claim_verdict(_claim, meas) if _claim is not None else None,
+                                      partial_coverage=isinstance(_cov, (int, float)) and not isinstance(_cov, bool) and float(_cov) < 0.999))
+        if replay.get("market_assumed"):
+            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
+            if replay.get("market_fallback"):
+                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
+            else:
+                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
+    elif replay.get("measurement_unavailable") and replay_status not in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
+        from .measurement_card import unavailable_card
+        lines.append(unavailable_card("", str(replay["measurement_unavailable"])).lstrip("\n"))
+        if replay.get("failure_reason"):
+            lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
+    elif replay_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "ACTIVE", "PENDING_ORDER", "ACTIVE_POSITION"}:
         if replay_status in {"ACTIVE", "PENDING_ORDER"} and not replay.get("lifecycle_status"):
             replay = dict(replay)
             replay["lifecycle_status"] = "ACTIVE_POSITION" if replay_status == "ACTIVE" else "PENDING_ORDER"
