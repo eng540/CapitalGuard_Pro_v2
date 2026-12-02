@@ -89,3 +89,40 @@ def test_ai_reading_of_the_real_message_no_longer_conflicts_with_the_local_one()
     # a model that disagrees is still a reviewable conflict (not silently accepted)
     hydrated["targets"][0]["close_percent"] = 40.0
     assert "close_percent" in r._observed_conflicts(local, hydrated)
+
+
+# Receipt 141 / signal 51 (prod, 2026-12-02 12:14): the stored signal had close_percent 0/0 because the regex candidates do not read 📦.
+TEXT_141 = """📈 #BTCUSDT • 87,259.30
+🟢 LONG • 20x
+
+🏁 TRADE CLOSED
+Net Result: 💚 +0.65%
+⏱️  (2h)
+Last Price: 87,000.00
+────────────────
+🚪 Entry : 86,406.50
+🛑 Stop  : 85,000.00 (1.63% Risk)
+────────────────
+🎯 TARGETS
+✅ TP1: 86,900.00 (0.6%) 📦30%
+✅ TP2: 87,000.00 (0.7%) 📦70%
+────────────────
+🕐 Activity:
+▸ `01:07` 🎯 Target Hit
+"""
+
+
+def test_stored_signal_takes_the_local_shares_even_when_candidates_have_none():
+    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
+    cands = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "87000.00", "close_percent": 0, "index": 2}]
+    out = M._with_local_package_shares(TEXT_141, cands)
+    assert [(t["price"], t["close_percent"], t["pct_observed"]) for t in out] == [("86900.00", 30.0, True), ("87000.00", 70.0, True)]
+
+
+def test_shares_not_applied_when_incomplete_or_prices_differ():
+    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
+    cands = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "87000.00", "close_percent": 0, "index": 2}]
+    assert M._with_local_package_shares(TEXT_141.replace(" 📦70%", ""), cands) == cands
+    other = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "88000.00", "close_percent": 0, "index": 2}]
+    assert M._with_local_package_shares(TEXT_141, other) == other
+    assert M._with_local_package_shares("", cands) == cands

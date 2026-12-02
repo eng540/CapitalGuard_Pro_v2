@@ -28,6 +28,28 @@ class HistoricalSignalMaterializationService:
     UNIQUE_FIELDS = {"ASSET", "DIRECTION", "ENTRY", "STOP_LOSS", "LEVERAGE", "RISK_PERCENT", "MARKET"}
 
     @staticmethod
+    def _with_local_package_shares(raw_text, target_values):
+        """The regex candidates carry no per-target share (close_percent 0). When the deterministic parser read a full set of
+        shares from the message itself (every target has one, summing to 100) and its target prices are the same ones,
+        the shares are the source's own allocation: keep them even if a model reading disagrees (that stays a note)."""
+        try:
+            from capitalguard.application.services.historical_parser_service import HistoricalParserService
+            from capitalguard.application.services.parsing_service import ParsingService
+            from capitalguard.infrastructure.db.repository import ParsingRepository
+            local = HistoricalParserService(ParsingService(ParsingRepository)).parse(raw_text or "")
+            lt = (local.data or {}).get("targets") or []
+            shares = [float(t.get("close_percent") or 0) for t in lt if isinstance(t, dict)]
+            prices = [float(t["price"]) for t in lt if isinstance(t, dict)]
+            mine = [float(t["price"]) for t in target_values]
+            if len(shares) != len(lt) or not shares or prices != mine:
+                return target_values
+            if any(x <= 0 for x in shares) or abs(sum(shares) - 100.0) > 0.1:
+                return target_values
+            return [{**t, "close_percent": shares[i], "pct_observed": True} for i, t in enumerate(target_values)]
+        except Exception:  # never block a materialization on the optional share read
+            return target_values
+
+    @staticmethod
     def _utc(value: datetime | None) -> datetime:
         if value is None:
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SOURCE_TIMESTAMP_MISSING")
@@ -127,6 +149,8 @@ class HistoricalSignalMaterializationService:
                 })
             else:
                 target_values.append({"price": value, "close_percent": 0, "index": index})
+        if st_projection is None:
+            target_values = self._with_local_package_shares(revision.raw_text, target_values)
         stated_market = str(values["MARKET"]) if "MARKET" in values else None
         if stated_market is None:
             # The market the message itself stated (EXPLICIT) lives only in the semantic projection, not in a candidate.
