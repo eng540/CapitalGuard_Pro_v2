@@ -174,3 +174,42 @@ def test_prices_that_contradict_the_side_stay_blocked_even_without_a_side_word()
     assert blockers(rec, AR) and adapt(rec, AR) is None  # contradiction is refused upstream (AI_INCONSISTENT_DATA)
     rec2 = _rec(AR, _reply("ARUSDT", "LONG", 32.7, 34.0, [36, 43, 50], [0, 0, 0]))
     assert blockers(rec2, AR) and adapt(rec2, AR) is None
+
+
+def test_text_naming_the_opposite_side_blocks_a_price_order_direction():
+    short_txt = "#AR SHORT\nالدخول: 32.7\nهدف 1: 36\nهدف 2: 43\nوقف الخسارة : 31.7"  # LONG-shaped prices, text says SHORT
+    rec = _rec(short_txt, _reply("ARUSDT", "LONG", 32.7, 31.7, [36, 43], [0, 0]))
+    assert blockers(rec, short_txt) and adapt(rec, short_txt) is None
+    # the new check on its own (no upstream conflict): same valid record, text now also says SHORT
+    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+    good = _rec(AR, _reply("ARUSDT", "LONG", 32.7, 31.7, [36, 43, 50], [0, 0, 0]))
+    assert blockers(good, AR) == []
+    txt = AR + "\nSHORT"
+    good["raw_text_sha256"] = raw_text_sha256(txt)
+    assert ("SIDE_CONTRADICTS_TEXT", "side") in blockers(good, txt) and adapt(good, txt) is None
+    ar_txt = "#AR شراء\nالدخول: 32.7\nهدف 1: 30\nهدف 2: 28\nوقف الخسارة : 34"  # SHORT-shaped prices, text says buy
+    rec2 = _rec(ar_txt, _reply("ARUSDT", "SHORT", 32.7, 34, [30, 28], [0, 0]))
+    assert blockers(rec2, ar_txt) and adapt(rec2, ar_txt) is None
+    long_txt = "#AR LONG\nEntry 32.7\nTP1 30\nTP2 28\nSL 34"  # text LONG, prices SHORT-shaped, model LONG -> geometry
+    rec3 = _rec(long_txt, _reply("ARUSDT", "LONG", 32.7, 34, [30, 28], [0, 0]))
+    assert blockers(rec3, long_txt) and adapt(rec3, long_txt) is None
+
+
+def test_short_price_order_without_side_or_market_word_never_becomes_spot_and_carries_internal_source_only():
+    t = "#AR\nالدخول: 32.7\nهدف 1: 30\nهدف 2: 28\nوقف الخسارة : 34"
+    rec = _rec(t, _reply("ARUSDT", "SHORT", 32.7, 34, [30, 28], [0, 0]))
+    out = adapt(rec, t)
+    assert out is not None and out["reading"]["side"] == "SHORT"
+    assert out["reading"]["market"] is None  # the policy default (futures, labelled) applies; never SPOT
+    assert out["side_source"] == "PRICE_ORDER" and out["needs_review"] is False and out["reasons"] == []
+    assert out["entry_note"] is None and "assumptions" in out and "SIDE" not in "".join(map(str, out["assumptions"]))
+    stated = adapt(_rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50])), FET)
+    assert stated["side_source"] == "STATED"
+
+
+def test_entry_range_without_side_word_and_target_equal_to_entry():
+    rng = "#AR\nEntry zone: 32.7 - 32.0\nTP1 36\nTP2 43\nSL 31.7"
+    assert adapt(_rec(rng, _reply("ARUSDT", "LONG", 32.7, 31.7, [36, 43], [0, 0])), rng) is not None
+    eq = "#AR\nEntry 32.7\nTP1 32.7\nTP2 43\nSL 31.7"
+    rec = _rec(eq, _reply("ARUSDT", "LONG", 32.7, 31.7, [32.7, 43], [0, 0]))
+    assert blockers(rec, eq) and adapt(rec, eq) is None

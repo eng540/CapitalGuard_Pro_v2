@@ -22,6 +22,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 AI_FIRST = "AI_FIRST"
+EXTRACTED_STATUS = "EXTRACTED"
 # SHADOW records (the AI reading stored beside the local parser) carry the same fields and extraction contract.
 CONSUMABLE_MODES = frozenset({"AI_FIRST", "SHADOW"})
 ADAPTED_FROM = "AI_FIRST_VERIFIED"
@@ -101,6 +102,14 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     f = fields.get("asset") or {}
     if f.get("value") is not None and f.get("status") != EXTRACTED:
         out.append(("NOT_IN_TEXT", "asset"))
+    sf = fields.get("side") or {}
+    if sf.get("value") is not None and sf.get("status") != EXTRACTED:
+        # No word for the model's side in the text. That is fine only when the text names no side at all: a text that
+        # names the OPPOSITE side (e.g. says SHORT while the model says LONG) is a contradiction, never price order.
+        from capitalguard.application.services.extraction_contract import _find_side
+        opposite = "SHORT" if str(sf.get("value")).upper() == "LONG" else "LONG"
+        if _find_side(raw_text or "", opposite):
+            out.append(("SIDE_CONTRADICTS_TEXT", "side"))
     for name in unverified_price_fields(contract):
         out.append(("NOT_IN_TEXT", str(name)))
     reading = record.get("final_reading") or {}
@@ -152,9 +161,12 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None) 
         return None
     reading = record["final_reading"]
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
+    side_status = ((record.get("contract") or {}).get("fields") or {}).get("side", {}).get("status")
     return {
         "mode": RECORD_MODE,
         "adapted_from": ADAPTED_FROM,
+        # internal statistics only; never shown on a card (owner 50586535/50588191: no "assumed/inferred" label)
+        "side_source": "STATED" if side_status == EXTRACTED_STATUS else "PRICE_ORDER",
         "needs_review": False,
         "reasons": [],
         "entry_note": None,
