@@ -200,6 +200,11 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Op
         rec = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
         if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE:
             return rec
+        if not (isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", "SHADOW")):
+            # Names only: says why no AI reading was available for this receipt.
+            log.warning("AI reading not consumed: receipt_id=%s record=%s mode=%s", receipt_id,
+                        "missing" if rec is None else type(rec).__name__,
+                        str(rec.get("mode"))[:16] if isinstance(rec, dict) else "-")
         if isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", "SHADOW"):
             # An AI-first record whose every price was found in the message text is consumed as the one reading
             # (historical_ai_first_adapter); anything else stays on the review path with named reasons.
@@ -218,7 +223,8 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Op
                 return out
             log.warning("AI reading not consumed: receipt_id=%s no_raw_text", receipt_id)
         return None
-    except Exception:
+    except Exception as exc:
+        log.warning("AI reading not consumed: receipt_id=%s error_type=%s", receipt_id, type(exc).__name__)
         return None
 
 

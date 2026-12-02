@@ -574,6 +574,8 @@ class HistoricalSemanticMaterializationService:
             from capitalguard.application.services.historical_single_truth import projection_from_record, single_truth_record
             from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
             st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
+            logging.getLogger(__name__).warning("Projection source: revision_receipt_id=%s record_found=%s image=%s",
+                                                revision.receipt_id, st_record is not None, bool(image_result))
             if st_record is not None and not image_result:
                 # SINGLE TRUTH: the AI reading is the record; candidate rows are evidence only (no override, no conflict).
                 projection = projection_from_record(st_record, projection, default_market)
