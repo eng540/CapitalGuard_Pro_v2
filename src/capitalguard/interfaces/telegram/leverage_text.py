@@ -66,10 +66,15 @@ def _header_only(line: str) -> bool:
     tokens = re.findall(r"[#\w/.]+", _BARE_NX.sub(" NX ", line))
     if tokens.count("NX") != 1 or len(tokens) > 6:
         return False
+    bare_seen = False
     for t in tokens:
         if t == "NX" or t.lower() in _HEADER_WORDS:
             continue
-        if _SYMBOL.match(t) and (t.startswith("#") or t.isupper() or t.upper().endswith(("USDT", "USD", "BUSD", "USDC"))):
+        if _SYMBOL.match(t) and (t.startswith("#") or "/" in t or t.upper().endswith(("USDT", "USD", "BUSD", "USDC"))):
+            continue
+        # one bare uppercase symbol (BTC), and only as the first token that is not a side word
+        if not bare_seen and _SYMBOL.match(t) and t.isupper() and not any(x not in ("NX",) and x.lower() not in _HEADER_WORDS for x in tokens[:tokens.index(t)]):
+            bare_seen = True
             continue
         return False
     return True

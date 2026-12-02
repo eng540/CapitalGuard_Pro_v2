@@ -119,3 +119,13 @@ def test_free_prose_nx_is_never_leverage(line):
 @_pytest.mark.parametrize("line,n", [("🔴 SHORT • 20x", 20), ("#BTCUSDT LONG x25", 25), ("BTCUSDT 125x LONG", 125)])
 def test_header_only_nx_still_counts(line, n):
     assert _ml(line) == n
+
+
+@_pytest.mark.parametrize("line", ["BTC LONG SL 2x", "ETH SHORT SL 2x", "BTC LONG ATR 2x", "BTC LONG ROI 10x", "SOL BUY NOW 5x",
+                                   "BTC LONG ALL IN 10x", "BTC LONG MOON 100x", "BTC LONG WIN 3x"])
+def test_caps_words_are_not_symbols(line):
+    assert _ml(line) is None
+
+
+def test_one_bare_symbol_header_counts():
+    assert _ml("BTC LONG 10x") == 10 and _ml("LONG ETH 5x") == 5
