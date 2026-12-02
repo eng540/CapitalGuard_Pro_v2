@@ -237,10 +237,10 @@ class BinanceClient:
                     response.raise_for_status()
                 except requests.HTTPError:
                     logger.error(
-                        "Binance historical OHLCV HTTP error: status=%s symbol=%s interval=%s "
+                        "Binance historical OHLCV HTTP error: status=%s symbol=%s interval=%s market=%s "
                         "start_ms=%s end_ms=%s",
-                        response.status_code, normalized_symbol, normalized_interval, params.get("startTime"),
-                        params.get("endTime"),
+                        response.status_code, normalized_symbol, normalized_interval, normalized_market,
+                        params.get("startTime"), params.get("endTime"),
                     )
                     raise
                 rows = response.json()
@@ -248,9 +248,9 @@ class BinanceClient:
             except requests.RequestException as exc:
                 status = getattr(response, "status_code", None)
                 logger.error(
-                    "Binance historical OHLCV request failed: status=%s symbol=%s interval=%s "
+                    "Binance historical OHLCV request failed: status=%s symbol=%s interval=%s market=%s "
                     "start_ms=%s end_ms=%s err_type=%s",
-                    status, normalized_symbol, normalized_interval, params.get("startTime"),
+                    status, normalized_symbol, normalized_interval, normalized_market, params.get("startTime"),
                     params.get("endTime"), type(exc).__name__,
                 )
                 if attempt >= max_retries:

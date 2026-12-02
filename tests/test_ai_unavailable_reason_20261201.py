@@ -27,3 +27,9 @@ def test_provider_failure_gets_honest_reason(monkeypatch):
 def test_other_records_keep_old_behaviour(monkeypatch):
     assert _reasons(monkeypatch, {"mode": "SHADOW", "failure_class": None}) == []
     assert _reasons(monkeypatch, None) == []
+
+
+def test_flagged_receipt_without_a_record_gets_a_plain_reason(monkeypatch):
+    # The review flag was set but the reading record was never stored: name that instead of an empty list.
+    receipt = SimpleNamespace(metadata_json={"needs_review": True})
+    assert _call(h, monkeypatch, receipt) == [h.REVIEW_RECORD_MISSING_REASON_AR]

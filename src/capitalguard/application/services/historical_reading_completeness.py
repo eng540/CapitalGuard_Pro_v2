@@ -65,6 +65,8 @@ def unread_numbers(text: str, record: dict | None) -> list[str]:
         # A price cut off at its decimal point ("2." in a list of 1.xx targets) holds no value: no reading can carry it
         # exactly, so it is always reported (the AI may not complete it by guessing; the card says it was truncated).
         v = _d(m.group(1))
+        if (m.start() == 0 or t[m.start() - 1] in "\r\n") and re.match(r"[ \t]+\d", t[m.end():]):
+            continue  # a "1. 1.35" list ordinal at a line start, not a cut-off price (the price itself is still judged)
         around = t[max(0, m.start() - 12):m.start()] + " " + t[m.end():m.end() + 12]
         if not _DECIMAL_NEAR.search(around):
             continue  # only a cut-off price sitting next to full prices; a lone "3." is a list number

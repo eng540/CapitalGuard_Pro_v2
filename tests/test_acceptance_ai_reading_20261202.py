@@ -137,6 +137,18 @@ def test_ftt_truncated_target_is_never_silently_read_as_a_whole_number():
     assert unread_numbers(ok, {"entry": 1.48, "stop_loss": 1.36, "targets": [1.61]}) == []
 
 
+def test_dot_ordinals_are_not_flagged_as_truncated_prices():
+    text = "FTT/USDT\nالدخول: 1.48\nالأهداف:\n1. 1.61\n2. 1.74\nوقف: 1.36"
+    rec = {"entry": 1.48, "stop_loss": 1.36, "targets": [1.61, 1.74]}
+    assert unread_numbers(text, rec) == []
+
+
+def test_dot_ordinals_with_a_truncated_last_price_flag_only_the_price():
+    text = "FTT/USDT\nالدخول: 1.48\nالأهداف:\n1. 1.61\n2. 1.74\n3. 2.\nوقف: 1.36"
+    rec = {"entry": 1.48, "stop_loss": 1.36, "targets": [1.61, 1.74, 2]}
+    assert unread_numbers(text, rec) == ["2."]
+
+
 def _record_for(text, *replies):
     from capitalguard.application.services import historical_ai_shadow as sh
     rec = asyncio.run(sh.run_shadow(r.NO_LOCAL, text, Seq(*replies), retry_delays=(0,)))
