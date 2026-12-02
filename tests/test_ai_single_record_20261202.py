@@ -100,3 +100,51 @@ def test_closing_facts_carried_only_when_consistent(monkeypatch):
     assert r._carry_closing_facts({"exit_price": 110.0, "reported_pnl_pct": 10.0}, {"side": "SHORT", "entry": 100}) == {}
     assert r._carry_closing_facts({"reported_pnl_pct": 10.0}, {"side": "LONG", "entry": 100}) == {}
     assert r._carry_closing_facts({"exit_price": -1, "reported_pnl_pct": None}, {"side": "LONG", "entry": 100}) == {}
+
+
+FULL_LOCAL = {"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 100}]}
+
+
+@pytest.mark.parametrize("reply", [{"status": "error", "error_code": "something_new"}, {"status": "error"}])
+def test_unknown_error_is_failure_not_no_signal(monkeypatch, reply):
+    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
+    d = run(local(FULL_LOCAL), reply)
+    assert d.outcome == r.LOCAL_PARSED and d.failure_class.startswith("AI_")
+    d2 = run(local(None, "UNPARSED"), reply)
+    assert d2.outcome == r.PROVIDER_FAILURE
+
+
+def test_success_with_no_data_is_no_signal(monkeypatch):
+    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
+    assert run(local(FULL_LOCAL), {"status": "success", "data": None}).outcome == r.NON_SIGNAL
+
+
+def test_fallback_is_labelled_and_needs_review(monkeypatch):
+    from capitalguard.application.services.historical_ai_routing_record import build_routing_record, needs_review
+    from capitalguard.application.services.historical_ai_shadow import live_record
+    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
+    loc = local(FULL_LOCAL)
+    d = run(loc, r.AiProviderError("transport"))
+    rec = build_routing_record(d, raw_text=TEXT, local_data=loc.data)
+    assert rec["resolution"] != "RESOLVED" and needs_review(rec) and rec["failure_class"] == "AiProviderError"
+    live = live_record(d, TEXT, loc, None, None)
+    assert live["needs_review"] is True and live["fallback_used"] is True
+
+
+def test_retry_is_bounded_with_final_state():
+    from capitalguard.application.services import ai_retry_queue as q
+    assert isinstance(q.MAX_ATTEMPTS, int) and 0 < q.MAX_ATTEMPTS <= 1000
+    assert q.EXHAUSTED and q.ABANDONED
+
+
+def test_default_and_stated_allocations_need_no_review(monkeypatch):
+    from capitalguard.application.services.historical_ai_routing_record import build_routing_record, needs_review
+    from capitalguard.application.services.historical_ai_shadow import gate_ai_decision
+    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
+    txt0 = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1 110\nTP2 120"
+    ai0 = {"status": "success", "data": {**AI["data"], "targets": [{"price": 110, "close_percent": 0}, {"price": 120, "close_percent": 100}]}}
+    for txt, reply, stated in ((txt0, ai0, False), (TEXT, AI, True)):
+        d, _ = gate_ai_decision(run(local(), reply, txt), txt, local())
+        rec = build_routing_record(d, raw_text=txt, local_data={})
+        assert not needs_review(rec) and rec["conflicts"] == []
+        assert all(t.get("pct_observed") is stated for t in d.data["targets"])

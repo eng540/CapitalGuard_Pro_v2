@@ -398,8 +398,11 @@ async def route_text_ai_first(
             if kept is not None:
                 return kept
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, "AI_MALFORMED_OUTPUT")
-        if reply.get("error_code") in AI_FAILURE_ERROR_CODES:
-            return failed("AI_" + str(reply.get("error_code")).upper())
+        code = str(reply.get("error_code") or "").strip().lower()
+        answered_no_signal = (reply.get("status") == "success" and not reply.get("data")) or code == "no_signal"
+        if not answered_no_signal:
+            # Anything that is not an explicit "no signal" answer (known or unknown code, or no code) is an AI failure.
+            return failed("AI_" + (code.upper() if code and code.replace("_", "").isalnum() and len(code) <= 40 else "UNKNOWN_ERROR"))
         kept = keep_local("AI_NO_SIGNAL_LOCAL_PARSED" if local_complete else "AI_NO_SIGNAL", ai_answered=True)
         if kept is not None:
             return kept

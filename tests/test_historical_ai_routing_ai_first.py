@@ -19,7 +19,7 @@ SIGNAL = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120"
 PARTIAL = "BTC long entry 100 sl 90"
 NOISE = "TEST ONLY: CG Test Lab private channel verification message. Not a signal."
 GOOD = {"status": "success", "data": {"asset": "ETHUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 50}, {"price": 120, "close_percent": 50}]}}
-NO_SIGNAL = {"status": "failed", "data": None}
+NO_SIGNAL = {"status": "error", "error_code": "no_signal", "data": None}
 
 
 class Spy:
