@@ -74,12 +74,22 @@ def _build_openrouter_payload(text):
         payload["models"] = [LLM_MODEL, *fallbacks]
     return payload
 
+def _plain_decimal_str(text: str) -> str:
+    from decimal import Decimal, InvalidOperation
+    try:
+        return format(Decimal(text), "f")
+    except InvalidOperation:
+        return text
+
+
 def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
     try:
         json_str = _safe_outer_json_extract(raw)
         if not json_str:
             return None
-        data = json.loads(json_str)
+        # JSON numbers like 0.0000036 load as floats whose repr is 3.6e-06, which the number checks downstream cannot
+        # use (micro-priced assets: PEPE, SHIB, BONK). Keep the exact digits as a plain decimal string instead.
+        data = json.loads(json_str, parse_float=_plain_decimal_str)
         if data.get("error"):
             return None
         if _present(data.get("side")) and _canonical_side(data["side"]):
