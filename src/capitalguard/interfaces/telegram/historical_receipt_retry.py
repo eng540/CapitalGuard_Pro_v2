@@ -28,6 +28,7 @@ PER_SWEEP = 2
 PAUSE_AFTER_FAILURE_SECONDS = 300
 _PAUSE = {"until": 0.0}
 TEXT_PROVIDER_CLASSES = frozenset({"AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED", "AI_PROVIDER_UNAVAILABLE", "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED"})
+# The TEXT marker (kind=TEXT) deliberately borrows these two provider codes: same meaning, one retry path.
 IMAGE_PROVIDER_CODES = frozenset({"provider_unavailable", "provider_rate_limited"})
 
 FOLLOWUP_OK_AR = "✅ تمت قراءة الرسالة بعد أن كانت خدمة الذكاء الاصطناعي غير متاحة.\n{values}\nهذه قراءة آلية غير معتمدة بعد. لم تُنشأ أي صفقة؛ للاعتماد استخدم مسار المراجعة المعتاد."

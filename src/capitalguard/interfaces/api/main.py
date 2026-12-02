@@ -415,7 +415,8 @@ def _count_stuck_receipts(session, now=None) -> int:
     """Auto-intake (DIRECT_AUTO) receipts from the last STUCK_RECEIPT_MAX_AGE_SECONDS that are still STAGED after
     STUCK_RECEIPT_AFTER_SECONDS with no AI routing record at all: the reading never arrived and no verdict was
     stored (like receipt 98). A receipt that has a record (even LOCAL_KEPT or REVIEW_REQUIRED) got its verdict and
-    waits for the user by design, so it is not counted. Manual batches are not counted. Counts only, no content."""
+    waits for the user by design, so it is not counted. Manual batches are not counted. A receipt stays counted (marked or not) until the deferred re-read resolves it
+    or gives up with its one final note (ai_retry.notified); then it leaves this count and, if it gave up, shows in left. Counts only, no content."""
     from datetime import datetime, timedelta, timezone
     from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
     from sqlalchemy import select
@@ -425,18 +426,18 @@ def _count_stuck_receipts(session, now=None) -> int:
     rows = session.execute(
         select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at < cutoff, R.created_at > oldest).limit(500)
     ).all()
-    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and "ai_routing" not in meta)
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and "ai_routing" not in meta and not (meta.get("ai_retry") or {}).get("notified"))
 
 
 def _count_left_receipts(session, now=None) -> int:
-    """Auto-intake receipts the deferred AI re-read gave up on (marked LEFT after 24h) in the last 7 days. Counts only."""
+    """Auto-intake receipts the deferred AI re-read gave up on (marked LEFT after 24h, or FAIL after the last try, each with its one final note) in the last 7 days. Counts only."""
     from datetime import datetime, timedelta, timezone
     from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
     from sqlalchemy import select
 
     since = (now or datetime.now(timezone.utc)) - timedelta(days=7)
     rows = session.execute(select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at > since).limit(1000)).all()
-    return sum(1 for (meta,) in rows if isinstance(meta, dict) and (meta.get("ai_retry") or {}).get("notified") == "LEFT")
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and (meta.get("ai_retry") or {}).get("notified") in ("LEFT", "FAIL"))
 
 
 def _refresh_stuck_receipts() -> None:

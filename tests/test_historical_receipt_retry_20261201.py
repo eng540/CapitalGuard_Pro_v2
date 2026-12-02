@@ -226,3 +226,75 @@ def test_image_success_runs_materialization_in_a_worker_thread_with_its_own_loop
     bot = Bot()
     assert asyncio.run(rr.attempt(1, bot)) == "LANDED"
     assert seen["thread"] is True and "ai_read_failure" not in db.get(R, 1).metadata_json
+
+
+# --- TEXT marker (no stored record): persistence, one reply, end state, /ready count ---
+MARK = {"intake_mode": "DIRECT_AUTO", "ai_read_failure": {"class": "provider_unavailable", "kind": "TEXT"}}
+
+
+def test_marker_set_before_commit_is_persisted_by_the_real_spawn_and_commit(db, monkeypatch):
+    """Real ORM receipt and real session: the marker set inside _spawn_shadow (before the handler's commit) is stored."""
+    import capitalguard.application.services.historical_ai_shadow as sh
+    import capitalguard.interfaces.telegram.historical_forwarding_handler as h
+    from capitalguard.application.services.historical_parser_service import HistoricalParserService
+    from capitalguard.application.services.parsing_service import ParsingService
+    from capitalguard.infrastructure.db.repository import ParsingRepository
+
+    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
+    _add(db, rid=3, meta={"intake_mode": "DIRECT_AUTO"})
+    receipt = db.get(R, 3)
+    local = HistoricalParserService(ParsingService(ParsingRepository)).parse("BTC long entry 1 sl 0.9 tp 1.1")
+    decision = SimpleNamespace(failure_class="AI_PROVIDER_UNAVAILABLE", outcome="LOCAL_KEPT")
+
+    async def go():
+        h._spawn_shadow(receipt, "BTC long", local, "http://ai", 5, decision)
+
+    asyncio.run(go())
+    db.commit()          # the handler's commit
+    db.expire_all()      # read back from the database, not the in-memory object
+    assert db.get(R, 3).metadata_json["ai_read_failure"] == {"class": "provider_unavailable", "kind": "TEXT"}
+    assert db.get(R, 3).metadata_json["intake_mode"] == "DIRECT_AUTO"
+
+
+def test_marked_receipt_end_to_end_one_message_record_stored_not_repicked(db, monkeypatch):
+    monkeypatch.setenv(rr.ENABLED_ENV, "1")
+    _add(db, meta=dict(MARK))
+    _patch_ai(monkeypatch, OK_REC)
+    bot = Bot()
+    assert rr._candidate_ids() == [1]
+    asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
+    meta = db.get(R, 1).metadata_json
+    assert len(bot.sent) == 1 and meta["ai_routing"] == OK_REC and meta["ai_retry"]["notified"] in ("OK", "REVIEW")
+    assert rr._candidate_ids() == []
+    asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
+    assert len(bot.sent) == 1
+
+
+def test_marked_receipt_all_tries_fail_gives_one_labelled_final_note_and_never_non_signal(db, monkeypatch):
+    _add(db, meta={**MARK, "ai_retry": {"n": 2, "last_at": (_now() - timedelta(seconds=3600)).isoformat()}})
+    _patch_ai(monkeypatch, FAIL_REC)
+    bot = Bot()
+    assert asyncio.run(rr.attempt(1, bot)) == "GAVE_UP"
+    assert bot.sent == [rr.FOLLOWUP_FAIL_AR]
+    meta = db.get(R, 1).metadata_json
+    assert meta["ai_retry"]["notified"] == "FAIL" and "ai_routing" not in meta
+    assert db.get(R, 1).validation_status == "STAGED"
+    assert asyncio.run(rr.attempt(1, bot)) == "SKIPPED" and len(bot.sent) == 1
+
+
+def test_ready_counts_marked_receipt_until_resolved_then_reports_give_up_as_left():
+    from capitalguard.interfaces.api import main as m
+    e = create_engine("sqlite://")
+    R.__table__.create(e)
+
+    def row(i, meta):
+        return R(id=i, batch_id=1, receiver_chat_id=1, receiver_message_id=i, source_origin_type="X", content_hash=f"h{i}",
+                 validation_status="STAGED", metadata_json=meta, created_at=_now() - timedelta(seconds=900))
+
+    with Session(e) as s:
+        s.add_all([row(1, dict(MARK)),                                                   # marked, unresolved: still counted
+                   row(2, {**MARK, "ai_retry": {"notified": "FAIL"}}),                    # gave up with its final note
+                   row(3, {**MARK, "ai_routing": OK_REC, "ai_retry": {"notified": "OK"}})])  # resolved
+        s.commit()
+        assert m._count_stuck_receipts(s) == 1
+        assert m._count_left_receipts(s) == 1
