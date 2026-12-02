@@ -1,0 +1,113 @@
+"""Fetch candles (bounded provider calls) and run the three-zone model for a ranged recommendation.
+
+Free/public provider only, the same one the replay uses. The call count is capped: the interval is chosen so the
+window needs at most MAX_PAGES pages, coarser when the window is long. A coarser interval is stated in the result
+(`interval`), and same-candle cases are counted, never guessed.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Optional, Sequence
+
+from .entry_zones import simulate_zones, single_price_baselines, zone_levels
+
+MAX_PAGES = 10
+PAGE = 1000
+COARSE = frozenset({"15m", "30m", "1h", "2h", "4h", "1d"})  # coarser than 5m: fills and state only, no headline R
+_LADDER = (("1m", 1), ("5m", 5), ("15m", 15), ("1h", 60), ("4h", 240), ("1d", 1440))
+
+
+def choose_interval(start: datetime, end: datetime) -> str:
+    minutes = max(1, int((end - start).total_seconds() // 60) + 1)
+    for name, step in _LADDER:
+        if minutes / step <= MAX_PAGES * PAGE:
+            return name
+    return "1d"
+
+
+def entry_high_from_metadata(receipt_metadata: Any, entry: Any, stop_loss: Any) -> Optional[str]:
+    """The stated range's second price, taken from the receipt's own reading only when its entry and stop equal the
+    stored signal's (same rule the duplicate path uses)."""
+    try:
+        first = dict(((receipt_metadata or {}).get("semantic_projection") or {}).get("canonical") or {})
+        high = first.get("entry_high")
+        if high in (None, ""):
+            return None
+        if Decimal(str(first.get("entry"))) != Decimal(str(entry)) or Decimal(str(first.get("stop_loss"))) != Decimal(str(stop_loss)):
+            return None
+        return str(high)
+    except Exception:
+        return None
+
+
+def compute_overlay(
+    provider: Any,
+    *,
+    asset: str,
+    market: Optional[str],
+    side: str,
+    entry: Any,
+    entry_high: Any,
+    stop_loss: Any,
+    targets: Sequence[dict],
+    decision_time: datetime,
+    end_time: datetime,
+    now: Optional[datetime] = None,
+    candles: Optional[Sequence[Any]] = None,
+) -> Optional[dict]:
+    """None when the post has no usable range. Otherwise a JSON-safe dict: the model result, the one-price baselines
+    and the resolution used. Provider errors give {"status": "UNAVAILABLE"} (never an exception)."""
+    if zone_levels(side, entry, entry_high) is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    start = decision_time if decision_time.tzinfo else decision_time.replace(tzinfo=timezone.utc)
+    end = min(end_time if end_time.tzinfo else end_time.replace(tzinfo=timezone.utc), now)
+    if start >= end:
+        return {"status": "NO_DATA"}
+    cov = None
+    gap_note = False
+    if candles:
+        # The replay's own candles: no extra fetch. The candle step and continuity are derived from the candles
+        # themselves; a series that is not one contiguous step, or does not start at the decision time, is refetched.
+        kept = sorted((c for c in candles if getattr(c, "open_time", None) is not None and start <= c.open_time <= end), key=lambda c: c.open_time)
+        times = [c.open_time for c in kept]
+        diffs = sorted(b - a for a, b in zip(times, times[1:]))
+        step = diffs[len(diffs) // 2] if diffs else None
+        if not kept or step is None or step <= timedelta(0) or any(d != step for d in diffs):
+            return {"status": "NEEDS_FETCH"}
+        if times[0] - start > step:
+            gap_note = True  # the series starts later than the decision time
+        minutes = int(step.total_seconds() // 60)
+        interval = {1: "1m", 5: "5m", 15: "15m", 60: "1h", 240: "4h", 1440: "1d"}.get(minutes, f"{minutes}m")
+        candles = kept
+    else:
+        interval = choose_interval(start, end)
+        try:
+            if hasattr(provider, "fetch_with_coverage"):
+                candles, _endpoint, coverage = provider.fetch_with_coverage(asset=asset, market=market, interval=interval, start=start, end=end, limit=PAGE)
+                cov = getattr(getattr(coverage, "status", None), "value", None)
+            else:
+                candles, _endpoint = provider.fetch(asset=asset, market=market, interval=interval, start=start, end=end, limit=PAGE)
+        except Exception as exc:  # noqa: BLE001 - an overlay problem never breaks the replay item; only the type is logged
+            logging.getLogger(__name__).warning("entry zones fetch failed: error_type=%s", type(exc).__name__)
+            return {"status": "UNAVAILABLE"}
+    if not candles:
+        return {"status": "NO_DATA", "interval": interval}
+    main = simulate_zones(side, entry, entry_high, stop_loss, targets, candles, start)
+    if main.get("status") != "OK":
+        return main
+    main["interval"] = interval
+    main["coverage"] = cov
+    base = single_price_baselines(side, entry, entry_high, stop_loss, targets, candles, start)
+    main["baselines"] = {k: {"zones_filled": v.get("zones_filled"), "state": v.get("state"), "r_multiple": v.get("r_multiple")} for k, v in base.items()}
+    # No headline R when the data is not whole or the resolution is coarse: fills and state stay, the number does not.
+    approx = interval in COARSE or gap_note or (cov is not None and str(cov).upper() != "FULL")
+    if approx:
+        main["approximate"] = True
+        for key in ("r_multiple", "realized_r", "pnl_points"):
+            main[key] = None
+        for v in main["baselines"].values():
+            v["r_multiple"] = None
+    return main

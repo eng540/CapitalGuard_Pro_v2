@@ -695,6 +695,42 @@ class HistoricalForwardingService:
         except (KeyError, TypeError, ValueError):
             raise HistoricalSignalValidationError("Unsupported replay interval")
 
+    ZONES_FETCH_BUDGET = 3  # provider fetches for the zone overlay per auto-progress batch
+
+    def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int) -> int:
+        """Three-zone simulation for a ranged post (display + measurement overlay; the simulator is unchanged).
+        Reads only the receipt's own reading for the range. Reuses the replay's own candles when it kept them, else one
+        bounded fetch (budgeted per batch). Never raises. Returns the remaining fetch budget."""
+        try:
+            from .entry_zone_overlay import compute_overlay, entry_high_from_metadata
+            high = entry_high_from_metadata(getattr(receipt, "metadata_json", None), signal.entry, signal.stop_loss)
+            if high is None:
+                return budget
+            run = replay.get("run") if isinstance(replay, dict) else None
+            kept = replay.get("measurement_candles") if isinstance(replay, dict) else None
+            prov = provider
+            window_end = getattr(run, "exit_timestamp", None) or end
+            kw = dict(asset=self.replay_service._provider_symbol(signal), market=self.replay_service._fetch_market(signal),
+                      side=str(signal.side or ""), entry=signal.entry, entry_high=high, stop_loss=signal.stop_loss,
+                      targets=[t for t in (signal.targets or []) if isinstance(t, dict)],
+                      decision_time=self._utc(signal.decision_timestamp), end_time=self._utc(window_end))
+            z = compute_overlay(prov, candles=kept, **kw) if kept else {"status": "NEEDS_FETCH"}
+            if isinstance(z, dict) and z.get("status") == "NEEDS_FETCH":
+                if budget <= 0:
+                    item["zones"] = {"status": "UNAVAILABLE", "reason": "BUDGET"}
+                    return budget
+                budget -= 1
+                if prov is None:
+                    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+                    from .entry_zone_overlay import MAX_PAGES
+                    prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
+                z = compute_overlay(prov, **kw)
+            if z:
+                item["zones"] = z
+        except Exception as exc:  # noqa: BLE001 - never breaks the replay item; only the type is logged
+            logging.getLogger(__name__).warning("entry zones skipped: error_type=%s", type(exc).__name__)
+        return budget
+
     @staticmethod
     def _attach_measurement(item: dict, signal, events, replay: dict, status: str, start) -> None:
         """Engine-computed measurement for the card; or a static reason code when there is nothing to measure."""
@@ -905,6 +941,7 @@ class HistoricalForwardingService:
                 "items": existing_summary.get("items", []),
             }
         items: list[dict[str, Any]] = []
+        zones_budget = self.ZONES_FETCH_BUDGET
         progressed = 0
         review_required = 0
         failed = 0
@@ -1185,6 +1222,9 @@ class HistoricalForwardingService:
                             failed += 1
                         else:
                             failed += 1
+                    if replay_returned:
+                        # Outside the savepoint (the fetch is network work); a per-batch fetch budget keeps provider load bounded.
+                        zones_budget = self._attach_zones(item, receipt, signal, replay, provider, end, zones_budget)
                     break
                 except Exception as exc:
                     if not replay_returned and not adaptive_fallback_used and interval != "1m" and not isinstance(exc, HistoricalSignalValidationError):

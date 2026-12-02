@@ -450,6 +450,9 @@ def build_single_result_card(
         lines.append(f"⚠️ قد تكون مكررة لصفقة سابقة ({_text(possible_duplicate_of)})")
     lines.extend(["", "<b>نتيجة ما عمله النظام</b>"])
     replay = replay_result or {}
+    if replay.get("zones"):
+        from .zones_card import zones_lines
+        lines.extend(zones_lines(replay.get("zones")))
     outcome = dict(financial_outcome or {})
     if outcome.get("exit_price") is None:
         outcome["exit_price"] = _value(candidate, "exit_price")
