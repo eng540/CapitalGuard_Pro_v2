@@ -7,6 +7,7 @@ Telegram text and keyboard models.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from html import escape
@@ -246,6 +247,13 @@ def _format_targets(targets: Any) -> str:
         if isinstance(target, Mapping):
             price = target.get("price", target.get("value", target.get("target")))
             percentage = target.get("percentage", target.get("allocation"))
+            if percentage is None and target.get("pct_observed") is True and target.get("close_percent") is not None:
+                try:
+                    _cp = float(target.get("close_percent"))
+                    if math.isfinite(_cp):
+                        percentage = f"{_cp:g}"  # a share the message itself stated
+                except (TypeError, ValueError) as _exc:
+                    _log_swallowed(log, "presentation_adapter:share", _exc, level=logging.DEBUG)
             suffix = f" ({_text(percentage)}%)" if percentage is not None else ""
             rendered.append(f"TP{index}: {_text(price)}{suffix}")
         else:
