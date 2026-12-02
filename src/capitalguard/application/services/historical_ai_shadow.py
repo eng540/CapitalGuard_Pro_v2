@@ -23,6 +23,7 @@ from capitalguard.application.services.historical_ai_routing import (
     AI_FAILURE_ERROR_CODES,
     AiProviderError,
     route_text_ai_first,
+    route_text_ai_first_verified,
 )
 from capitalguard.application.services.extraction_contract import METHOD_AI, METHOD_LOCAL, build_contract, unverified_price_fields
 from capitalguard.application.services.historical_ai_routing_record import build_routing_record
@@ -208,13 +209,15 @@ async def run_shadow(
 
     try:
         async with _semaphore():
-            decision = await route_text_ai_first(
+            decision, unread = await route_text_ai_first_verified(
                 local, raw_text, with_retry(capturing, retry_delays), deadline_seconds=deadline_seconds
             )
         record = build_routing_record(
             decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {}, model_info=model_info or None
         )
         record["mode"] = SHADOW
+        if unread:
+            record["unread_numbers"] = list(unread)[:8]
         try:
             record["contract"] = build_contract(
                 raw_text,

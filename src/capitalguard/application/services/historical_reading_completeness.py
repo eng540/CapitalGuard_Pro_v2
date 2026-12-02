@@ -36,23 +36,49 @@ def _carried(record: dict) -> set[Decimal]:
     return out
 
 
+def _median(values: set[Decimal]) -> Decimal | None:
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2] if ordered else None
+
+
 def unread_numbers(text: str, record: dict | None) -> list[str]:
-    """Price-like numbers in the post that the record does not carry (counts only are reported upstream)."""
+    """Price-like numbers in the post that the record does not carry.
+
+    A number is judged only when it looks like a price of this post: its magnitude is close to the prices the record
+    carries (so R:R values, risk sizes, counts and ranks of another scale are never flagged), and it is not glued to
+    letters (TP1), a ratio or clock time (1:3, 14:30), or an integer date part (2024-04-22, 22/04). Whole numbers are
+    judged too, but only when the carried prices are themselves at least 10 (so 2500 and 65000 count; list numbers do not).
+    Structural and scale-based only; no word lists or per-format patterns."""
     if not record:
         return []
     t = (text or "").translate(_AR)
     t = re.sub(r"https?://\S+", " ", t)
     carried = _carried(record)
+    mid = _median(carried)
+    if mid is None or mid <= 0:
+        return []
+    low, high = mid / Decimal("2.5"), mid * Decimal("2.5")
     missing: list[str] = []
     for m in _TOKEN.finditer(t):
         raw, suffix = m.group(1), m.group(2)
-        if suffix or "%" in t[max(0, m.start() - 2):m.start()]:
+        before = t[max(0, m.start() - 2):m.start()]
+        after = t[m.end():m.end() + 2]
+        if suffix or "%" in before or "%" in after[:1]:
             continue  # percent (either side), leverage, timeframe
-        if "." not in raw:
-            continue  # only decimal prices are judged; whole numbers are ranks, ids and leverage
+        if m.start() > 0 and t[m.start() - 1].isalpha():
+            continue  # glued to letters (TP1, SL2)
+        if t[m.end():m.end() + 1] == ":" or (m.start() > 0 and t[m.start() - 1] == ":"):
+            continue  # ratio or clock time
+        whole = "." not in raw
+        if whole and (mid < 10 or t[m.end():m.end() + 1] in {")", "."}):
+            continue
+        if whole and (re.match(r"[-/]\d", after) or re.search(r"\d[-/]$", t[max(0, m.start() - 2):m.start()])):
+            continue  # integer date part
         v = _d(raw)
         if v is None or _GLUED.search(t[m.start():m.start() + 24]):
             continue  # glued digit runs cannot be split without guessing
+        if not (low <= v <= high):
+            continue  # another scale than this post's prices
         if v not in carried and raw not in missing:
             missing.append(raw)
     return missing

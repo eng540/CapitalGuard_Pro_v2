@@ -562,21 +562,30 @@ async def _route_image_once(
 
 
 READ_ATTEMPTS = 3
+MIN_REREAD_SECONDS = 8.0
 
 
-async def route_text_ai_first_verified(local, text, ai_call, consistency=None, deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS):
+async def route_text_ai_first_verified(local, text, ai_call, consistency=None, deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS * 1.6):
     """Ask the AI, then check the reading against the post: every decimal price written in the post must be carried by
     the record. A reading that left one out is asked again (up to READ_ATTEMPTS); the fullest reading is kept. Returns
     (decision, unread) where `unread` lists the numbers still not carried (empty when the reading is complete).
     Generic check, no per-format rules (owner 50767844). Failures and no-signal answers are returned as they are."""
     from capitalguard.application.services.historical_reading_completeness import unread_numbers
 
+    import time as _time
+
     best, best_unread = None, None
-    for _ in range(READ_ATTEMPTS):
-        decision = await route_text_ai_first(local, text, ai_call, consistency=consistency, deadline_seconds=deadline_seconds)
+    started = _time.monotonic()
+    for attempt_no in range(READ_ATTEMPTS):
+        remaining = deadline_seconds - (_time.monotonic() - started)
+        if attempt_no and remaining < MIN_REREAD_SECONDS:
+            break  # one shared overall deadline: no new attempt without time to finish it
+        decision = await route_text_ai_first(local, text, ai_call, consistency=consistency, deadline_seconds=max(remaining, 1.0))
         if decision.outcome != AI_PARSED:
-            if best is None:
+            if best is None or best.outcome != AI_PARSED:
                 best, best_unread = decision, []
+            if getattr(decision, "failure_class", None) == "AI_UNUSABLE_DATA":
+                continue  # the model answered but left a required field empty (stop, targets): ask again
             break  # failure or no-signal: the retry queue and the sweeper own the next attempt
         unread = unread_numbers(text, decision.data)
         if best is None or best.outcome != AI_PARSED or len(unread) < len(best_unread):

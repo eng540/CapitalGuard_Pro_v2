@@ -110,7 +110,7 @@ def test_complete_text_signal_is_always_read_by_the_ai_never_by_a_local_reader(m
 
     async def ai(text):
         calls.append(1)
-        return GOOD
+        return {"status": "success", "data": {**GOOD["data"], "targets": [{"price": 110}, {"price": 120}]}}
 
     e = Env(monkeypatch, "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120", ai=ai)
     e.run()

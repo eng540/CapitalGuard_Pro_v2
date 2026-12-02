@@ -37,7 +37,11 @@ def entry_high_from_metadata(receipt_metadata: Any, entry: Any, stop_loss: Any) 
         first = dict(((receipt_metadata or {}).get("semantic_projection") or {}).get("canonical") or {})
         high = first.get("entry_high")
         if high in (None, ""):
-            return None
+            # same rule from the stored AI reading, so the stored record and the replay never disagree
+            stored = dict(((receipt_metadata or {}).get("ai_routing") or {}).get("final_reading") or {})
+            if stored.get("entry_high") in (None, ""):
+                return None
+            first, high = stored, stored.get("entry_high")
         if Decimal(str(first.get("entry"))) != Decimal(str(entry)) or Decimal(str(first.get("stop_loss"))) != Decimal(str(stop_loss)):
             return None
         return str(high)
