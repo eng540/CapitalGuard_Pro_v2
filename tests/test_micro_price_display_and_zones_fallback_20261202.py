@@ -143,3 +143,22 @@ def test_a_candle_still_forming_gives_no_verdict_and_a_completed_one_does():
     assert z == {"status": "NO_DATA", "reason": "NO_COMPLETE_CANDLE", "interval": "1m"}
     from capitalguard.interfaces.telegram.zones_card import zones_lines
     assert "لا توجد شمعة مكتملة منذ وقت النشر بعد" in "\n".join(zones_lines(z))
+
+
+def test_transient_zones_are_not_stored_as_final_and_a_second_pass_gets_a_verdict():
+    from capitalguard.application.services.entry_zone_overlay import compute_overlay
+    kw = dict(asset="BTCUSDT", market="SPOT", side="LONG", entry="70000", entry_high="70300", stop_loss="69500",
+              targets=[{"price": "71000", "close_percent": 100}], decision_time=T, end_time=T + timedelta(hours=1))
+
+    class P2:
+        def fetch_with_coverage(self, **k):
+            return [C(0, 70600, 70650, 70550, 70600)], "ep", SimpleNamespace(status=SimpleNamespace(value="FULL"))
+
+    first = compute_overlay(P2(), now=T + timedelta(seconds=30), **kw)  # pass 1: no completed candle
+    second = compute_overlay(P2(), now=T + timedelta(seconds=90), **kw)  # pass 2: one candle completed
+    assert first["reason"] == "NO_COMPLETE_CANDLE" and second["status"] == "OK"
+    svc = HistoricalForwardingService.__new__(HistoricalForwardingService)
+    items = [{"receipt_id": 1, "zones": first}, {"receipt_id": 2, "zones": second}, {"receipt_id": 3}]
+    stored = svc._persistable_items(items)
+    assert "zones" not in stored[0] and stored[1]["zones"] is second and stored[2] == {"receipt_id": 3}
+    assert items[0]["zones"] is first  # this pass's card still shows it

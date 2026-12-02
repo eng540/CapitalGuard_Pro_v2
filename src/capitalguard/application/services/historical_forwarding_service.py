@@ -695,6 +695,19 @@ class HistoricalForwardingService:
         except (KeyError, TypeError, ValueError):
             raise HistoricalSignalValidationError("Unsupported replay interval")
 
+    @staticmethod
+    def _persistable_items(items: list) -> list:
+        """The stored batch summary is reused as final once its receipts are ingested. A transient zones state (no
+        completed candle yet, data unavailable, budget spent) must not become that final record: it is shown on the
+        card of this pass but not stored, so a stored record never claims a verdict the data did not support."""
+        out = []
+        for it in items:
+            z = it.get("zones") if isinstance(it, dict) else None
+            if isinstance(z, dict) and z.get("status") in ("UNAVAILABLE", "NO_DATA"):
+                it = {k: v for k, v in it.items() if k != "zones"}
+            out.append(it)
+        return out
+
     ZONES_FETCH_BUDGET = 3  # provider fetches for the zone overlay per auto-progress batch
 
     def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int) -> int:
@@ -1318,7 +1331,7 @@ class HistoricalForwardingService:
                 "duplicate_count": duplicate_count,
                 "replay_end": end.isoformat(),
                 "completed_at": datetime.now(timezone.utc).isoformat(),
-                "items": items,
+                "items": self._persistable_items(items),
             },
         }
         session.flush()
