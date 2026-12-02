@@ -127,3 +127,36 @@ def test_the_receipt_retry_path_goes_through_the_verified_reader():
     call2 = Seq(bad)
     record2 = asyncio.run(sh.run_shadow(r.NO_LOCAL, DUSK, call2, retry_delays=(0,)))
     assert record2["unread_numbers"] == ["0.115"]
+
+
+def test_ftt_truncated_target_is_never_silently_read_as_a_whole_number():
+    text = "FTT/USDT\nالدخول: 1.48\nالأهداف: 1.61 1.74 1.87 2. 2.16\nوقف: 1.36"
+    rec = {"entry": 1.48, "stop_loss": 1.36, "targets": [1.61, 1.74, 1.87, 2, 2.16]}
+    assert unread_numbers(text, rec) == ["2."]
+    ok = "الهدف الأول: 1.61\nوقف 1.36. ملاحظة 3. شكراً"
+    assert unread_numbers(ok, {"entry": 1.48, "stop_loss": 1.36, "targets": [1.61]}) == []
+
+
+def _record_for(text, *replies):
+    from capitalguard.application.services import historical_ai_shadow as sh
+    rec = asyncio.run(sh.run_shadow(r.NO_LOCAL, text, Seq(*replies), retry_delays=(0,)))
+    rec["mode"] = "AI_FIRST"
+    return rec
+
+
+def test_unmatched_but_complete_reading_is_simulated_provisionally_not_blocked(monkeypatch):
+    from capitalguard.application.services import historical_single_truth as st
+    from capitalguard.application.services.historical_single_truth import projection_from_record
+    monkeypatch.setattr(st, "assumed_market", lambda default=None: "FUTURES")  # production policy: FUTURES default
+    bad = _reply("DUSKUSDT", "LONG", 0.12422, 0.11, DUSK_T)
+    rec = _record_for(DUSK, bad)
+    assert rec["unread_numbers"] == ["0.115"]
+    out = adapter.adapt(rec, DUSK)
+    assert out is not None and out["provisional"] is True and out["needs_review"] is True
+    assert any("لم تحمله القراءة" in line for line in out["reasons"])
+    assert projection_from_record(out, {}, None)["status"] == "SUCCESS"  # the replay gate lets it through
+
+
+def test_a_reading_missing_a_field_or_with_bad_geometry_still_blocks():
+    rec = _record_for(DUSK, _reply("DUSKUSDT", "LONG", 0.12422, 0.13, DUSK_T))  # stop above a long entry
+    assert adapter.adapt(rec, DUSK) is None

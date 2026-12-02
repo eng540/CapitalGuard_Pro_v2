@@ -1218,8 +1218,9 @@ async def direct_historical_forward_handler(
             except Exception as exc:
                 log.warning("Decision reading not stored: error_type=%s", type(exc).__name__)
     st_stored = None
-    if live_rec is not None and live_rec.get("mode") == _ST_MODE and getattr(receipt, "id", None):
-        # Single truth: the record is the canonical reading, so it is written BEFORE materialization reads it.
+    if live_rec is not None and getattr(receipt, "id", None):
+        # The AI reading is the canonical record for every mode, so it is written BEFORE materialization reads it
+        # (it used to be written after, so the projection and the replay gate were built without it).
         st_stored = store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt)
     await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.

@@ -13,6 +13,8 @@ from typing import Any
 
 _AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 _TOKEN = re.compile(r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)(?![\d])(\s*(?:%|x\b|×|[hHdDwWmM]\b|ساعة|ساعات|يوم))?")
+_TRUNCATED = re.compile(r"(?<![\d.,])(\d{1,6})\.(?!\d)")
+_DECIMAL_NEAR = re.compile(r"\d+\.\d+")
 _GLUED = re.compile(r"\d+\.\d+\.\d")
 
 
@@ -59,6 +61,15 @@ def unread_numbers(text: str, record: dict | None) -> list[str]:
         return []
     low, high = mid / Decimal("2.5"), mid * Decimal("2.5")
     missing: list[str] = []
+    for m in _TRUNCATED.finditer(t):
+        # A price cut off at its decimal point ("2." in a list of 1.xx targets) holds no value: no reading can carry it
+        # exactly, so it is always reported (the AI may not complete it by guessing; the card says it was truncated).
+        v = _d(m.group(1))
+        around = t[max(0, m.start() - 12):m.start()] + " " + t[m.end():m.end() + 12]
+        if not _DECIMAL_NEAR.search(around):
+            continue  # only a cut-off price sitting next to full prices; a lone "3." is a list number
+        if v is not None and low <= v <= high and (m.group(1) + ".") not in missing:
+            missing.append(m.group(1) + ".")
     for m in _TOKEN.finditer(t):
         raw, suffix = m.group(1), m.group(2)
         before = t[max(0, m.start() - 2):m.start()]

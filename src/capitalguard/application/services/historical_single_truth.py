@@ -242,7 +242,8 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
         resolution["stated_in"] = "TEXT"
     if market is None:
         missing.append("market")
-    status = "INCOMPLETE" if missing else ("AMBIGUOUS" if record.get("needs_review") else "SUCCESS")
+    # A provisional reading (complete, only unmatched to the text) is simulated and labelled, never blocked.
+    status = "INCOMPLETE" if missing else ("AMBIGUOUS" if (record.get("needs_review") and not record.get("provisional")) else "SUCCESS")
     out = dict(base)
     evidence = {k: [dict(e, final_semantic_status=status) for e in v] for k, v in (base.get("field_evidence") or {}).items()}
     out.update({"status": status, "canonical": canonical, "field_evidence": evidence, "missing_fields": missing,

@@ -152,12 +152,23 @@ def _plain(value: Any) -> Optional[str]:
     return None if d is None else format(d.normalize() if d == d.to_integral() else d, "f")
 
 
-def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None) -> Optional[dict]:
-    """The single-truth-shaped record for a qualifying AI_FIRST record, else None."""
+# Blockers that only mean "this reading is not fully matched to the text": the reading is complete and well formed, so
+# it is simulated provisionally and labelled (owner 50542858). Everything else (missing field, geometry, changed text,
+# no AI reading) still blocks.
+PROVISIONAL_OK = frozenset({"UNREAD", "NOT_IN_TEXT", "GATE_REMOVED", "UNRESOLVED", "NO_CONTRACT", "AI_LOCAL_CONFLICT"})
+
+
+def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, allow_provisional: bool = True) -> Optional[dict]:
+    """The single-truth-shaped record for a qualifying AI_FIRST record, else None. A complete reading that is only
+    unmatched to the text comes back marked provisional (needs_review, with named reasons)."""
     from capitalguard.application.services.historical_single_truth import RECORD_MODE
 
-    if blockers(record, raw_text):
-        return None
+    found = blockers(record, raw_text)
+    provisional = False
+    if found:
+        if not allow_provisional or any(code not in PROVISIONAL_OK for code, _f in found):
+            return None
+        provisional = True
     if any(str(p).startswith("SOURCE_") for p in record.get("allocation_provenance") or []):
         # The message itself states close percentages: the existing text path reads them as stated. Consuming the
         # record here would drop them (this adapter carries prices only), so it steps aside.
@@ -170,8 +181,9 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None) 
         "adapted_from": ADAPTED_FROM,
         # internal statistics only; never shown on a card (owner 50586535/50588191: no "assumed/inferred" label)
         "side_source": "STATED" if side_status == EXTRACTED_STATUS else "PRICE_ORDER",
-        "needs_review": False,
-        "reasons": [],
+        "needs_review": provisional,
+        "provisional": provisional,
+        "reasons": review_reason_lines(record, raw_text) if provisional else [],
         "entry_note": None,
         "assumptions": ["TARGET_ALLOCATION_DEFAULT"] if record.get("unresolved_reasons") else [],
         "reading": {
