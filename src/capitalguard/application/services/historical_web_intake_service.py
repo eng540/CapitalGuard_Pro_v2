@@ -90,12 +90,11 @@ class HistoricalWebIntakeService:
 
     def _preview_without_source(self, raw_text: str | None) -> dict[str, Any]:
         # Rules reader stopped (owner 50594998): a web preview has no reading until the AI reads it.
-        parsed = None
-        data = {}
+        data: dict[str, Any] = {}
         missing = ["parse"]
         return {
-            "status": "SUCCESS" if parsed.parse_status == "PARSED" and not missing else "INCOMPLETE",
-            "parse_status": parsed.parse_status,
+            "status": "INCOMPLETE",
+            "parse_status": "AWAITING_AI_READING",
             "canonical": data,
             "missing_fields": missing,
             "conflicting_fields": data.get("conflicting_fields", []),

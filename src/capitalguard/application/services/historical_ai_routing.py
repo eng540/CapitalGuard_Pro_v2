@@ -94,7 +94,11 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
         targets.append({"price": price, "close_percent": pct})
     if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or entry is None or stop is None or not targets:
         return None
-    return {"asset": asset.strip().upper(), "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+    out = {"asset": asset.strip().upper(), "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+    high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
+    if high is not None and high > 0 and high != entry:
+        out["entry_high"] = high  # second entry of the same post = entry range (owner 50771990, option 1)
+    return out
 
 
 def unit_fix_on() -> bool:
@@ -555,3 +559,28 @@ async def _route_image_once(
             nsr = 0
         return ImageDecision(PROVIDER_FAILURE, False, None, "AI_" + str(code).upper(), max(0, nsr))
     return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
+
+
+READ_ATTEMPTS = 3
+
+
+async def route_text_ai_first_verified(local, text, ai_call, consistency=None, deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS):
+    """Ask the AI, then check the reading against the post: every decimal price written in the post must be carried by
+    the record. A reading that left one out is asked again (up to READ_ATTEMPTS); the fullest reading is kept. Returns
+    (decision, unread) where `unread` lists the numbers still not carried (empty when the reading is complete).
+    Generic check, no per-format rules (owner 50767844). Failures and no-signal answers are returned as they are."""
+    from capitalguard.application.services.historical_reading_completeness import unread_numbers
+
+    best, best_unread = None, None
+    for _ in range(READ_ATTEMPTS):
+        decision = await route_text_ai_first(local, text, ai_call, consistency=consistency, deadline_seconds=deadline_seconds)
+        if decision.outcome != AI_PARSED:
+            if best is None:
+                best, best_unread = decision, []
+            break  # failure or no-signal: the retry queue and the sweeper own the next attempt
+        unread = unread_numbers(text, decision.data)
+        if best is None or best.outcome != AI_PARSED or len(unread) < len(best_unread):
+            best, best_unread = decision, unread
+        if not unread:
+            break
+    return best, list(best_unread or [])

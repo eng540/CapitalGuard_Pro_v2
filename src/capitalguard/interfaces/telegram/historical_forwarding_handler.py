@@ -18,7 +18,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
-from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first, NO_LOCAL
+from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -1062,9 +1062,12 @@ async def direct_historical_forward_handler(
                 live_rec = None
             else:
                 _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
-                decision = await route_text_ai_first(NO_LOCAL, forwarded_input.raw_text, _call)
+                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call)
                 decision, _contract = gate_ai_decision(decision, forwarded_input.raw_text, NO_LOCAL)
                 live_rec = live_record(decision, forwarded_input.raw_text, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+                if _unread:
+                    live_rec["unread_numbers"] = _unread[:8]
+                    live_rec["needs_review"] = True
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
         if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":
             # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.

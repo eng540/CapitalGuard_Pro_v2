@@ -179,7 +179,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None) 
             "targets": prices,
             "target_levels": [{"price": p, "price_to": None, "pct": None} for p in prices],
             "market": stated_market(raw_text),
-            "entry_high": None,
+            "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
             "leverage": leverage,
         },
     }
