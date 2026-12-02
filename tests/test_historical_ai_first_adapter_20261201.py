@@ -255,3 +255,27 @@ def test_image_only_post_with_an_empty_record_keeps_the_image_candidates(db_sess
     db_session.flush()
     projection = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id, image_result={"status": "success", "data": {}})
     assert projection["status"] != "SUCCESS"
+
+
+def _chart_post(db_session, monkeypatch, record_edit=None, image_asset="FETUSDT", image_side="LONG", tp2=120):
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
+    from tests.test_historical_forwarding_auto_progression import _auto_batch
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
+    text = "FETUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120"
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=text)
+    record = _rec(text, _reply("FETUSDT", "LONG", 100, 90, [110, tp2], [50, 50]))
+    if record_edit:
+        record_edit(record)
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": record}
+    db_session.flush()
+    image = {"status": "success", "parser_path_used": "test", "data": {"asset": image_asset, "side": image_side, "entry": "100", "stop_loss": "90", "targets": ["110", "120"]}}
+    return HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id, image_result=image)
+
+
+def test_image_asset_or_side_that_differs_from_the_text_is_recorded_by_name_and_the_reading_stays(db_session, monkeypatch):
+    projection = _chart_post(db_session, monkeypatch, image_asset="ETHUSDT", image_side="SHORT")
+    assert projection["canonical"]["asset"] == "FETUSDT" and projection["canonical"]["side"] == "LONG"
+    assert projection["status"] == "SUCCESS"
+    assert "asset" in projection.get("image_disagreement", [])
+

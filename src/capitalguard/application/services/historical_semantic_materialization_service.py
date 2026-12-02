@@ -582,6 +582,12 @@ class HistoricalSemanticMaterializationService:
                 # with no prices) keeps the image candidates, as before.
                 from_record = projection_from_record(st_record, projection, default_market)
                 if not image_result or from_record.get("status") == "SUCCESS":
+                    if image_result:
+                        # Names only: the fields where the image candidates disagree with the AI reading. The reading stays
+                        # the record (images are evidence only); the disagreement is kept for review and diagnostics.
+                        differ = [str(k)[:32] for k in (projection.get("conflicting_fields") or [])][:8]
+                        if differ:
+                            from_record["image_disagreement"] = differ
                     projection = from_record
         draft = self.adjudicator.adjudicate(session, revision_id=revision_id)
         draft.evidence_chain_json = {
@@ -668,3 +674,4 @@ class HistoricalSemanticMaterializationService:
         }
         session.flush()
         return combined
+

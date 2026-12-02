@@ -204,3 +204,20 @@ def test_provisional_record_is_never_rank_eligible():
     from capitalguard.application.services import historical_signal_materialization_service as m
     src = inspect.getsource(m)
     assert 'trust_tier="UNVERIFIED"' in src and "eligible_for_ranking=False" in src
+
+
+def test_provisional_record_with_an_attached_image_keeps_needs_review_in_the_projection(db_session, monkeypatch):
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
+    from capitalguard.config import settings
+    from tests.test_historical_forwarding_auto_progression import _auto_batch
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
+    rec = _record_for(DUSK, _reply("DUSKUSDT", "LONG", 0.12422, 0.11, DUSK_T))
+    out = adapter.adapt(rec, DUSK)
+    assert out is not None and out["provisional"] is True
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=DUSK)
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": out}
+    db_session.flush()
+    image = {"status": "success", "parser_path_used": "test", "data": {"asset": "DUSKUSDT", "side": "LONG"}}
+    projection = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id, image_result=image)
+    assert projection["reading_source"] == "single_truth" and projection["status"] == "SUCCESS"
+    assert projection["reading_needs_review"] is True and projection["reading_provisional"] is True

@@ -266,6 +266,7 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
     out = dict(base)
     evidence = {k: [dict(e, final_semantic_status=status) for e in v] for k, v in (base.get("field_evidence") or {}).items()}
     out.update({"status": status, "canonical": canonical, "field_evidence": evidence, "missing_fields": missing,
-                "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "single_truth"})
+                "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "single_truth",
+                "reading_needs_review": bool(record.get("needs_review")), "reading_provisional": bool(record.get("provisional"))})
     out.pop("asset_source_issue", None)
     return out
