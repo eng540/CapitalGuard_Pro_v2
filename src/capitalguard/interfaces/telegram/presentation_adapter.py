@@ -456,11 +456,24 @@ def build_single_result_card(
         if isinstance(_cov, (int, float)) and not isinstance(_cov, bool):
             parts.append(f"تغطية {float(_cov) * 100:.0f}%")
         from ...application.services.replay_measurement import claim_from_stated, claim_verdict
+        # Data caveats the old branch used to show: partial coverage, activation/entry risk, unverifiable order, truncation.
+        _caveats = []
+        if isinstance(_cov, (int, float)) and not isinstance(_cov, bool) and float(_cov) < 0.999 or str(replay.get("coverage_status") or "").upper() in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"}:
+            _caveats.append("PARTIAL_COVERAGE")
+        if replay_status == "COMPLETED_UNVERIFIABLE":
+            _caveats.append("UNVERIFIABLE_ORDER")
+        if replay.get("activation_risk") or replay.get("entry_ambiguity"):
+            _caveats.append("ACTIVATION_RISK")
+        _term = str(replay.get("termination_reason") or "")
+        if _term == "DATA_TRUNCATED_NOT_ACTIVATED":
+            _caveats.append("TRUNCATED_NOT_ACTIVATED")
+        elif _term == "DATA_TRUNCATED_WHILE_ACTIVE":
+            _caveats.append("TRUNCATED_WHILE_ACTIVE")
         # A verdict line only exists when the source stated a result (stored closed-result label). No stated result: no line.
         _claim = claim_from_stated(closed_result, _value(candidate, "stop_loss"))
         lines.append(measurement_card(meas, data_line=("البيانات: " + " · ".join(parts)) if parts else None,
-                                      verdict=claim_verdict(_claim, meas) if _claim is not None else None,
-                                      partial_coverage=isinstance(_cov, (int, float)) and not isinstance(_cov, bool) and float(_cov) < 0.999))
+                                      verdict=claim_verdict(_claim, meas, tuple(_caveats)) if _claim is not None else None,
+                                      caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct")))
         if replay.get("market_assumed"):
             series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             if replay.get("market_fallback"):

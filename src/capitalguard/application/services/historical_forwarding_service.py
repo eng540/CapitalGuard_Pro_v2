@@ -679,6 +679,13 @@ class HistoricalForwardingService:
         from decimal import Decimal
         from .replay_measurement import Levels, measure
 
+        rj = getattr(replay.get("run"), "result_json", None)
+        rj = rj if isinstance(rj, dict) else {}
+        for flag in ("activation_risk", "entry_ambiguity"):   # old-card warnings, carried so the measurement card still shows them
+            if rj.get(flag) or replay.get(flag):
+                item[flag] = True
+        if replay.get("termination_reason") and not item.get("termination_reason"):
+            item["termination_reason"] = replay.get("termination_reason")
         try:
             targets = [t for t in (signal.targets or []) if isinstance(t, dict) and t.get("price") is not None]
             levels = [Decimal(str(t["price"])) for t in targets]

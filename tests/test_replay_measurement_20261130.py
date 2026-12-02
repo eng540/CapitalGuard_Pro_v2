@@ -42,7 +42,7 @@ def test_plain_stop_is_minus_one_r():
 
 
 def test_without_a_stated_close_split_no_blended_pnl_is_invented():
-    m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120))), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
     assert m["pnl_pct"] is None and m["r_multiple"] is None and m["targets"][0]["hit"]
 
 
@@ -87,7 +87,7 @@ def test_card_has_measurements_and_no_success_or_failure_headline():
 
 
 def test_card_without_candles_says_mfe_unavailable_and_without_split_says_so():
-    m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120))), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
     text = measurement_card(m, header="H")
     assert "غير متاحة" in text and "توزيع الإغلاق غير مذكور" in text
 
@@ -205,3 +205,65 @@ def test_partial_coverage_warning_and_no_auto_recheck_promise():
     assert "تغطية بيانات السوق جزئية" not in _text(None, m, coverage_ratio=1.0)
     t = _card(_CAND, replay_result={"replay_status": "REPLAY_PARTIAL", "measurement_unavailable": "NO_COMPLETED_CANDLE"}).text
     assert "ستُعاد" not in t
+
+
+# --- reviewer round 2: R1 coverage, R2 old warnings, R3 verdict codes ---
+def test_r1_partial_coverage_forces_unverifiable_never_a_confident_differ():
+    from capitalguard.application.services.replay_measurement import claim_verdict
+    for meas in ({"status": "NOT_ENTERED"}, {"status": "OPEN"}, {"status": "CLOSED_TARGETS", "targets": []}):
+        assert claim_verdict({"final": "STOP"}, meas, ("PARTIAL_COVERAGE",)) == ("UNVERIFIABLE", "PARTIAL_COVERAGE")
+    stop_m = measure(LONG, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")], cs([(101, 99)] * 10))
+    t = _text({"stated_result_pct": "-10", "exit_price": "90"}, stop_m, coverage_ratio=0.8)
+    assert "تغطية جزئية" in t and "يختلف" not in t and "لا يمكن التحقق" in t
+
+
+def test_r2_old_warnings_still_show_and_make_verdict_unverifiable():
+    m = measure(LONG, [ev("ACTIVATED", 0, "100"), ev("SL", 5, "90")], cs([(101, 99)] * 10))
+    closed = {"stated_result_pct": "12", "exit_price": None}
+    t = _card(_CAND, closed_result=closed, replay_result={"replay_status": "COMPLETED_UNVERIFIABLE", "measurement": m}).text
+    assert "ترتيب الصفقات اللحظية" in t and "يختلف" not in t and "لا يمكن التحقق" in t
+    t = _text(closed, m, activation_risk=True)
+    assert "أخفت لمس سعر الدخول" in t and "يختلف" not in t
+    t = _text(closed, m, entry_ambiguity=True)
+    assert "أخفت لمس سعر الدخول" in t
+    t = _text(closed, m, termination_reason="DATA_TRUNCATED_WHILE_ACTIVE")
+    assert "غير نهائية" in t
+    ne = measure(LONG, [], cs([(101, 99)] * 10))
+    ne["status"] = "NOT_ENTERED"
+    t = _text(None, ne, termination_reason="DATA_TRUNCATED_NOT_ACTIVATED", coverage_ratio=0.5)
+    assert "لم يُلمس سعر الدخول ضمن البيانات المتاحة" in t and "تغطية بيانات السوق جزئية" in t
+
+
+def test_r2_flags_are_carried_from_the_run_into_the_item():
+    run = SimpleNamespace(result_json={"entry_ambiguity": True})
+    sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, targets=[{"price": 110}])
+    item = {}
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    F._attach_measurement(item, sig, [], {"run": run}, "COMPLETED", T)
+    assert item.get("entry_ambiguity") is True
+
+
+def test_r3_zero_and_loss_wording():
+    from capitalguard.application.services.replay_measurement import claim_from_stated, claim_verdict
+    zero = {"status": "CLOSED_TARGETS", "pnl_pct": "0.00", "targets": []}
+    assert claim_verdict({"final": "PROFIT"}, zero) == ("DIFFER", "CLAIM_PROFIT_MEASURED_ZERO")
+    assert claim_verdict({"final": "PROFIT"}, {"status": "OPEN", "pnl_pct": "2.00"}) == ("AGREE", "SAME_DIRECTION_PART")
+    c = claim_from_stated({"stated_result_pct": "-3", "exit_price": "95"}, 90)
+    assert c["final"] == "LOSS"
+    assert claim_from_stated({"stated_result_pct": "-10", "exit_price": "90"}, 90)["final"] == "STOP"
+    assert claim_verdict(c, {"status": "CLOSED_STOP"}) == ("AGREE", "SAME_DIRECTION_LOSS")
+    assert claim_verdict(c, {"status": "CLOSED_TARGETS"}) == ("DIFFER", "CLAIM_LOSS_MEASURED_TARGETS")
+    stop_m = measure(LONG, [ev("ACTIVATED", 0, "100"), ev("SL", 5, "90")], cs([(101, 99)] * 10))
+    t = _text({"stated_result_pct": "-3", "exit_price": "95"}, stop_m)
+    assert "وقف الخسارة" not in t.split("الادعاء مقابل القياس")[1] and "الاتجاه نفسه: خسارة" in t and "-3.00%" in t
+    win = measure(LONG, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")], cs([(101, 99)] * 10))
+    t = _text({"stated_result_pct": "-3", "exit_price": "95"}, win)
+    assert "المقاس عندنا: تحقق الأهداف" in t and "المذكور في المصدر: خسارة" in t
+
+
+def test_plain_stop_and_single_target_pnl_without_split():
+    m = measure(LONG, [ev("ACTIVATED", 0, "100"), ev("SL", 5, "90")])
+    assert m["pnl_pct"] == "-10.00" and m["r_multiple"] == "-1.00"
+    one = Levels("LONG", D(100), D(90), (D(110),), None)
+    m = measure(one, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    assert m["pnl_pct"] == "10.00" and m["r_multiple"] == "1.00"

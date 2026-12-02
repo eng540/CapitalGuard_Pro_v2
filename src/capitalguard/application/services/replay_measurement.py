@@ -95,10 +95,15 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
 
     # Realized legs: only when the source states how much closes at each target (otherwise the blend would be invented).
     pnl_pct = r_mult = None
-    if levels.close_pcts and len(levels.close_pcts) == len(levels.targets) and risk:
+    close_pcts = levels.close_pcts
+    if not close_pcts and len(levels.targets) == 1:
+        close_pcts = (Decimal(1),)          # one target: the whole position closes there, nothing is invented
+    elif not close_pcts and stop_ev and not hits:
+        close_pcts = tuple(Decimal(0) for _ in levels.targets)   # stopped before any target: the whole position took the stop
+    if close_pcts and len(close_pcts) == len(levels.targets) and risk:
         weights, legs = Decimal(0), []
         for n, (_when, price) in sorted(hits.items()):
-            w = levels.close_pcts[n - 1]
+            w = close_pcts[n - 1]
             legs.append((w, price)); weights += w
         if stop_ev and weights < 1:
             legs.append((Decimal(1) - weights, stop_ev[1])); weights = Decimal(1)
@@ -151,28 +156,34 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
 def claim_from_stated(closed_result: dict | None, stop_loss: Any = None) -> dict | None:
     """What the source itself said about the finished trade, from the stored closed-result label. None = nothing stated.
 
-    Only two readings are ever made, both unambiguous: the stated exit price equals the stop (or the stated result is
-    negative) -> STOP; the stated result is positive -> PROFIT. Anything else is not a comparable claim."""
+    Readings made, all unambiguous: stated exit price equals the stop -> STOP; stated result negative (exit not the stop)
+    -> LOSS; stated result positive -> PROFIT. Anything else is not a comparable claim."""
     if not closed_result:
         return None
     pct, exit_price, stop = _d(closed_result.get("stated_result_pct")), _d(closed_result.get("exit_price")), _d(stop_loss)
     if exit_price is not None and stop is not None and exit_price == stop:
         return {"final": "STOP", "stated_pct": _str(pct)}
     if pct is not None and pct < 0:
-        return {"final": "STOP", "stated_pct": _str(pct)}
+        return {"final": "LOSS", "stated_pct": _str(pct)}
     if pct is not None and pct > 0:
         return {"final": "PROFIT", "stated_pct": _str(pct)}
     return {"final": None, "stated_pct": _str(pct)}
 
 
-def claim_verdict(claim: dict | None, measurement: dict | None) -> tuple[str, str]:
-    """Source claim vs engine measurement. Returns (AGREE | DIFFER | UNVERIFIABLE, reason code). Never a judgement of the source."""
+def claim_verdict(claim: dict | None, measurement: dict | None, caveats: Sequence[str] = ()) -> tuple[str, str]:
+    """Source claim vs engine measurement. Returns (AGREE | DIFFER | UNVERIFIABLE, reason code). Never a judgement of the source.
+    Any data caveat (partial coverage, entry/activation risk, unverifiable order) makes the verdict UNVERIFIABLE:
+    missing candles would otherwise produce a false DIFFER."""
     if claim and claim.get("final") is None and claim.get("stated_pct") is not None:
         return "UNVERIFIABLE", "STATED_NOT_COMPARABLE"
-    if not claim or claim.get("final") not in {"STOP", "TARGETS", "OPEN", "PROFIT"}:
+    if not claim or claim.get("final") not in {"STOP", "TARGETS", "OPEN", "PROFIT", "LOSS"}:
         return "UNVERIFIABLE", "NO_STATED_RESULT"
     if not measurement:
         return "UNVERIFIABLE", "NO_MEASUREMENT"
+    if "PARTIAL_COVERAGE" in caveats:
+        return "UNVERIFIABLE", "PARTIAL_COVERAGE"
+    if caveats:
+        return "UNVERIFIABLE", "ENTRY_UNCERTAIN"
     if measurement.get("ambiguous"):
         return "UNVERIFIABLE", "AMBIGUOUS_ORDER"
     status = measurement.get("status")
@@ -182,7 +193,15 @@ def claim_verdict(claim: dict | None, measurement: dict | None) -> tuple[str, st
         pnl = _d(measurement.get("pnl_pct"))
         if pnl is None:
             return "UNVERIFIABLE", "NO_MEASUREMENT"
-        return ("AGREE", "SAME_DIRECTION") if pnl > 0 else ("DIFFER", "CLAIM_PROFIT_MEASURED_LOSS")
+        if pnl > 0:
+            return "AGREE", "SAME_DIRECTION_PART" if status == "OPEN" else "SAME_DIRECTION"
+        return "DIFFER", "CLAIM_PROFIT_MEASURED_ZERO" if pnl == 0 else "CLAIM_PROFIT_MEASURED_LOSS"
+    if claim["final"] == "LOSS":
+        if status == "CLOSED_STOP":
+            return "AGREE", "SAME_DIRECTION_LOSS"
+        if status == "CLOSED_TARGETS":
+            return "DIFFER", "CLAIM_LOSS_MEASURED_TARGETS"
+        return "UNVERIFIABLE", "LOSS_VS_OPEN"
     measured = {"CLOSED_STOP": "STOP", "CLOSED_TARGETS": "TARGETS", "OPEN": "OPEN"}.get(status)
     if measured != claim["final"]:
         return "DIFFER", f"CLAIM_{claim['final']}_MEASURED_{measured}"
