@@ -267,3 +267,23 @@ def test_plain_stop_and_single_target_pnl_without_split():
     one = Levels("LONG", D(100), D(90), (D(110),), None)
     m = measure(one, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
     assert m["pnl_pct"] == "10.00" and m["r_multiple"] == "1.00"
+
+
+def test_target_indexes_follow_the_engine_filter_priceless_and_duplicates():
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, targets=[{"price": None}, {"price": 110}, {"price": 110}, {"price": 120}])
+    item = {}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")], {}, "COMPLETED", T)
+    m = item["measurement"]
+    assert [t["level"] for t in m["targets"]] == ["110.00", "120.00"] and [t["hit"] for t in m["targets"]] == [True, False]
+    assert m["targets_renumbered"] is True and "تُرقَّم" in measurement_card(m)
+
+
+def test_end_to_end_replay_item_to_card_activation_risk():
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, targets=[{"price": 110}, {"price": 120}])
+    run = SimpleNamespace(result_json={"activation_risk": True})
+    item = {"replay_status": "COMPLETED", "coverage_status": "FULL", "coverage_ratio": 1.0}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("SL", 5, "90")], {"run": run}, "COMPLETED", T)
+    text = _card(_CAND, closed_result={"stated_result_pct": "12", "exit_price": None}, replay_result=item).text
+    assert "أخفت لمس سعر الدخول" in text and "لا يمكن التحقق" in text and "يختلف" not in text

@@ -106,6 +106,8 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
         for t in m["targets"]:
             mark = f"✅ بعد {_dur(t.get('minutes_from_entry'))}" if t.get("hit") else "⏳ لم يُلمس"
             lines.append(f"TP{t['n']} <code>{escape(str(t['level']))}</code> ({_n(t.get('planned_pct'), '%', True)} · {_n(t.get('planned_r'), 'R', True)}) {mark}")
+    if m.get("targets_renumbered"):
+        lines.append("ℹ️ بعض الأهداف في المصدر بلا سعر أو مكررة؛ تُرقَّم الأهداف أعلاه بعد استبعادها")
     if m.get("candles_used"):
         lines += ["", f"أقصى ربح غير محقق MFE (تقريبي، يشمل شمعة الدخول): <code>{_n(m.get('mfe_pct'), '%')}</code> · <code>{_n(m.get('mfe_r'), 'R')}</code> ({_hm(m.get('mfe_time'))})",
                   f"أقصى تراجع MAE: <code>{_n(m.get('mae_pct'), '%')}</code> · <code>{_n(m.get('mae_r'), 'R')}</code> ({_hm(m.get('mae_time'))})"]

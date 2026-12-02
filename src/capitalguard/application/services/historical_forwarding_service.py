@@ -687,7 +687,14 @@ class HistoricalForwardingService:
         if replay.get("termination_reason") and not item.get("termination_reason"):
             item["termination_reason"] = replay.get("termination_reason")
         try:
-            targets = [t for t in (signal.targets or []) if isinstance(t, dict) and t.get("price") is not None]
+            # Mirror the engine's own target filter exactly (skip priceless and duplicate-price targets) so TPn indexes match.
+            raw_targets = [t for t in (signal.targets or []) if isinstance(t, dict)]
+            targets, seen = [], set()
+            for t in raw_targets:
+                if t.get("price") is None or Decimal(str(t["price"])) in seen:
+                    continue
+                seen.add(Decimal(str(t["price"]))); targets.append(t)
+            dropped = len(targets) != len(raw_targets)
             levels = [Decimal(str(t["price"])) for t in targets]
             pcts = [Decimal(str(t["close_percent"])) / 100 for t in targets] if targets and all(t.get("close_percent") for t in targets) else None
             if pcts is not None and abs(sum(pcts) - 1) > Decimal("0.001"):
@@ -696,6 +703,8 @@ class HistoricalForwardingService:
                 item["measurement"] = measure(
                     Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)), tuple(levels), tuple(pcts) if pcts else None),
                     events, replay.get("measurement_candles"), window_start=start)
+                if dropped:
+                    item["measurement"]["targets_renumbered"] = True
                 return
         except Exception as exc:  # noqa: BLE001 - a measurement problem must not break the replay item; only the type is logged
             logging.getLogger(__name__).warning("measurement failed: error_type=%s", type(exc).__name__)
