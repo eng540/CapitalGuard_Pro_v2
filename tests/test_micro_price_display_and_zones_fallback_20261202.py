@@ -98,7 +98,7 @@ def test_scale_guard_refuses_a_series_on_another_scale():
     item, _ = _attach(p, None, {"assumed_market": "SPOT"})
     assert item["zones"]["status"] == "UNAVAILABLE" and item["zones"]["reason"] == "SCALE_MISMATCH"
     from capitalguard.interfaces.telegram.zones_card import zones_lines
-    assert "السعر لا يطابق نطاق الدخول" in "\n".join(zones_lines(item["zones"]))
+    assert "قد تكون سلسلة السعر بمقياس مختلف عن نطاق الدخول" in "\n".join(zones_lines(item["zones"]))
 
 
 def test_card_level_pepe_measurement_keeps_every_digit():
@@ -111,3 +111,15 @@ def test_card_level_pepe_measurement_keeps_every_digit():
     cand = {"asset": "PEPEUSDT", "side": "SHORT", "entry": "0.0000036", "stop_loss": "0.0000038", "targets": ["0.00000325", "0.0000034", "0.0000035"]}
     card = build_single_result_card(cand, closed_result=None, replay_result={"replay_status": "COMPLETED", "measurement": m}).text
     assert "0.00000325" in card and "0.0000036" in card and "0.00</code>" not in card
+
+
+def test_a_distant_but_plausible_price_still_simulates():
+    p = SeriesProvider(spot_price=94500)  # about 35% above the 70000-70300 range
+    item, _ = _attach(p, None, {"assumed_market": "SPOT"})
+    assert item["zones"].get("reason") != "SCALE_MISMATCH"
+
+
+def test_four_x_and_a_quarter_are_mismatches():
+    for price in (300000, 17000):
+        item, _ = _attach(SeriesProvider(spot_price=price), None, {"assumed_market": "SPOT"})
+        assert item["zones"].get("reason") == "SCALE_MISMATCH"

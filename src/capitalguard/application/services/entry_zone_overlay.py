@@ -19,7 +19,7 @@ COARSE = frozenset({"15m", "30m", "1h", "2h", "4h", "1d"})  # coarser than 5m: f
 _LADDER = (("1m", 1), ("5m", 5), ("15m", 15), ("1h", 60), ("4h", 240), ("1d", 1440))
 
 
-SCALE_GUARD = 0.30  # first candle farther than 30% from the entry range: scale mismatch
+SCALE_RATIO = 4.0  # first candle >= 4x above or <= 0.25x below the entry range: another price scale
 
 
 def choose_interval(start: datetime, end: datetime) -> str:
@@ -98,13 +98,12 @@ def compute_overlay(
             return {"status": "UNAVAILABLE"}
     if not candles:
         return {"status": "NO_DATA", "interval": interval}
-    # Scale guard: a first candle priced far outside the entry range means the series is on another scale (a 1000x
-    # contract, a wrong symbol). Showing fills from it would be wrong, so say so instead.
+    # Scale guard: a first candle priced 4x or more above, or 0.25x or less below, the entry range is another scale
+    # (a 10x/100x/1000x contract, a wrong symbol). A merely distant but plausible price (35-40%) still simulates.
     try:
         lo, hi = sorted((float(entry), float(entry_high)))
         first = float(getattr(candles[0], "open", None) or getattr(candles[0], "close"))
-        gap = (lo - first) / lo if first < lo else ((first - hi) / hi if first > hi else 0.0)
-        if lo > 0 and gap > SCALE_GUARD:
+        if lo > 0 and (first / hi >= SCALE_RATIO or first / lo <= 1.0 / SCALE_RATIO):
             return {"status": "UNAVAILABLE", "reason": "SCALE_MISMATCH", "interval": interval}
     except (TypeError, ValueError, ZeroDivisionError) as exc:
         logging.getLogger(__name__).warning("zones scale guard skipped: error_type=%s", type(exc).__name__)
