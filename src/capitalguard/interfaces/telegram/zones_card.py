@@ -11,11 +11,13 @@ _STATE_AR = {"NOT_ENTERED": "لم يدخل", "ACTIVE": "نشطة", "CLOSED_STOP"
 
 _CANCEL_AR = {
     "GAP_STOP": "السعر عند الوقف أو دونه قبل الدخول",
-    "STOP_FIRST": "بلغ السعر الوقف قبل ملامستها",
     "MISSED": "بلغ السعر هدفاً قبل الدخول",
     "STOP": "أُغلقت الصفقة بالوقف قبل ملامستها",
     "END": "انتهت الصفقة قبل ملامستها",
 }
+
+
+_COVERAGE_AR = {"PARTIAL_WINDOW": "جزء من النافذة", "PARTIAL": "جزئية", "NONE": "لا بيانات", "GAPS": "فيها فجوات"}
 
 
 def _t(v: Any) -> str:
@@ -74,14 +76,17 @@ def zones_lines(z: Any) -> list:
         out.append("مقارنة بسعر واحد: " + " · ".join(f"{_ZONE_AR[k]} {_r(b[k].get('r_multiple'))}" for k in ("UPPER", "MIDDLE", "LOWER") if k in b and b[k].get("r_multiple") is not None))
     notes = []
     if z.get("gap_through_stop_no_entry"):
-        ref = z.get("reference_price")
-        notes.append("سعر بداية المحاكاة" + (f" <code>{_t(ref)}</code>" if ref else "") + " عند الوقف أو دونه: لم يدخل (الوقف يغلب)")
+        gp, gt = z.get("gap_open_price"), str(z.get("gap_time") or "")[11:16]
+        if z.get("gap_candle_index") in (0, None):
+            notes.append("سعر بداية المحاكاة" + (f" <code>{_t(gp or z.get('reference_price'))}</code>" if (gp or z.get("reference_price")) else "") + " عند الوقف أو دونه: لم يدخل (الوقف يغلب)")
+        else:
+            notes.append("فجوة: فتحت الشمعة عند" + (f" <code>{_t(gp)}</code>" if gp else "") + (f" ({gt} UTC)" if gt else "") + " عند الوقف أو دونه قبل أي دخول (الوقف يغلب)")
     if z.get("interval") and z.get("interval") not in ("1m",):
         notes.append(f"الدقة {z['interval']}")
     if int(z.get("ambiguous_same_candle") or 0):
         notes.append("ترتيب الهدف والدخول داخل الشمعة نفسها غير محسوم (لم يُحتسب في تلك الشمعة)")
     if z.get("coverage") and str(z.get("coverage")).upper() not in ("FULL", "NONE"):
-        notes.append(f"تغطية بيانات الأسعار للمناطق: {_t(z.get('coverage'))} (غير كاملة)")
+        notes.append("تغطية بيانات الأسعار للمناطق: " + _COVERAGE_AR.get(str(z.get("coverage")).upper(), _t(z.get("coverage"))) + " (غير كاملة)")
     if notes:
         out.append("ℹ️ " + " · ".join(notes))
     return out

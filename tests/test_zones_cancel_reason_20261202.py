@@ -47,7 +47,7 @@ def test_a_normal_candle_that_reaches_the_stop_fills_the_zones_first():
 
 
 def test_target_before_entry_is_missed():
-    r = run([C(0, 70600, 70700, 70500, 70650)] and [C(0, 70400, 71100, 70350, 71000)])
+    r = run([C(0, 70400, 71100, 70350, 71000)])
     assert r["state"] == "MISSED" and reasons(r) == ["MISSED"] * 3
     assert "بلغ السعر هدفاً قبل الدخول" in text(r)
 
@@ -55,6 +55,19 @@ def test_target_before_entry_is_missed():
 def test_coverage_note_names_the_status():
     r = run([C(0, 70600, 70700, 70500, 70650)])
     r["coverage"] = "PARTIAL_WINDOW"
-    assert "PARTIAL_WINDOW" in text(r)
+    assert "جزء من النافذة" in text(r)
     r["coverage"] = "FULL"
     assert "تغطية" not in text(r)
+
+
+def test_gap_in_a_later_candle_names_that_candle_not_the_start_price():
+    r = run([C(0, 70600, 70700, 70500, 70650), C(1, 69000, 69100, 68900, 69050)])
+    assert r["gap_candle_index"] == 1 and r["gap_open_price"] == "69000" and r["gap_through_stop_no_entry"] is True
+    t = text(r)
+    assert "فجوة: فتحت الشمعة عند <code>69000</code> (12:01 UTC)" in t
+    assert "سعر بداية المحاكاة" not in t and "70600" not in t.split("ℹ️")[-1]
+
+
+def test_gap_at_the_first_candle_keeps_the_start_price_wording():
+    r = run([C(0, 59960, 59961, 59910, 59937)])
+    assert r["gap_candle_index"] == 0 and "سعر بداية المحاكاة <code>59960</code>" in text(r)
