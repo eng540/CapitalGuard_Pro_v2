@@ -43,8 +43,22 @@ class BinanceWSClient:
     AGGTRADES_REST = "https://fapi.binance.com/fapi/v1/aggTrades"
     _BACKFILL_PAGE_LIMIT = 1000          # request size; the loop follows actual rows returned
     _BACKFILL_MAX_PAGES = 50             # absurd-gap guard: stay degraded beyond this
+    # Large gaps: the first pages replay trade-by-trade (exact); later pages are
+    # collapsed into one low/high/close WINDOW each, so a long outage cannot
+    # outlast the replay throughput. A window keeps the extremes (no touch is
+    # lost) and loses only the order of trades inside it.
+    _BACKFILL_COLLAPSE_AFTER_PAGES = 5
+    _BACKFILL_MAX_PAGES_COLLAPSED = 2000
+    # REST budget arithmetic (assumption to re-verify against Binance docs before
+    # deploy): fapi aggTrades costs ~20 weight/call against a ~2400 weight/min
+    # IP limit shared with the rest of the bot. One collapsed page per second is
+    # 60 calls/min = ~1200 weight/min, i.e. half the budget; the worst case of
+    # 2000 pages then takes ~33 min instead of bursting the limit (~17 min,
+    # ban risk exactly while degraded).
+    _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # seconds between collapsed pages
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
-    _BACKFILL_MAX_FAILURES = 3           # then stay degraded until the next reconnect
+    _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
+    _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
     _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer, stay degraded; chain re-detects
     _WS_MAX_QUEUE = 10_000               # transport-level backpressure bound (synthetic sizing)
     _REQUEST_TIMEOUT = 8.0
@@ -395,6 +409,15 @@ class BinanceWSClient:
         if symbol in self._resync_buffers:
             self._start_resync(symbol)
 
+    def _retry_exhausted(self, symbol: str) -> None:
+        """Cooldown elapsed after the retry budget ran out: grant a fresh budget."""
+        self._retry_timers.pop(symbol, None)
+        if symbol not in self._degraded or symbol not in self._last_agg_id:
+            return  # recovered or unsubscribed meanwhile
+        self._backfill_failures.pop(symbol, None)
+        self._backfill_not_before.pop(symbol, None)
+        self._start_resync(symbol)
+
     def _launch_backfill(self, symbol: str) -> None:
         task = asyncio.ensure_future(self._backfill_symbol(symbol))
         self._backfill_running.add(symbol)
@@ -423,8 +446,15 @@ class BinanceWSClient:
                 last = self._last_agg_id.get(symbol)
                 if last is None:
                     return  # state cleared (unsubscribed) — abort quietly
+                if pages > self._BACKFILL_COLLAPSE_AFTER_PAGES and self._BACKFILL_COLLAPSED_PAGE_PACE > 0:
+                    await asyncio.sleep(self._BACKFILL_COLLAPSED_PAGE_PACE)
+                    last = self._last_agg_id.get(symbol)
+                    if last is None:
+                        return  # state cleared while pacing
                 rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
                 pages += 1
+                collapse = pages > self._BACKFILL_COLLAPSE_AFTER_PAGES
+                window = None
                 for row in rows:
                     last = self._last_agg_id.get(symbol)
                     if last is None:
@@ -433,16 +463,42 @@ class BinanceWSClient:
                     if agg_id <= last:
                         continue
                     self._last_agg_id[symbol] = agg_id
+                    price = float(row["p"])
+                    ts = int(row["T"])
+                    if collapse:
+                        if window is None:
+                            window = {"low": price, "high": price, "t0": ts, "n": 0}
+                        window["low"] = min(window["low"], price)
+                        window["high"] = max(window["high"], price)
+                        window.update(close=price, t1=ts, last_id=agg_id)
+                        window["n"] += 1
+                        continue
                     await self._emit({
                         "symbol": symbol,
-                        "price": float(row["p"]),
-                        "venue_ts": int(row["T"]),
+                        "price": price,
+                        "venue_ts": ts,
                         "agg_id": agg_id,
                         "replay": True,
                     })
+                if window is not None:
+                    # One window per page: extremes of every trade in it, the
+                    # first trade time as venue_ts (conservative creation
+                    # horizon) and the last as venue_ts_end.
+                    await self._emit({
+                        "symbol": symbol,
+                        "price": window["close"],
+                        "low": window["low"],
+                        "high": window["high"],
+                        "close": window["close"],
+                        "venue_ts": window["t0"],
+                        "venue_ts_end": window["t1"],
+                        "agg_id": window["last_id"],
+                        "replay": True,
+                        "window": window["n"],
+                    })
                 if len(rows) < self._BACKFILL_PAGE_LIMIT:
                     break  # server returned everything it has up to the head
-                if pages >= self._BACKFILL_MAX_PAGES:
+                if pages >= (self._BACKFILL_MAX_PAGES_COLLAPSED if collapse else self._BACKFILL_MAX_PAGES):
                     raise RuntimeError("backfill page guard exceeded")
 
             # Flush live ticks buffered during the backfill. The drain loop
@@ -527,9 +583,17 @@ class BinanceWSClient:
             self._backfill_not_before[symbol] = time.monotonic() + self._BACKFILL_RETRY_SECONDS
             if failures >= self._BACKFILL_MAX_FAILURES:
                 log.error(
-                    "BinanceWSClient: backfill for %s failed %d times (%s); retries exhausted, symbol stays degraded until reconnect.",
-                    symbol, failures, type(e).__name__,
+                    "BinanceWSClient: backfill for %s failed %d times (%s); retries exhausted, symbol stays degraded, fresh attempt in %.0fs.",
+                    symbol, failures, type(e).__name__, self._BACKFILL_EXHAUSTED_COOLDOWN,
                 )
+                # A live connection never reconnects, so exhaustion must not be
+                # terminal: after a cooldown the budget resets and one bounded
+                # retry cycle starts. The symbol stays degraded (fail-closed)
+                # until a verified resync_done.
+                if symbol not in self._retry_timers:
+                    self._retry_timers[symbol] = asyncio.get_running_loop().call_later(
+                        self._BACKFILL_EXHAUSTED_COOLDOWN, self._retry_exhausted, symbol,
+                    )
             else:
                 retry_armed = True
                 log.warning(
@@ -547,6 +611,13 @@ class BinanceWSClient:
         if self.handler:
             await self.handler(payload)
 
+    # Venue hooks. Futures keeps today's behaviour (no gate, payloads unchanged).
+    async def _rest_gate(self) -> None:
+        return None
+
+    def _note_rest_response(self, response: Any) -> None:
+        return None
+
     # ─────────────────────────────────────────────────────────────
     # REST backfill transport (fapi aggTrades; public market data)
     # ─────────────────────────────────────────────────────────────
@@ -554,14 +625,66 @@ class BinanceWSClient:
     async def _http_get_agg_trades(self, symbol: str, from_id: int, limit: int) -> List[dict]:
         import httpx  # local import: keeps the module importable without httpx in minimal envs
 
+        await self._rest_gate()
         url = (
             f"{self.AGGTRADES_REST}?symbol={symbol}"
             f"&fromId={from_id}&limit={limit}"
         )
         async with httpx.AsyncClient(timeout=self._REQUEST_TIMEOUT) as client:
             response = await client.get(url)
+            self._note_rest_response(response)
             response.raise_for_status()
             rows = response.json()
         if not isinstance(rows, list):
             raise RuntimeError("unexpected aggTrades response shape")
         return rows
+
+
+class BinanceSpotWSClient(BinanceWSClient):
+    """Binance Spot aggTrade stream. Same integrity machinery as the Futures client, separate state
+    (agg ids are a separate sequence per market). Every payload it emits carries market="Spot".
+
+    REST budget (Binance Spot docs: GET /api/v3/aggTrades weight 4; 429 = back off, 418 = IP ban,
+    Retry-After gives the seconds): Spot shares one per-IP budget with price lookups on execution paths,
+    so backfill is paced hard and a 429/418 stops ALL Spot backfill until Retry-After has passed.
+    """
+
+    MARKET = "Spot"
+    BASE = "wss://stream.binance.com:9443/stream"
+    AGGTRADES_REST = "https://api.binance.com/api/v3/aggTrades"
+    _BACKFILL_PAGE_LIMIT = 1000
+    _BACKFILL_COLLAPSE_AFTER_PAGES = 3
+    _BACKFILL_MAX_PAGES = 20
+    _BACKFILL_MAX_PAGES_COLLAPSED = 300
+    _BACKFILL_COLLAPSED_PAGE_PACE = 3.0   # <= 20 calls/min = 80 weight/min, ~1.3% of the 6000/min budget
+    _MIN_CALL_SPACING = 1.5               # seconds between ANY two Spot backfill calls (<= 40 weight/min sustained)
+    _DEFAULT_BAN_SECONDS = 120.0
+
+    def __init__(self, rest_get: Optional[Callable] = None):
+        super().__init__(rest_get=rest_get)
+        self._rest_not_before: float = 0.0
+        self._last_rest_call: float = 0.0
+
+    async def _emit(self, payload: dict) -> None:
+        out = dict(payload)
+        out["market"] = self.MARKET
+        await super()._emit(out)
+
+    async def _rest_gate(self) -> None:
+        now = time.monotonic()
+        if now < self._rest_not_before:
+            raise RuntimeError("spot REST paused until Retry-After has passed")
+        wait = self._MIN_CALL_SPACING - (now - self._last_rest_call)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._last_rest_call = time.monotonic()
+
+    def _note_rest_response(self, response: Any) -> None:
+        status = getattr(response, "status_code", 200)
+        if status in (418, 429):
+            try:
+                wait = float(response.headers.get("Retry-After", self._DEFAULT_BAN_SECONDS))
+            except (TypeError, ValueError):
+                wait = self._DEFAULT_BAN_SECONDS
+            self._rest_not_before = time.monotonic() + max(wait, 1.0)
+            log.critical("BinanceSpotWSClient: HTTP %s from Spot REST; all Spot backfill paused for %.0fs.", status, wait)

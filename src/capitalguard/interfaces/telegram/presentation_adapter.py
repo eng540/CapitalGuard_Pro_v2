@@ -7,6 +7,7 @@ Telegram text and keyboard models.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from html import escape
@@ -90,10 +91,79 @@ _INTERNAL_FIELDS = {
 }
 
 
+_KNOWN_REPLAY_STATUSES = {"NOT_MATERIALIZED", "ALREADY_REGISTERED", "BLOCKED", "REVIEW_REQUIRED", "REPLAY_PENDING", "FAILED", "REPLAY_FAILED", "PROGRESSION_FAILED", "PROVIDER_UNAVAILABLE", "PARTIAL_WINDOW", "PARTIAL"}
+
+
+def _simulation_start_line(replay: dict) -> str:
+    """Where the simulation started and why: the time the message states, or the forward time."""
+    source = str(replay.get("decision_time_source") or "").upper()
+    stamp = replay.get("decision_timestamp")
+    if source not in {"TEXT_POSTED", "FORWARD"} or not stamp:
+        return ""
+    label = "من وقت مذكور في نص الرسالة لعدم توفر وقت تيليجرام" if source == "TEXT_POSTED" else "من وقت الرسالة الأصلية في تيليجرام"
+    return f"🕒 بداية المحاكاة: {_source_time_text(stamp)} ({label})"
+
+
+def _partial_reason_line(replay: dict) -> str:
+    """One specific Arabic reason for a replay that has no final result. Never the generic 'not finished' line."""
+    if str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or str(replay.get("materialization_status") or "").upper() == "BLOCKED":
+        return "لا محاكاة بعد: القراءة تحتاج مراجعة قبل المحاكاة (الأسباب أعلاه)."
+    reason = str(replay.get("failure_reason") or "")
+    termination = str(replay.get("termination_reason") or "")
+    if "no evidence" in reason:
+        return "لا محاكاة بعد: لا توجد شموع مكتملة من المنصة للفترة المطلوبة."
+    if termination == "DATA_TRUNCATED_NOT_ACTIVATED":
+        return "لم يُلمس سعر الدخول ضمن البيانات المتاحة، والتغطية جزئية: النتيجة قد تتغير."
+    if termination == "DATA_TRUNCATED_WHILE_ACTIVE":
+        return "النتيجة غير نهائية: الصفقة ما زالت مفتوحة عند آخر شمعة متاحة، أو البيانات انتهت قبل إغلاقها."
+    if replay.get("coverage_status") == "UNAVAILABLE":
+        return "لا تتوفر بيانات تغطي الفترة المطلوبة"
+    if replay.get("coverage_status") in {"PARTIAL_WINDOW", "GAPPED"}:
+        return "التغطية جزئية: النتيجة قد تتغير."
+    return "لا نتيجة نهائية بعد؛ التفاصيل محفوظة مع الاستخراج."
+NO_ASSET_REPLAY_LINE = "لا محاكاة: الأصل غير مؤكد"
+
 def _value(source: Any, key: str, default: Any = None) -> Any:
     if isinstance(source, Mapping):
         return source.get(key, default)
     return getattr(source, key, default)
+
+
+_REPLAY_STATUS_AR = {
+    "COMPLETED": "اكتملت",
+    "COMPLETED_UNVERIFIABLE": "اكتملت (تعذر التحقق الكامل)",
+    "REPLAY_PARTIAL": "جزئية",
+    "PARTIAL_WINDOW": "جزئية",
+    "FAILED": "تعذر إكمالها",
+    "REPLAY_FAILED": "تعذر إكمالها",
+    "PROVIDER_UNAVAILABLE": "بيانات السوق غير متاحة",
+    "ACTIVE": "الصفقة نشطة",
+    "PENDING_ORDER": "بانتظار الدخول",
+    "ACTIVE_POSITION": "الصفقة نشطة",
+}
+_REPLAY_EVENT_AR = {
+    "ACTIVATED": "تفعيل الدخول",
+    "SL": "ضرب الوقف",
+    "CLOSE": "إغلاق",
+    "AMBIGUOUS": "غير محسوم",
+}
+
+
+_LOOKED_NOTHING_SENT_STATUSES = frozenset({"PARTIAL", "SKIPPED", "NO_ELIGIBLE"})
+
+
+def _replay_status_ar(value: Any) -> str:
+    key = str(value or "").upper()
+    return _text(_REPLAY_STATUS_AR.get(key, value))
+
+
+def _replay_event_ar(value: Any) -> str:
+    key = str(value or "").upper()
+    if key in _REPLAY_EVENT_AR:
+        return _text(_REPLAY_EVENT_AR[key])
+    if key.startswith("TP") and key[2:].isdigit():
+        return _text(f"تحقيق الهدف {key[2:]}")
+    return _text(value)
 
 
 def _text(value: Any, default: str = "—") -> str:
@@ -177,11 +247,26 @@ def _format_targets(targets: Any) -> str:
         if isinstance(target, Mapping):
             price = target.get("price", target.get("value", target.get("target")))
             percentage = target.get("percentage", target.get("allocation"))
+            if percentage is None and target.get("pct_observed") is True and target.get("close_percent") is not None:
+                try:
+                    _cp = float(target.get("close_percent"))
+                    if math.isfinite(_cp):
+                        percentage = f"{_cp:g}"  # a share the message itself stated
+                except (TypeError, ValueError) as _exc:
+                    _log_swallowed(log, "presentation_adapter:share", _exc, level=logging.DEBUG)
             suffix = f" ({_text(percentage)}%)" if percentage is not None else ""
             rendered.append(f"TP{index}: {_text(price)}{suffix}")
         else:
             rendered.append(f"TP{index}: {_text(target)}")
     return "\n".join(rendered) or "—"
+
+
+def _split_not_stated(targets: Any) -> bool:
+    """True when several targets carry no close split stated in the message (the parser marks it pct_observed False)."""
+    if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence):
+        return False
+    rows = [t for t in targets if isinstance(t, Mapping)]
+    return len(rows) > 1 and any(t.get("pct_observed") is False for t in rows)
 
 
 def _has_complete_extraction(candidate: Any) -> bool:
@@ -272,11 +357,16 @@ def build_card(
         "",
         f"الأصل: <code>{_text(asset)}</code>",
         f"الاتجاه: <code>{_text(side)}</code>",
-        f"السوق: <code>{_text(market)}</code>",
-        f"الدخول: <code>{_text(entry)}</code>",
+        f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>" + (" (افتراضي، غير مذكور في الرسالة)" if _value(candidate, "market_source") == "ASSUMED" else (" (مستنتج من ذكر الرافعة)" if _value(candidate, "market_source") == "INFERRED_LEVERAGE" else None) or (" (مذكور في الصورة)" if _value(candidate, "market_source") == "IMAGE" else "")),
+        f"الدخول: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else f"الدخول: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)",
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
         f"وقف الخسارة: <code>{_text(stop_loss)}</code>",
     ]
+    if _split_not_stated(targets):
+        lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
+    leverage = _value(candidate, "leverage")
+    if leverage:
+        lines.append(f"الرافعة: <code>{_text(leverage)}</code>")
     if conflict:
         lines.extend(["", "توجد قيم متعارضة. راجعها وعدّل القيمة الصحيحة إذا لزم."])
     elif state == VisualCardState.INCOMPLETE:
@@ -290,6 +380,18 @@ def build_card(
         visual_state=state,
         actions=tuple(actions),
     )
+
+
+def closed_result_lines(closed_result: Mapping[str, Any] | None) -> list[str]:
+    """Label for a message that reports an already finished trade. It is recorded and simulated, never rejected."""
+    if not closed_result:
+        return []
+    out = ["🔒 تبدو هذه الرسالة نتيجة صفقة مغلقة منشورة. لا تُرفض، وحالة المحاكاة موضحة أدناه."]
+    pct = closed_result.get("stated_result_pct")
+    if pct not in (None, ""):
+        out.append(f"النتيجة المعلنة في المصدر: <code>{_text(pct)}%</code> (للمقارنة مع نتيجة المحاكاة).")
+    out.append("⏱ إن حوكيت، تبدأ المحاكاة من وقت نشر الرسالة في المصدر، لا من دخول الصفقة؛ وقت الإشارة الأصلي غير معروف، فقد تختلف النتيجة.")
+    return out
 
 
 def build_single_result_card(
@@ -306,6 +408,12 @@ def build_single_result_card(
     financial_outcome: Mapping[str, Any] | None = None,
     replay_result: Mapping[str, Any] | None = None,
     callback_data_factory: Callable[[str], str] | None = None,
+    possible_duplicate_of: Any = None,
+    needs_review: bool = False,
+    review_reasons: tuple = (),
+    entry_note: Any = None,
+    closed_result: Mapping[str, Any] | None = None,
+    value_warnings: tuple = (),
 ) -> TelegramCardView:
     """Build a single-forward card with extraction and explicitly sourced outcome data."""
 
@@ -321,19 +429,92 @@ def build_single_result_card(
         provenance=provenance,
         callback_data_factory=callback_data_factory,
     )
-    lines = [base.text, "", "<b>نتيجة ما عمله النظام</b>"]
+    lines = [base.text]
     replay = replay_result or {}
+    duplicate = bool(replay.get("duplicate")) or str(replay.get("status") or "").upper() == "ALREADY_REGISTERED" or bool(_value(candidate, "_duplicate_resolution"))
+    if duplicate:
+        lines.append("♻️ سبق تسجيل هذه الرسالة من المصدر نفسه. لم تُنشأ توصية جديدة؛ النتيجة أدناه تخص السجل السابق.")
+    if needs_review:
+        if review_reasons:
+            lines.append("⚠️ تحتاج مراجعة:")
+            lines.extend(f"• {_text(r)}" for r in review_reasons[:4])
+        else:
+            lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
+    if entry_note:
+        lines.append(f"ℹ️ {_text(entry_note)}")
+    if _value(candidate, "market_leverage_conflict"):
+        lines.append("⚠️ تحتاج مراجعة: السوق المذكور في الرسالة فوري مع ذكر رافعة؛ المحاكاة تستخدم السوق المذكور (" + ("الفوري" if str(_value(candidate, "market") or "").upper() == "SPOT" else _text(_value(candidate, "market") or "—")) + ")")
+    lines.extend(closed_result_lines(closed_result))
+    lines.extend(f"⚠️ {_text(w)}" for w in value_warnings[:3])
+    if possible_duplicate_of:
+        lines.append(f"⚠️ قد تكون مكررة لصفقة سابقة ({_text(possible_duplicate_of)})")
+    lines.extend(["", "<b>نتيجة ما عمله النظام</b>"])
+    replay = replay_result or {}
+    if replay.get("zones"):
+        from .zones_card import zones_lines
+        lines.extend(zones_lines(replay.get("zones")))
     outcome = dict(financial_outcome or {})
     if outcome.get("exit_price") is None:
         outcome["exit_price"] = _value(candidate, "exit_price")
     replay_status = str(replay.get("replay_status") or "").upper()
-    if replay_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "ACTIVE", "PENDING_ORDER", "ACTIVE_POSITION"}:
+    if replay.get("measurement"):
+        from .measurement_card import measurement_card
+        meas = replay["measurement"]
+        parts = []
+        if replay.get("interval"):
+            parts.append(f"الفاصل {replay['interval']}")
+        if meas.get("candles_used"):
+            parts.append(f"{int(meas['candles_used'])} شمعة")
+        _cov = replay.get("coverage_ratio")
+        if isinstance(_cov, (int, float)) and not isinstance(_cov, bool):
+            parts.append(f"تغطية {float(_cov) * 100:.0f}%")
+        from ...application.services.replay_measurement import claim_from_stated, claim_verdict
+        # Data caveats the old branch used to show: partial coverage, activation/entry risk, unverifiable order, truncation.
+        _caveats = []
+        if isinstance(_cov, (int, float)) and not isinstance(_cov, bool) and float(_cov) < 0.999 or str(replay.get("coverage_status") or "").upper() in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"}:
+            _caveats.append("PARTIAL_COVERAGE")
+        if replay_status == "COMPLETED_UNVERIFIABLE":
+            _caveats.append("UNVERIFIABLE_ORDER")
+        if replay.get("activation_risk") or replay.get("entry_ambiguity"):
+            _caveats.append("ACTIVATION_RISK")
+        _term = str(replay.get("termination_reason") or "")
+        if _term == "DATA_TRUNCATED_NOT_ACTIVATED":
+            _caveats.append("TRUNCATED_NOT_ACTIVATED")
+        elif _term == "DATA_TRUNCATED_WHILE_ACTIVE":
+            _caveats.append("TRUNCATED_WHILE_ACTIVE")
+        # A verdict line only exists when the source stated a result (stored closed-result label). No stated result: no line.
+        _claim = claim_from_stated(closed_result, _value(candidate, "stop_loss"))
+        lines.append(measurement_card(meas, data_line=("البيانات: " + " · ".join(parts)) if parts else None,
+                                      verdict=claim_verdict(_claim, meas, tuple(_caveats)) if _claim is not None else None,
+                                      caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct")))
+        if replay.get("market_assumed"):
+            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
+            if replay.get("market_fallback"):
+                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
+            else:
+                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
+    elif replay.get("measurement_unavailable") and replay_status not in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
+        from .measurement_card import unavailable_card
+        lines.append(unavailable_card("", str(replay["measurement_unavailable"])).lstrip("\n"))
+        if replay.get("failure_reason"):
+            lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
+    elif replay_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "ACTIVE", "PENDING_ORDER", "ACTIVE_POSITION"}:
         if replay_status in {"ACTIVE", "PENDING_ORDER"} and not replay.get("lifecycle_status"):
             replay = dict(replay)
             replay["lifecycle_status"] = "ACTIVE_POSITION" if replay_status == "ACTIVE" else "PENDING_ORDER"
         lines.extend(format_financial_replay_result(replay))
+        _start_line = _simulation_start_line(replay)
+        if _start_line:
+            lines.append(_start_line)
+        if replay.get("market_assumed"):
+            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
+            if replay.get("market_fallback"):
+                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} لأن بيانات العقود الآجلة لم تتوفر (افتراضي، السوق غير مذكور)")
+            else:
+                lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
     elif replay:
         replay_message = {
+            "ALREADY_REGISTERED": "هذه الرسالة مسجلة مسبقًا؛ لم تُنشأ توصية جديدة.",
             "BLOCKED": "المحاكاة التاريخية مؤجلة؛ نتيجة الاستخراج جاهزة.",
             "REVIEW_REQUIRED": "المحاكاة التاريخية تنتظر استكمال القيم؛ يمكنك تعديل الاستخراج.",
             "REPLAY_PENDING": "المحاكاة التاريخية قيد الانتظار؛ تم حفظ الاستخراج.",
@@ -343,8 +524,18 @@ def build_single_result_card(
             "PROVIDER_UNAVAILABLE": "تعذر جلب بيانات السوق الآن؛ تم حفظ الاستخراج ويمكن إعادة المحاولة لاحقًا.",
             "PARTIAL_WINDOW": "⚠️ وصلت المحاكاة إلى G6، لكن التغطية التاريخية جزئية؛ لن يتم احتساب إغلاق أو ربح كامل دون تغطية زمنية كافية.",
             "PARTIAL": "المحاكاة التاريخية جزئية؛ تم حفظ ما توفر.",
+            "NOT_MATERIALIZED": "لم تُنشأ إشارة لهذه الرسالة بعد؛ تم حفظ الاستخراج.",
         }.get(replay_status, "المحاكاة التاريخية لم تكتمل بعد؛ تم حفظ الاستخراج.")
+        if replay_status in {"REPLAY_PARTIAL", ""} or replay_status not in _KNOWN_REPLAY_STATUSES:
+            replay_message = _partial_reason_line(replay)
+        if not _value(candidate, "asset") and replay_status != "ALREADY_REGISTERED":
+            # No signal can exist without a confirmed asset, so no replay was ever possible: say that, not "failed".
+            replay_message = NO_ASSET_REPLAY_LINE
         lines.append(replay_message)
+        if not _value(candidate, "asset") and replay_status == "ALREADY_REGISTERED":
+            lines.append(NO_ASSET_REPLAY_LINE)
+        if replay.get("failure_reason") and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE"} and _value(candidate, "asset"):
+            lines.append(f"السبب: <code>{_text(replay.get('failure_reason'))}</code>")
         if replay_status == "PARTIAL_WINDOW":
             coverage_status = replay.get("coverage_status") or "PARTIAL_WINDOW"
             coverage_ratio = replay.get("coverage_ratio")
@@ -369,6 +560,13 @@ def build_single_result_card(
     else:
         lines.append("المحاكاة التاريخية: لم تُنفذ بعد")
         lines.append("تم حفظ الاستخراج، وتحتاج النتيجة إلى بيانات السوق وReplay قبل اعتبارها محققة.")
+    if replay_status in {"FAILED", "REPLAY_FAILED"} and replay.get("error_type"):
+        # A code error inside the replay is not a data problem and must not be reported as one.
+        lines.append("⚠️ تعذر تشغيل المحاكاة (خطأ داخلي)")
+    elif _value(candidate, "market_source") == "INFERRED_LEVERAGE" and (
+        replay_status == "PROVIDER_UNAVAILABLE" or replay.get("failure_code") == "PROVIDER_UNAVAILABLE"
+    ):
+        lines.append("⚠️ بيانات العقود غير متاحة (السوق فيوتشر مستنتج من الرافعة؛ لم تُستبدل ببيانات السوق الفوري)")
     return TelegramCardView(
         text="\n".join(lines),
         reply_markup=base.reply_markup,
@@ -407,17 +605,21 @@ def build_batch_summary(
         lines.append(f"تم الاستلام: {_text(total)}")
     lines.extend(
         [
-            f"مكتملة: {_text(complete)}",
+            f"مكتملة الاستخراج: {_text(complete)}",
             f"تحتاج استكمالًا: {_text(incomplete)}",
             f"تعذر تجهيزها: {_text(unavailable)}",
         ]
     )
+    closed_n = int(_value(summary, "closed_result_records", 0) or 0)
+    if closed_n:
+        lines.append(f"تبدو نتائج صفقات مغلقة منشورة: {_text(closed_n)} (لا تُرفض؛ حالة المحاكاة لكل عنصر أدناه)")
     if duplicate:
-        lines.append(f"مكررة: {_text(duplicate)}")
+        lines.append(f"مكررة، سبق تسجيلها من المصدر نفسه: {_text(duplicate)} (لا توصيات جديدة لهذه الرسائل)")
     replay_status = str(_value(summary, "replay_status", "") or "").upper()
     replay_completed = _value(summary, "replay_completed_records", None)
     replay_failed = _value(summary, "replay_failed_records", None)
     replay_pending = _value(summary, "replay_pending_records", None)
+    replay_assumed = _value(summary, "replay_market_assumed_records", None)
 
     if replay_status or any(value is not None for value in (replay_completed, replay_failed, replay_pending)):
         lines.append("")
@@ -428,14 +630,32 @@ def build_batch_summary(
             lines.append(f"تعذر إكمالها: {_text(replay_failed)}")
         if replay_pending is not None:
             lines.append(f"تنتظر نتيجة: {_text(replay_pending)}")
+        if replay_assumed:
+            lines.append(f"سوق افتراضي (غير مذكور في الرسالة): {_text(replay_assumed)}")
         if replay_status == "COMPLETED_UNVERIFIABLE":
             lines.append("⚠️ اكتملت المحاكاة وتم حسم الإغلاق المالي، مع تعذر التحقق الكامل من ترتيب الصفقات اللحظية داخل بعض الشموع.")
         elif replay_status == "COMPLETED":
             lines.append("اكتملت المحاكاة وفق بيانات السوق المتاحة.")
+        elif replay_status == "ALREADY_REGISTERED" and duplicate and duplicate == total:
+            lines.append("كل الرسائل مسجلة مسبقًا؛ لم تُنشأ توصيات جديدة. حالة المحاكاة تخص السجلات السابقة.")
         elif replay_failed:
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل.")
         elif replay_pending:
             lines.append("تم حفظ الاستخراج؛ بعض النتائج التاريخية لم تكتمل بعد.")
+        elif (
+            replay_status in _LOOKED_NOTHING_SENT_STATUSES
+            and _value(summary, "replay_cycle_completed", False) is True
+            and replay_completed == 0
+            and replay_failed == 0
+            and replay_pending == 0
+            and not duplicate
+            and not _value(summary, "review_required_records", 0)
+        ):
+            lines.append("لم يُرسل أي عنصر إلى المحاكاة: لا توجد عناصر مؤهلة الآن (قد تكون مسجّلة سابقًا أو تحتاج استكمالًا).")
+            if int(incomplete or 0) > 0:
+                lines.append("بعض العناصر تحتاج استكمالًا.")
+            elif int(_value(summary, "complete_records", 0) or 0) >= int(total or 0):
+                lines.append("اكتمل الاستخراج.")
     if extracted_items:
         lines.extend(["", "<b>عينات مما استُخرج:</b>"])
         for index, item in enumerate(extracted_items[:3], start=1):
@@ -444,15 +664,26 @@ def build_batch_summary(
             entry = _value(item, "entry", _value(item, "entry_price"))
             stop_loss = _value(item, "stop_loss", _value(item, "sl"))
             targets = _value(item, "targets", _value(item, "take_profits"))
-            lines.append(f"{index}. <code>{_text(asset)}</code> · {_text(side)} · دخول {_text(entry)} · وقف {_text(stop_loss)}")
+            leverage = _value(item, "leverage")
+            leverage_part = f" · رافعة {_text(leverage)}" if leverage else ""
+            lines.append(f"{index}. <code>{_text(asset)}</code> · {_text(side)} · دخول {_text(entry)} · وقف {_text(stop_loss)}{leverage_part}")
+            if _value(item, "_needs_review"):
+                lines.append("   ⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
+            if _value(item, "_closed_result"):
+                lines.append("   🔒 تبدو نتيجة صفقة مغلقة منشورة؛ إن حوكيت فمن وقت نشر الرسالة في المصدر (وقت الإشارة الأصلي غير معروف)")
+            for _w in (_value(item, "_value_warnings", []) or [])[:2]:
+                lines.append(f"   ⚠️ {_text(_w)}")
+            duplicate_of = _value(item, "_possible_duplicate_of")
+            if duplicate_of:
+                lines.append(f"   ⚠️ قد تكون مكررة لصفقة سابقة ({_text(duplicate_of)})")
             if targets:
                 lines.append(f"   الأهداف: {_text(_format_targets(targets).replace(chr(10), '، '))}")
             replay = _value(item, "_replay", {}) or {}
             replay_status = replay.get("replay_status")
             if replay_status:
-                detail = f"المحاكاة: {_text(replay_status)} · أحداث {_text(replay.get('event_count', 0))}"
+                detail = f"المحاكاة: {_replay_status_ar(replay_status)} · أحداث {_text(replay.get('event_count', 0))}"
                 if replay.get("last_event"):
-                    detail += f" · آخر حدث {_text(replay.get('last_event'))}"
+                    detail += f" · آخر حدث {_replay_event_ar(replay.get('last_event'))}"
                 lines.append(f"   {detail}")
     if incomplete or unavailable:
         lines.append("تظهر التفاصيل الكاملة لكل عنصر، ويمكنك تعديل القيم الناقصة بسرعة من Web.")

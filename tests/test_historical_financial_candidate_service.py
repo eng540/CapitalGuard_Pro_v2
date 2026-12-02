@@ -78,3 +78,40 @@ def test_g3_extracts_entry_zone_as_candidate(db_session):
     zone = next(item for item in candidates if item.field_type == "ENTRY_ZONE")
     assert zone.value_json == {"lower": "62000", "upper": "62500"}
     assert zone.status == "CANDIDATE" and zone.review_status == "PENDING"
+
+
+def test_g3_clock_hour_after_tp_update_marker_is_not_a_target(db_session):
+    _, receipt = make_reviewed_batch(db_session)
+    receipt.raw_text = (
+        "🟢 #BTCUSDT • LONG\n\n🏁 TRADE CLOSED\nResult: 💚 +1.76% | ⏱️ (1d 20h)\nExit: 90,000.00\n────────────────\n"
+        "🚪 Entry: 88,246.80\n🛑 Stop : 87,000.00 (Risk: -1.41%)\n\n🎯 TARGETS\n✅ TP1: 89,000.00 (20%)\n✅ TP2: 90,000.00 (80%)\n"
+        "────────────────\n🕐 Latest Updates:\n▪️ `11:54` Tp2 ✅\n▪️ `11:54` 💰 Partial Exit\n▪️ `11:54` Final Close\n\n🔍 Open Analytics"
+    )
+    receipt.content_hash = "h-clock-hour" * 5 + "abcd"
+    revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=receipt)
+    interpretation = HistoricalContentUnderstandingService().interpret_revision(db_session, revision_id=revision.id)
+    candidates = HistoricalFinancialCandidateService().extract(db_session, interpretation_id=interpretation.id)
+    targets = sorted(float(item.normalized_value) for item in candidates if item.field_type == "TARGET")
+    assert targets == [89000.0, 90000.0]
+
+
+def test_g3_clock_hour_directly_after_tp_marker_variants(db_session):
+    _, receipt = make_reviewed_batch(db_session)
+    receipt.raw_text = "#BTCUSDT LONG Entry 88000 Stop 87000 TP1: 89000 TP2: 90000\n`15:05` Tp3 ✅"
+    receipt.content_hash = "i-clock-hour" * 5 + "abcd"
+    revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=receipt)
+    interpretation = HistoricalContentUnderstandingService().interpret_revision(db_session, revision_id=revision.id)
+    candidates = HistoricalFinancialCandidateService().extract(db_session, interpretation_id=interpretation.id)
+    assert sorted(float(i.normalized_value) for i in candidates if i.field_type == "TARGET") == [89000.0, 90000.0]
+
+
+def test_g3_clock_line_before_real_tp_does_not_shift_index(db_session):
+    _, receipt = make_reviewed_batch(db_session)
+    receipt.raw_text = "#BTCUSDT LONG Entry 88000 Stop 87000\n`11:54` Tp2 ✅\nTP3: 91000\nTp4: 11:54"
+    receipt.content_hash = "j-clock-index" * 4 + "abcdefgh"
+    revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=receipt)
+    interpretation = HistoricalContentUnderstandingService().interpret_revision(db_session, revision_id=revision.id)
+    candidates = HistoricalFinancialCandidateService().extract(db_session, interpretation_id=interpretation.id)
+    rows = [(i.raw_value_json if hasattr(i, "raw_value_json") else i.value_json, i.normalized_value) for i in candidates if i.field_type == "TARGET"]
+    assert [v for _, v in rows] == ["91000"]
+    assert rows[0][0].get("index") == 1

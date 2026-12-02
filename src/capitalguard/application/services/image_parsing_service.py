@@ -60,6 +60,28 @@ class ImageParsingService:
             log.error("HTTP error getting file from Telegram (%s)", type(e).__name__)
             return None
 
+    async def chart_levels_from_file_id(self, user_db_id: int, file_id: str) -> Dict[str, Any]:
+        """Lab/eval only (design v5 Part 3): the ai-service /ai/chart_levels endpoint, which runs the
+        chart-levels pass directly and is independent of CHART_READING_ENABLED. Read-only, same proxy rules."""
+        if not self.base_ai_url:
+            return {"status": "error", "error_code": "image_service_not_configured", "error": "Image parsing service is not configured."}
+        file_download_url = await self._get_telegram_file_url(file_id)
+        if not file_download_url:
+            return {"status": "error", "error_code": "telegram_file_unavailable", "error": "Failed to retrieve file from Telegram."}
+        try:
+            response = await self.http_client.post(
+                f"{self.base_ai_url}/chart_levels",
+                json={"user_id": user_db_id, "image_url": file_download_url},
+            )
+            if response.status_code >= 400:
+                sc = response.status_code
+                code = "provider_rate_limited" if sc == 429 else "provider_unavailable" if (sc >= 500 or sc == 408) else "ai_http_error"
+                return {"status": "error", "error_code": code, "error": "Chart levels read failed."}
+            return response.json()
+        except Exception as e:
+            log.error("Chart-levels proxy failed (%s)", type(e).__name__)
+            return {"status": "error", "error_code": "ai_unreachable", "error": "Image analysis service is unreachable."}
+
     async def parse_image_from_file_id(self, user_db_id: int, file_id: str) -> Dict[str, Any]:
         """Main method: Proxies request to AI service."""
         if not self.parse_image_url:
@@ -78,8 +100,21 @@ class ImageParsingService:
             
             if response.status_code >= 400:
                 log.error("AI Service returned HTTP %s", response.status_code)
-                # Provider detail is never returned, logged or stored.
-                return {"status": "error", "error_code": "ai_http_error", "error": "Image analysis failed."}
+                # Provider detail is never returned, logged or stored. 503 and 429 are the ai-service saying its providers are
+                # busy (it answers 503 when every route failed or was limited): keep that cause so the caller can retry once
+                # and word the reply honestly, instead of folding it into a generic HTTP error.
+                sc = response.status_code
+                code = "provider_rate_limited" if sc == 429 else "provider_unavailable" if (sc >= 500 or sc == 408) else "ai_http_error"  # 4xx stays permanent
+                out = {"status": "error", "error_code": code, "error": "Image analysis failed."}
+                try:
+                    nsr = int(response.headers.get("x-no-signal-routes") or 0)
+                except (TypeError, ValueError):
+                    nsr = 0
+                if nsr >= 2 and code in ("provider_rate_limited", "provider_unavailable"):
+                    # The ai-service read the image on >=2 independent routes and found no complete signal; the rest
+                    # were only busy. A plain count for the retry queue's shortened verdict; never provider text.
+                    out["no_signal_routes"] = nsr
+                return out
 
             return response.json()
 

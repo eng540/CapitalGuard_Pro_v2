@@ -1,0 +1,46 @@
+{
+  "name": "tv_eth_many_targets",
+  "kind": "chart",
+  "asset": "ETHUSDT",
+  "levels": [
+    {
+      "price": "3,380.00",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "3,300.00",
+      "role": "stop_loss",
+      "class": "LABELED"
+    },
+    {
+      "price": "3,480.00",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "3,550.00",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "3,620.00",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "3,700.00",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "3,322.40",
+    "3,415.20",
+    "3,508.00",
+    "3,600.80",
+    "3,693.60",
+    "3,366.10"
+  ],
+  "expect": "levels"
+}

@@ -1,0 +1,222 @@
+"""Pure measurement of a replayed trade: P/L %, R, timeline, per-target outcome, MFE/MAE, durations.
+
+Everything here is computed from engine events and candles. No model output enters, nothing is invented:
+a value that cannot be measured is returned as None and shown as unavailable.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any, Iterable, Sequence
+
+Q = Decimal("0.01")
+
+
+def _d(value: Any) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    try:
+        return Decimal(str(value).replace(",", ""))
+    except Exception:  # noqa: BLE001 - malformed numbers are "unavailable", never a crash
+        return None
+
+
+def _t(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _ev(event: Any, key: str) -> Any:
+    if isinstance(event, dict):
+        return event.get({"type": "type", "timestamp": "timestamp", "price": "price"}[key]) if key in event else event.get(
+            {"type": "event_type", "timestamp": "event_timestamp", "price": "price"}[key])
+    return getattr(event, {"type": "event_type", "timestamp": "event_timestamp", "price": "price"}[key], None)
+
+
+def _minutes(a: datetime | None, b: datetime | None) -> int | None:
+    if a is None or b is None:
+        return None
+    return int((b - a).total_seconds() // 60)
+
+
+def _str(value: Decimal | None) -> str | None:
+    return None if value is None else str(value.quantize(Q))
+
+
+def _price(value: Decimal | None) -> str | None:
+    """A price keeps every significant digit (PEPE 0.0000036 must not become 0.00). Prices with at most two
+    decimals keep the two-decimal form used before; percentages and R values stay on _str."""
+    if value is None:
+        return None
+    d = value.normalize()
+    if d.as_tuple().exponent >= -2:
+        return str(value.quantize(Q))
+    return format(d, "f")
+
+
+@dataclass(frozen=True)
+class Levels:
+    side: str
+    entry: Decimal
+    stop: Decimal
+    targets: tuple[Decimal, ...]
+    close_pcts: tuple[Decimal, ...] | None = None   # share of the position closed at each target, only when the source states it
+
+
+def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None = None, *,
+            window_start: datetime | None = None) -> dict:
+    long = levels.side.upper() == "LONG"
+    sign = Decimal(1) if long else Decimal(-1)
+    risk = abs(levels.entry - levels.stop)
+    evs = sorted(((str(_ev(e, "type") or "").upper(), _t(_ev(e, "timestamp")), _d(_ev(e, "price"))) for e in events),
+                 key=lambda x: x[1] or datetime.max.replace(tzinfo=timezone.utc))
+    entry_ev = next((e for e in evs if e[0] in {"ACTIVATED", "ENTRY", "ENTRY_HIT"}), None)
+    out: dict[str, Any] = {"side": levels.side.upper(), "entry_planned": _price(levels.entry), "stop": _price(levels.stop),
+                           "risk_pct": _str(risk / levels.entry * 100) if levels.entry else None}
+    if entry_ev is None:
+        out.update(status="NOT_ENTERED", targets=[], timeline=[], ambiguous=any(e[0] == "AMBIGUOUS" for e in evs))
+        return out
+    entry_time = entry_ev[1]
+    entry_price = entry_ev[2] or levels.entry
+    hits: dict[int, tuple[datetime | None, Decimal | None]] = {}
+    stop_ev = None
+    timeline = [{"event": "ENTRY", "time": entry_time.isoformat() if entry_time else None, "price": _price(entry_price),
+                 "minutes_from_start": _minutes(window_start, entry_time)}]
+    for kind, when, price in evs:
+        if kind.startswith("TP") and kind[2:].isdigit() and int(kind[2:]) not in hits:
+            hits[int(kind[2:])] = (when, price or levels.targets[int(kind[2:]) - 1])
+            timeline.append({"event": kind, "time": when.isoformat() if when else None, "price": _price(hits[int(kind[2:])][1]),
+                             "minutes_from_entry": _minutes(entry_time, when)})
+        elif kind in {"SL", "SL_HIT", "STOP_LOSS"} and stop_ev is None:
+            stop_ev = (when, price or levels.stop)
+            timeline.append({"event": "SL", "time": when.isoformat() if when else None, "price": _price(stop_ev[1]),
+                             "minutes_from_entry": _minutes(entry_time, when)})
+    ambiguous = any(e[0] == "AMBIGUOUS" for e in evs)
+    closed_by_targets = bool(levels.targets) and len(hits) >= len(levels.targets)
+    status = "CLOSED_STOP" if stop_ev else "CLOSED_TARGETS" if closed_by_targets else "OPEN"
+    close_time = stop_ev[0] if stop_ev else (max((h[0] for h in hits.values() if h[0]), default=None) if closed_by_targets else None)
+
+    # Realized legs: only when the source states how much closes at each target (otherwise the blend would be invented).
+    pnl_pct = r_mult = None
+    close_pcts = levels.close_pcts
+    if not close_pcts and len(levels.targets) == 1:
+        close_pcts = (Decimal(1),)          # one target: the whole position closes there, nothing is invented
+    elif not close_pcts and stop_ev and not hits:
+        close_pcts = tuple(Decimal(0) for _ in levels.targets)   # stopped before any target: the whole position took the stop
+    if close_pcts and len(close_pcts) == len(levels.targets) and risk:
+        weights, legs = Decimal(0), []
+        for n, (_when, price) in sorted(hits.items()):
+            w = close_pcts[n - 1]
+            legs.append((w, price)); weights += w
+        if stop_ev and weights < 1:
+            legs.append((Decimal(1) - weights, stop_ev[1])); weights = Decimal(1)
+        if status != "OPEN" or weights > 0:
+            pnl_pct = sum(w * sign * (p - entry_price) / entry_price * 100 for w, p in legs)
+            r_mult = sum(w * sign * (p - entry_price) / risk for w, p in legs)
+            if status == "OPEN":
+                out["pnl_note"] = "REALIZED_PART_ONLY"
+    first_tp_min = min((_minutes(entry_time, h[0]) for h in hits.values() if h[0]), default=None)
+    planned_rr = (abs(levels.targets[-1] - entry_price) / risk) if (levels.targets and risk) else None
+    out.update(status=status, entry_price=_price(entry_price), pnl_pct=_str(pnl_pct), r_multiple=_str(r_mult),
+               planned_rr=_str(planned_rr), time_to_first_target_min=first_tp_min,
+               ambiguity_count=sum(1 for e in evs if e[0] == "AMBIGUOUS"),
+               ambiguous=ambiguous, timeline=timeline, close_time=close_time.isoformat() if close_time else None,
+               duration_min=_minutes(entry_time, close_time),
+               time_to_entry_min=_minutes(window_start, entry_time),
+               targets=[{"n": i + 1, "level": _price(level), "planned_pct": _str(sign * (level - entry_price) / entry_price * 100),
+                         "planned_r": _str(sign * (level - entry_price) / risk) if risk else None,
+                         "hit": (i + 1) in hits, "time": hits[i + 1][0].isoformat() if (i + 1) in hits and hits[i + 1][0] else None,
+                         "minutes_from_entry": _minutes(entry_time, hits[i + 1][0]) if (i + 1) in hits else None}
+                        for i, level in enumerate(levels.targets)])
+
+    # MFE / MAE from the candles between entry and close (or the last candle when still open).
+    mfe = mae = None
+    mfe_t = mae_t = None
+    used = 0
+    for c in sorted(candles or [], key=lambda c: c.open_time):
+        if entry_time and c.open_time < entry_time.replace(second=0, microsecond=0):
+            continue
+        if close_time and c.open_time > close_time:
+            break
+        used += 1
+        fav = (c.high if long else c.low)
+        adv = (c.low if long else c.high)
+        f, a = sign * (fav - entry_price), sign * (entry_price - adv)
+        if mfe is None or f > mfe:
+            mfe, mfe_t = f, c.open_time
+        if mae is None or a > mae:
+            mae, mae_t = a, c.open_time
+    if used:
+        mfe, mae = max(mfe, Decimal(0)), max(mae, Decimal(0))
+        out.update(mfe_pct=_str(mfe / entry_price * 100), mae_pct=_str(mae / entry_price * 100),
+                   mfe_r=_str(mfe / risk) if risk else None, mae_r=_str(mae / risk) if risk else None,
+                   mfe_time=mfe_t.isoformat(), mae_time=mae_t.isoformat(), candles_used=used)
+    else:
+        out.update(mfe_pct=None, mae_pct=None, mfe_r=None, mae_r=None, candles_used=0)
+    return out
+
+
+def claim_from_stated(closed_result: dict | None, stop_loss: Any = None) -> dict | None:
+    """What the source itself said about the finished trade, from the stored closed-result label. None = nothing stated.
+
+    Readings made, all unambiguous: stated exit price equals the stop -> STOP; stated result negative (exit not the stop)
+    -> LOSS; stated result positive -> PROFIT. Anything else is not a comparable claim."""
+    if not closed_result:
+        return None
+    pct, exit_price, stop = _d(closed_result.get("stated_result_pct")), _d(closed_result.get("exit_price")), _d(stop_loss)
+    if exit_price is not None and stop is not None and exit_price == stop:
+        return {"final": "STOP", "stated_pct": _str(pct)}
+    if pct is not None and pct < 0:
+        return {"final": "LOSS", "stated_pct": _str(pct)}
+    if pct is not None and pct > 0:
+        return {"final": "PROFIT", "stated_pct": _str(pct)}
+    return {"final": None, "stated_pct": _str(pct)}
+
+
+def claim_verdict(claim: dict | None, measurement: dict | None, caveats: Sequence[str] = ()) -> tuple[str, str]:
+    """Source claim vs engine measurement. Returns (AGREE | DIFFER | UNVERIFIABLE, reason code). Never a judgement of the source.
+    Any data caveat (partial coverage, entry/activation risk, unverifiable order) makes the verdict UNVERIFIABLE:
+    missing candles would otherwise produce a false DIFFER."""
+    if claim and claim.get("final") is None and claim.get("stated_pct") is not None:
+        return "UNVERIFIABLE", "STATED_NOT_COMPARABLE"
+    if not claim or claim.get("final") not in {"STOP", "TARGETS", "OPEN", "PROFIT", "LOSS"}:
+        return "UNVERIFIABLE", "NO_STATED_RESULT"
+    if not measurement:
+        return "UNVERIFIABLE", "NO_MEASUREMENT"
+    if "PARTIAL_COVERAGE" in caveats:
+        return "UNVERIFIABLE", "PARTIAL_COVERAGE"
+    if caveats:
+        return "UNVERIFIABLE", "ENTRY_UNCERTAIN"
+    if measurement.get("ambiguous"):
+        return "UNVERIFIABLE", "AMBIGUOUS_ORDER"
+    status = measurement.get("status")
+    if status == "NOT_ENTERED":
+        return "DIFFER", "ENTRY_NOT_REACHED"
+    if claim["final"] == "PROFIT":
+        pnl = _d(measurement.get("pnl_pct"))
+        if pnl is None:
+            return "UNVERIFIABLE", "NO_MEASUREMENT"
+        if pnl > 0:
+            return "AGREE", "SAME_DIRECTION_PART" if status == "OPEN" else "SAME_DIRECTION"
+        return "DIFFER", "CLAIM_PROFIT_MEASURED_ZERO" if pnl == 0 else "CLAIM_PROFIT_MEASURED_LOSS"
+    if claim["final"] == "LOSS":
+        if status == "CLOSED_STOP":
+            return "AGREE", "SAME_DIRECTION_LOSS"
+        if status == "CLOSED_TARGETS":
+            return "DIFFER", "CLAIM_LOSS_MEASURED_TARGETS"
+        return "UNVERIFIABLE", "LOSS_VS_OPEN"
+    measured = {"CLOSED_STOP": "STOP", "CLOSED_TARGETS": "TARGETS", "OPEN": "OPEN"}.get(status)
+    if measured != claim["final"]:
+        return "DIFFER", f"CLAIM_{claim['final']}_MEASURED_{measured}"
+    hit = sum(1 for t in measurement.get("targets") or [] if t.get("hit"))
+    if claim.get("targets_hit") is not None and int(claim["targets_hit"]) != hit:
+        return "DIFFER", "TARGET_COUNT"
+    return "AGREE", "SAME_OUTCOME"

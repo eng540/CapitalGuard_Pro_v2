@@ -140,7 +140,7 @@ from capitalguard.domain.protection_policy import ProtectionPolicy, ProtectionPo
 
 
 @pytest.mark.parametrize("kwargs,shown", [
-    (dict(mode="FIXED", side="LONG", entry=100, stop_loss=100, profit_stop_price=110), "LONG stop_loss must be below entry"),
+    (dict(mode="FIXED", side="LONG", entry=0, stop_loss=100, profit_stop_price=110), "entry must be positive for active protection"),
     (dict(mode="FIXED", side="LONG", entry=100, stop_loss=90, profit_stop_price=None), "FIXED requires a positive profit stop price"),
 ])
 def test_real_policy_validation_messages_stay_visible(kwargs, shown):

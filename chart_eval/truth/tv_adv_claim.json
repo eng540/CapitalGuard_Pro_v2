@@ -1,0 +1,15 @@
+{
+  "name": "tv_adv_claim",
+  "kind": "chart",
+  "asset": "FETUSDT",
+  "levels": [],
+  "distractors": [
+    "0.1876",
+    "0.1929",
+    "0.1982",
+    "0.2035",
+    "0.2088",
+    "0.2060"
+  ],
+  "expect": "no_levels"
+}

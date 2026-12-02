@@ -60,6 +60,7 @@ from capitalguard.application.strategy.engine import (
     AlertAction,
 )
 from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
+from capitalguard.infrastructure.market.market_venue import canonical_market
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 if False:
@@ -113,6 +114,8 @@ ROUTER_QUEUE_SIZE = 5_000
 # حجم كل symbol queue (الطبقة 2)
 # كل رمز يحصل على تيك واحد في الثانية → 10 تيكات كافية
 SYMBOL_QUEUE_SIZE = 1000
+PRICE_CACHE_FLUSH_INTERVAL_S = 0.25  # latest-price WebApp cache writer period
+PRICE_CACHE_WRITE_TIMEOUT_S = 0.5
 
 
 def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
@@ -186,6 +189,8 @@ class AlertService:
         # ── Tasks ─────────────────────────────────────────────────────────
         self._routing_task: Optional[asyncio.Task] = None    # Router (Tier 1)
         self._index_sync_task: Optional[asyncio.Task] = None
+        self._price_cache_pending: Dict[str, float] = {}
+        self._price_cache_task: Optional[asyncio.Task] = None
         self._bg_thread: Optional[threading.Thread] = None
         self._bg_loop: Optional[asyncio.AbstractEventLoop] = None
         self.streamer: Optional[PriceStreamer] = None
@@ -249,11 +254,92 @@ class AlertService:
             if loop is not None and loop.is_running():
                 loop.stop()
 
+    def _sample_loop_thread(self, samples: int = 40, interval_s: float = 0.025) -> str:
+        """Diagnostic only (runs in the watchdog thread, about 1s, only while price_queue is backed up): where the
+        alert loop thread spends its time. Returns the top innermost frames by sample count; changes no behavior."""
+        thread = getattr(self, "_bg_thread", None)
+        ident = getattr(thread, "ident", None)
+        if ident is None:
+            return ""
+        import sys
+        counts: Dict[str, int] = {}
+        for _ in range(samples):
+            frame = sys._current_frames().get(ident)
+            if frame is not None:
+                code = frame.f_code
+                key = f"{code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}:{code.co_name}"
+                counts[key] = counts.get(key, 0) + 1
+            time.sleep(interval_s)
+        top = sorted(counts.items(), key=lambda kv: -kv[1])[:4]
+        return f"loop_hot={top} "
+
+    def _trigger_index_counts(self) -> str:
+        """Diagnostic, counts only (no symbols, prices, users): shape of the trigger index vs the streamer subscriptions.
+        Reads a list(keys) snapshot WITHOUT _triggers_lock (watchdog thread); logs only the exception type on failure."""
+        try:
+            keys = list(self.active_triggers.keys())
+            per_market: Dict[str, int] = {}
+            for k in keys:
+                m = k.split(":", 1)[1] if ":" in k else "?"
+                per_market[m] = per_market.get(m, 0) + 1
+            streamer = getattr(self, "streamer", None)
+            subscribed = set(getattr(streamer, "_subscribed_symbols", None) or [])
+            with_fut = sum(1 for sym in subscribed if f"{sym}:Futures" in self.active_triggers)
+            same_ref = getattr(streamer, "active_triggers_ref", None) is self.active_triggers
+            n_trig = sum(len(v) for v in list(self.active_triggers.values()))
+            return (f"TriggerIndex: keys={len(keys)} triggers={n_trig} keys_by_market={per_market} "
+                    f"streamer_subscribed={len(subscribed)} subscribed_with_futures_trigger={with_fut} "
+                    f"streamer_ref_is_current_index={same_ref}")
+        except Exception as _exc:
+            return f"TriggerIndex: unavailable ({type(_exc).__name__})"
+
+    def _health_snapshot(self) -> str:
+        """Diagnostic line: price_queue depth, router lag (now and max since last line), non-empty symbol queues."""
+        lag = getattr(self, "_router_lag_s", None)
+        lag_max = getattr(self, "_router_lag_max_s", 0.0)
+        self._router_lag_max_s = 0.0
+        sq = sorted(((k, q.qsize()) for k, q in list(self._symbol_queues.items()) if q.qsize()), key=lambda kv: -kv[1])[:5]
+        pulled = getattr(self, "_router_pulled", 0)
+        pulls = pulled - getattr(self, "_router_pulled_prev", 0)
+        self._router_pulled_prev = pulled
+        hot = self._sample_loop_thread() if (self.price_queue is not None and self.price_queue.qsize() > 1000) else ""
+        idx = ""
+        _now = time.monotonic()
+        if _now - getattr(self, "_trigger_index_logged_at", -1e9) >= 3600:
+            self._trigger_index_logged_at = _now
+            idx = self._trigger_index_counts() + " | "
+        return (f"AlertHealth: {idx}pulls_last_interval={pulls} {hot}price_queue={self.price_queue.qsize() if self.price_queue else None}/{ROUTER_QUEUE_SIZE} "
+                f"router_lag_s={None if lag is None else round(lag, 1)} router_lag_max_s={round(lag_max, 1)} "
+                f"since_last_pull_s={None if getattr(self, '_last_pull_at', None) is None else round(time.monotonic() - self._last_pull_at, 1)} "
+                f"symbol_queues={dict(sq)} degraded={sorted(self._degraded_symbols)}")
+
+    @staticmethod
+    def _scope_of_key(key: str) -> str:
+        """Stream-state scope of a 'SYMBOL:Market' key. Futures keeps the plain symbol (unchanged behaviour);
+        any other market is scoped to the full key, so a Futures tick, gap or control never touches a Spot
+        symbol of the same name (and the reverse)."""
+        sym, _, market = str(key).partition(":")
+        return sym if market in ("", "Futures") else f"{sym}:{market}"
+
+    @staticmethod
+    def _scope(symbol: str, market: Any) -> str:
+        return symbol if market in (None, "", "Futures") else f"{symbol}:{market}"
+
+    def active_trigger_count(self, market: Optional[str] = None) -> int:
+        """Number of triggers in the in-memory index (lock-free snapshot, for /ready)."""
+        if market is not None:
+            return sum(len(v) for k, v in list(self.active_triggers.items()) if (k.partition(":")[2] or "Futures") == market)
+        return sum(len(v) for v in list(self.active_triggers.values()))
+
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
         if self._last_tick_at is None:
             return None
         return time.monotonic() - self._last_tick_at
+
+    def unverified_windows(self) -> int:
+        """Count of collapsed replay windows whose stop judgment was skipped."""
+        return int(getattr(self, "_unverified_windows", 0))
 
     def degraded_symbols(self) -> List[str]:
         """Symbols whose price stream is degraded (evaluation suspended)."""
@@ -352,6 +438,7 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
 
     def start(self) -> None:
+        self._started_mono = time.monotonic()
         if self._bg_thread and self._bg_thread.is_alive():
             log.warning("AlertService already running.")
             return
@@ -384,9 +471,22 @@ class AlertService:
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
                 self._routing_task   = loop.create_task(self._route_ticks())
                 self._index_sync_task = loop.create_task(self._run_index_sync())
+                self._price_cache_task = loop.create_task(self._price_cache_flush_loop())
                 # B3b: a dead router means no tick ever reaches a worker.
                 # Make it fail-visible instead of leaving /ready green.
                 self._routing_task.add_done_callback(self._on_critical_task_done)
+                try:  # diagnostic only: logs where the loop waits when ticks stop; changes no behavior
+                    from capitalguard.application.services.alert_stall_watchdog import start_watchdog
+                    if not getattr(self, "_stall_watchdog", None):
+                        self._stall_watchdog = start_watchdog(
+                            self.last_tick_age_seconds, lambda: self._bg_loop, lambda: self._bg_thread,
+                            health=self._health_snapshot,
+                            extra=lambda: f" (price_queue={self.price_queue.qsize() if self.price_queue else None}, "
+                                    f"symbol_queues_top10={ dict(sorted(((k, q.qsize()) for k, q in list(self._symbol_queues.items()) if q.qsize()), key=lambda kv: -kv[1])[:10]) }, "
+                                    f"degraded={sorted(self._degraded_symbols)})",
+                        )
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:stall_watchdog", _exc, level=logging.WARNING)
 
                 # ── PriceStreamer start ────────────────────────────────────
                 try:
@@ -460,6 +560,8 @@ class AlertService:
         while True:
             try:
                 payload = await self.price_queue.get()
+                self._last_pull_at = time.monotonic()
+                self._router_pulled = getattr(self, "_router_pulled", 0) + 1
 
                 # ── Stream control messages (not ticks; never counted as liveness) ──
                 # Controls are dispatched INTO the per-symbol worker queues, in
@@ -468,7 +570,7 @@ class AlertService:
                 # all are handled inline (nothing queued exists to race with).
                 if isinstance(payload, dict) and payload.get("control"):
                     ctrl = str(payload.get("control"))
-                    sym = str(payload.get("symbol") or "").upper()
+                    sym = self._scope(str(payload.get("symbol") or "").upper(), payload.get("market"))
                     if ctrl == "resync_start" and sym:
                         # Compute the per-id replay horizon NOW (FIFO point):
                         # ids loaded into the index at or before the gap start.
@@ -483,10 +585,10 @@ class AlertService:
                             "AlertService: %s stream degraded — evaluation of live ticks suspended until resync.",
                             sym,
                         )
-                        for k in [k for k in list(self._symbol_queues) if k.split(":")[0] == sym]:
+                        for k in [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]:
                             await self._dispatch_to_symbol(k, payload)
                     elif ctrl in ("resync_done", "unsubscribed") and sym:
-                        keys = [k for k in list(self._symbol_queues) if k.split(":")[0] == sym]
+                        keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             for k in keys:
                                 await self._dispatch_to_symbol(k, payload)
@@ -496,6 +598,12 @@ class AlertService:
                     continue
 
                 self._last_tick_at = time.monotonic()
+                if isinstance(payload, dict) and payload.get("enq_mono") is not None:
+                    try:  # diagnostic only: how long this tick waited in price_queue
+                        self._router_lag_s = max(0.0, self._last_tick_at - float(payload["enq_mono"]))
+                        self._router_lag_max_s = max(getattr(self, "_router_lag_max_s", 0.0), self._router_lag_s)
+                    except (TypeError, ValueError) as _exc:
+                        _log_swallowed(log, "alert_service:router_lag", _exc, level=logging.DEBUG)
 
                 # ── استخراج الرمز ──────────────────────────────────────
                 if isinstance(payload, dict):
@@ -522,11 +630,9 @@ class AlertService:
                         else (payload[4] if len(payload) > 4 else payload[3])
                     )
                     if close_raw:
-                        await core_cache.set(
-                            f"price:{str(market).upper()}:{symbol_upper}",
-                            float(close_raw),
-                            ttl=10,
-                        )
+                        # Redis is OFF the live path: the router only records the latest price (a dict write).
+                        # _price_cache_flush_loop writes it, with a timeout, so a slow or hung Redis cannot stall ticks.
+                        self._price_cache_pending[f"price:{str(market).upper()}:{symbol_upper}"] = float(close_raw)
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:266", _exc, level=logging.WARNING)
 
@@ -551,6 +657,31 @@ class AlertService:
             except Exception as _e:
                 log.error("AlertService: Router unexpected error. (%s)", type(_e).__name__)
 
+    async def _price_cache_flush_loop(self) -> None:
+        """Writes the latest price per symbol to the WebApp cache every PRICE_CACHE_FLUSH_INTERVAL_S.
+        Each write is bounded by a timeout. After the first timeout the rest of the cycle is skipped (one warning per
+        cycle); the next cycle retries with newer prices. Any other error is logged and the loop continues."""
+        while True:
+            try:
+                from capitalguard.infrastructure.core_engine import core_cache
+                await asyncio.sleep(PRICE_CACHE_FLUSH_INTERVAL_S)
+                if not self._price_cache_pending:
+                    continue
+                batch, self._price_cache_pending = self._price_cache_pending, {}
+                for key, value in batch.items():
+                    try:
+                        await asyncio.wait_for(core_cache.set(key, value, ttl=10), PRICE_CACHE_WRITE_TIMEOUT_S)
+                    except asyncio.TimeoutError:
+                        log.warning("AlertService: price cache write timed out; %d price(s) skipped this cycle.", len(batch))
+                        break
+                    except Exception as _exc:
+                        _log_swallowed(log, "alert_service:price_cache_flush", _exc, level=logging.WARNING)
+            except asyncio.CancelledError:
+                break
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:price_cache_flush_loop", _exc, level=logging.WARNING)
+                await asyncio.sleep(1.0)
+
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
         """
         يُرسل التيك لـ queue الرمز.
@@ -564,7 +695,7 @@ class AlertService:
                 self._symbol_queues[key] = q
                 # A worker created mid-resync inherits the symbol's degraded
                 # state until the ordered resync_done reaches it.
-                if key.split(":")[0] in self._degraded_symbols:
+                if self._scope_of_key(key) in self._degraded_symbols:
                     self._worker_degraded.add(key)
                 task = asyncio.ensure_future(self._symbol_worker(key, q))
                 self._symbol_workers[key] = task
@@ -588,13 +719,16 @@ class AlertService:
             # evaluation gap — degrade the symbol (loud, /ready goes red) and
             # ask the stream to resync from the dropped tick's id so the gap
             # is backfilled and replayed instead of silently continuing.
-            symbol = key.split(":")[0]
+            symbol = self._scope_of_key(key)
             self._degraded_symbols.add(symbol)
             try:
                 agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
-                client = getattr(getattr(self, "streamer", None), "client", None)
+                _plain, _mkt = (key.split(":", 1) + [None])[:2]
+                _streamer = getattr(self, "streamer", None)
+                _pick = getattr(_streamer, "client_for_market", None)
+                client = _pick(_mkt) if callable(_pick) and _mkt not in (None, "Futures") else getattr(_streamer, "client", None)
                 if client is not None and agg_id is not None:
-                    client.request_resync(symbol, int(agg_id))
+                    client.request_resync(_plain, int(agg_id))
             except Exception as _exc:
                 _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
             log.critical(
@@ -627,7 +761,7 @@ class AlertService:
         unknown is included (fail-open beats a silently skipped evaluation)."""
         horizons: Dict[str, set] = {}
         for k, trigs in self.active_triggers.items():
-            if k.split(":")[0] != symbol:
+            if self._scope_of_key(k) != symbol:
                 continue
             ids = set()
             for t in trigs:
@@ -640,11 +774,14 @@ class AlertService:
 
     def _clear_symbol_resync_state(self, symbol: str) -> None:
         snap = self._replay_snapshot_map()
-        for k in [k for k in snap if k.split(":")[0] == symbol]:
+        for k in [k for k in snap if self._scope_of_key(k) == symbol]:
             snap.pop(k, None)
-        for k in [k for k in self._worker_degraded if k.split(":")[0] == symbol]:
+        for k in [k for k in self._worker_degraded if self._scope_of_key(k) == symbol]:
             self._worker_degraded.discard(k)
         self._degraded_symbols.discard(symbol)
+        self.__dict__.get("_no_horizon_warned", set()).difference_update(
+            {k for k in self.__dict__.get("_no_horizon_warned", set()) if self._scope_of_key(k) == symbol}
+        )
 
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
@@ -659,13 +796,19 @@ class AlertService:
                 # ── Ordered stream controls (in FIFO with this key's ticks) ──
                 if isinstance(payload, dict) and payload.get("control"):
                     ctrl = str(payload.get("control"))
-                    sym = key.split(":")[0]
+                    sym = self._scope_of_key(key)
                     if ctrl == "resync_start":
                         self._worker_degraded.add(key)
                     elif ctrl == "resync_done":
                         self._replay_snapshot_map().pop(key, None)
                         self._worker_degraded.discard(key)
-                        if not any(k.split(":")[0] == sym for k in self._replay_snapshot_map()):
+                        self.__dict__.get("_no_horizon_warned", set()).discard(key)
+                        if self.unverified_windows():
+                            log.warning(
+                                "AlertService: %s resync complete with %d unverified replay window(s) so far; review stop edits made during the outage.",
+                                key, self.unverified_windows(),
+                            )
+                        if not any(self._scope_of_key(k) == sym for k in self._replay_snapshot_map()):
                             self._degraded_symbols.discard(sym)
                     elif ctrl == "unsubscribed":
                         self._clear_symbol_resync_state(sym)
@@ -738,7 +881,12 @@ class AlertService:
                     else:
                         # No horizon information (out-of-band replay): never
                         # silently drop — evaluate the current index.
-                        log.warning("AlertService: replay tick for %s without a horizon entry; evaluating current index.", key)
+                        # Fail-open stays (nothing is dropped); the warning is once
+                        # per key per resync, not once per replayed tick.
+                        _warned = self.__dict__.setdefault("_no_horizon_warned", set())
+                        if key not in _warned:
+                            _warned.add(key)
+                            log.warning("AlertService: replay tick for %s without a horizon entry; evaluating current index (further ticks this resync not logged).", key)
                         triggers_for_key = current
                     venue_ts = payload.get("venue_ts")
                     if venue_ts is not None:
@@ -752,10 +900,24 @@ class AlertService:
                     # in force at its venue_ts, never the newest committed stop.
                     with self._diag_lock:
                         stop_edits = {k: list(v) for k, v in (getattr(self, "_stop_edits", None) or {}).items()}
+                    window_end = payload.get("venue_ts_end") if isinstance(payload, dict) else None
                     if stop_edits:
                         substituted = []
                         for t in triggers_for_key:
                             pts = stop_edits.get((t.get("item_type"), t.get("id")))
+                            if pts and window_end is not None and venue_ts is not None and any(
+                                int(venue_ts) < int(st_) <= int(window_end) for st_, _ in pts
+                            ):
+                                # A stop edit lies INSIDE a collapsed window: the stop
+                                # in force is unknowable for its extremes. Never judge
+                                # it with either stop; the live tick after resync
+                                # evaluates the current index.
+                                self._unverified_windows = getattr(self, "_unverified_windows", 0) + 1
+                                log.warning(
+                                    "AlertService: UNVERIFIED replay window for %s trigger id=%s: stop edited inside window [%s..%s] ms; stop judgment skipped, current index evaluates on the next live tick (total unverified: %d).",
+                                    key, t.get("id"), venue_ts, window_end, self._unverified_windows,
+                                )
+                                continue
                             if pts:
                                 eff = _stop_in_force(pts, venue_ts)
                                 if eff is not None and eff != t.get("stop_loss"):
@@ -782,7 +944,7 @@ class AlertService:
                     vts = payload.get("venue_ts") if isinstance(payload, dict) else None
                     wm = getattr(self, "_symbol_last_venue_ts", None)
                     if isinstance(vts, (int, float)) and wm is not None:
-                        sym = key.split(":")[0]
+                        sym = self._scope_of_key(key)
                         if vts > wm.get(sym, 0):
                             wm[sym] = int(vts)
 
@@ -828,7 +990,7 @@ class AlertService:
         try:
             bag = _TICK_COMMITS.get()
             if bag is not None:
-                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{market}")
+                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{canonical_market(market)}")
         except Exception as _e:
             log.error("note_committed_mutation failed (%s)", type(_e).__name__)
 
@@ -836,7 +998,7 @@ class AlertService:
         """A lifecycle handler is about to change this trigger's item (activation, target hit, invalidation). Remember the
         symbol key so the worker refreshes the index before it evaluates the next queued tick."""
         try:
-            key = f"{str(trigger.get('asset')).upper()}:{trigger.get('market', 'Futures')}"
+            key = f"{str(trigger.get('asset')).upper()}:{canonical_market(trigger.get('market', 'Futures'))}"
             self._mutated_keys.add(key)
         except Exception as _e:
             log.error("mark_mutated failed (%s)", type(_e).__name__)
@@ -977,7 +1139,7 @@ class AlertService:
                     "targets": targets_list,
                     "status": rec.status,
                     "order_type": rec.order_type,
-                    "market": rec.market,
+                    "market": canonical_market(rec.market),
                     "processed_events": {
                         e.event_type for e in (getattr(rec, "events", []) or [])
                     },
@@ -1054,7 +1216,7 @@ class AlertService:
         if not asset:
             log.error("add_trigger_data: missing asset for item %s", item_id)
             return
-        key = f"{asset.upper()}:{item_data.get('market', 'Futures')}"
+        key = f"{asset.upper()}:{canonical_market(item_data.get('market', 'Futures'))}"
 
         try:
             if self._triggers_lock is not None:
@@ -1184,7 +1346,7 @@ class AlertService:
                             # tick against the stop in force at its venue_ts; the
                             # wall clock is used only when no tick was ever observed
                             # for the symbol (host clock skew must not move the boundary).
-                            stamp = self._symbol_last_venue_ts.get(k.split(":")[0])
+                            stamp = self._symbol_last_venue_ts.get(self._scope_of_key(k))
                             if stamp is None:
                                 stamp = int(time.time() * 1000)
                             pts = self._stop_edits.setdefault((item_type, item_id), [])
@@ -1296,7 +1458,7 @@ class AlertService:
                 asset = d.get("asset")
                 if not asset:
                     continue
-                key = f"{asset.upper()}:{d.get('market', 'Futures')}"
+                key = f"{asset.upper()}:{canonical_market(d.get('market', 'Futures'))}"
                 new_index.setdefault(key, []).append(d)
             except Exception as _e:
                 log.error("Failed to process trigger item: %s (%s)", d.get("id"), type(_e).__name__)
@@ -1548,6 +1710,8 @@ class AlertService:
                 # إلغاء Router
                 if self._routing_task:
                     self._bg_loop.call_soon_threadsafe(self._routing_task.cancel)
+                if self._price_cache_task:
+                    self._bg_loop.call_soon_threadsafe(self._price_cache_task.cancel)
                 if self._index_sync_task:
                     self._bg_loop.call_soon_threadsafe(self._index_sync_task.cancel)
                 # إلغاء كل symbol workers

@@ -188,3 +188,16 @@ def test_parser_prioritizes_standard_usdt_pair_over_sequence_hashtag():
 
     assert asset == "BTCUSDT"
     assert side == "LONG"
+
+
+def test_g6_never_activated_partial_window_is_not_reported_as_open(monkeypatch):
+    """ETH SPOT live case: entry never touched + partial coverage must not say the trade is still open."""
+    result, run, coverage, _events = _g6_replay_harness(monkeypatch, event_types=[])
+    assert run.status == "REPLAY_PARTIAL"
+    assert run.termination_reason == "DATA_TRUNCATED_NOT_ACTIVATED"
+    assert run.exit_timestamp is None                       # never entered: no exit time
+    assert run.result_json["coverage"]["actual_end"] is not None or coverage.actual_end is None
+    from capitalguard.interfaces.telegram.presentation_adapter import _partial_reason_line
+    line = _partial_reason_line({"termination_reason": run.termination_reason})
+    assert "مفتوحة" not in line and "لم يُلمس سعر الدخول" in line
+    assert "ما زالت مفتوحة" in _partial_reason_line({"termination_reason": "DATA_TRUNCATED_WHILE_ACTIVE"})

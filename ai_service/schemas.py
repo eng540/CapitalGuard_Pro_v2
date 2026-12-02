@@ -17,6 +17,7 @@ class ParseRequest(BaseModel):
     """
     text: str = Field(..., min_length=10, description="النص الخام للتوصية المعاد توجيهها")
     user_id: int = Field(..., description="المعرف الداخلي (DB ID) للمستخدم الذي قام بإعادة التوجيه")
+    ai_only: bool = Field(False, description="True: skip the regex parser and use the AI model only (for measuring AI understanding)")
 
 class ImageParseRequest(BaseModel):
     """
@@ -46,11 +47,28 @@ class ParsedDataResponse(BaseModel):
     side: str
     entry: str
     stop_loss: str
+    entry_high: Optional[str] = None
     targets: List[TargetResponse]
     leverage: Optional[str] = None
-    market: Optional[str] = "Futures"
+    market: Optional[str] = None
     order_type: Optional[str] = "LIMIT"
     notes: Optional[str] = None
+    hold_target: Optional[dict] = None
+    stop_close: Optional[str] = None
+
+class ChartLevelItem(BaseModel):
+    """مستوى سعري مقروء من صورة شارت (تصميم v5 الجزء 3). مصدره صورة دائمًا ولا يبني صفقة."""
+    price: str
+    role: str  # entry | stop_loss | target | unknown
+    level_class: str  # LABELED | PRICE_TAGGED
+
+class ChartLevelsData(BaseModel):
+    kind: str = "chart_levels"
+    asset: Optional[str] = None
+    levels: List[ChartLevelItem] = []
+    source: str = "image"
+    dual_read: bool = True
+    independent_routes: bool = False  # True only when the two reads used different routes
 
 class ParseResponse(BaseModel):
     """
@@ -62,6 +80,8 @@ class ParseResponse(BaseModel):
     parser_path_used: Optional[str] = None # 'regex', 'llm', 'vision', 'failed'
     error: Optional[str] = None
     error_code: Optional[str] = None
+    model_info: Optional[Dict[str, Any]] = None  # {provider, model, route} when flat; nested {first, second, independent} for chart dual-reads
+    chart_levels: Optional[ChartLevelsData] = None  # image-only levels read; present only when data is None
 
 # ❌ REMOVED: CorrectionResponse
 # ❌ REMOVED: TemplateSuggestResponse

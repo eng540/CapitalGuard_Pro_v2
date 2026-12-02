@@ -1,0 +1,191 @@
+"""AI-first record -> the one reading the historical materialization path consumes (pure, no I/O).
+
+Why: in AI_FIRST mode the gate that decides whether a staged forward becomes a replayable signal read the old rules
+(regex) projection, so any message the rules parser could not fully read stayed "staged" for ever, even when the AI
+reading was complete and every price was found in the message text. This module decides, from the stored record only,
+whether the AI reading may be consumed, and why not when it may not.
+
+A record qualifies only when ALL of these hold (each failure is a named reason shown on the card):
+- it is an AI_FIRST record built from this exact message text (sha256 match),
+- the routing outcome is AI_PARSED with no failure class, no conflict with the local parser and no gate removals,
+- the only unresolved reason is a model-supplied close allocation (shown as an assumption, never used as a value),
+- asset and side are found in the message text, and entry, stop and every target price are found in the text
+  under their own role marker (extraction contract status EXTRACTED),
+- the price geometry fits the side (LONG: stop < entry < targets ascending; SHORT: the mirror).
+Allocations are never taken from the model: the reading carries target prices only, so the replay applies its own
+default policy and the card says so.
+"""
+from __future__ import annotations
+
+import re
+from decimal import Decimal, InvalidOperation
+from typing import Any, Optional
+
+AI_FIRST = "AI_FIRST"
+# SHADOW records (the AI reading stored beside the local parser) carry the same fields and extraction contract.
+CONSUMABLE_MODES = frozenset({"AI_FIRST", "SHADOW"})
+ADAPTED_FROM = "AI_FIRST_VERIFIED"
+ALLOCATION_ONLY = frozenset({"allocation_model_inferred", "allocation_unknown_provenance"})
+
+REASON_AR = {
+    "NOT_AI_FIRST": "لا توجد قراءة ذكاء اصطناعي محفوظة لهذه الرسالة",
+    "SOURCE_CHANGED": "نص الرسالة تغيّر عن النص الذي قُرئ",
+    "OUTCOME": "القراءة لم تكتمل (قارئ الذكاء الاصطناعي لم يعطِ قراءة نهائية)",
+    "FAILURE": "تعذّر إكمال القراءة",
+    "AI_LOCAL_CONFLICT": "قراءة الذكاء الاصطناعي تعارض المحلل المحلي",
+    "GATE_REMOVED": "قيمة لا تظهر في نص الرسالة وأُزيلت",
+    "UNRESOLVED": "سبب غير محسوم في القراءة",
+    "MISSING": "حقل ناقص",
+    "CONFLICTING": "حقل متعارض",
+    "NOT_IN_TEXT": "القيمة لا تظهر في نص الرسالة بدور واضح",
+    "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
+    "NO_CONTRACT": "لا يوجد فحص مطابقة للنص",
+}
+
+_FIELD_AR = {
+    "asset": "الأصل", "side": "الاتجاه", "entry": "الدخول", "stop_loss": "وقف الخسارة", "targets": "الأهداف",
+}
+
+
+def _dec(value: Any) -> Optional[Decimal]:
+    try:
+        return Decimal(str(value).replace(",", "").strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _geometry_ok(side: str, entry: Decimal, stop: Decimal, targets: list) -> bool:
+    if not targets:
+        return False
+    if side == "LONG":
+        return stop < entry < targets[0] and all(a < b for a, b in zip(targets, targets[1:]))
+    if side == "SHORT":
+        return targets[0] < entry < stop and all(a > b for a, b in zip(targets, targets[1:]))
+    return False
+
+
+def blockers(record: Any, raw_text: Optional[str] = None) -> list:
+    """List of (code, field) that stop the record from being consumed. Empty means it qualifies."""
+    from capitalguard.application.services.extraction_contract import EXTRACTED, unverified_price_fields
+    from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
+
+    if not isinstance(record, dict) or record.get("mode") not in CONSUMABLE_MODES:
+        return [("NOT_AI_FIRST", "record")]
+    out: list = []
+    if raw_text is not None and record.get("raw_text_sha256") != raw_text_sha256(raw_text):
+        out.append(("SOURCE_CHANGED", "text"))
+    if record.get("outcome") != "AI_PARSED":
+        out.append(("OUTCOME", str(record.get("outcome") or "-")))
+    if record.get("failure_class"):
+        out.append(("FAILURE", str(record.get("failure_class"))))
+    for name in record.get("conflicts") or []:
+        out.append(("AI_LOCAL_CONFLICT", str(name)))
+    gate = record.get("gate") or {}
+    for name in gate.get("unverified") or []:
+        out.append(("GATE_REMOVED", str(name)))
+    for reason in record.get("unresolved_reasons") or []:
+        if reason not in ALLOCATION_ONLY and not (reason == "AI_LOCAL_CONFLICT" and record.get("conflicts")):
+            out.append(("UNRESOLVED", str(reason)))
+    contract = record.get("contract")
+    if not isinstance(contract, dict):
+        out.append(("NO_CONTRACT", "contract"))
+        return out
+    for name in contract.get("missing") or []:
+        out.append(("MISSING", str(name)))
+    for name in contract.get("conflicting") or []:
+        out.append(("CONFLICTING", str(name)))
+    fields = contract.get("fields") or {}
+    for name in ("asset", "side"):
+        f = fields.get(name) or {}
+        if f.get("value") is not None and f.get("status") != EXTRACTED:
+            out.append(("NOT_IN_TEXT", name))
+    for name in unverified_price_fields(contract):
+        out.append(("NOT_IN_TEXT", str(name)))
+    reading = record.get("final_reading") or {}
+    for name in ("asset", "side", "entry", "stop_loss"):
+        if reading.get(name) in (None, ""):
+            out.append(("MISSING", name))
+    if not [t for t in (reading.get("targets") or []) if isinstance(t, dict) and t.get("price") not in (None, "")]:
+        out.append(("MISSING", "targets"))
+    if not out:
+        entry, stop = _dec(reading.get("entry")), _dec(reading.get("stop_loss"))
+        targets = [_dec(t.get("price")) for t in reading.get("targets") or [] if isinstance(t, dict)]
+        side = str(reading.get("side") or "").upper()
+        if entry is None or stop is None or any(t is None for t in targets) or not _geometry_ok(side, entry, stop, targets):
+            out.append(("GEOMETRY", "reading"))
+    seen, unique = set(), []
+    for item in out:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
+
+
+def stated_market(raw_text: Optional[str]) -> Optional[str]:
+    """SPOT or FUTURES only when the message names exactly one of them; otherwise None (the policy default applies)."""
+    text = raw_text or ""
+    spot = re.search(r"(?<![A-Za-z])spot(?![A-Za-z])|سبوت|فوري", text, re.IGNORECASE)
+    fut = re.search(r"(?<![A-Za-z])(?:futures?|perp(?:etual)?s?)(?![A-Za-z])|فيوتشر|عقود\s*آجلة", text, re.IGNORECASE)
+    if spot and not fut:
+        return "SPOT"
+    if fut and not spot:
+        return "FUTURES"
+    return None
+
+
+def _plain(value: Any) -> Optional[str]:
+    d = _dec(value)
+    return None if d is None else format(d.normalize() if d == d.to_integral() else d, "f")
+
+
+def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None) -> Optional[dict]:
+    """The single-truth-shaped record for a qualifying AI_FIRST record, else None."""
+    from capitalguard.application.services.historical_single_truth import RECORD_MODE
+
+    if blockers(record, raw_text):
+        return None
+    if any(str(p).startswith("SOURCE_") for p in record.get("allocation_provenance") or []):
+        # The message itself states close percentages: the existing text path reads them as stated. Consuming the
+        # record here would drop them (this adapter carries prices only), so it steps aside.
+        return None
+    reading = record["final_reading"]
+    prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
+    return {
+        "mode": RECORD_MODE,
+        "adapted_from": ADAPTED_FROM,
+        "needs_review": False,
+        "reasons": [],
+        "entry_note": None,
+        "assumptions": ["TARGET_ALLOCATION_DEFAULT"] if record.get("unresolved_reasons") else [],
+        "reading": {
+            "asset": str(reading["asset"]).upper(),
+            "side": str(reading["side"]).upper(),
+            "entry": _plain(reading["entry"]),
+            "stop_loss": _plain(reading["stop_loss"]),
+            "targets": prices,
+            "target_levels": [{"price": p, "price_to": None, "pct": None} for p in prices],
+            "market": stated_market(raw_text),
+            "entry_high": None,
+            "leverage": leverage,
+        },
+    }
+
+
+def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
+    """Arabic lines naming each blocker with its field, for the card of a record that cannot be replayed yet."""
+    lines, seen = [], set()
+    for code, field in blockers(record, raw_text):
+        base = REASON_AR.get(code, code)
+        label = _FIELD_AR.get(field.split("[")[0], field)
+        line = f"{base} ({label})" if field not in ("record", "text", "contract", "reading") else base
+        if line not in seen:
+            seen.add(line)
+            lines.append(line)
+    return lines
+
+
+def assumption_lines(record: Any) -> list:
+    """Display-only assumptions of a consumed record."""
+    if isinstance(record, dict) and ("TARGET_ALLOCATION_DEFAULT" in (record.get("assumptions") or []) or (record.get("mode") in CONSUMABLE_MODES and record.get("unresolved_reasons"))):
+        return ["نسب الإغلاق عند كل هدف غير مذكورة في الرسالة؛ تُطبَّق النسب الافتراضية للنظام ولم تُؤخذ من النموذج"]
+    return []

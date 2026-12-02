@@ -53,7 +53,7 @@ from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.lifecycle_service import LifecycleService, CARD_UPDATE_FAILED_KEY
 # ✅ CENTRAL PARSERS INTEGRATION
-from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list
+from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list, normalize_edit_targets_text
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -92,6 +92,7 @@ _LIST_HEADER_TITLES = {
 _SAFE_VALIDATION_MESSAGES = frozenset({
     'Cannot move to BE: live price unavailable, try again.',
     'Cannot move to BE: price is already beyond the breakeven level.',
+    'Cannot move to BE: this entry cannot be matched at the supported price precision. No change was made.',
     'BREAK_EVEN requires a positive profit threshold',
     'FIXED requires a positive profit stop price',
     'LONG stop_loss must be below entry',
@@ -363,8 +364,8 @@ class PortfolioController:
         prompt = {
             ManagementAction.EDIT_SL.value: "🔢 Enter new <b>Stop Loss</b>:",
             ManagementAction.SET_FIXED.value: "🎯 Enter <b>Profit Stop</b> price:",
-            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Step</b>:",
-            ManagementAction.EDIT_TP.value: "🎯 Enter Targets (e.g. <code>91k 50%</code> or <code>@</code>):",
+            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Distance</b>: up to 10 is a percent (0.5 = 0.5%) of the best price reached, above 10 is a price distance.",
+            ManagementAction.EDIT_TP.value: "🎯 Enter Targets as price and share to close, e.g. <code>91k@50 93k@50</code> (50 = 50% of the position). Shares must total at most 100.",
             ManagementAction.EDIT_NOTES.value: "📝 Enter <b>Notes</b>:",
             ManagementAction.CLOSE_MANUAL.value: "💸 Enter <b>Exit Price</b>:",
             ManagementAction.EDIT_ENTRY.value: "🚪 Enter <b>Entry Price</b>:",
@@ -401,8 +402,7 @@ class PortfolioController:
                 elif action == ManagementAction.CLOSE_MANUAL.value: await lifecycle.close_recommendation_async(rec_id, uid, exit_price=val, db_session=db_session, reason="MANUAL_PRICE")
                 elif action == ManagementAction.EDIT_ENTRY.value: await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=val, new_notes=None, db_session=db_session)
             elif action == ManagementAction.EDIT_TP.value:
-                clean_text = text_val.replace(',', ' ').replace('@', ' @ ')
-                tokens = clean_text.split()
+                tokens = normalize_edit_targets_text(text_val)
                 targets = parse_targets_list(tokens)
                 if not targets: raise ValueError("Invalid targets")
                 await lifecycle.update_targets_for_user_async(rec_id, uid, targets, db_session)

@@ -156,7 +156,7 @@ async def smart_safe_edit(
             if "can't parse entities" in str(e).lower() or "unsupported start tag" in str(e).lower():
                 log.warning(f"HTML/Markdown parse failed for msg {chat_id}:{message_id}. Retrying with parse_mode=None ({type(e).__name__}).")
                 try:
-                    clean_text = re.sub(r'<[^>]+>', '', text or "")
+                    clean_text = html.unescape(re.sub(r'<[^>]+>', '', text or ""))
                     await bot.edit_message_text(
                         chat_id=chat_id, message_id=message_id, text=clean_text, reply_markup=reply_markup,
                         parse_mode=None, disable_web_page_preview=True,

@@ -24,6 +24,7 @@ from capitalguard.application.services.historical_ai_routing import (
     AiProviderError,
     route_text_ai_first,
 )
+from capitalguard.application.services.extraction_contract import METHOD_AI, METHOD_LOCAL, build_contract, unverified_price_fields
 from capitalguard.application.services.historical_ai_routing_record import build_routing_record
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,101 @@ LIVE_PROVIDER_LIMIT_CLASSES = frozenset({
 
 def live_hit_provider_limit(decision: Any) -> bool:
     return getattr(decision, "failure_class", None) in LIVE_PROVIDER_LIMIT_CLASSES
+
+
+AI_FIRST = "AI_FIRST"
+
+
+def ai_first_live() -> bool:
+    """Same single setting as SHADOW. Only the exact value AI_FIRST makes the AI-first reading the live decision.
+    Anything else, including unset, is OFF. Default is the existing behavior."""
+    return (os.getenv(MODE_ENV) or "").strip() == AI_FIRST
+
+
+def make_ai_first_call(ai_call: Callable[[str], Awaitable[dict]], retry_delays: tuple[float, ...] = RETRY_DELAYS):
+    """Live AI-first call: free-model retry with backoff, and the answering model captured for the record.
+    Returns (call, model_info) where model_info is filled when a reply names its route."""
+    model_info: dict[str, str] = {}
+    inner = with_retry(ai_call, retry_delays)
+
+    async def call(text: str) -> dict:
+        reply = await inner(text)
+        info = reply.get("model_info") if isinstance(reply, dict) else None
+        if isinstance(info, dict):
+            model_info.clear()
+            model_info.update({str(k): str(v) for k, v in info.items()})
+        return reply
+
+    return call, model_info
+
+
+def _local_authority() -> bool:
+    from capitalguard.application.services.historical_ai_routing import local_authority_on
+    return local_authority_on()
+
+
+def gate_ai_decision(decision: Any, raw_text: str, local: Any):
+    """Verify an AI_PARSED decision against the source BEFORE staging. Any price field (entry, stop, a target price)
+    that cannot be bound to its role in the source text is removed and the result is staged as PARTIAL for review:
+    it is never a complete signal, so it is not auto-replayed or presented as clean. Returns (decision, contract).
+    Never raises: on any error the decision is downgraded to PARTIAL with nothing price-related kept."""
+    try:
+        contract = build_contract(
+            raw_text, decision.data,
+            method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
+            conflicts=decision.conflicts,
+            allocation_provenance=None,
+            local_data=(getattr(local, "data", None) or {}) if _local_authority() else {},
+        )
+        if decision.outcome != "AI_PARSED":
+            return decision, contract
+        bad = unverified_price_fields(contract)
+        if not bad:
+            return decision, contract
+        data = dict(decision.data or {})
+        for name in ("entry", "stop_loss"):
+            if name in bad:
+                data[name] = None
+        keep = [t for i, t in enumerate(data.get("targets") or [], 1) if f"targets[{i}]" not in bad]
+        data["targets"] = keep
+        data.pop("financial_consistency", None)
+        gated = type(decision)("AI_UNVERIFIED", True, "PARTIAL", "ai_service", data, "AI_UNVERIFIED_FIELDS",
+                               ai_candidate=decision.data, conflicts=tuple(bad))
+        return gated, contract
+    except Exception as exc:
+        log.warning("AI-first gate error: error_type=%s", type(exc).__name__)
+        data = {k: v for k, v in (getattr(decision, "data", None) or {}).items() if k in ("asset", "side")}
+        gated = type(decision)("AI_UNVERIFIED", True, "PARTIAL", "ai_service", data, "AI_GATE_ERROR")
+        return gated, None
+
+
+def live_record(decision: Any, raw_text: str, local: Any, model_info: Optional[dict], contract: Optional[dict] = None) -> Optional[dict[str, Any]]:
+    """Record (with extraction contract) of a LIVE AI-first decision (the decision after gating). Never raises."""
+    try:
+        record = build_routing_record(
+            decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {}, model_info=model_info or None
+        )
+        record["mode"] = AI_FIRST
+        record["needs_review"] = record.get("resolution") != "RESOLVED"
+        record["fallback_used"] = decision.outcome in ("LOCAL_PARSED", "LOCAL_KEPT") and decision.failure_class is not None
+        record["gate"] = {"applied": decision.outcome == "AI_UNVERIFIED", "unverified": list(decision.conflicts) if decision.outcome == "AI_UNVERIFIED" else []}
+        if contract is None:
+            contract = build_contract(
+                raw_text, decision.data,
+                method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
+                conflicts=decision.conflicts,
+                allocation_provenance=record.get("allocation_provenance"),
+                model_info=record.get("model_info"),
+                sha256=record.get("raw_text_sha256"),
+                local_data=getattr(local, "data", None) or {},
+            )
+        else:
+            contract = dict(contract, model_info=record.get("model_info"), source_sha256=record.get("raw_text_sha256"))
+        record["contract"] = contract
+        return record
+    except Exception as exc:
+        log.warning("Live AI-first record skipped: error_type=%s", type(exc).__name__)
+        return None
 
 
 def shadow_enabled() -> bool:
@@ -100,13 +196,38 @@ async def run_shadow(
     cancellation)."""
     if ai_call is None:
         return None
+    model_info: dict[str, str] = {}
+
+    async def capturing(text: str) -> dict:
+        reply = await ai_call(text)
+        info = reply.get("model_info") if isinstance(reply, dict) else None
+        if isinstance(info, dict):
+            model_info.clear()
+            model_info.update({str(k): str(v) for k, v in info.items()})
+        return reply
+
     try:
         async with _semaphore():
             decision = await route_text_ai_first(
-                local, raw_text, with_retry(ai_call, retry_delays), deadline_seconds=deadline_seconds
+                local, raw_text, with_retry(capturing, retry_delays), deadline_seconds=deadline_seconds
             )
-        record = build_routing_record(decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {})
+        record = build_routing_record(
+            decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {}, model_info=model_info or None
+        )
         record["mode"] = SHADOW
+        try:
+            record["contract"] = build_contract(
+                raw_text,
+                decision.data,
+                method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
+                conflicts=decision.conflicts,
+                allocation_provenance=record.get("allocation_provenance"),
+                model_info=record.get("model_info"),
+                sha256=record.get("raw_text_sha256"),
+                local_data=getattr(local, "data", None) or {},
+            )
+        except Exception as exc:  # the contract is additive; never lose the base record
+            log.warning("Extraction contract skipped: error_type=%s", type(exc).__name__)
         return record
     except asyncio.CancelledError:
         raise

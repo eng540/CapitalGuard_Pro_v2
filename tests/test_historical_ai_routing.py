@@ -192,7 +192,7 @@ def _img(reply=None, exc=None):
     ("junk", r.PROVIDER_FAILURE),
 ])
 def test_image_reply_classification(reply, outcome):
-    d = asyncio.run(r.route_image(_img(reply)))
+    d = asyncio.run(r.route_image(_img(reply), retry_delay=0))
     assert d.outcome == outcome and d.stage == (outcome == r.AI_PARSED)
 
 
@@ -231,3 +231,77 @@ def test_unlabeled_price_text_is_rejected_unless_the_ai_rescues_it_deliberate_pr
 def test_llm_unexpected_error_code_is_a_provider_failure():
     d = go(NOISE, Spy({"status": "error", "error_code": "llm_unexpected"}))
     assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
+
+
+def _counting(replies):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        return replies[min(len(calls), len(replies)) - 1]
+
+    return call, calls
+
+
+_OK = {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 0.5, "targets": [2]}}
+
+
+def test_image_busy_provider_is_retried_once_then_succeeds():
+    call, calls = _counting([{"status": "error", "error_code": "provider_unavailable"}, _OK])
+    d = asyncio.run(r.route_image(call, retry_delay=0))
+    assert d.outcome == r.AI_PARSED and len(calls) == 2
+
+
+def test_image_busy_twice_is_a_provider_failure_after_exactly_two_calls():
+    call, calls = _counting([{"status": "error", "error_code": "provider_rate_limited"}])
+    d = asyncio.run(r.route_image(call, retry_delay=0))
+    assert (d.outcome, d.failure_class, len(calls)) == (r.PROVIDER_FAILURE, "AI_PROVIDER_RATE_LIMITED", 2)
+
+
+@pytest.mark.parametrize("reply", [{"status": "error", "error_code": "ai_unreachable"}, {"status": "error", "error": "no signal"}, _OK])
+def test_image_other_outcomes_are_not_retried(reply):
+    call, calls = _counting([reply])
+    asyncio.run(r.route_image(call, retry_delay=0))
+    assert len(calls) == 1
+
+
+def test_reject_reply_names_the_real_cause():
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+
+    class M:
+        message_id = 11
+
+        def __init__(self):
+            self.t = None
+
+        async def reply_text(self, t, **k):
+            self.t = t
+
+    def run(*a, **k):
+        m = M()
+        asyncio.run(h._reject_unstaged(m, *a, **k))
+        return m.t
+
+    busy = run(r.PROVIDER_FAILURE, "AI_PROVIDER_UNAVAILABLE")
+    assert "مشغولة" in busy and "غير متاحة" not in busy and "لم يُحفظ شيء" in busy
+    assert "غير متاحة" in run(r.PROVIDER_FAILURE, "AI_AI_UNREACHABLE")
+    assert "لا تحتوي توصية" in run(r.NON_SIGNAL, "AI_NO_SIGNAL")
+    assert "نص الرسالة لا يحتوي توصية" in run(r.PROVIDER_FAILURE, "AI_PROVIDER_UNAVAILABLE", text_not_signal=True)
+    assert "نص الرسالة لا يحتوي توصية" not in run(r.PROVIDER_FAILURE, "AI_PROVIDER_UNAVAILABLE")
+
+
+def test_image_retry_deadline_accounts_for_time_already_spent():
+    calls = []
+
+    async def slow_busy():
+        calls.append(1)
+        await asyncio.sleep(0.3)
+        return {"status": "error", "error_code": "provider_unavailable"}
+
+    # overall deadline 5.5 s, first call spends 0.3 s, retry_delay 0.1: remaining 5.1 > 5 -> retries
+    d = asyncio.run(r.route_image(slow_busy, deadline_seconds=5.5, retry_delay=0.1))
+    assert len(calls) == 2 and d.failure_class == "AI_PROVIDER_UNAVAILABLE"
+    # deadline 5.3 s: after 0.3 s spent and 0.1 s delay only 4.9 s remain -> no retry
+    calls.clear()
+    asyncio.run(r.route_image(slow_busy, deadline_seconds=5.3, retry_delay=0.1))
+    assert len(calls) == 1

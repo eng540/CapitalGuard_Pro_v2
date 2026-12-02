@@ -34,9 +34,15 @@ class HistoricalFinancialCandidateService:
             if lower is not None and upper is not None:
                 candidates.append(("ENTRY_ZONE", {"lower": str(min(lower, upper)), "upper": str(max(lower, upper))}, zone.group(0), Decimal("0.8000")))
         target_marker = r"(?:(?:TP|TARGET)(?:[ \t]*\d+)?(?=[ \t]*[:=\-])|(?:TP|TARGET)\d+(?=[ \t]+[0-9٠-٩])|(?:TP|TARGET)[ \t]+\d+(?=[ \t]+[0-9٠-٩])|(?:TP|TARGET)(?=[ \t]+[0-9٠-٩]))"
-        for index, match in enumerate(re.finditer(rf"{target_marker}\s*[:=\-]?\s*([0-9٠-٩][0-9٠-٩,.]*[KkMmBb]?)", normalized, re.I), start=1):
+        target_index = 0
+        for match in re.finditer(rf"{target_marker}\s*[:=\-]?\s*([0-9٠-٩][0-9٠-٩,.]*[KkMmBb]?)", normalized, re.I):
+            # A number followed by ":" and two digits is the hour of a clock time ("Tp2 11:54" once emoji are stripped), never a price.
+            if re.match(r"\s*[:：]\s*[0-9٠-٩]{2}", normalized[match.end(1):]):
+                continue
             value = self.parser._parse_one_number(match.group(1))
-            if value is not None: candidates.append(("TARGET", {"index": index, "value": str(value)}, match.group(0), Decimal("0.8500")))
+            if value is not None:
+                target_index += 1
+                candidates.append(("TARGET", {"index": target_index, "value": str(value)}, match.group(0), Decimal("0.8500")))
         timeframe = re.search(r"\b(1m|5m|15m|30m|1h|4h|1d|1w)\b", normalized, re.I)
         if timeframe:
             candidates.append(("TIMEFRAME", timeframe.group(1).upper(), timeframe.group(0), Decimal("0.8000")))

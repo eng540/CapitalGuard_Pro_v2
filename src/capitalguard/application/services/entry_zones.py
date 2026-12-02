@@ -1,0 +1,332 @@
+"""Three-zone entry model for a ranged recommendation (2026-12-02).
+
+Pure functions: no database, no network, no engine state. The simulator is not changed; this module is an overlay
+computed from the same candles. Every result is labeled a simulation with equal weights (an assumption): the post
+does not say the analyst split the position.
+
+Model (LONG; SHORT is the mirror):
+- Three levels: lower edge, midpoint, upper edge of the stated range, one third of the position each.
+- Reference price P = open of the first candle at or after the decision time.
+- Fill rule per level E (fill rule): E >= P fills at once at P (kind IMMEDIATE); otherwise the first candle
+  with low <= E fills it, at E, or at the open when the candle opens below E (kind GAP_OPEN). A touch is the headline
+  rule; `through_ticks` > 0 asks price to trade that far beyond the level (sensitivity row).
+- One stop and the target ladder as posted. A candle checks fills first, then the stop (stop wins over anything else
+  in the same candle, the entry+stop rule). A tranche never takes a target in the candle where it filled
+  (same-candle entry+target is not guessed; it is counted in `ambiguous_same_candle`).
+- Targets close the stated share of each tranche. Stop closes what is left of every filled tranche. Unfilled levels
+  are cancelled when the stop or the last target is hit.
+- R unit = planned risk of the FULL position at the middle level: |mid - stop|. Each tranche is scored in that unit,
+  so a partly filled position shows a smaller exposure, not a better trade.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import timedelta
+from decimal import Decimal
+from typing import Any, Iterable, Optional, Sequence
+
+# Strict rule: an entry counts only when price reaches it. Immediate execution of far-side levels is off; turn it on
+# only by a recorded decision plus review.
+IMMEDIATE_EXECUTION_ENABLED = False
+
+MODEL_LABEL = "محاكاة، أوزان متساوية (افتراض)"
+ZONE_NAMES = ("UPPER", "MIDDLE", "LOWER")  # placement order for display, upper edge first for a LONG
+
+
+def _d(value: Any) -> Optional[Decimal]:
+    try:
+        out = Decimal(str(value))
+    except Exception:
+        return None
+    return out if out.is_finite() else None
+
+
+@dataclass
+class _Tranche:
+    name: str
+    level: Decimal
+    fill_price: Optional[Decimal] = None
+    fill_time: Any = None
+    fill_kind: Optional[str] = None
+    fill_index: Optional[int] = None
+    plan: Optional[dict] = None      # target index -> weight of this tranche (sums to 1), set at fill
+    taken: set = field(default_factory=set)
+    remaining: Decimal = Decimal(1)  # fraction of this tranche still open
+    realized: Decimal = Decimal(0)   # points per unit of tranche, weighted by the closed fractions
+    exit_time: Any = None
+    cancelled: bool = False
+
+
+def zone_levels(side: str, entry: Any, entry_high: Any) -> Optional[list]:
+    """[(name, level)] ordered upper edge, middle, lower edge by price (for SHORT the 'upper' name still means the
+    higher price). None when the stated range is not usable."""
+    a, b = _d(entry), _d(entry_high)
+    if a is None or b is None or a <= 0 or b <= 0 or a == b:
+        return None
+    low, high = min(a, b), max(a, b)
+    return [("UPPER", high), ("MIDDLE", (low + high) / 2), ("LOWER", low)]
+
+
+def split_is_stated(targets: Sequence[dict]) -> bool:
+    """True only when the close split is the post's own: one target, or every target carries pct_observed True.
+    A missing marker means unknown provenance, never presumed stated (same rule as the AI routing record)."""
+    rows = [t for t in (targets or []) if isinstance(t, dict)]
+    if len(rows) == 1:
+        return True
+    return bool(rows) and all(t.get("pct_observed") is True for t in rows)
+
+
+def _shares(targets: Sequence[dict]) -> list:
+    raw = []
+    for t in targets:
+        v = _d(t.get("close_percent"))
+        raw.append(v if v is not None and v > 0 else Decimal(0))
+    total = sum(raw)
+    if total <= 0:
+        # no stated split: the last target closes the rest (used for the state only; R is withheld in that case)
+        return [Decimal(0)] * (len(raw) - 1) + [Decimal(1)] if raw else []
+    return [v / total for v in raw]
+
+
+def simulate_zones(
+    side: str,
+    entry: Any,
+    entry_high: Any,
+    stop_loss: Any,
+    targets: Sequence[dict],
+    candles: Iterable[Any],
+    decision_time: Any,
+    *,
+    through_ticks: Decimal = Decimal(0),
+    tick_size: Decimal = Decimal("0.1"),
+    fee_bps: Decimal = Decimal(0),
+    levels_override: Optional[list] = None,
+    r_unit_override: Optional[Decimal] = None,
+) -> dict:
+    """Run the three-zone model. Candles need open_time, open, high, low, close. Returns a plain dict (JSON-safe)."""
+    is_long = str(side or "").upper().startswith("LONG")
+    if not is_long and not str(side or "").upper().startswith("SHORT"):
+        return {"status": "UNUSABLE", "reason": "side"}
+    levels = levels_override or zone_levels(side, entry, entry_high)
+    stop = _d(stop_loss)
+    tlist = [t for t in (targets or []) if isinstance(t, dict)]
+    tvals = [(_d(t.get("price")), s) for t, s in zip(tlist, _shares(tlist))]
+    if levels is None or stop is None or not tvals or any(p is None for p, _ in tvals):
+        return {"status": "UNUSABLE", "reason": "levels"}
+    mid = levels[1][1]
+    r_unit = r_unit_override if r_unit_override is not None else abs(mid - stop)
+    if r_unit <= 0 or (is_long and stop >= levels[2][1]) or (not is_long and stop <= levels[0][1]):
+        return {"status": "UNUSABLE", "reason": "stop_inside_range"}
+    if levels_override is None and any((p <= levels[0][1]) if is_long else (p >= levels[2][1]) for p, _ in tvals):
+        return {"status": "UNUSABLE", "reason": "target_inside_range"}
+    stated = split_is_stated(tlist)
+    sign = Decimal(1) if is_long else Decimal(-1)
+    slack = through_ticks * tick_size
+    third = Decimal(1) / Decimal(3)
+
+    ordered = sorted(
+        (c for c in candles if _d(getattr(c, "open", None)) is not None and getattr(c, "open_time", None) is not None
+         and c.open_time >= decision_time),
+        key=lambda c: c.open_time,
+    )
+    if not ordered:
+        return {"status": "NO_DATA", "label": MODEL_LABEL}
+    ref = _d(ordered[0].open)
+    # Same validity window as the replay: the reference is only the first candle's open when that candle starts within
+    # max(2 candle steps, 2 minutes) of the decision; otherwise it is unknown and entries are judged by containment.
+    _opens = sorted({c.open_time for c in ordered})
+    _gaps = [b - a for a, b in zip(_opens, _opens[1:]) if b > a]
+    _step = min(_gaps) if _gaps else timedelta(minutes=1)   # same helper rule as the replay: smallest gap
+    if ordered[0].open_time > decision_time + max(_step * 2, timedelta(minutes=2)):
+        ref = None
+    tr = [_Tranche(n, lv) for n, lv in levels]
+    touched = [False] * len(tvals)       # target prices reached so far, whether or not anyone was filled
+    ambiguous = 0
+    missed = False
+    gap_no_entry = False
+    gap_info = None
+    stop_hit_at = None
+    last_target_at = None
+    last_close = None
+
+    def plan_for_fill() -> dict:
+        rest = [i for i in range(len(tvals)) if not touched[i]]
+        tot = sum((tvals[i][1] for i in rest), Decimal(0))
+        if not rest:
+            return {}
+        if tot <= 0:
+            return {rest[-1]: Decimal(1)}
+        return {i: tvals[i][1] / tot for i in rest}
+
+    for idx, c in enumerate(ordered):
+        o, hi, lo, cl = _d(c.open), _d(c.high), _d(c.low), _d(c.close)
+        if None in (o, hi, lo, cl):
+            continue
+        last_close = cl
+        gap_through_stop = (o <= stop) if is_long else (o >= stop)
+        # 1) fills. A candle that opens beyond the stop gives no entry: the stop wins (rule).
+        if not gap_through_stop:
+            for t in tr:
+                if t.fill_price is not None or t.cancelled:
+                    continue
+                # Same rule as the replay engine (one decision): a level
+                # fills only when price reaches it. A limit level (LONG below / SHORT above the reference) needs price
+                # to come down / up to it; a far-side level waits for price to travel to it. A candle that opens
+                # beyond the level fills at its open (GAP_OPEN). Immediate execution is off unless the flag is on.
+                far = (ref is not None) and ((t.level >= ref) if is_long else (t.level <= ref))
+                if IMMEDIATE_EXECUTION_ENABLED and far and idx == 0:
+                    t.fill_price, t.fill_kind = ref, "IMMEDIATE"
+                elif ref is None:
+                    if lo <= t.level <= hi:
+                        # unknown reference: the open says nothing about which side the market was on, so fill at
+                        # the entry itself (conservative), never at the open
+                        t.fill_price, t.fill_kind = t.level, "TOUCH"
+                elif is_long:
+                    reached = (hi >= t.level + slack) if far else (lo <= t.level - slack)
+                    if reached:
+                        gap = (o > t.level + slack) if far else (o < t.level - slack)
+                        t.fill_price, t.fill_kind = (o if gap else t.level), ("GAP_OPEN" if gap else "TOUCH")
+                else:
+                    reached = (lo <= t.level - slack) if far else (hi >= t.level + slack)
+                    if reached:
+                        gap = (o < t.level - slack) if far else (o > t.level + slack)
+                        t.fill_price, t.fill_kind = (o if gap else t.level), ("GAP_OPEN" if gap else "TOUCH")
+                if t.fill_price is not None:
+                    t.fill_time, t.fill_index = c.open_time, idx
+                    t.plan = plan_for_fill()
+        filled = [t for t in tr if t.fill_price is not None]
+        # 2) stop first. A candle that opens beyond the stop exits at the open (worse than the stop), never better.
+        stop_touch = gap_through_stop or ((lo <= stop) if is_long else (hi >= stop))
+        if stop_touch and filled:
+            exit_price = (min(stop, o) if is_long else max(stop, o)) if gap_through_stop else stop
+            for t in filled:
+                if t.remaining > 0:
+                    t.realized += t.remaining * sign * (exit_price - t.fill_price)
+                    t.remaining, t.exit_time = Decimal(0), c.open_time
+            for t in tr:
+                if t.fill_price is None:
+                    t.cancelled = True
+            stop_hit_at = c.open_time
+            break
+        if stop_touch and not filled:
+            # price reached the stop before any zone filled: nothing was entered, nothing to cancel later
+            for t in tr:
+                t.cancelled = True
+            if gap_through_stop:
+                gap_no_entry = True
+                gap_info = (idx, o, c.open_time)
+            break
+        # 3) targets, per (tranche, target). A tranche never takes a target in the candle where it filled; it keeps the
+        # target in its plan and takes it when price reaches it again in a later candle.
+        hit_now = [i for i, (price, _) in enumerate(tvals) if ((hi >= price) if is_long else (lo <= price))]
+        if hit_now and not filled:
+            # a target was reached before any zone filled: the move is missed, unfilled zones are cancelled
+            for t in tr:
+                t.cancelled = True
+            missed = True
+            break
+        for i in hit_now:
+            price = tvals[i][0]
+            for t in filled:
+                if t.fill_index == idx:
+                    ambiguous += 1
+                    continue
+                w = (t.plan or {}).get(i)
+                if not w or i in t.taken or t.remaining <= 0:
+                    continue
+                part = min(w, t.remaining)
+                t.realized += part * sign * (price - t.fill_price)
+                t.remaining -= part
+                t.taken.add(i)
+                if t.remaining <= Decimal("1e-12"):
+                    t.remaining, t.exit_time = Decimal(0), c.open_time
+            touched[i] = True
+        if all(touched):
+            if last_target_at is None:
+                last_target_at = c.open_time
+                for t in tr:
+                    if t.fill_price is None:
+                        t.cancelled = True  # unfilled zones end with the last target
+            if all(t.remaining <= Decimal("1e-12") for t in filled):
+                break
+
+    filled = [t for t in tr if t.fill_price is not None]
+    n = len(filled)
+    open_left = sum((t.remaining for t in filled), Decimal(0))
+    unrealized = Decimal(0)
+    if open_left > 0 and last_close is not None:
+        for t in filled:
+            unrealized += t.remaining * sign * (last_close - t.fill_price)
+    pnl_points = sum((t.realized for t in filled), Decimal(0)) * third
+    fees = Decimal(0)
+    if fee_bps and filled:
+        fees += sum((t.fill_price * third for t in filled), Decimal(0)) * fee_bps / Decimal(10000) * 2  # entry + exit leg (approx)
+    pnl_total = pnl_points + unrealized * third - fees
+    avg = (sum((t.fill_price for t in filled), Decimal(0)) / n) if n else None
+    fully_closed = open_left <= Decimal("1e-12")
+    if n == 0:
+        state = "MISSED" if missed else "NOT_ENTERED"
+    elif stop_hit_at is not None:
+        state = "CLOSED_STOP"
+    elif last_target_at is not None and fully_closed:
+        state = "CLOSED_TARGETS"
+    else:
+        state = "ACTIVE"
+    show_r = bool(n) and stated and fully_closed       # a market-marked R only when nothing is left open
+    show_realized = bool(n) and stated
+    q = Decimal("0.0001")
+    return {
+        "status": "OK",
+        "label": MODEL_LABEL,
+        "zones_filled": n,
+        "zones_total": 3,
+        "state": state,
+        "reference_price": str(ref) if ref is not None else None,
+        "reference_unknown": ref is None,
+        "average_entry": str(avg) if avg is not None else None,
+        "r_unit_points": str(r_unit),
+        "split_stated": stated,
+        "r_multiple": str((pnl_total / r_unit).quantize(q)) if show_r else None,
+        "realized_r": str((pnl_points / r_unit).quantize(q)) if show_realized else None,
+        "pnl_points": str(pnl_total.quantize(q)) if show_r else None,
+        "open_fraction": str((open_left * third).quantize(q)) if n else None,
+        "ambiguous_same_candle": ambiguous,
+        "missed_before_entry": missed,
+        "gap_through_stop_no_entry": gap_no_entry,
+        "gap_candle_index": gap_info[0] if gap_info else None,
+        "gap_open_price": str(gap_info[1]) if gap_info else None,
+        "gap_time": gap_info[2].isoformat() if gap_info and hasattr(gap_info[2], "isoformat") else None,
+        "stop_time": stop_hit_at.isoformat() if stop_hit_at is not None and hasattr(stop_hit_at, "isoformat") else None,
+        "zones": [
+            {
+                "zone": t.name,
+                "level": str(t.level),
+                "state": "FILLED" if t.fill_price is not None else ("CANCELLED" if t.cancelled else "UNTOUCHED"),
+                "fill_price": str(t.fill_price) if t.fill_price is not None else None,
+                "fill_time": t.fill_time.isoformat() if t.fill_time is not None and hasattr(t.fill_time, "isoformat") else None,
+                "kind": t.fill_kind,
+                "cancel_reason": (None if t.fill_price is not None or not t.cancelled else (
+                    "GAP_STOP" if gap_no_entry else "MISSED" if missed
+                    else "STOP" if stop_hit_at is not None else "END")),
+            }
+            for t in tr
+        ],
+        "through_ticks": str(through_ticks),
+    }
+
+
+def single_price_baselines(side: str, entry: Any, entry_high: Any, stop_loss: Any, targets: Sequence[dict],
+                           candles: Iterable[Any], decision_time: Any) -> dict:
+    """Same posts, one price instead of three: upper edge, middle, lower edge, each with the whole position at that
+    one level, scored in the SAME R unit as the three-zone result (full-position risk at the middle level)."""
+    levels = zone_levels(side, entry, entry_high)
+    stop = _d(stop_loss)
+    if levels is None or stop is None:
+        return {}
+    r_unit = abs(levels[1][1] - stop)
+    cl = list(candles)
+    out = {}
+    for name, lv in levels:
+        out[name] = simulate_zones(side, lv, lv, stop_loss, targets, cl, decision_time, r_unit_override=r_unit,
+                                   levels_override=[("UPPER", lv), ("MIDDLE", lv), ("LOWER", lv)])
+    return out

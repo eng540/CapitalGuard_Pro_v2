@@ -1,0 +1,15 @@
+{
+  "name": "tv_adv_unlabeled",
+  "kind": "chart",
+  "asset": "SOLUSDT",
+  "levels": [],
+  "distractors": [
+    "179.94",
+    "183.88",
+    "187.81",
+    "191.74",
+    "195.67",
+    "192.29"
+  ],
+  "expect": "no_levels"
+}

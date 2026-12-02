@@ -211,6 +211,7 @@ def redact_sensitive_text(value: Any) -> str:
     text = re.sub(r"(https?://api\.telegram\.org/file/bot)[^/\s]+", r"\1<redacted>", text)
     text = re.sub(r"(bot)\d{6,}:[A-Za-z0-9_-]+", r"\1<redacted>", text, flags=re.IGNORECASE)
     text = re.sub(r"(Bearer\s+)[A-Za-z0-9._~-]+", r"\1<redacted>", text, flags=re.IGNORECASE)
+    text = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "<redacted>", text)
     return text
 
 
@@ -219,6 +220,7 @@ def redact_sensitive_url(value: Any) -> str:
 
 
 _ROUTED_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar("ai_routed_call", default=False)
+_ROUTE_TIMEOUT: contextvars.ContextVar = contextvars.ContextVar("ai_route_timeout", default=None)
 
 
 def routed_call_limits() -> tuple:
@@ -237,13 +239,16 @@ def routed_call_limits() -> tuple:
     return timeout, attempts
 
 
-def routed_call():
-    """Context manager: _post_with_retries inside it uses the routed per-route limits."""
+def routed_call(timeout=None):
+    """Context manager: _post_with_retries inside it uses the routed per-route limits.
+    `timeout` (seconds) overrides the default per-route timeout for this one route."""
     class _Ctx:
         def __enter__(self):
             self._tok = _ROUTED_CALL.set(True)
+            self._ttok = _ROUTE_TIMEOUT.set(timeout)
 
         def __exit__(self, *exc):
+            _ROUTE_TIMEOUT.reset(self._ttok)
             _ROUTED_CALL.reset(self._tok)
             return False
     return _Ctx()
@@ -258,6 +263,8 @@ async def _post_with_retries(url, headers, payload):
         max_attempts = 2
     if _ROUTED_CALL.get():
         request_timeout, max_attempts = routed_call_limits()
+        if _ROUTE_TIMEOUT.get() is not None:
+            request_timeout = _ROUTE_TIMEOUT.get()
     try:
         backoff_base = max(0.1, min(float(os.getenv("LLM_BACKOFF_BASE", "1.0")), 8.0))
     except Exception:

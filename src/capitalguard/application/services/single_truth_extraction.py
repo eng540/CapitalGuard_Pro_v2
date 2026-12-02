@@ -1,0 +1,458 @@
+"""Single source of truth for signal reading (owner directive 2026-11-30): the AI reading is the only record.
+
+Operators around the model (no local-parser value ever enters the result, no financial decision is taken here):
+  * `parse_reading`     - shape only; raises ValueError for anything that is not the schema;
+  * `verify`            - format, evidence-in-text, evidence-bound-to-role, arithmetic, geometry. It never corrects a value;
+  * `read_single_truth` - the re-ask loop: a failed check goes back to the model as a neutral machine-built note, max N times.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Any, Awaitable, Callable, Optional
+
+READ, NEEDS_REVIEW, PENDING, NOT_SIGNAL = "READ", "NEEDS_REVIEW", "PENDING", "NOT_SIGNAL"
+SIDE_STATED, SIDE_INFERRED, SIDE_NONE = "STATED", "INFERRED_FROM_PRICES", "NONE"
+KINDS = {"SIGNAL", "UPDATE", "RESULT", "NOT_SIGNAL"}
+MAX_EVIDENCE = 80
+# Above this no Binance USDⓈ-M perpetual can state a leverage (as of 2025-08-19 BTCUSDT/ETHUSDT tier-1 max is 150x,
+# https://www.binance.com/en/futures/trading-parameters/perpetual/leverage-margin). Review flag only, never a clamp:
+# the leverage is confirmed against the message, never treated as wrong.
+MAX_STATED_LEVERAGE = 150
+
+_DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
+_DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
+_DIGITS.update({ord("٫"): ".", ord("٬"): ",", ord("٪"): "%", ord("×"): "x", 0xA0: " ", 0x200B: "", 0x200E: "", 0x200F: ""})
+_NUM = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x?(?![\w])")
+_LABEL = re.compile(r"(?<!\w)(?:entry|entries|tp|target|targets|sl|e|t|دخول|هدف)\s*#?\s*\d{1,2}(?!\d|[.,]\d)\s*[)\]:.\-–—=➜→>]*", re.I)
+_PCT = re.compile(r"\(?\s*\d+(?:\.\d+)?\s*%\s*\)?")
+_PCT_FIG = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+# The position-share figure in an evidence phrase: the one after the package sign, or the one the word "each" refers to.
+_SHARE_PCT = re.compile(r"\U0001F4E6\s*(\d+(?:[.,]\d+)?)\s*%|(\d+(?:[.,]\d+)?)\s*%\s*each")
+# Gain multiples: suffix "2x"/"2×" (× is folded to x by _norm) and prefix "x2" spellings.
+_MULT_SFX = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]+)?)([km]?)x(?!\w)")
+_MULT_PFX = re.compile(r"(?<![\w.,])x([0-9][0-9,]*(?:\.[0-9]+)?)(?![\w.,])")
+_ENTRY_WORD = re.compile(r"\bentr(?:y|ies|ance)\b|\benter\b|(?<!\w)دخول(?!\w)")
+_ENTRY_LINE = re.compile(r"^\W{0,3}(?:entr(?:y|ies|ance|ing)?\b|enter\b|دخول(?!\w))[^0-9=]*$")
+_ENTRY_HEADER = re.compile(r"^\W{0,3}(?:entr(?:y|ies|ance|ing)?\b|enter\b|دخول(?!\w))\s*[:：\-–—]?\s*$")
+_UNPRICED_MARK = re.compile(r"\bright here\b|\bcmp\b|\bat market\b")
+
+
+def _share_pct(ev: str) -> Optional[Decimal]:
+    m = _SHARE_PCT.search(ev)
+    if not m:
+        return None
+    return _to_decimal(next(g for g in m.groups() if g is not None))
+_LONG = ("long", "buy", "لونج", "شراء")
+_SHORT = ("short", "sell", "شورت", "بيع")
+_MARKET = re.compile(r"\bspot\b|\bfutures?\b|\bperp\w*\b|سبوت|فيوتشر", re.I)
+_PLAN_WORDS = re.compile(r"\b(entry|stop ?loss|invalidation|tp ?\d?|targets?|leverage|lev)\b", re.I)
+
+
+class AiProviderError(Exception):
+    """The provider could not answer (transport, deadline, quota). Maps to PENDING, never to a guess.
+    transient=True means a retry may succeed (transport, timeout, 429, 5xx); permanent answers
+    (reader disabled, 400/401/403/404, misconfiguration) are not retried."""
+
+    def __init__(self, message: str = "", transient: bool = True):
+        super().__init__(message)
+        self.transient = transient
+
+
+@dataclass(frozen=True)
+class Failure:
+    code: str
+    field: str
+    detail: str
+    blocking: bool = True
+
+    def question(self) -> str:
+        return f"[{self.code}] {self.field}: {self.detail}"
+
+
+@dataclass
+class Reading:
+    kind: str
+    asset: Optional[str] = None
+    asset_evidence: str = ""
+    side: Optional[str] = None
+    side_source: str = SIDE_NONE
+    side_evidence: str = ""
+    entries: list = field(default_factory=list)      # [{"price","price_to","pct","evidence"}]
+    stop_loss: Optional[Decimal] = None
+    stop_evidence: str = ""
+    targets: list = field(default_factory=list)
+    market: Optional[str] = None
+    market_evidence: str = ""
+    leverage: Optional[int] = None
+    leverage_evidence: str = ""
+    entry_kind: Optional[str] = None
+    raw: dict = field(default_factory=dict)
+
+    @property
+    def activatable_side(self) -> bool:
+        """An inferred side is shown as inferred and is not activatable until the owner decides otherwise."""
+        return self.side is not None and self.side_source == SIDE_STATED
+
+
+@dataclass
+class Outcome:
+    status: str
+    reading: Optional[Reading]
+    failures: list
+    attempts: int
+    error: Optional[str] = None  # the provider error class behind a PENDING (e.g. "reader_disabled")
+
+
+# ---------------------------------------------------------------- numbers
+def _norm(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "").translate(_DIGITS)).strip().lower()
+
+
+def _to_decimal(token: str) -> Optional[Decimal]:
+    """'0,5000' is 0.5; '1,234' and '64,500.5' are thousands; '5,5' is 5.5. Never raises."""
+    try:
+        if "," in token and "." not in token:
+            head, _, tail = token.partition(",")
+            if re.fullmatch(r"[1-9]\d{0,2}(,\d{3})+", token):
+                token = token.replace(",", "")
+            elif token.count(",") == 1 and head:
+                token = head + "." + tail
+            else:
+                return None
+        elif "," in token:
+            if not re.fullmatch(r"[1-9]\d{0,2}(,\d{3})+\.\d+", token):
+                return None
+            token = token.replace(",", "")
+        d = Decimal(token)
+        return d if d.is_finite() else None
+    except (InvalidOperation, ValueError, ArithmeticError):
+        return None
+
+
+def _candidates(evidence: str) -> list:
+    """Numbers of an evidence phrase after labels ('Entry 1 -', 'TP1)') and percentages are removed."""
+    s = _PCT.sub(" ", _LABEL.sub(" ", _norm(evidence)))
+    out = []
+    for m in _NUM.finditer(s):
+        d = _to_decimal(m.group(1))
+        if d is None:
+            continue
+        out.append(d * {"k": 1000, "m": 1000000}.get(m.group(2), 1))
+    return out
+
+
+def _dec(value: Any) -> Optional[Decimal]:
+    if value is None or value == "" or isinstance(value, bool):
+        if isinstance(value, bool):
+            raise ValueError("price must be a number")
+        return None
+    try:
+        d = Decimal(str(value).translate(_DIGITS).replace(",", ""))
+    except (InvalidOperation, ValueError, ArithmeticError):
+        raise ValueError("not a number")
+    if not d.is_finite() or d <= 0:
+        raise ValueError("price must be a positive finite number")
+    return d
+
+
+# ---------------------------------------------------------------- shape
+def _obj(reply: dict, key: str) -> dict:
+    v = reply.get(key)
+    if v is None:
+        return {}
+    if not isinstance(v, dict):
+        raise ValueError(f"{key} must be an object")
+    return v
+
+
+def _levels(rows: Any, name: str) -> list:
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise ValueError(f"{name} must be a list")
+    out = []
+    for i, r in enumerate(rows, 1):
+        if not isinstance(r, dict):
+            raise ValueError(f"{name}[{i}] must be an object")
+        pct = r.get("pct")
+        if pct in (None, ""):
+            p = None
+        else:
+            try:
+                p = Decimal(str(pct))
+            except (InvalidOperation, ValueError, ArithmeticError):
+                raise ValueError(f"{name}[{i}].pct is not a number")
+            if not p.is_finite() or p <= 0 or p > 100:
+                raise ValueError(f"{name}[{i}].pct must be in (0, 100]")
+        out.append({"price": _dec(r.get("price")), "price_to": _dec(r.get("price_to")), "pct": p,
+                    "evidence": str(r.get("evidence") or "")})
+    return out
+
+
+def parse_reading(reply: Any) -> Reading:
+    try:
+        return _parse_reading(reply)
+    except (ValueError, TypeError, InvalidOperation, ArithmeticError, AttributeError) as exc:
+        raise ValueError(str(exc)[:160] or "unreadable reply")
+
+
+def _parse_reading(reply: Any) -> Reading:
+    if not isinstance(reply, dict):
+        raise ValueError("reply is not an object")
+    kind = str(reply.get("message_kind") or "").upper()
+    if kind not in KINDS:
+        raise ValueError("message_kind must be one of SIGNAL, UPDATE, RESULT, NOT_SIGNAL")
+    side, asset, market, stop, lev = (_obj(reply, k) for k in ("side", "asset", "market", "stop_loss", "leverage"))
+    side_value = str(side.get("value") or "").upper() or None
+    if side_value not in (None, "LONG", "SHORT"):
+        raise ValueError("side.value must be LONG, SHORT or null")
+    source = str(side.get("source") or (SIDE_STATED if side_value else SIDE_NONE)).upper()
+    if source not in (SIDE_STATED, SIDE_INFERRED, SIDE_NONE):
+        raise ValueError("side.source must be STATED, INFERRED_FROM_PRICES or NONE")
+    market_value = str(market.get("value") or "").upper() or None
+    if market_value not in (None, "SPOT", "FUTURES"):
+        raise ValueError("market.value must be SPOT, FUTURES or null")
+    entry_kind = str(reply.get("entry_kind") or "").upper() or None
+    if entry_kind not in (None, "LADDER", "ZONE", "SINGLE"):
+        raise ValueError("entry_kind must be LADDER, ZONE, SINGLE or null")
+    lv = lev.get("value")
+    if lv is not None and (isinstance(lv, bool) or not isinstance(lv, (int, float)) or lv != lv or not 1 <= lv <= 1000):
+        raise ValueError("leverage.value must be a number from 1 to 1000 or null")
+    return Reading(
+        kind=kind, asset=(str(asset.get("value") or "").upper() or None), asset_evidence=str(asset.get("evidence") or ""),
+        side=side_value, side_source=source, side_evidence=str(side.get("evidence") or ""),
+        entries=_levels(reply.get("entries"), "entries"), stop_loss=_dec(stop.get("value")),
+        stop_evidence=str(stop.get("evidence") or ""), targets=_levels(reply.get("targets"), "targets"),
+        market=market_value, market_evidence=str(market.get("evidence") or ""), entry_kind=entry_kind,
+        leverage=int(lv) if lv is not None else None, leverage_evidence=str(lev.get("evidence") or ""), raw=reply)
+
+
+# ---------------------------------------------------------------- verification
+def _word_in(words: tuple, s: str) -> bool:
+    return any(re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", s) for w in words)
+
+
+def _evidence_in_text(text_n: str, evidence: str) -> bool:
+    ev = _norm(evidence)
+    return bool(ev) and ev in text_n
+
+
+def _text_number_roles(text_n: str) -> tuple:
+    """(plain, multiples): every number in the message, split by role. A number carries the gain sign
+    when it is written '2x', 'x2' or '2\u00d7' (folded to x by _norm); percentages and labels are not numbers."""
+    s = _PCT.sub(" ", _LABEL.sub(" ", text_n))
+    plain, multiples = set(), set()
+    for m in _NUM.finditer(s):
+        d = _to_decimal(m.group(1))
+        if d is None:
+            continue
+        d = d * {"k": 1000, "m": 1000000}.get(m.group(2), 1)
+        (multiples if m.group(0).endswith("x") else plain).add(d)
+    for m in _MULT_PFX.finditer(s):
+        d = _to_decimal(m.group(1))
+        if d is not None:
+            multiples.add(d)
+    return plain, multiples
+
+
+def _unpriced_entry_in_text(text: str) -> bool:
+    """An Entry line with no price ('Entry: right here', 'Entry 2 - CMP', 'enter at market', a bare 'Entry - first leg')
+    is an unpriced leg even when the reader never says so. A number on the same line prices it, except for the
+    always-unpriced markers 'right here', 'CMP' and 'at market'; 'now' alone is covered by the no-number case."""
+    lines = str(text or "").splitlines()
+    for i, raw in enumerate(lines):
+        ln = _norm(raw)
+        if _ENTRY_WORD.search(ln) and _UNPRICED_MARK.search(ln):
+            return True
+        if _ENTRY_LINE.match(ln):
+            if _ENTRY_HEADER.match(ln):
+                # a bare "Entry:" header whose priced legs sit on the next line is not an unpriced leg
+                nxt = next((_norm(x) for x in lines[i + 1:] if x.strip()), "")
+                if _NUM.search(_PCT.sub(" ", _LABEL.sub(" ", nxt))):
+                    continue
+            return True
+    return False
+
+
+def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: list) -> None:
+    prices = [p for p in prices if p is not None]
+    if not prices:
+        return
+    if not _evidence_in_text(text_n, evidence):
+        out.append(Failure("NO_EVIDENCE", label, "give the exact words from the message that state this value"))
+        return
+    if len(_norm(evidence)) > MAX_EVIDENCE:
+        out.append(Failure("EVIDENCE_TOO_LONG", label, f"evidence must be one short phrase of at most {MAX_EVIDENCE} characters"))
+        return
+    for m in _MULT_SFX.finditer(_norm(evidence)):
+        d = _to_decimal(m.group(1))
+        if d is not None and d * {"k": 1000, "m": 1000000}.get(m.group(2), 1) in prices:
+            out.append(Failure("X_NOT_PRICE", label, f"'{m.group(1)}x' is a gain multiple, never a price"))
+            return
+    for m in _MULT_PFX.finditer(_norm(evidence)):
+        d = _to_decimal(m.group(1))
+        if d is not None and d in prices:
+            out.append(Failure("X_NOT_PRICE", label, f"'x{m.group(1)}' is a gain multiple, never a price"))
+            return
+    plain, multiples = _text_number_roles(text_n)
+    for p in prices:
+        if p in multiples and p not in plain:
+            out.append(Failure("X_NOT_PRICE", label, f"{p} appears in the message only as a gain multiple, never as a price"))
+            return
+    cands = _candidates(evidence)
+    for p in prices:
+        if p not in cands:
+            out.append(Failure("VALUE_NOT_IN_EVIDENCE", label, f"{p} does not appear in your evidence; an ordinal such as 'Entry 1', a label or a percentage is not a price"))
+            return
+    if set(cands) != set(prices):
+        out.append(Failure("EVIDENCE_NOT_BOUND", label, "your evidence holds other numbers than this value; quote only the words stating it"))
+
+
+def verify(text: str, r: Reading) -> list:
+    """Format, evidence, arithmetic and geometry only. Nothing here proposes or corrects a value."""
+    out: list = []
+    t = _norm(text)
+    if r.kind == "NOT_SIGNAL":
+        if _PLAN_WORDS.search(t) and _numbers_present(t):
+            out.append(Failure("NOT_SIGNAL_SUSPECT", "message_kind", "the message holds entry/stop/target words with numbers; re-read it and say whether it is a trade plan"))
+        return out
+    if r.kind in ("UPDATE", "RESULT") and not r.entries and r.stop_loss is None and not r.targets:
+        return out                      # a status message that carries no trade values: nothing to verify
+    if not r.asset:
+        out.append(Failure("MISSING", "asset", "no asset given"))
+    else:
+        base = re.sub(r"(usdt|usdc|busd|usd|perp)$", "", r.asset.lower()) or r.asset.lower()
+        if not _evidence_in_text(t, r.asset_evidence) or base not in _norm(r.asset_evidence):
+            out.append(Failure("NO_EVIDENCE", "asset", "quote the words naming the asset, exactly as written"))
+    if not r.entries:
+        out.append(Failure("MISSING", "entries", "no entry price given"))
+    if isinstance(r.raw, dict) and r.raw.get("unpriced_entries"):
+        out.append(Failure("UNPRICED_ENTRY", "entries", "an entry leg states no price ('right here', 'CMP', 'at market'); the priced legs alone are not the whole plan"))
+    elif _unpriced_entry_in_text(text):
+        out.append(Failure("UNPRICED_ENTRY", "entries", "an entry line states no price ('right here', 'CMP', 'at market'); the priced legs alone are not the whole plan"))
+    for i, e in enumerate(r.entries, 1):
+        _price_failures(t, f"entries[{i}]", [e["price"], e["price_to"]], e["evidence"], out)
+    if r.stop_loss is None:
+        out.append(Failure("MISSING", "stop_loss", "no stop loss given"))
+    _price_failures(t, "stop_loss", [r.stop_loss], r.stop_evidence, out)
+    if not r.targets:
+        out.append(Failure("MISSING", "targets", "no target prices given"))
+    for i, tg in enumerate(r.targets, 1):
+        _price_failures(t, f"targets[{i}]", [tg["price"], tg["price_to"]], tg["evidence"], out)
+    if r.side:
+        ev = _norm(r.side_evidence)
+        if r.side_source == SIDE_STATED:
+            lo, sh = _word_in(_LONG, ev), _word_in(_SHORT, ev)
+            if not _evidence_in_text(t, ev) or not (lo or sh) or not _word_in(_LONG + _SHORT, t):
+                out.append(Failure("SIDE_NOT_STATED", "side", "the message states no direction word there; return side null or mark the source accordingly"))
+            elif lo and sh:
+                out.append(Failure("SIDE_AMBIGUOUS", "side", "your evidence holds both a long and a short word"))
+            elif (r.side == "LONG") != lo:
+                out.append(Failure("SIDE_EVIDENCE_MISMATCH", "side", "your side does not match the direction word in your evidence"))
+    if r.market and (not _evidence_in_text(t, r.market_evidence) or not _MARKET.search(_norm(r.market_evidence)) or not _MARKET.search(t)):
+        out.append(Failure("MARKET_NOT_STATED", "market", "a market is accepted only when the message names it"))
+    if r.leverage is not None and not (_evidence_in_text(t, r.leverage_evidence) and Decimal(r.leverage) in _candidates(r.leverage_evidence)):
+        out.append(Failure("LEVERAGE_DROPPED", "leverage", "no usable evidence; leverage is dropped", blocking=False))
+    if r.leverage is not None and r.leverage > MAX_STATED_LEVERAGE:
+        out.append(Failure("LEVERAGE_UNUSUAL", "leverage", f"stated leverage is above the exchange maximum ({MAX_STATED_LEVERAGE}x); confirm the exact leverage, never clamp it", blocking=False))
+    allp = r.entries and all(e["price"] is not None for e in r.entries) and r.stop_loss is not None and r.targets
+    if allp and r.side:
+        ep = [p for e in r.entries for p in (e["price"], e["price_to"]) if p is not None]
+        lo_e, hi_e = min(ep), max(ep)
+        tp = [x["price"] for x in r.targets]
+        tpall = [p for x in r.targets for p in (x["price"], x["price_to"]) if p is not None]
+        ok = (r.stop_loss < lo_e and all(p > hi_e for p in tpall)) if r.side == "LONG" else (r.stop_loss > hi_e and all(p < lo_e for p in tpall))
+        if not ok:
+            out.append(Failure("GEOMETRY", "side", f"{r.side} needs the stop on the loss side of every entry and every target on the profit side; stop={r.stop_loss}, entries={lo_e}..{hi_e}, targets={min(tpall)}..{max(tpall)}"))
+        elif (tp != sorted(tp)) if r.side == "LONG" else (tp != sorted(tp, reverse=True)):
+            out.append(Failure("TARGET_ORDER", "targets", "targets are not in progressive order; re-read their order"))
+    elif allp and not r.side:
+        out.append(Failure("SIDE_MISSING", "side", "no direction in your answer; fill it only if the message itself states it, otherwise leave it null"))
+    ents = [(e["price"], e["price_to"]) for e in r.entries]
+    if len(set(ents)) != len(ents):
+        out.append(Failure("DUPLICATE_ENTRY", "entries", "two entries have the same price; re-read them"))
+    for name, rows in (("entries", r.entries), ("targets", r.targets)):
+        for index, row in enumerate(rows, 1):
+            if row.get("pct") is not None:
+                ev = _norm(row.get("evidence"))
+                stated = [_to_decimal(m.group(1)) for m in _PCT_FIG.finditer(ev)]
+                if not _evidence_in_text(t, ev) or row["pct"] not in stated:
+                    out.append(Failure("PCT_NOT_IN_EVIDENCE", f"{name}[{index}].pct", "the percentage is not in the quoted evidence; quote its exact words with the level, or return pct null"))
+                elif len(stated) > 1:
+                    share = _share_pct(ev)
+                    if share is None or row["pct"] != share:
+                        out.append(Failure("PCT_AMBIGUOUS", f"{name}[{index}].pct", "the evidence holds several percentages; the share is only the figure after the package sign or the word 'each'; re-read it, or return pct null"))
+        pcts = [x["pct"] for x in rows if x["pct"] is not None]
+        if name == "targets" and pcts and len(pcts) != len(rows):
+            out.append(Failure("PARTIAL_TARGET_PCTS", name, "some targets state a percentage and others do not; re-read the stated percentages, never fill an unstated remainder"))
+        if pcts and len(pcts) == len(rows) and sum(pcts) != Decimal(100):
+            out.append(Failure("PCT_SUM", name, f"stated percentages add up to {sum(pcts)}, not 100; re-read them"))
+    return out
+
+
+def _numbers_present(t: str) -> bool:
+    return any(True for _ in _NUM.finditer(_PCT.sub(" ", t)))
+
+
+Feedback = Optional[str]
+AiCall = Callable[[str, Feedback], Awaitable[dict]]
+_NO_REPLY = object()  # sentinel: the provider never answered (None is a real, malformed reply)
+
+
+def _blocking(fs: list) -> list:
+    return [f for f in fs if f.blocking]
+
+
+async def read_single_truth(text: str, ai_call: AiCall, *, max_reasks: int = 2,
+                            provider_retries: int = 2, provider_backoff=(1.0, 3.0),
+                            deadline: float = 75.0, clock=time.monotonic) -> Outcome:
+    """One reading, re-asked on a failed check. Never falls back to another reader.
+    Transient provider errors are retried with backoff; permanent ones and the total
+    deadline become PENDING at once, never a guessed reading."""
+    started = clock()
+    feedback: Feedback = None
+    reading: Optional[Reading] = None
+    failures: list = []
+    for attempt in range(1, max_reasks + 2):
+        if clock() - started >= deadline:
+            return Outcome(PENDING, reading, failures, attempt, error="deadline")
+        reply = _NO_REPLY
+        last_error: Optional[Exception] = None
+        for wait in (0.0,) + tuple(provider_backoff)[:provider_retries]:
+            if clock() - started >= deadline:
+                last_error = AiProviderError("deadline")
+                break
+            if wait:
+                await asyncio.sleep(wait)
+            try:
+                remaining = max(0.0, deadline - (clock() - started))
+                reply = await asyncio.wait_for(ai_call(text, feedback), timeout=min(45.0, remaining))
+                break
+            except AiProviderError as exc:
+                last_error = exc
+                if not exc.transient:
+                    break
+            except (asyncio.TimeoutError, TimeoutError):
+                last_error = AiProviderError("timeout")
+        if reply is _NO_REPLY:
+            return Outcome(PENDING, reading, failures, attempt, error=str(last_error))
+        try:
+            reading = parse_reading(reply)
+        except ValueError as exc:
+            reading = None
+            failures = [Failure("SCHEMA", "reply", str(exc))]
+            feedback = "Your last answer could not be read: " + str(exc) + ". Answer again with the required JSON."
+            continue
+        failures = verify(text, reading)
+        hard = _blocking(failures)
+        if not hard:
+            if reading.kind == "SIGNAL" and any(f.code == "LEVERAGE_DROPPED" for f in failures):
+                reading.leverage, reading.leverage_evidence = None, ""
+            return Outcome(NOT_SIGNAL if reading.kind == "NOT_SIGNAL" else READ, reading, failures, attempt)
+        feedback = ("Your last reading failed these checks. Re-read the message and answer again with evidence; "
+                    "do not guess values the message does not state:\n" + "\n".join(f.question() for f in hard))
+    return Outcome(NEEDS_REVIEW, reading, _blocking(failures), max_reasks + 1)

@@ -1,0 +1,251 @@
+"""Live wiring of the single-truth reader into historical intake (owner directive 2026-11-30).
+
+Enabled only by HISTORICAL_AI_ROUTING_MODE=SINGLE_TRUTH (the rollback flag: any other value keeps the existing path).
+The AI reading is the only record. The checker (single_truth_extraction) verifies it and re-asks the AI; nothing from the
+local parser is merged or compared. Provider failure = pending (the existing retry queue), never parser values."""
+from __future__ import annotations
+
+import os
+from decimal import Decimal
+from typing import Any, Awaitable, Callable, Optional
+
+from capitalguard.application.services import single_truth_extraction as S
+from capitalguard.application.services.historical_ai_routing import (
+    AI_PARSED, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, _consistency_report)
+
+MODE_ENV = "HISTORICAL_AI_ROUTING_MODE"
+SINGLE_TRUTH = "SINGLE_TRUTH"
+RECORD_MODE = "SINGLE_TRUTH"
+
+REASON_AR = {
+    "NO_EVIDENCE": "لم يُذكر نص الدليل الحرفي لقيمة من الرسالة",
+    "VALUE_NOT_IN_EVIDENCE": "قيمة لا تظهر في عبارة الدليل (ربما رقم ترتيب أو نسبة)",
+    "EVIDENCE_NOT_BOUND": "عبارة الدليل تحوي أرقاماً أخرى غير القيمة",
+    "EVIDENCE_TOO_LONG": "عبارة الدليل أطول من اللازم",
+    "MISSING": "حقل ناقص في القراءة",
+    "SIDE_NOT_STATED": "الرسالة لا تذكر الاتجاه صراحة",
+    "SIDE_AMBIGUOUS": "كلمات اتجاه متعارضة في الرسالة",
+    "SIDE_EVIDENCE_MISMATCH": "الاتجاه لا يطابق كلمته في الرسالة",
+    "SIDE_MISSING": "الاتجاه غير مذكور في الرسالة",
+    "SIDE_INFERRED": "الاتجاه مستنتج من ترتيب الأسعار ولم يُذكر صراحة في الرسالة؛ غير قابل للتفعيل",
+    "MARKET_NOT_STATED": "السوق (سبوت/فيوتشر) غير مذكور في الرسالة",
+    "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
+    "TARGET_ORDER": "ترتيب الأهداف غير متدرج",
+    "DUPLICATE_ENTRY": "مستويا دخول بالسعر نفسه",
+    "PCT_SUM": "مجموع النسب المذكورة لا يساوي 100",
+    "PCT_NOT_IN_EVIDENCE": "نسبة الإغلاق لا تظهر في الدليل الحرفي من الرسالة",
+    "PARTIAL_TARGET_PCTS": "نسب إغلاق الأهداف مذكورة لبعض الأهداف فقط؛ لم يُفترض توزيع للباقي",
+    "NOT_SIGNAL_SUSPECT": "الرسالة تحوي كلمات توصية لكن قُرئت كغير توصية",
+    "SCHEMA": "تعذّر فهم رد القارئ",
+    "ENGINE_INCONSISTENT": "فحص الأرقام الحسابي رفض القراءة",
+}
+
+
+def single_truth_live() -> bool:
+    return (os.getenv(MODE_ENV) or "").strip() == SINGLE_TRUTH
+
+
+def make_reader_call(user_id: int = 0) -> Optional[Callable]:
+    """ai_call(text, feedback) -> reply dict for the checker. None when the AI service is not configured."""
+    from capitalguard.application.services import single_truth_eval as ev
+    if not os.getenv("AI_SERVICE_URL"):
+        return None
+
+    async def call(text: str, feedback: Optional[str]) -> dict:
+        try:
+            return await ev.call_reader(text, feedback)
+        except ev.ReaderDisabled:
+            raise S.AiProviderError("reader_disabled", transient=False)
+    return call
+
+
+def _level_text(rows: list) -> str:
+    parts = []
+    for r in rows:
+        p = f"{r['price']}" + (f"–{r['price_to']}" if r.get("price_to") is not None else "")
+        parts.append(p + (f" ({int(r['pct'])}%)" if r.get("pct") is not None else ""))
+    return "، ".join(parts)
+
+
+def entry_note(reading: S.Reading) -> Optional[str]:
+    """Display-only Arabic note when the message gave a ladder or a range. The engine simulates the FIRST written price."""
+    if not reading.entries:
+        return None
+    first = reading.entries[0]
+    if reading.entry_kind == "ZONE" or first.get("price_to") is not None:
+        return f"نطاق دخول مذكور: {_level_text(reading.entries[:1])} — المحاكاة تستخدم السعر الأول ({first['price']})"
+    if len(reading.entries) > 1:
+        return f"مستويات دخول مذكورة: {_level_text(reading.entries)} — المحاكاة تستخدم المستوى الأول ({first['price']})"
+    return None
+
+
+def _data(reading: S.Reading) -> dict[str, Any]:
+    first = reading.entries[0]["price"] if reading.entries else None
+    targets = [{"price": t["price"], "close_percent": float(t["pct"]) if t.get("pct") is not None else 0.0} for t in reading.targets if t["price"] is not None]
+    data: dict[str, Any] = {"asset": reading.asset, "side": reading.side, "entry": first, "stop_loss": reading.stop_loss, "targets": targets,
+                            "side_source": reading.side_source, "reading_source": "single_truth"}
+    if reading.market:
+        data["market"] = reading.market
+    if reading.leverage:
+        data["leverage"] = reading.leverage
+    note = entry_note(reading)
+    if note:
+        data["entry_note"] = note
+    return {k: v for k, v in data.items() if v is not None and v != []}
+
+
+def _plain_num(v: Any) -> Optional[str]:
+    """Plain decimal string (no 1E+2) for JSON records."""
+    if v is None:
+        return None
+    try:
+        return format(Decimal(str(v)), "f")
+    except Exception:
+        return str(v)
+
+
+def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
+    if r is None:
+        return None
+    d = _data(r)
+    return {"asset": d.get("asset"), "side": d.get("side"), "entry": _plain_num(d.get("entry")),
+            "stop_loss": _plain_num(d.get("stop_loss")),
+            "targets": [_plain_num(t["price"]) for t in d.get("targets", [])],
+            "target_levels": [{"price": _plain_num(t["price"]), "price_to": _plain_num(t.get("price_to")), "pct": _plain_num(t.get("pct"))} for t in r.targets], "market": d.get("market"),
+            "entry_high": (_plain_num(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
+            "leverage": d.get("leverage")}
+
+
+def _record(out: S.Outcome, needs_review: bool, reasons: list) -> dict[str, Any]:
+    r = out.reading
+    return {"mode": RECORD_MODE, "needs_review": needs_review, "attempts": out.attempts, "status": out.status,
+            "reasons": [{"code": c, "field": f} for c, f in reasons],
+            "reading": _reading_json(r), "entry_note": entry_note(r) if r else None, "side_source": r.side_source if r else None, "entry_kind": r.entry_kind if r else None,
+            "entries": [{"price": _plain_num(e["price"]), "price_to": _plain_num(e["price_to"]),
+                         "pct": _plain_num(e["pct"])} for e in (r.entries if r else [])]}
+
+
+async def route_text_single_truth(text: str, ai_call: Optional[Callable], user_id: int = 0, max_reasks: int = 2, **reader_kw):
+    """-> (RoutingDecision, record). The decision shape is the existing one, so staging, retry queue and card code are unchanged."""
+    if ai_call is None:
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "AI_NOT_CONFIGURED"), None
+    out = await S.read_single_truth(text, ai_call, max_reasks=max_reasks, **reader_kw)
+    if out.status == S.PENDING:
+        # A genuine provider outage goes to the bounded retry queue; a disabled reader gets a visible honest state.
+        failure = "SINGLE_TRUTH_READER_DISABLED" if out.error == "reader_disabled" else "SINGLE_TRUTH_PENDING"
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, failure), None
+    if out.status == S.NOT_SIGNAL:
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "single_truth", {}, "AI_NO_SIGNAL"), None
+    reading = out.reading
+    if reading is None:
+        # unreadable after the re-asks: pending retry, never a guess from the parser
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "single_truth", {}, "SINGLE_TRUTH_UNREADABLE"), None
+    if reading.kind != "SIGNAL":
+        if reading.kind == "NOT_SIGNAL" and out.status == S.NEEDS_REVIEW:
+            # the message holds plan words but every reading said non-signal: review with the reason, never a signal card
+            data = _data(reading)
+            reasons = [(f.code, f.field) for f in out.failures]
+            return RoutingDecision(NON_SIGNAL, False, "PARTIAL", "single_truth", data, "SINGLE_TRUTH_REVIEW"), _record(out, True, reasons)
+        # UPDATE / RESULT / clean NOT_SIGNAL: never staged as a new signal, whatever values they carry
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "single_truth", {}, "AI_NO_SIGNAL"), None
+    data = _data(reading)
+    reasons = [(f.code, f.field) for f in out.failures]
+    status = out.status
+    if reading.side_source == S.SIDE_INFERRED:
+        # an inferred side is shown as inferred, forced to review and never activatable
+        status = S.NEEDS_REVIEW
+        reasons.append(("SIDE_INFERRED", "side"))
+    if status == S.READ and data.get("entry") is not None and data.get("stop_loss") is not None and data.get("targets") and data.get("side") and data.get("asset"):
+        report = _consistency_report(None, {k: data[k] for k in ("asset", "side", "entry", "stop_loss", "targets")})
+        if report is None or not report.is_consistent:
+            status = S.NEEDS_REVIEW
+            reasons.append(("ENGINE_INCONSISTENT", "reading"))
+        else:
+            data["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
+    if status == S.READ:
+        return RoutingDecision(AI_PARSED, True, "PARSED", "single_truth", data), _record(out, False, reasons)
+    return RoutingDecision(AI_PARSED, True, "PARTIAL", "single_truth", data, "SINGLE_TRUTH_REVIEW"), _record(out, True, reasons)
+
+
+def review_reasons_ar(record: Any) -> list:
+    """Specific Arabic lines for a stored record (display only)."""
+    if isinstance(record, dict) and record.get("mode") == "AI_FIRST":
+        from capitalguard.application.services.historical_ai_first_adapter import review_reason_lines
+        return review_reason_lines(record)
+    if not isinstance(record, dict) or record.get("mode") != RECORD_MODE:
+        return []
+    lines, seen = [], set()
+    for r in record.get("reasons") or []:
+        code, fld = str(r.get("code")), str(r.get("field"))
+        text = REASON_AR.get(code)
+        if text and (code, fld) not in seen:
+            seen.add((code, fld))
+            lines.append(f"{text} ({fld})")
+    return lines
+
+
+def entry_note_from_record(record: Any) -> Optional[str]:
+    return record.get("entry_note") if isinstance(record, dict) and record.get("mode") == RECORD_MODE else None
+
+
+def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Optional[dict]:
+    """The stored single-truth record of a receipt, or None (other modes, missing receipt, any error)."""
+    try:
+        if not receipt_id:
+            return None
+        receipt = session.get(receipt_model, int(receipt_id))
+        rec = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
+        if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE:
+            return rec
+        if isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", "SHADOW"):
+            # An AI-first record whose every price was found in the message text is consumed as the one reading
+            # (historical_ai_first_adapter); anything else stays on the review path with named reasons.
+            from capitalguard.application.services.historical_ai_first_adapter import adapt
+            raw = getattr(receipt, "raw_text", None)
+            if raw:
+                return adapt(rec, raw)
+        return None
+    except Exception:
+        return None
+
+
+_REQUIRED = ("asset", "side", "entry", "stop_loss", "targets")
+
+
+def assumed_market(default_market: Optional[str] = None) -> Optional[str]:
+    """One policy check for projection, auto-progress and direct G5. The switch OFF never invents a market."""
+    from capitalguard.config import settings
+    if not getattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", False):
+        return None
+    return str(default_market or getattr(settings, "HISTORICAL_ASSUMED_MARKET", "FUTURES") or "FUTURES").strip().upper()
+
+
+def projection_from_record(record: dict, base: dict, default_market: Optional[str]) -> dict:
+    """The semantic projection of a single-truth receipt: the AI reading is the canonical record. The text/image candidate
+    rows stay as evidence only; they can neither override a value nor create a conflict. Format-only operator."""
+    r = record.get("reading") or {}
+    canonical = {"asset": r.get("asset"), "direction": r.get("side"), "side": r.get("side"), "entry": r.get("entry"),
+                 "stop_loss": r.get("stop_loss"), "targets": list(r.get("targets") or []), "leverage": r.get("leverage")}
+    if r.get("entry_high"):
+        canonical["entry_high"] = r["entry_high"]
+    missing = [k for k in _REQUIRED if not canonical.get(k)]
+    explicit = r.get("market")
+    from capitalguard.interfaces.telegram.leverage_text import valid_leverage
+    has_lev = valid_leverage(r.get("leverage")) is not None   # AI reading: integer 1..125 only
+    inferred = (not explicit) and has_lev   # owner rule: leverage without a stated market means FUTURES
+    market = explicit or ("FUTURES" if inferred else assumed_market(default_market))
+    canonical["market"] = market
+    resolution = {"value": market, "source": "EXPLICIT" if explicit else ("INFERRED_FROM_LEVERAGE" if inferred else ("POLICY_DEFAULT" if market else None))}
+    if str(explicit or "").upper() == "SPOT" and has_lev:
+        resolution["note"] = "SPOT_WITH_LEVERAGE"
+    if explicit:
+        resolution["stated_in"] = "TEXT"
+    if market is None:
+        missing.append("market")
+    status = "INCOMPLETE" if missing else ("AMBIGUOUS" if record.get("needs_review") else "SUCCESS")
+    out = dict(base)
+    evidence = {k: [dict(e, final_semantic_status=status) for e in v] for k, v in (base.get("field_evidence") or {}).items()}
+    out.update({"status": status, "canonical": canonical, "field_evidence": evidence, "missing_fields": missing,
+                "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "single_truth"})
+    out.pop("asset_source_issue", None)
+    return out

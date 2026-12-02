@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse
 
-from telegram import Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
+from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
 from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandler, filters, CallbackQueryHandler
 
 from capitalguard.infrastructure.db.uow import uow_transaction
@@ -341,13 +341,27 @@ async def portfolio_webapp_handler(update: Update, context: ContextTypes.DEFAULT
         parse_mode="HTML"
     )
 
-@uow_transaction
-@require_active_user
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    help_text = "<b>Help & Commands</b>\n/start - Restart\n/portfolio - Visual Dashboard\n/export - Download CSV"
-    if db_user.user_type == UserType.ANALYST:
-        help_text += "\n/newrec - Create Signal\n/channels - Manage Channels"
-    await update.message.reply_html(help_text)
+HELP_TEXT = (
+    "<b>المساعدة وطريقة إرسال توصية</b>\n"
+    "أعد توجيه التوصية من قناتها الأصلية، نصًا أو صورة، للحصول على القراءة والتحليل.\n"
+    "يمكنك أيضًا إرسال نص أو صورة مباشرة؛ ستصلك قراءة فقط دون حفظ توصية أو تنفيذ تداول.\n\n"
+    "مثال نصي:\n"
+    "<code>BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000</code>\n"
+    "اذكر الأصل والاتجاه والدخول ووقف الخسارة والأهداف.\n"
+    "إذا ظهرت رسالة جارٍ المعالجة، لا تعِد الإرسال؛ ستصلك النتيجة عند الانتهاء.\n\n"
+    "/start - البداية\n/portfolio - المحفظة\n/export - تصدير CSV\n"
+    "للمحللين: /newrec - توصية جديدة، /channels - إدارة القنوات"
+)
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Static help contains no account data and needs no DB lookup or account transaction. In particular, a busy DB
+    # must not make the user wait to learn how to send a signal. Protected commands retain their own authorization.
+    if update.message:
+        await update.message.reply_html(
+            HELP_TEXT,
+            reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True),
+        )
 
 @uow_transaction
 @require_active_user
@@ -429,14 +443,45 @@ async def analyst_profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_html(f"⚠️ {html.escape(_safe_value_error_text(exc, _PROFILE_ERROR_PATTERNS))}")
 
 
+
+_EVENTS_REF_RE = re.compile(r"([RT])-([0-9]{1,9})", re.IGNORECASE)
+_ARABIC_DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
+_ARABIC_DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
+
+
+def _resolve_events_target(session, user, raw):
+    """Map what the bot displays (OWNER/R-000013, R-000013, REC-..., TRD-...) or a bare number to the numeric id.
+    Lookups are scoped to the caller's own records, so another user's reference resolves to None."""
+    from sqlalchemy import select
+    from capitalguard.infrastructure.db.models import Recommendation, UserTrade
+    token = str(raw or "").strip().split("/")[-1].strip().translate(_ARABIC_DIGITS)
+    if not token or len(token) > 40:
+        return None
+    is_analyst = user.user_type == UserType.ANALYST
+    model, owner_col, seq_col = (Recommendation, Recommendation.analyst_id, Recommendation.analyst_sequence) if is_analyst else (UserTrade, UserTrade.user_id, UserTrade.trader_sequence)
+    match = _EVENTS_REF_RE.fullmatch(token)
+    if re.fullmatch(r"[0-9]{1,9}", token):
+        # A bare number is the internal id; it goes through the same owner-scoped query as every other form.
+        cond = model.id == int(token)
+    elif match:
+        if match.group(1).upper() != ("R" if is_analyst else "T"):
+            return None
+        cond = seq_col == int(match.group(2))
+    else:
+        cond = model.public_ref == token
+    return session.execute(select(model.id).where(owner_col == user.id, cond).order_by(model.id).limit(1)).scalar_one_or_none()
+
 # ✅ RESTORED: Events Command
 @uow_transaction
 @require_active_user
 async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_html("الاستخدام: <code>/events &lt;Recommendation/UserTrade ID&gt;</code>")
+    if not context.args:
+        await update.message.reply_html("الاستخدام: <code>/events R-000013</code> (المعرّف كما يظهر في البطاقة، وهو المفضّل). الرقم المجرّد هو المعرّف الداخلي.")
         return
-    record_id = int(context.args[0])
+    record_id = _resolve_events_target(db_session, db_user, context.args[0])
+    if record_id is None:
+        await update.message.reply_html("⚠️ لم أجد سجلاً بهذا المعرّف ضمن سجلاتك. استخدم المعرّف كما يظهر في البطاقة (مثل <code>R-000013</code> أو <code>REC-...</code>) أو الرقم.")
+        return
     audit_service = get_service(context, "audit_service", AuditService)
     try:
         if db_user.user_type == UserType.ANALYST:

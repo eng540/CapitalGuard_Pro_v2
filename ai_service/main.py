@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 from schemas import (
     ParseRequest, ParseResponse,
     ImageParseRequest,
-    ParsedDataResponse
+    ParsedDataResponse,
+    ChartLevelsData,
 )
 from services.parsing_manager import ParsingManager
 from services.parsing_utils import redact_sensitive_url
@@ -86,6 +87,7 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "side": data.get("side"),
         "entry": str(entry) if entry is not None else None,
         "stop_loss": str(stop_loss) if stop_loss is not None else None,
+        "entry_high": str(data.get("entry_high")) if data.get("entry_high") is not None else None,
         "targets": [
             {
                 "price": str(t.get("price")) if t.get("price") is not None else "0",
@@ -93,7 +95,7 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
             } for t in targets
         ],
         "leverage": str(data.get("leverage")) if data.get("leverage") is not None else None,
-        "market": data.get("market", "Futures"),
+        "market": data.get("market"),  # None when the source does not state it
         "order_type": data.get("order_type", "LIMIT"),
         "notes": data.get("notes")
     }
@@ -105,7 +107,7 @@ async def parse_trade_text(request: ParseRequest):
     """
     log.info("Received text parse request user_id=%s chars=%s", request.user_id, len(request.text))
     try:
-        manager = ParsingManager(user_id=request.user_id, text=request.text)
+        manager = ParsingManager(user_id=request.user_id, text=request.text, ai_only=request.ai_only)
         result_dict = await manager.analyze()
         
         if result_dict.get("status") == "success":
@@ -114,7 +116,8 @@ async def parse_trade_text(request: ParseRequest):
             return ParseResponse(
                 status="success",
                 data=ParsedDataResponse(**serialized_data),
-                parser_path_used=result_dict.get("parser_path_used")
+                parser_path_used=result_dict.get("parser_path_used"),
+                model_info=result_dict.get("model_info"),
             )
         else:
             if result_dict.get("error_code") in {"provider_rate_limited", "provider_unavailable"}:
@@ -151,6 +154,57 @@ async def parse_trade_text(request: ParseRequest):
             detail="AI parsing is temporarily unavailable."
         )
 
+@app.post("/ai/read_signal")
+async def read_signal(request: Request):
+    """Single-truth reader (admin evaluation). Off unless SINGLE_TRUTH_READER_ENABLED=1; returns the model JSON as is."""
+    from services import single_truth_reader as reader
+    if not reader.enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="disabled")
+    try:
+        body = await request.json()
+        text = str(body.get("text") or "")
+        feedback = body.get("feedback")
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad request")
+    if not text.strip() or len(text) > 6000:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad text")
+    return await reader.read_once(text, str(feedback)[:2000] if feedback else None)
+
+@app.post("/ai/chart_levels", response_model=ParseResponse)
+async def chart_levels_eval(request: ImageParseRequest):
+    """Lab/eval only (design v5 Part 3): run the chart-levels pass directly, independent of
+    CHART_READING_ENABLED, so prod /parse_image stays byte-identical while the lab measures.
+    Gated by CHART_EVAL_ENDPOINT_ENABLED (default off = 404, prod exposure exactly as today) and
+    accepts only Telegram file hosts. Read-only: nothing is stored, no trade is touched."""
+    from urllib.parse import urlparse
+    from services import chart_levels_parser
+    if os.getenv("CHART_EVAL_ENDPOINT_ENABLED", "0").lower() not in {"1", "true", "yes"}:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if (urlparse(str(request.image_url)).hostname or "").lower() != "api.telegram.org":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only Telegram file URLs are accepted.")
+    try:
+        result = await chart_levels_parser.parse_chart_levels(str(request.image_url))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.error("chart-levels eval failed type=%s", type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="chart levels eval failed")
+    if result.get("status") == "success":
+        return ParseResponse(
+            status="success",
+            data=None,
+            chart_levels=ChartLevelsData(**result["chart_levels"]),
+            model_info=result.get("model_info"),
+            parser_path_used="chart_levels",
+        )
+    return ParseResponse(
+        status="error",
+        error="No chart levels could be read from the image.",
+        error_code=result.get("__error_code__"),
+        parser_path_used="chart_levels",
+    )
+
+
 @app.post("/ai/parse_image", response_model=ParseResponse)
 async def parse_trade_image(request: ImageParseRequest):
     """
@@ -161,6 +215,15 @@ async def parse_trade_image(request: ImageParseRequest):
         manager = ParsingManager(user_id=request.user_id, image_url=str(request.image_url))
         result_dict = await manager.analyze_image()
         if result_dict.get("error_code") in {"provider_rate_limited", "provider_unavailable"}:
+            headers = {"Retry-After": "5"}
+            try:
+                nsr = int(result_dict.get("no_signal_routes") or 0)
+            except (TypeError, ValueError):
+                nsr = 0
+            if nsr >= 2:
+                # Evidence for the bot's shortened honest verdict: >=2 independent routes read the image and found
+                # no complete signal while every other route only failed busy (429/503). A count, never model text.
+                headers["X-No-Signal-Routes"] = str(nsr)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=(
@@ -168,9 +231,9 @@ async def parse_trade_image(request: ImageParseRequest):
                     if result_dict.get("error_code") == "provider_rate_limited"
                     else "AI provider routes are unavailable; retry later."
                 ),
-                headers={"Retry-After": "5"},
+                headers=headers,
             )
-        
+
         if result_dict.get("status") == "success":
             # ✅ (v3.1) Serialize Decimals to strings for the response
             serialized_data = _serialize_data_for_response(result_dict.get("data"))

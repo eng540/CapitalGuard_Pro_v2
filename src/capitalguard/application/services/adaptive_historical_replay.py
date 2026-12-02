@@ -32,6 +32,7 @@ class LifecycleState:
     current_stop: object | None = None
     lifecycle_state: str = PENDING_ORDER
     last_processed_timestamp: datetime | None = None
+    reference_price: object | None = None  # open of the decision candle; fixed once per run (owner fill rule)
 
 
 class AdaptiveReplayProvider(Protocol):
@@ -150,6 +151,7 @@ class AdaptiveHistoricalReplayPlanner:
             current_stop=current_stop,
             lifecycle_state=lifecycle,
             last_processed_timestamp=timestamp or state.last_processed_timestamp,
+            reference_price=state.reference_price,
         )
 
     @staticmethod

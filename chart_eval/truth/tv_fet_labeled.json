@@ -1,0 +1,41 @@
+{
+  "name": "tv_fet_labeled",
+  "kind": "chart",
+  "asset": "FETUSDT",
+  "levels": [
+    {
+      "price": "0.1510",
+      "role": "entry",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.1440",
+      "role": "stop_loss",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.2280",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.2450",
+      "role": "target",
+      "class": "LABELED"
+    },
+    {
+      "price": "0.2720",
+      "role": "target",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "0.1512",
+    "0.1809",
+    "0.2106",
+    "0.2403",
+    "0.2700",
+    "0.1820"
+  ],
+  "expect": "levels"
+}

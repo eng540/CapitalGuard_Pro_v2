@@ -47,13 +47,54 @@ def test_non_signal_text_is_a_content_result_not_a_provider_failure(monkeypatch)
     assert [r.model for r in router.routes_for("text")] == ["m0", "m1"]
 
 
-@pytest.mark.parametrize("content", ["no trading signal here", "[]", json.dumps({"error": "Missing data"}), "{not json"])
+@pytest.mark.parametrize("content", [
+    json.dumps({"error": "Missing data"}), "no trading signal here", "[]",
+    json.dumps({"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []}),
+])
 def test_every_non_signal_form_is_content_not_failure(monkeypatch, content):
     router = _router(monkeypatch)
     calls = _install(monkeypatch, router, {"choices": [{"message": {"content": content}}]})
     for _ in range(4):
         assert asyncio.run(llm_parser._parse_with_configured_routes("hello")) == {"__error_code__": "no_signal"}
     assert calls == ["m0"] * 4 and router._circuits == {}
+
+
+@pytest.mark.parametrize("content", [
+    json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1, "stop_loss": 1, "targets": []}),            # side not in the schema
+    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": "soon", "stop_loss": 1, "targets": []}),     # entry not a number
+    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": "95,94"}),     # targets not a list
+    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": [{"price": "x"}]}),
+    json.dumps({"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": 1, "targets": [95, None]}),
+    '{"asset": "BTCUSDT", "side": "LONG", "entry": NaN, "stop_loss": 1, "targets": []}',
+    '{"asset": "BTCUSDT", "side": "LONG", "entry": 1, "stop_loss": Infinity, "targets": []}',
+])
+def test_schema_breaking_output_is_never_parsed_it_switches_route_without_feeding_the_circuit(monkeypatch, content):
+    router = _router(monkeypatch)
+    calls = _install(monkeypatch, router, {"choices": [{"message": {"content": content}}]})
+    out = asyncio.run(llm_parser._parse_with_configured_routes("hello"))
+    assert calls[:2] == ["m0", "m1"]                           # the next route was tried
+    assert out == {"__error_code__": "malformed_output"}       # every route answered but malformed: one retry class, not an outage
+    assert router._circuits == {}                              # a bad answer is not a 5xx: the circuit is untouched
+
+
+def test_partial_and_targets_only_objects_are_valid_and_not_rejected():
+    from services import llm_parser as lp
+    assert lp._schema_ok({"asset": "BTCUSDT", "side": "LONG", "entry": 60000})
+    assert lp._schema_ok({"targets": [{"price": 95000}, 94000]})
+    assert lp._classify_llm_output(json.dumps({"targets": [95000, 94000]}))[0] in {"ok", "content"}  # never "malformed"
+    assert lp._classify_llm_output(json.dumps({"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []}))[0] == "content"
+
+
+def test_a_valid_object_after_a_malformed_route_is_used(monkeypatch):
+    router = _router(monkeypatch)
+    good = {"asset": "BTCUSDT", "side": "LONG", "entry": 60000, "stop_loss": 59500, "targets": [60500, 61000]}
+    answers = iter([json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1}), json.dumps(good)])
+    async def post(url, headers, payload):
+        return True, {"choices": [{"message": {"content": next(answers)}}]}, 200, ""
+    monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)
+    monkeypatch.setattr(llm_parser, "_post_with_retries", post)
+    out = asyncio.run(llm_parser._parse_with_configured_routes("BTCUSDT LONG entry 60000"))
+    assert out["asset"] == "BTCUSDT" and out["side"] == "LONG"
 
 
 def test_parsing_manager_reports_no_signal_with_honest_message(monkeypatch):
@@ -165,3 +206,18 @@ def test_vision_route_calls_run_inside_the_routed_limits(monkeypatch):
     monkeypatch.setattr(image_parser.httpx, "AsyncClient", lambda *a, **k: v._Client())
     asyncio.run(image_parser.parse_with_vision("https://example.invalid/synthetic.png"))
     assert seen == [True, True]
+
+
+def test_side_aliases_are_normalised_before_validation(monkeypatch):
+    router = _router(monkeypatch)
+    body = {"asset": "BTCUSDT", "side": "شراء", "entry": 100, "stop_loss": 90, "targets": [110]}
+    _install(monkeypatch, router, {"choices": [{"message": {"content": json.dumps(body)}}]})
+    out = asyncio.run(llm_parser._parse_with_configured_routes("x"))
+    assert out["side"] == "LONG"
+
+
+def test_stray_brace_prose_is_content_not_malformed():
+    from services import llm_parser as lp
+    assert lp._classify_llm_output("there is no signal } here")[0] == "content"
+    assert lp._classify_llm_output("no signal { sorry")[0] == "content"
+    assert lp._classify_llm_output("{not json")[0] == "content"

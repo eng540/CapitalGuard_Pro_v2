@@ -351,7 +351,7 @@ def test_replay_window_shortfall_is_explicit_and_reaches_canonical_g6(db_session
     assert len(runs) == 1 and runs[0].status == "REPLAY_PARTIAL" and runs[0].coverage_status == "PARTIAL_WINDOW" and len(db_session.execute(select(HistoricalSignal)).scalars().all()) == 1
 
 
-def test_mixed_batch_progresses_eligible_item_and_keeps_incomplete_item_staged(db_session):
+def test_mixed_batch_progresses_eligible_item_and_keeps_incomplete_item_staged(db_session, caplog):
     batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
     second = HistoricalForwardReceipt(
         batch_id=batch.id,
@@ -385,6 +385,9 @@ def test_mixed_batch_progresses_eligible_item_and_keeps_incomplete_item_staged(d
     )
     assert result["progressed"] == 1 and result["review_required"] == 1 and batch.status == "STAGING" and second.validation_status == "STAGED" and len(db_session.execute(select(HistoricalSignal)).scalars().all()) == 1
     assert result["items"][1]["status"] == "REVIEW_REQUIRED" and result["items"][1]["reason"] == "AUTO_PROGRESS_BLOCKED:SEMANTIC_REVIEW_REQUIRED"
+    gate_logs = [r.getMessage() for r in caplog.records if "Semantic gate blocked" in r.getMessage()]
+    assert len(gate_logs) == 1 and "status=INCOMPLETE" in gate_logs[0] and "stop_loss" in gate_logs[0]
+    assert "ETHUSDT" not in gate_logs[0] and "200" not in gate_logs[0].split("missing=")[0].split("receipt_id=")[0]  # names only, no message content
     assert db_session.execute(select(Recommendation)).scalars().all() == [] and db_session.execute(select(UserTrade)).scalars().all() == [] and db_session.execute(select(PublicationDelivery)).scalars().all() == []
 
 

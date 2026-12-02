@@ -110,3 +110,10 @@ async def test_events_allowlisted_message_with_trailing_whitespace_is_generic(mo
 async def test_profile_allowlisted_message_with_trailing_whitespace_is_generic(monkeypatch, msg, suffix):
     out = await _profile(monkeypatch, ["name=x"], ValueError(msg + suffix))
     assert out == [f"⚠️ {GENERIC}"] and SECRET not in "".join(out)
+
+
+@pytest.fixture(autouse=True)
+def _numeric_events_target(monkeypatch):
+    """These tests exercise rendering/error text with a numeric id and no DB; reference resolution has its own tests."""
+    from capitalguard.interfaces.telegram import commands as _c
+    monkeypatch.setattr(_c, "_resolve_events_target", lambda session, user, raw: int(raw))

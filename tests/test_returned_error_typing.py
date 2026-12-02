@@ -123,6 +123,7 @@ async def test_parsing_result_error_message_is_type_only(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_system_health_error_value_is_type_only(monkeypatch):
+    pytest.importorskip("psutil")  # dead module, psutil is not in requirements.txt (CI does not install it)
     from capitalguard.infrastructure.monitoring import system_monitor
 
     monkeypatch.setattr(

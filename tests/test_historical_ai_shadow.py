@@ -176,7 +176,8 @@ def test_shadow_task_swallows_any_failure(monkeypatch, caplog):
 def test_handler_decision_path_still_uses_route_text_and_shadow_is_after_staging():
     import inspect
     src = inspect.getsource(h.direct_historical_forward_handler)
-    assert "decision = await route_text(" in src and "route_text_ai_first" not in src
+    # default path is still route_text; AI-first is reachable only behind ai_first_live() (behavior tested below)
+    assert "decision = await route_text(" in src and src.index("if ai_first_live() and ai_url:") < src.index("decision = await route_text(")
     assert src.index("stage_direct_message") < src.index("_spawn_shadow(") < src.index("run_once(")
 
 
@@ -315,7 +316,7 @@ def test_shadow_module_never_selects_a_model_or_provider():
 
 
 # ---- end to end through the real handler: OFF and SHADOW are indistinguishable to staging, reply and jobs ----
-def _run_handler(monkeypatch, mode, failure_class=None):
+def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, store_result="WRITTEN"):
     import inspect
     from datetime import datetime, timezone
     from types import SimpleNamespace
@@ -324,6 +325,8 @@ def _run_handler(monkeypatch, mode, failure_class=None):
     raw = inspect.unwrap(h.direct_historical_forward_handler)
     local_probe = PARSER.parse(BARE)
     decision = RoutingDecision(LOCAL_PARSED, True, "PARSED", local_probe.parser_path, local_probe.data, failure_class)
+    if decision_override is not None:
+        decision = decision_override
     rec = {"staged": [], "replies": [], "jobs": [], "shadow": [], "materialized": 0}
 
     async def route(local, text, ai_call):
@@ -338,13 +341,26 @@ def _run_handler(monkeypatch, mode, failure_class=None):
 
         def stage_direct_message(self, session, **kw):
             rec["staged"].append({k: v for k, v in kw.items() if k != "message"} | {"text": kw["message"].raw_text})
-            return SimpleNamespace(id=21, validation_status="STAGED")
+            r = SimpleNamespace(id=21, validation_status="STAGED", metadata_json={})
+            rec["receipt"] = r
+            return r
 
     async def materialize(*a, **k):
         rec["materialized"] += 1
 
     async def fake_shadow(*a):
         rec["shadow"].append(a[:2])
+
+    rec["ai_first_calls"] = []
+    rec["live_records"] = []
+
+    async def route_ai_first(local, text, ai_call, *a, **k):
+        rec["ai_first_calls"].append(ai_call is not None)
+        return decision
+
+    def fake_store(session, receipt_id, record, model):
+        rec["live_records"].append((receipt_id, record))
+        return store_result
 
     async def reply_text(text, **k):
         rec["replies"].append(text)
@@ -358,10 +374,17 @@ def _run_handler(monkeypatch, mode, failure_class=None):
             rec["jobs"].append((cb.__name__, kw["when"], kw["data"], kw["name"]))
 
     monkeypatch.setattr(h, "route_text", route)
+    monkeypatch.setattr(h, "route_text_ai_first", route_ai_first)
+    monkeypatch.setattr(h, "store_record", fake_store)
     monkeypatch.setattr(h, "FrictionlessIngestionService", Fake)
     monkeypatch.setattr(h, "_materialize_historical_content", materialize)
     monkeypatch.setattr(h, "_shadow_ai_routing", fake_shadow)
-    monkeypatch.setattr(h, "make_http_ai_call", lambda url, uid: None)
+    rec["http_kwargs"] = []
+
+    def fake_http(url, uid, **k):
+        rec["http_kwargs"].append(k)
+        return None
+    monkeypatch.setattr(h, "make_http_ai_call", fake_http)
     monkeypatch.setenv("AI_SERVICE_URL", "http://ai.internal")
     monkeypatch.delenv(sh.MODE_ENV, raising=False)
     if mode:
@@ -400,3 +423,144 @@ def test_handler_skips_shadow_when_the_live_call_just_hit_a_provider_limit(monke
     assert limited["shadow"] == [] and len(limited["staged"]) == 1
     fine, _ = _run_handler(monkeypatch, "SHADOW", failure_class="AI_NO_SIGNAL")
     assert fine["shadow"] == [(21, BARE)]
+
+
+def test_ai_first_mode_uses_ai_first_routing_records_contract_and_skips_shadow(monkeypatch):
+    off, _ = _run_handler(monkeypatch, None)
+    live, _ = _run_handler(monkeypatch, "AI_FIRST")
+    assert off["ai_first_calls"] == [] and off["live_records"] == []
+    assert live["ai_first_calls"] == [True]  # AI call really is passed
+    assert live["http_kwargs"] == [{"ai_only": True}] and off["http_kwargs"] == [{}]  # live AI-first skips regex in ai-service
+    assert live["shadow"] == []  # shadow is a different mode
+    strip = lambda r: {k: r[k] for k in ("staged", "replies", "jobs", "materialized")}
+    assert strip(live) == strip(off)  # staging, reply and jobs unchanged when the decision is the same
+    (rid, record), = live["live_records"]
+    assert rid == 21 and record["mode"] == "AI_FIRST" and record["contract"]["version"] == "extraction-contract-v1"
+
+
+def test_ai_first_is_off_for_other_values_and_without_ai_url(monkeypatch):
+    for value in ("ai_first", "AI-FIRST", "SHADOW", "OFF", ""):
+        rec, _ = _run_handler(monkeypatch, value)
+        assert rec["ai_first_calls"] == [], value
+
+
+def _ai_decision(stop):
+    from capitalguard.application.services.historical_ai_routing import RoutingDecision, AI_PARSED
+    data = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": stop,
+            "targets": [{"price": "110", "close_percent": 30.0}, {"price": "120", "close_percent": 70.0}]}
+    return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", data)
+
+
+def test_ai_first_unbound_price_is_staged_incomplete_and_marked_for_review(monkeypatch):
+    from capitalguard.application.services.temporal_decision_service import TemporalDecisionService as T
+    bad, _ = _run_handler(monkeypatch, "AI_FIRST", decision_override=_ai_decision("85"))  # 85 is not in the message
+    good, _ = _run_handler(monkeypatch, "AI_FIRST", decision_override=_ai_decision("90"))
+    (g_rid, g_rec), = good["live_records"]
+    (b_rid, b_rec), = bad["live_records"]
+    assert g_rec["needs_review"] is False and g_rec["gate"]["applied"] is False
+    assert b_rec["needs_review"] is True and b_rec["gate"] == {"applied": True, "unverified": ["stop_loss"]}
+    assert len(bad["staged"]) == 1
+
+
+def test_ai_first_record_write_failure_fails_closed(monkeypatch):
+    rec, _ = _run_handler(monkeypatch, "AI_FIRST", decision_override=_ai_decision("90"), store_result="ERROR")
+    assert len(rec["staged"]) == 1  # staging is not blocked
+    assert rec["receipt"].metadata_json.get("needs_review") is True
+    ok, _ = _run_handler(monkeypatch, "AI_FIRST", decision_override=_ai_decision("90"))
+    assert not ok["receipt"].metadata_json.get("needs_review")
+
+
+def test_receipt_needs_review_reads_record_and_flag():
+    from types import SimpleNamespace
+    class S:
+        def __init__(self, md): self.md = md
+        def get(self, model, rid): return SimpleNamespace(metadata_json=self.md)
+    f = h._receipt_needs_review
+    assert f(S({"needs_review": True}), 1) is True
+    assert f(S({"ai_routing": {"mode": "AI_FIRST", "needs_review": True}}), 1) is True
+    assert f(S({"ai_routing": {"mode": "AI_FIRST", "needs_review": False}}), 1) is False
+    assert f(S({"ai_routing": {"mode": "SHADOW", "needs_review": True}}), 1) is False
+    assert f(S({}), 1) is False and f(S({}), None) is False
+
+
+def test_cards_show_review_line_only_when_flagged():
+    from capitalguard.interfaces.telegram import presentation_adapter as pa
+    cand = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110", "percentage": 100}]}
+    assert "تحتاج مراجعة" in pa.build_single_result_card(cand, needs_review=True).text
+    assert "تحتاج مراجعة" not in pa.build_single_result_card(cand).text
+    summary = {"total_records": 1, "complete_records": 1, "incomplete_records": 0}
+    assert "تحتاج مراجعة" in pa.build_batch_summary(summary, extracted_items=[dict(cand, _needs_review=True)]).text
+    assert "تحتاج مراجعة" not in pa.build_batch_summary(summary, extracted_items=[cand]).text
+
+
+def _finalize_card_needs_review(monkeypatch, receipt_md):
+    import asyncio
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    class Session:
+        def get(self, model, rid):
+            if model is h.HistoricalForwardReceipt:
+                return SimpleNamespace(metadata_json=receipt_md)
+            return SimpleNamespace(metadata_json={})
+
+    @contextmanager
+    def scope():
+        yield Session()
+
+    record = {"raw_text": BARE, "metadata": {"forwarding_receipt_id": 5, "validation_status": "STAGED"}}
+    preview = SimpleNamespace(manifest={"records": [record]}, total_records=1, rejected_records=0, duplicate_records=0)
+
+    class Ingest:
+        def preview(self, session, batch_id):
+            return preview
+
+    class Fwd:
+        def auto_progress_canonical_batch(self, session, batch_id):
+            return {"status": "PENDING", "items": []}
+
+    seen = {}
+
+    def spy_card(data, **kw):
+        seen["needs_review"] = kw.get("needs_review")
+        return SimpleNamespace(text="t", reply_markup=None)
+
+    async def send(*a, **k):
+        return True
+
+    monkeypatch.setattr(h, "session_scope", scope)
+    monkeypatch.setattr(h, "FrictionlessIngestionService", Ingest)
+    monkeypatch.setattr(h, "HistoricalForwardingService", Fwd)
+    monkeypatch.setattr(h, "build_single_result_card", spy_card)
+    monkeypatch.setattr(h, "_label_possible_duplicates", lambda *a, **k: None)
+    monkeypatch.setattr(h, "_send_historical_html", send)
+    monkeypatch.setattr(h, "_safe_edit_historical_message", send)
+    ctx = SimpleNamespace(job=SimpleNamespace(data={"batch_id": 1, "chat_id": 2}), user_data={}, bot=SimpleNamespace())
+    asyncio.run(h._finalize_auto_batch_job(ctx))
+    return seen
+
+
+def test_finalize_passes_receipt_review_flag_to_card(monkeypatch):
+    assert _finalize_card_needs_review(monkeypatch, {"needs_review": True}) == {"needs_review": True}
+    assert _finalize_card_needs_review(monkeypatch, {}) == {"needs_review": False}
+
+
+def test_card_says_close_split_not_stated_only_when_parser_defaulted():
+    from capitalguard.interfaces.telegram import presentation_adapter as pa
+    def card(tp):
+        return pa.build_single_result_card({"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": tp}).text
+    default = [{"price": "110", "close_percent": 0.0, "pct_observed": False}, {"price": "120", "close_percent": 100.0, "pct_observed": False}]
+    stated = [{"price": "110", "close_percent": 50.0, "pct_observed": True}, {"price": "120", "close_percent": 50.0, "pct_observed": True}]
+    assert "غير مؤكدة" in card(default)
+    assert "غير مؤكدة" not in card(stated)
+    assert "غير مؤكدة" not in card([{"price": "110", "pct_observed": False}])  # a single target has no split
+    assert "غير مؤكدة" not in card([{"price": "110"}, {"price": "120"}])  # unknown flag is not claimed
+
+
+import pytest as _pt
+
+
+@_pt.fixture(autouse=True)
+def _legacy_local_authority(monkeypatch):
+    """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
+    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")

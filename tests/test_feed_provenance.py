@@ -377,6 +377,20 @@ async def test_router_writes_single_venue_cache_key_with_short_ttl(monkeypatch):
     monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", fake)
     svc = _svc()
     await _run_router(svc, [{"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1}])
+    # The router only records the latest price; the flush loop owns the Redis write (same key, value and ttl as before).
+    assert svc._price_cache_pending == {"price:FUTURES:BTCUSDT": 1.0}
+    import capitalguard.application.services.alert_service as mod
+    mod.PRICE_CACHE_FLUSH_INTERVAL_S, _old = 0.01, mod.PRICE_CACHE_FLUSH_INTERVAL_S
+    try:
+        flusher = asyncio.ensure_future(svc._price_cache_flush_loop())
+        await asyncio.sleep(0.1)
+        flusher.cancel()
+        try:
+            await flusher
+        except asyncio.CancelledError:
+            pass
+    finally:
+        mod.PRICE_CACHE_FLUSH_INTERVAL_S = _old
     assert fake.set_calls == [("price:FUTURES:BTCUSDT", 1.0, 10)]
     assert "BTCUSDT:Futures" in svc.symbol_tick_ages()
 
@@ -546,3 +560,236 @@ async def test_observed_head_gate_blocks_false_resync_done_after_failed_cycle():
     assert any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
     assert "BTCUSDT" not in client._degraded
     assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 12, 13, 14, 15]
+
+
+async def test_no_horizon_replay_never_drops_triggers_and_warns_once_per_key(monkeypatch, caplog):
+    """Out-of-band replay (no horizon entry) evaluates every current trigger on
+    every replayed tick; only the log is rate-limited (once per key per resync)."""
+    import logging
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    svc = _svc()
+    svc.active_triggers = {"BTCUSDT:Futures": [_trig(1), _trig(2)]}
+    svc.streamer = SimpleNamespace(replay_snapshot={})
+    ticks = [{"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99,
+              "replay": True, "venue_ts": 100 + i, "agg_id": i} for i in range(5)]
+    with caplog.at_level(logging.WARNING):
+        await _run_router(svc, ticks)
+    assert len(svc.core_eval_calls) == 10         # 5 ticks x 2 triggers: nothing skipped
+    assert {c[0]["id"] for c in svc.core_eval_calls} == {1, 2}
+    warns = [r for r in caplog.records if "without a horizon entry" in r.getMessage()]
+    assert len(warns) == 1                        # noise bounded
+    # after resync_done the next out-of-band episode warns again
+    await _run_router(svc, [{"control": "resync_done", "symbol": "BTCUSDT"}])
+    with caplog.at_level(logging.WARNING):
+        await _run_router(svc, ticks[:1])
+    assert len([r for r in caplog.records if "without a horizon entry" in r.getMessage()]) == 2
+
+
+async def test_symbol_recovers_after_capped_backfill_without_reconnect():
+    """After the failure budget is exhausted the symbol stays degraded, then a
+    cooldown grants a fresh budget and a verified resync clears it. No reconnect."""
+    state = {"fail": True}
+
+    async def rest(symbol, from_id, limit):
+        if state["fail"]:
+            raise RuntimeError("boom")
+        # healthy venue REST returns everything from fromId up to the head
+        return [{"a": i, "p": "100", "T": 1000 + i} for i in range(from_id, 15)]
+
+    client = BinanceWSClient(rest_get=rest)
+    client._BACKFILL_RETRY_SECONDS = 0.01
+    client._BACKFILL_EXHAUSTED_COOLDOWN = 0.05
+    seen = _Collector()
+    client.handler = seen
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=13))
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if client._backfill_failures.get("BTCUSDT", 0) >= client._BACKFILL_MAX_FAILURES:
+            break
+    assert "BTCUSDT" in client._degraded          # exhausted: fail-closed, still degraded
+    assert not any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
+
+    state["fail"] = False                          # venue REST healthy again; WS never reconnects
+    await client._route_tick(_tick(agg_id=14))     # live tick keeps flowing into the buffer
+    for _ in range(300):
+        await asyncio.sleep(0.01)
+        if "BTCUSDT" not in client._degraded:
+            break
+    await _drain(client)
+    assert "BTCUSDT" not in client._degraded
+    assert any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p)
+    replayed = [p["agg_id"] for p in seen.payloads if p.get("replay")]
+    assert replayed == sorted(replayed) and replayed[:2] == [11, 12]
+
+
+async def test_large_gap_collapses_to_windows_keeping_extremes_and_continuity():
+    """Past the exact-replay pages, each REST page becomes ONE window carrying
+    the low/high/close of every trade in it; continuity and resync_done are
+    unchanged."""
+    prices = {i: 100.0 + (i % 7) for i in range(11, 31)}   # ids 11..30
+    prices[22] = 50.0     # a deep wick inside a collapsed page
+    prices[27] = 200.0
+
+    async def rest(symbol, from_id, limit):
+        return [{"a": i, "p": str(prices[i]), "T": 1000 + i} for i in range(from_id, min(from_id + limit, 31))]
+
+    client = BinanceWSClient(rest_get=rest)
+    client._BACKFILL_PAGE_LIMIT = 4
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 1
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 0
+    seen = _Collector()
+    client.handler = seen
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=30))
+    await _drain(client)
+
+    ctl = [p["control"] for p in seen.payloads if "control" in p]
+    assert ctl == ["resync_start", "resync_done"]
+    assert "BTCUSDT" not in client._degraded
+    exact = [p for p in seen.payloads if p.get("replay") and not p.get("window")]
+    wins = [p for p in seen.payloads if p.get("window")]
+    assert [p["agg_id"] for p in exact][:4] == [11, 12, 13, 14]       # page 1 exact
+    assert wins, "later pages must be collapsed"
+    assert all(p["low"] <= p["close"] <= p["high"] for p in wins)
+    assert min(p["low"] for p in wins) == 50.0 and max(p["high"] for p in wins) == 200.0  # no wick lost
+    assert sum(p["window"] for p in wins) + len(exact) >= 19        # every trade accounted for (+ flushed buffer)
+    assert all(p["venue_ts"] <= p["venue_ts_end"] for p in wins)
+
+
+async def test_replay_window_evaluates_extremes_and_skips_window_spanning_a_stop_edit(monkeypatch, caplog):
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _FakeCache())
+    win = {"symbol": "BTCUSDT", "market": "Futures", "low": 90, "high": 110, "close": 100,
+           "replay": True, "venue_ts": 1000, "venue_ts_end": 2000, "window": 50, "agg_id": 50}
+    # no stop edit: the window's extremes reach the evaluator
+    svc = _svc()
+    svc.active_triggers = {"BTCUSDT:Futures": [_trig(1)]}
+    svc.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": {1}})
+    await _run_router(svc, [dict(win)])
+    assert len(svc.core_eval_calls) == 1
+    assert svc.core_eval_calls[0][1:4] == (Decimal("110"), Decimal("90"), Decimal("100")) or \
+        (svc.core_eval_calls[0][1], svc.core_eval_calls[0][2]) in ((Decimal("110"), Decimal("90")), (Decimal("90"), Decimal("110")))
+    # a stop edit INSIDE the window: that trigger is not judged by either stop
+    svc2 = _svc()
+    svc2.active_triggers = {"BTCUSDT:Futures": [_trig(1)]}
+    svc2.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": {1}})
+    svc2._stop_edits = {("recommendation", 1): [(0, Decimal("95")), (1500, Decimal("99"))]}
+    import logging
+    with caplog.at_level(logging.WARNING):
+        await _run_router(svc2, [dict(win)])
+    assert svc2.core_eval_calls == []
+    assert svc2._unverified_windows == 1 and svc2.unverified_windows() == 1
+    msgs = [r.getMessage() for r in caplog.records if "UNVERIFIED replay window" in r.getMessage()]
+    assert len(msgs) == 1 and "BTCUSDT:Futures" in msgs[0] and "id=1" in msgs[0] and "1000..2000" in msgs[0]
+    # an edit OUTSIDE the window still substitutes the stop in force at venue_ts
+    svc3 = _svc()
+    svc3.active_triggers = {"BTCUSDT:Futures": [_trig(1)]}
+    svc3.streamer = SimpleNamespace(replay_snapshot={"BTCUSDT:Futures": {1}})
+    svc3._stop_edits = {("recommendation", 1): [(0, Decimal("90")), (500, Decimal("95"))]}
+    await _run_router(svc3, [dict(win)])
+    assert len(svc3.core_eval_calls) == 1
+
+
+async def test_collapsed_pages_are_paced_under_the_rest_weight_budget():
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(d, *a, **k):
+        sleeps.append(d)
+        await real_sleep(0)
+
+    async def rest(symbol, from_id, limit):
+        return [{"a": i, "p": "100", "T": 1000 + i} for i in range(from_id, min(from_id + limit, 31))]
+
+    client = BinanceWSClient(rest_get=rest)
+    client._BACKFILL_PAGE_LIMIT = 4
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 1
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 1.0
+    client.handler = _Collector()
+    import capitalguard.infrastructure.market.ws_client as wc
+    orig = wc.asyncio.sleep
+    wc.asyncio.sleep = fake_sleep
+    try:
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(agg_id=30))
+        await _drain(client)
+    finally:
+        wc.asyncio.sleep = orig
+    pace = [d for d in sleeps if d == 1.0]
+    assert len(pace) >= 3            # every collapsed page waits; the exact page does not
+    # 60 calls/min x ~20 weight = 1200 = half of the ~2400/min budget
+    assert 60 / client._BACKFILL_COLLAPSED_PAGE_PACE * 20 <= 2400 / 2
+
+
+async def test_router_never_awaits_redis_and_flush_loop_writes_latest_price_with_timeout(monkeypatch):
+    """Redis is off the live path: a hung cache cannot stall the router; the flush loop writes the LATEST price and a hung write times out."""
+    import capitalguard.application.services.alert_service as mod
+    monkeypatch.setattr(mod, "PRICE_CACHE_FLUSH_INTERVAL_S", 0.02)
+    monkeypatch.setattr(mod, "PRICE_CACHE_WRITE_TIMEOUT_S", 0.05)
+    writes = []
+
+    class _HungCache:
+        async def set(self, key, value, ttl=60):
+            writes.append((key, value))
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", _HungCache())
+    svc = _svc()
+    router = asyncio.ensure_future(svc._route_ticks())
+    flusher = asyncio.ensure_future(svc._price_cache_flush_loop())
+    for i in range(1, 501):
+        await svc.price_queue.put({"symbol": "BTCUSDT", "market": "Futures", "low": i, "high": i, "close": i})
+    await asyncio.wait_for(svc.price_queue.join(), 2)  # drains although every cache write hangs
+    await asyncio.sleep(0.2)
+    for t in (router, flusher):
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+    assert writes and writes[0][0] == "price:FUTURES:BTCUSDT"
+    assert writes[0][1] <= 500
+
+
+async def test_flush_loop_writes_last_price_after_burst(monkeypatch):
+    import capitalguard.application.services.alert_service as mod
+    monkeypatch.setattr(mod, "PRICE_CACHE_FLUSH_INTERVAL_S", 0.02)
+    cache = _FakeCache()
+    monkeypatch.setattr("capitalguard.infrastructure.core_engine.core_cache", cache)
+    svc = _svc()
+    router = asyncio.ensure_future(svc._route_ticks())
+    flusher = asyncio.ensure_future(svc._price_cache_flush_loop())
+    for i in (1, 2, 3):
+        await svc.price_queue.put({"symbol": "BTCUSDT", "market": "Futures", "low": i, "high": i, "close": i})
+    await asyncio.wait_for(svc.price_queue.join(), 2)
+    await asyncio.sleep(0.15)
+    for t in (router, flusher):
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+    assert cache.set_calls and cache.set_calls[-1][1] == 3.0
+
+
+def test_health_snapshot_reports_pull_rate_and_samples_loop_thread_only_when_backed_up():
+    import threading
+    svc = _svc()
+    svc._bg_thread = threading.main_thread()
+    line = svc._health_snapshot()
+    assert "pulls_last_interval=0" in line and "loop_hot" not in line
+    svc._router_pulled = 7
+    assert "pulls_last_interval=7" in svc._health_snapshot()
+    hot = svc._sample_loop_thread(samples=3, interval_s=0.001)
+    assert hot.startswith("loop_hot=[(")
+
+
+def test_trigger_index_counts_are_counts_only_and_logged_hourly():
+    svc = _svc()
+    svc.active_triggers = {"BTCUSDT:Futures": [_trig(1)], "ADAUSDT:Spot": [_trig(2)]}
+    svc.streamer = SimpleNamespace(_subscribed_symbols={"BTCUSDT", "ADAUSDT"}, active_triggers_ref=svc.active_triggers)
+    line = svc._health_snapshot()
+    assert "TriggerIndex: keys=2 triggers=2" in line and "subscribed_with_futures_trigger=1" in line
+    assert "streamer_ref_is_current_index=True" in line
+    assert "BTCUSDT" not in line and "100" not in line.split("TriggerIndex")[1].split("|")[0]
+    assert "TriggerIndex" not in svc._health_snapshot()  # once per hour

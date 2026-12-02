@@ -94,3 +94,80 @@ def test_complete_extraction_stays_visible_when_semantic_work_is_deferred():
 def test_deferred_replay_explains_result_without_exposing_internal_block_reason():
     view=build_single_result_card({"asset":"BTCUSDT","side":"LONG","entry":"100","stop_loss":"90","targets":[{"price":"110"}]},temporal_route="HISTORICAL_CANDIDATE",internal_status="SEMANTIC_REVIEW_REQUIRED",replay_result={"replay_status":"BLOCKED","reason":"SEMANTIC_REVIEW_REQUIRED"})
     assert "المحاكاة التاريخية مؤجلة؛ نتيجة الاستخراج جاهزة." in view.text and "SEMANTIC_REVIEW_REQUIRED" not in view.text and "AUTO_PROGRESS_BLOCKED" not in view.text
+
+
+def test_duplicate_single_card_has_an_explicit_notice_but_preserves_the_previous_replay_result():
+    candidate = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "90", "targets": ["110"]}
+    normal = build_single_result_card(candidate)
+    duplicate = build_single_result_card(candidate, replay_result={"duplicate": True, "status": "ALREADY_REGISTERED", "replay_status": "REPLAY_FAILED"})
+    assert "سبق تسجيل" not in normal.text
+    assert "سبق تسجيل هذه الرسالة" in duplicate.text and "لم تُنشأ توصية جديدة" in duplicate.text
+    assert "تعذر إكمال المحاكاة" in duplicate.text  # previous replay failure remains honest, not hidden by duplicate badge
+    assert "BTCUSDT" in duplicate.text and "110" in duplicate.text
+
+
+def test_duplicate_single_card_can_use_the_canonical_resolution_even_without_progression():
+    duplicate = build_single_result_card({"asset": "BTCUSDT", "_duplicate_resolution": {"status": "ALREADY_REGISTERED"}})
+    assert "سبق تسجيل هذه الرسالة" in duplicate.text
+
+
+def test_all_duplicate_batch_is_not_worded_as_a_registration_failure():
+    view = build_batch_summary({"total_records": 28, "duplicate_records": 28, "replay_status": "ALREADY_REGISTERED"})
+    assert "سبق تسجيلها من المصدر نفسه: 28" in view.text and "لم تُنشأ توصيات جديدة" in view.text
+    assert "حالة المحاكاة تخص السجلات السابقة" in view.text
+
+
+def test_mixed_new_and_duplicate_batch_never_claims_every_message_already_exists():
+    for status in ("COMPLETED", "PARTIAL", "ALREADY_REGISTERED"):
+        text = build_batch_summary({"total_records": 5, "complete_records": 3, "duplicate_records": 2, "replay_status": status}).text
+        assert "كل الرسائل مسجلة" not in text
+        assert "سبق تسجيلها من المصدر نفسه: 2" in text
+
+
+_ZERO_NOTE = "لم يُرسل أي عنصر إلى المحاكاة"
+
+
+def _zero_summary(**over):
+    base = {"total_records": 5, "processed_records": 5, "complete_records": 5, "replay_status": "PARTIAL",
+            "replay_completed_records": 0, "replay_failed_records": 0, "replay_pending_records": 0, "replay_cycle_completed": True}
+    base.update(over)
+    return base
+
+
+def test_zero_eligible_note_shown_for_explicit_partial():
+    text = build_batch_summary(_zero_summary()).text
+    assert _ZERO_NOTE in text
+    assert "اكتمل الاستخراج" in text
+
+
+def test_zero_eligible_note_hidden_for_missing_or_other_status():
+    for status in ("", None, "PENDING", "NOT_STARTED", "BLOCKED", "REVIEW_REQUIRED", "COMPLETED", "ALREADY_REGISTERED"):
+        assert _ZERO_NOTE not in build_batch_summary(_zero_summary(replay_status=status)).text
+
+
+def test_zero_eligible_note_hidden_with_duplicates_or_review():
+    assert _ZERO_NOTE not in build_batch_summary(_zero_summary(duplicate_records=2)).text
+    assert _ZERO_NOTE not in build_batch_summary(_zero_summary(review_required_records=1)).text
+
+
+def test_zero_eligible_note_never_says_extraction_complete_on_partial_card():
+    assert "اكتمل الاستخراج" not in build_batch_summary(_zero_summary(processed_records=3, complete_records=3)).text
+
+
+def test_zero_eligible_incomplete_records_replace_complete_sentence():
+    text = build_batch_summary(_zero_summary(complete_records=3, incomplete_records=2)).text
+    assert "اكتمل الاستخراج" not in text
+    assert "بعض العناصر تحتاج استكمالًا" in text
+
+
+def test_zero_eligible_note_hidden_when_no_progression_cycle_completed():
+    for over in ({"replay_cycle_completed": False}, {"replay_cycle_completed": None}):
+        s = _zero_summary(**over)
+        assert _ZERO_NOTE not in build_batch_summary(s).text
+    s = _zero_summary(); del s["replay_cycle_completed"]
+    assert _ZERO_NOTE not in build_batch_summary(s).text
+
+
+def test_zero_eligible_note_absent_when_something_replayed():
+    text = build_batch_summary(_zero_summary(replay_status="COMPLETED", replay_completed_records=5)).text
+    assert _ZERO_NOTE not in text

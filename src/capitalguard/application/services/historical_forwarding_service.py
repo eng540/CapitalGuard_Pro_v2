@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import logging
 from typing import Any, Iterable, Mapping
 
@@ -37,6 +38,42 @@ from .historical_signal_service import HistoricalSignalService, HistoricalSignal
 
 logger = logging.getLogger(__name__)
 
+
+
+_GATE_LOG = logging.getLogger(__name__)
+
+
+def _safe_validation_reason(exc: BaseException) -> str:
+    """Static message of our own validation error only; every other exception logs nothing but its type."""
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+
+    if isinstance(exc, HistoricalSignalValidationError):
+        return str(exc)[:200]
+    if isinstance(exc, ValueError) and str(exc).startswith(("Historical bounds", "Historical coverage", "Unsupported historical interval", "max_pages")):
+        return str(exc)[:200]  # only our own static bounds/interval messages, so a failed replay is diagnosable
+    return "-"
+
+
+def _safe_error_detail(exc: BaseException) -> str:
+    """Where a replay error was raised (module:function:line of the innermost frame) and its message with quoted text and
+    long digit runs masked. For diagnosing a code error without logging prices, ids or provider bodies."""
+    import re
+    import traceback
+
+    try:
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        where = f"{frame.filename.rsplit('/', 1)[-1]}:{frame.name}:{frame.lineno}"
+    except (IndexError, AttributeError):
+        where = "-"
+    # Whitelist: only short plain lowercase words survive. Anything with digits, capitals, hyphens or quotes is masked.
+    words = [w if re.fullmatch(r"[a-z]{1,16}", w) else "#" for w in re.split(r"\s+", str(exc).strip())[:24]]
+    text = " ".join(words)[:160]
+    try:
+        app = [f for f in traceback.extract_tb(exc.__traceback__) if "capitalguard" in f.filename.replace("\\", "/")]
+        app_where = f"{app[-1].filename.rsplit('/', 1)[-1]}:{app[-1].name}:{app[-1].lineno}" if app else "-"
+    except (IndexError, AttributeError):
+        app_where = "-"
+    return f"{type(exc).__name__}@{where} app={app_where} msg={text or '-'}"
 
 @dataclass(frozen=True)
 class ForwardedMessageInput:
@@ -74,6 +111,20 @@ class _StaticCandleProvider:
 
     def fetch(self, **kwargs):
         return list(self.candles), self.endpoint
+
+
+def _plain_number(value):
+    """A stored decimal string without padding zeros ("150.00000000" -> "150"); anything else is returned unchanged."""
+    if value in (None, ""):
+        return value
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return value
+    if not number.is_finite():
+        return value
+    text = format(number, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 class HistoricalForwardingService:
@@ -244,6 +295,7 @@ class HistoricalForwardingService:
         *,
         source_chat_id: int,
         source_message_id: int,
+        requesting_user_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Resolve duplicate identity strictly by Telegram source chat + message ID.
 
@@ -273,7 +325,7 @@ class HistoricalForwardingService:
             .where(
                 HistoricalMessageRevision.message_id == canonical.id,
             )
-            .order_by(HistoricalReplayRun.completed_at.desc(), HistoricalReplayRun.id.desc())
+            .order_by(HistoricalReplayRun.id.desc())  # newest run; completed_at is NULL on FAILED runs and sorts first in Postgres DESC
         ).scalars().first()
 
         previous_receipt = session.execute(
@@ -285,6 +337,16 @@ class HistoricalForwardingService:
             .where(HistoricalMessageRevision.message_id == canonical.id)
             .order_by(HistoricalForwardReceipt.id.desc())
         ).scalars().first()
+
+        registered = session.execute(
+            select(HistoricalMessageRevision.id)
+            .where(HistoricalMessageRevision.message_id == canonical.id, HistoricalMessageRevision.evidence_id.is_not(None))
+            .limit(1)
+        ).first()
+        if registered is None and replay is None:
+            # The earlier observation never became evidence (no signal, no replay): there is nothing registered to
+            # reuse, so this forward is a new observation of the message and is processed from its own full reading.
+            return None
 
         replay_payload = None
         canonical_signal_payload = None
@@ -299,6 +361,8 @@ class HistoricalForwardingService:
                 "termination_reason": result.get("termination_reason"),
                 "exit_timestamp": result.get("exit_timestamp"),
                 "coverage_status": replay.coverage_status,
+                "coverage_ratio": float(replay.coverage_ratio) if replay.coverage_ratio is not None else None,
+                "failure_reason": replay.failure_reason,
                 "run_id": replay.id,
                 "run_ref": replay.run_ref,
             }
@@ -317,12 +381,45 @@ class HistoricalForwardingService:
                     "public_ref": signal.public_ref,
                 }
 
+        # The stored reading is a fallback for a first card that never became a signal, and only the same user's own
+        # earlier receipt is used (its market assumption and policy fields belong to that user's request).
+        own_receipt = None
+        own_receipt_for_range = None
+        if requesting_user_id is not None:
+            own_receipt_for_range = session.execute(
+                select(HistoricalForwardReceipt)
+                .join(HistoricalMessageRevision, HistoricalMessageRevision.receipt_id == HistoricalForwardReceipt.id)
+                .where(HistoricalMessageRevision.message_id == canonical.id, HistoricalForwardReceipt.forwarding_user_id == requesting_user_id)
+                .order_by(HistoricalForwardReceipt.id.desc())
+            ).scalars().first()
+
+        if canonical_signal_payload is None:
+            own_receipt = own_receipt_for_range
+        elif own_receipt_for_range is not None:
+            # Display only: the signal stores the first entry price; the second price of a stated range lives in the
+            # same user's first reading. It is added only when that reading's entry is the signal's entry.
+            first = dict(((own_receipt_for_range.metadata_json or {}).get("semantic_projection") or {}).get("canonical") or {})
+            high = first.get("entry_high")
+            try:
+                if (high not in (None, "")
+                        and Decimal(str(first.get("entry"))) == Decimal(str(canonical_signal_payload.get("entry")))
+                        and Decimal(str(first.get("stop_loss"))) == Decimal(str(canonical_signal_payload.get("stop_loss")))):
+                    canonical_signal_payload["entry_high"] = str(high)
+            except (InvalidOperation, ValueError, TypeError):
+                logging.getLogger(__name__).warning("duplicate entry range skipped: stored prices not numeric")
+        if canonical_signal_payload is not None:
+            for key in ("entry", "stop_loss"):
+                canonical_signal_payload[key] = _plain_number(canonical_signal_payload.get(key))
         return {
             "canonical_message_id": canonical.id,
             "previous_receipt_id": previous_receipt.id if previous_receipt else None,
             "previous_revision_id": None,
             "replay": replay_payload,
             "canonical_signal": canonical_signal_payload,
+            # When the first extraction needed completion or had conflicting values, no signal exists yet:
+            # the stored reading from the first receipt is the only record of the values, so the duplicate card shows it.
+            "previous_semantic_projection": dict((own_receipt.metadata_json or {}).get("semantic_projection") or {}) if own_receipt is not None else {},
+            "previous_decision_reading": dict((own_receipt.metadata_json or {}).get("decision_reading") or {}) if own_receipt is not None else {},
             "status": "ALREADY_REGISTERED",
         }
 
@@ -444,6 +541,7 @@ class HistoricalForwardingService:
                 session,
                 source_chat_id=source_chat_id,
                 source_message_id=int(message.source_message_id),
+                requesting_user_id=message.forwarding_user_id,
             )
             if duplicate_resolution is not None:
                 validation_status = "DUPLICATE"
@@ -598,6 +696,108 @@ class HistoricalForwardingService:
             raise HistoricalSignalValidationError("Unsupported replay interval")
 
     @staticmethod
+    def _persistable_items(items: list) -> list:
+        """The stored batch summary is reused as final once its receipts are ingested. A transient zones state (no
+        completed candle yet, data unavailable, budget spent) must not become that final record: it is shown on the
+        card of this pass but not stored, so a stored record never claims a verdict the data did not support."""
+        out = []
+        for it in items:
+            z = it.get("zones") if isinstance(it, dict) else None
+            if isinstance(z, dict) and z.get("status") in ("UNAVAILABLE", "NO_DATA"):
+                it = {k: v for k, v in it.items() if k != "zones"}
+            out.append(it)
+        return out
+
+    ZONES_FETCH_BUDGET = 3  # provider fetches for the zone overlay per auto-progress batch
+
+    def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int) -> int:
+        """Three-zone simulation for a ranged post (display + measurement overlay; the simulator is unchanged).
+        Reads only the receipt's own reading for the range. Reuses the replay's own candles when it kept them, else one
+        bounded fetch (budgeted per batch). Never raises. Returns the remaining fetch budget."""
+        try:
+            from .entry_zone_overlay import compute_overlay, entry_high_from_metadata
+            high = entry_high_from_metadata(getattr(receipt, "metadata_json", None), signal.entry, signal.stop_loss)
+            if high is None:
+                return budget
+            run = replay.get("run") if isinstance(replay, dict) else None
+            kept = replay.get("measurement_candles") if isinstance(replay, dict) else None
+            prov = provider
+            # Series: the signal's own market is never switched (inferred-from-leverage FUTURES included). Only when the
+            # signal has none, take the series the replay itself actually used (it redoes a run on SPOT when FUTURES
+            # cannot serve the symbol, e.g. PEPE trades as 1000PEPEUSDT there), so zones and replay share one series.
+            used_series = None
+            if not getattr(signal, "market", None) and isinstance(replay, dict):
+                used_series = str(replay.get("assumed_market") or "").upper() or None
+            window_end = getattr(run, "exit_timestamp", None) or end
+            kw = dict(asset=self.replay_service._provider_symbol(signal), market=self.replay_service._fetch_market(signal),
+                      side=str(signal.side or ""), entry=signal.entry, entry_high=high, stop_loss=signal.stop_loss,
+                      targets=[t for t in (signal.targets or []) if isinstance(t, dict)],
+                      decision_time=self._utc(signal.decision_timestamp), end_time=self._utc(window_end))
+            if used_series in ("FUTURES", "SPOT"):
+                kw["market"] = used_series
+            z = compute_overlay(prov, candles=kept, **kw) if kept else {"status": "NEEDS_FETCH"}
+            if isinstance(z, dict) and z.get("status") == "NEEDS_FETCH":
+                if budget <= 0:
+                    item["zones"] = {"status": "UNAVAILABLE", "reason": "BUDGET"}
+                    return budget
+                budget -= 1
+                if prov is None:
+                    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+                    from .entry_zone_overlay import MAX_PAGES
+                    prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
+                z = compute_overlay(prov, **kw)
+            if z:
+                if isinstance(z, dict) and z.get("status") == "OK":
+                    z["market_used"] = kw.get("market")
+                item["zones"] = z
+        except Exception as exc:  # noqa: BLE001 - never breaks the replay item; only the type is logged
+            logging.getLogger(__name__).warning("entry zones skipped: error_type=%s", type(exc).__name__)
+        return budget
+
+    @staticmethod
+    def _attach_measurement(item: dict, signal, events, replay: dict, status: str, start) -> None:
+        """Engine-computed measurement for the card; or a static reason code when there is nothing to measure."""
+        from decimal import Decimal
+        from .replay_measurement import Levels, measure
+
+        rj = getattr(replay.get("run"), "result_json", None)
+        rj = rj if isinstance(rj, dict) else {}
+        for flag in ("activation_risk", "entry_ambiguity"):   # old-card warnings, carried so the measurement card still shows them
+            if rj.get(flag) or replay.get(flag):
+                item[flag] = True
+        if replay.get("termination_reason") and not item.get("termination_reason"):
+            item["termination_reason"] = replay.get("termination_reason")
+        try:
+            # Mirror the engine's own target filter exactly (skip priceless and duplicate-price targets) so TPn indexes match.
+            raw_targets = [t for t in (signal.targets or []) if isinstance(t, dict)]
+            targets, seen = [], set()
+            for t in raw_targets:
+                if t.get("price") is None or Decimal(str(t["price"])) in seen:
+                    continue
+                seen.add(Decimal(str(t["price"]))); targets.append(t)
+            dropped = len(targets) != len(raw_targets)
+            levels = [Decimal(str(t["price"])) for t in targets]
+            pcts = [Decimal(str(t["close_percent"])) / 100 for t in targets] if targets and all(t.get("close_percent") for t in targets) else None
+            if pcts is not None and abs(sum(pcts) - 1) > Decimal("0.001"):
+                pcts = None
+            if events and signal.entry is not None and signal.stop_loss is not None and signal.side and levels:
+                item["measurement"] = measure(
+                    Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)), tuple(levels), tuple(pcts) if pcts else None),
+                    events, replay.get("measurement_candles"), window_start=start)
+                if dropped:
+                    item["measurement"]["targets_renumbered"] = True
+                return
+        except Exception as exc:  # noqa: BLE001 - a measurement problem must not break the replay item; only the type is logged
+            logging.getLogger(__name__).warning("measurement failed: error_type=%s", type(exc).__name__)
+        reason = str(replay.get("failure_reason") or "")
+        if status == "FAILED":
+            item["measurement_unavailable"] = "PROVIDER_ERROR"
+        elif status == "REPLAY_PARTIAL" and "no evidence" in reason:
+            item["measurement_unavailable"] = "NO_COMPLETED_CANDLE"
+        elif status == "REPLAY_PARTIAL":
+            item["measurement_unavailable"] = "PARTIAL_COVERAGE"
+
+    @staticmethod
     def _auto_replay_interval(start: datetime, end: datetime) -> str:
         age_seconds = max(0, int((end - start).total_seconds()))
         if age_seconds <= 2 * 24 * 60 * 60:
@@ -626,6 +826,60 @@ class HistoricalForwardingService:
         if "ACTIVATED" in event_types:
             return "ACTIVE_POSITION"
         return "PENDING_ORDER"
+
+    @staticmethod
+    def _item_from_db(session: Session, receipt: HistoricalForwardReceipt) -> dict[str, Any]:
+        """A summary item rebuilt from stored rows: the newest replay run of the receipt's materialization, if any."""
+        item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REPLAY_PENDING", "recovered_from_db": True}
+        revision = session.execute(
+            select(HistoricalMessageRevision)
+            .where(HistoricalMessageRevision.receipt_id == receipt.id)
+            .order_by(HistoricalMessageRevision.revision_number.desc())
+        ).scalars().first()
+        materialization = None
+        if revision is not None:
+            materialization = session.execute(
+                select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.revision_id == revision.id)
+            ).scalars().first()
+        if materialization is None:
+            # Nothing was ever materialized for this receipt. It is shown with its reason; it is not queued for review.
+            item.update({"status": "NOT_MATERIALIZED", "replay_status": "NOT_MATERIALIZED",
+                         "materialization_status": "NONE", "reason": "NO_MATERIALIZATION_RECORD"})
+            return item
+        item.update({"materialization_status": "MATERIALIZED", "signal_id": getattr(materialization, "signal_id", None)})
+        run = session.execute(
+            select(HistoricalReplayRun)
+            .where(HistoricalReplayRun.materialization_id == materialization.id)
+            .order_by(HistoricalReplayRun.id.desc())
+        ).scalars().first()
+        if run is None:
+            item.update({"status": "REPLAY_NOT_RUN", "replay_status": "REPLAY_PENDING", "reason": "NO_REPLAY_RUN_RECORDED"})
+            return item
+        result = dict(run.result_json or {})
+        events = result.get("events") or []
+        status = str(run.status)
+        if status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
+            item_status = "REPLAYED"
+        elif status == "REPLAY_PARTIAL":
+            item_status = "REPLAY_PARTIAL"
+        elif status in {"FAILED", "REPLAY_FAILED"}:
+            item_status = "REPLAY_FAILED"
+        else:
+            # Running, queued or any status this code does not know is pending, never reported as a failure.
+            item_status = "REPLAY_PENDING"
+            status = "REPLAY_PENDING"
+        item.update({
+            "status": item_status,
+            "replay_status": status,
+            "event_count": result.get("event_count", len(events)),
+            "last_event": events[-1].get("type") if events else None,
+            "lifecycle_status": result.get("lifecycle_status"),
+            "coverage_status": run.coverage_status,
+            "replay_run_id": run.id,
+            "decision_time_source": (getattr(materialization, "provenance_json", None) or {}).get("decision_time_source"),
+            "decision_timestamp": HistoricalForwardingService._utc(materialization.signal.decision_timestamp).isoformat() if getattr(materialization, "signal", None) is not None else None,
+        })
+        return item
 
     def _canonical_auto_batch(self, session: Session, batch: HistoricalImportBatch) -> bool:
         """Allow historical replay from genuine forwards without claiming trust.
@@ -710,6 +964,7 @@ class HistoricalForwardingService:
                 "items": existing_summary.get("items", []),
             }
         items: list[dict[str, Any]] = []
+        zones_budget = self.ZONES_FETCH_BUDGET
         progressed = 0
         review_required = 0
         failed = 0
@@ -725,6 +980,7 @@ class HistoricalForwardingService:
                     refreshed = self._duplicate_resolution(
                         session, source_chat_id=int(receipt.source_chat_id),
                         source_message_id=int(receipt.source_message_id),
+                        requesting_user_id=receipt.forwarding_user_id,
                     )
                     if refreshed is not None:
                         resolution = refreshed
@@ -759,6 +1015,14 @@ class HistoricalForwardingService:
                             else:
                                 failed += 1
                                 replay_statuses.append(healed_status)
+                    except HistoricalSignalValidationError as exc:
+                        # The earlier receipt never became a replayable signal: say so honestly (review), not "failed".
+                        review_required += 1
+                        replay = {**replay, "replay_status": "REVIEW_REQUIRED", "retry_error_type": type(exc).__name__,
+                                  "reason": "PREVIOUS_RECEIPT_NOT_MATERIALIZED"}
+                        resolution["replay"] = replay
+                        receipt.metadata_json = {**(receipt.metadata_json or {}), "duplicate_resolution": resolution}
+                        session.flush()
                     except Exception as exc:
                         failed += 1
                         replay = {**replay, "replay_status": "FAILED", "retry_error_type": type(exc).__name__}
@@ -788,6 +1052,10 @@ class HistoricalForwardingService:
             if receipt.validation_status != "STAGED":
                 if receipt.id in previous_by_receipt:
                     items.append(previous_by_receipt[receipt.id])
+                elif receipt.validation_status == "INGESTED":
+                    # Already ingested by an earlier pass whose summary was not kept: report what the database holds
+                    # instead of an empty list (which printed 0 / 0 / 0 for items that had in fact been simulated).
+                    items.append(self._item_from_db(session, receipt))
                 continue
             item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REVIEW_REQUIRED"}
             signal = None
@@ -822,6 +1090,14 @@ class HistoricalForwardingService:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_NOT_FOUND")
                     projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
                     if projection.get("status") != "SUCCESS":
+                        # Field NAMES only, never values: names the real blocker without leaking message content.
+                        _GATE_LOG.warning(
+                            "Semantic gate blocked receipt_id=%s status=%s missing=%s conflicting=%s",
+                            receipt.id,
+                            str(projection.get("status"))[:32],
+                            [str(n)[:32] for n in (projection.get("missing_fields") or [])][:10],
+                            [str(n)[:32] for n in (projection.get("conflicting_fields") or [])][:10],
+                        )
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
                     if draft.status not in {"DRAFT", "REVIEW_REQUIRED"}:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_REVIEW_REQUIRED")
@@ -829,22 +1105,28 @@ class HistoricalForwardingService:
                     # boundary for genuine Telegram forwards. The adjudicator may still
                     # have marked the draft REVIEW_REQUIRED because extracted candidates
                     # start as PENDING; AUTO progression accepts those candidates below.
+                    from capitalguard.application.services.historical_single_truth import single_truth_record, projection_from_record
+                    st_record = single_truth_record(session, receipt.id, HistoricalForwardReceipt)
+                    st_mode = st_record is not None
+                    if st_mode and projection_from_record(st_record, {}, None).get("status") != "SUCCESS":
+                        raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED")
                     candidate_ids = self.materialization_service._flatten_candidate_ids(draft.evidence_chain_json)
                     candidates = session.execute(
                         select(HistoricalFinancialCandidate).where(HistoricalFinancialCandidate.id.in_(candidate_ids))
                     ).scalars().all() if candidate_ids else []
-                    if not candidate_ids or len(candidates) != len(candidate_ids):
+                    if (not candidate_ids or len(candidates) != len(candidate_ids)) and not st_mode:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:CANDIDATE_PROVENANCE_INCOMPLETE")
-                    if any(candidate.status != "CANDIDATE" for candidate in candidates):
+                    if any(candidate.status != "CANDIDATE" for candidate in candidates) and not st_mode:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:CANDIDATE_CONFLICT")
                     # REVIEW_REQUIRED is an internal adjudication state. A complete
                     # semantic projection is the system-policy acceptance boundary;
                     # genuine field conflicts were already rejected by candidate.status
                     # above, so this state must not block informational historical replay.
-                    if any(candidate.review_status not in {"PENDING", "ACCEPTED", "REVIEW_REQUIRED"} for candidate in candidates):
+                    if any(candidate.review_status not in {"PENDING", "ACCEPTED", "REVIEW_REQUIRED"} for candidate in candidates) and not st_mode:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:CANDIDATE_REVIEW_REQUIRED")
                     for candidate in candidates:
-                        candidate.review_status = "ACCEPTED"
+                        if not st_mode:
+                            candidate.review_status = "ACCEPTED"
                     draft.status = "ACCEPTED"
                     draft.reviewed_at = datetime.now(timezone.utc)
                     draft.review_note = "Accepted by HISTORICAL_AUTO_PROGRESS_V1; this is a system policy action, not owner review."
@@ -897,74 +1179,108 @@ class HistoricalForwardingService:
 
             # Network/provider work happens after the G5 savepoint has released.
             interval = self._auto_replay_interval(start, end)
-            try:
-                with session.begin_nested():
-                    replay = self.replay_service.replay_g6(
-                        session,
-                        signal_id=signal.id,
-                        materialization_id=materialization.id,
-                        start=start,
-                        replay_end=end,
-                        interval=interval,
-                        limit=limit,
-                        provider=provider,
+            if interval == "1d":
+                # A first-time forward of an old signal takes the same adaptive path as a re-forward (daily to find the day, 1m to resolve it).
+                interval = "1m"
+            adaptive_fallback_used = False
+            while True:
+                replay_returned = False
+                try:
+                    with session.begin_nested():
+                        replay = self.replay_service.replay_g6(
+                            session,
+                            signal_id=signal.id,
+                            materialization_id=materialization.id,
+                            start=start,
+                            replay_end=end,
+                            interval=interval,
+                            limit=limit,
+                            provider=provider,
+                        )
+                        replay_returned = True  # a retry is only safe when replay_g6 itself raised: nothing after it ran
+                        item["market_assumed"] = bool(replay.get("market_assumed"))
+                        item["assumed_market"] = replay.get("assumed_market")
+                        item["market_fallback"] = bool(replay.get("market_fallback"))
+                        events = replay.get("events") or []
+                        result_status = str(replay.get("status") or "FAILED")
+                        run = replay.get("run")
+                        coverage = replay.get("coverage")
+                        coverage_status = getattr(run, "coverage_status", None) or (coverage.status.value if coverage else None)
+                        coverage_ratio = getattr(run, "coverage_ratio", None)
+                        if coverage_ratio is None and coverage is not None:
+                            coverage_ratio = coverage.coverage_ratio
+                        actual_start = getattr(run, "actual_start", None) or (coverage.actual_start if coverage else None)
+                        actual_end = getattr(run, "actual_end", None) or (coverage.actual_end if coverage else None)
+                        item.update({
+                            "status": "REPLAYED" if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} else "REPLAY_PARTIAL" if result_status == "REPLAY_PARTIAL" else "REPLAY_FAILED",
+                            "replay_status": result_status,
+                            "event_count": len(events),
+                            "last_event": getattr(events[-1], "event_type", None) if events else None,
+                            "lifecycle_status": self._lifecycle_status(signal, events),
+                            "interval": interval,
+                            "coverage_status": coverage_status,
+                            "replay_run_id": getattr(run, "id", None),
+                            "coverage_ratio": coverage_ratio,
+                            "coverage_start": actual_start.isoformat() if actual_start else None,
+                            "coverage_end": actual_end.isoformat() if actual_end else None,
+                            "decision_time_source": (getattr(materialization, "provenance_json", None) or {}).get("decision_time_source"),
+                            "decision_timestamp": self._utc(signal.decision_timestamp).isoformat(),
+                        })
+                        replay_statuses.append(result_status)
+                        self._attach_measurement(item, signal, events, replay, result_status, start)
+                        if result_status == "FAILED":
+                            # The provider/validation message is one of our own static strings (never a raw upstream body).
+                            failure_reason = str(replay.get("failure_reason") or getattr(run, "failure_reason", None) or "")[:200]
+                            item["failure_reason"] = failure_reason or None
+                            # Only a provider failure reaches here (other exceptions are re-raised by the replay service).
+                            item["failure_code"] = "PROVIDER_UNAVAILABLE"
+                            logging.getLogger(__name__).warning(
+                                "G6 replay run failed: receipt_id=%s signal_id=%s interval=%s reason=%s",
+                                receipt.id, signal.id, interval, failure_reason or "-")
+                        if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
+                            pass
+                        elif result_status == "REPLAY_PARTIAL":
+                            partial += 1
+                        elif result_status == "REPLAY_FAILED":
+                            failed += 1
+                        else:
+                            failed += 1
+                    if replay_returned:
+                        # Outside the savepoint (the fetch is network work); a per-batch fetch budget keeps provider load bounded.
+                        zones_budget = self._attach_zones(item, receipt, signal, replay, provider, end, zones_budget)
+                    break
+                except Exception as exc:
+                    if not replay_returned and not adaptive_fallback_used and interval != "1m" and not isinstance(exc, HistoricalSignalValidationError):
+                        adaptive_fallback_used = True
+                        item["adaptive_fallback"] = True  # internal flag for counting, not shown on the card
+                        logging.getLogger(__name__).warning("G6 replay retry on adaptive path: receipt_id=%s from_interval=%s detail=%s", receipt.id, interval, _safe_error_detail(exc))
+                        interval = "1m"
+                        continue
+                    logging.getLogger(__name__).error(
+                        "G6 batch replay failed (%s): receipt_id=%s signal_id=%s materialization_id=%s "
+                        "interval=%s replay_end=%s validation_reason=%s detail=%s",
+                        type(exc).__name__,
+                        receipt.id,
+                        getattr(signal, "id", None),
+                        getattr(materialization, "id", None),
+                        interval,
+                        end.isoformat(),
+                        _safe_validation_reason(exc),
+                        _safe_error_detail(exc),
                     )
-                    events = replay.get("events") or []
-                    result_status = str(replay.get("status") or "FAILED")
-                    run = replay.get("run")
-                    coverage = replay.get("coverage")
-                    coverage_status = getattr(run, "coverage_status", None) or (coverage.status.value if coverage else None)
-                    coverage_ratio = getattr(run, "coverage_ratio", None)
-                    if coverage_ratio is None and coverage is not None:
-                        coverage_ratio = coverage.coverage_ratio
-                    actual_start = getattr(run, "actual_start", None) or (coverage.actual_start if coverage else None)
-                    actual_end = getattr(run, "actual_end", None) or (coverage.actual_end if coverage else None)
+                    # Type only: raw provider/runtime exception text is not safe API output.
+                    error_message = f"[{type(exc).__name__}] replay failed; G5 evidence was preserved."
                     item.update({
-                        "status": "REPLAYED" if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} else "REPLAY_PARTIAL" if result_status == "REPLAY_PARTIAL" else "REPLAY_FAILED",
-                        "replay_status": result_status,
-                        "event_count": len(events),
-                        "last_event": getattr(events[-1], "event_type", None) if events else None,
-                        "lifecycle_status": self._lifecycle_status(signal, events),
+                        "status": "REPLAY_FAILED",
+                        "replay_status": "FAILED",
+                        "reason": error_message,
+                        "error_type": type(exc).__name__,
+                        "error_message": "replay failed",
                         "interval": interval,
-                        "coverage_status": coverage_status,
-                        "replay_run_id": getattr(run, "id", None),
-                        "coverage_ratio": coverage_ratio,
-                        "coverage_start": actual_start.isoformat() if actual_start else None,
-                        "coverage_end": actual_end.isoformat() if actual_end else None,
+                        "replay_end": end.isoformat(),
                     })
-                    replay_statuses.append(result_status)
-                    if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
-                        pass
-                    elif result_status == "REPLAY_PARTIAL":
-                        partial += 1
-                    elif result_status == "REPLAY_FAILED":
-                        failed += 1
-                    else:
-                        failed += 1
-            except Exception as exc:
-                import logging
-                logging.getLogger(__name__).error(
-                    "G6 batch replay failed (%s): receipt_id=%s signal_id=%s materialization_id=%s "
-                    "interval=%s replay_end=%s",
-                    type(exc).__name__,
-                    receipt.id,
-                    getattr(signal, "id", None),
-                    getattr(materialization, "id", None),
-                    interval,
-                    end.isoformat(),
-                )
-                # Type only: raw provider/runtime exception text is not safe API output.
-                error_message = f"[{type(exc).__name__}] replay failed; G5 evidence was preserved."
-                item.update({
-                    "status": "REPLAY_FAILED",
-                    "replay_status": "FAILED",
-                    "reason": error_message,
-                    "error_type": type(exc).__name__,
-                    "error_message": "replay failed",
-                    "interval": interval,
-                    "replay_end": end.isoformat(),
-                })
-                failed += 1
+                    failed += 1
+                break
 
             items.append(item)
             self._log_receipt_decision(receipt, item=item, decision="REPLAY")
@@ -1015,7 +1331,7 @@ class HistoricalForwardingService:
                 "duplicate_count": duplicate_count,
                 "replay_end": end.isoformat(),
                 "completed_at": datetime.now(timezone.utc).isoformat(),
-                "items": items,
+                "items": self._persistable_items(items),
             },
         }
         session.flush()
@@ -1027,6 +1343,7 @@ class HistoricalForwardingService:
             "partial": partial,
             "duplicate_count": duplicate_count,
             "items": items,
+            "cycle_completed": True,
         }
 
     def validate_batch(self, session: Session, *, batch_id: int, owner_note: str) -> HistoricalImportBatch:

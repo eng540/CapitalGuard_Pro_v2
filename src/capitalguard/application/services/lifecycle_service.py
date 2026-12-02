@@ -19,7 +19,7 @@ import asyncio
 import inspect
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
 
@@ -38,7 +38,7 @@ from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
 from capitalguard.application.services.identity_service import IdentityService
-from capitalguard.domain.protection_policy import ProtectionPolicy
+from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -63,7 +63,27 @@ def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
 
 def _format_price(price: Any) -> str:
     price_dec = _to_decimal(price)
-    return "N/A" if not price_dec.is_finite() else f"{price_dec:g}"
+    if not price_dec.is_finite():
+        return "N/A"
+    # Plain notation only: 'g' printed 1.234e-7 / 1e+3, unreadable in a user notice.
+    return format(price_dec.normalize(), "f") if price_dec != 0 else "0"
+
+_STOP_QUANTUM = Decimal("0.00000001")  # recommendations.stop_loss is Numeric(20, 8)
+
+def _breakeven_stop(side: Any, entry: Decimal) -> Decimal:
+    """Entry plus/minus the 0.05% buffer, rounded to the stored 8-decimal scale toward entry so the value
+    shown in the notice is exactly the value stored and can never exceed the validation tolerance."""
+    buffer = entry * Decimal("0.0005")
+    is_long = str(getattr(side, "value", side)).upper() == "LONG"
+    if is_long:
+        stop = (entry + buffer).quantize(_STOP_QUANTUM, rounding=ROUND_FLOOR)
+    else:
+        stop = (entry - buffer).quantize(_STOP_QUANTUM, rounding=ROUND_CEILING)
+    # An entry finer than the stored scale has no 8-place stop inside [entry, entry + buffer] (LONG) or
+    # [entry - buffer, entry] (SHORT); rounding would land on the loss side. Refuse, never shift the entry.
+    if (is_long and stop < entry) or (not is_long and stop > entry):
+        raise ValueError("entry is not representable at the stored price scale")
+    return stop
 
 def _parse_int_user_id(user_id: Any) -> Optional[int]:
     # ✅ IMPROVED: Simplified version from v200 for better performance
@@ -763,7 +783,12 @@ class LifecycleService:
         if trailing_value is not None:
             rec.profit_stop_trailing_value = trailing_value
 
-        msg = f"📈 Strategy: {rec.profit_stop_mode}" if active else "❌ Strategy Cancelled"
+        if not active:
+            msg = "❌ Strategy Cancelled"
+        elif rec.profit_stop_mode == "TRAILING":
+            msg = f"📈 Strategy: TRAILING. {describe_trailing(_to_decimal(rec.profit_stop_trailing_value), rec.side)}"
+        else:
+            msg = f"📈 Strategy: {rec.profit_stop_mode}"
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, msg, session)
@@ -773,6 +798,7 @@ class LifecycleService:
     _BE_PRICE_TIMEOUT_SECONDS = 6.0
     _BE_UNAVAILABLE = "Cannot move to BE: live price unavailable, try again."
     _BE_BEYOND = "Cannot move to BE: price is already beyond the breakeven level."
+    _BE_OFFGRID = "Cannot move to BE: this entry cannot be matched at the supported price precision. No change was made."
 
     async def _fetch_breakeven_price(self, asset: Any, market: Any = "Futures") -> Optional[Decimal]:
         """Binance-only live price for the BE guard, fetched BEFORE any row lock and time-bounded.
@@ -855,8 +881,10 @@ class LifecycleService:
             raise ValueError("Only ACTIVE trades.")
             
         entry = _to_decimal(rec.entry)
-        buffer = entry * Decimal('0.0005') 
-        new_sl = entry + buffer if rec.side == 'LONG' else entry - buffer
+        try:
+            new_sl = _breakeven_stop(rec.side, entry)
+        except ValueError:
+            raise ValueError(self._BE_OFFGRID)
         
         try:
             targets_list = [

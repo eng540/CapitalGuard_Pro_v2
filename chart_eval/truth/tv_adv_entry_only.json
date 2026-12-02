@@ -1,0 +1,21 @@
+{
+  "name": "tv_adv_entry_only",
+  "kind": "chart",
+  "asset": "JUPUSDT",
+  "levels": [
+    {
+      "price": "0.2600",
+      "role": "entry",
+      "class": "LABELED"
+    }
+  ],
+  "distractors": [
+    "0.2640",
+    "0.2804",
+    "0.2968",
+    "0.3132",
+    "0.3296",
+    "0.3224"
+  ],
+  "expect": "levels"
+}

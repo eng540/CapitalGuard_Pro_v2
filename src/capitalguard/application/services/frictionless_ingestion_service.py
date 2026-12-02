@@ -21,6 +21,21 @@ from .historical_signal_service import HistoricalSignalService
 from .temporal_normalizer import TemporalNormalizer
 
 
+
+_STOP_CTX = r"(?:stop(?:\s*loss)?|\bsl\b|invalid\w*|fails?|وقف|ستوب|الوقف|يفشل|ويفشل|فشل)"
+_CLOSE_TF = r"(?:يومي|اسبوعي|أسبوعي|شهري|اسبوع|أسبوع|يوم|شهر|4h)"
+_CLOSE_DIR = r"(?:فوق|أعلى|اعلى|تحت|أسفل|اسفل|بتحت|above|below|under|over)"
+# A close CONDITION inside a stop ("stop on a daily close below X", "وقف ... إغلاق يومي تحت X"). Narrow on purpose:
+# English only the noun "close" (never "closed") after a stop word; Arabic only with a stop word in the same clause or a
+# timeframe word. "تم إغلاق الصفقة ...", "Trade closed above entry" and similar stay real CLOSE events.
+_CONDITIONAL_CLOSE = re.compile(
+    rf"{_STOP_CTX}[^.\n]{{0,30}}?(?:daily|weekly|monthly|4h)?\s*(?:candle\s*)?\bcloses?\b(?:\s*on\s*(?:a\s*)?(?:daily|weekly|monthly)\s*(?:candle\s*)?)?\s*{_CLOSE_DIR}"
+    rf"|{_STOP_CTX}[^.\n]{{0,30}}?[إا]غلاق\s*(?:{_CLOSE_TF}\s*)?{_CLOSE_DIR}"
+    rf"|[إا]غلاق\s*{_CLOSE_TF}\s*{_CLOSE_DIR}"
+    rf"|\b(?:daily|weekly|monthly|4h)\s*close\s*{_CLOSE_DIR}",
+    re.IGNORECASE,
+)
+
 @dataclass(frozen=True)
 class DiscoveredSource:
     telegram_channel_id: int | None
@@ -129,7 +144,7 @@ class FrictionlessIngestionService:
         requested_by_user_id: int,
         existing_batch_id: int | None = None,
     ) -> HistoricalImportBatch:
-        if existing_batch_id:
+        if existing_batch_id and source.telegram_channel_id is not None:  # unknown sources never share a batch
             existing = session.get(HistoricalImportBatch, existing_batch_id)
             existing_source = (existing.metadata_json or {}).get("source_chat_id") if existing else None
             if existing is not None and existing.status == "STAGING":
@@ -163,6 +178,7 @@ class FrictionlessIngestionService:
     @staticmethod
     def _event_relation(raw_text: str | None) -> tuple[str, str]:
         text = (raw_text or "").casefold()
+        text = _CONDITIONAL_CLOSE.sub(" ", text)  # "stop on a daily close below X" is a stop condition, not a close event
         patterns = (
             (r"trade\s*closed|final\s*close|closed|إغلاق|اغلاق", "CLOSE"),
             (r"tp\s*\d+\s*(hit|✅)|target\s*hit|تحقق\s*الهدف", "TARGET_HIT"),
