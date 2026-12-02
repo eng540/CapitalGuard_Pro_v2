@@ -124,8 +124,14 @@ def test_header_only_nx_still_counts(line, n):
 @_pytest.mark.parametrize("line", ["BTC LONG SL 2x", "ETH SHORT SL 2x", "BTC LONG ATR 2x", "BTC LONG ROI 10x", "SOL BUY NOW 5x",
                                    "BTC LONG ALL IN 10x", "BTC LONG MOON 100x", "BTC LONG WIN 3x"])
 def test_caps_words_are_not_symbols(line):
-    assert _ml(line) is None
+    assert _ml(line, "BTCUSDT") is None
 
 
 def test_one_bare_symbol_header_counts():
-    assert _ml("BTC LONG 10x") == 10 and _ml("LONG ETH 5x") == 5
+    assert _ml("BTC LONG 10x", "BTCUSDT") == 10 and _ml("LONG ETH 5x", "ETHUSDT") == 5
+    assert _ml("BTC LONG 10x") is None     # no parsed asset: a bare caps token is never trusted
+
+
+@_pytest.mark.parametrize("line", ["LONG SL 2x", "SHORT NOW 5x", "SELL ALL 5x", "LONG ATR 2x", "BUY MAX 10x", "LONG DCA 3x"])
+def test_caps_word_is_not_the_asset_base(line):
+    assert _ml(line, "BTCUSDT") is None and _ml(line) is None

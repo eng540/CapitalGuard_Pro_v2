@@ -60,7 +60,7 @@ _HEADER_WORDS = {"long", "short", "buy", "sell", "شراء", "بيع", "لونج
 _SYMBOL = re.compile(r"^#?[A-Za-z0-9]{2,12}(?:/?(?:USDT|USD|BUSD|USDC)(?:\.P|PERP)?)?$")
 
 
-def _header_only(line: str) -> bool:
+def _header_only(line: str, asset_base: str | None = None) -> bool:
     """True only when, after removing the pair, side word, hashtag, emoji and separators, just one Nx is left
     (at most 6 tokens, no other words): a header like "SHORT • 20x", never free prose that mentions an Nx."""
     tokens = re.findall(r"[#\w/.]+", _BARE_NX.sub(" NX ", line))
@@ -72,21 +72,22 @@ def _header_only(line: str) -> bool:
             continue
         if _SYMBOL.match(t) and (t.startswith("#") or "/" in t or t.upper().endswith(("USDT", "USD", "BUSD", "USDC"))):
             continue
-        # one bare uppercase symbol (BTC), and only as the first token that is not a side word
-        if not bare_seen and _SYMBOL.match(t) and t.isupper() and not any(x not in ("NX",) and x.lower() not in _HEADER_WORDS for x in tokens[:tokens.index(t)]):
+        # a bare caps token is a symbol only if it IS the base of the parser's asset for this message
+        if asset_base and t == asset_base and not bare_seen:
             bare_seen = True
             continue
         return False
     return True
 
 
-def market_leverage(text) -> int | None:
+def market_leverage(text, asset=None) -> int | None:
     """Leverage that is evidence the message is about a futures trade: written with a leverage word
     (leverage / رافعة / Cross / Isolated), or as a bare Nx on the signal header line (the line with the side or the
     pair) that is not a target, reward, risk or promotion phrase. One consistent value, 1..125, else None."""
     if not text:
         return None
     clean = str(text).translate(_AR_DIGITS)
+    base = re.sub(r"(?:USDT|USDC|BUSD|USD)$", "", str(asset or "").upper().replace("/", "")) or None
     values: set[int] = set()
     for line in clean.splitlines():
         found_with_word = False
@@ -96,7 +97,7 @@ def market_leverage(text) -> int | None:
                 if n is not None:
                     values.add(n)
                     found_with_word = True
-        if found_with_word or not _SIDE_OR_PAIR.search(line) or not _header_only(line):
+        if found_with_word or not _SIDE_OR_PAIR.search(line) or not _header_only(line, base):
             continue
         for m in _BARE_NX.finditer(line):
             if _PROMO_BEFORE.search(line[max(0, m.start() - 18):m.start()]) or _PROMO_AFTER.search(line[m.end():m.end() + 14]):
