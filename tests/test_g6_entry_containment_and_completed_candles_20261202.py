@@ -42,7 +42,7 @@ def test_long_entry_below_range_never_fills(db_session):
 
 
 def test_long_entry_above_market_is_immediate_execution_when_enabled(db_session, monkeypatch):
-    import capitalguard.application.services.historical_market_replay_service as m
+    import capitalguard.application.services.entry_zones as m
     monkeypatch.setattr(m, 'IMMEDIATE_EXECUTION_ENABLED', True)
     # Owner rule (47849975): a buy entry at or above the decision price executes at once, at the decision candle open.
     candles = [_candle(_t(13, 1), 81600, 81650, 81490, 81600)]
@@ -61,7 +61,7 @@ def test_short_entry_above_range_never_fills(db_session):
 
 
 def test_short_entry_below_market_is_immediate_execution_when_enabled(db_session, monkeypatch):
-    import capitalguard.application.services.historical_market_replay_service as m
+    import capitalguard.application.services.entry_zones as m
     monkeypatch.setattr(m, 'IMMEDIATE_EXECUTION_ENABLED', True)
     candles = [_candle(_t(13, 1), 81500, 81550, 81400, 81450)]
     assert _run(db_session, "SHORT", _t(13), 81000, 82000, [80500], candles) == ["ACTIVATED"]
@@ -126,7 +126,7 @@ def test_gap_through_a_short_entry_fills_at_the_open(db_session):
 
 
 def test_touch_fill_kind_and_immediate_kind(db_session, monkeypatch):
-    import capitalguard.application.services.historical_market_replay_service as m
+    import capitalguard.application.services.entry_zones as m
     monkeypatch.setattr(m, 'IMMEDIATE_EXECUTION_ENABLED', True)
     ev = _events(db_session, "LONG", _t(13), 81500, 81000, [83000], [_candle(_t(13, 0), 81600, 81650, 81490, 81600)])
     assert ev[0].event_data["fill_kind"] == "TOUCH"
@@ -205,7 +205,7 @@ def test_gap_fill_event_price_is_the_fill_price(db_session):
 
 
 def test_late_first_candle_gives_unknown_reference_and_no_immediate(db_session, monkeypatch):
-    import capitalguard.application.services.historical_market_replay_service as m
+    import capitalguard.application.services.entry_zones as m
     monkeypatch.setattr(m, "IMMEDIATE_EXECUTION_ENABLED", True)
     # first candle is 3 hours after the decision: it is not the decision candle, so nothing is immediate.
     c = [_candle(_t(16, 0), 81600, 81650, 81500, 81550)]
@@ -232,3 +232,26 @@ def test_measure_uses_the_gap_fill_price_for_pnl():
     out = measure(lv, evs)
     assert Decimal(out["entry_price"]) == Decimal("80500")
     assert Decimal(out["pnl_pct"]) > Decimal("3.1")  # (83000-80500)/80500 = 3.106%, not (83000-81000)/81000 = 2.469%
+
+
+def test_zones_and_replay_agree_on_far_side_entries(db_session):
+    from capitalguard.application.services.entry_zones import simulate_zones
+    cs = lambda *rows: [_candle(_t(13, i), *r) for i, r in enumerate(rows)]
+    base = (81600, 81650, 81500, 81550)
+    cases = [
+        ("LONG", 82000, 79000, 84000, cs(base, (81550, 81700, 81520, 81650)), None),
+        ("LONG", 82000, 79000, 84000, cs(base, (81650, 82100, 81600, 82050)), "TOUCH"),
+        ("LONG", 82000, 79000, 84000, cs(base, (82500, 82700, 82400, 82600)), "GAP_OPEN"),
+        ("SHORT", 81000, 83000, 79000, cs(base, (81550, 81580, 80900, 81000)), "TOUCH"),
+        ("SHORT", 81000, 83000, 79000, cs(base, (80500, 80900, 80400, 80600)), "GAP_OPEN"),
+        ("SHORT", 81000, 83000, 79000, cs(base, (81550, 81700, 81520, 81650)), None),
+        ("LONG", 81000, 79000, 83000, cs(base, (81500, 81550, 80900, 81000)), "TOUCH"),   # ordinary limit below
+    ]
+    for side, entry, stop, tp, candles, want in cases:
+        ev = _events(db_session, side, _t(13), entry, stop, [tp], candles)
+        replay_kind = ev[0].event_data["fill_kind"] if ev and ev[0].event_type == "ACTIVATED" else None
+        lv = Decimal(entry)
+        z = simulate_zones(side, lv, lv, stop, [{"price": str(tp), "close_percent": 100}], candles, _t(13),
+                           r_unit_override=abs(lv - Decimal(stop)), levels_override=[("UPPER", lv), ("MIDDLE", lv), ("LOWER", lv)])
+        zone_kind = z["zones"][0]["kind"] if z.get("zones") and z["zones"][0]["state"] == "FILLED" else None
+        assert replay_kind == want and zone_kind == want, (side, entry, want, replay_kind, zone_kind)

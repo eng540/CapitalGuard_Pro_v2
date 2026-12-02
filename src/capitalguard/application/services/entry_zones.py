@@ -24,6 +24,10 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Iterable, Optional, Sequence
 
+# Owner 47849975 says far-side entries execute at once; owner 49794497 (G6) and 49995194 ("what happens in the market")
+# say an entry counts only when price reaches it. Strict is live; flip only on a new owner decision plus review.
+IMMEDIATE_EXECUTION_ENABLED = False
+
 MODEL_LABEL = "محاكاة، أوزان متساوية (افتراض)"
 ZONE_NAMES = ("UPPER", "MIDDLE", "LOWER")  # placement order for display, upper edge first for a LONG
 
@@ -157,17 +161,22 @@ def simulate_zones(
             for t in tr:
                 if t.fill_price is not None or t.cancelled:
                     continue
-                if is_long:
-                    if t.level >= ref and idx == 0:
-                        t.fill_price, t.fill_kind = ref, "IMMEDIATE"
-                    elif lo <= t.level - slack:
-                        gap = o <= t.level - slack
+                # Same rule as the replay engine (one decision, owner 49995194 "what happens in the market"): a level
+                # fills only when price reaches it. A limit level (LONG below / SHORT above the reference) needs price
+                # to come down / up to it; a far-side level waits for price to travel to it. A candle that opens
+                # beyond the level fills at its open (GAP_OPEN). Immediate execution is off unless the flag is on.
+                far = (t.level >= ref) if is_long else (t.level <= ref)
+                if IMMEDIATE_EXECUTION_ENABLED and far and idx == 0:
+                    t.fill_price, t.fill_kind = ref, "IMMEDIATE"
+                elif is_long:
+                    reached = (hi >= t.level + slack) if far else (lo <= t.level - slack)
+                    if reached:
+                        gap = (o >= t.level + slack) if far else (o <= t.level - slack)
                         t.fill_price, t.fill_kind = (o if gap else t.level), ("GAP_OPEN" if gap else "TOUCH")
                 else:
-                    if t.level <= ref and idx == 0:
-                        t.fill_price, t.fill_kind = ref, "IMMEDIATE"
-                    elif hi >= t.level + slack:
-                        gap = o >= t.level + slack
+                    reached = (lo <= t.level - slack) if far else (hi >= t.level + slack)
+                    if reached:
+                        gap = (o <= t.level - slack) if far else (o >= t.level + slack)
                         t.fill_price, t.fill_kind = (o if gap else t.level), ("GAP_OPEN" if gap else "TOUCH")
                 if t.fill_price is not None:
                     t.fill_time, t.fill_index = c.open_time, idx
@@ -268,7 +277,6 @@ def simulate_zones(
         "pnl_points": str(pnl_total.quantize(q)) if show_r else None,
         "open_fraction": str((open_left * third).quantize(q)) if n else None,
         "ambiguous_same_candle": ambiguous,
-        "far_entry_levels": sum(1 for t in tr if t.fill_kind == "IMMEDIATE"),  # filled at once: a level beyond the market; the replay engine waits for price here until the owner decides (note for the card)
         "missed_before_entry": missed,
         "gap_through_stop_no_entry": gap_no_entry,
         "gap_candle_index": gap_info[0] if gap_info else None,

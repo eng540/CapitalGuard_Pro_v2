@@ -69,12 +69,27 @@ def test_same_candle_entry_and_target_is_not_taken():
     assert r["ambiguous_same_candle"] == 1
 
 
-def test_immediate_fill_when_start_inside_range():
+def test_far_side_levels_touch_when_start_is_inside_range():
+    # Strict rule (owner "what happens in the market"): levels at or above P fill only when price reaches them.
     r = run([C(0, 70100, 70200, 70050, 70150)])
     z = {x["zone"]: x for x in r["zones"]}
+    assert z["UPPER"]["state"] != "FILLED"  # 70300 never reached
+    assert z["MIDDLE"]["kind"] == "TOUCH" and z["MIDDLE"]["fill_price"] == "70150"
+
+
+def test_far_side_level_waits_when_price_never_gets_there():
+    r = run([C(0, 70100, 70140, 70050, 70120)])
+    z = {x["zone"]: x for x in r["zones"]}
+    assert z["UPPER"]["state"] != "FILLED" and z["MIDDLE"]["state"] != "FILLED"
+
+
+def test_immediate_fill_only_when_the_switch_is_on(monkeypatch):
+    import capitalguard.application.services.entry_zones as ez
+    monkeypatch.setattr(ez, "IMMEDIATE_EXECUTION_ENABLED", True)
+    r = run([C(0, 70100, 70150, 70050, 70120)])
+    z = {x["zone"]: x for x in r["zones"]}
     assert z["UPPER"]["kind"] == "IMMEDIATE" and z["UPPER"]["fill_price"] == "70100"
-    assert z["MIDDLE"]["kind"] == "IMMEDIATE" and z["MIDDLE"]["fill_price"] == "70100"  # both levels are at or above P
-    assert z["LOWER"]["kind"] == "TOUCH" and z["LOWER"]["fill_price"] == "70000" if z["LOWER"]["state"] == "FILLED" else z["LOWER"]["state"] == "UNTOUCHED"
+    assert z["MIDDLE"]["kind"] == "IMMEDIATE"
 
 
 def test_gap_open_fills_at_open():

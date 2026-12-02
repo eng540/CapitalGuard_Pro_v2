@@ -85,8 +85,6 @@ def zones_lines(z: Any) -> list:
             notes.append("سعر بداية المحاكاة" + (f" <code>{_t(gp or z.get('reference_price'))}</code>" if (gp or z.get("reference_price")) else "") + " عند الوقف أو دونه: لم يدخل (الوقف يغلب)")
         else:
             notes.append("فجوة: فتحت الشمعة عند" + (f" <code>{_t(gp)}</code>" if gp else "") + (f" ({gt} UTC)" if gt else "") + " عند الوقف أو دونه قبل أي دخول (الوقف يغلب)")
-    if int(z.get("far_entry_levels") or 0):
-        notes.append("مستوى دخول بعيد عن السوق نُفِّذ فوراً في هذا النموذج، بينما إعادة التشغيل الصارمة تنتظر وصول السعر إليه")
     if str(z.get("market_used") or "").upper() == "SPOT":
         notes.append("سلسلة SPOT")
     if z.get("interval") and z.get("interval") not in ("1m",):

@@ -39,16 +39,13 @@ from .historical_signal_service import HistoricalSignalService, HistoricalSignal
 NO_EVIDENCE_REASON = "Historical candle provider returned no evidence"
 
 
-# Owner rule 47849975 item 1 says an entry at/above the decision price (LONG) executes at once. The later G6 order
-# 49794497 says an entry needs the candle range to contain the price. They disagree for an entry on the far side of the
-# market (a LONG above it, a SHORT below it). Strict G6 stays the live behaviour until the owner picks; flip this flag
-# only after that decision and a review.
-IMMEDIATE_EXECUTION_ENABLED = False
+# The immediate-execution switch lives in entry_zones.IMMEDIATE_EXECUTION_ENABLED (one switch for the replay and the zones model).
 
 
 def entry_is_immediate(direction: str, entry, reference_price) -> bool:
     d = str(direction or "").upper()
-    if not IMMEDIATE_EXECUTION_ENABLED or entry is None or reference_price is None:
+    from . import entry_zones as _ez
+    if not _ez.IMMEDIATE_EXECUTION_ENABLED or entry is None or reference_price is None:
         return False
     return (d == "LONG" and entry >= reference_price) or (d == "SHORT" and entry <= reference_price)
 
