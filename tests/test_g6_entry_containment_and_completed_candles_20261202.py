@@ -255,3 +255,51 @@ def test_zones_and_replay_agree_on_far_side_entries(db_session):
                            r_unit_override=abs(lv - Decimal(stop)), levels_override=[("UPPER", lv), ("MIDDLE", lv), ("LOWER", lv)])
         zone_kind = z["zones"][0]["kind"] if z.get("zones") and z["zones"][0]["state"] == "FILLED" else None
         assert replay_kind == want and zone_kind == want, (side, entry, want, replay_kind, zone_kind)
+
+
+def _agree(db_session, side, entry, stop, tp, candles, decision):
+    from capitalguard.application.services.entry_zones import simulate_zones
+    ev = _events(db_session, side, decision, entry, stop, [tp], candles)
+    rk = ev[0].event_data["fill_kind"] if ev and ev[0].event_type == "ACTIVATED" else None
+    lv = Decimal(entry)
+    z = simulate_zones(side, lv, lv, stop, [{"price": str(tp), "close_percent": 100}], candles, decision,
+                       r_unit_override=abs(lv - Decimal(stop)),
+                       levels_override=[("UPPER", lv), ("MIDDLE", lv), ("LOWER", lv)])
+    kinds = {r["zone"]: (r["kind"] if r["state"] == "FILLED" else None) for r in z.get("zones", [])}
+    return rk, kinds
+
+
+def test_zones_replay_agree_equality_stop_gap_and_unknown_reference(db_session):
+    base = (81600, 81650, 81500, 81550)
+    mk = lambda m0, *rows: [_candle(_t(13, m0 + i), *r) for i, r in enumerate(rows)]
+    # high equals a far-side LONG entry exactly: reached (>=) in both
+    rk, k = _agree(db_session, "LONG", 82000, 79000, 84000, mk(0, base, (81600, 82000, 81550, 81900)), _t(13))
+    assert rk == "TOUCH" and set(k.values()) == {"TOUCH"}
+    # level equal to the reference counts as far in both: reached at once by the first candle (no IMMEDIATE)
+    rk, k = _agree(db_session, "LONG", 81600, 79000, 84000, mk(0, base, (81550, 81580, 81500, 81560)), _t(13))
+    assert rk == "TOUCH" and set(k.values()) == {"TOUCH"}
+    rk, k = _agree(db_session, "SHORT", 81600, 84000, 79000, mk(0, base, (81550, 81580, 81500, 81560)), _t(13))
+    assert rk == "TOUCH" and set(k.values()) == {"TOUCH"}
+    # far-side LONG candle opening at or beyond the stop: no entry in both
+    for o in (79000, 78900):
+        rk, k = _agree(db_session, "LONG", 82000, 79000, 84000, mk(0, base, (o, 82100, 78800, 82050)), _t(13))
+        assert rk is None and set(k.values()) == {None}
+    # late first candle (reference unknown): both strict, never IMMEDIATE
+    late = mk(10, (81600, 81700, 81500, 81650), (81650, 82100, 81600, 82050))
+    rk, k = _agree(db_session, "LONG", 82000, 79000, 84000, late, _t(13))
+    assert rk != "IMMEDIATE" and "IMMEDIATE" not in k.values()
+    assert rk == "TOUCH" and set(k.values()) == {"TOUCH"}
+
+
+def test_zones_replay_agree_each_level_of_a_range(db_session):
+    from capitalguard.application.services.entry_zones import simulate_zones
+    base = (81600, 81650, 81500, 81550)
+    candles = [_candle(_t(13, 0), *base), _candle(_t(13, 1), 81650, 82050, 81600, 82000),
+               _candle(_t(13, 2), 82600, 82700, 82500, 82650)]
+    z = simulate_zones("LONG", "81800", "82400", "79000", [{"price": "84000", "close_percent": 100}], candles, _t(13))
+    got = {r["zone"]: (r["kind"], r["fill_price"]) for r in z["zones"] if r["state"] == "FILLED"}
+    for name, lvl in (("LOWER", 81800), ("MIDDLE", 82100), ("UPPER", 82400)):
+        ev = _events(db_session, "LONG", _t(13), lvl, 79000, [84000], candles)
+        rk = ev[0].event_data["fill_kind"] if ev and ev[0].event_type == "ACTIVATED" else None
+        assert (got.get(name) or (None,))[0] == rk, (name, got, rk)
+    assert len({k for k, _ in got.values()}) == 2  # TOUCH and GAP_OPEN both exercised

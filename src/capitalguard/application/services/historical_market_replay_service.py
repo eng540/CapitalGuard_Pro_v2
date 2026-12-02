@@ -78,10 +78,13 @@ def entry_fill_decision(direction: str, entry, reference_price, candle, *, is_de
         return ("IMMEDIATE", reference_price)
     if not entry_reached(d, entry, reference_price, high=candle.high, low=candle.low):
         return None
+    if reference_price is None:
+        # unknown reference: the open does not show which side the market was on, so fill at the entry (conservative)
+        return ("TOUCH", entry)
     if d == "LONG":
-        crossed_open = candle.open < entry if (reference_price is None or entry < reference_price) else candle.open > entry
+        crossed_open = candle.open < entry if entry < reference_price else candle.open > entry
     else:
-        crossed_open = candle.open > entry if (reference_price is None or entry > reference_price) else candle.open < entry
+        crossed_open = candle.open > entry if entry > reference_price else candle.open < entry
     return ("GAP_OPEN", candle.open) if crossed_open else ("TOUCH", entry)
 
 
