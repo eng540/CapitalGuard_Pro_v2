@@ -228,3 +228,30 @@ def test_adapter_market_none_resolves_to_futures_never_spot(monkeypatch):
     t = "#AR\nالدخول: 32.7\nهدف 1: 30\nهدف 2: 28\nوقف الخسارة : 34"
     out = adapt(_rec(t, _reply("ARUSDT", "SHORT", 32.7, 34, [30, 28], [0, 0])), t)
     assert out["reading"]["market"] is None and H.assumed_market(out["reading"]["market"]) == "FUTURES"
+
+
+def test_text_post_with_a_chart_image_uses_its_ai_reading_not_image_conflicts(db_session, monkeypatch):
+    """Live finding 2026-12-03: every post with an attached chart skipped the AI record and was blocked by image candidates."""
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
+    from tests.test_historical_forwarding_auto_progression import _auto_batch
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
+    text = "FETUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120"
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text=text)
+    record = _rec(text, _reply("FETUSDT", "LONG", 100, 90, [110, 120], [50, 50]))
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": record}
+    db_session.flush()
+    image = {"status": "success", "parser_path_used": "test", "data": {"asset": "FETUSDT", "side": "LONG", "entry": "101", "stop_loss": "90", "targets": ["110", "120"]}}
+    projection = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id, image_result=image)
+    assert projection["status"] == "SUCCESS" and not projection.get("conflicting_fields")
+    assert float(projection["canonical"]["entry"]) == 100.0
+
+
+def test_image_only_post_with_an_empty_record_keeps_the_image_candidates(db_session):
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
+    from tests.test_historical_forwarding_auto_progression import _auto_batch
+    batch, receipt, revision, _ = _auto_batch(db_session, raw_text="see chart")
+    receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": {"mode": "AI_FIRST", "needs_review": True}}
+    db_session.flush()
+    projection = HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id, image_result={"status": "success", "data": {}})
+    assert projection["status"] != "SUCCESS"

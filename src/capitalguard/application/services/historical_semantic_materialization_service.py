@@ -576,9 +576,13 @@ class HistoricalSemanticMaterializationService:
             st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
             logging.getLogger(__name__).warning("Projection source: revision_receipt_id=%s record_found=%s image=%s",
                                                 revision.receipt_id, st_record is not None, bool(image_result))
-            if st_record is not None and not image_result:
-                # SINGLE TRUTH: the AI reading is the record; candidate rows are evidence only (no override, no conflict).
-                projection = projection_from_record(st_record, projection, default_market)
+            if st_record is not None:
+                # The AI reading is the record; candidate rows (text or chart image) are evidence only: no override, no conflict.
+                # With an image attached the record is used when it is complete by itself; an image-only post (a record
+                # with no prices) keeps the image candidates, as before.
+                from_record = projection_from_record(st_record, projection, default_market)
+                if not image_result or from_record.get("status") == "SUCCESS":
+                    projection = from_record
         draft = self.adjudicator.adjudicate(session, revision_id=revision_id)
         draft.evidence_chain_json = {
             **(draft.evidence_chain_json or {}),
