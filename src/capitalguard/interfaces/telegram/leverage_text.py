@@ -56,6 +56,25 @@ def valid_leverage(value) -> int | None:
     return n if 1 <= n <= MARKET_LEVERAGE_MAX else None
 
 
+_HEADER_WORDS = {"long", "short", "buy", "sell", "شراء", "بيع", "لونج", "شورت", "signal", "futures", "perp"}
+_SYMBOL = re.compile(r"^#?[A-Za-z0-9]{2,12}(?:/?(?:USDT|USD|BUSD|USDC)(?:\.P|PERP)?)?$")
+
+
+def _header_only(line: str) -> bool:
+    """True only when, after removing the pair, side word, hashtag, emoji and separators, just one Nx is left
+    (at most 6 tokens, no other words): a header like "SHORT • 20x", never free prose that mentions an Nx."""
+    tokens = re.findall(r"[#\w/.]+", _BARE_NX.sub(" NX ", line))
+    if tokens.count("NX") != 1 or len(tokens) > 6:
+        return False
+    for t in tokens:
+        if t == "NX" or t.lower() in _HEADER_WORDS:
+            continue
+        if _SYMBOL.match(t) and (t.startswith("#") or t.isupper() or t.upper().endswith(("USDT", "USD", "BUSD", "USDC"))):
+            continue
+        return False
+    return True
+
+
 def market_leverage(text) -> int | None:
     """Leverage that is evidence the message is about a futures trade: written with a leverage word
     (leverage / رافعة / Cross / Isolated), or as a bare Nx on the signal header line (the line with the side or the
@@ -72,7 +91,7 @@ def market_leverage(text) -> int | None:
                 if n is not None:
                     values.add(n)
                     found_with_word = True
-        if found_with_word or not _SIDE_OR_PAIR.search(line):
+        if found_with_word or not _SIDE_OR_PAIR.search(line) or not _header_only(line):
             continue
         for m in _BARE_NX.finditer(line):
             if _PROMO_BEFORE.search(line[max(0, m.start() - 18):m.start()]) or _PROMO_AFTER.search(line[m.end():m.end() + 14]):

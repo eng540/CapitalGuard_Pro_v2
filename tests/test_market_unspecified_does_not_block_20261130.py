@@ -508,7 +508,7 @@ def test_inferred_futures_from_leverage_never_falls_back_to_spot(db_session, swi
     present must give no data and no simulation, never a silent spot run (no market_fallback, SPOT never fetched)."""
     switch(True, "FUTURES")
     provider = SeriesProvider(mode)
-    result = _run_with(db_session, provider, "#BTCUSDT LONG 20x Entry 100 Stop 90 TP1 110")
+    result = _run_with(db_session, provider, "#BTCUSDT LONG 20x\nEntry 100 Stop 90 TP1 110")
     signal = db_session.execute(select(HistoricalSignal)).scalars().one()
     assert signal.market == "FUTURES"
     assert "SPOT" not in provider.markets

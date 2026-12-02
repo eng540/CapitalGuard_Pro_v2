@@ -15,7 +15,7 @@ def _res(raw, default="FUTURES"):
 
 
 def test_a_leverage_only_is_inferred_futures():
-    res, market, p = _res("BTCUSDT SHORT 20x entry 91500")
+    res, market, p = _res("BTCUSDT SHORT 20x\nentry 91500")
     assert (res["source"], market) == ("INFERRED_FROM_LEVERAGE", "FUTURES") and "market" not in p["unspecified_fields"]
 
 
@@ -25,7 +25,7 @@ def test_b_explicit_futures_is_unchanged():
 
 
 def test_c_explicit_spot_with_leverage_stays_spot_and_is_flagged():
-    res, market, _ = _res("BTCUSDT spot SHORT 20x entry 91500")
+    res, market, _ = _res("BTCUSDT spot\nSHORT 20x\nentry 91500")
     assert (res["source"], market, res.get("note")) == ("EXPLICIT", "SPOT", "SPOT_WITH_LEVERAGE")
     out = _mark_market_assumption({"market": "SPOT"}, {"market_resolution": res})
     assert out["market_leverage_conflict"] is True
@@ -103,3 +103,19 @@ def test_the_real_btcusdt_message_is_inferred_futures():
     from tests.test_parcel_close_percent_20261202 import TEXT
     res, market, _ = _res(TEXT, default=None)
     assert (res["source"], market) == ("INFERRED_FROM_LEVERAGE", "FUTURES")
+
+
+import pytest as _pytest
+from capitalguard.interfaces.telegram.leverage_text import market_leverage as _ml
+
+
+@_pytest.mark.parametrize("line", [
+    "#SOL LONG this can do 10x", "BTC long, 10x from here", "buy #ETH 3x your money", "long BTC, expecting a 5x",
+    "BTC buy now, moon 100x", "BTC LONG with SL 2x ATR", "Long ETH, stop = 2x", "SOL buy 3x-5x"])
+def test_free_prose_nx_is_never_leverage(line):
+    assert _ml(line) is None
+
+
+@_pytest.mark.parametrize("line,n", [("🔴 SHORT • 20x", 20), ("#BTCUSDT LONG x25", 25), ("BTCUSDT 125x LONG", 125)])
+def test_header_only_nx_still_counts(line, n):
+    assert _ml(line) == n
