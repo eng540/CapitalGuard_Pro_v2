@@ -825,6 +825,10 @@ def _mark_market_assumption(parsed_data: dict, semantic_projection: dict) -> dic
     resolution = (semantic_projection or {}).get("market_resolution") or {}
     source = str(resolution.get("source") or "").upper()
     market = parsed_data.get("market")
+    if source == "INFERRED_FROM_LEVERAGE":
+        return {**parsed_data, "market": "FUTURES", "market_source": "INFERRED_LEVERAGE"}
+    if source == "EXPLICIT" and resolution.get("note") == "SPOT_WITH_LEVERAGE":
+        parsed_data = {**parsed_data, "market_leverage_conflict": True}
     if market and source == "EXPLICIT":
         if str(resolution.get("stated_in") or "").upper() == "IMAGE" and parsed_data.get("market_source") != "IMAGE":
             return {**parsed_data, "market_source": "IMAGE"}  # the card says the market was read from the image

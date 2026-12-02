@@ -1,0 +1,70 @@
+"""Owner rule (2026-12-02): no market stated but a leverage named = FUTURES, firm; stated spot + leverage = needs review."""
+import pytest
+
+from capitalguard.application.services import historical_single_truth as H
+from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService as S
+from capitalguard.interfaces.telegram.historical_forwarding_handler import _mark_market_assumption
+from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+
+BASE = {"asset": "BTCUSDT", "side": "SHORT", "entry": "91500", "stop_loss": "92000", "targets": [{"price": "91300", "close_percent": 100}]}
+
+
+def _res(raw, default="FUTURES"):
+    p = S()._build_projection([], raw_text=raw, image_payload=None, default_market=default)
+    return p["market_resolution"], p["canonical"]["market"], p
+
+
+def test_a_leverage_only_is_inferred_futures():
+    res, market, p = _res("BTCUSDT SHORT 20x entry 91500")
+    assert (res["source"], market) == ("INFERRED_FROM_LEVERAGE", "FUTURES") and "market" not in p["unspecified_fields"]
+
+
+def test_b_explicit_futures_is_unchanged():
+    res, market, _ = _res("BTCUSDT futures SHORT 20x entry 91500")
+    assert (res["source"], market) == ("EXPLICIT", "FUTURES")
+
+
+def test_c_explicit_spot_with_leverage_stays_spot_and_is_flagged():
+    res, market, _ = _res("BTCUSDT spot SHORT 20x entry 91500")
+    assert (res["source"], market, res.get("note")) == ("EXPLICIT", "SPOT", "SPOT_WITH_LEVERAGE")
+    out = _mark_market_assumption({"market": "SPOT"}, {"market_resolution": res})
+    assert out["market_leverage_conflict"] is True
+    card = build_single_result_card({**BASE, "market": "SPOT", "market_leverage_conflict": True}).text
+    assert "تحتاج مراجعة: السوق المذكور في الرسالة فوري مع ذكر رافعة" in card
+
+
+def test_d_no_leverage_no_market_keeps_the_default_label():
+    res, market, _ = _res("BTCUSDT SHORT entry 91500")
+    assert res["source"] == "POLICY_DEFAULT"
+    out = _mark_market_assumption({"market": "FUTURES"}, {"market_resolution": res})
+    assert out["market_source"] == "ASSUMED"
+    assert "افتراضي، غير مذكور" in build_single_result_card({**BASE, **out}).text
+
+
+def test_e_inferred_futures_wording_and_no_silent_spot_fallback_message():
+    res = {"source": "INFERRED_FROM_LEVERAGE", "value": "FUTURES"}
+    out = _mark_market_assumption({"market": None}, {"market_resolution": res})
+    assert out["market"] == "FUTURES" and out["market_source"] == "INFERRED_LEVERAGE"
+    text = build_single_result_card({**BASE, **out}).text
+    assert "FUTURES</code> (مستنتج من ذكر الرافعة)" in text and "افتراضي" not in text
+    failed = build_single_result_card({**BASE, **out}, replay_result={"replay_status": "PROVIDER_UNAVAILABLE"}).text
+    assert "بيانات العقود غير متاحة" in failed
+    ok = build_single_result_card({**BASE, **out}, replay_result={"replay_status": "COMPLETED"}).text
+    assert "بيانات العقود غير متاحة" not in ok
+
+
+@pytest.mark.parametrize("raw", ["BTCUSDT SHORT no leverage entry 91500", "BTCUSDT SHORT TP1 2x reward entry 91500", "BTCUSDT SHORT risk 3x entry 91500"])
+def test_f_unrelated_leverage_words_do_not_infer(raw):
+    res, _, _ = _res(raw)
+    assert res["source"] == "POLICY_DEFAULT"
+
+
+def test_single_truth_projection_follows_the_same_rule():
+    rec = {"reading": {"asset": "BTCUSDT", "side": "SHORT", "entry": "91500", "stop_loss": "92000", "targets": ["91300"], "leverage": "20"}}
+    p = H.projection_from_record(rec, {}, "FUTURES")
+    assert p["market_resolution"]["source"] == "INFERRED_FROM_LEVERAGE" and p["canonical"]["market"] == "FUTURES"
+    rec["reading"]["market"] = "SPOT"
+    p = H.projection_from_record(rec, {}, "FUTURES")
+    assert p["market_resolution"]["source"] == "EXPLICIT" and p["market_resolution"]["note"] == "SPOT_WITH_LEVERAGE"
+    rec["reading"].pop("market"); rec["reading"].pop("leverage")
+    assert H.projection_from_record(rec, {}, "FUTURES")["market_resolution"]["source"] in ("POLICY_DEFAULT", None)

@@ -230,9 +230,12 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
         canonical["entry_high"] = r["entry_high"]
     missing = [k for k in _REQUIRED if not canonical.get(k)]
     explicit = r.get("market")
-    market = explicit or assumed_market(default_market)
+    inferred = (not explicit) and bool(r.get("leverage"))   # owner rule: leverage without a stated market means FUTURES
+    market = explicit or ("FUTURES" if inferred else assumed_market(default_market))
     canonical["market"] = market
-    resolution = {"value": market, "source": "EXPLICIT" if explicit else ("POLICY_DEFAULT" if market else None)}
+    resolution = {"value": market, "source": "EXPLICIT" if explicit else ("INFERRED_FROM_LEVERAGE" if inferred else ("POLICY_DEFAULT" if market else None))}
+    if str(explicit or "").upper() == "SPOT" and r.get("leverage"):
+        resolution["note"] = "SPOT_WITH_LEVERAGE"
     if explicit:
         resolution["stated_in"] = "TEXT"
     if market is None:

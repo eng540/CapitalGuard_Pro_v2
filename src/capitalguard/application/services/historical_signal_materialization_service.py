@@ -133,7 +133,7 @@ class HistoricalSignalMaterializationService:
             projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
             resolution = projection.get("market_resolution") or {}
             canonical_market = (projection.get("canonical") or {}).get("market")
-            if canonical_market and str(resolution.get("source") or "").upper() == "EXPLICIT":
+            if canonical_market and str(resolution.get("source") or "").upper() in {"EXPLICIT", "INFERRED_FROM_LEVERAGE"}:
                 stated_market = str(canonical_market).strip().upper()
         if st_projection is not None:
             # The stored AI reading is the only value source. Regex candidates remain provenance, never inputs to G5.

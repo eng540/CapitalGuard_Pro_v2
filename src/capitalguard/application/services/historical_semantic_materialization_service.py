@@ -463,14 +463,21 @@ class HistoricalSemanticMaterializationService:
         if entry_high is not None:
             canonical["entry_high"] = entry_high  # display only: the stored entry stays the first value
         explicit_market = None if market_conflict else (image_market or caption_market)
-        canonical["market"] = None if market_conflict else (explicit_market or (
+        # Owner rule: a message that states no market but names a leverage is a FUTURES message. Firm, not an assumption.
+        from capitalguard.interfaces.telegram.leverage_text import extract_leverage
+        has_leverage = bool(canonical.get("leverage")) or bool(extract_leverage(raw_text))
+        inferred_futures = (not market_conflict) and (not explicit_market) and has_leverage
+        canonical["market"] = None if market_conflict else (explicit_market or ("FUTURES" if inferred_futures else (
             str(default_market).strip().upper() if default_market else None
-        ))
+        )))
         market_resolution = {
             "value": canonical["market"],
             "source": "CONFLICT" if market_conflict else (
-                "EXPLICIT" if explicit_market else ("POLICY_DEFAULT" if canonical["market"] else None)),
+                "EXPLICIT" if explicit_market else ("INFERRED_FROM_LEVERAGE" if inferred_futures else (
+                    "POLICY_DEFAULT" if canonical["market"] else None))),
         }
+        if explicit_market == "SPOT" and has_leverage:
+            market_resolution["note"] = "SPOT_WITH_LEVERAGE"   # stated spot plus a leverage: stated market stays, card says needs review
         if explicit_market:
             market_resolution["stated_in"] = "IMAGE" if image_market else "CAPTION"
         unspecified: list[str] = []

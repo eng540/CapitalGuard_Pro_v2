@@ -349,7 +349,7 @@ def build_card(
         "",
         f"الأصل: <code>{_text(asset)}</code>",
         f"الاتجاه: <code>{_text(side)}</code>",
-        f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>" + (" (افتراضي، غير مذكور في الرسالة)" if _value(candidate, "market_source") == "ASSUMED" else (" (مذكور في الصورة)" if _value(candidate, "market_source") == "IMAGE" else "")),
+        f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>" + (" (افتراضي، غير مذكور في الرسالة)" if _value(candidate, "market_source") == "ASSUMED" else (" (مستنتج من ذكر الرافعة)" if _value(candidate, "market_source") == "INFERRED_LEVERAGE" else None) or (" (مذكور في الصورة)" if _value(candidate, "market_source") == "IMAGE" else "")),
         f"الدخول: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else f"الدخول: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)",
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
         f"وقف الخسارة: <code>{_text(stop_loss)}</code>",
@@ -434,6 +434,8 @@ def build_single_result_card(
             lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
     if entry_note:
         lines.append(f"ℹ️ {_text(entry_note)}")
+    if _value(candidate, "market_leverage_conflict"):
+        lines.append("⚠️ تحتاج مراجعة: السوق المذكور في الرسالة فوري مع ذكر رافعة")
     lines.extend(closed_result_lines(closed_result))
     lines.extend(f"⚠️ {_text(w)}" for w in value_warnings[:3])
     if possible_duplicate_of:
@@ -547,6 +549,8 @@ def build_single_result_card(
     else:
         lines.append("المحاكاة التاريخية: لم تُنفذ بعد")
         lines.append("تم حفظ الاستخراج، وتحتاج النتيجة إلى بيانات السوق وReplay قبل اعتبارها محققة.")
+    if _value(candidate, "market_source") == "INFERRED_LEVERAGE" and replay_status in {"FAILED", "REPLAY_FAILED", "PROVIDER_UNAVAILABLE", "REPLAY_PARTIAL"}:
+        lines.append("⚠️ بيانات العقود غير متاحة (السوق فيوتشر مستنتج من الرافعة؛ لم تُستبدل ببيانات السوق الفوري)")
     return TelegramCardView(
         text="\n".join(lines),
         reply_markup=base.reply_markup,
