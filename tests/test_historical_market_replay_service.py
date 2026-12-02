@@ -234,6 +234,25 @@ def test_zero_volume_minutes_are_valid_candles_not_a_validation_failure(db_sessi
     assert signal.eligible_for_ranking is True
 
 
+def test_negative_volume_zero_price_and_missing_values_are_still_rejected(db_session):
+    signal_service = HistoricalSignalService()
+    evidence = signal_service.ingest_evidence(db_session, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=_time(1, 9),
+                                              raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110@50% TP2 120@50%")
+    signal = signal_service.create_signal(db_session, evidence_id=evidence.id, decision_timestamp=_time(1, 9), analyst_id=1, asset="BTCUSDT", side="LONG",
+                                          entry=Decimal("100"), stop_loss=Decimal("90"),
+                                          targets=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}])
+    D = Decimal
+    for o, h, l, c, v in [(D("100"), D("100"), D("99"), D("100"), D("-1")),      # negative volume
+                          (D("100"), D("100"), D("99"), D("0"), D("1")),         # zero close
+                          (D("0"), D("100"), D("99"), D("100"), D("1")),         # zero open
+                          (D("100"), D("100"), D("99"), D("100"), None),         # missing volume
+                          (D("100"), None, D("99"), D("100"), D("1"))]:          # missing price
+        with pytest.raises(HistoricalSignalValidationError):
+            HistoricalMarketReplayService().replay_candles(
+                db_session, signal_id=signal.id, replay_end=_time(1, 15),
+                candles=[MarketCandle("BTCUSDT", "Futures", _time(1, 10), o, h, l, c, v, "historical-test")])
+
+
 def test_replay_rejects_observation_after_replay_end(db_session):
     signal_service = HistoricalSignalService()
     evidence = signal_service.ingest_evidence(
