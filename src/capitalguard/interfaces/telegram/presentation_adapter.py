@@ -437,7 +437,7 @@ def build_single_result_card(
     if needs_review:
         if review_reasons:
             lines.append("⚠️ تحتاج مراجعة:")
-            lines.extend(f"• {_text(r)}" for r in review_reasons[:4])
+            lines.extend(f"• {_text(r)}" for r in review_reasons[:6])
         else:
             lines.append("⚠️ تحتاج مراجعة: القيم قُرئت آلياً من الرسالة ولم تُراجَع بعد مقابل نصها.")
         # The label travels with every result on this card: a simulation result cannot appear without it.

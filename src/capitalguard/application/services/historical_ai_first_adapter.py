@@ -224,6 +224,8 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
         if line not in seen:
             seen.add(line)
             lines.append(line)
+    # The reason that names a left-out price always comes first, so a display cap never cuts it.
+    lines.sort(key=lambda x: 0 if ": " in x and any(ch.isdigit() for ch in x) else 1)
     return lines
 
 

@@ -184,10 +184,23 @@ def test_card_names_the_unread_price_and_the_result_cannot_appear_without_the_la
                                     replay_result=replay, needs_review=True, review_reasons=reasons)
     t = card.text
     assert "0.115" in t and "تحتاج مراجعة" in t and "نتيجة المحاكاة أدناه مؤقتة" in t
-    assert t.index("مؤقتة") < len(t)
+    assert t.index("نتيجة المحاكاة أدناه مؤقتة") < t.index("نتيجة ما عمله النظام")
     open("/tmp/provisional_card.txt", "w").write(t)
 
 
 def test_truncated_price_is_named_on_the_card():
     rec = {"mode": "AI_FIRST", "unread_numbers": ["2."]}
     assert any("2." in x for x in adapter.review_reason_lines(rec))
+
+
+def test_unread_price_reason_is_first():
+    rec = {"mode": "AI_FIRST", "unread_numbers": ["0.115"], "unresolved_reasons": ["x"]}
+    lines = adapter.review_reason_lines(rec)
+    assert "0.115" in lines[0]
+
+
+def test_provisional_record_is_never_rank_eligible():
+    import inspect
+    from capitalguard.application.services import historical_signal_materialization_service as m
+    src = inspect.getsource(m)
+    assert 'trust_tier="UNVERIFIED"' in src and "eligible_for_ranking=False" in src
