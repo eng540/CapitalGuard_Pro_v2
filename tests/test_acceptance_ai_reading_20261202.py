@@ -160,3 +160,34 @@ def test_unmatched_but_complete_reading_is_simulated_provisionally_not_blocked(m
 def test_a_reading_missing_a_field_or_with_bad_geometry_still_blocks():
     rec = _record_for(DUSK, _reply("DUSKUSDT", "LONG", 0.12422, 0.13, DUSK_T))  # stop above a long entry
     assert adapter.adapt(rec, DUSK) is None
+
+
+def test_provisional_never_covers_an_asset_or_side_the_text_does_not_carry():
+    assert adapter._provisional_ok("NOT_IN_TEXT", "entry") and adapter._provisional_ok("UNREAD", "reading")
+    assert not adapter._provisional_ok("NOT_IN_TEXT", "asset")
+    assert not adapter._provisional_ok("SIDE_CONTRADICTS_TEXT", "side")
+    assert not adapter._provisional_ok("GATE_REMOVED", "asset")
+    assert not adapter._provisional_ok("MISSING", "stop_loss")
+
+
+def test_card_names_the_unread_price_and_the_result_cannot_appear_without_the_label(monkeypatch):
+    from capitalguard.application.services import historical_single_truth as st
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    monkeypatch.setattr(st, "assumed_market", lambda default=None: "FUTURES")
+    rec = _record_for(DUSK, _reply("DUSKUSDT", "LONG", 0.12422, 0.11, DUSK_T))
+    reasons = tuple(adapter.review_reason_lines(rec, DUSK))
+    assert any("0.115" in x for x in reasons)
+    cand = {"asset": "DUSKUSDT", "side": "LONG", "entry": "0.12422", "stop_loss": "0.11", "market": "FUTURES",
+            "targets": [{"price": str(t)} for t in DUSK_T]}
+    replay = {"status": "COMPLETED", "replay_status": "COMPLETED", "outcome": {"status": "TP1_HIT"}}
+    card = build_single_result_card(cand, temporal_route="HISTORICAL_CANDIDATE", internal_status="PARSED",
+                                    replay_result=replay, needs_review=True, review_reasons=reasons)
+    t = card.text
+    assert "0.115" in t and "تحتاج مراجعة" in t and "نتيجة المحاكاة أدناه مؤقتة" in t
+    assert t.index("مؤقتة") < len(t)
+    open("/tmp/provisional_card.txt", "w").write(t)
+
+
+def test_truncated_price_is_named_on_the_card():
+    rec = {"mode": "AI_FIRST", "unread_numbers": ["2."]}
+    assert any("2." in x for x in adapter.review_reason_lines(rec))

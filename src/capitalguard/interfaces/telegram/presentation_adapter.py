@@ -440,6 +440,8 @@ def build_single_result_card(
             lines.extend(f"• {_text(r)}" for r in review_reasons[:4])
         else:
             lines.append("⚠️ تحتاج مراجعة: القيم قُرئت آلياً من الرسالة ولم تُراجَع بعد مقابل نصها.")
+        # The label travels with every result on this card: a simulation result cannot appear without it.
+        lines.append("🧪 نتيجة المحاكاة أدناه مؤقتة حتى تُراجَع القراءة.")
     if entry_note:
         lines.append(f"ℹ️ {_text(entry_note)}")
     if _value(candidate, "market_leverage_conflict"):

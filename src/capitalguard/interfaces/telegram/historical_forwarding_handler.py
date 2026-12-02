@@ -1222,7 +1222,19 @@ async def direct_historical_forward_handler(
         # The AI reading is the canonical record for every mode, so it is written BEFORE materialization reads it
         # (it used to be written after, so the projection and the replay gate were built without it).
         st_stored = store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt)
-    await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
+    try:
+        await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
+    except Exception:
+        if st_stored == WRITTEN and live_rec.get("mode") != _ST_MODE:
+            # The early record must not make a failed receipt look finished to the retry sweeper: take it back.
+            try:
+                md = dict(getattr(receipt, "metadata_json", None) or {})
+                md.pop("ai_routing", None)
+                receipt.metadata_json = md
+                db_session.flush()
+            except Exception as exc:
+                log.warning("Early AI record rollback failed: error_type=%s", type(exc).__name__)
+        raise
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
     if not single_truth_live():
         _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)

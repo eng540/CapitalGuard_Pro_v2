@@ -158,6 +158,18 @@ def _plain(value: Any) -> Optional[str]:
 PROVISIONAL_OK = frozenset({"UNREAD", "NOT_IN_TEXT", "GATE_REMOVED", "UNRESOLVED", "NO_CONTRACT", "AI_LOCAL_CONFLICT"})
 
 
+_PRICE_FIELDS = frozenset({"entry", "entry_high", "stop_loss", "targets", "reading"})
+
+
+def _provisional_ok(code: str, field: str) -> bool:
+    """Only an unmatched PRICE may be simulated provisionally. An asset or side the text does not carry never is."""
+    if code not in PROVISIONAL_OK:
+        return False
+    if code in ("NOT_IN_TEXT", "GATE_REMOVED"):
+        return str(field).split("[")[0] in _PRICE_FIELDS
+    return True
+
+
 def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, allow_provisional: bool = True) -> Optional[dict]:
     """The single-truth-shaped record for a qualifying AI_FIRST record, else None. A complete reading that is only
     unmatched to the text comes back marked provisional (needs_review, with named reasons)."""
@@ -166,7 +178,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
     found = blockers(record, raw_text)
     provisional = False
     if found:
-        if not allow_provisional or any(code not in PROVISIONAL_OK for code, _f in found):
+        if not allow_provisional or any(not _provisional_ok(code, field) for code, field in found):
             return None
         provisional = True
     if any(str(p).startswith("SOURCE_") for p in record.get("allocation_provenance") or []):
@@ -207,6 +219,8 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
         base = REASON_AR.get(code, code)
         label = _FIELD_AR.get(field.split("[")[0], field)
         line = f"{base} ({label})" if field not in ("record", "text", "contract", "reading") else base
+        if code == "UNREAD" and isinstance(record, dict) and record.get("unread_numbers"):
+            line = f"{base}: " + "، ".join(str(n) for n in record["unread_numbers"][:6])
         if line not in seen:
             seen.add(line)
             lines.append(line)
