@@ -31,3 +31,53 @@ def extract_leverage(text) -> str | None:
     if len(values) != 1:
         return None
     return f"{values.pop()}x"
+
+
+# --- leverage as evidence of a FUTURES market (stricter than the display reader above) ---
+MARKET_LEVERAGE_MAX = 125
+_LEV_WORD = re.compile(r"(?:leverage|lev\b|الرافعة|رافعة|cross|isolated|كروس|معزول)", re.IGNORECASE)
+_LEV_NUM_NEAR_WORD = (
+    re.compile(r"(?:leverage|lev|الرافعة|رافعة)\s*[:=]?\s*[xX×]?\s*(\d{1,4})(?![\d.])", re.IGNORECASE),
+    re.compile(r"(?:cross|isolated|كروس|معزول)\s*[:=]?\s*[xX×]?\s*(\d{1,4})\s*[xX×]?(?![\d.])", re.IGNORECASE),
+    re.compile(r"(?<![\w.])(\d{1,4})\s*[xX×]\s*(?:cross|isolated|leverage|كروس|معزول)", re.IGNORECASE),
+)
+_SIDE_OR_PAIR = re.compile(r"(?:\blong\b|\bshort\b|\bbuy\b|\bsell\b|شراء|بيع|لونج|شورت|#\s*[A-Za-z0-9]{2,12}(?:USDT|USD|BUSD|USDC)?\b)", re.IGNORECASE)
+_PROMO_BEFORE = re.compile(r"(?:target|targets|tp\d?|reward|risk|profit|potential|expect\w*|gain|return|payout|upside|up\s*to|rr|الهدف|أهداف|اهداف|ربح|مخاطرة)\W*(?:\d+\W*)?$", re.IGNORECASE)
+_PROMO_AFTER = re.compile(r"^\s*(?:profit|gem|reward|return|gain|move|upside|potential|payout|risk|ربح|مخاطرة)", re.IGNORECASE)
+_BARE_NX = re.compile(r"(?<![\w.])(?:(\d{1,4})\s*[xX×](?![\w-])|[xX×]\s*(\d{1,4})(?![\w.-]))")
+
+
+def valid_leverage(value) -> int | None:
+    """A leverage from any source (text or AI reading) counts only as an integer 1..125."""
+    try:
+        n = int(float(str(value).lower().replace("x", "").strip()))
+    except (TypeError, ValueError):
+        return None
+    return n if 1 <= n <= MARKET_LEVERAGE_MAX else None
+
+
+def market_leverage(text) -> int | None:
+    """Leverage that is evidence the message is about a futures trade: written with a leverage word
+    (leverage / رافعة / Cross / Isolated), or as a bare Nx on the signal header line (the line with the side or the
+    pair) that is not a target, reward, risk or promotion phrase. One consistent value, 1..125, else None."""
+    if not text:
+        return None
+    clean = str(text).translate(_AR_DIGITS)
+    values: set[int] = set()
+    for line in clean.splitlines():
+        found_with_word = False
+        for pattern in _LEV_NUM_NEAR_WORD:
+            for m in pattern.finditer(line):
+                n = valid_leverage(m.group(1))
+                if n is not None:
+                    values.add(n)
+                    found_with_word = True
+        if found_with_word or not _SIDE_OR_PAIR.search(line):
+            continue
+        for m in _BARE_NX.finditer(line):
+            if _PROMO_BEFORE.search(line[max(0, m.start() - 18):m.start()]) or _PROMO_AFTER.search(line[m.end():m.end() + 14]):
+                continue   # inside a target / reward / risk / promotion phrase: never leverage
+            n = valid_leverage(m.group(1) or m.group(2))
+            if n is not None:
+                values.add(n)
+    return values.pop() if len(values) == 1 else None

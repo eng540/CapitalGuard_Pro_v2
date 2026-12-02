@@ -30,7 +30,7 @@ def test_c_explicit_spot_with_leverage_stays_spot_and_is_flagged():
     out = _mark_market_assumption({"market": "SPOT"}, {"market_resolution": res})
     assert out["market_leverage_conflict"] is True
     card = build_single_result_card({**BASE, "market": "SPOT", "market_leverage_conflict": True}).text
-    assert "تحتاج مراجعة: السوق المذكور في الرسالة فوري مع ذكر رافعة" in card
+    assert "تحتاج مراجعة: السوق المذكور في الرسالة فوري مع ذكر رافعة" in card and "المحاكاة تستخدم السوق المذكور (الفوري)" in card
 
 
 def test_d_no_leverage_no_market_keeps_the_default_label():
@@ -68,3 +68,38 @@ def test_single_truth_projection_follows_the_same_rule():
     assert p["market_resolution"]["source"] == "EXPLICIT" and p["market_resolution"]["note"] == "SPOT_WITH_LEVERAGE"
     rec["reading"].pop("market"); rec["reading"].pop("leverage")
     assert H.projection_from_record(rec, {}, "FUTURES")["market_resolution"]["source"] in ("POLICY_DEFAULT", None)
+
+
+from capitalguard.interfaces.telegram.leverage_text import market_leverage, valid_leverage
+
+
+@pytest.mark.parametrize("raw", ["BTCUSDT potential 10x", "SOL long expecting 5x profit", "100x gem", "x2", "targets 2x-3x", "BTC LONG\nTP1 2x\nreward 3x",
+                                 "ETH SHORT up to 10x return", "buy ETH risk 3x"])
+def test_r3_promo_and_target_phrases_never_count(raw):
+    assert market_leverage(raw) is None
+    assert _res(raw)[0]["source"] == "POLICY_DEFAULT"
+
+
+@pytest.mark.parametrize("raw,n", [("🔴 SHORT • 20x\n#BTCUSDT", 20), ("BTCUSDT\nLeverage: 20x", 20), ("BTCUSDT SHORT Cross 10x", 10), ("رافعة 15 BTCUSDT", 15),
+                                   ("#BTCUSDT LONG x25", 25), ("ETH short isolated 5x entry 3000", 5), ("BTCUSDT 125x LONG", 125)])
+def test_r3_header_line_or_leverage_word_counts(raw, n):
+    assert market_leverage(raw) == n
+    assert _res(raw)[0]["source"] == "INFERRED_FROM_LEVERAGE"
+
+
+@pytest.mark.parametrize("value", [0, 126, 1000, -5, "abc", None, "", "x"])
+def test_r3_cap_applies_to_text_and_ai_reading(value):
+    assert valid_leverage(value) is None
+    assert market_leverage(f"BTCUSDT SHORT leverage {value}") is None if isinstance(value, int) else True
+    rec = {"reading": {"asset": "BTCUSDT", "side": "SHORT", "entry": "1", "stop_loss": "2", "targets": ["0.5"], "leverage": value}}
+    assert H.projection_from_record(rec, {}, "FUTURES")["market_resolution"]["source"] in ("POLICY_DEFAULT", None)
+
+
+def test_r3_valid_ai_leverage_counts():
+    assert valid_leverage("20x") == 20 and valid_leverage(125) == 125 and valid_leverage("1") == 1
+
+
+def test_the_real_btcusdt_message_is_inferred_futures():
+    from tests.test_parcel_close_percent_20261202 import TEXT
+    res, market, _ = _res(TEXT, default=None)
+    assert (res["source"], market) == ("INFERRED_FROM_LEVERAGE", "FUTURES")

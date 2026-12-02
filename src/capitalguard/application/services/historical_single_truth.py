@@ -230,11 +230,13 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
         canonical["entry_high"] = r["entry_high"]
     missing = [k for k in _REQUIRED if not canonical.get(k)]
     explicit = r.get("market")
-    inferred = (not explicit) and bool(r.get("leverage"))   # owner rule: leverage without a stated market means FUTURES
+    from capitalguard.interfaces.telegram.leverage_text import valid_leverage
+    has_lev = valid_leverage(r.get("leverage")) is not None   # AI reading: integer 1..125 only
+    inferred = (not explicit) and has_lev   # owner rule: leverage without a stated market means FUTURES
     market = explicit or ("FUTURES" if inferred else assumed_market(default_market))
     canonical["market"] = market
     resolution = {"value": market, "source": "EXPLICIT" if explicit else ("INFERRED_FROM_LEVERAGE" if inferred else ("POLICY_DEFAULT" if market else None))}
-    if str(explicit or "").upper() == "SPOT" and r.get("leverage"):
+    if str(explicit or "").upper() == "SPOT" and has_lev:
         resolution["note"] = "SPOT_WITH_LEVERAGE"
     if explicit:
         resolution["stated_in"] = "TEXT"

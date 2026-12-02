@@ -464,8 +464,10 @@ class HistoricalSemanticMaterializationService:
             canonical["entry_high"] = entry_high  # display only: the stored entry stays the first value
         explicit_market = None if market_conflict else (image_market or caption_market)
         # Owner rule: a message that states no market but names a leverage is a FUTURES message. Firm, not an assumption.
-        from capitalguard.interfaces.telegram.leverage_text import extract_leverage
-        has_leverage = bool(canonical.get("leverage")) or bool(extract_leverage(raw_text))
+        from capitalguard.interfaces.telegram.leverage_text import market_leverage, valid_leverage
+        # Text: only a leverage written with a leverage word, or a bare Nx on the signal header line. An image-only message
+        # (no caption text) uses the image reading's leverage, capped to 1..125.
+        has_leverage = (market_leverage(raw_text) is not None) if (raw_text or "").strip() else (valid_leverage(canonical.get("leverage")) is not None)
         inferred_futures = (not market_conflict) and (not explicit_market) and has_leverage
         canonical["market"] = None if market_conflict else (explicit_market or ("FUTURES" if inferred_futures else (
             str(default_market).strip().upper() if default_market else None

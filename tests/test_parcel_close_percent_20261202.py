@@ -49,3 +49,43 @@ def test_explicit_at_marker_wins_and_other_lines_do_not_leak():
 def test_out_of_range_share_is_ignored():
     t = "LONG BTCUSDT\nEntry: 100\nSL: 90\nTP1: 110 📦0%\nTP2: 120 📦250%\n"
     assert [c for _, c in _targets(t)] != [0.0, 250.0]
+
+
+def test_mixed_or_non_100_sets_are_not_used_and_stay_unbound_evidence():
+    mixed = TEXT.replace(" 📦20%", "")
+    r = PARSER.parse(mixed)
+    assert [float(t["close_percent"]) for t in r.data["targets"]] == [0.0, 0.0, 100.0]
+    assert {30.0, 50.0} <= set(r.data["unbound_pct_tokens"]) and 20.0 not in r.data["unbound_pct_tokens"]
+    off = TEXT.replace("📦50%", "📦40%")
+    r = PARSER.parse(off)
+    assert [float(t["close_percent"]) for t in r.data["targets"]] == [0.0, 0.0, 100.0]
+    assert {20.0, 30.0, 40.0} <= set(r.data["unbound_pct_tokens"])
+    ok = PARSER.parse(TEXT)
+    assert not ({30.0, 20.0, 50.0} & set(ok.data["unbound_pct_tokens"]))
+
+
+def test_the_marker_never_leaks_and_a_package_is_not_a_leverage_or_a_target():
+    no_lev = "BTCUSDT SHORT\nEntry: 91500\nSL: 92000\nTP1: 91300 📦30%\nTP2: 91200 📦70%\n"
+    r = PARSER.parse(no_lev)
+    d = r.data
+    assert [float(t["close_percent"]) for t in d["targets"]] == [30.0, 70.0] and len(d["targets"]) == 2
+    assert not d.get("leverage")
+    assert "PKGSHARE" not in repr(d) and "PKGSHARE" not in repr(r)
+    from capitalguard.interfaces.telegram.leverage_text import extract_leverage
+    assert extract_leverage(PARSER.parsing_service._normalize_text(no_lev.replace("📦", "PKGSHARE").replace("%", "PCT"))) is None
+
+
+def test_ai_reading_of_the_real_message_no_longer_conflicts_with_the_local_one():
+    """The production record had conflict close_percent_unbound (AI read 30/20/50, local read 0/0/100 observed)."""
+    from decimal import Decimal as D
+    from capitalguard.application.services import historical_ai_routing as r
+    hydrated = {"asset": "BTCUSDT", "side": "SHORT", "entry": D("91500"), "stop_loss": D("92000"),
+                "targets": [{"price": D("91300.0"), "close_percent": 30.0}, {"price": D("91200.0"), "close_percent": 20.0},
+                            {"price": D("91100.0"), "close_percent": 50.0}]}
+    local = PARSER.parse(TEXT).data
+    assert r._observed_conflicts(local, hydrated) == []
+    # the allocation the parser read is what the model read: the stored reading keeps the same 30/20/50
+    assert [float(t["close_percent"]) for t in local["targets"]] == [30.0, 20.0, 50.0]
+    # a model that disagrees is still a reviewable conflict (not silently accepted)
+    hydrated["targets"][0]["close_percent"] = 40.0
+    assert "close_percent" in r._observed_conflicts(local, hydrated)

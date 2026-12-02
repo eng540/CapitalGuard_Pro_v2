@@ -500,3 +500,19 @@ def test_a_bare_stored_asset_is_requested_as_a_trading_symbol_and_its_candles_ar
     assert stored == "BTC"                                    # the bare value is what is stored (evidence hash input unchanged)
     assert set(provider.asked) == {"BTCUSDT"}
     assert result["progressed"] == 1
+
+
+@pytest.mark.parametrize("mode", ["error", "empty"])
+def test_inferred_futures_from_leverage_never_falls_back_to_spot(db_session, switch, mode):
+    """Owner rule 2026-12-02: leverage without a stated market is FUTURES for sure. Futures candles unavailable and spot
+    present must give no data and no simulation, never a silent spot run (no market_fallback, SPOT never fetched)."""
+    switch(True, "FUTURES")
+    provider = SeriesProvider(mode)
+    result = _run_with(db_session, provider, "#BTCUSDT LONG 20x Entry 100 Stop 90 TP1 110")
+    signal = db_session.execute(select(HistoricalSignal)).scalars().one()
+    assert signal.market == "FUTURES"
+    assert "SPOT" not in provider.markets
+    item = result["items"][0]
+    assert not item.get("market_fallback")
+    assert item.get("replay_status") in {"FAILED", "REPLAY_FAILED", "REPLAY_PARTIAL", "PROVIDER_UNAVAILABLE"}
+    assert item.get("replay_status") != "COMPLETED" and not item.get("lifecycle_status") in {"CLOSED_TARGETS", "CLOSED_STOP"}

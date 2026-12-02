@@ -435,7 +435,7 @@ def build_single_result_card(
     if entry_note:
         lines.append(f"ℹ️ {_text(entry_note)}")
     if _value(candidate, "market_leverage_conflict"):
-        lines.append("⚠️ تحتاج مراجعة: السوق المذكور في الرسالة فوري مع ذكر رافعة")
+        lines.append("⚠️ تحتاج مراجعة: السوق المذكور في الرسالة فوري مع ذكر رافعة؛ المحاكاة تستخدم السوق المذكور (" + ("الفوري" if str(_value(candidate, "market") or "").upper() == "SPOT" else _text(_value(candidate, "market") or "—")) + ")")
     lines.extend(closed_result_lines(closed_result))
     lines.extend(f"⚠️ {_text(w)}" for w in value_warnings[:3])
     if possible_duplicate_of:

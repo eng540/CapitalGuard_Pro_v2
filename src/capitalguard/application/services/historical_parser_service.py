@@ -74,6 +74,7 @@ class HistoricalParserService:
         # `8K`, corrupting the canonical target value.
         target_marker = r"(?:(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)(?:[ \t]*\d+)?(?=[ \t]*[:=\-])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)\d{1,2}(?![\d.,KkMmBb])(?=[ \t]+[0-9٠-٩])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)[ \t]+\d{1,2}(?![\d.,KkMmBb])(?=[ \t]+[0-9٠-٩])|(?:TP|TARGETS?|TGT|الهدف|الاهداف|الأهداف|هدف|اهداف|أهداف)(?=[ \t]+[0-9٠-٩]))"
         matches = []
+        shares: list = []   # per matched target: the 📦 share written on its line, or None
         follow = re.compile(
             r"[ \t,;/|]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?)"
             r"(?![\w:%@])(?!\.\d)(?![ \t]*[-\u2013]\s*\$?\d)(?![ \t]*(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|pips?|pts?|points?|min\w*|hours?|hrs?|days?|lots?|usdt|usd|dollars?|contracts?|\$|x\b|ساعة|دقيقة|يوم|نقطة|نقاط))",
@@ -84,15 +85,8 @@ class HistoricalParserService:
             text,
             re.IGNORECASE,
         ):
-            token = found.group(1)
-            if "@" not in token:
-                # Defect fix: a source that writes the share closed at each target as "📦30%" on the same line
-                # ("TP1: 91300.0 (+0.2%) 📦30%"). Read it as price@pct; without it every share was lost (0.0).
-                line_rest = text[found.end():].split("\n", 1)[0]
-                share = re.search(r"PKGSHARE([0-9]+(?:\.[0-9]+)?)X", line_rest)
-                if share and Decimal("0") < Decimal(share.group(1)) <= Decimal("100"):
-                    token = f"{token}@{share.group(1)}"
-            matches.append(token)
+            matches.append(found.group(1))
+            shares.append(self._package_share(text, found.end()) if "@" not in found.group(1) else None)
             # "tp 60500 61000": bare prices that follow the first target on the same line are more targets, unless a
             # unit word follows (20 pips), the number is a timeframe or year (15m, 2024: outside 0.2x to 5x of the first
             # target) or a clock time.
@@ -109,12 +103,36 @@ class HistoricalParserService:
                 if Decimal("1990") <= value <= Decimal("2100") and abs(value - first) / first > Decimal("0.2"):
                     continue  # a year, not a price near the first target
                 matches.append(m.group(1))
-        return [re.sub(r"\s+", "", match).rstrip(",;") for match in matches]
+                shares.append(None)
+        out = [re.sub(r"\s+", "", match).rstrip(",;") for match in matches]
+        # Package shares ("📦30%") are used only as a complete set: every target has one and they sum to 100 (+-0.1).
+        # A mixed line (30, none, 50) or a set that does not add up gives none, never a guess.
+        if out and len(shares) == len(out) and all(v is not None for v in shares) and abs(sum(shares) - Decimal(100)) <= Decimal("0.1"):
+            out = [f"{tok}@{v}" for tok, v in zip(out, shares)]
+        return out
+
+    @staticmethod
+    def _unused_package_shares(text: str, target_tokens: list[str]) -> list[float]:
+        """Package shares that were not applied as a complete set stay as unbound percentage evidence (same
+        conservative handling a bare "30%" always had), so routing still protects against a model allocation."""
+        found = [float(x) for x in re.findall(r"PKGSHARE([0-9]+(?:\.[0-9]+)?)PCT", text)]
+        applied = bool(found) and len(target_tokens) == len(found) and all("@" in t for t in target_tokens)
+        return [] if applied else found
+
+    @staticmethod
+    def _package_share(text: str, pos: int) -> Decimal | None:
+        line_rest = text[pos:].split("\n", 1)[0]
+        m = re.search(r"PKGSHARE([0-9]+(?:\.[0-9]+)?)PCT", line_rest)
+        if not m:
+            return None
+        value = Decimal(m.group(1))
+        return value if Decimal("0") < value <= Decimal("100") else None
 
     def parse(self, raw_text: str) -> HistoricalParseResult:
         # The package emoji is dropped by normalization, so keep its share as a plain-ASCII marker for _target_tokens.
-        raw_text = re.sub(r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%", r" PKGSHARE\1X ", raw_text or "")
-        cleaned = self.parsing_service._normalize_text(raw_text)
+        original_text = raw_text
+        marked = re.sub(r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%", r" PKGSHARE\1PCT ", raw_text or "")
+        cleaned = self.parsing_service._normalize_text(marked)
         asset, side = self.parsing_service._find_asset_and_side(cleaned)
         if not side:
             asset = None
@@ -172,7 +190,7 @@ class HistoricalParserService:
                 "targets": targets,
                 "exit_price": exit_price,
                 "reported_pnl_pct": reported_pnl_pct,
-                "unbound_pct_tokens": self._unbound_pct_tokens(cleaned),
+                "unbound_pct_tokens": self._unbound_pct_tokens(cleaned) + self._unused_package_shares(cleaned, target_tokens),
                 "financial_outcome": {
                     "status": outcome.status,
                     "derived_pnl_pct": str(outcome.derived_pnl_pct) if outcome and outcome.derived_pnl_pct is not None else None,
@@ -180,7 +198,7 @@ class HistoricalParserService:
                     "errors": list(outcome.errors) if outcome else [],
                     "warnings": list(outcome.warnings) if outcome else [],
                 } if outcome else None,
-                "raw_text": raw_text,
+                "raw_text": original_text,
                 "financial_consistency": {
                     "is_consistent": consistency.is_consistent,
                     "errors": list(consistency.errors),
