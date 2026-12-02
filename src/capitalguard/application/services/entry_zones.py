@@ -1,4 +1,4 @@
-"""Three-zone entry model for a ranged recommendation (owner decision 48990658, 2026-12-02).
+"""Three-zone entry model for a ranged recommendation (2026-12-02).
 
 Pure functions: no database, no network, no engine state. The simulator is not changed; this module is an overlay
 computed from the same candles. Every result is labeled a simulation with equal weights (an assumption): the post
@@ -7,11 +7,11 @@ does not say the analyst split the position.
 Model (LONG; SHORT is the mirror):
 - Three levels: lower edge, midpoint, upper edge of the stated range, one third of the position each.
 - Reference price P = open of the first candle at or after the decision time.
-- Fill rule per level E (owner fill rule): E >= P fills at once at P (kind IMMEDIATE); otherwise the first candle
+- Fill rule per level E (fill rule): E >= P fills at once at P (kind IMMEDIATE); otherwise the first candle
   with low <= E fills it, at E, or at the open when the candle opens below E (kind GAP_OPEN). A touch is the headline
   rule; `through_ticks` > 0 asks price to trade that far beyond the level (sensitivity row).
 - One stop and the target ladder as posted. A candle checks fills first, then the stop (stop wins over anything else
-  in the same candle, the owner's entry+stop rule). A tranche never takes a target in the candle where it filled
+  in the same candle, the entry+stop rule). A tranche never takes a target in the candle where it filled
   (same-candle entry+target is not guessed; it is counted in `ambiguous_same_candle`).
 - Targets close the stated share of each tranche. Stop closes what is left of every filled tranche. Unfilled levels
   are cancelled when the stop or the last target is hit.
@@ -21,8 +21,13 @@ Model (LONG; SHORT is the mirror):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional, Sequence
+
+# Strict rule: an entry counts only when price reaches it. Immediate execution of far-side levels is off; turn it on
+# only by a recorded decision plus review.
+IMMEDIATE_EXECUTION_ENABLED = False
 
 MODEL_LABEL = "محاكاة، أوزان متساوية (افتراض)"
 ZONE_NAMES = ("UPPER", "MIDDLE", "LOWER")  # placement order for display, upper edge first for a LONG
@@ -127,6 +132,13 @@ def simulate_zones(
     if not ordered:
         return {"status": "NO_DATA", "label": MODEL_LABEL}
     ref = _d(ordered[0].open)
+    # Same validity window as the replay: the reference is only the first candle's open when that candle starts within
+    # max(2 candle steps, 2 minutes) of the decision; otherwise it is unknown and entries are judged by containment.
+    _opens = sorted({c.open_time for c in ordered})
+    _gaps = [b - a for a, b in zip(_opens, _opens[1:]) if b > a]
+    _step = min(_gaps) if _gaps else timedelta(minutes=1)   # same helper rule as the replay: smallest gap
+    if ordered[0].open_time > decision_time + max(_step * 2, timedelta(minutes=2)):
+        ref = None
     tr = [_Tranche(n, lv) for n, lv in levels]
     touched = [False] * len(tvals)       # target prices reached so far, whether or not anyone was filled
     ambiguous = 0
@@ -152,22 +164,32 @@ def simulate_zones(
             continue
         last_close = cl
         gap_through_stop = (o <= stop) if is_long else (o >= stop)
-        # 1) fills. A candle that opens beyond the stop gives no entry: the stop wins (owner rule).
+        # 1) fills. A candle that opens beyond the stop gives no entry: the stop wins (rule).
         if not gap_through_stop:
             for t in tr:
                 if t.fill_price is not None or t.cancelled:
                     continue
-                if is_long:
-                    if t.level >= ref and idx == 0:
-                        t.fill_price, t.fill_kind = ref, "IMMEDIATE"
-                    elif lo <= t.level - slack:
-                        gap = o <= t.level - slack
+                # Same rule as the replay engine (one decision): a level
+                # fills only when price reaches it. A limit level (LONG below / SHORT above the reference) needs price
+                # to come down / up to it; a far-side level waits for price to travel to it. A candle that opens
+                # beyond the level fills at its open (GAP_OPEN). Immediate execution is off unless the flag is on.
+                far = (ref is not None) and ((t.level >= ref) if is_long else (t.level <= ref))
+                if IMMEDIATE_EXECUTION_ENABLED and far and idx == 0:
+                    t.fill_price, t.fill_kind = ref, "IMMEDIATE"
+                elif ref is None:
+                    if lo <= t.level <= hi:
+                        # unknown reference: the open says nothing about which side the market was on, so fill at
+                        # the entry itself (conservative), never at the open
+                        t.fill_price, t.fill_kind = t.level, "TOUCH"
+                elif is_long:
+                    reached = (hi >= t.level + slack) if far else (lo <= t.level - slack)
+                    if reached:
+                        gap = (o > t.level + slack) if far else (o < t.level - slack)
                         t.fill_price, t.fill_kind = (o if gap else t.level), ("GAP_OPEN" if gap else "TOUCH")
                 else:
-                    if t.level <= ref and idx == 0:
-                        t.fill_price, t.fill_kind = ref, "IMMEDIATE"
-                    elif hi >= t.level + slack:
-                        gap = o >= t.level + slack
+                    reached = (lo <= t.level - slack) if far else (hi >= t.level + slack)
+                    if reached:
+                        gap = (o < t.level - slack) if far else (o > t.level + slack)
                         t.fill_price, t.fill_kind = (o if gap else t.level), ("GAP_OPEN" if gap else "TOUCH")
                 if t.fill_price is not None:
                     t.fill_time, t.fill_index = c.open_time, idx
@@ -259,7 +281,8 @@ def simulate_zones(
         "zones_filled": n,
         "zones_total": 3,
         "state": state,
-        "reference_price": str(ref),
+        "reference_price": str(ref) if ref is not None else None,
+        "reference_unknown": ref is None,
         "average_entry": str(avg) if avg is not None else None,
         "r_unit_points": str(r_unit),
         "split_stated": stated,

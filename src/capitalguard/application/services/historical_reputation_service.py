@@ -49,6 +49,10 @@ class HistoricalReputationService:
     @staticmethod
     def _pnl_percent(signal: HistoricalSignal, events: list[HistoricalSignalEvent]) -> Decimal:
         entry = Decimal(str(signal.entry)) if signal.entry is not None else None
+        # A gap fill happens at the candle open, not at the planned entry: the real fill price is the ACTIVATED event's.
+        fill = next((Decimal(str(e.price)) for e in sorted(events, key=lambda item: item.event_timestamp) if e.event_type == "ACTIVATED" and e.price is not None), None)
+        if fill is not None and fill > 0:
+            entry = fill
         if entry is None or entry <= 0:
             return Decimal("0")
         side = str(signal.side or "").upper()

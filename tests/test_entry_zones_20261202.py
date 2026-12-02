@@ -69,12 +69,27 @@ def test_same_candle_entry_and_target_is_not_taken():
     assert r["ambiguous_same_candle"] == 1
 
 
-def test_immediate_fill_when_start_inside_range():
+def test_far_side_levels_touch_when_start_is_inside_range():
+    # Strict rule (owner "what happens in the market"): levels at or above P fill only when price reaches them.
     r = run([C(0, 70100, 70200, 70050, 70150)])
     z = {x["zone"]: x for x in r["zones"]}
+    assert z["UPPER"]["state"] != "FILLED"  # 70300 never reached
+    assert z["MIDDLE"]["kind"] == "TOUCH" and z["MIDDLE"]["fill_price"] == "70150"
+
+
+def test_far_side_level_waits_when_price_never_gets_there():
+    r = run([C(0, 70100, 70140, 70050, 70120)])
+    z = {x["zone"]: x for x in r["zones"]}
+    assert z["UPPER"]["state"] != "FILLED" and z["MIDDLE"]["state"] != "FILLED"
+
+
+def test_immediate_fill_only_when_the_switch_is_on(monkeypatch):
+    import capitalguard.application.services.entry_zones as ez
+    monkeypatch.setattr(ez, "IMMEDIATE_EXECUTION_ENABLED", True)
+    r = run([C(0, 70100, 70150, 70050, 70120)])
+    z = {x["zone"]: x for x in r["zones"]}
     assert z["UPPER"]["kind"] == "IMMEDIATE" and z["UPPER"]["fill_price"] == "70100"
-    assert z["MIDDLE"]["kind"] == "IMMEDIATE" and z["MIDDLE"]["fill_price"] == "70100"  # both levels are at or above P
-    assert z["LOWER"]["kind"] == "TOUCH" and z["LOWER"]["fill_price"] == "70000" if z["LOWER"]["state"] == "FILLED" else z["LOWER"]["state"] == "UNTOUCHED"
+    assert z["MIDDLE"]["kind"] == "IMMEDIATE"
 
 
 def test_gap_open_fills_at_open():
@@ -193,3 +208,26 @@ def test_target_reached_before_any_entry_is_missed_and_zones_cancel():
 def test_gap_across_zones_and_stop_is_not_entered_and_flagged():
     r = run([C(0, 70600, 70650, 70550, 70600), C(1, 69300, 69350, 69200, 69300)])
     assert r["state"] == "NOT_ENTERED" and r["gap_through_stop_no_entry"] is True
+
+
+def _late(i, o, h, l, c):
+    return SimpleNamespace(open_time=T0 + timedelta(minutes=30 + i), open=o, high=h, low=l, close=c)
+
+
+def test_unknown_reference_fills_at_the_entry_never_the_open_and_card_renders():
+    from capitalguard.interfaces.telegram.zones_card import zones_lines
+    # LONG buy limit 95 (single level via override), candle opens 94 / high 97 / low 93: TOUCH at exactly 95
+    lv = Decimal(95)
+    ov = [("UPPER", lv), ("MIDDLE", lv), ("LOWER", lv)]
+    r = simulate_zones("LONG", lv, lv, "90", [{"price": "100", "close_percent": 100}], [_late(0, 94, 97, 93, 96)], T0,
+                       r_unit_override=Decimal(5), levels_override=ov)
+    assert r["reference_unknown"] is True and r["reference_price"] is None
+    assert {z["kind"] for z in r["zones"]} == {"TOUCH"} and {z["fill_price"] for z in r["zones"]} == {"95"}
+    # far-side mirror: SHORT sell level 95, candle opens 96 / high 97 / low 93: TOUCH at 95, no GAP_OPEN
+    r2 = simulate_zones("SHORT", lv, lv, "100", [{"price": "90", "close_percent": 100}], [_late(0, 96, 97, 93, 94)], T0,
+                        r_unit_override=Decimal(5), levels_override=ov)
+    assert {z["kind"] for z in r2["zones"]} == {"TOUCH"} and {z["fill_price"] for z in r2["zones"]} == {"95"}
+    # a real ranged entry with unknown reference renders without "None" and carries the approximation line
+    r3 = simulate_zones("LONG", "70000", "70300", "69500", TG, [_late(0, 70100, 70400, 69900, 70300)], T0)
+    txt = "\n".join(zones_lines(r3))
+    assert "None" not in txt and "غير معروف" in txt
