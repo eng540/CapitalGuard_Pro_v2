@@ -44,8 +44,6 @@ def test_case3_loser_hits_stop(db_session):
     assert types[0] == "ACTIVATED" and types == ["ACTIVATED", "SL"], types
 
 
-@pytest.mark.xfail(strict=True, reason="ENGINE FINDING: LONG activation is candle.high >= entry (SHORT: low <= entry), so a limit entry "
-                   "below the market fills on the first candle. Truth: never touched. Needs the side-of-market rule (owner decision).")
-def test_case4_never_filled(db_session):
+def test_case4_never_filled(db_session):  # containment rule: an entry outside every candle range never fills
     candles = [_candle(_t(13, 5), 81500, 81600, 81281, 81400), _candle(_t(20, 0), 81500, 81700, 81300, 81600)]
     assert _run(db_session, _t(13), 80000, 79500, [81000, 82000], candles) == []

@@ -1094,6 +1094,10 @@ class HistoricalMarketReplayService:
                 return low <= level if is_stop else high >= level
             return high >= level if is_stop else low <= level
 
+        def range_contains(high: Decimal, low: Decimal, level: Decimal) -> bool:
+            # Entry selection mirrors the fill rule: only a range that contains the entry can fill it.
+            return low <= level <= high
+
         selected: list[MarketCandle] = []
         activated = False
         for day in sorted(days):
@@ -1101,7 +1105,7 @@ class HistoricalMarketReplayService:
             day_high = max(c.high for c in day_candles)
             day_low = min(c.low for c in day_candles)
             if not activated:
-                if entry is None or not range_touches(day_high, day_low, entry):
+                if entry is None or not range_contains(day_high, day_low, entry):
                     continue
             else:
                 relevant = False
@@ -1120,7 +1124,7 @@ class HistoricalMarketReplayService:
                 high = max(c.high for c in hour_candles)
                 low = min(c.low for c in hour_candles)
                 if not activated:
-                    if entry is None or not range_touches(high, low, entry):
+                    if entry is None or not range_contains(high, low, entry):
                         continue
                     selected.extend(hour_candles)
                     activated = True
@@ -1144,13 +1148,19 @@ class HistoricalMarketReplayService:
             values=[self._decimal(value) for value in (candle.open,candle.high,candle.low,candle.close,candle.volume)]
             if any(value is None or value <= 0 for value in values): raise HistoricalSignalValidationError("OHLCV candle values must be positive")
             normalized.append(candle)
-        normalized.sort(key=lambda item:self._utc(item.open_time)); events=[]; activated=bool(initial_state.activated) if initial_state is not None else False; closed=False; hit_targets=set(initial_state.hit_target_indices) if initial_state is not None else set(); dedup_prefix=f"g6:{replay_run_id}" if replay_run_id is not None else f"replay:{signal.id}"; decision_time=self._utc(signal.decision_timestamp); clock=SimulationClock(decision_time)
+        normalized.sort(key=lambda item:self._utc(item.open_time))
+        # Only completed candles decide anything: a candle still forming (its close is after the fetch time) carries a
+        # partial high/low and must not produce a fill, a target, or a stop.
+        completion_ref = fetched_at or datetime.now(timezone.utc)
+        candle_step = interval_delta(interval)
+        normalized = [c for c in normalized if self._utc(c.open_time) + candle_step <= completion_ref]
+        events=[]; activated=bool(initial_state.activated) if initial_state is not None else False; closed=False; hit_targets=set(initial_state.hit_target_indices) if initial_state is not None else set(); dedup_prefix=f"g6:{replay_run_id}" if replay_run_id is not None else f"replay:{signal.id}"; decision_time=self._utc(signal.decision_timestamp); clock=SimulationClock(decision_time)
         eligible_source=[candle for candle in normalized if self._utc(candle.open_time)>=decision_time]; eligible_candles=sorted(eligible_source, key=lambda item:self._utc(item.open_time)) if initial_state is not None and initial_state.activated else self._coarse_to_fine_candles(eligible_source, side=signal.side, entry=entry, stop=stop, target_levels=target_levels); ambiguity_status="NONE"
         market_evidence=self._record_market_evidence(session, signal_id=signal.id, asset=signal.asset, market=signal.market, interval=interval, candles=normalized, replay_end=end_time, provider_endpoint=provider_endpoint, replay_run_id=replay_run_id, fetched_at=fetched_at, data_as_of_status=data_as_of_status, ambiguity_status=ambiguity_status, quality_status="UNASSESSED")
         for candle in eligible_candles:
             clock.advance_to(self._utc(candle.open_time)); candle_time=clock.current_time
             if closed: continue
-            activation_hit=entry is not None and (candle.high>=entry if str(signal.side or "").upper()=="LONG" else candle.low<=entry)
+            activation_hit=entry is not None and candle.low<=entry<=candle.high  # the fill is real only when the candle's range contains the entry price
             if not activated and activation_hit:
                 events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=entry, replay_status="VERIFIED", event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
             if not activated: continue
