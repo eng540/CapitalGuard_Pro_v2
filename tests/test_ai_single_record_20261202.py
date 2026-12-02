@@ -105,7 +105,7 @@ def test_closing_facts_carried_only_when_consistent(monkeypatch):
 FULL_LOCAL = {"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 100}]}
 
 
-@pytest.mark.parametrize("reply", [{"status": "error", "error_code": "something_new"}, {"status": "error"}])
+@pytest.mark.parametrize("reply", [{"status": "error", "error_code": "something_new"}, {"status": "error", "error_code": "llm_unexpected"}, {"status": "weird"}])
 def test_unknown_error_is_failure_not_no_signal(monkeypatch, reply):
     monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
     d = run(local(FULL_LOCAL), reply)
@@ -148,3 +148,15 @@ def test_default_and_stated_allocations_need_no_review(monkeypatch):
         rec = build_routing_record(d, raw_text=txt, local_data={})
         assert not needs_review(rec) and rec["conflicts"] == []
         assert all(t.get("pct_observed") is stated for t in d.data["targets"])
+
+
+@pytest.mark.parametrize("reply", [
+    {"status": "error", "error": "Could not recognize a valid trade signal.", "parser_path_used": "failed", "error_code": None},
+    {"status": "error", "error": "no signal", "parser_path_used": "failed"},
+    {"status": "error", "error_code": "no_signal"},
+])
+def test_real_service_no_signal_shapes_end_non_signal_once(monkeypatch, reply):
+    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
+    d = run(local(None, "UNPARSED"), reply, "TEST ONLY hello everyone")
+    assert d.outcome == r.NON_SIGNAL and d.data == {} and not d.stage
+    assert d.failure_class not in __import__("capitalguard.interfaces.telegram.historical_ai_retry", fromlist=["x"]).TRANSIENT_CLASSES

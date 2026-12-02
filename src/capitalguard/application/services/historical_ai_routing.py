@@ -399,7 +399,10 @@ async def route_text_ai_first(
                 return kept
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, "AI_MALFORMED_OUTPUT")
         code = str(reply.get("error_code") or "").strip().lower()
-        answered_no_signal = (reply.get("status") == "success" and not reply.get("data")) or code == "no_signal"
+        # ai-service contract (tests/test_ai_service_error_contract.py): a "no recognisable signal" answer is
+        # status=error with NO error_code (or error_code=no_signal); every real failure carries a code.
+        answered_no_signal = (reply.get("status") == "success" and not reply.get("data")) or code == "no_signal" \
+            or (reply.get("status") == "error" and not code)
         if not answered_no_signal:
             # Anything that is not an explicit "no signal" answer (known or unknown code, or no code) is an AI failure.
             return failed("AI_" + (code.upper() if code and code.replace("_", "").isalnum() and len(code) <= 40 else "UNKNOWN_ERROR"))
