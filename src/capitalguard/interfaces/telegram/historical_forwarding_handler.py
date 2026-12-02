@@ -297,6 +297,11 @@ def _spawn_shadow(receipt, raw_text, local, ai_url, user_id, live_decision=None)
             return
         # The live call just hit a provider limit or failure: do not add load right behind it.
         if live_hit_provider_limit(live_decision):
+            # Marker only (a class, never provider text): without it this receipt has no record and no retry job.
+            _m = dict(receipt.metadata_json or {})
+            if "ai_routing" not in _m and "ai_read_failure" not in _m:
+                _m["ai_read_failure"] = {"class": "provider_unavailable", "kind": "TEXT"}
+                receipt.metadata_json = _m
             return
         task = asyncio.get_running_loop().create_task(_shadow_ai_routing(receipt.id, raw_text, local, ai_url, user_id))
         _SHADOW_TASKS.add(task)

@@ -47,6 +47,9 @@ def failure_kind(meta) -> str | None:
     if isinstance(rec, dict) and rec.get("failure_class") in TEXT_PROVIDER_CLASSES:
         return "TEXT"
     rf = meta.get("ai_read_failure")
+    if isinstance(rf, dict) and rf.get("kind") == "TEXT":
+        # Text receipt whose AI reading was never stored because the provider was busy: same retry path.
+        return "TEXT" if (rf.get("class") in IMAGE_PROVIDER_CODES and "ai_routing" not in meta) else None
     if isinstance(rf, dict) and rf.get("class") in IMAGE_PROVIDER_CODES:
         return "IMAGE"
     return None

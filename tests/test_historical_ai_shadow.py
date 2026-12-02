@@ -564,3 +564,49 @@ import pytest as _pt
 def _legacy_local_authority(monkeypatch):
     """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
     monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")
+
+
+# --- stuck-receipt marker: a provider-limited skip leaves a retryable marker (forward only) ---
+def _spawn_with(meta, cls):
+    rec = type("R", (), {"id": 5, "metadata_json": meta})()
+    decision = type("D", (), {"failure_class": cls, "outcome": "LOCAL_KEPT"})()
+
+    async def go():
+        h._spawn_shadow(rec, BARE, PARSER.parse(BARE), "http://x", 1, decision)
+        await asyncio.sleep(0)
+
+    asyncio.run(go())
+    return rec
+
+
+def test_provider_limit_skip_writes_text_retry_marker(monkeypatch):
+    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
+    rec = _spawn_with({"intake_mode": "DIRECT_AUTO"}, "AI_PROVIDER_UNAVAILABLE")
+    assert rec.metadata_json["ai_read_failure"] == {"class": "provider_unavailable", "kind": "TEXT"}
+    assert rec.metadata_json["intake_mode"] == "DIRECT_AUTO"
+    from capitalguard.interfaces.telegram import historical_receipt_retry as rr
+    assert rr.failure_kind(rec.metadata_json) == "TEXT"
+
+
+def test_successful_read_is_never_marked_failed(monkeypatch):
+    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
+    rec = _spawn_with({"intake_mode": "DIRECT_AUTO"}, None)
+    assert "ai_read_failure" not in rec.metadata_json
+    rec = _spawn_with({"intake_mode": "DIRECT_AUTO"}, "AI_NO_SIGNAL")
+    assert "ai_read_failure" not in rec.metadata_json
+
+
+def test_existing_record_or_marker_is_not_touched(monkeypatch):
+    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
+    meta = {"ai_routing": {"failure_class": None}}
+    assert _spawn_with(dict(meta), "AiProviderError").metadata_json == meta
+    meta2 = {"ai_read_failure": {"class": "provider_rate_limited"}}
+    assert _spawn_with(dict(meta2), "AiProviderError").metadata_json == meta2
+
+
+def test_marker_ignored_once_a_record_exists_and_old_receipts_unchanged():
+    from capitalguard.interfaces.telegram import historical_receipt_retry as rr
+    marker = {"class": "provider_unavailable", "kind": "TEXT"}
+    assert rr.failure_kind({"ai_read_failure": marker, "ai_routing": {"failure_class": None}}) is None
+    assert rr.failure_kind({"intake_mode": "DIRECT_AUTO"}) is None  # an old receipt with no marker stays out
+    assert rr.failure_kind({"ai_read_failure": {"class": "provider_unavailable"}}) == "IMAGE"
