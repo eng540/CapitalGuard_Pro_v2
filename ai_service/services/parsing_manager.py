@@ -20,10 +20,15 @@ from decimal import Decimal
 from services import regex_parser # (ملاحظة: regex_parser لا يزال يستخدم DB)
 from services import llm_parser
 from services import image_parser
+from services import chart_levels_parser
 
 log = logging.getLogger(__name__)
 
 # --- الخدمة الأساسية ---
+
+class _SkipRegex(Exception):
+    """Internal: ai_only mode skips the regex parser."""
+
 
 class ParsingManager:
     """
@@ -31,15 +36,20 @@ class ParsingManager:
     يدير دورة حياة تحليل التوصية (بدون اتصال بقاعدة البيانات).
     """
 
-    def __init__(self, user_id: int, text: Optional[str] = None, image_url: Optional[str] = None):
+    def __init__(self, user_id: int, text: Optional[str] = None, image_url: Optional[str] = None, ai_only: bool = False):
         self.text = text or ""
         self.image_url = image_url or ""
         self.user_id = user_id
+        self.ai_only = bool(ai_only)
+        self.model_info: Optional[Dict[str, str]] = None
         self.start_time = time.monotonic()
         self.parser_path_used: str = "failed"
         self.template_id_used: Optional[int] = None
         self.parsed_data: Optional[Dict[str, Any]] = None
         self.error_code: Optional[str] = None
+        self.no_signal_routes: int = 0  # vision: distinct routes that answered 2xx "no complete signal" (429/503 the rest)
+        self.chart_levels: Optional[Dict[str, Any]] = None  # design v5 Part 3: chart-image level read, image-only, never a trade
+        self.chart_model_info: Optional[Dict[str, str]] = None
 
     # ❌ REMOVED: _create_initial_attempt (DB logic)
     # ❌ REMOVED: _update_final_attempt (DB logic)
@@ -55,6 +65,8 @@ class ParsingManager:
         # --- الخطوة 1: المسار السريع (Regex) ---
         # (ملاحظة: هذا المسار لا يزال يتطلب اتصال DB. إذا تم تعطيل DB، سيفشل هذا بهدوء)
         try:
+            if self.ai_only:
+                raise _SkipRegex()
             # ✅ REFACTORED: Regex parser no longer needs a session
             # We pass 'user_id' instead of 'session'
             regex_result = regex_parser.parse_with_regex(self.text, self.user_id) 
@@ -69,8 +81,10 @@ class ParsingManager:
             else:
                 self.parsed_data = None
                 
+        except _SkipRegex:
+            self.parsed_data = None
         except Exception as e:
-            log.error(f"Regex parser failed unexpectedly (maybe DB connection?): {e}", exc_info=True)
+            log.error("Regex parser failed unexpectedly (%s)", type(e).__name__)
             self.parsed_data = None
 
         # --- الخطوة 2: المسار الذكي (LLM) ---
@@ -83,6 +97,9 @@ class ParsingManager:
                     self.parser_path_used = self.error_code
                     self.parsed_data = None
                 elif llm_result:
+                    _mi = llm_result.pop("__model_info__", None)
+                    if isinstance(_mi, dict):
+                        self.model_info = {str(k): str(v) for k, v in _mi.items()}
                     if all(k in llm_result for k in required_keys):
                         if not llm_result.get("targets"):
                              log.warning(f"LLM result for user {self.user_id} returned 0 targets. Failing.")
@@ -99,7 +116,9 @@ class ParsingManager:
                     self.parser_path_used = "failed"
                     self.parsed_data = None
             except Exception as e:
-                log.error(f"LLM parser failed unexpectedly: {e}", exc_info=True)
+                # An unexpected exception is a service failure, not "no signal": give it a code (type-only log).
+                log.error("LLM parser failed unexpectedly (%s)", type(e).__name__)
+                self.error_code = "llm_unexpected"
                 self.parser_path_used = "failed"
                 self.parsed_data = None
 
@@ -116,6 +135,7 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                "model_info": self.model_info,
             }
         else:
             return {
@@ -147,6 +167,10 @@ class ParsingManager:
                 self.error_code = vision_result["__error_code__"]
                 self.parser_path_used = self.error_code
                 self.parsed_data = None
+                try:
+                    self.no_signal_routes = int(vision_result.get("no_signal_routes") or 0)
+                except (TypeError, ValueError):
+                    self.no_signal_routes = 0
             elif vision_result:
                 if all(k in vision_result for k in required_keys) and vision_result.get("targets"):
                     self.parser_path_used = "vision"
@@ -159,11 +183,24 @@ class ParsingManager:
                 self.parser_path_used = "failed"
                 self.parsed_data = None
         except Exception as e:
-            log.error(f"Vision parser failed unexpectedly: {e}", exc_info=True)
+            log.error("Vision parser failed unexpectedly (%s)", type(e).__name__)
             self.parser_path_used = "failed"
             self.parsed_data = None
 
-        if not self.parsed_data:
+        # --- Chart-levels second pass (design v5 Part 3) ---
+        # Deterministic trigger: the strict parse ended in the structured `no_signal` content verdict.
+        if not self.parsed_data and self.error_code == "no_signal" and chart_levels_parser.chart_reading_enabled():
+            try:
+                chart = await chart_levels_parser.parse_chart_levels(self.image_url)
+            except Exception as exc:
+                log.warning("chart-levels pass failed unexpectedly (%s)", type(exc).__name__)
+                chart = {}
+            if chart.get("status") == "success":
+                self.chart_levels = chart.get("chart_levels")
+                self.chart_model_info = chart.get("model_info")
+                self.parser_path_used = "chart_levels"
+
+        if not self.parsed_data and not self.chart_levels:
             self.parser_path_used = "failed"
 
         # --- الخطوة 2: التحديث النهائي والرد ---
@@ -173,6 +210,17 @@ class ParsingManager:
             return {
                 "status": "success",
                 "data": self.parsed_data, # (يحتوي على Decimals)
+                "parser_path_used": self.parser_path_used,
+                "latency_ms": latency_ms,
+                "error_code": self.error_code,
+            }
+        elif self.chart_levels:
+            # Image-only chart levels: never ParsedData, never a trade. The bot keeps this needs-review.
+            return {
+                "status": "success",
+                "data": None,
+                "chart_levels": self.chart_levels,
+                "model_info": self.chart_model_info,
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
@@ -190,5 +238,6 @@ class ParsingManager:
                 "parser_path_used": self.parser_path_used,
                 "latency_ms": latency_ms,
                 "error_code": self.error_code,
+                "no_signal_routes": self.no_signal_routes,
             }
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/parsing_manager.py ---

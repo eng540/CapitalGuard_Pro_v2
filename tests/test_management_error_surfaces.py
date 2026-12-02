@@ -13,8 +13,13 @@ class _Sub(ValueError):
     pass
 
 
-def _ctx(state=None):
-    return types.SimpleNamespace(user_data={"last_input_state": state} if state else {}, bot=types.SimpleNamespace(username="bot"))
+def _ctx(state=None, sent=None):
+    """sent: optional list that collects the text of outcome messages the handler sends as normal bot messages
+    (the handler no longer relies on a second callback answer for the outcome)."""
+    async def send_message(chat_id=None, text=None, **k):
+        if sent is not None:
+            sent.append(text)
+    return types.SimpleNamespace(user_data={"last_input_state": {**state, "ts": __import__("time").time()}} if state else {}, bot=types.SimpleNamespace(username="bot", send_message=send_message))
 
 
 def _lifecycle(exc):
@@ -93,7 +98,7 @@ async def test_immediate_action_unexpected_error_alert_is_generic(monkeypatch, c
     cb = TypedCallback.parse(f"mgmt:{mh.ManagementAction.MOVE_TO_BE.value}:1")
     user = types.SimpleNamespace(id=1, telegram_user_id=1)
     with caplog.at_level(logging.DEBUG):
-        await mh.PortfolioController.handle_immediate_action(upd, _ctx(), None, user, cb)
+        await mh.PortfolioController.handle_immediate_action(upd, _ctx(sent=answers), None, user, cb)
     assert answers[-1] == "❌ Unexpected error. Please try again."
     assert all(SECRET not in str(a) for a in answers) and SECRET not in caplog.text
 
@@ -122,7 +127,7 @@ async def test_partial_close_fixed_error_alert_is_generic(monkeypatch, caplog):
     cb = TypedCallback.parse("mgmt:partial:1:50")
     user = types.SimpleNamespace(id=1, telegram_user_id=1)
     with caplog.at_level(logging.DEBUG):
-        await mh.PortfolioController.handle_partial_close_fixed(upd, _ctx(), None, user, cb)
+        await mh.PortfolioController.handle_partial_close_fixed(upd, _ctx(sent=answers), None, user, cb)
     assert answers[-1] == "❌ Unexpected error. Please try again."
     assert all(SECRET not in str(a) for a in answers) and SECRET not in caplog.text
 
@@ -135,7 +140,7 @@ from capitalguard.domain.protection_policy import ProtectionPolicy, ProtectionPo
 
 
 @pytest.mark.parametrize("kwargs,shown", [
-    (dict(mode="FIXED", side="LONG", entry=100, stop_loss=100, profit_stop_price=110), "LONG stop_loss must be below entry"),
+    (dict(mode="FIXED", side="LONG", entry=0, stop_loss=100, profit_stop_price=110), "entry must be positive for active protection"),
     (dict(mode="FIXED", side="LONG", entry=100, stop_loss=90, profit_stop_price=None), "FIXED requires a positive profit stop price"),
 ])
 def test_real_policy_validation_messages_stay_visible(kwargs, shown):

@@ -66,6 +66,35 @@ FORWARD_AUDIT_DATA_KEY = "forward_audit_data"
 # ✅ الثابت البديل لـ MANAGEMENT_TIMEOUT
 PARSING_CONVERSATION_TIMEOUT = 1800  # 30 دقيقة
 
+# Forward review/edit shows validation text to the user. Only these hand-written constants (and the fixed-shape
+# target messages) are shown; any other exception text (driver, parser, upstream) is replaced by a fixed line.
+_SAFE_FORWARD_VALIDATION = frozenset({
+    "Asset symbol cannot be empty.",
+    "Side must be LONG or SHORT.",
+    "Invalid price format (must be > 0).",
+    "Invalid targets format or no valid targets found.",
+    "Entry and SL must be positive finite Decimals.",
+    "Targets must be a non-empty list.",
+    "No valid target prices found.",
+    "Targets close percentages must total at most 100.",
+    "LONG SL must be < Entry.",
+    "SHORT SL must be > Entry.",
+    "LONG targets must be > Entry.",
+    "SHORT targets must be < Entry.",
+})
+_SAFE_FORWARD_PATTERN = re.compile(r"Target \d{1,3} (?:invalid format|price invalid)\.")
+_GENERIC_FORWARD_ERROR = "The value could not be validated. Please check it and try again."
+
+
+def _forward_error_text(exc: BaseException) -> str:
+    """Static text for a failed forward validation. Never echoes arbitrary exception text."""
+    if type(exc) is ValueError:
+        msg = str(exc)
+        if msg in _SAFE_FORWARD_VALIDATION or _SAFE_FORWARD_PATTERN.fullmatch(msg):
+            return msg
+    return _GENERIC_FORWARD_ERROR
+
+
 AI_SERVICE_URL = os.getenv("AI_SERVICE_URL")
 
 if not AI_SERVICE_URL:
@@ -127,7 +156,7 @@ async def smart_safe_edit(
             if "can't parse entities" in str(e).lower() or "unsupported start tag" in str(e).lower():
                 log.warning(f"HTML/Markdown parse failed for msg {chat_id}:{message_id}. Retrying with parse_mode=None ({type(e).__name__}).")
                 try:
-                    clean_text = re.sub(r'<[^>]+>', '', text or "")
+                    clean_text = html.unescape(re.sub(r'<[^>]+>', '', text or ""))
                     await bot.edit_message_text(
                         chat_id=chat_id, message_id=message_id, text=clean_text, reply_markup=reply_markup,
                         parse_mode=None, disable_web_page_preview=True,
@@ -214,7 +243,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
     start_time = time.monotonic()
 
     try:
-        log.debug(f"Calling AI Service at {AI_SERVICE_URL} for user {user_db_id} (Attempt {attempt_id})")
+        log.debug(f"Calling AI Service for user {user_db_id} (Attempt {attempt_id})")
         async with httpx.AsyncClient() as client:
             response = await client.post(
                 AI_SERVICE_URL, 
@@ -607,7 +636,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 targets=current_data['targets']
             )
         except ValueError as e:
-            error_text = f"❌ <b>Error saving trade:</b> {_h(e)}"
+            error_text = f"❌ <b>Error saving trade:</b> {_h(_forward_error_text(e))}"
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id,
                                text=error_text, reply_markup=None, parse_mode=ParseMode.HTML)
             return AWAIT_REVIEW
@@ -780,7 +809,7 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             ButtonTexts.CANCEL + " Edit",
             callback_data=CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CANCEL, "edit")
         )
-        error_text = f"⚠️ <b>Invalid Input:</b> {_h(e)}\nPlease try again for <b>{_h(_EDIT_FIELD_LABELS.get(field_to_edit, 'this field'))}</b> or cancel:"
+        error_text = f"⚠️ <b>Invalid Input:</b> {_h(_forward_error_text(e))}\nPlease try again for <b>{_h(_EDIT_FIELD_LABELS.get(field_to_edit, 'this field'))}</b> or cancel:"
         await smart_safe_edit(
             context.bot, update.effective_chat.id, original_message_id,
             text=error_text,

@@ -11,7 +11,9 @@
 
 import html
 import logging
+import math
 import re
+import time
 from decimal import Decimal
 from typing import Optional
 
@@ -49,9 +51,9 @@ from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.performance_service import PerformanceService
-from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.lifecycle_service import LifecycleService, CARD_UPDATE_FAILED_KEY
 # ✅ CENTRAL PARSERS INTEGRATION
-from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list
+from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list, normalize_edit_targets_text
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -88,6 +90,9 @@ _LIST_HEADER_TITLES = {
 # Static validation messages the lifecycle raises as plain ValueError (hand-written constants). Only these
 # exact strings, and the fixed-shape patterns below, are shown to the user.
 _SAFE_VALIDATION_MESSAGES = frozenset({
+    'Cannot move to BE: live price unavailable, try again.',
+    'Cannot move to BE: price is already beyond the breakeven level.',
+    'Cannot move to BE: this entry cannot be matched at the supported price precision. No change was made.',
     'BREAK_EVEN requires a positive profit threshold',
     'FIXED requires a positive profit stop price',
     'LONG stop_loss must be below entry',
@@ -148,6 +153,27 @@ _WRAPPED_VALIDATION_PREFIXES = (
     ("Cannot move to BE:", "❌ Error: Cannot move stop to breakeven."),
 )
 _GENERIC_ERROR_TEXT = "❌ Unexpected error. Please try again."
+
+
+INPUT_PROMPT_TTL_SECONDS = 1800  # same window as MANAGEMENT_TIMEOUT; a pending edit prompt older than this is not applied
+
+
+def _prompt_is_fresh(ts, now: float) -> bool:
+    """A prompt stamp is valid only if it is a real finite number (bool excluded), not in the future, and at most
+    INPUT_PROMPT_TTL_SECONDS old (the boundary itself is still valid). Anything else fails closed."""
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return False
+    return 0 <= now - ts <= INPUT_PROMPT_TTL_SECONDS
+
+
+_INPUT_EXPIRED_TEXT = "⏰ انتهت مهلة هذا التعديل. افتح لوحة التوصية واضغط الزر من جديد."
+_CARD_FAILED_SAVED = "✅ Saved. ⚠️ The channel card could not be updated."
+
+
+def _take_card_update_failed(db_session) -> bool:
+    """True once when the stop edit committed but the channel card update failed (fixed text only, never the error)."""
+    info = getattr(db_session, "info", None)
+    return bool(isinstance(info, dict) and info.pop(CARD_UPDATE_FAILED_KEY, False))
 
 
 def _user_error_text(exc: BaseException) -> str:
@@ -332,14 +358,14 @@ class PortfolioController:
         await query.answer()
         rec_id, action = callback.get_int(0), callback.action
         session = SessionContext(context)
-        state = {"action": action, "rec_id": rec_id, "chat_id": query.message.chat_id, "message_id": query.message.message_id}
+        state = {"action": action, "rec_id": rec_id, "chat_id": query.message.chat_id, "message_id": query.message.message_id, "ts": time.time()}
         session.set_input_state(state)
         context.user_data["last_input_state"] = state
         prompt = {
             ManagementAction.EDIT_SL.value: "🔢 Enter new <b>Stop Loss</b>:",
             ManagementAction.SET_FIXED.value: "🎯 Enter <b>Profit Stop</b> price:",
-            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Step</b>:",
-            ManagementAction.EDIT_TP.value: "🎯 Enter Targets (e.g. <code>91k 50%</code> or <code>@</code>):",
+            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Distance</b>: up to 10 is a percent (0.5 = 0.5%) of the best price reached, above 10 is a price distance.",
+            ManagementAction.EDIT_TP.value: "🎯 Enter Targets as price and share to close, e.g. <code>91k@50 93k@50</code> (50 = 50% of the position). Shares must total at most 100.",
             ManagementAction.EDIT_NOTES.value: "📝 Enter <b>Notes</b>:",
             ManagementAction.CLOSE_MANUAL.value: "💸 Enter <b>Exit Price</b>:",
             ManagementAction.EDIT_ENTRY.value: "🚪 Enter <b>Entry Price</b>:",
@@ -352,6 +378,12 @@ class PortfolioController:
         session = SessionContext(context)
         state = session.get_input_state() or context.user_data.get("last_input_state")
         if not state: return
+        if not _prompt_is_fresh(state.get("ts"), time.time()):
+            # Expired, or a prompt stored before timestamps existed (fail closed): never apply it to the old record.
+            session.clear_input_state()
+            context.user_data.pop("last_input_state", None)
+            await update.message.reply_text(_INPUT_EXPIRED_TEXT)
+            return
         text_val = update.message.text.strip()
         action, rec_id = state.get("action"), state.get("rec_id")
         if action == "add_notes": action = ManagementAction.EDIT_NOTES.value
@@ -370,13 +402,14 @@ class PortfolioController:
                 elif action == ManagementAction.CLOSE_MANUAL.value: await lifecycle.close_recommendation_async(rec_id, uid, exit_price=val, db_session=db_session, reason="MANUAL_PRICE")
                 elif action == ManagementAction.EDIT_ENTRY.value: await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=val, new_notes=None, db_session=db_session)
             elif action == ManagementAction.EDIT_TP.value:
-                clean_text = text_val.replace(',', ' ').replace('@', ' @ ')
-                tokens = clean_text.split()
+                tokens = normalize_edit_targets_text(text_val)
                 targets = parse_targets_list(tokens)
                 if not targets: raise ValueError("Invalid targets")
                 await lifecycle.update_targets_for_user_async(rec_id, uid, targets, db_session)
             elif action == ManagementAction.EDIT_NOTES.value:
                 await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=None, new_notes=text_val, db_session=db_session)
+            if action == ManagementAction.EDIT_SL.value and _take_card_update_failed(db_session):
+                reply = _CARD_FAILED_SAVED
             await update.message.reply_text(reply)
             session.clear_input_state()
             context.user_data.pop("last_input_state", None)
@@ -392,6 +425,28 @@ class PortfolioController:
             await update.message.reply_text(_user_error_text(e))
 
     @staticmethod
+    async def _deliver_outcome(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+        """Send the action outcome ONCE as a normal bot message (static text only, no parse mode).
+
+        The immediate "Processing..." callback answer stays as the acknowledgement. The outcome does NOT depend on a
+        second answer of the same callback query (whether Telegram honours one is not established). A failed send is logged
+        by exception type only and never turns a committed action into a reported failure."""
+        try:
+            await context.bot.send_message(chat_id=update.callback_query.message.chat_id, text=text)
+            return True
+        except Exception as _exc:
+            _log_swallowed(log, "management_handlers:outcome_send", _exc, level=logging.WARNING)
+            return False
+
+    @staticmethod
+    async def _refresh_panel_after_action(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, rec_id: int) -> None:
+        """Best-effort panel refresh after a committed action. A failure is logged by type and never reported as a failed action."""
+        try:
+            await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
+        except Exception as _exc:
+            _log_swallowed(log, "management_handlers:panel_refresh", _exc, level=logging.WARNING)
+
+    @staticmethod
     async def handle_immediate_action(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
         query = update.callback_query
         await query.answer("Processing...")
@@ -401,23 +456,29 @@ class PortfolioController:
         try:
             msg = None
             if callback.action == ManagementAction.MOVE_TO_BE.value:
-                await lifecycle.move_sl_to_breakeven_async(rec_id, db_session)
+                await lifecycle.move_sl_to_breakeven_async(rec_id, db_session, user_id=str(db_user.telegram_user_id))
                 msg = "🛡️ SL at Breakeven"
+                if _take_card_update_failed(db_session):
+                    msg = "🛡️ SL at Breakeven (saved). ⚠️ The channel card could not be updated."
             elif callback.action == ManagementAction.CANCEL_STRATEGY.value:
                 await lifecycle.set_exit_strategy_async(rec_id, str(db_user.telegram_user_id), "NONE", active=False, session=db_session)
                 msg = "❌ Strategy Cancelled"
             elif callback.action == ManagementAction.CLOSE_MARKET.value:
                 rec = lifecycle.repo.get(db_session, rec_id)
-                lp = await price_svc.get_cached_price(rec.asset, rec.market, True)
+                lp = await price_svc.get_cached_price(rec.asset, rec.market, True, allow_coingecko=False)
                 if not lp or Decimal(str(lp)) <= 0:
                     raise ValueError("Trusted market price is unavailable")
                 await lifecycle.close_recommendation_async(rec_id, str(db_user.telegram_user_id), Decimal(str(lp)), db_session, "MANUAL")
                 msg = "💰 Closed Market"
-            if msg: await query.answer(msg, show_alert=True)
-            await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
         except Exception as e:
             _log_swallowed(log, "management_handlers:action", e, level=logging.WARNING)
-            await query.answer(_user_error_text(e), show_alert=True)
+            await PortfolioController._deliver_outcome(update, context, _user_error_text(e))
+            return
+        # The action committed (or there was nothing to do): report it once, then refresh the panel. Neither step can
+        # turn a committed action into a reported failure.
+        if msg:
+            await PortfolioController._deliver_outcome(update, context, msg)
+        await PortfolioController._refresh_panel_after_action(update, context, db_session, db_user, rec_id)
 
     @staticmethod
     async def handle_partial_close_fixed(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
@@ -428,15 +489,16 @@ class PortfolioController:
         price_svc = get_service(context, "price_service", PriceService)
         try:
             rec = lifecycle.repo.get(db_session, rec_id)
-            lp = await price_svc.get_cached_price(rec.asset, rec.market, True)
+            lp = await price_svc.get_cached_price(rec.asset, rec.market, True, allow_coingecko=False)
             if not lp or Decimal(str(lp)) <= 0:
                 raise ValueError("Trusted market price is unavailable")
             await lifecycle.partial_close_async(rec_id, str(db_user.telegram_user_id), Decimal(pct), Decimal(str(lp)), db_session, "MANUAL")
-            await query.answer(f"✅ Closed {pct}%")
-            await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["rec", str(rec_id)]))
         except Exception as e:
             _log_swallowed(log, "management_handlers:action", e, level=logging.WARNING)
-            await query.answer(_user_error_text(e), show_alert=True)
+            await PortfolioController._deliver_outcome(update, context, _user_error_text(e))
+            return
+        await PortfolioController._deliver_outcome(update, context, f"✅ Closed {format(Decimal(pct).normalize(), 'f')}%")
+        await PortfolioController._refresh_panel_after_action(update, context, db_session, db_user, rec_id)
 
     # --- ✅ MODIFIED: REFRESH HANDLER (SUBSCRIPTION GATE) ---
     @staticmethod

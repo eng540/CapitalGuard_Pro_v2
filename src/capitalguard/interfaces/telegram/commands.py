@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse
 
-from telegram import Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
+from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
 from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandler, filters, CallbackQueryHandler
 
 from capitalguard.infrastructure.db.uow import uow_transaction
@@ -104,7 +104,7 @@ async def _check_channel_membership(update: Update, context: ContextTypes.DEFAUL
             context.user_data["is_verified_member"] = False
             return False
     except Exception as e:
-        log.warning(f"Membership check failed (User {user_id}): {e}")
+        log.warning("Membership check failed (User %s): error_type=%s", user_id, type(e).__name__)
         # If bot is not admin or channel is private/hidden, we might fail.
         # Fail safe: If verified once before, assume yes to avoid UX block, else block.
         return context.user_data.get("is_verified_member", False)
@@ -112,6 +112,33 @@ async def _check_channel_membership(update: Update, context: ContextTypes.DEFAUL
 def _utf16_len(text: str) -> int:
     """Length in UTF-16 code units, the unit Telegram uses for message size."""
     return len(text.encode("utf-16-le")) // 2
+
+
+_GENERIC_VALUE_ERROR = "تعذر تنفيذ الطلب. تحقق من المدخلات وحاول مرة أخرى."
+
+# Exact message shapes the callee services raise on purpose (provenance: AnalystProfileService, AuditService, the local
+# profile parser). Anything else, or a ValueError subclass, never reaches the user: int()/Decimal errors echo raw input.
+_PROFILE_ERROR_PATTERNS = (
+    re.compile(r"^(public_name|bio|specialty_market|strategy_style) exceeds the \d{1,4}-character limit$"),
+    re.compile(r"^Only analysts can have an analyst profile$"),
+    re.compile(r"^استخدم الحقول: name, bio, market, style, public$"),
+    re.compile(r"^public يجب أن تكون yes أو no$"),
+)
+_EVENTS_ERROR_PATTERNS = (
+    re.compile(r"^User not found\.$"),
+    re.compile(r"^Recommendation #\d{1,18} not found\.$"),
+    re.compile(r"^UserTrade #\d{1,18} not found\.$"),
+    re.compile(r"^Access denied\. You do not own this recommendation\.$"),
+)
+
+
+def _safe_value_error_text(exc: BaseException, patterns) -> str:
+    """Show a ValueError message only when it is an exact known service message; otherwise a fixed generic text."""
+    if type(exc) is ValueError and exc.args and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        msg = exc.args[0]
+        if any(p.fullmatch(msg) for p in patterns):
+            return msg
+    return _GENERIC_VALUE_ERROR
 
 
 def _h(value) -> str:
@@ -314,13 +341,27 @@ async def portfolio_webapp_handler(update: Update, context: ContextTypes.DEFAULT
         parse_mode="HTML"
     )
 
-@uow_transaction
-@require_active_user
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    help_text = "<b>Help & Commands</b>\n/start - Restart\n/portfolio - Visual Dashboard\n/export - Download CSV"
-    if db_user.user_type == UserType.ANALYST:
-        help_text += "\n/newrec - Create Signal\n/channels - Manage Channels"
-    await update.message.reply_html(help_text)
+HELP_TEXT = (
+    "<b>المساعدة وطريقة إرسال توصية</b>\n"
+    "أعد توجيه التوصية من قناتها الأصلية، نصًا أو صورة، للحصول على القراءة والتحليل.\n"
+    "يمكنك أيضًا إرسال نص أو صورة مباشرة؛ ستصلك قراءة فقط دون حفظ توصية أو تنفيذ تداول.\n\n"
+    "مثال نصي:\n"
+    "<code>BTCUSDT LONG entry 60000 stop 59500 tp 60500 61000</code>\n"
+    "اذكر الأصل والاتجاه والدخول ووقف الخسارة والأهداف.\n"
+    "إذا ظهرت رسالة جارٍ المعالجة، لا تعِد الإرسال؛ ستصلك النتيجة عند الانتهاء.\n\n"
+    "/start - البداية\n/portfolio - المحفظة\n/export - تصدير CSV\n"
+    "للمحللين: /newrec - توصية جديدة، /channels - إدارة القنوات"
+)
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Static help contains no account data and needs no DB lookup or account transaction. In particular, a busy DB
+    # must not make the user wait to learn how to send a signal. Protected commands retain their own authorization.
+    if update.message:
+        await update.message.reply_html(
+            HELP_TEXT,
+            reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True),
+        )
 
 @uow_transaction
 @require_active_user
@@ -399,24 +440,55 @@ async def analyst_profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         lines.append("\nالتعديل: <code>/analyst_profile name=... | bio=... | market=... | style=... | public=yes</code>")
         await update.message.reply_html("\n".join(lines))
     except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {html.escape(str(exc))}")
+        await update.message.reply_html(f"⚠️ {html.escape(_safe_value_error_text(exc, _PROFILE_ERROR_PATTERNS))}")
 
+
+
+_EVENTS_REF_RE = re.compile(r"([RT])-([0-9]{1,9})", re.IGNORECASE)
+_ARABIC_DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
+_ARABIC_DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
+
+
+def _resolve_events_target(session, user, raw):
+    """Map what the bot displays (OWNER/R-000013, R-000013, REC-..., TRD-...) or a bare number to the numeric id.
+    Lookups are scoped to the caller's own records, so another user's reference resolves to None."""
+    from sqlalchemy import select
+    from capitalguard.infrastructure.db.models import Recommendation, UserTrade
+    token = str(raw or "").strip().split("/")[-1].strip().translate(_ARABIC_DIGITS)
+    if not token or len(token) > 40:
+        return None
+    is_analyst = user.user_type == UserType.ANALYST
+    model, owner_col, seq_col = (Recommendation, Recommendation.analyst_id, Recommendation.analyst_sequence) if is_analyst else (UserTrade, UserTrade.user_id, UserTrade.trader_sequence)
+    match = _EVENTS_REF_RE.fullmatch(token)
+    if re.fullmatch(r"[0-9]{1,9}", token):
+        # A bare number is the internal id; it goes through the same owner-scoped query as every other form.
+        cond = model.id == int(token)
+    elif match:
+        if match.group(1).upper() != ("R" if is_analyst else "T"):
+            return None
+        cond = seq_col == int(match.group(2))
+    else:
+        cond = model.public_ref == token
+    return session.execute(select(model.id).where(owner_col == user.id, cond).order_by(model.id).limit(1)).scalar_one_or_none()
 
 # ✅ RESTORED: Events Command
 @uow_transaction
 @require_active_user
 async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_html("الاستخدام: <code>/events &lt;Recommendation/UserTrade ID&gt;</code>")
+    if not context.args:
+        await update.message.reply_html("الاستخدام: <code>/events R-000013</code> (المعرّف كما يظهر في البطاقة، وهو المفضّل). الرقم المجرّد هو المعرّف الداخلي.")
         return
-    record_id = int(context.args[0])
+    record_id = _resolve_events_target(db_session, db_user, context.args[0])
+    if record_id is None:
+        await update.message.reply_html("⚠️ لم أجد سجلاً بهذا المعرّف ضمن سجلاتك. استخدم المعرّف كما يظهر في البطاقة (مثل <code>R-000013</code> أو <code>REC-...</code>) أو الرقم.")
+        return
     audit_service = get_service(context, "audit_service", AuditService)
     try:
         if db_user.user_type == UserType.ANALYST:
-            events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id))
+            events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
             title = f"📜 Recommendation #{record_id} Events"
         else:
-            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id))
+            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
             title = f"📜 UserTrade #{record_id} Events"
         if not events:
             await update.message.reply_html(f"{title}\nلا توجد أحداث مسجلة بعد.")
@@ -443,7 +515,7 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
             out += marker
         await update.message.reply_html(out)
     except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {_h(exc)}")
+        await update.message.reply_html(f"⚠️ {_h(_safe_value_error_text(exc, _EVENTS_ERROR_PATTERNS))}")
     except Exception as exc:
         log.error("Events command failed for user %s (%s)", db_user.id, type(exc).__name__)
         await update.message.reply_html("⚠️ تعذر تحميل سجل الأحداث الآن. حاول مرة أخرى بعد لحظات.")
@@ -603,7 +675,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         await status_msg.delete()
 
     except Exception as e:
-        log.error(f"Export failed: {e}", exc_info=True)
+        log.error("Export failed: error_type=%s", type(e).__name__)
         await status_msg.edit_text("❌ Export failed. Please try again later.")
 
 def register_commands(app: Application):

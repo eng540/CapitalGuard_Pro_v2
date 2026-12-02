@@ -119,7 +119,24 @@ class ParsingService:
         except Exception:
             return None
 
-    def _parse_targets_list(self, tokens: List[str]) -> List[Dict[str, Any]]:
+    def _parse_pct_marker(self, pct_str: str) -> Tuple[bool, float]:
+        """Parse an explicitly typed `@ N` percentage marker. _parse_one_number has price semantics and flattens
+        0 to None; a typed `@ 0`/`@ 0.0` is a real observed allocation and must not vanish. Returns
+        (typed, value): typed=False only when the text is not a finite number; values outside 0..100 keep the
+        established 0.0 sanitization. Suffixes (K/M/B) are NOT valid in percentages."""
+        try:
+            t = unicodedata.normalize("NFKC", str(pct_str)).strip().replace(",", "")
+            t = t.translate(self._AR_TO_EN_DIGITS)
+            if not t or not re.fullmatch(r"[+\-]?\d*\.?\d+", t):
+                return False, 0.0
+            val = Decimal(t)
+            if not val.is_finite():
+                return False, 0.0
+            return True, float(val) if Decimal("0") <= val <= Decimal("100") else 0.0
+        except Exception:
+            return False, 0.0
+
+    def _parse_targets_list(self, tokens: List[str], mark_observed: bool = False) -> List[Dict[str, Any]]:
         parsed_targets: List[Dict[str, Any]] = []
         if not tokens:
             return parsed_targets
@@ -137,15 +154,14 @@ class ParsingService:
                     price_str, pct_str = token.split("@", 1)
                     pct_str = pct_str.strip().replace("%", "")
                 price = self._parse_one_number(price_str.strip())
-                pct = self._parse_one_number(pct_str) if pct_str else None
-                pct_f = float(pct) if pct is not None and 0 <= pct <= 100 else 0.0
+                pct_f = 0.0
+                if marker_present and pct_str:
+                    _typed, pct_f = self._parse_pct_marker(pct_str)
                 if price is not None:
                     parsed_targets.append({"price": price, "close_percent": pct_f})
-                    if not pct_str and marker_present:
-                        # An explicit empty marker such as `50k@` means 0%,
-                        # not an implicit 100% final target.
-                        continue
-                    if not marker_present or pct is None:
+                    # Only bare targets (no `@` at all) are unobserved gaps. Any typed marker text - valid,
+                    # zero, out of range (sanitized to 0.0) or unparseable - is protected from silent filling.
+                    if not marker_present:
                         missing_indexes.append(len(parsed_targets) - 1)
             except Exception as _exc:
                 _log_swallowed(log, "parsing_service:149", _exc, level=logging.DEBUG)
@@ -178,6 +194,14 @@ class ParsingService:
             # Preserve the established convention for bare target lists:
             # the final target closes the remaining position.
             parsed_targets[-1]["close_percent"] = 100.0
+
+        if mark_observed:
+            # Allocation provenance for AI-first routing: only a target whose percentage came from an explicit
+            # `@ N` marker is observed; bare targets, fill-forward shares and the final-100 convention are
+            # parser-computed defaults, not readings from the source text. Typed but unparseable markers
+            # (e.g. `@ abc`) stay observed (value 0.0): never silently fillable.
+            for index, target in enumerate(parsed_targets):
+                target["pct_observed"] = index not in missing_indexes
 
         return parsed_targets
 
@@ -270,10 +294,12 @@ class ParsingService:
             if em: parsed['entry'] = self._parse_one_number(em.group(1))
             sm = re.search(r'(?:STOP|SL|STOPLOSS|وقف)\s*[:=>]?\s*([\d.,]+[KMB]?)', text, re.IGNORECASE)
             if sm: parsed['stop_loss'] = self._parse_one_number(sm.group(1))
-            tpat = r'(?:TARGETS?|TPS?|هدف|اهداف)\s*(?:(?:\d+)\s*[:=>]\s*)?((?:[\d.,]+[KMB]?\s*(?:@\d+%?)?\s*[\s,\n]*)+)'
+            # "TP<n>" glues its index to the keyword (atomic, so "Tp2 11:54" never reads 2 as a target);
+            # a number followed by ":<digit>" is a clock time, never a target.
+            tpat = r'(?:TARGETS?|TPS?(?:(?=(\d{1,2}(?![\d.,])))\1(?:\s*[:=>])?|(?!\d)|(?=\d{3}))|هدف|اهداف)\s*(?!\d{1,2}:\d{2}(?!\d))(?:(?:\d+)\s*[:=>]\s*)?(?P<t>(?:(?![\d.,]*:\d)[\d.,]+[KMB]?\s*(?:@\d+%?)?\s*[\s,\n]*)+)'
             tm = re.search(tpat, text, re.IGNORECASE)
             if tm:
-                tokens = [t for t in re.split(r'[\s,\n,]+', tm.group(1)) if t]
+                tokens = [t for t in re.split(r'[\s,\n,]+', tm.group('t')) if t]
                 parsed['targets'] = self._parse_targets_list(tokens)
             else:
                 parsed['targets'] = []

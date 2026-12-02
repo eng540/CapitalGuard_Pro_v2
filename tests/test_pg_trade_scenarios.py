@@ -49,6 +49,11 @@ class _Harness:
         self.alert = AlertService(self.life, None, RecommendationRepository(), engine_)
         self.alert._triggers_lock = asyncio.Lock()
         self.life.alert_service = self.alert
+
+        class _SafePrice:  # fresh safe-side price for the BE guard (entry 100 LONG scenarios)
+            async def get_binance_live_price(self, symbol, market="Futures"):
+                return 105.0
+        self.alert.price_service = _SafePrice()
         outer = self
 
         async def fake_send(user, text):
@@ -160,8 +165,9 @@ def test_02_short_partial_profit_then_stop_closes_remainder(h):
     h.tick("TESTBTCUSDT", 95, 111)
     st = h.state(t)
     assert st["status"] == "CLOSED" and st["events"] == ["TP1_HIT", "SL_HIT"]
-    # OBSERVED, D2 open: +10% on the first half and -10% on the second half is reported as -10% (last exit only).
-    assert st["pnl"] == "-10.0000"
+    # Prospective fill guard: candle closes at 111 beyond the 110 stop, so the SHORT fill is max(stop, observed)=111.
+    # D2 still open: pnl is the last exit only (-11%), not volume weighted.
+    assert st["pnl"] == "-11.0000"
 
 
 def test_03_long_stop_loss_hit(h):

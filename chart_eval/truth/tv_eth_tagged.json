@@ -1,0 +1,36 @@
+{
+  "name": "tv_eth_tagged",
+  "kind": "chart",
+  "asset": "ETHUSDT",
+  "levels": [
+    {
+      "price": "2,980.00",
+      "role": "entry",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "2,890.00",
+      "role": "stop_loss",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "3,150.00",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "3,280.00",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    }
+  ],
+  "distractors": [
+    "2,806.01",
+    "2,922.50",
+    "3,038.99",
+    "3,155.48",
+    "3,271.97",
+    "2,861.97"
+  ],
+  "expect": "levels"
+}

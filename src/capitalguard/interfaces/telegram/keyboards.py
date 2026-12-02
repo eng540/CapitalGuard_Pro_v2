@@ -200,7 +200,7 @@ class StatusDeterminer:
                 return StatusIcons.ACTIVE
         
         except Exception as e:
-            logger.warning(f"Status determination failed: {e}")
+            logger.warning("Status determination failed: error_type=%s", type(e).__name__)
         return StatusIcons.ERROR
 
 class NavigationBuilder:
@@ -350,7 +350,7 @@ async def build_open_recs_keyboard(
         return InlineKeyboardMarkup(keyboard_rows)
     
     except Exception as e:
-        logger.error(f"Open recs keyboard build failed: {e}", exc_info=True)
+        logger.error("Open recs keyboard build failed: error_type=%s", type(e).__name__)
         return InlineKeyboardMarkup([
             [InlineKeyboardButton("⚠️ Error Loading Data", callback_data="noop")],
             [InlineKeyboardButton(ButtonTexts.BACK_TO_MAIN, callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, CallbackAction.HUB))]
@@ -412,7 +412,7 @@ def build_channels_list_keyboard(
         return InlineKeyboardMarkup(keyboard_rows)
 
     except Exception as e:
-        logger.error(f"Channels list keyboard build failed: {e}", exc_info=True)
+        logger.error("Channels list keyboard build failed: error_type=%s", type(e).__name__)
         return InlineKeyboardMarkup([
             [InlineKeyboardButton("⚠️ Error Loading Channels", callback_data="noop")],
             [InlineKeyboardButton(ButtonTexts.BACK_TO_MAIN, callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, CallbackAction.HUB))]
@@ -623,7 +623,7 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
             if not tg_chat_id: 
                 continue
             label = _truncate_text(_get_attr(ch, 'title') or f"Channel {tg_chat_id}", 25)
-            status = "✅" if tg_chat_id in selected_ids else ("☑️" if _get_attr(ch, 'is_active', False) else "❌")
+            status = "✅" if tg_chat_id in selected_ids else ("⬜" if _get_attr(ch, 'is_active', False) else "❌")
             callback_data = CallbackBuilder.create(ns, CallbackAction.TOGGLE, short_token, tg_chat_id, page)
             rows.append([InlineKeyboardButton(f"{status} {label}", callback_data=callback_data)])
         
@@ -638,13 +638,24 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
         if nav_buttons:
             rows.append(nav_buttons)
         
+        # Count what Confirm tests: the whole selected_ids set, no filtering and no int coercion.
+        # Selected ids that match no listed channel are flagged instead of being hidden, so "(0)" always means an empty set.
+        listed_ids = set()
+        for _c in ch_list:
+            try:
+                listed_ids.add(int(_get_attr(_c, 'telegram_channel_id', 0)))
+            except (TypeError, ValueError) as _exc:
+                logger.debug("picker: unlisted-id check skipped error_type=%s", type(_exc).__name__)
+        selected_count = len(selected_ids)
+        unlisted_count = sum(1 for _i in selected_ids if _i not in listed_ids)
+        publish_label = f"🚀 Publish Selected ({selected_count})" + (f" ⚠️ {unlisted_count} unlisted" if unlisted_count else "")
         rows.append([
-            InlineKeyboardButton("🚀 Publish Selected", callback_data=CallbackBuilder.create(ns, CallbackAction.CONFIRM, short_token)),
+            InlineKeyboardButton(publish_label, callback_data=CallbackBuilder.create(ns, CallbackAction.CONFIRM, short_token)),
             InlineKeyboardButton("⬅️ Back to Review", callback_data=CallbackBuilder.create(ns, CallbackAction.BACK, short_token))
         ])
         return InlineKeyboardMarkup(rows)
     except Exception as e:
-        logger.error(f"Error building channel picker: {e}", exc_info=True)
+        logger.error("Error building channel picker: error_type=%s", type(e).__name__)
         return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Error - Back to Review", callback_data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.BACK, review_token[:12]))]])
 
 def public_channel_keyboard(rec_id: int, bot_username: Optional[str]) -> Optional[InlineKeyboardMarkup]:

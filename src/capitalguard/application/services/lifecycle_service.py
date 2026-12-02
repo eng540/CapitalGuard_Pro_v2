@@ -19,7 +19,7 @@ import asyncio
 import inspect
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
 
@@ -38,7 +38,7 @@ from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
 from capitalguard.application.services.identity_service import IdentityService
-from capitalguard.domain.protection_policy import ProtectionPolicy
+from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -63,7 +63,27 @@ def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
 
 def _format_price(price: Any) -> str:
     price_dec = _to_decimal(price)
-    return "N/A" if not price_dec.is_finite() else f"{price_dec:g}"
+    if not price_dec.is_finite():
+        return "N/A"
+    # Plain notation only: 'g' printed 1.234e-7 / 1e+3, unreadable in a user notice.
+    return format(price_dec.normalize(), "f") if price_dec != 0 else "0"
+
+_STOP_QUANTUM = Decimal("0.00000001")  # recommendations.stop_loss is Numeric(20, 8)
+
+def _breakeven_stop(side: Any, entry: Decimal) -> Decimal:
+    """Entry plus/minus the 0.05% buffer, rounded to the stored 8-decimal scale toward entry so the value
+    shown in the notice is exactly the value stored and can never exceed the validation tolerance."""
+    buffer = entry * Decimal("0.0005")
+    is_long = str(getattr(side, "value", side)).upper() == "LONG"
+    if is_long:
+        stop = (entry + buffer).quantize(_STOP_QUANTUM, rounding=ROUND_FLOOR)
+    else:
+        stop = (entry - buffer).quantize(_STOP_QUANTUM, rounding=ROUND_CEILING)
+    # An entry finer than the stored scale has no 8-place stop inside [entry, entry + buffer] (LONG) or
+    # [entry - buffer, entry] (SHORT); rounding would land on the loss side. Refuse, never shift the entry.
+    if (is_long and stop < entry) or (not is_long and stop > entry):
+        raise ValueError("entry is not representable at the stored price scale")
+    return stop
 
 def _parse_int_user_id(user_id: Any) -> Optional[int]:
     # ✅ IMPROVED: Simplified version from v200 for better performance
@@ -71,6 +91,15 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
         return int(str(user_id).strip()) if user_id else None
     except (TypeError, ValueError, AttributeError):
         return None
+
+def _require_rec_owner(db_session: Session, rec: Any, user_id: Optional[str]) -> None:
+    """Same ownership rule close_recommendation_async and partial_close_async already apply: when a user id is given,
+    it must resolve to the recommendation's analyst. A falsy user id (system callers) is not checked here."""
+    if not user_id:
+        return
+    user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
+    if not user or rec.analyst_id != user.id:
+        raise ValueError("Access Denied")
 
 # --- ENHANCED VALIDATION WITH BREAKEVEN SUPPORT ---
 def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal, targets: List[Dict[str, Any]], 
@@ -117,6 +146,10 @@ def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal,
     
     logger.debug("Data validation successful (Lifecycle check).")
 
+# session.info flag set when a stop edit COMMITTED but the channel card update failed (read by the handlers).
+CARD_UPDATE_FAILED_KEY = "cg_card_update_failed"
+
+
 # --- Main Service Class ---
 
 class LifecycleService:
@@ -139,10 +172,64 @@ class LifecycleService:
         return f"event:{event.id}" if event else fallback
 
     # --- Internal Core Methods ---
-    async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True):
-        """✅ ENHANCED: Added Detached Instance Fix from v200."""
+    @staticmethod
+    def _stop_snapshot(session: Any, obj: Any):
+        """[(item_type, id, stop), ...] read BEFORE commit: the edited item plus every tracked follower whose stop was
+        mirrored in this same commit scope (recorded by _sync_tracked_trades_from_recommendation). After commit the
+        instances are expired, and a failing refresh or reload must not be able to lose what was just committed."""
+        entries = []
+        try:
+            item_type = "recommendation" if isinstance(obj, Recommendation) else "user_trade" if isinstance(obj, UserTrade) else None
+            if item_type is not None:
+                entries.append((item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None)))
+        except Exception as _e:
+            logger.error("Stop snapshot before commit failed (%s)", type(_e).__name__)
+        info = getattr(session, "info", None)
+        if isinstance(info, dict):
+            latest = {}
+            for ent in info.pop("cg_follower_stops", []):
+                latest[(ent[0], ent[1])] = ent  # a retried edit in the same session: the last one wins
+            entries.extend(latest.values())
+        return entries or None
+
+    def _refresh_alert_index_after_commit(self, snapshot: Any) -> None:
+        for entry in (snapshot or []):
+            try:
+                self.alert_service.apply_committed_stop(*entry)
+            except Exception as _e:
+                logger.error("Stop patch after commit failed (%s)", type(_e).__name__)
+            try:
+                verdict = self.alert_service.reconcile_stop_from_db(entry[0], entry[1])
+                if verdict in ("read_failed", "unsettled"):
+                    logger.error("Stop reconcile after commit: %s; relying on the scheduled rebuild.", verdict)
+            except Exception as _e:
+                logger.error("Stop reconcile after commit failed (%s)", type(_e).__name__)
+        try:
+            self.alert_service.schedule_rebuild_index()
+        except Exception as _e:
+            logger.error("Index rebuild scheduling failed after commit (%s)", type(_e).__name__)
+
+    async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True,
+                                   post_commit_notify_nonfatal: bool = False) -> bool:
+        """✅ ENHANCED: Added Detached Instance Fix from v200.
+
+        Returns True when the channel card update was dispatched (or not needed). With
+        post_commit_notify_nonfatal=True (protective-stop edits), a failure of that card update AFTER the commit is
+        logged (type only) and returns False instead of raising: the edit is committed and the caller must not be
+        told it failed. A commit failure (or anything before the commit) still rolls back and raises."""
+        committed = False
+        _info = getattr(session, "info", None)
+        if post_commit_notify_nonfatal and isinstance(_info, dict):
+            _info.pop(CARD_UPDATE_FAILED_KEY, None)  # a stale flag from an earlier call must not mislead this one
+        snapshot = self._stop_snapshot(session, obj) if (rebuild_alerts and self.alert_service) else None
         try:
             session.commit()
+            committed = True
+            if self.alert_service is not None:
+                try:  # tell the alert worker (if this runs inside its tick) that this symbol's lifecycle just committed
+                    self.alert_service.note_committed_mutation(getattr(obj, "asset", None), getattr(obj, "market", "Futures"))  # no market attribute (user trade): Futures
+                except Exception as _exc:
+                    _log_swallowed(logger, "lifecycle_service:note_commit", _exc, level=logging.WARNING)
             
             # ✅ ADDED FROM v200: Prevent DetachedInstanceError
             try: 
@@ -151,15 +238,28 @@ class LifecycleService:
                 _log_swallowed(logger, "lifecycle_service:148", _exc, level=logging.WARNING)
             
             if rebuild_alerts and self.alert_service:
-                self.alert_service.schedule_rebuild_index()
+                # The edit is already COMMITTED here. Index refresh is best effort and must never turn into a
+                # failure/rollback of the commit; the in-place stop patch does not depend on the background loop.
+                self._refresh_alert_index_after_commit(snapshot)
 
             if isinstance(obj, Recommendation):
                 entity = self.repo._to_entity(obj)
                 if entity: 
                     await self.notify_card_update(entity, session)
+            return True
         except Exception as e:
+            if committed and post_commit_notify_nonfatal:
+                logger.warning(
+                    "Stop edit COMMITTED; channel card update failed (%s). The database and alert index are updated.",
+                    type(e).__name__,
+                )
+                if isinstance(_info, dict):
+                    _info[CARD_UPDATE_FAILED_KEY] = True  # the handler reads this to tell the user (fixed text, no error text)
+                return False
             logger.error("Commit dispatch failed (%s)", type(e).__name__)
             session.rollback()
+            if isinstance(getattr(session, "info", None), dict):
+                session.info.pop("cg_follower_stops", None)
             # ✅ CRITICAL FIX: Re-raise to notify caller of failure
             raise
 
@@ -368,6 +468,9 @@ class LifecycleService:
             else:
                 if "stop_loss" in event_data:
                     trade.stop_loss = event_data["stop_loss"]
+                    _info = getattr(session, "info", None)
+                    if isinstance(_info, dict):  # same commit scope: patched with the source edit after commit
+                        _info.setdefault("cg_follower_stops", []).append(("user_trade", trade.id, trade.stop_loss))
                 if "targets" in event_data:
                     trade.targets = event_data["targets"]
                 if "entry" in event_data and trade.status != UserTradeStatusEnum.ACTIVATED:
@@ -527,6 +630,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
 
@@ -560,7 +664,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"⚠️ SL Updated to {_format_price(new_sl)}", db_session)
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
     async def update_targets_for_user_async(self, rec_id: int, user_id: str, 
@@ -569,6 +673,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
         
@@ -619,6 +724,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(db_session, rec, user_id)
         
         updated = False
         if new_entry is not None:
@@ -656,6 +762,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(session, rec_id)
         if not rec: 
             raise ValueError("Not found")
+        _require_rec_owner(session, rec, user_id)
         
         candidate = {
             "profit_stop_mode": mode,
@@ -676,25 +783,108 @@ class LifecycleService:
         if trailing_value is not None:
             rec.profit_stop_trailing_value = trailing_value
 
-        msg = f"📈 Strategy: {rec.profit_stop_mode}" if active else "❌ Strategy Cancelled"
+        if not active:
+            msg = "❌ Strategy Cancelled"
+        elif rec.profit_stop_mode == "TRAILING":
+            msg = f"📈 Strategy: TRAILING. {describe_trailing(_to_decimal(rec.profit_stop_trailing_value), rec.side)}"
+        else:
+            msg = f"📈 Strategy: {rec.profit_stop_mode}"
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, msg, session)
         await self._commit_and_dispatch(session, rec, rebuild_alerts=True)
         return self.repo._to_entity(rec)
 
-    async def move_sl_to_breakeven_async(self, rec_id: int, db_session: Optional[Session] = None):
+    _BE_PRICE_TIMEOUT_SECONDS = 6.0
+    _BE_UNAVAILABLE = "Cannot move to BE: live price unavailable, try again."
+    _BE_BEYOND = "Cannot move to BE: price is already beyond the breakeven level."
+    _BE_OFFGRID = "Cannot move to BE: this entry cannot be matched at the supported price precision. No change was made."
+
+    async def _fetch_breakeven_price(self, asset: Any, market: Any = "Futures") -> Optional[Decimal]:
+        """Binance-only live price for the BE guard, fetched BEFORE any row lock and time-bounded.
+        Uses PriceService.get_binance_live_price: no cache layers and no CoinGecko fallback.
+        Any failure, timeout or unusable value returns None (the caller refuses)."""
+        svc = getattr(self, "alert_service", None)
+        price_service = getattr(svc, "price_service", None) if svc is not None else None
+        fetch = getattr(price_service, "get_binance_live_price", None)
+        if fetch is None or asset is None:
+            return None
+        try:
+            raw = await asyncio.wait_for(fetch(str(getattr(asset, "value", asset)), market), self._BE_PRICE_TIMEOUT_SECONDS)
+            price = Decimal(str(raw)) if raw is not None else None
+        except Exception as exc:
+            _log_swallowed(logger, "lifecycle_service:be_guard", exc, level=logging.WARNING)
+            return None
+        if price is None or not price.is_finite() or price <= 0:
+            return None
+        return price
+
+    @staticmethod
+    def _normalize_market(raw: Any) -> Optional[str]:
+        """Exactly Spot or Futures (case-insensitive), else None (ambiguous: callers refuse)."""
+        text = str(getattr(raw, "value", raw) or "").strip().lower()
+        return {"spot": "Spot", "futures": "Futures"}.get(text)
+
+    def _user_trade_identity(self, db_session: Session, asset: Any, source_recommendation_id: Any, source_type: Any) -> tuple:
+        """(asset, market) used for the BE price. UserTrade has no market column.
+        Tracked from a recommendation: the source recommendation's market (missing source or unknown value -> None, refuse).
+        No source recommendation: legacy/manual rows are treated as Futures, which is what repository.py hardcodes today;
+        that is an unverified assumption for manual/forwarded trades, not proven market truth."""
+        if source_recommendation_id is not None:
+            raw = db_session.query(Recommendation.market).filter(Recommendation.id == source_recommendation_id).scalar()
+            return (asset, self._normalize_market(raw))
+        if str(source_type or "").upper() == "TRACKED_RECOMMENDATION":
+            return (asset, None)  # tracked but the source link is gone (FK SET NULL): ambiguous
+        return (asset, "Futures")
+
+    def user_trade_be_identity(self, db_session: Session, *filters: Any) -> tuple:
+        """Plain-column pre-read (no row lock, no network) of the (asset, market) identity for a UserTrade."""
+        row = db_session.query(UserTrade.asset, UserTrade.source_recommendation_id, UserTrade.source_type).filter(*filters).first()
+        if row is None:
+            return (None, None)
+        return self._user_trade_identity(db_session, row[0], row[1], row[2])
+
+    async def snapshot_breakeven_price_async(self, identity: Any, market: Any = None) -> tuple:
+        """(identity, Binance price or None) fetched with no row lock held. identity is (asset, market) from
+        user_trade_be_identity. A caller that has to lock the row before calling the BE move (the web command)
+        takes this first and passes it as be_price_snapshot."""
+        if isinstance(identity, tuple):
+            asset, mkt = identity
+        else:
+            asset, mkt = identity, (market if market is not None else "Futures")
+        price = await self._fetch_breakeven_price(asset, mkt) if mkt else None
+        return ((asset, mkt), price)
+
+    def _refuse_breakeven_if_market_through(self, side: Any, price: Optional[Decimal], new_stop: Decimal) -> None:
+        """Pure check, run under the row lock with the price fetched earlier.
+        LONG needs price > stop, SHORT needs price < stop. A missing price refuses (never fails open)."""
+        if price is None or not price.is_finite() or price <= 0:
+            raise ValueError(self._BE_UNAVAILABLE)
+        s = str(getattr(side, "value", side)).upper()
+        if (s == "LONG" and price <= new_stop) or (s == "SHORT" and price >= new_stop):
+            raise ValueError(self._BE_BEYOND)
+
+    async def move_sl_to_breakeven_async(self, rec_id: int, db_session: Optional[Session] = None, user_id: Optional[str] = None):
         if db_session is None: 
             with session_scope() as s: 
-                return await self.move_sl_to_breakeven_async(rec_id, s)
+                return await self.move_sl_to_breakeven_async(rec_id, s, user_id=user_id)
         
+        # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
+        pre = db_session.query(Recommendation.asset, Recommendation.market).filter(Recommendation.id == rec_id).first()
+        pre_asset, pre_market = (pre[0], pre[1]) if pre else (None, None)
+        be_price = await self._fetch_breakeven_price(pre_asset, pre_market or "Futures")
+
         rec = self.repo.get_for_update(db_session, rec_id)
+        if rec:
+            _require_rec_owner(db_session, rec, user_id)
         if not rec or rec.status != RecommendationStatusEnum.ACTIVE: 
             raise ValueError("Only ACTIVE trades.")
             
         entry = _to_decimal(rec.entry)
-        buffer = entry * Decimal('0.0005') 
-        new_sl = entry + buffer if rec.side == 'LONG' else entry - buffer
+        try:
+            new_sl = _breakeven_stop(rec.side, entry)
+        except ValueError:
+            raise ValueError(self._BE_OFFGRID)
         
         try:
             targets_list = [
@@ -709,6 +899,9 @@ class LifecycleService:
         except ValueError as e:
             raise ValueError(f"Cannot move to BE: {e}")
 
+        if rec.asset != pre_asset or rec.market != pre_market:
+            be_price = None  # the row changed between the price fetch and the lock: refuse
+        self._refuse_breakeven_if_market_through(rec.side, be_price, new_sl)
         rec.stop_loss = new_sl
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id, 
@@ -718,7 +911,7 @@ class LifecycleService:
         
         # ✅ FIXED: Added await (from v106)
         await self.notify_reply(rec.id, f"🛡️ Moved to Break-Even: {_format_price(new_sl)}", db_session)
-        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True)
+        await self._commit_and_dispatch(db_session, rec, rebuild_alerts=True, post_commit_notify_nonfatal=True)
         return self.repo._to_entity(rec)
 
     # --- Event Processors (System) ---
@@ -1137,6 +1330,7 @@ class LifecycleService:
         user_id: str,
         trade_id: int,
         db_session: Session,
+        be_price_snapshot: Optional[tuple] = None,
     ) -> Optional[UserTrade]:
         """Move an owned activated UserTrade stop exactly to its stored entry.
 
@@ -1147,6 +1341,12 @@ class LifecycleService:
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not user:
             raise ValueError("User not found.")
+        # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
+        if be_price_snapshot is not None:
+            pre_asset, be_price = be_price_snapshot  # taken by the caller before it locked the row
+        else:
+            pre_asset = self.user_trade_be_identity(db_session, UserTrade.id == trade_id, UserTrade.user_id == user.id)
+            be_price = await self._fetch_breakeven_price(*pre_asset) if pre_asset[1] else None
         trade = db_session.query(UserTrade).filter(
             UserTrade.id == trade_id,
             UserTrade.user_id == user.id,
@@ -1170,6 +1370,9 @@ class LifecycleService:
         else:
             raise ValueError("UserTrade side is invalid")
 
+        if self._user_trade_identity(db_session, trade.asset, trade.source_recommendation_id, trade.source_type) != tuple(pre_asset):
+            be_price = None  # the row (asset or source market) changed between the price fetch and the lock: refuse
+        self._refuse_breakeven_if_market_through(side, be_price, entry)
         trade.stop_loss = entry
         previous_stop_loss = format(current_stop.normalize(), "f")
         breakeven_stop_loss = format(entry.normalize(), "f")

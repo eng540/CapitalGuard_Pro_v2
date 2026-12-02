@@ -66,3 +66,87 @@ async def test_ai_observability_endpoints_are_public_and_non_provider_dependent(
     assert await ai_main.health_check() == {"status": "ok"}
     assert await ai_main.liveness_check() == {"status": "ok", "service": "ai-parsing"}
     assert await ai_main.readiness_check() == {"status": "ok", "router_enabled": True}
+
+
+@pytest.mark.asyncio
+async def test_text_result_that_fails_response_validation_carries_validation_error_code(monkeypatch):
+    from main import ParseRequest, parse_trade_text
+
+    class FakeManager:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def analyze(self):
+            # a success whose data cannot build the response model
+            return {"status": "success", "data": {"asset": "X"}, "parser_path_used": "llm"}
+
+    monkeypatch.setattr(ai_main, "ParsingManager", FakeManager)
+    reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert reply.status == "error" and reply.error_code == "validation_error"
+
+
+@pytest.mark.asyncio
+async def test_text_no_signal_error_has_no_error_code(monkeypatch):
+    from main import ParseRequest, parse_trade_text
+
+    class FakeManager:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def analyze(self):
+            return {"status": "error", "error": "no signal", "parser_path_used": "failed"}
+
+    monkeypatch.setattr(ai_main, "ParsingManager", FakeManager)
+    reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert reply.status == "error" and reply.error_code is None
+
+
+@pytest.mark.asyncio
+async def test_unexpected_llm_exception_is_a_coded_failure_not_a_silent_no_signal(monkeypatch, caplog):
+    from main import ParseRequest, parse_trade_text
+    from services import llm_parser, regex_parser
+
+    async def boom(text):
+        raise RuntimeError("SECRET-PROVIDER-TEXT")
+
+    monkeypatch.setattr(llm_parser, "parse_with_llm", boom)
+    monkeypatch.setattr(regex_parser, "parse_with_regex", lambda t, u: None)
+    reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert reply.status == "error" and reply.error_code == "llm_unexpected"
+    assert "SECRET-PROVIDER-TEXT" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_llm_returning_nothing_stays_an_uncoded_no_signal(monkeypatch):
+    from main import ParseRequest, parse_trade_text
+    from services import llm_parser, regex_parser
+
+    async def nothing(text):
+        return None
+
+    monkeypatch.setattr(llm_parser, "parse_with_llm", nothing)
+    monkeypatch.setattr(regex_parser, "parse_with_regex", lambda t, u: None)
+    reply = await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert reply.status == "error" and reply.error_code is None
+
+
+@pytest.mark.asyncio
+async def test_regex_stage_exception_logs_type_only_no_secret_no_exc_info(monkeypatch, caplog):
+    import logging
+
+    from main import ParseRequest, parse_trade_text
+    from services import llm_parser, regex_parser
+
+    def boom(text, uid):
+        raise RuntimeError("postgresql://user:SECRET-DB-PASSWORD@host/db")
+
+    async def nothing(text):
+        return None
+
+    monkeypatch.setattr(regex_parser, "parse_with_regex", boom)
+    monkeypatch.setattr(llm_parser, "parse_with_llm", nothing)
+    caplog.set_level(logging.DEBUG)
+    await parse_trade_text(ParseRequest(user_id=1, text="some text here to parse"))
+    assert "SECRET-DB-PASSWORD" not in caplog.text
+    assert all(rec.exc_info is None for rec in caplog.records if rec.name.endswith("parsing_manager"))
+    assert any("RuntimeError" in rec.getMessage() for rec in caplog.records)

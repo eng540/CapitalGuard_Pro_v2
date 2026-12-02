@@ -1,6 +1,11 @@
 import asyncio, contextlib
 from decimal import Decimal
 from unittest.mock import MagicMock
+
+class _PS:
+    """Fresh safe-side price for the BE guard (entry 100 LONG fixtures)."""
+    async def get_binance_live_price(self, symbol, market="Futures"):
+        return 105.0
 import pytest
 from capitalguard.application.services import alert_service as als
 from capitalguard.application.services.alert_service import AlertService
@@ -24,6 +29,7 @@ async def _setup(db_session, monkeypatch, sl="95", targets=True):
     def sc():
         yield db_session
     monkeypatch.setattr(als, "session_scope", sc)
+    monkeypatch.setattr(als, "independent_read_session", sc)  # reconcile reads use the independent session
     user = UserRepository(db_session).find_or_create(telegram_id=7701, first_name="R")
     t = UserTrade(user_id=user.id, asset="SOLUSDT", side="LONG", entry=Decimal("100"), stop_loss=Decimal(sl),
                   targets=[{"price": "200", "close_percent": 100}], status=UserTradeStatus.ACTIVATED)
@@ -34,6 +40,7 @@ async def _setup(db_session, monkeypatch, sl="95", targets=True):
     svc._triggers_lock = asyncio.Lock(); svc._workers_lock = asyncio.Lock()
     life = LifecycleService(repo=repo, notifier=MagicMock())
     life.alert_service = svc
+    svc.price_service = _PS()
     pending = []
     svc.schedule_rebuild_index = lambda: pending.append(1) or True
     await svc.build_triggers_index()

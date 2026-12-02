@@ -1,0 +1,36 @@
+{
+  "name": "tv_btc_tagged",
+  "kind": "chart",
+  "asset": "BTCUSDT",
+  "levels": [
+    {
+      "price": "80,000.0",
+      "role": "entry",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "78,500.0",
+      "role": "stop_loss",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "84,000.0",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "86,250.0",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    }
+  ],
+  "distractors": [
+    "79,005.1",
+    "81,097.9",
+    "83,190.6",
+    "85,283.3",
+    "87,376.1",
+    "87,292.9"
+  ],
+  "expect": "levels"
+}

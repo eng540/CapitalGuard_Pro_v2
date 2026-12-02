@@ -24,6 +24,8 @@ class ProviderRoute:
     capabilities: frozenset[str] = frozenset({"text", "vision"})
     priority: int = 100
     name: str = ""
+    extra_body: tuple = ()  # ((key, value), ...) merged into the request body, e.g. (('reasoning_effort', 'low'),)
+    timeout: Optional[float] = None  # per-route request timeout (seconds); None = AI_ROUTE_TIMEOUT_SECONDS
 
     @property
     def route_name(self) -> str:
@@ -41,6 +43,13 @@ class _Circuit:
     opened_until: float = 0.0
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
 class ProviderRouter:
     """Select enabled routes and temporarily isolate unhealthy providers."""
 
@@ -56,11 +65,18 @@ class ProviderRouter:
         except ValueError:
             self.permanent_cooldown_seconds = max(self.cooldown_seconds, 900.0)
         self._circuits: Dict[str, _Circuit] = {}
+        # Client-side throttling so we do not burn a free quota ourselves: after a 429 a route rests for a while
+        # (the next route, possibly on another key or model, answers meanwhile), and an optional minimum gap between
+        # two uses of the same route.
+        self.rate_limit_cooldown_seconds = _env_float("AI_RATE_LIMIT_COOLDOWN_SECONDS", 45.0)
+        self.min_interval_seconds = _env_float("AI_ROUTE_MIN_INTERVAL_SECONDS", 0.0)
+        self._last_used: Dict[str, float] = {}
+        self._resting: Dict[str, float] = {}
 
     @classmethod
     def from_env(cls) -> "ProviderRouter":
         routes = _routes_from_json_env()
-        if not routes:
+        if not routes and "AI_MODEL_ROUTES" not in os.environ and os.getenv("AI_LEGACY_ROUTES_ENABLED", "0") == "1":
             routes = _legacy_routes_from_env()
         try:
             threshold = int(os.getenv("AI_CIRCUIT_FAILURE_THRESHOLD", "3"))
@@ -75,6 +91,7 @@ class ProviderRouter:
     def routes_for(self, capability: str) -> List[ProviderRoute]:
         now = time.monotonic()
         selected: List[ProviderRoute] = []
+        eligible: List[ProviderRoute] = []
         for route in self.routes:
             if capability not in route.capabilities:
                 continue
@@ -84,7 +101,19 @@ class ProviderRouter:
             if circuit and circuit.opened_until:
                 circuit.opened_until = 0.0
                 circuit.failures = 0
+            eligible.append(route)
+            if self.min_interval_seconds and now - self._last_used.get(route.route_name, -1e9) < self.min_interval_seconds:
+                continue
             selected.append(route)
+        if not selected and eligible:
+            # Every route was used too recently: never answer "unavailable" because of our own spacing. Use the one
+            # that was used longest ago.
+            selected = [min(eligible, key=lambda r: self._last_used.get(r.route_name, -1e9))]
+        # Routes that just answered 429 go last: other keys and models answer first, and they are still tried if
+        # nothing else works. sorted() is stable, so the priority order is kept inside each group.
+        selected = sorted(selected, key=lambda r: self._resting.get(r.route_name, 0.0) > now)
+        for route in selected[:1]:
+            self._last_used[route.route_name] = now
         return selected
 
     def record_success(self, route: ProviderRoute) -> None:
@@ -94,6 +123,9 @@ class ProviderRouter:
         circuit = self._circuits.setdefault(route.route_name, _Circuit())
         circuit.failures += 1
         permanent_failure = status in {400, 401, 402, 403, 404, 422}
+        if status == 429:
+            # Not an open circuit (a 429 counts once, as before): the route is only demoted to last place for a while.
+            self._resting[route.route_name] = time.monotonic() + self.rate_limit_cooldown_seconds
         if permanent_failure or circuit.failures >= self.failure_threshold:
             cooldown = self.permanent_cooldown_seconds if permanent_failure else self.cooldown_seconds
             circuit.opened_until = time.monotonic() + cooldown
@@ -104,6 +136,23 @@ class ProviderRouter:
                 cooldown,
                 permanent_failure,
             )
+
+    def capability_busy(self, capability: str) -> bool:
+        """True only when at least one route serves the capability and EVERY such route is circuit-open
+        or resting after a 429. Used by the chart-levels second pass so image reads never spend capacity
+        while text extraction has none."""
+        now = time.monotonic()
+        routes = [r for r in self.routes if capability in r.capabilities and r.api_key and r.api_url and r.model]
+        if not routes:
+            return False
+        for route in routes:
+            circuit = self._circuits.get(route.route_name)
+            if circuit and circuit.opened_until > now:
+                continue
+            if self._resting.get(route.route_name, 0.0) > now:
+                continue
+            return False
+        return True
 
     def public_status(self) -> List[Dict[str, Any]]:
         now = time.monotonic()
@@ -148,8 +197,10 @@ def _routes_from_json_env() -> List[ProviderRoute]:
             priority = int(entry.get("priority", index * 10 + 10))
         except (TypeError, ValueError):
             priority = index * 10 + 10
+        extra_body = _safe_extra_body(entry.get("extra_body"))
+        timeout = _safe_route_timeout(entry.get("timeout"))
         if provider and model and api_url and api_key and _is_allowed_route(provider, protocol, api_url):
-            route = ProviderRoute(provider, model, api_url, api_key, protocol, capabilities, priority, str(entry.get("name", "")))
+            route = ProviderRoute(provider, model, api_url, api_key, protocol, capabilities, priority, str(entry.get("name", "")), extra_body, timeout)
             if any(existing.route_name == route.route_name for existing in routes):
                 # Circuits are keyed by route_name; a duplicate would share health state with the first route.
                 log.error("Ignoring AI route with duplicate route name at index=%s", index)
@@ -158,6 +209,25 @@ def _routes_from_json_env() -> List[ProviderRoute]:
         elif provider and api_url and not _is_allowed_route(provider, protocol, api_url):
             log.error("Ignoring disallowed AI route provider=%s url=%s", provider, redact_sensitive_text(api_url))
     return routes
+
+
+_EXTRA_BODY_ALLOWED = {"reasoning_effort": {"none", "minimal", "low", "medium", "high"}}
+
+
+def _safe_extra_body(value: Any) -> tuple:
+    """Only whitelisted request fields with whitelisted values; anything else is dropped (config cannot inject
+    arbitrary body fields such as model or messages)."""
+    if not isinstance(value, dict):
+        return ()
+    return tuple(sorted((k, v) for k, v in value.items() if k in _EXTRA_BODY_ALLOWED and v in _EXTRA_BODY_ALLOWED[k]))
+
+
+def _safe_route_timeout(value: Any) -> Optional[float]:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return max(2.0, min(seconds, 30.0))
 
 
 def _is_allowed_route(provider: str, protocol: str, api_url: str) -> bool:
@@ -182,6 +252,25 @@ def _is_allowed_route(provider: str, protocol: str, api_url: str) -> bool:
             and port in (None, 443)
             and parsed.username is None
             and parsed.password is None
+        )
+    if provider == "google":
+        # Gemini through Google's OpenAI-compatible endpoint: exact host and path, https only, no userinfo.
+        try:
+            parsed = urlparse(api_url)
+            port = parsed.port
+        except ValueError:
+            return False
+        return (
+            parsed.scheme == "https"
+            and host == "generativelanguage.googleapis.com"
+            and port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.path == "/v1beta/openai/chat/completions"
+            and not parsed.query
+            and not parsed.fragment
+            and not parsed.params
+            and protocol == "openai"
         )
     return os.getenv("AI_ALLOW_CUSTOM_PROVIDER_URLS", "0").lower() in {"1", "true", "yes"}
 

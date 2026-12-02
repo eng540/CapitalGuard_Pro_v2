@@ -178,6 +178,15 @@ def clean_creation_state(context: ContextTypes.DEFAULT_TYPE):
                 CREATION_MENU_CHAT_ID_KEY, CREATION_MENU_MESSAGE_ID_KEY]:
         context.user_data.pop(key, None)
 
+LAST_INPUT_STATE_KEY = "last_input_state"  # management_handlers fallback prompt state, persisted with user_data
+
+
+def clear_stray_input_state(context: ContextTypes.DEFAULT_TYPE):
+    """Drop a pending management text-input prompt so a later plain message cannot be applied to an old record.
+    Per-key pops only; no sweep of other user data."""
+    context.user_data.pop(AWAITING_INPUT_KEY, None)
+    context.user_data.pop(LAST_INPUT_STATE_KEY, None)
+
 def update_creation_activity(context: ContextTypes.DEFAULT_TYPE):
     """تحديث وقت النشاط الأخير (لإنشاء توصية)."""
     context.user_data[LAST_ACTIVITY_KEY_CREATION] = time.time()
@@ -652,6 +661,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
         elif action == "cancel":
             await safe_edit_message(query, text="❌ تم إلغاء العملية.")
             clean_creation_state(context)
+            clear_stray_input_state(context)
             return ConversationHandler.END
 
     except Exception as e:
@@ -700,7 +710,8 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             creation_service = get_service(context, "creation_service", CreationService)
 
             if not selected_ids:
-                await query.answer("❌ لم يتم اختيار أي قنوات", show_alert=True)
+                # The empty ack above already answered this query; the message goes out once as a normal bot message.
+                await _mh.PortfolioController._deliver_outcome(update, context, "❌ لم يتم اختيار أي قنوات")
                 return AWAITING_CHANNELS
 
             draft['target_channel_ids'] = selected_ids
@@ -751,6 +762,7 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
 async def cancel_creation_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """معالجة الإلغاء (لإنشاء توصية)."""
     clean_creation_state(context)
+    clear_stray_input_state(context)
     await update.message.reply_text("❌ تم إلغاء العملية.", reply_markup=ReplyKeyboardRemove())
     return ConversationHandler.END
 
@@ -903,6 +915,35 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     return None
 
 
+def _creation_conversation_active(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """True only while the creation ConversationHandler holds a live state for this chat and user.
+    A draft left in persisted user_data (cancelled, expired, or restored after a restart, when conversation states
+    are cleared at startup) has no such state. Fails closed: any lookup problem means not active."""
+    try:
+        app = getattr(context, "application", None)
+        chat, user = update.effective_chat, update.effective_user
+        if app is None or chat is None or user is None:
+            return False
+        for handler in app.handlers.get(0, []):
+            if isinstance(handler, ConversationHandler) and handler.name == "recommendation_creation":
+                return (chat.id, user.id) in handler._conversations
+    except Exception as exc:
+        log.warning("creation conversation lookup failed (%s)", type(exc).__name__)
+    return False
+
+
+async def standalone_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[int]:
+    """Group-0 reply handler that runs when the creation conversation did not take the message.
+    It reaches master_reply_handler only for (a) a pending management input, or (b) a creation draft whose creation
+    conversation is still active (a plain reply to the live review card still adds notes). An orphan draft (no active
+    conversation) is never revived into a new review card."""
+    if context.user_data.get(AWAITING_INPUT_KEY):
+        return await master_reply_handler(update, context)
+    if context.user_data.get(DRAFT_KEY) and _creation_conversation_active(update, context):
+        return await master_reply_handler(update, context)
+    return None
+
+
 # ==============================================================================
 # 6. MANAGEMENT CONVERSATIONS (COMPLETE - RESTORED FROM v37)
 # ==============================================================================
@@ -1012,8 +1053,8 @@ async def partial_close_price_received(update: Update, context: ContextTypes.DEF
             price_service = get_service(context, "price_service", PriceService)
             position = lifecycle_service.repo.get(db_session, rec_id)
             if not position: raise ValueError("Recommendation not found.")
-            live_price = await price_service.get_cached_price(position.asset, position.market, force_refresh=True)
-            if not live_price: raise ValueError(f"Could not fetch market price for {position.asset}.")
+            live_price = await price_service.get_cached_price(position.asset, position.market, force_refresh=True, allow_coingecko=False)
+            if not live_price: raise ValueError(f"Could not fetch a trusted market price for {position.asset}.")
             exit_price = Decimal(str(live_price))
         else:
             price_val = parse_number(user_input)
@@ -1048,6 +1089,7 @@ async def cancel_management_conversation(update: Update, context: ContextTypes.D
     message_id = context.user_data.get(ORIGINAL_MESSAGE_MESSAGE_ID_KEY)
     
     clean_management_state(context)
+    clear_stray_input_state(context)  # explicit cancel only; timeout cleanup must keep the fallback (reply path)
 
     if update.callback_query:
         try: await update.callback_query.answer("Cancelled")
@@ -1085,7 +1127,8 @@ async def user_trade_close_start(update: Update, context: ContextTypes.DEFAULT_T
     position = lifecycle_service.repo.get_user_trade_by_id(db_session, trade_id) # Use repo for read
     
     if not position or position.user_id != db_user.id or position.status != UserTradeStatus.ACTIVATED:
-        await query.answer("❌ Trade not found or is not active.", show_alert=True)
+        # The empty ack above already answered this query; the message goes out once as a normal bot message.
+        await _mh.PortfolioController._deliver_outcome(update, context, "❌ Trade not found or is not active.")
         return ConversationHandler.END
 
     context.user_data[USER_TRADE_CLOSE_ID_KEY] = trade_id
@@ -1236,7 +1279,7 @@ def register_conversation_handlers(app: Application):
     # --- 4. Master Reply Handler (Implicit State) ---
     reply_handler = MessageHandler(
         filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
-        master_reply_handler
+        standalone_reply_handler
     )
 
     app.add_handler(creation_conv, group=0)

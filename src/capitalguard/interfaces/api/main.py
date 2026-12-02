@@ -1,3 +1,4 @@
+from collections import OrderedDict
 #--- START OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/main.py ---
 # File: src/capitalguard/interfaces/api/main.py
 # Version: v27.2 - Webapp Portfolio Shortcut & Auto-Backup
@@ -6,10 +7,13 @@
 import logging
 import asyncio
 import os
+from capitalguard.infrastructure.market.market_venue import spot_feed_enabled
 import re
 import html
 import json
 import hmac
+import time
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 import traceback
 import uuid
 from time import perf_counter
@@ -25,6 +29,7 @@ from telegram.ext import Application, ContextTypes, BasePersistence
 from capitalguard.config import settings, validate_r5_noncommercial_controls
 from capitalguard.boot import bootstrap_app, build_services
 from capitalguard.interfaces.telegram.handlers import register_all_handlers
+from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
 from capitalguard.interfaces.api.routers import v1 as v1_router
@@ -256,7 +261,8 @@ async def observe_http_request(request: Request, call_next):
     return response
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    log.error("Exception while handling an update:", exc_info=context.error)
+    # Type-only log and one fixed safe reply: exception text/tracebacks can carry the bot token or DB URL.
+    await safe_update_error_handler(update, context)
 
 @app.on_event("startup")
 async def on_startup():
@@ -398,6 +404,127 @@ def liveness_check():
     return {"status": "ok", "runtime_status": app.state.runtime_status}
 
 
+
+STUCK_RECEIPT_AFTER_SECONDS = 600
+STUCK_RECEIPT_MAX_AGE_SECONDS = 86400
+STUCK_RECEIPT_CACHE_SECONDS = 60
+_STUCK_CACHE: dict = {"value": None, "left": None, "at": None, "running": False}
+
+
+def _count_stuck_receipts(session, now=None) -> int:
+    """Auto-intake (DIRECT_AUTO) receipts from the last STUCK_RECEIPT_MAX_AGE_SECONDS that are still STAGED after
+    STUCK_RECEIPT_AFTER_SECONDS with no AI routing record at all: the reading never arrived and no verdict was
+    stored (like receipt 98). A receipt that has a record (even LOCAL_KEPT or REVIEW_REQUIRED) got its verdict and
+    waits for the user by design, so it is not counted. Manual batches are not counted. A receipt stays counted (marked or not) until the deferred re-read resolves it
+    or gives up with its one final note (ai_retry.notified); then it leaves this count and, if it gave up, shows in left. Counts only, no content."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
+    from sqlalchemy import select
+
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=STUCK_RECEIPT_AFTER_SECONDS)
+    oldest = (now or datetime.now(timezone.utc)) - timedelta(seconds=STUCK_RECEIPT_MAX_AGE_SECONDS)
+    rows = session.execute(
+        select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at < cutoff, R.created_at > oldest).limit(500)
+    ).all()
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and "ai_routing" not in meta and not (meta.get("ai_retry") or {}).get("notified"))
+
+
+def _count_left_receipts(session, now=None) -> int:
+    """Auto-intake receipts the deferred AI re-read gave up on (marked LEFT after 24h, or FAIL after the last try, each with its one final note) in the last 7 days. Counts only."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
+    from sqlalchemy import select
+
+    since = (now or datetime.now(timezone.utc)) - timedelta(days=7)
+    rows = session.execute(select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at > since).limit(1000)).all()
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and (meta.get("ai_retry") or {}).get("notified") in ("LEFT", "FAIL"))
+
+
+def _refresh_stuck_receipts() -> None:
+    """Background thread: /ready never waits for the DB. A 1s statement timeout bounds the query on Postgres."""
+    import time
+    cache = _STUCK_CACHE  # bound at start: a late thread never writes into a different cache
+    try:
+        from capitalguard.infrastructure.db.uow import session_scope
+        from sqlalchemy import text
+
+        with session_scope() as session:
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(text("SET LOCAL statement_timeout = 1000"))
+            cache["value"] = _count_stuck_receipts(session)
+            cache["left"] = _count_left_receipts(session)
+    except Exception:
+        cache["value"] = None
+        cache["left"] = None
+    finally:
+        cache["at"] = time.monotonic()
+        cache["running"] = False
+
+
+def _stuck_receipt_count() -> int | None:
+    """Cached count (None = unknown). Starts a background refresh when the cache is older than 60s; never blocks, never raises."""
+    import threading
+    import time
+    try:
+        at = _STUCK_CACHE["at"]
+        stale = at is None or time.monotonic() - float(at) > STUCK_RECEIPT_CACHE_SECONDS
+        if stale and not _STUCK_CACHE["running"]:
+            _STUCK_CACHE["running"] = True
+            threading.Thread(target=_refresh_stuck_receipts, name="stuck-receipts", daemon=True).start()
+    except Exception:
+        _STUCK_CACHE["running"] = False
+    return _STUCK_CACHE["value"]
+
+
+_BOOT_MONO = time.monotonic()
+FEED_BLIND_GRACE_SECONDS = 180.0
+FEED_BLIND_CONFIRM_SECONDS = 60.0
+_BLIND_FIRST_SEEN: list = [None]
+_BLIND_FIRST_SEEN_SPOT: list = [None]
+
+
+def _alert_feed_blind(alert_service, symbol_ages: dict, market: Optional[str] = None, state: Optional[list] = None) -> bool:
+    """True when the index holds active triggers but no symbol has produced a tick, after the startup grace
+    (counted from the alert service start when known) AND the condition has held for FEED_BLIND_CONFIRM_SECONDS across
+    calls. A feed that silently watches nothing must turn /ready red (it did once: 0 symbols for 13 minutes).
+    Known limit: triggers only on very thin symbols with no trade for that long can read blind; a quiet market is
+    debounced, not excluded. Service-wide only; never per symbol."""
+    _st = _BLIND_FIRST_SEEN if state is None else state
+    now = time.monotonic()
+    if alert_service is None or symbol_ages:
+        _st[0] = None
+        return False
+    started = getattr(alert_service, "_started_mono", None)
+    base = started if isinstance(started, (int, float)) else _BOOT_MONO
+    if now - base < FEED_BLIND_GRACE_SECONDS:
+        _st[0] = None
+        return False
+    try:
+        if int(alert_service.active_trigger_count() if market is None else alert_service.active_trigger_count(market)) <= 0:
+            _st[0] = None
+            return False
+    except Exception as _exc:
+        _log_swallowed(log, "main:feed_blind_check", _exc, level=logging.WARNING)
+        return False
+    if _st[0] is None:
+        _st[0] = now
+    return now - _st[0] >= FEED_BLIND_CONFIRM_SECONDS
+
+
+SPOT_SILENT_SECONDS = 600.0
+
+
+def _spot_silent_count(alert_service, spot_ages: dict) -> int:
+    """Informational count: Spot index keys with triggers whose last tick is missing or older than SPOT_SILENT_SECONDS
+    (a symbol that does not trade on Spot, e.g. a futures-only 1000-prefixed name, looks like this). Counts only."""
+    try:
+        keys = [k for k in list(alert_service.active_triggers.keys()) if k.endswith(":Spot") and alert_service.active_triggers.get(k)]
+    except Exception as _exc:
+        _log_swallowed(log, "main:spot_silent", _exc, level=logging.WARNING)
+        return 0
+    return sum(1 for k in keys if spot_ages.get(k) is None or spot_ages[k] > SPOT_SILENT_SECONDS)
+
+
 @app.get("/ready", status_code=200, tags=["System"])
 def readiness_check():
     """Dependency readiness with explicit degraded background-task reporting.
@@ -413,6 +540,27 @@ def readiness_check():
     )
     alert_thread_alive = bool(alert_service and alert_service.is_running())
     tick_age = alert_service.last_tick_age_seconds() if alert_service else None
+    degraded_symbols = alert_service.degraded_symbols() if alert_service else []
+    symbol_ages = alert_service.symbol_tick_ages() if alert_service else {}
+    spot_checks, spot_red = {}, False
+    if spot_feed_enabled():
+        # Per-market view, only when the Spot feed is on (flag off keeps the exact contract above).
+        # A Futures tick must never make a dead Spot feed look healthy: ages, degraded and blind are split per market.
+        futures_ages = {k: v for k, v in symbol_ages.items() if k.endswith(":Futures")}
+        spot_ages = {k: v for k, v in symbol_ages.items() if k.endswith(":Spot")}
+        spot_degraded = [d for d in degraded_symbols if d.endswith(":Spot")]
+        degraded_symbols = [d for d in degraded_symbols if not d.endswith(":Spot")]
+        symbol_ages = futures_ages
+        spot_blind = _alert_feed_blind(alert_service, spot_ages, market="Spot", state=_BLIND_FIRST_SEEN_SPOT)
+        silent = _spot_silent_count(alert_service, spot_ages)
+        spot_checks = {
+            "alert_spot_symbols_watched": len(spot_ages),
+            "alert_spot_degraded_symbols": len(spot_degraded),   # informational: one lost Spot symbol never turns /ready red
+            "alert_spot_silent_symbols": silent,                  # informational: Spot triggers with no recent tick
+            "alert_spot_feed_blind": spot_blind,                  # service-wide per market, debounced
+        }
+        spot_red = spot_blind
+    feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_feed_enabled() else None))
     checks = {
         "startup_complete": bool(app.state.ready),
         "telegram": bool(app.state.ptb_app),
@@ -420,10 +568,42 @@ def readiness_check():
         "background_tasks": sorted(app.state.degraded_tasks),
         "alert_service_thread": alert_thread_alive,
         "alert_last_tick_age_seconds": (round(tick_age, 1) if tick_age is not None else None),
+        # Feed provenance visibility, aggregate only (unauthenticated route):
+        # the stream identity and COUNTS — symbol names identify private
+        # positions and stay on the authenticated diagnostics route.
+        # Any-symbol tick age alone never proves a subscribed symbol is live,
+        # and any degraded symbol must go red.
+        "alert_stream": ("binance-um-futures-aggtrade+binance-spot-aggtrade" if spot_feed_enabled() else "binance-um-futures-aggtrade"),
+        "alert_symbols_watched": len(symbol_ages),
+        "alert_degraded_symbols": len(degraded_symbols),
+        "alert_feed_blind": feed_blind,
+        **spot_checks,
+        # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
+        "historical_stuck_receipts": _stuck_receipt_count(),
+        "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
     }
-    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive:
+    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind or spot_red:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
     return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}
+
+_SEEN_UPDATES: "OrderedDict[int, float]" = OrderedDict()
+_SEEN_MAX = 2000
+_SEEN_TTL = 3600.0
+
+
+def _already_seen(update_id) -> bool:
+    """True for a Telegram redelivery of an update already taken (marked on entry, so a retry that arrives while the
+    first request is still running is dropped too). In-memory: bounded, one hour."""
+    if not isinstance(update_id, int):
+        return False
+    now = time.monotonic()
+    while _SEEN_UPDATES and (len(_SEEN_UPDATES) > _SEEN_MAX or now - next(iter(_SEEN_UPDATES.values())) > _SEEN_TTL):
+        _SEEN_UPDATES.popitem(last=False)
+    if update_id in _SEEN_UPDATES:
+        return True
+    _SEEN_UPDATES[update_id] = now
+    return False
+
 
 @app.post("/webhook/telegram")
 async def telegram_webhook(
@@ -443,6 +623,8 @@ async def telegram_webhook(
     if ptb_app:
         try:
             data = await request.json()
+            if _already_seen(data.get("update_id")):
+                return {"status": "ok"}
             update = Update.de_json(data, ptb_app.bot)
             await ptb_app.process_update(update)
         except Exception as _e:
@@ -467,6 +649,8 @@ app.include_router(auth_router.router)
 app.include_router(webapp_router.router)
 app.include_router(v1_router.router)
 app.include_router(metrics_router)
+from capitalguard.interfaces.api.routers import diagnostics as diagnostics_router  # noqa: E402
+app.include_router(diagnostics_router.router)
 app.include_router(tradingview_router)
 
 @app.get("/dash")

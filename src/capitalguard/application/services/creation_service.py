@@ -7,6 +7,7 @@
 #    3. Immediate Commit: Data becomes real BEFORE indexing.
 
 from __future__ import annotations
+import html
 import logging
 import json
 import asyncio
@@ -19,7 +20,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, text
 
 # Infrastructure & Domain Imports
-from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
 from capitalguard.infrastructure.db.models import (
     Recommendation, RecommendationEvent, UserTradeEvent,
     Channel,
@@ -49,6 +50,14 @@ if TYPE_CHECKING:
     from .publication_outbox_service import PublicationOutboxService
 
 logger = logging.getLogger(__name__)
+
+
+def build_pin_success_message(asset, status_str, state_emoji) -> str:
+    """Telegram HTML text (the notifier sends HTML mode); values are escaped."""
+    return (
+        f"✅ <b>تم التثبيت بنجاح!</b>\nالصفقة #{html.escape(str(asset))} أصبحت حقيقية.\n"
+        f"الحالة: {state_emoji} <b>{html.escape(str(status_str))}</b>"
+    )
 
 class RecommendationValidationError(ValueError):
     """Static, user-safe validation text raised only by this service's own checks.
@@ -260,7 +269,7 @@ class CreationService:
     async def _notify_user_trade_update(self, user_id: int, text: str):
         """إشعار المحلل بحالة النشر."""
         try:
-            with session_scope() as session:
+            with independent_read_session() as session:
                 user = UserRepository(session).find_by_id(user_id)
                 if user: 
                     await self._call_notifier_maybe_async(self.notifier.send_private_text, chat_id=user.telegram_user_id, text=text)
@@ -285,7 +294,7 @@ class CreationService:
         effective_entry = entry
         live_price = None
         if order_type == OrderTypeEnum.MARKET:
-            live_price = await self.price_service.get_cached_price(asset, market, True)
+            live_price = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
             effective_entry = _to_decimal(live_price) if live_price else entry
             if effective_entry <= 0:
                 raise RuntimeError("Invalid live price and no manual entry provided.")
@@ -344,7 +353,7 @@ class CreationService:
         # منطق تحديد الحالة الأولية (Status Logic)
         if order_type == OrderTypeEnum.MARKET:
             # في حالة الماركت، نجلب السعر الحالي ونفعلها فوراً
-            live = await self.price_service.get_cached_price(asset, market, True)
+            live = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
             status, final_entry = RecommendationStatusEnum.ACTIVE, _to_decimal(live) if live else None
             if not final_entry or final_entry <= 0: 
                 # إذا فشل جلب السعر، نستخدم السعر المدخل يدوياً كاحتياط، أو نرفض
@@ -473,7 +482,7 @@ class CreationService:
                 # 5. إشعار المحلل (فقط إذا نجح التثبيت)
                 try:
                     state_emoji = "▶️" if status_str == "ACTIVE" else "⏳"
-                    msg = f"✅ **تم التثبيت بنجاح!**\nالصفقة #{rec_orm.asset} أصبحت حقيقية.\nالحالة: {state_emoji} **{status_str}**"
+                    msg = build_pin_success_message(rec_orm.asset, status_str, state_emoji)
                     msg += "\n📤 تسليم القنوات تتم معالجته عبر Publication Outbox؛ حالة QUEUED ليست تأكيداً بالتسليم."
                     
                     await self._notify_user_trade_update(user_id=user_db_id, text=msg)

@@ -1,0 +1,132 @@
+"""/events must accept the identifiers the bot displays (OWNER/R-000013, R-000013, REC-..., T-/TRD- for trades)
+and the bare number, scoped to the caller's own records. Real handler, real AuditService, real session."""
+import inspect
+import types
+from decimal import Decimal
+
+import pytest
+
+from capitalguard.application.services.audit_service import AuditService
+from capitalguard.domain.entities import UserTradeStatus
+from capitalguard.infrastructure.db.models import RecommendationEvent, UserTrade, UserTradeEvent, UserType
+from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+
+from tests.test_reconcile_independent_session import _make_rec, registry as _base_registry  # noqa: F401
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture()
+def registry(_base_registry):
+    """The shared fixture removes the scoped session from the teardown context, which is not the async test's own scope,
+    so every test here leaked one pooled connection and the 16th test timed out on the QueuePool. Close what the test opened."""
+    opened = []
+
+    def make():
+        s = _base_registry()
+        opened.append(s)
+        return s
+    yield make
+    for s in opened:
+        s.close()
+
+
+class _Msg:
+    def __init__(self):
+        self.sent = []
+
+    async def reply_html(self, text, *a, **k):
+        self.sent.append(text)
+
+
+async def _run(c, monkeypatch, session, user, arg):
+    monkeypatch.setattr(c, "get_service", lambda *a, **k: AuditService(RecommendationRepository(), UserRepository))
+    msg = _Msg()
+    await inspect.unwrap(c.events_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[arg]), db_session=session, db_user=user)
+    return "\n".join(msg.sent)
+
+
+def _analyst(s, tg):
+    rec = _make_rec(s, tg)
+    user = UserRepository(s).find_by_telegram_id(tg)
+    user.user_type = UserType.ANALYST
+    rec.analyst_sequence = 13
+    rec.public_ref = f"REC-TEST{tg}"
+    s.add(RecommendationEvent(recommendation_id=rec.id, event_type="CREATED_PENDING", event_data={}))
+    s.commit()
+    return rec, user
+
+
+@pytest.mark.parametrize("fmt", ["R-000013", "r-000013", "USR-000001/R-000013", "REC-TEST8101", "{id}"])
+async def test_every_displayed_form_resolves_to_the_events(registry, monkeypatch, fmt):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, user = _analyst(s, 8101)
+    out = await _run(c, monkeypatch, s, user, fmt.format(id=rec.id))
+    assert "CREATED_PENDING" in out, out
+
+
+@pytest.mark.parametrize("bad", ["R-000014", "T-000013", "REC-NOPE", "R-abc", "../etc", "R-0000130", "١٢٣٤٥٦٧٨٩٠١", "999999999"])
+async def test_unknown_or_wrong_kind_reference_says_not_found(registry, monkeypatch, bad):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, user = _analyst(s, 8102)
+    out = await _run(c, monkeypatch, s, user, bad)
+    assert "CREATED_PENDING" not in out and "لم أجد" in out, out
+
+
+async def test_another_users_reference_never_leaks_events(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, owner = _analyst(s, 8103)
+    other = UserRepository(s).find_or_create(telegram_id=8104, first_name="O")
+    other.user_type = UserType.ANALYST
+    s.commit()
+    for ref in ("R-000013", "REC-TEST8103"):
+        out = await _run(c, monkeypatch, s, other, ref)
+        assert "CREATED_PENDING" not in out and "لم أجد" in out, out
+
+
+async def test_trader_trade_reference_resolves(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    owner = UserRepository(s).find_or_create(telegram_id=8105, first_name="T")
+    owner.user_type = UserType.TRADER
+    t = UserTrade(user_id=owner.id, asset="BTCUSDT", side="LONG", entry=Decimal("100"), stop_loss=Decimal("90"),
+                  targets=[{"price": "200", "close_percent": 100}], status=UserTradeStatus.ACTIVATED,
+                  trader_sequence=4, public_ref="TRD-TEST8105")
+    s.add(t)
+    s.commit()
+    s.add(UserTradeEvent(user_trade_id=t.id, event_type="ACTIVATED", event_data={}))
+    s.commit()
+    for ref in ("T-000004", "USR-9/T-000004", "TRD-TEST8105"):
+        assert "ACTIVATED" in await _run(c, monkeypatch, s, owner, ref), ref
+    assert "لم أجد" in await _run(c, monkeypatch, s, owner, "R-000004")
+
+
+async def test_another_analysts_bare_number_is_not_found_and_leaks_nothing(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, owner = _analyst(s, 8106)
+    other = UserRepository(s).find_or_create(telegram_id=8107, first_name="O")
+    other.user_type = UserType.ANALYST
+    s.commit()
+    out = await _run(c, monkeypatch, s, other, str(rec.id))
+    assert "CREATED_PENDING" not in out and "لم أجد" in out and "Access denied" not in out, out
+
+
+async def test_arabic_indic_digits_resolve_and_unicode_digits_never_crash(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, user = _analyst(s, 8108)
+    arabic = str(rec.id).translate({ord(str(i)): "٠١٢٣٤٥٦٧٨٩"[i] for i in range(10)})
+    assert "CREATED_PENDING" in await _run(c, monkeypatch, s, user, arabic)
+    assert "لم أجد" in await _run(c, monkeypatch, s, user, "²³")      # superscript digits: isdigit() true, int() fails
+    assert "لم أجد" in await _run(c, monkeypatch, s, user, "R-٠٠٠٠١٤")
+
+
+async def test_usage_text_prefers_the_displayed_reference(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    msg = _Msg()
+    await inspect.unwrap(c.events_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]), db_session=object(), db_user=types.SimpleNamespace(user_type=UserType.ANALYST, telegram_user_id=1, id=1))
+    assert "R-000013" in msg.sent[0] and "المعرّف الداخلي" in msg.sent[0]

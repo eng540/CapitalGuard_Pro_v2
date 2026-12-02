@@ -1,0 +1,36 @@
+{
+  "name": "tv_fet_tagged_light",
+  "kind": "chart",
+  "asset": "FETUSDT",
+  "levels": [
+    {
+      "price": "0.1510",
+      "role": "entry",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "0.1440",
+      "role": "stop_loss",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "0.2280",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "0.2450",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    }
+  ],
+  "distractors": [
+    "0.1497",
+    "0.1731",
+    "0.1965",
+    "0.2200",
+    "0.2434",
+    "0.1774"
+  ],
+  "expect": "levels"
+}

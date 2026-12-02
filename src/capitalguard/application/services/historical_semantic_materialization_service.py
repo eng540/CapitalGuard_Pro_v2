@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
+import logging
 import re
 from typing import Any
 
@@ -21,6 +22,46 @@ from capitalguard.infrastructure.db.models import (
     HistoricalMessageRevision,
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
+
+
+
+def semantic_sanity_enforced() -> bool:
+    import os
+    return os.environ.get("HISTORICAL_SEMANTIC_SANITY_ENFORCE", "0").strip() == "1"
+
+
+def semantic_sanity_issues(canonical: dict) -> list[dict]:
+    """Structural checks on one extracted signal. Returns issue codes with the field and a plain Arabic reason.
+    Never raises; a value that cannot be read as a number is left to the other layers.
+    Recorded always; it blocks only when HISTORICAL_SEMANTIC_SANITY_ENFORCE=1."""
+    from decimal import Decimal, InvalidOperation
+
+    def num(v):
+        try:
+            return Decimal(str(v).replace(",", ""))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+
+    out: list[dict] = []
+    try:
+        side = str(canonical.get("direction") or canonical.get("side") or "").upper()
+        entry = num(canonical.get("entry"))
+        stop = num(canonical.get("stop_loss"))
+        targets = [t for t in (num(x) for x in (canonical.get("targets") or [])) if t is not None]
+        if entry is None or entry <= 0 or side not in ("LONG", "SHORT"):
+            return out
+        if stop is not None and ((side == "LONG" and stop >= entry) or (side == "SHORT" and stop <= entry)):
+            out.append({"code": "STOP_WRONG_SIDE", "field": "stop_loss", "reason_ar": "الوقف في الجهة الخاطئة من الدخول بالنسبة للاتجاه"})
+        for t in targets:
+            if t < entry * Decimal("0.2") or t > entry * Decimal("5"):
+                out.append({"code": "TARGET_IMPLAUSIBLE", "field": "targets", "reason_ar": "قيمة هدف بعيدة جدًا عن سعر الدخول وغالبًا ليست سعرًا"})
+                break
+        wrong = [t for t in targets if (side == "LONG" and t <= entry) or (side == "SHORT" and t >= entry)]
+        if wrong:
+            out.append({"code": "TARGET_WRONG_SIDE", "field": "targets", "reason_ar": "هدف في عكس اتجاه الصفقة بالنسبة للدخول"})
+    except Exception:  # a diagnostic must not break extraction
+        return out
+    return out
 
 
 class HistoricalSemanticMaterializationError(ValueError):
@@ -94,6 +135,18 @@ class HistoricalSemanticMaterializationService:
         if "/" in normalized or "-" in normalized or not re.fullmatch(r"[A-Z0-9]{3,20}", normalized):
             return None
         return normalized
+
+    @staticmethod
+    def _title_caption_asset(image_asset: Any, raw_text: str | None) -> str | None:
+        """Exact agreement of two independent sources: the chart title read from the image (BASE/USDT-style) and the
+        caption hashtags/cashtags. Anything else (one source only, a different tag, several different tags) gives None."""
+        match = re.match(r"\s*([A-Z0-9]{2,15})\s*[/\-]?\s*(USDT|TETHERUS|TETHER)\b", str(image_asset or "").upper())
+        if not match:
+            return None
+        base = match.group(1)
+        tags = {t.upper() for t in re.findall(r"(?<![A-Za-z0-9])[#$]([A-Za-z][A-Za-z0-9]{1,14})", raw_text or "")}
+        tags = {t[:-4] if t.endswith("USDT") and len(t) > 4 else t for t in tags}
+        return base + "USDT" if tags == {base} else None
 
     def _candidate_value(self, field: str, value: Any) -> tuple[Any, str] | None:
         if field == "ASSET":
@@ -214,24 +267,115 @@ class HistoricalSemanticMaterializationService:
         session.flush()
         return candidates
 
+    # Quote suffixes that may be read off an asset string. TETHERUS is the chart spelling of USDT. BUSD is not kept:
+    # BUSD pairs no longer trade, so a BUSD reading is left as an ordinary (different) asset and stays a conflict.
+    _QUOTE_SUFFIXES = (("TETHERUS", "USDT"), ("USDT", "USDT"), ("USDC", "USDC"))
+
+    @classmethod
+    def _collapse_asset_values(cls, values: list[str]) -> str | None:
+        """Several readings of one asset agree when they have the same base and at most one distinct normalized quote
+        (SHELL, SHELLUSDT, SHELL/USDT, SHELLTETHERUS). Different bases (1000PEPE vs PEPE) or quotes stay a conflict.
+        Returns BASE+QUOTE with the quote normalized (TETHERUS -> USDT), or the bare base when no reading has a quote."""
+        parsed = []
+        for raw in values:
+            text = str(raw).upper().replace("/", "").replace("-", "").replace(" ", "")
+            base, quote = text, None
+            for suffix, normalized in cls._QUOTE_SUFFIXES:
+                if text.endswith(suffix) and len(text) - len(suffix) >= 2:
+                    base, quote = text[: -len(suffix)], normalized
+                    break
+            parsed.append((base, quote))
+        if len({b for b, _ in parsed}) != 1:
+            return None
+        quotes = {q for _, q in parsed if q}
+        if len(quotes) > 1:
+            return None
+        base = parsed[0][0]
+        return base + next(iter(quotes)) if quotes else base
+
     @staticmethod
     def _distinct_values(items: list[HistoricalFinancialCandidate]) -> list[str]:
         return sorted({str(item.normalized_value) for item in items})
 
+    _ENTRY_LINE = re.compile(
+        r"^\W*(?:entry(?:\s*zone|\s*range|\s*price)?|buy(?:\s*zone)?|الدخول|دخول|منطقة\s*الدخول)\s*[:：=]\s*"
+        r"[$€]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:-|–|—|to|إلى|الى)\s*[$€]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*$",
+        re.IGNORECASE)
+
+    @classmethod
+    def _text_entry_range_second(cls, raw_text, entry) -> str | None:
+        """Second price of a range stated on an entry line of the message text ("Entry: a - b"). Strict: the whole line is
+        the label plus two numbers, and the first number must equal the entry already read. Validation of the second price
+        stays with _entry_range_high. Display only: the stored entry is unchanged."""
+        from decimal import Decimal, InvalidOperation
+        if not raw_text or entry in (None, ""):
+            return None
+        try:
+            want = Decimal(str(entry))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+        pairs = set()
+        for line in str(raw_text).splitlines():
+            m = cls._ENTRY_LINE.match(line.strip(" \t*_`•-"))
+            if m:  # every range line counts, whatever its first number
+                pairs.add((Decimal(m.group(1).replace(",", "")), Decimal(m.group(2).replace(",", ""))))  # digits only
+        if len(pairs) != 1:
+            return None
+        a, b = next(iter(pairs))
+        return format(b, "f") if a == want else None
+
     @staticmethod
+    def _entry_range_high(raw_high, entry, side=None, stop_loss=None) -> str | None:
+        """Second price of a stated entry range. Kept only when it is a finite number, different from the entry, within
+        0.5x-2x of it, and on the right side of the stop (LONG above, SHORT below). Anything else is dropped."""
+        from decimal import Decimal, InvalidOperation
+        try:
+            if raw_high in (None, "") or entry in (None, "") or isinstance(raw_high, bool):
+                return None
+            high, low = Decimal(str(raw_high)), Decimal(str(entry))
+            stop = Decimal(str(stop_loss)) if stop_loss not in (None, "") else None
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+        if not high.is_finite() or not low.is_finite() or high == low or high <= 0 or low <= 0:
+            return None
+        if not (low / 2 <= high <= low * 2):
+            return None
+        if stop is not None and stop.is_finite():
+            direction = str(side or "").upper()
+            if direction.startswith("LONG") and high <= stop:
+                return None
+            if direction.startswith("SHORT") and high >= stop:
+                return None
+        return format(high, "f")
+
+    @staticmethod
+    def _market_statements(raw_text: str | None, image_payload: dict[str, Any] | None) -> tuple[str | None, str | None]:
+        """(market printed in the image, market named in the caption). Only SPOT or FUTURES count; any other image
+        value (a guess, an exchange name) is not a market statement."""
+        image_market = str((image_payload or {}).get("market") or "").strip().upper()
+        image = "SPOT" if image_market == "SPOT" else (
+            "FUTURES" if image_market in ("FUTURES", "FUTURE", "PERP", "PERPETUAL", "USDM", "USD-M") else None)
+        text = (raw_text or "").upper()
+        futures_word = bool(re.search(r"\bFUTURES\b|\b(?:PERP|PERPS|PERPETUAL)\b|(?<=[A-Z0-9])_PERP\b", text))
+        spot_word = bool(re.search(r"\bSPOT\b", text))
+        # a caption that names both markets disagrees with itself: BOTH is a conflict, never settled by order of checks
+        caption = "BOTH" if (futures_word and spot_word) else ("FUTURES" if futures_word else ("SPOT" if spot_word else None))
+        return image, caption
+
+    @classmethod
     def _market_value(
+        cls,
         raw_text: str | None,
         image_payload: dict[str, Any] | None,
         default_market: str | None = None,
     ) -> str | None:
-        image_market = (image_payload or {}).get("market")
-        if image_market:
-            return str(image_market).strip().upper()
-        text = (raw_text or "").upper()
-        if "FUTURES" in text or "PERP" in text:
-            return "FUTURES"
-        if "SPOT" in text:
-            return "SPOT"
+        """The market the message itself states. Image and caption that both state a market and differ give NO market
+        (the projection marks the conflict); the default is never used to settle a disagreement."""
+        image, caption = cls._market_statements(raw_text, image_payload)
+        if caption == "BOTH" or (image and caption and image != caption):
+            return None
+        if image or caption:
+            return image or caption
         return str(default_market).strip().upper() if default_market else None
 
     def _build_projection(
@@ -245,6 +389,24 @@ class HistoricalSemanticMaterializationService:
         grouped: dict[str, list[HistoricalFinancialCandidate]] = {}
         for item in candidates:
             grouped.setdefault(item.field_type, []).append(item)
+        asset_source_issue = None
+        asset_override = None
+        if image_payload is not None:
+            image_rows = [r for rows in grouped.values() for r in rows if (r.provenance_json or {}).get("modality") == "IMAGE"]
+            image_has_asset = any(r.field_type == "ASSET" for r in image_rows)
+            # The image claims a signal when it carried any financial field or an asset string (even an unusable one).
+            image_claims_signal = any(r.field_type != "ASSET" for r in image_rows) or bool(str(image_payload.get("asset") or "").strip())
+            if image_claims_signal and not image_has_asset:
+                # A caption/header word must not stand in for the asset of an image-derived signal.
+                # A decorative/non-signal photo (no financial fields, no asset) leaves a complete text signal untouched.
+                grouped["ASSET"] = []
+                asset_source_issue = "IMAGE_ASSET_MISSING_OR_INVALID"
+                asset_override = self._title_caption_asset(image_payload.get("asset"), raw_text)
+                logging.getLogger(__name__).warning(
+                    "image asset reading: present=%s length=%s title_caption_agree=%s",
+                    bool(str(image_payload.get("asset") or "").strip()), len(str(image_payload.get("asset") or "")), bool(asset_override))
+                if asset_override:
+                    asset_source_issue = None
         canonical: dict[str, Any] = {}
         evidence: dict[str, list[dict[str, Any]]] = {}
         conflicts: list[str] = []
@@ -253,8 +415,19 @@ class HistoricalSemanticMaterializationService:
         for field, output in self._FIELD_MAP.items():
             rows = grouped.get(field, [])
             values = self._distinct_values(rows)
+            if field == "ASSET" and len(values) > 1:
+                collapsed = self._collapse_asset_values(values)
+                if collapsed is not None:
+                    values = [collapsed]
             if len(values) > 1:
                 conflicts.append(output)
+                if field == "ASSET":
+                    # Ticker symbols are public; log which readings disagree and where each came from.
+                    logging.getLogger(__name__).warning(
+                        "asset conflict: values=%s modalities=%s",
+                        sorted(str(v)[:20] for v in values)[:4],
+                        sorted({str((r.provenance_json or {}).get("modality", "TEXT")) for r in rows}),
+                    )
                 canonical[output] = None
             elif values:
                 canonical[output] = values[0] if field not in {"ENTRY", "STOP_LOSS", "LEVERAGE"} else values[0]
@@ -280,6 +453,10 @@ class HistoricalSemanticMaterializationService:
                 }
                 for row in rows
             ]
+        if asset_override:
+            canonical["asset"] = asset_override
+            evidence["asset"] = [{"modality": "IMAGE_AND_CAPTION", "normalized_value": asset_override,
+                                  "verification": "IMAGE_TITLE_CAPTION_AGREE", "status": "CANDIDATE", "final_semantic_status": None}]
         target_rows = grouped.get("TARGET", [])
         if target_rows:
             target_values = self._distinct_values(target_rows)
@@ -287,8 +464,17 @@ class HistoricalSemanticMaterializationService:
         else:
             canonical["targets"] = []
         for field in required:
+            if field == "ASSET" and asset_override:
+                continue
             if not grouped.get(field):
                 missing.append(self._FIELD_MAP.get(field, field.lower()))
+        image_market, caption_market = self._market_statements(raw_text, image_payload)
+        market_conflict = caption_market == "BOTH" or bool(image_market and caption_market and image_market != caption_market)
+        if market_conflict:
+            conflicts.append("market")
+        issues = semantic_sanity_issues(canonical)
+        if issues and semantic_sanity_enforced() and not conflicts:
+            conflicts.append("semantic_sanity")
         if conflicts:
             status = "CONFLICT"
         elif missing:
@@ -300,29 +486,57 @@ class HistoricalSemanticMaterializationService:
         for rows in evidence.values():
             for item in rows:
                 item["final_semantic_status"] = status
-        explicit_market = self._market_value(raw_text, image_payload)
-        canonical["market"] = explicit_market or (
+        raw_high = (image_payload or {}).get("entry_high")
+        if raw_high in (None, ""):
+            raw_high = self._text_entry_range_second(raw_text, canonical.get("entry"))
+        entry_high = self._entry_range_high(raw_high, canonical.get("entry"), canonical.get("direction", canonical.get("side")), canonical.get("stop_loss"))
+        if entry_high is not None:
+            canonical["entry_high"] = entry_high  # display only: the stored entry stays the first value
+        explicit_market = None if market_conflict else (image_market or caption_market)
+        # Owner rule: a message that states no market but names a leverage is a FUTURES message. Firm, not an assumption.
+        from capitalguard.interfaces.telegram.leverage_text import market_leverage, valid_leverage
+        # Text: only a leverage written with a leverage word, or a bare Nx on the signal header line. An image-only message
+        # (no caption text) uses the image reading's leverage, capped to 1..125.
+        has_leverage = (market_leverage(raw_text, canonical.get("asset")) is not None) if (raw_text or "").strip() else (valid_leverage(canonical.get("leverage")) is not None)
+        inferred_futures = (not market_conflict) and (not explicit_market) and has_leverage
+        canonical["market"] = None if market_conflict else (explicit_market or ("FUTURES" if inferred_futures else (
             str(default_market).strip().upper() if default_market else None
-        )
+        )))
         market_resolution = {
             "value": canonical["market"],
-            "source": "EXPLICIT" if explicit_market else ("POLICY_DEFAULT" if canonical["market"] else None),
+            "source": "CONFLICT" if market_conflict else (
+                "EXPLICIT" if explicit_market else ("INFERRED_FROM_LEVERAGE" if inferred_futures else (
+                    "POLICY_DEFAULT" if canonical["market"] else None))),
         }
-        if canonical["market"] is None:
-            missing.append("market")
-            if status == "SUCCESS":
-                status = "INCOMPLETE"
-                for rows in evidence.values():
-                    for item in rows:
-                        item["final_semantic_status"] = status
+        if explicit_market == "SPOT" and has_leverage:
+            market_resolution["note"] = "SPOT_WITH_LEVERAGE"   # stated spot plus a leverage: stated market stays, card says needs review
+        if explicit_market:
+            market_resolution["stated_in"] = "IMAGE" if image_market else "CAPTION"
+        unspecified: list[str] = []
+        if canonical["market"] is None and not market_conflict:
+            from capitalguard.config import settings
+            if getattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", False):
+                # Switch ON: a message that states no market is still a complete signal. The card says "unspecified"
+                # and the replay uses the configured series, labelled assumed. It does not block the simulation.
+                unspecified.append("market")
+            else:
+                missing.append("market")
+                if status == "SUCCESS":
+                    status = "INCOMPLETE"
+                    for rows in evidence.values():
+                        for item in rows:
+                            item["final_semantic_status"] = status
         return {
             "materialization_version": self.MATERIALIZATION_VERSION,
             "status": status,
             "canonical": canonical,
             "field_evidence": evidence,
             "missing_fields": missing,
+            "unspecified_fields": unspecified,
             "conflicting_fields": conflicts,
+            **({"semantic_issues": issues} if issues else {}),
             "market_resolution": market_resolution,
+            **({"asset_source_issue": asset_source_issue} if asset_source_issue else {}),
         }
 
     def materialize_revision(
@@ -356,6 +570,13 @@ class HistoricalSemanticMaterializationService:
             image_payload=self._image_payload(image_result),
             default_market=default_market,
         )
+        if getattr(revision, "receipt_id", None):
+            from capitalguard.application.services.historical_single_truth import projection_from_record, single_truth_record
+            from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+            st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
+            if st_record is not None and not image_result:
+                # SINGLE TRUTH: the AI reading is the record; candidate rows are evidence only (no override, no conflict).
+                projection = projection_from_record(st_record, projection, default_market)
         draft = self.adjudicator.adjudicate(session, revision_id=revision_id)
         draft.evidence_chain_json = {
             **(draft.evidence_chain_json or {}),

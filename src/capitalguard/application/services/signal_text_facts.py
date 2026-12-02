@@ -1,0 +1,227 @@
+"""Facts read from the source text by code (no AI, no network): unit expansion, entry zone, close-conditioned stop.
+
+The AI reads the post; this module verifies against the text and expands what the AI is known to leave unexpanded
+(K / الف units). It never invents a number: every value returned comes from a token in the text, with its span.
+A zone is returned as (low, high) and is never collapsed to one end. Nothing here is wired into live routing yet."""
+from __future__ import annotations
+
+import re
+from decimal import Decimal, InvalidOperation
+from typing import Any, Optional
+
+_AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+_UNIT = r"(?:k|K|ك|الف|ألف|آلاف|الاف|الآف)"
+_N = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_DASH = r"\s*(?:-|–|—|~|to|إلى|الى|حتى)\s*"
+# "89-93K" / "89 - 93 الف": one shared unit for both ends. Checked before the single-number pattern.
+_RANGE = re.compile(rf"(?<![\w.])({_N}){_DASH}({_N})\s*({_UNIT})?(?![\w])", re.IGNORECASE)
+_SINGLE = re.compile(rf"(?<![\w.])({_N})\s*({_UNIT})?(?![\w])", re.IGNORECASE)
+_STOP_WORDS = re.compile(r"stop\s*loss|stoploss|\bsl\b|\bstop\b|وقف|ستوب|الوقف", re.IGNORECASE)
+_OTHER_ROLE = re.compile(r"targets?|tp\s*\d*|tgt|take\s*profit|هدف|اهداف|أهداف|الهدف|stop|sl\b|وقف|ستوب", re.IGNORECASE)
+_ENTRY_WORDS = re.compile(r"entry|enter|buy|sell|دخول|الدخول|شراء|بيع|منطقة", re.IGNORECASE)
+_TF = {"daily": "DAILY", "weekly": "WEEKLY", "monthly": "MONTHLY", "يومي": "DAILY", "اسبوعي": "WEEKLY", "أسبوعي": "WEEKLY",
+       "شهري": "MONTHLY", "4h": "H4", "hourly": "H1", "ساعة": "H1"}
+_ABOVE = ("above", "over", "beyond", "فوق", "أعلى", "اعلى")
+_BELOW = ("below", "under", "تحت", "أسفل", "اسفل", "بتحت")
+_STOP_CTX = re.compile(r"stop(?:\s*loss)?|\bsl\b|invalid\w*|fails?|وقف|ستوب|الوقف|يفشل|ويفشل|فشل|خسارة", re.IGNORECASE)
+_CLOSE_TF_BEFORE = re.compile(r"(?:daily|weekly|monthly|4h|يومي|اسبوعي|أسبوعي|شهري)", re.IGNORECASE)
+_CLOSE = re.compile(
+    rf"(?P<tf1>daily|weekly|monthly|4h|hourly)?\s*(?:candle\s*)?closes?\b\s*(?:on\s*(?:a\s*)?(?:daily|weekly|monthly)\s*)?(?P<dir>above|over|beyond|below|under)\s*(?P<num>{_N})\s*(?P<unit>{_UNIT})?"
+    rf"|(?:[إا]غلاق|يغلق)\s*(?P<tf2>يومي|اسبوعي|أسبوعي|شهري|ساعة)?\s*(?P<dir2>فوق|أعلى|اعلى|تحت|أسفل|اسفل|بتحت)\s*(?P<num2>{_N})\s*(?P<unit2>{_UNIT})?",
+    re.IGNORECASE,
+)
+
+
+def _d(s: str) -> Optional[Decimal]:
+    try:
+        return Decimal(s.replace(",", ""))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _x(v: Decimal, unit: Optional[str]) -> Decimal:
+    return v * 1000 if unit else v
+
+
+def price_tokens(raw: str) -> list[dict]:
+    """Every number in the text as {span, literal, value, unit}: value is the literal times 1000 when a unit follows
+    (a range shares its trailing unit). Spans refer to the digit-normalised text, which has the same length."""
+    text = (raw or "").translate(_AR)
+    out: list[dict] = []
+    taken: list[tuple] = []
+    for m in _RANGE.finditer(text):
+        a, b, unit = _d(m.group(1)), _d(m.group(2)), m.group(3)
+        if a is None or b is None:
+            continue
+        taken.append(m.span())
+        out.append({"span": [m.start(1), m.end(1)], "literal": a, "value": _x(a, unit), "unit": bool(unit), "range_end": False})
+        out.append({"span": [m.start(2), m.end(2)], "literal": b, "value": _x(b, unit), "unit": bool(unit), "range_end": True})
+    for m in _SINGLE.finditer(text):
+        if any(s <= m.start() < e for s, e in taken):
+            continue
+        v = _d(m.group(1))
+        if v is not None:
+            out.append({"span": [m.start(1), m.end(1)], "literal": v, "value": _x(v, m.group(2)), "unit": bool(m.group(2)), "range_end": False})
+    return sorted(out, key=lambda t: t["span"][0])
+
+
+def expand_value(raw: str, value: Any) -> tuple[Any, Optional[list]]:
+    """AI gave `value`. When the only text token equal to it carries a K/الف unit, return (value x 1000, span): the
+    unit expansion the AI does not do. Otherwise (value, None). A bare token with the same literal keeps the value."""
+    v = _d(str(value)) if value is not None else None
+    if v is None:
+        return value, None
+    matches = [t for t in price_tokens(raw) if t["literal"] == v]
+    if matches and all(t["unit"] for t in matches):
+        return (v * 1000), matches[0]["span"]
+    return value, None
+
+
+def entry_zone(raw: str) -> Optional[dict]:
+    """The first range of two prices that sits under an entry marker (before the first stop marker), as
+    {"low", "high", "span"} with units expanded. None when there is no range: a single entry is not a zone."""
+    text = (raw or "").translate(_AR)
+    stop = _STOP_WORDS.search(text)
+    limit = stop.start() if stop else len(text)
+    for m in _RANGE.finditer(text, 0, limit):
+        window = text[max(0, m.start() - 45):m.start()]
+        entry_hits = [x.start() for x in _ENTRY_WORDS.finditer(window)]
+        other_hits = [x.start() for x in _OTHER_ROLE.finditer(window)]
+        if not entry_hits or (other_hits and max(other_hits) > max(entry_hits)):
+            continue  # the nearest marker before the range must be an entry marker
+        a, b, unit = _d(m.group(1)), _d(m.group(2)), m.group(3)
+        if a is None or b is None or a == b:
+            continue
+        low, high = sorted((_x(a, unit), _x(b, unit)))
+        around = text[max(0, m.start() - 1):m.end() + 1]
+        if re.search(r"(?<![\d.])(?:\d{4}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{1,2}|\d{1,2}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{2,4})(?![\d.])", text[max(0, m.start() - 1):m.end() + 6]):
+            continue  # a date, not a zone
+        if low <= 0 or high / low > 3:
+            continue  # ends of different magnitude are not one zone
+        return {"low": low, "high": high, "span": [m.start(1), m.end(2)]}
+    return None
+
+
+def close_stop(raw: str) -> Optional[dict]:
+    """A stop that fires on a candle CLOSE, not on touch: {"timeframe", "direction": ABOVE|BELOW, "price", "span"}.
+    Never the same as a plain stop price: touching the level must not stop the trade out."""
+    text = (raw or "").translate(_AR)
+    m = None
+    for cand in _CLOSE.finditer(text):
+        pre = text[max(0, cand.start() - 30):cand.start()]
+        sw = list(_STOP_CTX.finditer(pre))
+        # a stop word shortly before, with no price in between ("stop 59000 and closes above 60000" is not a close stop)
+        if (sw and not re.search(r"\d", pre[sw[-1].end():])) or _CLOSE_TF_BEFORE.search(text[cand.start():cand.end()]):
+            m = cand
+            break
+    if m is None:
+        return None
+    tf_raw = (m.group("tf1") or m.group("tf2") or "").lower()
+    direction = m.group("dir") or m.group("dir2")
+    num = _d(m.group("num") or m.group("num2"))
+    unit = m.group("unit") or m.group("unit2")
+    if num is None:
+        return None
+    d = "ABOVE" if direction.lower() in _ABOVE else "BELOW"
+    if not tf_raw:  # "stop on a daily close above": the timeframe sits before "close" or before the direction
+        pre = text[max(0, m.start() - 25):m.start()].lower()
+        tf_raw = next((k for k in _TF if k in pre), "")
+    return {"timeframe": _TF.get(tf_raw, "UNSPECIFIED"), "direction": d, "price": _x(num, unit), "span": [m.start(), m.end()]}
+
+
+def rescale_to_entry(entry: Any, value: Any) -> tuple[Any, bool]:
+    """Scale check against the entry price: when `value` is a thousand times too small for the entry (the "95 94 93"
+    targets of a 96000 entry) and x1000 lands within 0.2 to 5 times the entry, return (value x 1000, True). The caller
+    only applies this when the literal also sits in the source text."""
+    e, v = _d(str(entry)) if entry is not None else None, _d(str(value)) if value is not None else None
+    if e is None or v is None or e <= 0 or v <= 0:
+        return value, False
+    if v < e / 100 and e * Decimal("0.2") <= v * 1000 <= e * 5:
+        return v * 1000, True
+    return value, False
+
+
+_NOT_PRICE_AFTER = re.compile(
+    r"\s*(?:%|٪|x\b|×|lev\b|leverage|pips?\b|percent\b|pct\b|per\s*cent\b|بالمئة|بالمائة|في\s*المئة|نقطة|نقاط|مرة|رافعة)", re.IGNORECASE)
+_NOT_PRICE_BEFORE = re.compile(r"(?:\blev\b\.?|leverage|رافعة|الرافعة|×|\bx)[^\d]{0,20}$", re.IGNORECASE)
+
+
+def _plain_price_literal(raw: str, literal: Any) -> bool:
+    """True when the literal occurs in the text as a plain integer token that is not a percent, a leverage or pips figure.
+    Decimal literals ("0.0004") are never scaled: a thousand times a small decimal is a different price."""
+    text = (raw or "").translate(_AR)
+    for t in price_tokens(raw):
+        if t["literal"] != literal or t["unit"]:
+            continue
+        a, b = t["span"]
+        tok = text[a:b]
+        if "." in tok or "," in tok:
+            continue
+        if _NOT_PRICE_AFTER.match(text[b:b + 12]) or _NOT_PRICE_BEFORE.search(text[max(0, a - 28):a]):
+            continue
+        return True
+    return False
+
+
+def _norm(v: Any) -> Decimal:
+    d = v if isinstance(v, Decimal) else Decimal(str(v))
+    s = format(d, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return Decimal(s or "0")
+
+
+def fix_units(raw: str, data: dict) -> tuple[dict, list]:
+    """Engine-side unit expansion of an AI reading (entry, stop_loss, targets): first by an explicit K/الف token in the
+    text, then by scale against the entry when the literal is in the text. Returns (new data, notes). Never adds a
+    value that is not already in the reading and in the text."""
+    notes: list = []
+    out = dict(data)
+    in_text = {t["literal"] for t in price_tokens(raw)}
+
+    def one(field: str, value: Any) -> Any:
+        v2, span = expand_value(raw, value)
+        if span is not None:
+            v2 = _norm(v2)
+            notes.append({"field": field, "from": str(value), "to": str(v2), "basis": "UNIT_TOKEN"})
+            return v2
+        d = _d(str(value)) if value is not None else None
+        if d is not None and d in in_text and _plain_price_literal(raw, d):
+            v3, changed = rescale_to_entry(out.get("entry"), value)
+            if changed:
+                v3 = _norm(v3)
+                notes.append({"field": field, "from": str(value), "to": str(v3), "basis": "SCALE_VS_ENTRY"})
+                return v3
+        return value
+
+    if out.get("stop_loss") is not None:
+        out["stop_loss"] = one("stop_loss", out["stop_loss"])
+    targets = []
+    n_before = len(notes)
+    originals = list(out.get("targets") or [])
+    for t in originals:
+        if isinstance(t, dict):
+            targets.append({**t, "price": one("target", t.get("price"))})
+        else:
+            targets.append(one("target", t))
+    entry_d = _d(str(out.get("entry"))) if out.get("entry") is not None else None
+    if entry_d and any(n["basis"] == "SCALE_VS_ENTRY" for n in notes[n_before:]):
+        def small(t):
+            p = t.get("price") if isinstance(t, dict) else t
+            d = _d(str(p)) if p is not None else None
+            return d is not None and 0 < d < entry_d / 100
+        if any(small(t) for t in targets):
+            # A scale guess left part of the list still tiny ("tp 3 3.1" with entry 3000): drop the guesses of this
+            # list, keep the explicit K/الف expansions.
+            keep = [n for n in notes[n_before:] if n["basis"] != "SCALE_VS_ENTRY"]
+            del notes[n_before:]
+            notes.extend(keep)
+            targets = []
+            for t in originals:
+                v = t.get("price") if isinstance(t, dict) else t
+                v2, span = expand_value(raw, v)
+                nv = _norm(v2) if span is not None else v
+                targets.append({**t, "price": nv} if isinstance(t, dict) else nv)
+    if targets:
+        out["targets"] = targets
+    return out, notes

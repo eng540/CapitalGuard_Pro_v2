@@ -5,6 +5,7 @@
 # 🎯 IMPACT: مطلوب بواسطة جميع المعالجات (Handlers) التي تبدأ بـ `@uow_transaction`.
 
 import asyncio
+import contextvars
 import logging
 import threading
 from contextlib import contextmanager
@@ -22,10 +23,28 @@ from .repository import UserRepository
 
 log = logging.getLogger(__name__)
 
+
+# Fixed user-facing failure text (no exception content, no claim that anyone was notified). Kept equal to
+# interfaces.telegram.handler_flow.SAFE_FAILURE_TEXT (a test pins the equality); the infrastructure layer
+# must not import from the interface layer.
+SAFE_FAILURE_TEXT = "⚠️ تعذّر إكمال العملية بسبب خطأ غير متوقع. حاول مرة أخرى لاحقًا."
+
+
+# True while a queued message is re-run in the background: a failure there is rescheduled, never announced.
+SUPPRESS_FAILURE_REPLY: contextvars.ContextVar = contextvars.ContextVar("suppress_failure_reply", default=False)
+
+
+def _mark_user_notified(exc: BaseException) -> None:
+    """Tell the application error handler this failure already got a user-facing reply (best effort)."""
+    try:
+        setattr(exc, "cg_user_notified", True)
+    except Exception as attr_error:
+        log.debug("Could not mark exception as notified: error_type=%s", type(attr_error).__name__)
+
 # --- Database Engine & Session Setup ---
 
 try:
-    log.info(f"Initializing database engine for URL: ...{settings.DATABASE_URL[-20:]}")
+    log.info("Initializing database engine.")
     engine = create_engine(
         settings.DATABASE_URL,
         pool_pre_ping=True,
@@ -54,7 +73,7 @@ try:
     log.info("Database engine and scoped session factory initialized successfully.")
 
 except Exception as e:
-    log.critical(f"Failed to initialize database engine: {e}", exc_info=True)
+    log.critical("Failed to initialize database engine: error_type=%s", type(e).__name__)
     # This is a fatal error, the application cannot run.
     raise
 
@@ -65,7 +84,7 @@ def create_tables():
         Base.metadata.create_all(engine)
         log.info("Database tables checked/created successfully.")
     except Exception as e:
-        log.critical(f"Failed to create database tables: {e}", exc_info=True)
+        log.critical("Failed to create database tables: error_type=%s", type(e).__name__)
         raise
 
 # --- Unit of Work (UoW) Context Manager ---
@@ -83,12 +102,33 @@ def session_scope() -> Generator[Session, None, None]:
         session.commit()
         log.debug(f"Session {id(session)} committed.")
     except Exception as e:
-        log.error(f"Session {id(session)} rollback due to exception: {e}", exc_info=True)
+        log.error("Session rollback due to exception: error_type=%s", type(e).__name__)
         session.rollback()
         raise
     finally:
         SessionScoped.remove()
         log.debug(f"Session {id(session)} closed and removed.")
+
+@contextmanager
+def independent_read_session() -> Generator[Session, None, None]:
+    """A short-lived read session that is NOT in the task-scoped SessionScoped registry.
+
+    session_scope() shares the caller's session when called from the same asyncio task and its finally block removes
+    it from the registry, which closes the caller's session and detaches the caller's ORM objects. Code that runs
+    inside another unit of work (for example a post-commit verification read) must use this instead: it opens its own
+    connection, never commits, rolls back and closes in finally, and never touches SessionScoped or the caller."""
+    session = _session_factory()
+    try:
+        yield session
+    finally:
+        try:
+            session.rollback()
+        except Exception as exc:
+            log.debug("Independent read session rollback failed: error_type=%s", type(exc).__name__)
+        try:
+            session.close()
+        except Exception as exc:
+            log.debug("Independent read session close failed: error_type=%s", type(exc).__name__)
 
 # --- PTB Handler Decorator ---
 
@@ -110,7 +150,7 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
             try:
                 db_user = UserRepository(session).find_by_telegram_id(update.effective_user.id)
             except Exception as e:
-                log.error(f"UoW: Failed to fetch db_user {update.effective_user.id}: {e}", exc_info=True)
+                log.error("UoW: Failed to fetch db_user user_id=%s error_type=%s", update.effective_user.id, type(e).__name__)
                 # Don't fail the handler, just pass None
         
         try:
@@ -129,17 +169,17 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
             return result
         
         except Exception as e:
-            log.error(f"UoW Decorator: Session {id(session)} rollback for handler {func.__name__} due to: {e}", exc_info=True)
+            # Type-only: exception text/tracebacks can carry the bot token or DB URL.
+            log.error("UoW Decorator: rollback for handler %s error_type=%s", func.__name__, type(e).__name__)
             session.rollback()
             
             # Try to inform the user of the error
             try:
-                await update.effective_message.reply_text(
-                    "An unexpected error occurred. The operation was cancelled. "
-                    "The admin has been notified."
-                )
+                if not SUPPRESS_FAILURE_REPLY.get():
+                    await update.effective_message.reply_text(SAFE_FAILURE_TEXT)
+                    _mark_user_notified(e)
             except Exception as notify_e:
-                log.error(f"Failed to notify user of handler error: {notify_e}")
+                log.error("Failed to notify user of handler error: error_type=%s", type(notify_e).__name__)
                 
             # (Rethrow the exception so PTB's error handler can log it)
             raise

@@ -1,0 +1,15 @@
+{
+  "name": "tv_adv_trendlines",
+  "kind": "chart",
+  "asset": "ETHUSDT",
+  "levels": [],
+  "distractors": [
+    "2,792.42",
+    "2,861.21",
+    "2,930.00",
+    "2,998.80",
+    "3,067.59",
+    "2,927.24"
+  ],
+  "expect": "no_levels"
+}

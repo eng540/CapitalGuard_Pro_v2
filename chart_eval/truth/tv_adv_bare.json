@@ -1,0 +1,15 @@
+{
+  "name": "tv_adv_bare",
+  "kind": "chart",
+  "asset": "BTCUSDT",
+  "levels": [],
+  "distractors": [
+    "90,194.2",
+    "91,678.9",
+    "93,163.7",
+    "94,648.4",
+    "96,133.2",
+    "90,528.7"
+  ],
+  "expect": "no_levels"
+}

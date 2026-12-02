@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import contextvars
+import logging
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -32,6 +34,58 @@ from .adaptive_historical_replay import AdaptiveHistoricalReplayPlanner, Lifecyc
 from .historical_replay_decision_service import HistoricalReplayDecisionAuthority
 from .historical_replay_version import REPLAY_POLICY_VERSION, REPLAY_VERSION
 from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
+
+
+NO_EVIDENCE_REASON = "Historical candle provider returned no evidence"
+
+
+# The immediate-execution switch lives in entry_zones.IMMEDIATE_EXECUTION_ENABLED (one switch for the replay and the zones model).
+
+
+def entry_is_immediate(direction: str, entry, reference_price) -> bool:
+    d = str(direction or "").upper()
+    from . import entry_zones as _ez
+    if not _ez.IMMEDIATE_EXECUTION_ENABLED or entry is None or reference_price is None:
+        return False
+    return (d == "LONG" and entry >= reference_price) or (d == "SHORT" and entry <= reference_price)
+
+
+def entry_reached(direction: str, entry, reference_price, *, high, low) -> bool:
+    """Has this candle range reached the pending entry from the decision-price side?"""
+    d = str(direction or "").upper()
+    if entry is None or d not in {"LONG", "SHORT"}:
+        return False
+    if reference_price is None:
+        return low <= entry <= high
+    below_market = entry < reference_price if d == "LONG" else entry > reference_price
+    # Limit entry (LONG below / SHORT above the market): reached when price comes to it. Stop-type entry (the far
+    # side): reached when price travels to it. Either way the range must reach the entry.
+    if d == "LONG":
+        return low <= entry if below_market else high >= entry
+    return high >= entry if below_market else low <= entry
+
+
+def entry_fill_decision(direction: str, entry, reference_price, candle, *, is_decision_candle: bool):
+    """One place for every engine path. Returns (kind, fill_price) or None.
+
+    IMMEDIATE (only while IMMEDIATE_EXECUTION_ENABLED): decision candle, fill at the reference price P.
+    TOUCH: the candle range reaches the entry, fill at the entry.
+    GAP_OPEN: the candle opens already beyond the entry (price jumped over it), fill at the open."""
+    d = str(direction or "").upper()
+    if entry is None or d not in {"LONG", "SHORT"}:
+        return None
+    if is_decision_candle and entry_is_immediate(d, entry, reference_price):
+        return ("IMMEDIATE", reference_price)
+    if not entry_reached(d, entry, reference_price, high=candle.high, low=candle.low):
+        return None
+    if reference_price is None:
+        # unknown reference: the open does not show which side the market was on, so fill at the entry (conservative)
+        return ("TOUCH", entry)
+    if d == "LONG":
+        crossed_open = candle.open < entry if entry < reference_price else candle.open > entry
+    else:
+        crossed_open = candle.open > entry if entry > reference_price else candle.open < entry
+    return ("GAP_OPEN", candle.open) if crossed_open else ("TOUCH", entry)
 
 
 @dataclass(frozen=True)
@@ -82,6 +136,54 @@ class CandleCache:
         )
 
 
+class _FuturesUnavailable(BaseException):
+    """Raised by the detector when the FUTURES series cannot serve a fetch. A BaseException so no broad `except Exception`
+    inside a replay can swallow it; replay_g6 is the only place that catches it and it then redoes the WHOLE run on SPOT."""
+
+
+_SERIES_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("historical_replay_series_override", default=None)
+
+
+class _FuturesDetectorProvider:
+    """Wraps a provider for the FUTURES attempt of a signal with no market: any FUTURES fetch that errors or returns no
+    candles aborts the attempt, so one run never mixes two series. Only the methods the wrapped provider has are
+    exposed (the replay branches on hasattr)."""
+
+    _METHODS = ("fetch", "fetch_with_coverage", "fetch_daily", "fetch_minute_day")
+
+    def __init__(self, provider):
+        # Per-attempt counter (this object lives for one FUTURES attempt only): only the FIRST (primary) fetch can mean
+        # "FUTURES has no data for this symbol/time". A later empty window (maintenance gap, delisting, window past the
+        # last candle) is legitimate and flows to the normal coverage handling on the same series.
+        self._calls = 0
+        for name in self._METHODS:
+            if hasattr(provider, name):
+                setattr(self, name, self._wrap(getattr(provider, name)))
+        if hasattr(provider, "client"):
+            self.client = provider.client
+
+    def _wrap(self, target):
+        def call(*args, **kwargs):
+            from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+            primary = self._calls == 0
+            self._calls += 1
+            try:
+                result = target(*args, **kwargs)
+            except HistoricalMarketProviderError as exc:
+                if primary:
+                    raise _FuturesUnavailable(type(exc).__name__) from exc
+                raise
+            first = result[0] if isinstance(result, tuple) and result else result
+            if primary and isinstance(first, (list, tuple)) and not first:
+                raise _FuturesUnavailable("no_candles")
+            return result
+
+        return call
+
+
+_KNOWN_QUOTES = ("FDUSD", "USDT", "USDC", "BUSD", "TUSD", "USDP", "DAI", "BTC", "ETH", "BNB", "EUR", "TRY", "GBP", "BRL", "JPY", "USD")
+
+
 class HistoricalMarketReplayService:
     def __init__(
         self,
@@ -122,7 +224,7 @@ class HistoricalMarketReplayService:
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _request_fingerprint(*, signal_id: int, materialization_id: int, start: datetime, replay_end: datetime, interval: str, limit: int, retry_of_fingerprint: str | None = None) -> str:
+    def _request_fingerprint(*, signal_id: int, materialization_id: int, start: datetime, replay_end: datetime, interval: str, limit: int, retry_of_fingerprint: str | None = None, market_series: str | None = None) -> str:
         payload = {
             "signal_id": signal_id,
             "materialization_id": materialization_id,
@@ -134,6 +236,10 @@ class HistoricalMarketReplayService:
             "replay_version": REPLAY_VERSION,
             "policy_version": REPLAY_POLICY_VERSION,
         }
+        if market_series:
+            # Only a non-default series enters the fingerprint, so every existing (spot) run keeps its fingerprint while a
+            # futures series, or a switch flip, can never return a run fetched from another series.
+            payload["market_series"] = market_series
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     def _record_market_evidence(
@@ -325,7 +431,9 @@ class HistoricalMarketReplayService:
         retry_of_fingerprint: str | None = None,
         reprocess_of_run_id: int | None = None,
     ) -> tuple[HistoricalReplayRun, bool]:
+        series = str(self._fetch_market(self._signal_levels(session, signal_id)[0]) or "SPOT").upper()
         fingerprint = self._request_fingerprint(
+            market_series="FUTURES" if series.startswith("FUTURES") else None,
             signal_id=signal_id,
             materialization_id=materialization_id,
             start=start,
@@ -465,6 +573,13 @@ class HistoricalMarketReplayService:
             replay_end = previous.window_end
             if replay_end is not None and replay_end.tzinfo is None:
                 replay_end = replay_end.replace(tzinfo=timezone.utc)
+            if previous.status in ("REPLAY_PARTIAL", "FAILED"):
+                # A partial/failed run measured only the window that existed when it ran
+                # (a re-forward minutes after publication left a window of seconds).
+                # Refreshing it must look at the market up to now, not the old end.
+                now_utc = datetime.now(timezone.utc)
+                if replay_end is None or now_utc > replay_end:
+                    replay_end = now_utc
             retry_of_fingerprint = previous.request_fingerprint
             reprocess_of_run_id = previous.id
             interval = previous.interval
@@ -543,6 +658,10 @@ class HistoricalMarketReplayService:
                 return candle.low <= level if is_stop else candle.high >= level
             return candle.high >= level if is_stop else candle.low <= level
 
+        def entry_reaches(candle) -> bool:
+            # A pending entry is reached from the decision-price side: LONG low <= entry, SHORT high >= entry.
+            return entry_reached(str(signal.side or ""), entry, state.reference_price, high=candle.high, low=candle.low)
+
         # Day-0 is resolved causally from the exact signal source timestamp.
         # Daily macro traversal begins on the following UTC day.
         day_zero_window = planner.minute_window_for_day(
@@ -553,7 +672,7 @@ class HistoricalMarketReplayService:
             if minute_fetch is None:
                 raise HistoricalSignalValidationError("Adaptive G6 provider lacks critical-day minute adapter")
             minutes, minute_endpoint, minute_coverage = minute_fetch(
-                asset=str(signal.asset or ""), market=signal.market,
+                asset=self._provider_symbol(signal), market=self._fetch_market(signal),
                 start=day_zero_window.start, end=day_zero_window.end,
             )
             minute_statuses.append(minute_coverage.status.value)
@@ -587,7 +706,7 @@ class HistoricalMarketReplayService:
                     activated=activated, hit_target_indices=frozenset(hit),
                     remaining_target_indices=frozenset(set(range(1, len(target_levels) + 1)) - hit),
                     current_stop=state.current_stop, lifecycle_state=lifecycle,
-                    last_processed_timestamp=last_ts,
+                    last_processed_timestamp=last_ts, reference_price=state.reference_price if state.reference_price is not None else self._first_open_after(minutes, self._utc(signal.decision_timestamp)),
                 )
 
         for annual in planner.annual_windows(macro_start, end_utc):
@@ -595,7 +714,7 @@ class HistoricalMarketReplayService:
             if daily_fetch is None:
                 raise HistoricalSignalValidationError("Adaptive G6 provider lacks daily coverage adapter")
             daily, endpoint, coverage = daily_fetch(
-                asset=str(signal.asset or ""), market=signal.market,
+                asset=self._provider_symbol(signal), market=self._fetch_market(signal),
                 start=annual.start, end=annual.end, limit=annual.limit,
             )
             macro_statuses.append(coverage.status.value)
@@ -629,7 +748,7 @@ class HistoricalMarketReplayService:
                         for index, level in enumerate(target_levels, start=1)
                     )
                 else:
-                    critical = entry is not None and range_touches(day_candle, entry)
+                    critical = entry is not None and entry_reaches(day_candle)
                 if not critical:
                     continue
 
@@ -643,14 +762,14 @@ class HistoricalMarketReplayService:
                 if minute_fetch is None:
                     raise HistoricalSignalValidationError("Adaptive G6 provider lacks critical-day minute adapter")
                 minutes, minute_endpoint, minute_coverage = minute_fetch(
-                    asset=str(signal.asset or ""), market=signal.market,
+                    asset=self._provider_symbol(signal), market=self._fetch_market(signal),
                     start=window.start, end=window.end,
                 )
                 minute_statuses.append(minute_coverage.status.value)
                 if state.activated and minute_coverage.status.value in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"}: incomplete_after_activation=True
                 if not minutes:
                     event_time = self._utc(day_candle.open_time)
-                    entry_touched = entry is not None and range_touches(day_candle, entry)
+                    entry_touched = entry is not None and entry_reaches(day_candle)
                     stop_level = state.current_stop
                     stop_touched = stop_level is not None and range_touches(day_candle, stop_level, is_stop=True)
                     target_events = [(i, level) for i, level in enumerate(target_levels, 1) if i in state.remaining_target_indices and range_touches(day_candle, level)]
@@ -670,7 +789,7 @@ class HistoricalMarketReplayService:
                         break
                     event_type=possible[0]; target_index=int(event_type[2:]) if event_type.startswith('TP') else None
                     event_price=entry if event_type=='ACTIVATED' else stop_level if event_type=='SL' else target_levels[target_index-1]
-                    all_events.append(self.signal_service.record_event(session, signal_id=signal_id, event_type=event_type, event_timestamp=event_time, market_as_of=event_time, data_source=day_candle.data_source, price=event_price, replay_status='INFERRED', event_confidence='0.5000', event_data={'replay_end': end_utc.isoformat(), 'candle_rule': 'DAILY_OHLC_SINGLE_EVENT', 'replay_run_id': run.id}, dedup_key=f'g6:{run.id}:{event_type}:{event_time.isoformat()}', replay_run_id=run.id, refresh_ranking=False))
+                    all_events.append(self.signal_service.record_event(session, signal_id=signal_id, event_type=event_type, event_timestamp=event_time, market_as_of=event_time, data_source=day_candle.data_source, price=event_price, replay_status='INFERRED', event_confidence='0.5000', event_data={'replay_end': end_utc.isoformat(), 'candle_rule': 'DAILY_OHLC_SINGLE_EVENT', 'replay_run_id': run.id, 'candle_step_seconds': 86400, 'coarse_series': True}, dedup_key=f'g6:{run.id}:{event_type}:{event_time.isoformat()}', replay_run_id=run.id, refresh_ranking=False))
                     state = AdaptiveHistoricalReplayPlanner.lifecycle_after_event(state, event_type=event_type, target_index=target_index, stop=state.current_stop, timestamp=event_time)
                     continue
                 day_events = self.replay_candles(
@@ -701,7 +820,7 @@ class HistoricalMarketReplayService:
                     activated=activated, hit_target_indices=frozenset(hit),
                     remaining_target_indices=frozenset(set(range(1, len(target_levels) + 1)) - hit),
                     current_stop=state.current_stop, lifecycle_state=lifecycle,
-                    last_processed_timestamp=last_ts,
+                    last_processed_timestamp=last_ts, reference_price=state.reference_price if state.reference_price is not None else self._first_open_after(minutes, self._utc(signal.decision_timestamp)),
                 )
                 if planner.terminal(state):
                     break
@@ -761,13 +880,43 @@ class HistoricalMarketReplayService:
             "exit_timestamp": run.exit_timestamp.isoformat() if run.exit_timestamp else None,
             "evidence_metadata": {"resolution_mode": "HYBRID_MACRO_DRILLDOWN", "macro_chunk_days": 365, "critical_days_count": len(drilldown_days)},
             "source_lifecycle": source_lifecycle,
+            "reference_price_status": "KNOWN" if state.reference_price is not None else "UNKNOWN",
+            "approximate_coarse_candles": any(str((event.event_data or {}).get("candle_rule", "")).startswith("DAILY_OHLC") for event in all_events),
         }
         run.completed_at = datetime.now(timezone.utc)
         session.flush()
         coverage = self._coverage_from_candles(start=macro_start, end=end_utc, interval="1d", candles=[
-            MarketCandle(asset=str(signal.asset or ""), market=signal.market, open_time=t, open=Decimal("1"), high=Decimal("1"), low=Decimal("1"), close=Decimal("1"), volume=Decimal("1"), data_source="ADAPTIVE_MACRO") for t in macro_times
+            MarketCandle(asset=self._provider_symbol(signal), market=signal.market, open_time=t, open=Decimal("1"), high=Decimal("1"), low=Decimal("1"), close=Decimal("1"), volume=Decimal("1"), data_source="ADAPTIVE_MACRO") for t in macro_times
         ])
         return {"run": run, "events": all_events, "status": run.status, "replayed": not created, "coverage": coverage}
+
+    @staticmethod
+    def _assumed_market_policy() -> str | None:
+        """Price series used when a signal has no market of its own; None when the switch is off. Read from config on
+        every call (no instance state), so every replay entry point behaves the same and threads cannot leak into each other."""
+        from capitalguard.config import settings
+        if not getattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", False):
+            return None
+        value = str(getattr(settings, "HISTORICAL_ASSUMED_MARKET", "") or "").strip().upper()
+        return value if value in {"FUTURES", "SPOT"} else None
+
+    @staticmethod
+    def _provider_symbol(signal) -> str:
+        """Trading symbol for the market-data provider: base asset -> BASE+USDT; quote already present is kept."""
+        raw = str(getattr(signal, "asset", "") or "").upper()
+        raw = "".join(ch for ch in raw if ch.isalnum())
+        if not raw:
+            return ""
+        # A pair already carries its quote (ETHBTC, BNBETH, EURUSDT): keep it. A bare base (SOL, BTC) gets USDT.
+        # The base must be at least 3 letters, so WBTC / STETH / a lone BTC are treated as bare bases.
+        for quote in _KNOWN_QUOTES:
+            if raw.endswith(quote) and len(raw) - len(quote) >= 3:
+                return raw
+        return raw + "USDT"
+
+    def _fetch_market(self, signal):
+        """Market used only to choose the price series: the signal's own, else the policy assumption. Never stored."""
+        return signal.market or _SERIES_OVERRIDE.get() or self._assumed_market_policy()
 
     def replay_g6(
         self,
@@ -784,6 +933,60 @@ class HistoricalMarketReplayService:
         reprocess_of_run_id: int | None = None,
     ) -> dict:
         """Run G6 from an existing G5 materialization; caller owns commit/rollback."""
+        signal = self._signal_levels(session, signal_id)[0]
+        kwargs = dict(signal_id=signal_id, materialization_id=materialization_id, start=start, replay_end=replay_end, interval=interval, limit=limit, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
+        fell_back = False
+        used = None
+        if signal.market:
+            result = self._replay_g6_checked(session, provider=provider, **kwargs)
+        elif self._assumed_market_policy() == "FUTURES":
+            if provider is None:
+                from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+                provider = BinanceHistoricalOhlcvProvider()
+            # Decide the series ONCE per run: attempt the whole run on FUTURES; if any fetch cannot be served, undo that
+            # attempt and redo the whole run on SPOT, so a run never mixes two series.
+            token = _SERIES_OVERRIDE.set("FUTURES")
+            try:
+                with session.begin_nested():
+                    result = self._replay_g6_checked(session, provider=_FuturesDetectorProvider(provider), **kwargs)
+                used = "FUTURES"
+            except _FuturesUnavailable as exc:
+                fell_back = True
+                logging.getLogger(__name__).warning("FUTURES series unavailable for the whole run (%s); redoing it on SPOT", exc)
+            finally:
+                _SERIES_OVERRIDE.reset(token)
+            if fell_back:
+                token = _SERIES_OVERRIDE.set("SPOT")
+                try:
+                    result = self._replay_g6_checked(session, provider=provider, **kwargs)
+                finally:
+                    _SERIES_OVERRIDE.reset(token)
+                used = "SPOT"
+        else:
+            result = self._replay_g6_checked(session, provider=provider, **kwargs)
+        if isinstance(result, dict):
+            # Whenever the signal has no market of its own, report the series actually used (the provider falls back to
+            # SPOT when no assumption is configured), so the card never claims a market the replay did not use.
+            assumed = None if signal.market else (used or "SPOT")
+            result["market_assumed"] = bool(assumed)
+            result["assumed_market"] = assumed
+            result["market_fallback"] = fell_back
+        return result
+
+    def _replay_g6_checked(
+        self,
+        session: Session,
+        *,
+        signal_id: int,
+        materialization_id: int,
+        start: datetime,
+        replay_end: datetime,
+        interval: str = "1m",
+        limit: int = 1500,
+        provider=None,
+        retry_of_fingerprint: str | None = None,
+        reprocess_of_run_id: int | None = None,
+    ) -> dict:
         self._g5_materialization(session, signal_id=signal_id, materialization_id=materialization_id)
         signal, _, _, target_levels = self._signal_levels(session, signal_id)
         source_lifecycle = self._source_lifecycle(session, signal_id=signal_id)
@@ -806,7 +1009,12 @@ class HistoricalMarketReplayService:
         if interval == "1m" and hasattr(provider, "fetch_daily") and hasattr(provider, "fetch_minute_day"):
             return self._replay_g6_annual_adaptive(session, signal_id=signal_id, materialization_id=materialization_id, start=start_utc, replay_end=end_utc, limit=limit, provider=provider, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
         run, created = self._get_or_create_run(session, signal_id=signal_id, materialization_id=materialization_id, start=start_utc, replay_end=end_utc, interval=interval, limit=limit, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
-        if not created and run.status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "REPLAY_PARTIAL"}:
+        if not created and run.status == "REPLAY_PARTIAL" and str(run.failure_reason or "") == NO_EVIDENCE_REASON:
+            # An empty fetch is a transient state (no completed candle yet), not a result: retry instead of serving it forever.
+            logging.getLogger(__name__).warning("replay retry after empty fetch: interval=%s", interval)
+            run.status = "RUNNING"; run.failure_reason = None; run.failed_at = None
+            run.coverage_status = None; run.coverage_ratio = None; run.quality_status = "UNASSESSED"
+        elif not created and run.status in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "REPLAY_PARTIAL"}:
             events = session.execute(select(HistoricalSignalEvent).where(HistoricalSignalEvent.replay_run_id == run.id).order_by(HistoricalSignalEvent.event_timestamp, HistoricalSignalEvent.id)).scalars().all()
             return {"run": run, "events": events, "status": run.status, "replayed": True}
         if provider is None:
@@ -815,9 +1023,9 @@ class HistoricalMarketReplayService:
         coverage: HistoricalCoverage
         try:
             if hasattr(provider, "fetch_with_coverage"):
-                candles, endpoint, coverage = provider.fetch_with_coverage(asset=str(signal.asset or ""), market=signal.market, interval=interval, start=start_utc, end=end_utc, limit=limit)
+                candles, endpoint, coverage = provider.fetch_with_coverage(asset=self._provider_symbol(signal), market=self._fetch_market(signal), interval=interval, start=start_utc, end=end_utc, limit=limit)
             else:
-                candles, endpoint = provider.fetch(asset=str(signal.asset or ""), market=signal.market, interval=interval, start=start_utc, end=end_utc, limit=limit)
+                candles, endpoint = provider.fetch(asset=self._provider_symbol(signal), market=self._fetch_market(signal), interval=interval, start=start_utc, end=end_utc, limit=limit)
                 coverage = self._coverage_from_candles(start=start_utc, end=end_utc, interval=interval, candles=candles)
         except Exception as exc:
             from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
@@ -825,7 +1033,8 @@ class HistoricalMarketReplayService:
             run.status = "FAILED"; run.failure_reason = str(exc)[:500]; run.failed_at = datetime.now(timezone.utc); run.quality_status = "UNVERIFIED"; session.flush()
             return {"run": run, "events": [], "status": "FAILED", "failure_reason": str(exc)}
         if not candles:
-            run.coverage_status = CoverageStatus.UNAVAILABLE.value; run.coverage_ratio = 0.0; run.status = "REPLAY_PARTIAL"; run.failure_reason = "Historical candle provider returned no evidence"; run.failed_at = datetime.now(timezone.utc); run.quality_status = "UNVERIFIED"; session.flush()
+            logging.getLogger(__name__).warning("replay empty fetch: asset=%s market=%s interval=%s start=%s end=%s", self._provider_symbol(signal), self._fetch_market(signal), interval, start_utc.isoformat(), end_utc.isoformat())
+            run.coverage_status = CoverageStatus.UNAVAILABLE.value; run.coverage_ratio = 0.0; run.status = "REPLAY_PARTIAL"; run.failure_reason = NO_EVIDENCE_REASON; run.failed_at = datetime.now(timezone.utc); run.quality_status = "UNVERIFIED"; session.flush()
             return {"run": run, "events": [], "status": run.status, "failure_reason": run.failure_reason}
         fetched_at = datetime.now(timezone.utc)
         run.coverage_status = coverage.status.value; run.coverage_ratio = coverage.coverage_ratio; run.actual_start = coverage.actual_start; run.actual_end = coverage.actual_end
@@ -883,18 +1092,19 @@ class HistoricalMarketReplayService:
             run.status = "COMPLETED"
             run.termination_reason = "HORIZON_REACHED_UNTRIGGERED"
             run.exit_timestamp = end_utc
-        elif coverage.status in {CoverageStatus.PARTIAL_WINDOW, CoverageStatus.GAPPED}:
-            run.status = "REPLAY_PARTIAL"
-            run.termination_reason = "DATA_TRUNCATED_WHILE_ACTIVE"
-            run.exit_timestamp = coverage.actual_end
         else:
+            # Never say "still open" for a trade whose entry was never touched: name what is true.
             run.status = "REPLAY_PARTIAL"
-            run.termination_reason = "DATA_TRUNCATED_WHILE_ACTIVE"
-            run.exit_timestamp = coverage.actual_end
+            if lifecycle_state == "NOT_ACTIVATED":
+                run.termination_reason = "DATA_TRUNCATED_NOT_ACTIVATED"
+                run.exit_timestamp = None   # nothing was entered, so nothing exited; the data end is in result_json.coverage.actual_end
+            else:
+                run.termination_reason = "DATA_TRUNCATED_WHILE_ACTIVE"
+                run.exit_timestamp = coverage.actual_end
 
         run.result_json = {"event_ids": [event.id for event in events], "event_count": len(events), "events": [{"id": event.id, "type": event.event_type, "timestamp": event.event_timestamp.isoformat(), "price": str(event.price) if event.price is not None else None, "replay_status": event.replay_status, "confidence": str(event.event_confidence), "data": event.event_data} for event in events], "evidence_id": evidence.id if evidence else None, "ambiguity_status": run.ambiguity_status, "lifecycle_status": lifecycle_state, "resolution_quality": resolution_quality, "activation_risk": bool(lifecycle_state == "NOT_ACTIVATED" and coverage.status != CoverageStatus.FULL), "entry_ambiguity": bool(lifecycle_state == "NOT_ACTIVATED" and coverage.status != CoverageStatus.FULL), "termination_reason": run.termination_reason, "exit_timestamp": run.exit_timestamp.isoformat() if run.exit_timestamp else None, "coverage": {"status": coverage.status.value, "ratio": coverage.coverage_ratio, "requested_start": start_utc.isoformat(), "requested_end": end_utc.isoformat(), "actual_start": coverage.actual_start.isoformat() if coverage.actual_start else None, "actual_end": coverage.actual_end.isoformat() if coverage.actual_end else None, "expected_candles": coverage.expected_candles, "actual_candles": coverage.actual_candles, "gaps": [[gap_start.isoformat(), gap_end.isoformat()] for gap_start, gap_end in coverage.gaps]}, "source_lifecycle": source_lifecycle}
         run.completed_at = datetime.now(timezone.utc); session.flush()
-        return {"run": run, "events": events, "status": run.status, "replayed": not created, "coverage": coverage}
+        return {"run": run, "events": events, "status": run.status, "replayed": not created, "coverage": coverage, "measurement_candles": candles}
 
     def replay(self, session: Session, *, signal_id: int, observations: Iterable[MarketObservation], replay_end: datetime, replay_run_id: int | None = None, refresh_ranking: bool = False) -> list[HistoricalSignalEvent]:
         signal, entry, stop, target_levels = self._signal_levels(session, signal_id); end_time = self._utc(replay_end); normalized=[]
@@ -902,7 +1112,7 @@ class HistoricalMarketReplayService:
             timestamp=self._utc(observation.as_of); price=self._decimal(observation.price)
             if price is None or price <= 0: raise HistoricalSignalValidationError("Market observation price must be positive")
             if timestamp > end_time: raise HistoricalSignalValidationError("Market observation is after replay_end")
-            if observation.asset.upper() != str(signal.asset or "").upper(): continue
+            if observation.asset.upper() != self._provider_symbol(signal).upper(): continue
             if signal.market and observation.market and observation.market.upper() != signal.market.upper(): continue
             normalized.append(MarketObservation(observation.asset.upper(), observation.market, timestamp, price, observation.data_source))
         normalized.sort(key=lambda item: item.as_of); events=[]; activated=False; closed=False; hit_targets=set(); dedup_prefix=f"g6:{replay_run_id}" if replay_run_id is not None else f"replay:{signal.id}"; clock=SimulationClock(self._utc(signal.decision_timestamp))
@@ -920,8 +1130,14 @@ class HistoricalMarketReplayService:
             if target_levels and len(hit_targets)==len(target_levels): closed=True
         return events
 
+    def _first_open_after(self, candles, decision_time):
+        # The reference price exists only when the decision candle itself is in the data (first candle at or after the
+        # decision time, no more than two minutes later). A later day's candle never stands in for it.
+        eligible = [c for c in candles if decision_time <= self._utc(c.open_time) <= decision_time + timedelta(minutes=2)]
+        return min(eligible, key=lambda c: self._utc(c.open_time)).open if eligible else None
+
     @staticmethod
-    def _coarse_to_fine_candles(candles: list[MarketCandle], *, side: str | None, entry: Decimal | None, stop: Decimal | None, target_levels: list[Decimal]) -> list[MarketCandle]:
+    def _coarse_to_fine_candles(candles: list[MarketCandle], *, side: str | None, entry: Decimal | None, stop: Decimal | None, target_levels: list[Decimal], reference_price: Decimal | None = None) -> list[MarketCandle]:
         """1D -> 1H -> 1m traversal over already-fetched OHLCV with directional level semantics."""
         if not candles:
             return []
@@ -939,6 +1155,14 @@ class HistoricalMarketReplayService:
                 return low <= level if is_stop else high >= level
             return high >= level if is_stop else low <= level
 
+        first_open = sorted(candles, key=lambda item: item.open_time)[0].open
+        ref = reference_price  # None = reference unknown: containment only, no immediate/limit split
+        immediate = entry_is_immediate(direction, entry, ref)
+
+        def range_contains(high: Decimal, low: Decimal, level: Decimal) -> bool:
+            # Same rule as entry_fill_decision, so pruning and replay cannot disagree.
+            return True if immediate else entry_reached(direction, level, ref, high=high, low=low)
+
         selected: list[MarketCandle] = []
         activated = False
         for day in sorted(days):
@@ -946,7 +1170,7 @@ class HistoricalMarketReplayService:
             day_high = max(c.high for c in day_candles)
             day_low = min(c.low for c in day_candles)
             if not activated:
-                if entry is None or not range_touches(day_high, day_low, entry):
+                if entry is None or not range_contains(day_high, day_low, entry):
                     continue
             else:
                 relevant = False
@@ -965,7 +1189,7 @@ class HistoricalMarketReplayService:
                 high = max(c.high for c in hour_candles)
                 low = min(c.low for c in hour_candles)
                 if not activated:
-                    if entry is None or not range_touches(high, low, entry):
+                    if entry is None or not range_contains(high, low, entry):
                         continue
                     selected.extend(hour_candles)
                     activated = True
@@ -984,20 +1208,38 @@ class HistoricalMarketReplayService:
         for candle in candles:
             timestamp=self._utc(candle.open_time)
             if timestamp > end_time: raise HistoricalSignalValidationError("Market candle is after replay_end")
-            if candle.asset.upper() != str(signal.asset or "").upper(): continue
+            if candle.asset.upper() != self._provider_symbol(signal).upper(): continue
             if signal.market and candle.market and candle.market.upper() != signal.market.upper(): continue
             values=[self._decimal(value) for value in (candle.open,candle.high,candle.low,candle.close,candle.volume)]
             if any(value is None or value <= 0 for value in values): raise HistoricalSignalValidationError("OHLCV candle values must be positive")
             normalized.append(candle)
-        normalized.sort(key=lambda item:self._utc(item.open_time)); events=[]; activated=bool(initial_state.activated) if initial_state is not None else False; closed=False; hit_targets=set(initial_state.hit_target_indices) if initial_state is not None else set(); dedup_prefix=f"g6:{replay_run_id}" if replay_run_id is not None else f"replay:{signal.id}"; decision_time=self._utc(signal.decision_timestamp); clock=SimulationClock(decision_time)
-        eligible_source=[candle for candle in normalized if self._utc(candle.open_time)>=decision_time]; eligible_candles=sorted(eligible_source, key=lambda item:self._utc(item.open_time)) if initial_state is not None and initial_state.activated else self._coarse_to_fine_candles(eligible_source, side=signal.side, entry=entry, stop=stop, target_levels=target_levels); ambiguity_status="NONE"
+        normalized.sort(key=lambda item:self._utc(item.open_time))
+        # Only completed candles decide anything: a candle still forming (its close is after the fetch time) carries a
+        # partial high/low and must not produce a fill, a target, or a stop.
+        completion_ref = fetched_at or datetime.now(timezone.utc)
+        candle_step = interval_delta(interval)
+        # The step comes from the candles themselves (smallest gap between consecutive open times), not from the label.
+        _opens = sorted({self._utc(c.open_time) for c in normalized})
+        _gaps = [b - a for a, b in zip(_opens, _opens[1:]) if b > a]
+        if _gaps:
+            candle_step = min(_gaps)
+        normalized = [c for c in normalized if self._utc(c.open_time) + candle_step <= completion_ref]
+        events=[]; activated=bool(initial_state.activated) if initial_state is not None else False; closed=False; hit_targets=set(initial_state.hit_target_indices) if initial_state is not None else set(); dedup_prefix=f"g6:{replay_run_id}" if replay_run_id is not None else f"replay:{signal.id}"; decision_time=self._utc(signal.decision_timestamp); clock=SimulationClock(decision_time)
+        eligible_source=[candle for candle in normalized if self._utc(candle.open_time)>=decision_time]
+        _first = min(eligible_source, key=lambda item:self._utc(item.open_time)) if eligible_source else None
+        _in_window = _first is not None and self._utc(_first.open_time) <= decision_time + max(candle_step * 2, timedelta(minutes=2))
+        reference_price = initial_state.reference_price if initial_state is not None and initial_state.reference_price is not None else (_first.open if _in_window else None)
+        decision_candle_time = (self._utc(_first.open_time) if _in_window else None) if not (initial_state is not None and initial_state.reference_price is not None) else None
+        eligible_candles=sorted(eligible_source, key=lambda item:self._utc(item.open_time)) if initial_state is not None and initial_state.activated else self._coarse_to_fine_candles(eligible_source, side=signal.side, entry=entry, stop=stop, target_levels=target_levels, reference_price=reference_price); ambiguity_status="NONE"
         market_evidence=self._record_market_evidence(session, signal_id=signal.id, asset=signal.asset, market=signal.market, interval=interval, candles=normalized, replay_end=end_time, provider_endpoint=provider_endpoint, replay_run_id=replay_run_id, fetched_at=fetched_at, data_as_of_status=data_as_of_status, ambiguity_status=ambiguity_status, quality_status="UNASSESSED")
         for candle in eligible_candles:
             clock.advance_to(self._utc(candle.open_time)); candle_time=clock.current_time
             if closed: continue
-            activation_hit=entry is not None and (candle.high>=entry if str(signal.side or "").upper()=="LONG" else candle.low<=entry)
-            if not activated and activation_hit:
-                events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=entry, replay_status="VERIFIED", event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
+            if not activated and stop is not None and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)):
+                closed=True; continue  # opens beyond the stop before any fill: no entry, the stop wins (same rule as the zones model)
+            fill=None if activated else entry_fill_decision(signal.side, entry, reference_price, candle, is_decision_candle=(decision_candle_time is not None and self._utc(candle.open_time)==decision_candle_time))
+            if not activated and fill is not None:
+                events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=fill[1], replay_status="VERIFIED", event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","fill_kind":fill[0],"fill_price":str(fill[1]),"candle_step_seconds":int(candle_step.total_seconds()),"coarse_series":candle_step>timedelta(hours=1),"reference_price":str(reference_price),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
             if not activated: continue
             stop_hit=stop is not None and self._candle_stop_hit(signal.side,candle,stop); target_hits=[index for index,level in enumerate(target_levels,start=1) if index not in hit_targets and self._candle_target_hit(signal.side,candle,level)]
             if stop_hit and target_hits and replay_run_id is None:
@@ -1007,7 +1249,7 @@ class HistoricalMarketReplayService:
                 if self.intra_candle_resolver is None:
                     ambiguity_status="AMBIGUOUS"
                     events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type="AMBIGUOUS",event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=None,replay_status="AMBIGUOUS",event_confidence="0.0000",event_data={"replay_end":end_time.isoformat(),"candle_rule":"NO_FINE_GRAIN_PROVIDER","possible_events":["SL",*[f"TP{index}" for index in target_hits]],"high":str(candle.high),"low":str(candle.low),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:AMBIGUOUS:{candle_time.isoformat()}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True; continue
-                resolution=self.intra_candle_resolver.resolve(symbol=str(signal.asset or ""),market=signal.market,side=str(signal.side or ""),candle_open=candle_time,candle_close=candle_time+interval_delta(interval),stop=stop,target_levels=list(enumerate(target_levels,start=1)),candle_high=candle.high,candle_low=candle.low); event_type=resolution.event; event_price=stop if event_type=="SL" else target_levels[int(event_type[2:])-1]; replay_status="VERIFIED" if resolution.resolution=="VERIFIED_EVENT" else "INFERRED"; ambiguity_status="NONE" if resolution.resolution=="VERIFIED_EVENT" else "INFERRED"
+                resolution=self.intra_candle_resolver.resolve(symbol=self._provider_symbol(signal),market=self._fetch_market(signal),side=str(signal.side or ""),candle_open=candle_time,candle_close=candle_time+interval_delta(interval),stop=stop,target_levels=list(enumerate(target_levels,start=1)),candle_high=candle.high,candle_low=candle.low); event_type=resolution.event; event_price=stop if event_type=="SL" else target_levels[int(event_type[2:])-1]; replay_status="VERIFIED" if resolution.resolution=="VERIFIED_EVENT" else "INFERRED"; ambiguity_status="NONE" if resolution.resolution=="VERIFIED_EVENT" else "INFERRED"
                 # ✅ RESTORED (D2): both keys preserved for backward compatibility with existing consumers.
                 events.append(self.signal_service.record_event(session,signal_id=signal.id,event_type=event_type,event_timestamp=candle_time,market_as_of=candle_time,data_source=candle.data_source,price=event_price,replay_status=replay_status,event_confidence=str(resolution.confidence),event_data={"replay_end":end_time.isoformat(),"candle_rule":resolution.resolution,"resolution":resolution.resolution,"reason":resolution.reason,"resolution_details":resolution.details,"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id},dedup_key=f"{dedup_prefix}:{event_type}:{candle_time.isoformat()}",replay_run_id=replay_run_id,refresh_ranking=refresh_ranking)); closed=True; continue
             if stop_hit:
@@ -1025,7 +1267,21 @@ class HistoricalMarketReplayService:
         if provider is None:
             from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
             provider=BinanceHistoricalOhlcvProvider()
-        candles, endpoint=provider.fetch(asset=str(signal.asset or ""),market=signal.market,interval=interval,start=self._utc(start),end=self._utc(replay_end),limit=limit)
+        fetch_args = dict(asset=self._provider_symbol(signal), interval=interval, start=self._utc(start), end=self._utc(replay_end), limit=limit)
+        candles, endpoint = [], None
+        try:
+            candles, endpoint = provider.fetch(market=self._fetch_market(signal), **fetch_args)
+            primary_failed = False
+        except Exception as exc:
+            from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+            if not isinstance(exc, HistoricalMarketProviderError): raise
+            primary_failed = True
+            primary_exc = exc
+        if (primary_failed or not candles) and not signal.market and self._fetch_market(signal) == "FUTURES":
+            # Single-fetch entry point: the series is decided once, by this one fetch (no mixing possible).
+            candles, endpoint = provider.fetch(market="SPOT", **fetch_args)
+        elif primary_failed:
+            raise primary_exc
         if not candles: raise HistoricalSignalValidationError("Historical candle provider returned no evidence")
         return self.replay_candles(session,signal_id=signal_id,candles=candles,replay_end=replay_end,interval=interval,provider_endpoint=endpoint,replay_run_id=replay_run_id,fetched_at=fetched_at,data_as_of_status=data_as_of_status,refresh_ranking=refresh_ranking)
 

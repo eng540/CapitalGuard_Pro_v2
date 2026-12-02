@@ -26,6 +26,8 @@ from .watched_channel import WatchedChannel
 # ✅ R1-S1 HOTFIX 10: Import the new event model
 from .user_trade_event import UserTradeEvent
 from .dedup import DedupLedger
+from .ai_retry_job import AiRetryJob
+from .chart_levels_record import ChartLevelsRecord
 from .publication_delivery import PublicationDelivery, PublicationDeliveryOperation, PublicationDeliveryStatus
 from .identity import ScopedIdentityCounter
 from .channel_catalog import ChannelCatalog
@@ -76,6 +78,8 @@ __all__ = [
     # ✅ R1-S1 HOTFIX 10: Export the new event model
     "UserTradeEvent",
     "DedupLedger",
+    "AiRetryJob",
+    "ChartLevelsRecord",
     "PublicationDelivery",
     "PublicationDeliveryOperation",
     "PublicationDeliveryStatus",

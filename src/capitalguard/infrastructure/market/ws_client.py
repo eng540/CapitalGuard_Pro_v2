@@ -1,25 +1,29 @@
-#--- START OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/market/ws_client.py ---
 # File: src/capitalguard/infrastructure/market/ws_client.py
-# Version: v3.1.0-STABLE (Live Dynamic Subscriptions + websockets v12 fix)
+# Version: v4.1.0-UM-AGGTRADE (feed provenance fix, revision 2)
 #
-# ✅ THE FIX (BUG-W1):
-#   ws.open لا يوجد في websockets v12+ → AttributeError في runtime
-#   الإصلاح: استبدال ws.open بـ self._connected boolean flag يُضبط
-#   داخل _listen_loop عند الاتصال وعند الانقطاع.
-#   هذا الأسلوب متوافق مع كل إصدارات websockets.
-#
-# الميزات المحتفظ بها من v3.0.0:
-#   - Persistent WebSocket لا ينقطع عند إضافة عملات جديدة
-#   - Dynamic SUBSCRIBE/UNSUBSCRIBE بدون إعادة اتصال
-#   - إعادة الاشتراك التلقائي بعد انقطاع الاتصال
-#
-# Reviewed-by: Guardian Protocol v1 — 2026-03-15
+# Feed provenance fix (bounded union candidate, revised after independent review):
+#   - Venue: Binance USDⓈ-M Futures WebSocket (fstream.binance.com/market/stream).
+#   - Stream: aggTrade point ticks (low == high == close == trade price); the
+#     aggregate trade id `a` is monotonic per symbol and is the integrity chain.
+#   - Integrity: per-symbol dedupe by `a`, gap detection (a > last+1), bounded
+#     REST backfill from fapi aggTrades (fromId inclusive, probe-verified),
+#     replay flagging, degraded state that never silently resumes: continuity
+#     to the live head is VERIFIED at flush time (not inferred from pagination).
+#   - Recovery is bounded: one retry timer per symbol, capped consecutive
+#     failures (then the symbol stays degraded until reconnect), capped resync
+#     buffers (an overflow is continuity-safe: the next tick re-detects the gap
+#     via the id chain and re-backfills from the unchanged watermark).
+#   - `st` is an optional extension: observed live, no documented UM contract,
+#     never required, never branched on.
 
 import asyncio
 import json
 import logging
-from typing import List, Callable, Any, Set
+import time
+from typing import Any, Callable, Dict, List, Optional, Set
+
 import websockets
+
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -27,88 +31,163 @@ log = logging.getLogger(__name__)
 
 class BinanceWSClient:
     """
-    عميل WebSocket ثابت لـ Binance Futures.
-    يستخدم اشتراكات حية (SUBSCRIBE/UNSUBSCRIBE) بدون قطع الاتصال.
+    Persistent WebSocket client for Binance USDⓈ-M Futures aggTrade streams.
+    Live SUBSCRIBE/UNSUBSCRIBE without dropping the connection.
+    Emits dict payloads through the handler:
+      tick:    {"symbol", "price", "venue_ts", "agg_id", "replay"}
+      control: {"control": "resync_start"|"resync_done"|"unsubscribed",
+                "symbol", "gap_started_mono"?}
     """
 
-    # المسار الأساسي بدون عملات — نضيفها عبر SUBSCRIBE
-    BASE = "wss://stream.binance.com:9443/stream"
+    BASE = "wss://fstream.binance.com/market/stream"
+    AGGTRADES_REST = "https://fapi.binance.com/fapi/v1/aggTrades"
+    _BACKFILL_PAGE_LIMIT = 1000          # request size; the loop follows actual rows returned
+    _BACKFILL_MAX_PAGES = 50             # absurd-gap guard: stay degraded beyond this
+    # Large gaps: the first pages replay trade-by-trade (exact); later pages are
+    # collapsed into one low/high/close WINDOW each, so a long outage cannot
+    # outlast the replay throughput. A window keeps the extremes (no touch is
+    # lost) and loses only the order of trades inside it.
+    _BACKFILL_COLLAPSE_AFTER_PAGES = 5
+    _BACKFILL_MAX_PAGES_COLLAPSED = 2000
+    # REST budget arithmetic (assumption to re-verify against Binance docs before
+    # deploy): fapi aggTrades costs ~20 weight/call against a ~2400 weight/min
+    # IP limit shared with the rest of the bot. One collapsed page per second is
+    # 60 calls/min = ~1200 weight/min, i.e. half the budget; the worst case of
+    # 2000 pages then takes ~33 min instead of bursting the limit (~17 min,
+    # ban risk exactly while degraded).
+    _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # seconds between collapsed pages
+    _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
+    _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
+    _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
+    _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer, stay degraded; chain re-detects
+    _WS_MAX_QUEUE = 10_000               # transport-level backpressure bound (synthetic sizing)
+    _REQUEST_TIMEOUT = 8.0
 
-    def __init__(self):
+    def __init__(self, rest_get: Optional[Callable] = None):
         self.ws = None
         self.current_symbols: Set[str] = set()
         self.handler: Callable = None
-        self._listen_task = None
+        self._listen_task: Optional[asyncio.Task] = None
         self._running = False
-        # ✅ BUG-W1 FIX: flag بديل عن ws.open المحذوف في websockets v12
         self._connected: bool = False
 
-    async def start(self, handler: Callable[[str, float, float, float], Any]) -> None:
-        """يبدأ شريان الاتصال الدائم في الخلفية."""
+        # Per-symbol stream integrity state.
+        self._last_agg_id: Dict[str, int] = {}
+        # Highest agg id EVER seen per symbol (emitted, buffered, or dropped):
+        # resync_done may only be emitted once the watermark covers it.
+        self._observed_head: Dict[str, int] = {}
+        self._degraded: Set[str] = set()
+        self._resync_buffers: Dict[str, List[dict]] = {}
+        self._backfill_tasks: Set[asyncio.Task] = set()
+        self._backfill_running: Set[str] = set()
+        self._backfill_not_before: Dict[str, float] = {}
+        self._backfill_failures: Dict[str, int] = {}
+        self._retry_timers: Dict[str, Any] = {}
+        self._gap_start_mono: Dict[str, float] = {}
+        self._rejects: Dict[str, int] = {}
+
+        # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
+        self._rest_get = rest_get or self._http_get_agg_trades
+
+    # ─────────────────────────────────────────────────────────────
+    # Lifecycle
+    # ─────────────────────────────────────────────────────────────
+
+    async def start(self, handler: Callable[[dict], Any]) -> None:
+        """Start the persistent background listener."""
         self.handler = handler
         self._running = True
         self._listen_task = asyncio.create_task(self._listen_loop())
         log.info("BinanceWSClient: background listener started.")
 
     async def stop(self) -> None:
-        """إيقاف الاتصال بأمان."""
+        """Stop the connection and cancel every task and timer this client owns."""
         self._running = False
         self._connected = False
-        if self._listen_task:
-            self._listen_task.cancel()
+        for handle in self._retry_timers.values():
             try:
-                await self._listen_task
+                handle.cancel()
+            except Exception as _exc:
+                _log_swallowed(log, "ws_client:stop_timer", _exc, level=logging.DEBUG)
+        self._retry_timers.clear()
+        tasks = [self._listen_task] if self._listen_task else []
+        tasks.extend(self._backfill_tasks)
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
             except asyncio.CancelledError as _exc:
-                _log_swallowed(log, "ws_client:60", _exc, level=logging.DEBUG)
+                _log_swallowed(log, "ws_client:stop", _exc, level=logging.DEBUG)
+            except Exception as _exc:
+                _log_swallowed(log, "ws_client:stop", _exc, level=logging.DEBUG)
+        self._listen_task = None
+        self._backfill_tasks.clear()
+        self._resync_buffers.clear()
         if self.ws:
             try:
                 await self.ws.close()
             except Exception as _exc:
-                _log_swallowed(log, "ws_client:65", _exc, level=logging.WARNING)
+                _log_swallowed(log, "ws_client:stop_close", _exc, level=logging.WARNING)
             self.ws = None
         log.info("BinanceWSClient: stopped.")
 
+    def is_degraded(self, symbol: str) -> bool:
+        return symbol.upper() in self._degraded
+
+    def request_resync(self, symbol: str, from_agg_id: int) -> None:
+        """External gap report (e.g. a locally dropped tick): lower the
+        watermark to just before the dropped id and resync from there.
+        Never raises the watermark. No-op when the symbol is unknown."""
+        key = symbol.upper()
+        current = self._last_agg_id.get(key)
+        if current is None:
+            return
+        if from_agg_id - 1 < current:
+            self._last_agg_id[key] = from_agg_id - 1
+        self._gap_start_mono.setdefault(key, time.monotonic())
+        self._start_resync(key)
+
+    # ─────────────────────────────────────────────────────────────
+    # Subscriptions
+    # ─────────────────────────────────────────────────────────────
+
     async def update_subscriptions(self, new_symbols_list: List[str]) -> None:
-        """
-        يُقارن العملات الجديدة بالحالية ويرسل SUBSCRIBE/UNSUBSCRIBE حياً
-        دون إغلاق الاتصال المفتوح.
-        """
-        # ✅ BUG-W1 FIX: نستخدم self._connected بدلاً من self.ws.open
+        """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting."""
+        new_symbols = {s.lower() for s in new_symbols_list}
+
+        removed = self.current_symbols - new_symbols
+        for sym in removed:
+            self._clear_symbol_state(sym)
+            await self._emit({"control": "unsubscribed", "symbol": sym.upper()})
+
         if not self.ws or not self._connected:
-            # الاتصال لم يبدأ بعد — نحفظ العملات لتُطبَّق عند الاتصال
-            self.current_symbols = {s.lower() for s in new_symbols_list}
+            # Not connected yet: symbols are applied on connect.
+            self.current_symbols = new_symbols
             log.debug(
-                f"BinanceWSClient: not connected yet — "
-                f"queued {len(self.current_symbols)} symbols."
+                "BinanceWSClient: not connected yet — queued %d symbols.",
+                len(self.current_symbols),
             )
             return
-
-        new_symbols = {s.lower() for s in new_symbols_list}
 
         to_add = new_symbols - self.current_symbols
         to_remove = self.current_symbols - new_symbols
 
-        # إرسال SUBSCRIBE للعملات الجديدة
         if to_add:
-            params = [f"{s}@kline_1s" for s in to_add]
-            log.info(f"📡 SUBSCRIBE: {to_add}")
             try:
                 await self.ws.send(json.dumps({
                     "method": "SUBSCRIBE",
-                    "params": params,
+                    "params": [f"{s}@aggTrade" for s in sorted(to_add)],
                     "id": 1,
                 }))
             except Exception as e:
                 log.warning("SUBSCRIBE send failed (%s)", type(e).__name__)
 
-        # إرسال UNSUBSCRIBE للعملات المنتهية
         if to_remove:
-            params = [f"{s}@kline_1s" for s in to_remove]
-            log.info(f"📡 UNSUBSCRIBE: {to_remove}")
             try:
                 await self.ws.send(json.dumps({
                     "method": "UNSUBSCRIBE",
-                    "params": params,
+                    "params": [f"{s}@aggTrade" for s in sorted(to_remove)],
                     "id": 2,
                 }))
             except Exception as e:
@@ -116,63 +195,74 @@ class BinanceWSClient:
 
         self.current_symbols = new_symbols
 
+    def _clear_symbol_state(self, symbol_lower: str) -> None:
+        key = symbol_lower.upper()
+        self._last_agg_id.pop(key, None)
+        self._observed_head.pop(key, None)
+        self._degraded.discard(key)
+        self._resync_buffers.pop(key, None)
+        self._backfill_not_before.pop(key, None)
+        self._backfill_failures.pop(key, None)
+        self._gap_start_mono.pop(key, None)
+        self._rejects.pop(key, None)
+        handle = self._retry_timers.pop(key, None)
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception as _exc:
+                _log_swallowed(log, "ws_client:clear_timer", _exc, level=logging.DEBUG)
+
+    # ─────────────────────────────────────────────────────────────
+    # Main loop
+    # ─────────────────────────────────────────────────────────────
+
     async def _listen_loop(self) -> None:
-        """
-        حلقة الاستماع الدائمة مع إعادة الاتصال التلقائي.
-        تُعيد الاشتراك بالعملات المعروفة بعد كل انقطاع.
-        """
+        """Persistent listen loop with automatic reconnect and gap backfill."""
         while self._running:
             try:
-                log.info("BinanceWSClient: connecting to Binance persistent WS...")
-
+                log.info("BinanceWSClient: connecting to Binance UM Futures WS...")
                 async with websockets.connect(
                     self.BASE,
                     ping_interval=20,
                     ping_timeout=20,
+                    max_queue=self._WS_MAX_QUEUE,
                 ) as ws:
                     self.ws = ws
-                    # ✅ BUG-W1 FIX: نضبط _connected عند نجاح الاتصال
                     self._connected = True
-                    log.info("✅ BinanceWSClient: connected successfully.")
+                    log.info("BinanceWSClient: connected (UM Futures aggTrade).")
 
-                    # إعادة الاشتراك بالعملات المعروفة بعد إعادة الاتصال
                     if self.current_symbols:
-                        log.info(
-                            f"BinanceWSClient: re-subscribing to "
-                            f"{len(self.current_symbols)} known symbols after reconnect."
-                        )
                         await self.update_subscriptions(list(self.current_symbols))
 
-                    # حلقة استقبال الرسائل
+                    # Reconnect: any symbol with a known watermark has a gap
+                    # window starting at the disconnect. Failure budget resets:
+                    # a reconnect is a fresh chance to recover.
+                    for sym in list(self.current_symbols):
+                        key = sym.upper()
+                        if key in self._last_agg_id:
+                            self._backfill_failures.pop(key, None)
+                            self._gap_start_mono.setdefault(key, time.monotonic())
+                            self._start_resync(key)
+
                     while self._running:
                         try:
                             message = await ws.recv()
                         except websockets.exceptions.ConnectionClosed:
-                            raise  # يُعالج في الـ outer except
-
-                        data = json.loads(message)
-
-                        # تجاهل رسائل تأكيد SUBSCRIBE/UNSUBSCRIBE
-                        if "result" in data and "id" in data:
-                            continue
-
-                        payload = data.get("data", {})
-                        k = payload.get("k", {})
-
-                        symbol = k.get("s")
-                        if not symbol:
-                            continue
+                            raise  # handled by the outer except
 
                         try:
-                            low   = float(k.get("l", 0))
-                            high  = float(k.get("h", 0))
-                            close = float(k.get("c", 0))
-                        except (TypeError, ValueError) as _exc:
-                            _log_swallowed(log, "ws_client:169", _exc, level=logging.DEBUG)
+                            data = json.loads(message)
+                        except (json.JSONDecodeError, TypeError) as _exc:
+                            _log_swallowed(log, "ws_client:parse", _exc, level=logging.DEBUG)
                             continue
 
-                        if self.handler and low and high and close:
-                            await self.handler(symbol, low, high, close)
+                        if "result" in data and "id" in data:
+                            continue  # SUBSCRIBE/UNSUBSCRIBE confirmation
+
+                        tick = self._parse_agg_trade(data.get("data", {}))
+                        if tick is None:
+                            continue
+                        await self._route_tick(tick)
 
             except websockets.exceptions.ConnectionClosed as e:
                 log.warning("BinanceWSClient: connection dropped (%s). Reconnecting in 5s...", type(e).__name__)
@@ -182,10 +272,419 @@ class BinanceWSClient:
             except Exception as e:
                 log.error("BinanceWSClient: unexpected error (%s). Restarting in 5s...", type(e).__name__)
             finally:
-                # ✅ BUG-W1 FIX: نمسح _connected عند أي انقطاع
                 self._connected = False
                 self.ws = None
+                # The gap starts at disconnect time for every subscribed symbol
+                # with a watermark; triggers created after this moment are
+                # outside the replay horizon.
+                now = time.monotonic()
+                for sym in self.current_symbols:
+                    key = sym.upper()
+                    if key in self._last_agg_id:
+                        self._gap_start_mono.setdefault(key, now)
 
             if self._running:
                 await asyncio.sleep(5)
-#--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/market/ws_client.py ---
+
+    # ─────────────────────────────────────────────────────────────
+    # Parsing (aggTrade)
+    # ─────────────────────────────────────────────────────────────
+
+    def _parse_agg_trade(self, payload: dict) -> Optional[dict]:
+        """
+        Validate an aggTrade payload. Required: e == "aggTrade", s, p, T, a.
+        `st` and other extension fields are tolerated but never required.
+        Rejects are counted per symbol and logged once per symbol.
+        Returns a normalized tick dict or None.
+        """
+        if not isinstance(payload, dict):
+            return None
+        symbol = str(payload.get("s") or "").upper()
+        reason = None
+        if payload.get("e") != "aggTrade":
+            reason = "event_type"
+        elif not symbol:
+            reason = "symbol"
+        elif payload.get("a") is None or payload.get("T") is None:
+            reason = "id_or_time"
+        else:
+            try:
+                price = float(payload.get("p"))
+                if price <= 0:
+                    reason = "price"
+                else:
+                    return {
+                        "symbol": symbol,
+                        "price": price,
+                        "venue_ts": int(payload["T"]),
+                        "agg_id": int(payload["a"]),
+                    }
+            except (TypeError, ValueError):
+                reason = "price"
+        count = self._rejects.get(symbol or "?", 0) + 1
+        self._rejects[symbol or "?"] = count
+        if count == 1:
+            log.warning(
+                "BinanceWSClient: rejecting malformed aggTrade payloads for %s (reason=%s). Further rejects counted silently.",
+                symbol or "?", reason,
+            )
+        return None
+
+    # ─────────────────────────────────────────────────────────────
+    # Integrity routing: dedupe, gap detection, resync
+    # ─────────────────────────────────────────────────────────────
+
+    def _buffer_tick(self, symbol: str, tick: dict) -> None:
+        buffer = self._resync_buffers.setdefault(symbol, [])
+        if len(buffer) >= self._MAX_RESYNC_BUFFER:
+            # Overflow: drop the buffer and stay degraded. This never loses
+            # data silently: the watermark is untouched, so the next live
+            # tick re-detects the gap through the id chain and re-backfills.
+            self._resync_buffers[symbol] = []
+            log.critical(
+                "BinanceWSClient: resync buffer overflow for %s; buffer dropped, symbol stays degraded.",
+                symbol,
+            )
+            return
+        buffer.append(tick)
+
+    async def _route_tick(self, tick: dict) -> None:
+        symbol = tick["symbol"]
+        head = self._observed_head.get(symbol, 0)
+        if tick["agg_id"] > head:
+            self._observed_head[symbol] = tick["agg_id"]
+        if symbol in self._resync_buffers:
+            self._buffer_tick(symbol, tick)
+            return
+        last = self._last_agg_id.get(symbol)
+        agg_id = tick["agg_id"]
+        if last is not None:
+            if agg_id <= last:
+                return  # duplicate or out-of-order: dropped, never evaluated twice
+            if agg_id > last + 1:
+                # Live-stream gap while connected: buffer this tick and resync
+                # from last+1. The gap starts now.
+                self._gap_start_mono.setdefault(symbol, time.monotonic())
+                self._start_resync(symbol)
+                self._buffer_tick(symbol, tick)
+                return
+        self._last_agg_id[symbol] = agg_id
+        await self._emit({
+            "symbol": symbol,
+            "price": tick["price"],
+            "venue_ts": tick["venue_ts"],
+            "agg_id": agg_id,
+            "replay": False,
+        })
+
+    def _start_resync(self, symbol: str) -> None:
+        """Enter resync state for a symbol and launch one bounded backfill task."""
+        self._resync_buffers.setdefault(symbol, [])
+        if symbol in self._backfill_running:
+            return  # a backfill task is already in flight for this symbol
+        if self._backfill_failures.get(symbol, 0) >= self._BACKFILL_MAX_FAILURES:
+            # Bounded recovery: retries exhausted; the symbol stays degraded
+            # (and /ready stays red) until a reconnect re-attempts.
+            return
+        now = time.monotonic()
+        delay = self._backfill_not_before.get(symbol, 0.0) - now
+        if delay > 0:
+            # Backoff after a failed attempt; at most ONE pending retry timer
+            # per symbol; ticks keep buffering until it fires.
+            if symbol not in self._retry_timers:
+                self._retry_timers[symbol] = asyncio.get_running_loop().call_later(
+                    delay, self._retry_backfill, symbol,
+                )
+            return
+        if symbol not in self._degraded:
+            self._degraded.add(symbol)
+            log.warning("BinanceWSClient: %s degraded — gap detected, starting backfill.", symbol)
+        self._launch_backfill(symbol)
+
+    def _retry_backfill(self, symbol: str) -> None:
+        """Timer callback: the backoff window elapsed; start the retry."""
+        self._retry_timers.pop(symbol, None)
+        self._backfill_not_before.pop(symbol, None)
+        # stop() cancels every pending timer, so a fired timer is always live.
+        if symbol in self._resync_buffers:
+            self._start_resync(symbol)
+
+    def _retry_exhausted(self, symbol: str) -> None:
+        """Cooldown elapsed after the retry budget ran out: grant a fresh budget."""
+        self._retry_timers.pop(symbol, None)
+        if symbol not in self._degraded or symbol not in self._last_agg_id:
+            return  # recovered or unsubscribed meanwhile
+        self._backfill_failures.pop(symbol, None)
+        self._backfill_not_before.pop(symbol, None)
+        self._start_resync(symbol)
+
+    def _launch_backfill(self, symbol: str) -> None:
+        task = asyncio.ensure_future(self._backfill_symbol(symbol))
+        self._backfill_running.add(symbol)
+        self._backfill_tasks.add(task)
+        task.add_done_callback(self._backfill_tasks.discard)
+
+    async def _backfill_symbol(self, symbol: str) -> None:
+        """
+        Fill the gap [watermark+1 .. head] via fapi aggTrades (fromId inclusive),
+        then flush buffered live ticks with STRICT continuity verification, then
+        report resync_done. On any failure the symbol stays degraded; retry is
+        bounded by the backoff timer and the consecutive-failure cap.
+        """
+        retry_armed = False
+        try:
+            # First, in order: the consumer snapshots its per-id horizon from
+            # this point (FIFO) before any replay tick for this symbol.
+            await self._emit({
+                "control": "resync_start",
+                "symbol": symbol,
+                "gap_started_mono": self._gap_start_mono.get(symbol) or time.monotonic(),
+            })
+
+            pages = 0
+            while True:
+                last = self._last_agg_id.get(symbol)
+                if last is None:
+                    return  # state cleared (unsubscribed) — abort quietly
+                if pages > self._BACKFILL_COLLAPSE_AFTER_PAGES and self._BACKFILL_COLLAPSED_PAGE_PACE > 0:
+                    await asyncio.sleep(self._BACKFILL_COLLAPSED_PAGE_PACE)
+                    last = self._last_agg_id.get(symbol)
+                    if last is None:
+                        return  # state cleared while pacing
+                rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
+                pages += 1
+                collapse = pages > self._BACKFILL_COLLAPSE_AFTER_PAGES
+                window = None
+                for row in rows:
+                    last = self._last_agg_id.get(symbol)
+                    if last is None:
+                        break  # state cleared mid-backfill (unsubscribed)
+                    agg_id = int(row["a"])
+                    if agg_id <= last:
+                        continue
+                    self._last_agg_id[symbol] = agg_id
+                    price = float(row["p"])
+                    ts = int(row["T"])
+                    if collapse:
+                        if window is None:
+                            window = {"low": price, "high": price, "t0": ts, "n": 0}
+                        window["low"] = min(window["low"], price)
+                        window["high"] = max(window["high"], price)
+                        window.update(close=price, t1=ts, last_id=agg_id)
+                        window["n"] += 1
+                        continue
+                    await self._emit({
+                        "symbol": symbol,
+                        "price": price,
+                        "venue_ts": ts,
+                        "agg_id": agg_id,
+                        "replay": True,
+                    })
+                if window is not None:
+                    # One window per page: extremes of every trade in it, the
+                    # first trade time as venue_ts (conservative creation
+                    # horizon) and the last as venue_ts_end.
+                    await self._emit({
+                        "symbol": symbol,
+                        "price": window["close"],
+                        "low": window["low"],
+                        "high": window["high"],
+                        "close": window["close"],
+                        "venue_ts": window["t0"],
+                        "venue_ts_end": window["t1"],
+                        "agg_id": window["last_id"],
+                        "replay": True,
+                        "window": window["n"],
+                    })
+                if len(rows) < self._BACKFILL_PAGE_LIMIT:
+                    break  # server returned everything it has up to the head
+                if pages >= (self._BACKFILL_MAX_PAGES_COLLAPSED if collapse else self._BACKFILL_MAX_PAGES):
+                    raise RuntimeError("backfill page guard exceeded")
+
+            # Flush live ticks buffered during the backfill. The drain loop
+            # follows list growth (ticks appended concurrently are consumed in
+            # the same pass), and every emitted id must extend the chain by
+            # exactly one: continuity is verified, never inferred from paging.
+            buffer = self._resync_buffers.get(symbol)
+            if buffer is not None:
+                i = 0
+                while i < len(buffer):
+                    tick = buffer[i]
+                    i += 1
+                    last = self._last_agg_id.get(symbol)
+                    if last is None:
+                        break  # state cleared mid-flush (unsubscribed)
+                    agg_id = tick["agg_id"]
+                    if agg_id <= last:
+                        continue
+                    if agg_id != last + 1:
+                        raise RuntimeError("continuity")
+                    self._last_agg_id[symbol] = agg_id
+                    await self._emit({
+                        "symbol": symbol,
+                        "price": tick["price"],
+                        "venue_ts": tick["venue_ts"],
+                        "agg_id": agg_id,
+                        "replay": True,  # streamed while degraded: snapshot-bounded
+                    })
+                # No await between the drain ending and this deletion.
+                del buffer[:i]
+                if buffer:
+                    # Cannot happen (the loop follows growth), but never leave
+                    # an unverified remainder: treat as a continuity failure.
+                    raise RuntimeError("continuity")
+
+            # Strict success gate: the watermark must cover every agg id ever
+            # observed — including ticks dropped by a failed earlier cycle.
+            # A short page or an absent buffer is never proof on its own.
+            if self._last_agg_id.get(symbol, -1) < self._observed_head.get(symbol, 0):
+                raise RuntimeError("continuity")
+
+            # Success: clear the retry budget and the gap marker, then report.
+            self._backfill_failures.pop(symbol, None)
+            self._backfill_not_before.pop(symbol, None)
+            self._gap_start_mono.pop(symbol, None)
+            handle = self._retry_timers.pop(symbol, None)
+            if handle is not None:
+                handle.cancel()
+            self._degraded.discard(symbol)
+            await self._emit({"control": "resync_done", "symbol": symbol})
+
+            # Stragglers that arrived during the resync_done emit: emit them in
+            # order (still chain-checked). The buffer key is gone afterwards.
+            stragglers = self._resync_buffers.pop(symbol, [])
+            for tick in stragglers:
+                last = self._last_agg_id.get(symbol)
+                if last is None:
+                    break
+                agg_id = tick["agg_id"]
+                if agg_id <= last:
+                    continue
+                if agg_id != last + 1:
+                    self._resync_buffers.setdefault(symbol, []).append(tick)
+                    self._gap_start_mono.setdefault(symbol, time.monotonic())
+                    self._start_resync(symbol)
+                    return
+                self._last_agg_id[symbol] = agg_id
+                await self._emit({
+                    "symbol": symbol,
+                    "price": tick["price"],
+                    "venue_ts": tick["venue_ts"],
+                    "agg_id": agg_id,
+                    "replay": True,
+                })
+            log.info("BinanceWSClient: %s resync complete.", symbol)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._resync_buffers.pop(symbol, None)
+            failures = self._backfill_failures.get(symbol, 0) + 1
+            self._backfill_failures[symbol] = failures
+            self._backfill_not_before[symbol] = time.monotonic() + self._BACKFILL_RETRY_SECONDS
+            if failures >= self._BACKFILL_MAX_FAILURES:
+                log.error(
+                    "BinanceWSClient: backfill for %s failed %d times (%s); retries exhausted, symbol stays degraded, fresh attempt in %.0fs.",
+                    symbol, failures, type(e).__name__, self._BACKFILL_EXHAUSTED_COOLDOWN,
+                )
+                # A live connection never reconnects, so exhaustion must not be
+                # terminal: after a cooldown the budget resets and one bounded
+                # retry cycle starts. The symbol stays degraded (fail-closed)
+                # until a verified resync_done.
+                if symbol not in self._retry_timers:
+                    self._retry_timers[symbol] = asyncio.get_running_loop().call_later(
+                        self._BACKFILL_EXHAUSTED_COOLDOWN, self._retry_exhausted, symbol,
+                    )
+            else:
+                retry_armed = True
+                log.warning(
+                    "BinanceWSClient: backfill for %s failed (%s); symbol stays degraded, retry scheduled.",
+                    symbol, type(e).__name__,
+                )
+        finally:
+            self._backfill_running.discard(symbol)
+        if retry_armed:
+            # Re-arm AFTER the running flag is cleared, else the resync start
+            # short-circuits as "already in flight" and no retry ever happens.
+            self._start_resync(symbol)
+
+    async def _emit(self, payload: dict) -> None:
+        if self.handler:
+            await self.handler(payload)
+
+    # Venue hooks. Futures keeps today's behaviour (no gate, payloads unchanged).
+    async def _rest_gate(self) -> None:
+        return None
+
+    def _note_rest_response(self, response: Any) -> None:
+        return None
+
+    # ─────────────────────────────────────────────────────────────
+    # REST backfill transport (fapi aggTrades; public market data)
+    # ─────────────────────────────────────────────────────────────
+
+    async def _http_get_agg_trades(self, symbol: str, from_id: int, limit: int) -> List[dict]:
+        import httpx  # local import: keeps the module importable without httpx in minimal envs
+
+        await self._rest_gate()
+        url = (
+            f"{self.AGGTRADES_REST}?symbol={symbol}"
+            f"&fromId={from_id}&limit={limit}"
+        )
+        async with httpx.AsyncClient(timeout=self._REQUEST_TIMEOUT) as client:
+            response = await client.get(url)
+            self._note_rest_response(response)
+            response.raise_for_status()
+            rows = response.json()
+        if not isinstance(rows, list):
+            raise RuntimeError("unexpected aggTrades response shape")
+        return rows
+
+
+class BinanceSpotWSClient(BinanceWSClient):
+    """Binance Spot aggTrade stream. Same integrity machinery as the Futures client, separate state
+    (agg ids are a separate sequence per market). Every payload it emits carries market="Spot".
+
+    REST budget (Binance Spot docs: GET /api/v3/aggTrades weight 4; 429 = back off, 418 = IP ban,
+    Retry-After gives the seconds): Spot shares one per-IP budget with price lookups on execution paths,
+    so backfill is paced hard and a 429/418 stops ALL Spot backfill until Retry-After has passed.
+    """
+
+    MARKET = "Spot"
+    BASE = "wss://stream.binance.com:9443/stream"
+    AGGTRADES_REST = "https://api.binance.com/api/v3/aggTrades"
+    _BACKFILL_PAGE_LIMIT = 1000
+    _BACKFILL_COLLAPSE_AFTER_PAGES = 3
+    _BACKFILL_MAX_PAGES = 20
+    _BACKFILL_MAX_PAGES_COLLAPSED = 300
+    _BACKFILL_COLLAPSED_PAGE_PACE = 3.0   # <= 20 calls/min = 80 weight/min, ~1.3% of the 6000/min budget
+    _MIN_CALL_SPACING = 1.5               # seconds between ANY two Spot backfill calls (<= 40 weight/min sustained)
+    _DEFAULT_BAN_SECONDS = 120.0
+
+    def __init__(self, rest_get: Optional[Callable] = None):
+        super().__init__(rest_get=rest_get)
+        self._rest_not_before: float = 0.0
+        self._last_rest_call: float = 0.0
+
+    async def _emit(self, payload: dict) -> None:
+        out = dict(payload)
+        out["market"] = self.MARKET
+        await super()._emit(out)
+
+    async def _rest_gate(self) -> None:
+        now = time.monotonic()
+        if now < self._rest_not_before:
+            raise RuntimeError("spot REST paused until Retry-After has passed")
+        wait = self._MIN_CALL_SPACING - (now - self._last_rest_call)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._last_rest_call = time.monotonic()
+
+    def _note_rest_response(self, response: Any) -> None:
+        status = getattr(response, "status_code", 200)
+        if status in (418, 429):
+            try:
+                wait = float(response.headers.get("Retry-After", self._DEFAULT_BAN_SECONDS))
+            except (TypeError, ValueError):
+                wait = self._DEFAULT_BAN_SECONDS
+            self._rest_not_before = time.monotonic() + max(wait, 1.0)
+            log.critical("BinanceSpotWSClient: HTTP %s from Spot REST; all Spot backfill paused for %.0fs.", status, wait)

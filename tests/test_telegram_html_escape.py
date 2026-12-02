@@ -191,7 +191,7 @@ def _events_update_ctx(events=None, exc=None):
     from capitalguard.interfaces.telegram import commands as c
 
     class _Audit:
-        def get_recommendation_events_for_user(self, rid, uid):
+        def get_recommendation_events_for_user(self, rid, uid, session=None):
             if exc:
                 raise exc
             return events
@@ -217,7 +217,8 @@ async def test_events_cmd_escapes_value_error_text(monkeypatch):
     monkeypatch.setattr(c, "get_service", lambda *a, **k: audit)
     await _unwrap(c.events_cmd)(upd, ctx, db_session=None,
                                 db_user=types.SimpleNamespace(user_type=c.UserType.ANALYST, telegram_user_id=1, id=1))
-    _assert_escaped(msg.sent)
+    # An unknown ValueError text is no longer echoed at all (see test_commands_value_error_disclosure.py); nothing raw leaks.
+    assert msg.sent and P not in "".join(msg.sent) and "<b>ev" not in "".join(msg.sent)
 
 
 def _u16(s):
@@ -327,3 +328,10 @@ async def test_events_cmd_exact_budget_boundary(monkeypatch, extra):
         assert _u16(out) == 4000 and "A" * n in out and "B</b>" not in out and out.endswith("(truncated)")
     else:
         assert "A" * n not in out and "B</b>" in out and _u16(out) < 4000
+
+
+@pytest.fixture(autouse=True)
+def _numeric_events_target(monkeypatch):
+    """These tests exercise rendering/error text with a numeric id and no DB; reference resolution has its own tests."""
+    from capitalguard.interfaces.telegram import commands as _c
+    monkeypatch.setattr(_c, "_resolve_events_target", lambda session, user, raw: int(raw))

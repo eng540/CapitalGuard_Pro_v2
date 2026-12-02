@@ -12,6 +12,7 @@ from typing import Dict, Any, Optional
 from telegram.ext import Application, BasePersistence
 
 from capitalguard.config import settings
+from capitalguard.domain.protection_policy import TRAILING_PERCENT_MAX
 
 # --- Core Service Imports (R3 DI Architecture) ---
 from capitalguard.application.services import (
@@ -120,7 +121,7 @@ def build_services(ptb_app: Optional[Application] = None) -> Dict[str, Any]:
             lifecycle_service=lifecycle_service,
             storage=None,
             metrics=None,
-            config={"percentage_threshold": 10, "min_sl_move": "0"}
+            config={"percentage_threshold": TRAILING_PERCENT_MAX, "min_sl_move": "0"}
         )
 
         # --- AlertService (Action Executor) ---
@@ -162,7 +163,7 @@ def build_services(ptb_app: Optional[Application] = None) -> Dict[str, Any]:
         return services
 
     except Exception as e:
-        log.critical("Service building failed: %s", e, exc_info=True)
+        log.critical("Service building failed: error_type=%s", type(e).__name__)
         raise
 
 
@@ -191,6 +192,6 @@ def bootstrap_app(persistence: Optional[BasePersistence] = None) -> Optional[App
         return ptb_app
 
     except Exception as e:
-        log.critical("Application bootstrap failed: %s", e, exc_info=True)
+        log.critical("Application bootstrap failed: error_type=%s", type(e).__name__)
         raise
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/boot.py ---

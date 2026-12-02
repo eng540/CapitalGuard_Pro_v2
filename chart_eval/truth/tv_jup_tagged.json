@@ -1,0 +1,40 @@
+{
+  "name": "tv_jup_tagged",
+  "kind": "chart",
+  "asset": "JUPUSDT",
+  "levels": [
+    {
+      "price": "0.2600",
+      "role": "entry",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "0.2450",
+      "role": "stop_loss",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "0.3100",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "0.3350",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    },
+    {
+      "price": "0.3700",
+      "role": "target",
+      "class": "PRICE_TAGGED"
+    }
+  ],
+  "distractors": [
+    "0.2520",
+    "0.2810",
+    "0.3390",
+    "0.3680",
+    "0.3121"
+  ],
+  "expect": "levels"
+}

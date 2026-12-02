@@ -19,6 +19,7 @@
 #
 # Reviewed-by: Guardian Protocol v1 — 2026-03-15
 
+import html
 import logging
 import os
 
@@ -36,7 +37,7 @@ from capitalguard.infrastructure.db.uow import uow_transaction
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.models import UserType
 from capitalguard.application.services.entitlement_service import EntitlementService
-from capitalguard.infrastructure.db.backup_service import BackupService
+from capitalguard.infrastructure.db.backup_service import BackupError, BackupService
 from capitalguard.config import settings
 
 log = logging.getLogger(__name__)
@@ -120,7 +121,7 @@ async def grant_access_cmd(
     except (ValueError, IndexError):
         await update.message.reply_text("Invalid User ID.")
     except Exception as e:
-        log.error(f"grant_access_cmd: {e}", exc_info=True)
+        log.error("grant_access_cmd failed (%s)", type(e).__name__)
         await update.message.reply_text("An error occurred.")
 
 
@@ -152,7 +153,7 @@ async def make_analyst_cmd(
     except (ValueError, IndexError):
         await update.message.reply_text("Invalid User ID.")
     except Exception as e:
-        log.error(f"make_analyst_cmd: {e}", exc_info=True)
+        log.error("make_analyst_cmd failed (%s)", type(e).__name__)
         await update.message.reply_text("An error occurred.")
 
 
@@ -184,7 +185,7 @@ async def revoke_access_cmd(
     except (ValueError, IndexError):
         await update.message.reply_text("Invalid User ID.")
     except Exception as e:
-        log.error(f"revoke_access_cmd: {e}", exc_info=True)
+        log.error("revoke_access_cmd failed (%s)", type(e).__name__)
         await update.message.reply_text("An error occurred.")
 
 
@@ -227,9 +228,10 @@ async def grant_alpha_cmd(
             f"✅ Alpha grant recorded (zero cost).\nFeatures: {', '.join(grant.feature_code for grant in grants)}"
         )
     except (ValueError, IndexError) as exc:
-        await update.message.reply_text(f"⚠️ Invalid Alpha grant: {exc}")
+        log.warning("grant_alpha_cmd invalid input (%s)", type(exc).__name__)
+        await update.message.reply_text("⚠️ Invalid Alpha grant. Check the arguments.")
     except Exception as exc:
-        log.error("grant_alpha_cmd failed", exc_info=True)
+        log.error("grant_alpha_cmd failed (%s)", type(exc).__name__)
         await update.message.reply_text("❌ تعذر تسجيل منح Alpha. لم يتم تحصيل أي مبلغ.")
 
 
@@ -243,6 +245,14 @@ def _is_admin(chat_id) -> bool:
     if not admin_id:
         return False
     return str(chat_id) == str(admin_id)
+
+
+def _safe_failure_label(exc: BaseException) -> str:
+    """Generic, secret-free failure label: exception type, plus the fixed BackupError text and exit code."""
+    if isinstance(exc, BackupError):
+        code = f" (code {exc.returncode})" if isinstance(exc.returncode, int) else ""
+        return f"BackupError: {exc}{code}"
+    return type(exc).__name__
 
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -285,9 +295,9 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
 
     except Exception as e:
-        log.error(f"cmd_backup failed: {e}", exc_info=True)
+        log.error("cmd_backup failed (%s)", type(e).__name__)
         await update.message.reply_text(
-            f"❌ فشل إنشاء النسخة الاحتياطية:\n<code>{str(e)[:200]}</code>",
+            f"❌ فشل إنشاء النسخة الاحتياطية.\n<code>{html.escape(_safe_failure_label(e))}</code>",
             parse_mode="HTML",
         )
 
@@ -320,8 +330,8 @@ async def handle_restore_document(
         download_path = f"backups/restore_{doc.file_name}"
         await file.download_to_drive(download_path)
     except Exception as e:
-        log.error(f"handle_restore_document: download failed: {e}")
-        await update.message.reply_text(f"❌ فشل تنزيل الملف: {e}")
+        log.error("handle_restore_document: download failed (%s)", type(e).__name__)
+        await update.message.reply_text("❌ فشل تنزيل الملف.")
         return
 
     # ✅ BUG-R1 FIX: حفظ المسار في user_data لاستخدامه عند التأكيد
@@ -398,9 +408,9 @@ async def handle_restore_confirmation(
             )
             log.info(f"Admin completed restore from: {download_path}")
         except Exception as e:
-            log.error(f"handle_restore_confirmation: restore failed: {e}", exc_info=True)
+            log.error("handle_restore_confirmation: restore failed (%s)", type(e).__name__)
             await query.message.reply_text(
-                f"❌ <b>فشل الاسترجاع:</b>\n<code>{str(e)[:300]}</code>",
+                f"❌ <b>فشل الاسترجاع.</b>\n<code>{html.escape(_safe_failure_label(e))}</code>",
                 parse_mode="HTML",
             )
 
@@ -408,6 +418,180 @@ async def handle_restore_confirmation(
 # ─────────────────────────────────────────────────────────────────
 # Registration
 # ─────────────────────────────────────────────────────────────────
+
+
+_AUDIT_TASKS: set = set()
+
+
+async def _run_audit_and_reply(message, cards) -> None:
+    """Runs off the update loop: the audit takes minutes and must not hold every other command and callback."""
+    import asyncio
+    from capitalguard.application.services import golden_replay_audit as audit
+    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+    summary = None
+    try:
+        result = await asyncio.to_thread(audit.run_audit, cards, BinanceHistoricalOhlcvProvider())
+        summary = audit.format_summary(result)
+    except Exception as exc:
+        log.warning("golden replay audit failed: %s", type(exc).__name__)
+        try:
+            await message.reply_text("The golden audit failed (see the server log). Nothing was changed.", do_quote=True)
+        except Exception as send_exc:
+            log.warning("golden replay audit: failure notice not delivered: %s", type(send_exc).__name__)
+        return
+    try:
+        await message.reply_text(summary, do_quote=True)
+    except Exception as send_exc:   # the audit itself succeeded; only the delivery failed
+        log.warning("golden replay audit: summary not delivered: %s", type(send_exc).__name__)
+
+
+async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only: compare stored real trade cards with real candles. Replies to the admin only.
+    The work runs as a background task so the bot keeps answering other updates meanwhile; one run at a time."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services import golden_replay_audit as audit
+
+    if _AUDIT_TASKS:
+        await update.message.reply_text("A golden audit is already running. The summary will arrive here when it finishes.", do_quote=True)
+        return
+    cards = audit.load_cards()
+    if not cards:
+        await update.message.reply_text("no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)", do_quote=True)
+        return
+    # Claim the slot before any await: two simultaneous commands cannot both pass the check above.
+    task = asyncio.get_running_loop().create_task(_run_audit_and_reply(update.message, cards))
+    _AUDIT_TASKS.add(task)
+    task.add_done_callback(_AUDIT_TASKS.discard)
+    await update.message.reply_text("Running the read-only golden audit in the background. The bot stays available; the summary will arrive here.", do_quote=True)
+
+
+_EVAL_TASKS: set = set()
+
+
+async def chart_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /charteval as the caption of a photo, or as a reply to a photo.
+    Calls the ai-service /ai/chart_levels eval endpoint (gated there by CHART_EVAL_ENDPOINT_ENABLED,
+    Telegram file hosts only) and replies with the raw result. Nothing is saved, no trade is touched,
+    no card is sent. Shares the single eval slot with /extracteval so an in-flight eval is never interrupted."""
+    import asyncio
+    import json as _json
+    if not _is_admin(update.effective_chat.id):
+        return
+    msg = update.message
+    photo_source = msg
+    if not getattr(msg, "photo", None) and getattr(msg, "reply_to_message", None) is not None:
+        photo_source = msg.reply_to_message
+    photos = list(getattr(photo_source, "photo", None) or [])
+    if not photos:
+        await msg.reply_text("Send /charteval as the caption of a chart image, or as a reply to one.", do_quote=True)
+        return
+    if _EVAL_TASKS:
+        await msg.reply_text("An evaluation is already running. The result will arrive here when it finishes.", do_quote=True)
+        return
+    _EVAL_TASKS.add("PENDING")  # claim the single slot BEFORE any await
+    try:
+        file_id = str(getattr(photos[-1], "file_id", ""))
+        if not file_id:
+            await msg.reply_text("No readable image file on that message.", do_quote=True)
+            return
+        task = asyncio.get_running_loop().create_task(_run_chart_eval(msg, file_id))
+        _EVAL_TASKS.add(task)
+        task.add_done_callback(_EVAL_TASKS.discard)
+        await msg.reply_text("Reading the chart in the background. Read-only; the result will arrive here.", do_quote=True)
+    finally:
+        _EVAL_TASKS.discard("PENDING")
+
+
+async def _run_chart_eval(message, file_id: str) -> None:
+    """Background, read-only: image -> ai-service -> raw JSON result to the admin."""
+    import io
+    import json as _json
+    from capitalguard.application.services.image_parsing_service import ImageParsingService
+    try:
+        result = await ImageParsingService().chart_levels_from_file_id(message.chat_id, file_id)
+        data = _json.dumps(result, ensure_ascii=False, indent=1, default=str).encode("utf-8")
+        chart = (result or {}).get("chart_levels") or {}
+        levels = chart.get("levels") or []
+        if levels:
+            labeled = sum(1 for l in levels if l.get("level_class") == "LABELED")
+            head = f"Chart levels: {len(levels)} level(s), {labeled} labeled, asset={chart.get('asset') or '-'}, dual_read={chart.get('dual_read')}."
+        else:
+            head = f"No signal and no chart levels ({result.get('error_code') or result.get('error') or 'unknown'})."
+        await _safe_reply(message, head)
+        await message.reply_document(document=io.BytesIO(data), filename="charteval_result.json", do_quote=True)
+    except Exception as exc:
+        log.warning("chart eval failed: %s", type(exc).__name__)
+        await _safe_reply(message, "The chart evaluation failed (see the server log). Nothing was changed.")
+
+
+async def _run_extract_eval(message, items) -> None:
+    """Background, read-only: reads the given texts with the single-truth reader and replies a counts summary plus a JSON file."""
+    import io
+    import json as _json
+    from capitalguard.application.services import single_truth_eval as ev
+    try:
+        out = await ev.evaluate(items)
+        data = _json.dumps(out["results"], ensure_ascii=False, indent=1).encode("utf-8")
+        await message.reply_text(ev.format_summary(out["summary"]), do_quote=True)
+        await message.reply_document(document=io.BytesIO(data), filename="extracteval_results.json", do_quote=True)
+        for chunk in ev.format_result_chunks(out["results"]):
+            await _safe_reply(message, chunk)
+    except ev.ReaderDisabled:
+        await _safe_reply(message, "The single-truth reader is disabled (SINGLE_TRUTH_READER_ENABLED is not 1 on the AI service).")
+    except Exception as exc:
+        log.warning("extract eval failed: %s", type(exc).__name__)
+        await _safe_reply(message, "The extraction evaluation failed (see the server log). Nothing was changed.")
+
+
+async def _safe_reply(message, text: str) -> None:
+    try:
+        await message.reply_text(text, do_quote=True)
+    except Exception as exc:
+        log.warning("admin reply not delivered: %s", type(exc).__name__)
+
+
+async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /extracteval <text>  or  /extracteval as a reply to a message  or  attach a JSON file
+    [{"id": "...", "text": "..."}] with the command as caption. Nothing is saved and no trade is touched."""
+    import asyncio
+    import json as _json
+    if not _is_admin(update.effective_chat.id):
+        return
+    msg = update.message
+    if _EVAL_TASKS:
+        await msg.reply_text("An extraction evaluation is already running.", do_quote=True)
+        return
+    _EVAL_TASKS.add("PENDING")  # claim the single slot BEFORE any await (the document download below)
+    try:
+        items = []
+        doc = getattr(msg, "document", None)
+        if doc is not None:
+            if (doc.file_size or 0) > 2_000_000:
+                await msg.reply_text("File too large (2 MB max).", do_quote=True)
+                return
+            raw = bytes(await (await doc.get_file()).download_as_bytearray())
+            try:
+                parsed = _json.loads(raw.decode("utf-8"))
+                items = [{"id": str(x.get("id")), "text": str(x.get("text") or "")} for x in parsed if isinstance(x, dict)]
+            except Exception:
+                await msg.reply_text("Could not read the JSON file: expected [{id, text}].", do_quote=True)
+                return
+        else:
+            text = " ".join(context.args or []).strip() or getattr(getattr(msg, "reply_to_message", None), "text", "") or ""
+            if text:
+                items = [{"id": "single", "text": text}]
+        if not items:
+            await msg.reply_text("Send /extracteval with text, reply to a message, or attach a JSON file [{id, text}].", do_quote=True)
+            return
+        task = asyncio.get_running_loop().create_task(_run_extract_eval(msg, items))
+        _EVAL_TASKS.add(task)
+        task.add_done_callback(_EVAL_TASKS.discard)
+        await msg.reply_text(f"Reading {len(items)} message(s) in the background. Read-only; the summary will arrive here.", do_quote=True)
+    finally:
+        _EVAL_TASKS.discard("PENDING")
+
 
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
@@ -417,6 +601,11 @@ def register_admin_commands(app: Application) -> None:
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("extracteval", extract_eval_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("charteval", chart_eval_cmd, filters=admin_filter))
+    app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"^/charteval\b") & admin_filter, chart_eval_cmd))
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/extracteval\b") & admin_filter, extract_eval_cmd))
 
     # أوامر إدارة المستخدمين
     app.add_handler(CommandHandler("grantaccess", grant_access_cmd, filters=admin_filter))

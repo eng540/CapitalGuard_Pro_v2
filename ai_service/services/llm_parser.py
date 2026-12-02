@@ -29,7 +29,13 @@ In ALL cases, extract the ORIGINAL trade setup parameters.
 
 Mapping Rules:
 - Side: "BUY", "LONG", "🟢", "📈" -> "LONG". "SELL", "SHORT", "🔴", "📉" -> "SHORT".
-- Entry: If multiple entries or a range, pick the first one.
+- Entry: If multiple entries or a range, "entry" is the first number written and "entry_high" is the other end of the range
+  (the second number written). Separate entries (Entry 1: 100, Entry 2: 98) are NOT a range: "entry_high" is null unless the
+  text itself says range, zone, or writes two numbers joined by a dash or "to". Use null when the text states one entry.
+- Hold targets: a long-term / HODL / "hold" target, usually a range such as "HODL Target $0.38 - $0.50", is NOT a take-profit.
+  Do not put it in "targets"; give it as "hold_target": {"low": 0.38, "high": 0.50} (null when absent).
+- Stop type: when the text says the stop is a candle CLOSE ("daily close below", "4H close", "إغلاق يومي"), set
+  "stop_close": "1d" (or "4h", "1h", "15m"); null when the stop is a plain price.
 - Targets: Extract all take-profit prices.
 - SL: Extract Stop Loss.
 
@@ -39,7 +45,10 @@ Output Format (Strict JSON):
   "side": "LONG",      // Must be LONG or SHORT
   "entry": 50000.0,    // Number only
   "stop_loss": 49000.0,// Number only
-  "targets": [51000, 52000] // Array of numbers
+  "entry_high": null,  // other end of an entry range, or null
+  "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
+  "hold_target": null, // {"low": number, "high": number} or null
+  "stop_close": null   // "1d" | "4h" | "1h" | "15m" or null
 }
 
 If the text contains "Closed at" or "PnL", IGNORE the exit price and PnL. Extract the original Entry and Stop Loss.
@@ -74,14 +83,37 @@ def _build_openrouter_payload(text):
         payload["models"] = [LLM_MODEL, *fallbacks]
     return payload
 
+def _plain_decimal_str(text: str):
+    """parse_float hook. Ordinary numbers stay floats (nothing downstream changes). Only a number whose float repr would
+    use an exponent (micro prices such as 0.0000036) is kept as a plain decimal string with its exact digits. Bounded:
+    a huge exponent or an over-long literal is never expanded; it becomes a non-number so the schema check rejects it."""
+    from decimal import Decimal, InvalidOperation
+    if len(text) > 40:
+        return "invalid"
+    try:
+        dec = Decimal(text)
+        if not dec.is_finite() or abs(dec.adjusted()) > 30:
+            return "invalid"
+        value = float(text)
+        if value == 0 or abs(value) >= 1e-4:
+            return value
+        return format(dec, "f")
+    except (InvalidOperation, ValueError, OverflowError):
+        return "invalid"
+
+
 def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
     try:
         json_str = _safe_outer_json_extract(raw)
         if not json_str:
             return None
-        data = json.loads(json_str)
+        # JSON numbers like 0.0000036 load as floats whose repr is 3.6e-06, which the number checks downstream cannot
+        # use (micro-priced assets: PEPE, SHIB, BONK). Keep the exact digits as a plain decimal string instead.
+        data = json.loads(json_str, parse_float=_plain_decimal_str)
         if data.get("error"):
             return None
+        if _present(data.get("side")) and _canonical_side(data["side"]):
+            data["side"] = _canonical_side(data["side"])
         data["targets"] = normalize_targets(data.get("targets"))
         return data if _financial_consistency_check(data) else None
     except Exception as exc:
@@ -89,9 +121,86 @@ def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _is_number(value) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        number = float(str(value).replace(",", "")) if not isinstance(value, (int, float)) else float(value)
+    except (TypeError, ValueError):
+        return False
+    return number == number and number not in (float("inf"), float("-inf"))  # no nan, no inf
+
+
+def _present(value) -> bool:
+    return value is not None and value != "" and value != []
+
+
+_SIDE_ALIASES = {"LONG": "LONG", "BUY": "LONG", "شراء": "LONG", "SHORT": "SHORT", "SELL": "SHORT", "بيع": "SHORT"}
+
+
+def _canonical_side(value):
+    return _SIDE_ALIASES.get(str(value).strip().upper()) if value is not None else None
+
+
+def _schema_ok(data: Dict[str, Any]) -> bool:
+    """The fixed signal schema. Every field may be null or missing (a partial signal still saves); a field that IS
+    present must have the right type: asset string, side LONG or SHORT, entry and stop_loss finite numbers, targets a
+    list whose items are finite numbers or objects with a finite price."""
+    if not isinstance(data, dict):
+        return False
+    if _present(data.get("asset")) and not (isinstance(data["asset"], str) and data["asset"].strip()):
+        return False
+    if _present(data.get("side")) and _canonical_side(data["side"]) is None:
+        return False
+    for key in ("entry", "stop_loss"):
+        if _present(data.get(key)) and not _is_number(data[key]):
+            return False
+    targets = data.get("targets")
+    if targets is None:
+        return True
+    if not isinstance(targets, list):
+        return False
+    for item in targets:
+        price = item.get("price") if isinstance(item, dict) else item
+        if not _is_number(price):
+            return False
+    return True
+
+
+def _all_null(data: Dict[str, Any]) -> bool:
+    return not any(_present(data.get(key)) for key in ("asset", "side", "entry", "stop_loss", "targets"))
+
+
+def _classify_llm_output(raw: str):
+    """("ok", data) | ("content", None) | ("malformed", None).
+    content = the model answered "no signal": plain prose without a JSON object, [], {"error": ...} or an all-null
+    object. malformed = text that holds a JSON object that does not parse or breaks the types: the next route answers
+    (this is not a provider failure and does not feed the circuit)."""
+    text = (raw or "").strip()
+    if "{" not in text:
+        return "content", None  # prose or []: a verdict, never parsed for numbers
+    try:
+        json_str = _safe_outer_json_extract(raw)
+        if not json_str:
+            return "content", None  # a stray brace in prose, no object: still a verdict
+        data = json.loads(json_str)
+    except Exception:
+        return "malformed", None
+    if not isinstance(data, dict):
+        return "malformed", None
+    if data.get("error") or _all_null(data):
+        return "content", None
+    if not _schema_ok(data):
+        return "malformed", None
+    parsed = _normalize_llm_output(raw)
+    return ("ok", parsed) if parsed else ("content", None)
+
+
 async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
     router = get_provider_router()
     rate_limited = False
+    malformed_seen = False
+    failed_seen = False
     routes = router.routes_for("text")
     if not routes:
         return {"__error_code__": "provider_unavailable"}
@@ -100,14 +209,22 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             payload = {"prompt": SYSTEM_PROMPT_TEXT + "\\n\\nInput Text:\\n" + text}
         else:
             payload = _build_openai_payload(text, model=route.model)
-        with routed_call():
+            payload.update(dict(route.extra_body))
+        with routed_call(route.timeout):
             success, body, status, _ = await _post_with_retries(route.api_url, route.headers(), payload)
         if success:
             raw_text = extract_text_response(body)
-            parsed = _normalize_llm_output(raw_text)
+            verdict, parsed = _classify_llm_output(raw_text)
+            if verdict == "malformed" and (raw_text or "").strip():
+                # A schema-breaking object is never parsed: try the next route. Not a provider failure, so the circuit
+                # is not fed (a 5xx and a bad answer are different things).
+                log.warning("AI text route returned malformed output route=%s status=%s", route.route_name, status)
+                malformed_seen = True
+                continue
             if parsed:
                 router.record_success(route)
                 log.info("AI text route succeeded route=%s status=%s", route.route_name, status)
+                parsed["__model_info__"] = {"provider": route.provider, "model": route.model, "route": route.route_name}
                 return parsed
             if (raw_text or "").strip():
                 # Content-vs-provider rule: the provider answered with text but it is not a usable signal
@@ -118,65 +235,25 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
                 return {"__error_code__": "no_signal"}
             # Empty/absent text in a 2xx envelope is a protocol failure: count it and fail over.
             router.record_failure(route, 200)
+            failed_seen = True
             log.warning("AI text route returned an unusable response route=%s status=%s", route.route_name, status)
         else:
             router.record_failure(route, status)
+            failed_seen = True
             log.warning("AI text route failed route=%s status=%s", route.route_name, status)
             rate_limited = rate_limited or status == 429
     if rate_limited:
         return {"__error_code__": "provider_rate_limited"}
+    if malformed_seen and not failed_seen:
+        # Every route answered, none gave a usable object. Keep this distinct from prose/[] no-signal so the bot can
+        # do exactly one background retry before the plain verdict; it is not a provider outage.
+        return {"__error_code__": "malformed_output"}
     return {"__error_code__": "provider_unavailable"}
 
 
 async def parse_with_llm(text: str) -> Optional[Dict[str, Any]]:
-    if router_enabled():
-        routed_result = await _parse_with_configured_routes(text)
-        if routed_result is not None:
-            return routed_result
-
-    if not LLM_API_KEY or not LLM_API_URL or not LLM_MODEL:
-        log.warning("Text LLM configuration is incomplete; skipping LLM parse.")
-        return None
-
-    family = _model_family(LLM_MODEL)
-    if LLM_PROVIDER == "openrouter":
-        # Ox Alpha does not guarantee strict JSON-schema enforcement, so keep
-        # the existing JSON-object contract and downstream validation.
-        headers = _headers_for_call("openrouter_bearer", LLM_API_KEY)
-        payload = _build_openrouter_payload(text)
-    elif family == "google":
-        headers = _headers_for_call("google_direct", LLM_API_KEY)
-        payload = _build_google_payload(text)
-    else:
-        headers = _headers_for_call("openai_direct", LLM_API_KEY)
-        payload = _build_openai_payload(text)
-
-    success, resp_json, status, _ = await _post_with_retries(LLM_API_URL, headers, payload)
-    
-    if not success:
-        if status == 429:
-            return {"__error_code__": "provider_rate_limited"}
-        return None
-    
-    try:
-        if family == "google": raw = _extract_google_response(resp_json)
-        else: raw = _extract_openai_response(resp_json)
-        
-        json_str = _safe_outer_json_extract(raw)
-        if not json_str: return None
-        
-        data = json.loads(json_str)
-        if data.get("error"): return None
-        
-        # Normalize
-        data["targets"] = normalize_targets(data.get("targets"))
-        
-        # Validation (Uses the new robust check in parsing_utils)
-        if _financial_consistency_check(data):
-            return data
-            
-    except Exception as e:
-        log.error(f"LLM Parse Error: {e}")
-        
-    return None
-# --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---
+    # Router OFF is a hard stop, never permission to use a legacy credential.
+    if not router_enabled():
+        return {"__error_code__": "provider_unavailable"}
+    result = await _parse_with_configured_routes(text)
+    return result if result is not None else {"__error_code__": "provider_unavailable"}

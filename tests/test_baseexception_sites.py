@@ -123,7 +123,7 @@ async def test_notify_user_trade_update_propagates_baseexception(monkeypatch, ex
         def __exit__(self, *a):
             return False
 
-    monkeypatch.setattr(cs, "session_scope", lambda: Boom())
+    monkeypatch.setattr(cs, "independent_read_session", lambda: Boom())
     with pytest.raises(exc):
         await svc._notify_user_trade_update(1, "x")
 
@@ -139,7 +139,7 @@ async def test_notify_user_trade_update_ordinary_error_still_swallowed(monkeypat
         def __exit__(self, *a):
             return False
 
-    monkeypatch.setattr(cs, "session_scope", lambda: Boom())
+    monkeypatch.setattr(cs, "independent_read_session", lambda: Boom())
     assert await svc._notify_user_trade_update(1, "x") is None
 
 
@@ -151,7 +151,7 @@ async def test_text_input_card_refresh_propagates_baseexception(monkeypatch, exc
     async def ok(*a, **k):
         return None
 
-    state = {"action": "edit_notes", "rec_id": 1, "chat_id": 1, "message_id": 2}
+    state = {"action": "edit_notes", "rec_id": 1, "chat_id": 1, "message_id": 2, "ts": __import__("time").time()}
     sess = SimpleNamespace(get_input_state=lambda: state, clear_input_state=lambda: None)
     monkeypatch.setattr(mh, "SessionContext", lambda c: sess)
     life = SimpleNamespace(update_entry_and_notes_async=ok,
