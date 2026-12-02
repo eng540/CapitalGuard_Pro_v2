@@ -1,0 +1,51 @@
+"""Defect fix under the parser freeze: per-target close share written as a package emoji (📦30%) is read, not lost."""
+from capitalguard.application.services.historical_parser_service import HistoricalParserService
+from capitalguard.application.services.parsing_service import ParsingService
+from capitalguard.infrastructure.db.repository import ParsingRepository
+
+PARSER = HistoricalParserService(ParsingService(ParsingRepository))
+
+TEXT = """📉 #BTCUSDT
+🔴 SHORT • 20x
+
+🏆 TRADE CLOSED
+Final Price: 91100.0
+Result: 💚 +0.44%
+⏱️ 3h 12m
+──────────────
+🚪 Entry: 91500.00000000
+🛑 Stop Loss: 92000.00000000 (0.55% Risk)
+────────────────
+🎯 Targets:
+✅ TP1: 91300.0 (+0.2%) 📦30%
+✅ TP2: 91200.0 (+0.3%) 📦20%
+✅ TP3: 91100.0 (+0.4%) 📦50%
+──────────────
+🕐 Recent Activity:
+▸ `21:12` 🎯 Target Hit
+"""
+
+
+def _targets(text):
+    r = PARSER.parse(text)
+    return [(float(t["price"]), float(t["close_percent"])) for t in r.data["targets"]]
+
+
+def test_package_shares_are_read_for_the_real_message():
+    assert _targets(TEXT) == [(91300.0, 30.0), (91200.0, 20.0), (91100.0, 50.0)]
+
+
+def test_without_the_emoji_nothing_changes():
+    plain = TEXT.replace(" 📦30%", "").replace(" 📦20%", "").replace(" 📦50%", "")
+    assert [p for p, _ in _targets(plain)] == [91300.0, 91200.0, 91100.0]
+    assert _targets(plain)[-1][1] == 100.0 and _targets(plain)[0][1] == 0.0
+
+
+def test_explicit_at_marker_wins_and_other_lines_do_not_leak():
+    t = "LONG BTCUSDT\nEntry: 100\nSL: 90\nTP1: 110@40 📦99%\nTP2: 120 📦60%\n"
+    assert _targets(t) == [(110.0, 40.0), (120.0, 60.0)]
+
+
+def test_out_of_range_share_is_ignored():
+    t = "LONG BTCUSDT\nEntry: 100\nSL: 90\nTP1: 110 📦0%\nTP2: 120 📦250%\n"
+    assert [c for _, c in _targets(t)] != [0.0, 250.0]

@@ -84,7 +84,15 @@ class HistoricalParserService:
             text,
             re.IGNORECASE,
         ):
-            matches.append(found.group(1))
+            token = found.group(1)
+            if "@" not in token:
+                # Defect fix: a source that writes the share closed at each target as "📦30%" on the same line
+                # ("TP1: 91300.0 (+0.2%) 📦30%"). Read it as price@pct; without it every share was lost (0.0).
+                line_rest = text[found.end():].split("\n", 1)[0]
+                share = re.search(r"PKGSHARE([0-9]+(?:\.[0-9]+)?)X", line_rest)
+                if share and Decimal("0") < Decimal(share.group(1)) <= Decimal("100"):
+                    token = f"{token}@{share.group(1)}"
+            matches.append(token)
             # "tp 60500 61000": bare prices that follow the first target on the same line are more targets, unless a
             # unit word follows (20 pips), the number is a timeframe or year (15m, 2024: outside 0.2x to 5x of the first
             # target) or a clock time.
@@ -104,6 +112,8 @@ class HistoricalParserService:
         return [re.sub(r"\s+", "", match).rstrip(",;") for match in matches]
 
     def parse(self, raw_text: str) -> HistoricalParseResult:
+        # The package emoji is dropped by normalization, so keep its share as a plain-ASCII marker for _target_tokens.
+        raw_text = re.sub(r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%", r" PKGSHARE\1X ", raw_text or "")
         cleaned = self.parsing_service._normalize_text(raw_text)
         asset, side = self.parsing_service._find_asset_and_side(cleaned)
         if not side:
