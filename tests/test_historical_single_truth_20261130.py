@@ -155,4 +155,12 @@ def test_card_shows_specific_reasons_and_the_entry_note():
     assert "• " in card.text and "الاتجاه" in card.text and "المحاكاة تستخدم المستوى الأول" in card.text
     assert "لم تُطابَق بعض القيم" not in card.text
     plain = build_single_result_card(dict(d.data), temporal_route="LIVE", source_timestamp=None, source_title="x", internal_status="PARSED", needs_review=True)
-    assert "لم تُطابَق بعض القيم" in plain.text
+    assert "القيم قُرئت آلياً من الرسالة ولم تُراجَع بعد" in plain.text
+
+
+def test_cards_never_promise_a_web_edit_button_that_does_not_exist():
+    from capitalguard.interfaces.telegram import presentation_adapter as pa
+    import inspect
+    src = inspect.getsource(pa)
+    assert "من زر التعديل في Web" not in src and "بسرعة من Web" not in src
+    assert "لا يوجد زر تعديل بعد" in src

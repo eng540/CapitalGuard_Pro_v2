@@ -370,7 +370,7 @@ def build_card(
     if conflict:
         lines.extend(["", "توجد قيم متعارضة. راجعها وعدّل القيمة الصحيحة إذا لزم."])
     elif state == VisualCardState.INCOMPLETE:
-        lines.extend(["", "يمكنك إكمال أو تعديل القيم من زر التعديل في Web."])
+        lines.extend(["", "لا يوجد زر تعديل بعد: أعد إرسال الرسالة بالقيم الناقصة مكتوبة بوضوح."])
     elif state == VisualCardState.UNAVAILABLE:
         lines.extend(["", "يمكنك إعادة المحاولة أو استخدام الإدخال اليدوي إذا كان متاحًا."])
 
@@ -439,7 +439,7 @@ def build_single_result_card(
             lines.append("⚠️ تحتاج مراجعة:")
             lines.extend(f"• {_text(r)}" for r in review_reasons[:4])
         else:
-            lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
+            lines.append("⚠️ تحتاج مراجعة: القيم قُرئت آلياً من الرسالة ولم تُراجَع بعد مقابل نصها.")
     if entry_note:
         lines.append(f"ℹ️ {_text(entry_note)}")
     if _value(candidate, "market_leverage_conflict"):
@@ -686,7 +686,7 @@ def build_batch_summary(
                     detail += f" · آخر حدث {_replay_event_ar(replay.get('last_event'))}"
                 lines.append(f"   {detail}")
     if incomplete or unavailable:
-        lines.append("تظهر التفاصيل الكاملة لكل عنصر، ويمكنك تعديل القيم الناقصة بسرعة من Web.")
+        lines.append("تظهر التفاصيل الكاملة لكل عنصر. لا يوجد زر تعديل بعد: أعد إرسال الرسالة بالقيم الناقصة مكتوبة بوضوح.")
     else:
         if replay_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} and not replay_failed and not replay_pending:
             lines.append("اكتملت المعالجة والمحاكاة التاريخية.")
