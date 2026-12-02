@@ -161,3 +161,12 @@ def test_remainder_must_sum_to_exactly_100():
                      {"price": 3, "close_percent": 100.0, "pct_observed": False}], "unbound_pct_tokens": [20.0, 30.0]},
         [{"price": 1, "close_percent": 20.0}, {"price": 2, "close_percent": 30.0}, {"price": 3, "close_percent": 40.0}])
     assert prov == [rec.SOURCE_BARE_TOKEN, rec.SOURCE_BARE_TOKEN, rec.MODEL_INFERRED]
+
+
+import pytest as _pt
+
+
+@_pt.fixture(autouse=True)
+def _legacy_local_authority(monkeypatch):
+    """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
+    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")

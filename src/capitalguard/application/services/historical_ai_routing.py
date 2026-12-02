@@ -17,6 +17,7 @@ import asyncio
 import time
 import math
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -122,6 +123,34 @@ def _consistency_report(consistency: FinancialConsistencyService | None, hydrate
         )
     except (ArithmeticError, ValueError, TypeError):
         return None
+
+
+def local_authority_on() -> bool:
+    """The local (rule-based) reading is frozen by default: the AI reading is the single record (owner decision
+    2026-12-02). Setting HISTORICAL_LOCAL_AUTHORITY=1 restores the previous behaviour (local fills gaps, conflicts
+    are flagged, local is the fallback). Unset = off. Read in code only; no deployment setting is needed to keep it off."""
+    return os.getenv("HISTORICAL_LOCAL_AUTHORITY", "").strip().lower() in {"1", "on", "true", "yes"}
+
+
+_CARRY_KEYS = ("exit_price", "reported_pnl_pct")   # facts of a closing post, not a reading of a recommendation
+_PCT_IN_TEXT = re.compile(r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)\s*%")
+
+
+def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
+    """The AI's close_percent set is marked `pct_observed` only when it is a complete set (sums to 100, not the trivial
+    0..0/100 default) and every non-zero value is printed as N% in the message. Otherwise the set stays an AI default and
+    no consumer treats it as a stated split. The model reports, code verifies."""
+    targets = [dict(t) for t in hydrated["targets"]]
+    vals = [float(t["close_percent"]) for t in targets]
+    printed = Counter(float(m.group(1)) for m in _PCT_IN_TEXT.finditer(str(text or "")))
+    trivial = all(v == 0.0 for v in vals[:-1]) and vals[-1] == 100.0
+    stated = False
+    if not trivial and abs(sum(vals) - 100.0) < 1e-9:
+        need = Counter(v for v in vals if v > 0)
+        stated = all(printed[v] >= n for v, n in need.items())
+    for t in targets:
+        t["pct_observed"] = stated
+    return {**hydrated, "targets": targets}
 
 
 def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any]) -> list:
@@ -291,8 +320,12 @@ async def route_text_ai_first(
     has_prices = d.get("entry") is not None or d.get("stop_loss") is not None or bool(d.get("targets"))
     local_keeper = local_complete or (local.parse_status != "UNPARSED" and has_prices)
 
+    authority_local = local_authority_on()
+
     def keep_local(failure: str) -> Optional[RoutingDecision]:
         # Stage the deterministic local result for review; never drop it silently on the model's word.
+        if not authority_local:
+            return None   # the AI reading is the single record: local values are never shown or staged
         if local_complete:
             return RoutingDecision(LOCAL_PARSED, True, "PARSED", local.parser_path, local.data, failure)
         if local_keeper:
@@ -303,7 +336,7 @@ async def route_text_ai_first(
         kept = keep_local(failure)
         if kept is not None:
             return kept
-        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", local.parser_path, local.data, failure)
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, failure)
 
     try:
         reply = await asyncio.wait_for(ai_call(text), timeout=deadline_seconds)
@@ -318,13 +351,13 @@ async def route_text_ai_first(
             kept = keep_local("AI_MALFORMED_OUTPUT")
             if kept is not None:
                 return kept
-            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data, "AI_MALFORMED_OUTPUT")
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, "AI_MALFORMED_OUTPUT")
         if reply.get("error_code") in AI_FAILURE_ERROR_CODES:
             return failed("AI_" + str(reply.get("error_code")).upper())
         kept = keep_local("AI_NO_SIGNAL_LOCAL_PARSED" if local_complete else "AI_NO_SIGNAL")
         if kept is not None:
             return kept
-        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data, "AI_NO_SIGNAL")
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, "AI_NO_SIGNAL")
     hydrated = _hydrate(reply.get("data"))
     if hydrated is not None:
         hydrated = _apply_unit_fix(text, hydrated)
@@ -333,6 +366,13 @@ async def route_text_ai_first(
     report = _consistency_report(consistency, hydrated)
     if report is None or not report.is_consistent:
         return failed("AI_INCONSISTENT_DATA")
+    if not authority_local:
+        # Single record: the model's reading, as is. Nothing from the local reading is merged, compared or flagged;
+        # only the facts of a closing post (exit price, reported result) are carried over.
+        record = {k: d[k] for k in _CARRY_KEYS if d.get(k) is not None}
+        record.update(_mark_stated_splits(hydrated, text))
+        record["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
+        return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)
     if local_complete or local_keeper:
         conflict_fields = _observed_conflicts(d, hydrated)
         if conflict_fields:

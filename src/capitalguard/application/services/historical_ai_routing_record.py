@@ -127,7 +127,8 @@ def build_routing_record(
         "allocation_provenance": allocation_provenance(local, final_targets),
         "model_info": {str(k): str(v) for k, v in (model_info or {}).items()} or None,
     }
-    if MODEL_INFERRED in record["allocation_provenance"] or UNKNOWN_PROVENANCE in record["allocation_provenance"]:
+    from capitalguard.application.services.historical_ai_routing import local_authority_on
+    if local_authority_on() and (MODEL_INFERRED in record["allocation_provenance"] or UNKNOWN_PROVENANCE in record["allocation_provenance"]):
         # A model-supplied allocation the source does not state, or one with unknown provenance, is never clean.
         record["resolution"] = UNRESOLVED
         record["unresolved_reasons"] = [

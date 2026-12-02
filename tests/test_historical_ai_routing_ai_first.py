@@ -530,3 +530,12 @@ def test_repeated_source_tokens_can_state_repeated_values():
     text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 50%\nTP2: 120 50%"
     d = _bare([50, 50], text)
     assert d.outcome == r.AI_PARSED and d.conflicts == ()
+
+
+import pytest as _pt
+
+
+@_pt.fixture(autouse=True)
+def _legacy_local_authority(monkeypatch):
+    """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
+    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")

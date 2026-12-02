@@ -148,3 +148,12 @@ def test_shadow_record_arriving_after_staging_rebuilds_the_projection_so_the_gat
     result = HistoricalForwardingService().auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(_candles(high=111)))
     assert result["progressed"] == 1 and result["items"][0]["status"] == "REPLAYED"
+
+
+import pytest as _pt
+
+
+@_pt.fixture(autouse=True)
+def _legacy_local_authority(monkeypatch):
+    """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
+    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")

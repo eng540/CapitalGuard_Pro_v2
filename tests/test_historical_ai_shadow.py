@@ -555,3 +555,12 @@ def test_card_says_close_split_not_stated_only_when_parser_defaulted():
     assert "غير مؤكدة" not in card(stated)
     assert "غير مؤكدة" not in card([{"price": "110", "pct_observed": False}])  # a single target has no split
     assert "غير مؤكدة" not in card([{"price": "110"}, {"price": "120"}])  # unknown flag is not claimed
+
+
+import pytest as _pt
+
+
+@_pt.fixture(autouse=True)
+def _legacy_local_authority(monkeypatch):
+    """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
+    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")
