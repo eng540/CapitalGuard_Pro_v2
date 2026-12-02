@@ -268,6 +268,7 @@ def simulate_zones(
         "pnl_points": str(pnl_total.quantize(q)) if show_r else None,
         "open_fraction": str((open_left * third).quantize(q)) if n else None,
         "ambiguous_same_candle": ambiguous,
+        "far_entry_levels": sum(1 for t in tr if t.fill_kind == "IMMEDIATE"),  # filled at once: a level beyond the market; the replay engine waits for price here until the owner decides (note for the card)
         "missed_before_entry": missed,
         "gap_through_stop_no_entry": gap_no_entry,
         "gap_candle_index": gap_info[0] if gap_info else None,

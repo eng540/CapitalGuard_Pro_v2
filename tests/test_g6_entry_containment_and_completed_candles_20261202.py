@@ -190,3 +190,23 @@ def test_strict_mode_gap_over_a_far_side_entry_fills_at_the_open(db_session):
     c = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 82500, 82700, 82400, 82600)]
     ev = _events(db_session, "LONG", _t(13), 82000, 79000, [84000], c)
     assert ev[0].event_data["fill_kind"] == "GAP_OPEN" and ev[0].event_data["fill_price"] == "82500"
+
+
+def test_gap_through_the_stop_means_no_entry(db_session):
+    # Same rule as the zones model: a candle that opens beyond the stop gives no entry, the stop wins.
+    c = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 79500, 79900, 79400, 79600)]
+    assert _events(db_session, "LONG", _t(13), 81000, 80000, [83000], c) == []
+
+
+def test_gap_fill_event_price_is_the_fill_price(db_session):
+    c = [_candle(_t(13, 0), 81600, 81650, 81500, 81550), _candle(_t(13, 1), 80500, 80900, 80400, 80600)]
+    ev = _events(db_session, "LONG", _t(13), 81000, 79000, [83000], c)
+    assert str(ev[0].price) in ("80500", "80500.00000000") or ev[0].price == Decimal("80500")
+
+
+def test_late_first_candle_gives_unknown_reference_and_no_immediate(db_session, monkeypatch):
+    import capitalguard.application.services.historical_market_replay_service as m
+    monkeypatch.setattr(m, "IMMEDIATE_EXECUTION_ENABLED", True)
+    # first candle is 3 hours after the decision: it is not the decision candle, so nothing is immediate.
+    c = [_candle(_t(16, 0), 81600, 81650, 81500, 81550)]
+    assert _events(db_session, "LONG", _t(13), 82000, 79000, [83000], c) == []

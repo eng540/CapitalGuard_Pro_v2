@@ -880,6 +880,8 @@ class HistoricalMarketReplayService:
             "exit_timestamp": run.exit_timestamp.isoformat() if run.exit_timestamp else None,
             "evidence_metadata": {"resolution_mode": "HYBRID_MACRO_DRILLDOWN", "macro_chunk_days": 365, "critical_days_count": len(drilldown_days)},
             "source_lifecycle": source_lifecycle,
+            "reference_price_status": "KNOWN" if state.reference_price is not None else "UNKNOWN",
+            "approximate_coarse_candles": any(str((event.event_data or {}).get("candle_rule", "")).startswith("DAILY_OHLC") for event in all_events),
         }
         run.completed_at = datetime.now(timezone.utc)
         session.flush()
@@ -1129,7 +1131,9 @@ class HistoricalMarketReplayService:
         return events
 
     def _first_open_after(self, candles, decision_time):
-        eligible = [c for c in candles if self._utc(c.open_time) >= decision_time]
+        # The reference price exists only when the decision candle itself is in the data (first candle at or after the
+        # decision time, no more than two minutes later). A later day's candle never stands in for it.
+        eligible = [c for c in candles if decision_time <= self._utc(c.open_time) <= decision_time + timedelta(minutes=2)]
         return min(eligible, key=lambda c: self._utc(c.open_time)).open if eligible else None
 
     @staticmethod
@@ -1152,7 +1156,7 @@ class HistoricalMarketReplayService:
             return high >= level if is_stop else low <= level
 
         first_open = sorted(candles, key=lambda item: item.open_time)[0].open
-        ref = reference_price if reference_price is not None else first_open
+        ref = reference_price  # None = reference unknown: containment only, no immediate/limit split
         immediate = entry_is_immediate(direction, entry, ref)
 
         def range_contains(high: Decimal, low: Decimal, level: Decimal) -> bool:
@@ -1222,16 +1226,20 @@ class HistoricalMarketReplayService:
         normalized = [c for c in normalized if self._utc(c.open_time) + candle_step <= completion_ref]
         events=[]; activated=bool(initial_state.activated) if initial_state is not None else False; closed=False; hit_targets=set(initial_state.hit_target_indices) if initial_state is not None else set(); dedup_prefix=f"g6:{replay_run_id}" if replay_run_id is not None else f"replay:{signal.id}"; decision_time=self._utc(signal.decision_timestamp); clock=SimulationClock(decision_time)
         eligible_source=[candle for candle in normalized if self._utc(candle.open_time)>=decision_time]
-        reference_price = initial_state.reference_price if initial_state is not None and initial_state.reference_price is not None else (min(eligible_source, key=lambda item:self._utc(item.open_time)).open if eligible_source else None)
-        decision_candle_time = min((self._utc(c.open_time) for c in eligible_source), default=None) if not (initial_state is not None and initial_state.reference_price is not None) else None
+        _first = min(eligible_source, key=lambda item:self._utc(item.open_time)) if eligible_source else None
+        _in_window = _first is not None and self._utc(_first.open_time) <= decision_time + max(candle_step * 2, timedelta(minutes=2))
+        reference_price = initial_state.reference_price if initial_state is not None and initial_state.reference_price is not None else (_first.open if _in_window else None)
+        decision_candle_time = (self._utc(_first.open_time) if _in_window else None) if not (initial_state is not None and initial_state.reference_price is not None) else None
         eligible_candles=sorted(eligible_source, key=lambda item:self._utc(item.open_time)) if initial_state is not None and initial_state.activated else self._coarse_to_fine_candles(eligible_source, side=signal.side, entry=entry, stop=stop, target_levels=target_levels, reference_price=reference_price); ambiguity_status="NONE"
         market_evidence=self._record_market_evidence(session, signal_id=signal.id, asset=signal.asset, market=signal.market, interval=interval, candles=normalized, replay_end=end_time, provider_endpoint=provider_endpoint, replay_run_id=replay_run_id, fetched_at=fetched_at, data_as_of_status=data_as_of_status, ambiguity_status=ambiguity_status, quality_status="UNASSESSED")
         for candle in eligible_candles:
             clock.advance_to(self._utc(candle.open_time)); candle_time=clock.current_time
             if closed: continue
+            if not activated and stop is not None and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)):
+                closed=True; continue  # opens beyond the stop before any fill: no entry, the stop wins (same rule as the zones model)
             fill=None if activated else entry_fill_decision(signal.side, entry, reference_price, candle, is_decision_candle=(decision_candle_time is not None and self._utc(candle.open_time)==decision_candle_time))
             if not activated and fill is not None:
-                events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=entry, replay_status="VERIFIED", event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","fill_kind":fill[0],"fill_price":str(fill[1]),"reference_price":str(reference_price),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
+                events.append(self.signal_service.record_event(session, signal_id=signal.id, event_type="ACTIVATED", event_timestamp=candle_time, market_as_of=candle_time, data_source=candle.data_source, price=fill[1], replay_status="VERIFIED", event_confidence="1.0000", event_data={"replay_end":end_time.isoformat(),"candle_rule":"OHLCV","fill_kind":fill[0],"fill_price":str(fill[1]),"reference_price":str(reference_price),"market_evidence_ref":market_evidence.replay_run_ref if market_evidence else None,"replay_run_id":replay_run_id}, dedup_key=f"{dedup_prefix}:ACTIVATED", replay_run_id=replay_run_id, refresh_ranking=refresh_ranking)); activated=True
             if not activated: continue
             stop_hit=stop is not None and self._candle_stop_hit(signal.side,candle,stop); target_hits=[index for index,level in enumerate(target_levels,start=1) if index not in hit_targets and self._candle_target_hit(signal.side,candle,level)]
             if stop_hit and target_hits and replay_run_id is None:
