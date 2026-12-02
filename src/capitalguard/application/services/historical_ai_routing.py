@@ -402,7 +402,7 @@ async def route_text_ai_first(
         # ai-service contract (tests/test_ai_service_error_contract.py): a "no recognisable signal" answer is
         # status=error with NO error_code (or error_code=no_signal); every real failure carries a code.
         answered_no_signal = (reply.get("status") == "success" and not reply.get("data")) or code == "no_signal" \
-            or (reply.get("status") == "error" and not code)
+            or (reply.get("status") == "error" and not code and reply.get("parser_path_used") == "failed")
         if not answered_no_signal:
             # Anything that is not an explicit "no signal" answer (known or unknown code, or no code) is an AI failure.
             return failed("AI_" + (code.upper() if code and code.replace("_", "").isalnum() and len(code) <= 40 else "UNKNOWN_ERROR"))

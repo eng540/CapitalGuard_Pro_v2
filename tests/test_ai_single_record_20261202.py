@@ -105,7 +105,7 @@ def test_closing_facts_carried_only_when_consistent(monkeypatch):
 FULL_LOCAL = {"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 100}]}
 
 
-@pytest.mark.parametrize("reply", [{"status": "error", "error_code": "something_new"}, {"status": "error", "error_code": "llm_unexpected"}, {"status": "weird"}])
+@pytest.mark.parametrize("reply", [{"status": "error", "error_code": "something_new"}, {"status": "error", "error_code": "llm_unexpected"}, {"status": "weird"}, {"status": "error"}, {"status": "error", "parser_path_used": "llm"}])
 def test_unknown_error_is_failure_not_no_signal(monkeypatch, reply):
     monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
     d = run(local(FULL_LOCAL), reply)
@@ -153,6 +153,7 @@ def test_default_and_stated_allocations_need_no_review(monkeypatch):
 @pytest.mark.parametrize("reply", [
     {"status": "error", "error": "Could not recognize a valid trade signal.", "parser_path_used": "failed", "error_code": None},
     {"status": "error", "error": "no signal", "parser_path_used": "failed"},
+    {"status": "error", "error": "x", "parser_path_used": "failed", "error_code": ""},
     {"status": "error", "error_code": "no_signal"},
 ])
 def test_real_service_no_signal_shapes_end_non_signal_once(monkeypatch, reply):
