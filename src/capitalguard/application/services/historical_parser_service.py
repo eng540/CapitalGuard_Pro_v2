@@ -134,6 +134,16 @@ class HistoricalParserService:
         # The package emoji is dropped by normalization, so keep its share as a plain-ASCII marker for _target_tokens.
         original_text = raw_text
         marked = re.sub(r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%", r" PKGSHARE\1PCT ", raw_text or "")
+        # An older result card writes a stated share as "TP1: 71,600.00 (40%)". The newer card shows the target's gain there
+        # ("(0.6%)") and carries the share as a package emoji, so a line that already has a package share is left alone.
+        # It is used only through the same complete-set rule (every target has one and they sum to 100).
+        card_share = re.compile(
+            r"((?:TP|TARGET)[ \t]*\d{1,2}[ \t]*[:=][ \t]*[0-9][0-9.,]*[Kk]?)[ \t]*\([ \t]*([0-9]+(?:\.[0-9]+)?)[ \t]*%[ \t]*\)",
+            re.IGNORECASE)
+        marked = "\n".join(
+            line if "PKGSHARE" in line else card_share.sub(r"\1 PKGSHARE\2PCT ", line)
+            for line in marked.split("\n")
+        )
         cleaned = self.parsing_service._normalize_text(marked)
         asset, side = self.parsing_service._find_asset_and_side(cleaned)
         if not side:
