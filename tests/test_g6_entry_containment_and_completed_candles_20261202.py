@@ -303,3 +303,10 @@ def test_zones_replay_agree_each_level_of_a_range(db_session):
         rk = ev[0].event_data["fill_kind"] if ev and ev[0].event_type == "ACTIVATED" else None
         assert (got.get(name) or (None,))[0] == rk, (name, got, rk)
     assert len({k for k, _ in got.values()}) == 2  # TOUCH and GAP_OPEN both exercised
+
+
+def test_replay_unknown_reference_buy_limit_fills_at_exactly_the_entry(db_session):
+    late = [_candle(_t(13, 30), 94, 97, 93, 96)]
+    ev = _events(db_session, "LONG", _t(13), 95, 90, [100], late)
+    act = [e for e in ev if e.event_type == "ACTIVATED"]
+    assert act and act[0].event_data["fill_kind"] == "TOUCH" and Decimal(str(act[0].price)) == Decimal(95)
