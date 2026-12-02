@@ -157,3 +157,20 @@ import pytest as _pt
 def _legacy_local_authority(monkeypatch):
     """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
     monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")
+
+
+AR = "العملة: #AR/USDT\nالدخول: 32.7\nهدف 1: 36\nهدف 2: 43\nهدف 3: 50\nوقف الخسارة : 31.7"
+
+
+def test_direction_from_price_order_needs_no_side_word_and_is_consumed_without_review():
+    rec = _rec(AR, _reply("ARUSDT", "LONG", 32.7, 31.7, [36, 43, 50], [0, 0, 0]))
+    assert blockers(rec, AR) == []
+    out = adapt(rec, AR)
+    assert out is not None and out["reading"]["side"] == "LONG" and out["needs_review"] is False
+
+
+def test_prices_that_contradict_the_side_stay_blocked_even_without_a_side_word():
+    rec = _rec(AR, _reply("ARUSDT", "SHORT", 32.7, 31.7, [36, 43, 50], [0, 0, 0]))
+    assert blockers(rec, AR) and adapt(rec, AR) is None  # contradiction is refused upstream (AI_INCONSISTENT_DATA)
+    rec2 = _rec(AR, _reply("ARUSDT", "LONG", 32.7, 34.0, [36, 43, 50], [0, 0, 0]))
+    assert blockers(rec2, AR) and adapt(rec2, AR) is None

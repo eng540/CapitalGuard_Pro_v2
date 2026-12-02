@@ -9,7 +9,7 @@ A record qualifies only when ALL of these hold (each failure is a named reason s
 - it is an AI_FIRST record built from this exact message text (sha256 match),
 - the routing outcome is AI_PARSED with no failure class, no conflict with the local parser and no gate removals,
 - the only unresolved reason is a model-supplied close allocation (shown as an assumption, never used as a value),
-- asset and side are found in the message text, and entry, stop and every target price are found in the text
+- the asset is found in the message text (the side comes from the price order when no side word is written), and entry, stop and every target price are found in the text
   under their own role marker (extraction contract status EXTRACTED),
 - the price geometry fits the side (LONG: stop < entry < targets ascending; SHORT: the mirror).
 Allocations are never taken from the model: the reading carries target prices only, so the replay applies its own
@@ -95,10 +95,12 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     for name in contract.get("conflicting") or []:
         out.append(("CONFLICTING", str(name)))
     fields = contract.get("fields") or {}
-    for name in ("asset", "side"):
-        f = fields.get(name) or {}
-        if f.get("value") is not None and f.get("status") != EXTRACTED:
-            out.append(("NOT_IN_TEXT", name))
+    # The direction is determined by the price order (owner 50586535/50588191): a side word is not required. A stated
+    # side that contradicts the text is still caught by contract["conflicting"], and the geometry check below blocks any
+    # reading whose prices do not fit the side.
+    f = fields.get("asset") or {}
+    if f.get("value") is not None and f.get("status") != EXTRACTED:
+        out.append(("NOT_IN_TEXT", "asset"))
     for name in unverified_price_fields(contract):
         out.append(("NOT_IN_TEXT", str(name)))
     reading = record.get("final_reading") or {}
