@@ -53,6 +53,8 @@ class ParsedDataResponse(BaseModel):
     market: Optional[str] = None
     order_type: Optional[str] = "LIMIT"
     notes: Optional[str] = None
+    hold_target: Optional[dict] = None
+    stop_close: Optional[str] = None
 
 class ChartLevelItem(BaseModel):
     """مستوى سعري مقروء من صورة شارت (تصميم v5 الجزء 3). مصدره صورة دائمًا ولا يبني صفقة."""

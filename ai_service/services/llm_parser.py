@@ -29,7 +29,12 @@ In ALL cases, extract the ORIGINAL trade setup parameters.
 
 Mapping Rules:
 - Side: "BUY", "LONG", "🟢", "📈" -> "LONG". "SELL", "SHORT", "🔴", "📉" -> "SHORT".
-- Entry: If multiple entries or a range, pick the first one.
+- Entry: If multiple entries or a range, "entry" is the first number written and "entry_high" is the other end of the range
+  (the second number written). Use null for "entry_high" when the text states a single entry price.
+- Hold targets: a long-term / HODL / "hold" target, usually a range such as "HODL Target $0.38 - $0.50", is NOT a take-profit.
+  Do not put it in "targets"; give it as "hold_target": {"low": 0.38, "high": 0.50} (null when absent).
+- Stop type: when the text says the stop is a candle CLOSE ("daily close below", "4H close", "إغلاق يومي"), set
+  "stop_close": "1d" (or "4h", "1h", "15m"); null when the stop is a plain price.
 - Targets: Extract all take-profit prices.
 - SL: Extract Stop Loss.
 
@@ -39,7 +44,10 @@ Output Format (Strict JSON):
   "side": "LONG",      // Must be LONG or SHORT
   "entry": 50000.0,    // Number only
   "stop_loss": 49000.0,// Number only
-  "targets": [51000, 52000] // Array of numbers
+  "entry_high": null,  // other end of an entry range, or null
+  "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
+  "hold_target": null, // {"low": number, "high": number} or null
+  "stop_close": null   // "1d" | "4h" | "1h" | "15m" or null
 }
 
 If the text contains "Closed at" or "PnL", IGNORE the exit price and PnL. Extract the original Entry and Stop Loss.
@@ -74,12 +82,23 @@ def _build_openrouter_payload(text):
         payload["models"] = [LLM_MODEL, *fallbacks]
     return payload
 
-def _plain_decimal_str(text: str) -> str:
+def _plain_decimal_str(text: str):
+    """parse_float hook. Ordinary numbers stay floats (nothing downstream changes). Only a number whose float repr would
+    use an exponent (micro prices such as 0.0000036) is kept as a plain decimal string with its exact digits. Bounded:
+    a huge exponent or an over-long literal is never expanded; it becomes a non-number so the schema check rejects it."""
     from decimal import Decimal, InvalidOperation
+    if len(text) > 40:
+        return "invalid"
     try:
-        return format(Decimal(text), "f")
-    except InvalidOperation:
-        return text
+        dec = Decimal(text)
+        if not dec.is_finite() or abs(dec.adjusted()) > 30:
+            return "invalid"
+        value = float(text)
+        if value == 0 or abs(value) >= 1e-4:
+            return value
+        return format(dec, "f")
+    except (InvalidOperation, ValueError, OverflowError):
+        return "invalid"
 
 
 def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:

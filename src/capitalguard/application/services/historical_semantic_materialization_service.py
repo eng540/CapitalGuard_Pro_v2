@@ -299,7 +299,7 @@ class HistoricalSemanticMaterializationService:
 
     _ENTRY_LINE = re.compile(
         r"^\W*(?:entry(?:\s*zone|\s*range|\s*price)?|buy(?:\s*zone)?|الدخول|دخول|منطقة\s*الدخول)\s*[:：=]\s*"
-        r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:-|–|—|to|إلى|الى)\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*$",
+        r"[$€]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:-|–|—|to|إلى|الى)\s*[$€]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*$",
         re.IGNORECASE)
 
     @classmethod

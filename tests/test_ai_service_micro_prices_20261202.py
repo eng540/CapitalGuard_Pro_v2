@@ -29,3 +29,45 @@ def test_micro_priced_short_reads_as_a_signal(entry, stop, targets):
 def test_ordinary_prices_unchanged():
     verdict, data = p._classify_llm_output(_raw("LONG", 100.5, 90, [110, 120.25]))
     assert verdict == "ok" and Decimal(str(data["entry"])) == Decimal("100.5")
+
+
+def test_prompt_asks_for_range_hold_target_and_stop_close():
+    t = p.SYSTEM_PROMPT_TEXT
+    assert "entry_high" in t and "hold_target" in t and "stop_close" in t
+
+
+def test_new_optional_fields_survive_normalization():
+    raw = json.dumps({"asset": "FETUSDT", "side": "LONG", "entry": 0.151, "entry_high": 0.193, "stop_loss": 0.144,
+                      "targets": [{"price": 0.228}], "hold_target": {"low": 0.38, "high": 0.5}, "stop_close": "1d"})
+    verdict, data = p._classify_llm_output(raw)
+    assert verdict == "ok" and data["stop_close"] == "1d" and data["hold_target"]["high"] == "0.5" or data["hold_target"]["high"] == 0.5
+    assert str(data["entry_high"]) == "0.193"
+
+
+@pytest.mark.parametrize("lit", ["1e999999999", "1e-999999999", "1e400", "1e-400", "0." + "0" * 60 + "1"])
+def test_extreme_numbers_are_rejected_fast(lit):
+    import time
+    raw = '{"asset":"X","side":"LONG","entry":%s,"stop_loss":90,"targets":[110]}' % lit
+    t0 = time.monotonic()
+    verdict, _ = p._classify_llm_output(raw)
+    assert time.monotonic() - t0 < 1 and verdict != "ok"
+
+
+def test_ordinary_numbers_and_percent_unchanged():
+    raw = '{"asset":"X","side":"LONG","entry":100.5,"stop_loss":90,"targets":[{"price":110.25,"close_percent":33.3},{"price":120,"close_percent":33.3},{"price":130,"close_percent":33.4}]}'
+    verdict, data = p._classify_llm_output(raw)
+    assert verdict == "ok" and Decimal(str(data["entry"])) == Decimal("100.5")
+    assert [t["close_percent"] for t in data["targets"]] == [33.3, 33.3, 33.4]
+
+
+def test_cg_side_accepts_string_prices_end_to_end():
+    import asyncio
+    from types import SimpleNamespace
+    from capitalguard.application.services import historical_ai_routing as r
+
+    async def call(_):
+        return {"status": "success", "data": {"asset": "PEPEUSDT", "side": "SHORT", "entry": "0.0000036", "stop_loss": "0.0000038",
+                "targets": [{"price": "0.0000035", "close_percent": 33.3}, {"price": "0.0000034", "close_percent": 33.3}, {"price": "0.00000325", "close_percent": 33.4}]}}
+    loc = SimpleNamespace(data={}, parse_status="UNPARSED", parser_path="regex")
+    d = asyncio.run(r.route_text_ai_first(loc, "PEPEUSDT SHORT Entry 0.0000036 SL 0.0000038", call))
+    assert d.outcome == r.AI_PARSED and d.data["financial_consistency"]["is_consistent"] is True
