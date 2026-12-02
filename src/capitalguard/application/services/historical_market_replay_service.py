@@ -1210,8 +1210,11 @@ class HistoricalMarketReplayService:
             if timestamp > end_time: raise HistoricalSignalValidationError("Market candle is after replay_end")
             if candle.asset.upper() != self._provider_symbol(signal).upper(): continue
             if signal.market and candle.market and candle.market.upper() != signal.market.upper(): continue
-            values=[self._decimal(value) for value in (candle.open,candle.high,candle.low,candle.close,candle.volume)]
-            if any(value is None or value <= 0 for value in values): raise HistoricalSignalValidationError("OHLCV candle values must be positive")
+            values=[self._decimal(value) for value in (candle.open,candle.high,candle.low,candle.close)]
+            volume=self._decimal(candle.volume)
+            # Prices must be positive. A minute with no trades is a real candle with volume 0 (the provider returns them
+            # as they are); only a missing or negative volume is invalid.
+            if any(value is None or value <= 0 for value in values) or volume is None or volume < 0: raise HistoricalSignalValidationError("OHLCV candle values must be positive")
             normalized.append(candle)
         normalized.sort(key=lambda item:self._utc(item.open_time))
         # Only completed candles decide anything: a candle still forming (its close is after the fetch time) carries a
