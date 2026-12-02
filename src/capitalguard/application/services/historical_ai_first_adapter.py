@@ -80,6 +80,10 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
         out.append(("OUTCOME", str(record.get("outcome") or "-")))
     if record.get("failure_class"):
         out.append(("FAILURE", str(record.get("failure_class"))))
+    if record.get("outcome") == "PROVIDER_FAILURE":
+        # The provider returned nothing, so there is no reading to list fields from. Naming "missing asset/side/entry"
+        # here contradicted a card whose values came from an earlier reading of the same message.
+        return out
     for name in record.get("conflicts") or []:
         out.append(("AI_LOCAL_CONFLICT", str(name)))
     gate = record.get("gate") or {}

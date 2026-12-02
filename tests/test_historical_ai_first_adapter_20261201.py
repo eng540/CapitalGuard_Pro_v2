@@ -279,3 +279,11 @@ def test_image_asset_or_side_that_differs_from_the_text_is_recorded_by_name_and_
     assert projection["status"] == "SUCCESS"
     assert "asset" in projection.get("image_disagreement", [])
 
+
+
+def test_provider_failure_record_names_only_the_failure_not_missing_fields():
+    from capitalguard.application.services.historical_ai_first_adapter import blockers
+    rec = {"mode": "AI_FIRST", "outcome": "PROVIDER_FAILURE", "failure_class": "AiProviderError", "needs_review": True,
+           "unresolved_reasons": ["AiProviderError"], "contract": {"missing": ["asset", "side", "entry"], "conflicting": [], "fields": {}}}
+    codes = {c for c, _ in blockers(rec)}
+    assert "FAILURE" in codes and "OUTCOME" in codes and "MISSING" not in codes
