@@ -132,6 +132,7 @@ def simulate_zones(
     ambiguous = 0
     missed = False
     gap_no_entry = False
+    stop_first = False
     stop_hit_at = None
     last_target_at = None
     last_close = None
@@ -191,6 +192,8 @@ def simulate_zones(
                 t.cancelled = True
             if gap_through_stop:
                 gap_no_entry = True
+            else:
+                stop_first = True
             break
         # 3) targets, per (tranche, target). A tranche never takes a target in the candle where it filled; it keeps the
         # target in its plan and takes it when price reaches it again in a later candle.
@@ -268,6 +271,7 @@ def simulate_zones(
         "ambiguous_same_candle": ambiguous,
         "missed_before_entry": missed,
         "gap_through_stop_no_entry": gap_no_entry,
+        "stop_before_entry": stop_first,
         "stop_time": stop_hit_at.isoformat() if stop_hit_at is not None and hasattr(stop_hit_at, "isoformat") else None,
         "zones": [
             {
@@ -277,6 +281,9 @@ def simulate_zones(
                 "fill_price": str(t.fill_price) if t.fill_price is not None else None,
                 "fill_time": t.fill_time.isoformat() if t.fill_time is not None and hasattr(t.fill_time, "isoformat") else None,
                 "kind": t.fill_kind,
+                "cancel_reason": (None if t.fill_price is not None or not t.cancelled else (
+                    "GAP_STOP" if gap_no_entry else "STOP_FIRST" if stop_first else "MISSED" if missed
+                    else "STOP" if stop_hit_at is not None else "END")),
             }
             for t in tr
         ],

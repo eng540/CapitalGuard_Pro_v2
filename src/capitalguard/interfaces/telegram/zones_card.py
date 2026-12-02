@@ -9,6 +9,15 @@ _ZONE_AR = {"UPPER": "العليا", "MIDDLE": "المنتصف", "LOWER": "ال�
 _STATE_AR = {"NOT_ENTERED": "لم يدخل", "ACTIVE": "نشطة", "CLOSED_STOP": "أُغلقت بالوقف", "CLOSED_TARGETS": "أُغلقت بالأهداف"}
 
 
+_CANCEL_AR = {
+    "GAP_STOP": "السعر عند الوقف أو دونه قبل الدخول",
+    "STOP_FIRST": "بلغ السعر الوقف قبل ملامستها",
+    "MISSED": "بلغ السعر هدفاً قبل الدخول",
+    "STOP": "أُغلقت الصفقة بالوقف قبل ملامستها",
+    "END": "انتهت الصفقة قبل ملامستها",
+}
+
+
 def _t(v: Any) -> str:
     return escape(str(v), quote=False)
 
@@ -42,7 +51,8 @@ def zones_lines(z: Any) -> list:
             t = str(row.get("fill_time") or "")[11:16]
             out.append(f"• {name} <code>{_t(row.get('level'))}</code>: ✅ نُفّذت عند <code>{_t(row.get('fill_price'))}</code>" + (f" ({t} UTC)" if t else ""))
         elif st == "CANCELLED":
-            out.append(f"• {name} <code>{_t(row.get('level'))}</code>: أُلغيت (انتهت الصفقة قبل ملامستها)")
+            why = _CANCEL_AR.get(row.get("cancel_reason"), "انتهت الصفقة قبل ملامستها")
+            out.append(f"• {name} <code>{_t(row.get('level'))}</code>: أُلغيت ({why})")
         else:
             out.append(f"• {name} <code>{_t(row.get('level'))}</code>: لم تُلمس")
     if n:
@@ -64,13 +74,14 @@ def zones_lines(z: Any) -> list:
         out.append("مقارنة بسعر واحد: " + " · ".join(f"{_ZONE_AR[k]} {_r(b[k].get('r_multiple'))}" for k in ("UPPER", "MIDDLE", "LOWER") if k in b and b[k].get("r_multiple") is not None))
     notes = []
     if z.get("gap_through_stop_no_entry"):
-        notes.append("فجوة سعرية فتحت عند الوقف أو خلفه: لم يدخل (الوقف يغلب)")
+        ref = z.get("reference_price")
+        notes.append("سعر بداية المحاكاة" + (f" <code>{_t(ref)}</code>" if ref else "") + " عند الوقف أو دونه: لم يدخل (الوقف يغلب)")
     if z.get("interval") and z.get("interval") not in ("1m",):
         notes.append(f"الدقة {z['interval']}")
     if int(z.get("ambiguous_same_candle") or 0):
         notes.append("ترتيب الهدف والدخول داخل الشمعة نفسها غير محسوم (لم يُحتسب في تلك الشمعة)")
     if z.get("coverage") and str(z.get("coverage")).upper() not in ("FULL", "NONE"):
-        notes.append("تغطية بيانات ناقصة")
+        notes.append(f"تغطية بيانات الأسعار للمناطق: {_t(z.get('coverage'))} (غير كاملة)")
     if notes:
         out.append("ℹ️ " + " · ".join(notes))
     return out
