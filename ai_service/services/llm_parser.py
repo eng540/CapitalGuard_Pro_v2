@@ -30,7 +30,8 @@ In ALL cases, extract the ORIGINAL trade setup parameters.
 Mapping Rules:
 - Side: "BUY", "LONG", "🟢", "📈" -> "LONG". "SELL", "SHORT", "🔴", "📉" -> "SHORT".
 - Entry: If multiple entries or a range, "entry" is the first number written and "entry_high" is the other end of the range
-  (the second number written). Use null for "entry_high" when the text states a single entry price.
+  (the second number written). Separate entries (Entry 1: 100, Entry 2: 98) are NOT a range: "entry_high" is null unless the
+  text itself says range, zone, or writes two numbers joined by a dash or "to". Use null when the text states one entry.
 - Hold targets: a long-term / HODL / "hold" target, usually a range such as "HODL Target $0.38 - $0.50", is NOT a take-profit.
   Do not put it in "targets"; give it as "hold_target": {"low": 0.38, "high": 0.50} (null when absent).
 - Stop type: when the text says the stop is a candle CLOSE ("daily close below", "4H close", "إغلاق يومي"), set

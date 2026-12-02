@@ -40,8 +40,15 @@ def test_new_optional_fields_survive_normalization():
     raw = json.dumps({"asset": "FETUSDT", "side": "LONG", "entry": 0.151, "entry_high": 0.193, "stop_loss": 0.144,
                       "targets": [{"price": 0.228}], "hold_target": {"low": 0.38, "high": 0.5}, "stop_close": "1d"})
     verdict, data = p._classify_llm_output(raw)
-    assert verdict == "ok" and data["stop_close"] == "1d" and data["hold_target"]["high"] == "0.5" or data["hold_target"]["high"] == 0.5
-    assert str(data["entry_high"]) == "0.193"
+    assert verdict == "ok"
+    assert data["stop_close"] == "1d"
+    assert Decimal(str(data["hold_target"]["high"])) == Decimal("0.5")
+    assert Decimal(str(data["entry_high"])) == Decimal("0.193")
+    from schemas import ParsedDataResponse
+    resp = ParsedDataResponse(asset="FETUSDT", side="LONG", entry="0.151", stop_loss="0.144", entry_high=str(data["entry_high"]),
+                              targets=[{"price": "0.228", "close_percent": 100.0}], hold_target=data["hold_target"], stop_close=data["stop_close"])
+    dumped = resp.model_dump() if hasattr(resp, "model_dump") else resp.dict()
+    assert dumped["entry_high"] == "0.193" and dumped["stop_close"] == "1d" and dumped["hold_target"]["low"] is not None
 
 
 @pytest.mark.parametrize("lit", ["1e999999999", "1e-999999999", "1e400", "1e-400", "0." + "0" * 60 + "1"])
@@ -71,3 +78,9 @@ def test_cg_side_accepts_string_prices_end_to_end():
     loc = SimpleNamespace(data={}, parse_status="UNPARSED", parser_path="regex")
     d = asyncio.run(r.route_text_ai_first(loc, "PEPEUSDT SHORT Entry 0.0000036 SL 0.0000038", call))
     assert d.outcome == r.AI_PARSED and d.data["financial_consistency"]["is_consistent"] is True
+
+
+def test_ladder_of_separate_entries_is_not_a_range_and_prompt_says_so():
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService as S
+    assert S._text_entry_range_second("Entry 1: 100\nEntry 2: 98", "100") is None
+    assert "Separate entries" in p.SYSTEM_PROMPT_TEXT
