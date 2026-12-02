@@ -31,6 +31,7 @@ _CLOSE_DIR = r"(?:فوق|أعلى|اعلى|تحت|أسفل|اسفل|بتحت|abo
 _CONDITIONAL_CLOSE = re.compile(
     rf"{_STOP_CTX}[^.\n]{{0,30}}?(?:daily|weekly|monthly|4h)?\s*(?:candle\s*)?\bcloses?\b(?:\s*on\s*(?:a\s*)?(?:daily|weekly|monthly)\s*(?:candle\s*)?)?\s*{_CLOSE_DIR}"
     rf"|{_STOP_CTX}[^.\n]{{0,30}}?[إا]غلاق\s*(?:{_CLOSE_TF}\s*)?{_CLOSE_DIR}"
+    rf"|{_STOP_CTX}[^.\n]{{0,40}}?(?:مشروط|بشرط)\s*(?:ب)?[إا]غلاق\s*[:=]?\s*(?:{_CLOSE_TF}|\d{{1,2}}\s*[hd]\b|[hd]\d{{1,2}}\b)"
     rf"|[إا]غلاق\s*{_CLOSE_TF}\s*{_CLOSE_DIR}"
     rf"|\b(?:daily|weekly|monthly|4h)\s*close\s*{_CLOSE_DIR}",
     re.IGNORECASE,

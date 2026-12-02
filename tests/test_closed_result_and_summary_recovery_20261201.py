@@ -101,3 +101,13 @@ def test_unknown_run_status_is_pending_not_failed_and_missing_materialization_is
     db_session.execute(delete(HistoricalReplayRun)); db_session.execute(delete(HistoricalSignalMaterialization)); db_session.flush()
     gone = HistoricalForwardingService._item_from_db(db_session, receipt)
     assert gone["status"] == "NOT_MATERIALIZED" and gone["reason"] == "NO_MATERIALIZATION_RECORD"
+
+
+def test_arabic_stop_conditional_on_candle_close_is_not_a_close_event():
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService as F
+    post = open_ar = "العملة: #AR/USDT\nالدخول: 32.7\nهدف 1: 36.\nوقف الخسارة : 31.7 بنسبه 3.06%\nوقف الخسارة مشروط بإغلاق: 4H\nملاحظة: رفع الوقف وجنى ربح"
+    assert F._event_relation(post) == ("INITIAL_SIGNAL", "INITIAL_SIGNAL")
+    assert F._event_relation("الوقف بشرط إغلاق 1D تحت 31.7\nدخول 32")[0] == "INITIAL_SIGNAL"
+    # real close reports stay close events
+    assert F._event_relation("تم إغلاق الصفقة بربح 10%")[0] == "CLOSE"
+    assert F._event_relation("Trade closed at 78000")[0] == "CLOSE"
