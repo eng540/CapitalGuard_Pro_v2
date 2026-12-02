@@ -111,3 +111,11 @@ def test_arabic_stop_conditional_on_candle_close_is_not_a_close_event():
     # real close reports stay close events
     assert F._event_relation("تم إغلاق الصفقة بربح 10%")[0] == "CLOSE"
     assert F._event_relation("Trade closed at 78000")[0] == "CLOSE"
+
+
+def test_conditional_stop_exemption_never_hides_a_real_close_report():
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService as F
+    assert F._event_relation("تم إغلاق الصفقة على وقف الخسارة")[0] == "CLOSE"
+    assert F._event_relation("ضرب وقف الخسارة وتم إغلاق الصفقة")[0] == "CLOSE"
+    assert F._event_relation("تم إغلاق الصفقة بربح 10%\nالدخول القادم بشرط ثبات السعر")[0] == "CLOSE"
+    assert F._event_relation("وقف الخسارة 31.7 مشروط بإغلاق 4H\nتم إغلاق الصفقة بربح")[0] == "CLOSE"
