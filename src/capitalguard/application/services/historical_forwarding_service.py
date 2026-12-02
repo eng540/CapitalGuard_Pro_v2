@@ -709,11 +709,19 @@ class HistoricalForwardingService:
             run = replay.get("run") if isinstance(replay, dict) else None
             kept = replay.get("measurement_candles") if isinstance(replay, dict) else None
             prov = provider
+            # Series: the signal's own market is never switched (inferred-from-leverage FUTURES included). Only when the
+            # signal has none, take the series the replay itself actually used (it redoes a run on SPOT when FUTURES
+            # cannot serve the symbol, e.g. PEPE trades as 1000PEPEUSDT there), so zones and replay share one series.
+            used_series = None
+            if not getattr(signal, "market", None) and isinstance(replay, dict):
+                used_series = str(replay.get("assumed_market") or "").upper() or None
             window_end = getattr(run, "exit_timestamp", None) or end
             kw = dict(asset=self.replay_service._provider_symbol(signal), market=self.replay_service._fetch_market(signal),
                       side=str(signal.side or ""), entry=signal.entry, entry_high=high, stop_loss=signal.stop_loss,
                       targets=[t for t in (signal.targets or []) if isinstance(t, dict)],
                       decision_time=self._utc(signal.decision_timestamp), end_time=self._utc(window_end))
+            if used_series in ("FUTURES", "SPOT"):
+                kw["market"] = used_series
             z = compute_overlay(prov, candles=kept, **kw) if kept else {"status": "NEEDS_FETCH"}
             if isinstance(z, dict) and z.get("status") == "NEEDS_FETCH":
                 if budget <= 0:
@@ -725,14 +733,9 @@ class HistoricalForwardingService:
                     from .entry_zone_overlay import MAX_PAGES
                     prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
                 z = compute_overlay(prov, **kw)
-                # The replay itself redoes a run on SPOT when FUTURES cannot serve the symbol (PEPE and other micro
-                # assets trade as 1000x contracts on futures). An unstated market must give the zones the same series.
-                if (isinstance(z, dict) and z.get("status") in ("UNAVAILABLE", "NO_DATA") and kw.get("market") == "FUTURES"
-                        and not getattr(signal, "market", None)):
-                    z2 = compute_overlay(prov, **dict(kw, market="SPOT"))
-                    if isinstance(z2, dict) and z2.get("status") == "OK":
-                        z = z2
             if z:
+                if isinstance(z, dict) and z.get("status") == "OK":
+                    z["market_used"] = kw.get("market")
                 item["zones"] = z
         except Exception as exc:  # noqa: BLE001 - never breaks the replay item; only the type is logged
             logging.getLogger(__name__).warning("entry zones skipped: error_type=%s", type(exc).__name__)

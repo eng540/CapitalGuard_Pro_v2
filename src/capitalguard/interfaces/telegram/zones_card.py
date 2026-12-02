@@ -37,6 +37,8 @@ def zones_lines(z: Any) -> list:
     status = z.get("status")
     if status in ("UNAVAILABLE", "NO_DATA"):
         why = "لم تُحسب في هذه الدفعة (حد الجلب)" if z.get("reason") == "BUDGET" else "تعذّر حساب المناطق الآن (بيانات الأسعار غير متاحة)"
+        if z.get("reason") == "SCALE_MISMATCH":
+            why = "السعر لا يطابق نطاق الدخول"
         return ["", "<b>الدخول من ثلاث مناطق</b> (محاكاة، أوزان متساوية (افتراض))", "ℹ️ " + why + "."]
     if status == "UNUSABLE":
         why = {"target_inside_range": "هدف داخل نطاق الدخول", "stop_inside_range": "وقف داخل نطاق الدخول"}.get(z.get("reason"))
@@ -81,6 +83,8 @@ def zones_lines(z: Any) -> list:
             notes.append("سعر بداية المحاكاة" + (f" <code>{_t(gp or z.get('reference_price'))}</code>" if (gp or z.get("reference_price")) else "") + " عند الوقف أو دونه: لم يدخل (الوقف يغلب)")
         else:
             notes.append("فجوة: فتحت الشمعة عند" + (f" <code>{_t(gp)}</code>" if gp else "") + (f" ({gt} UTC)" if gt else "") + " عند الوقف أو دونه قبل أي دخول (الوقف يغلب)")
+    if str(z.get("market_used") or "").upper() == "SPOT":
+        notes.append("سلسلة SPOT")
     if z.get("interval") and z.get("interval") not in ("1m",):
         notes.append(f"الدقة {z['interval']}")
     if int(z.get("ambiguous_same_candle") or 0):

@@ -31,15 +31,18 @@ def C(i, o, h, l, c):
     return SimpleNamespace(open_time=T + timedelta(minutes=i), open=o, high=h, low=l, close=c)
 
 
-class FuturesFailsProvider:
-    def __init__(self):
+class SeriesProvider:
+    """Serves a series per market; FUTURES raises like Binance does for a micro asset (400)."""
+    def __init__(self, spot_price=70600):
         self.markets = []
+        self.spot_price = spot_price
 
     def fetch_with_coverage(self, **kw):
         self.markets.append(kw["market"])
         if kw["market"] == "FUTURES":
             raise RuntimeError("HTTP 400")
-        cs = [C(0, 70600, 70650, 70550, 70600), C(1, 70600, 70620, 69900, 70000), C(2, 70000, 71100, 69950, 71000)]
+        p = self.spot_price
+        cs = [C(0, p, p + 50, p - 50, p), C(1, p, p + 20, p - 700, p - 600), C(2, p - 600, p + 500, p - 650, p + 400)]
         return cs, "ep", SimpleNamespace(status=SimpleNamespace(value="FULL"))
 
 
@@ -56,15 +59,55 @@ def _sig(market):
     return SimpleNamespace(entry="70000", stop_loss="69500", side="LONG", market=market, targets=[{"price": "71000", "close_percent": 100}], decision_timestamp=T)
 
 
-def test_zones_fall_back_to_spot_when_futures_cannot_serve_an_unstated_market():
-    p = FuturesFailsProvider()
+def _attach(p, market, replay):
     item = {}
-    _svc()._attach_zones(item, SimpleNamespace(metadata_json=MD), _sig(None), {}, p, T + timedelta(hours=2), 3)
-    assert item["zones"]["status"] == "OK" and p.markets == ["FUTURES", "SPOT"]
+    budget = _svc()._attach_zones(item, SimpleNamespace(metadata_json=MD), _sig(market), replay, p, T + timedelta(hours=2), 3)
+    return item, budget
 
 
-def test_zones_do_not_switch_series_when_the_market_was_stated():
-    p = FuturesFailsProvider()
-    item = {}
-    _svc()._attach_zones(item, SimpleNamespace(metadata_json=MD), _sig("FUTURES"), {}, p, T + timedelta(hours=2), 3)
+def test_zones_use_the_series_the_replay_actually_used_and_say_so():
+    p = SeriesProvider()
+    item, budget = _attach(p, None, {"assumed_market": "SPOT", "market_fallback": True})
+    assert item["zones"]["status"] == "OK" and item["zones"]["market_used"] == "SPOT"
+    assert p.markets == ["SPOT"] and budget == 2  # one fetch, inside the batch budget
+    from capitalguard.interfaces.telegram.zones_card import zones_lines
+    assert "سلسلة SPOT" in "\n".join(zones_lines(item["zones"]))
+
+
+def test_zones_never_switch_series_without_the_replay_doing_so():
+    p = SeriesProvider()
+    item, _ = _attach(p, None, {})  # replay kept FUTURES (or no info): no silent switch to SPOT on an error
     assert item["zones"]["status"] == "UNAVAILABLE" and p.markets == ["FUTURES"]
+
+
+def test_a_market_on_the_signal_is_never_switched_even_when_the_replay_says_spot():
+    p = SeriesProvider()
+    item, _ = _attach(p, "FUTURES", {"assumed_market": "SPOT"})  # inferred-from-leverage FUTURES is stored on the signal
+    assert item["zones"]["status"] == "UNAVAILABLE" and p.markets == ["FUTURES"]
+
+
+def test_no_spot_fetch_when_the_batch_budget_is_spent():
+    p = SeriesProvider()
+    item = {}
+    _svc()._attach_zones(item, SimpleNamespace(metadata_json=MD), _sig(None), {"assumed_market": "SPOT"}, p, T + timedelta(hours=2), 0)
+    assert item["zones"] == {"status": "UNAVAILABLE", "reason": "BUDGET"} and p.markets == []
+
+
+def test_scale_guard_refuses_a_series_on_another_scale():
+    p = SeriesProvider(spot_price=70)  # 1000x off the entry range
+    item, _ = _attach(p, None, {"assumed_market": "SPOT"})
+    assert item["zones"]["status"] == "UNAVAILABLE" and item["zones"]["reason"] == "SCALE_MISMATCH"
+    from capitalguard.interfaces.telegram.zones_card import zones_lines
+    assert "السعر لا يطابق نطاق الدخول" in "\n".join(zones_lines(item["zones"]))
+
+
+def test_card_level_pepe_measurement_keeps_every_digit():
+    from capitalguard.interfaces.telegram.measurement_card import measurement_card
+    lv = Levels("SHORT", D("0.0000036"), D("0.0000038"), (D("0.00000325"), D("0.0000034"), D("0.0000035")), (D("0.5"), D("0.25"), D("0.25")))
+    m = measure(lv, [ev("ACTIVATED", 0, "0.0000036"), ev("TP1", 5, "0.00000325")])
+    text = measurement_card(m, header="H")
+    assert "0.0000036" in text and "0.00000325" in text and "0.0000034" in text and "0.00</code>" not in text
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    cand = {"asset": "PEPEUSDT", "side": "SHORT", "entry": "0.0000036", "stop_loss": "0.0000038", "targets": ["0.00000325", "0.0000034", "0.0000035"]}
+    card = build_single_result_card(cand, closed_result=None, replay_result={"replay_status": "COMPLETED", "measurement": m}).text
+    assert "0.00000325" in card and "0.0000036" in card and "0.00</code>" not in card

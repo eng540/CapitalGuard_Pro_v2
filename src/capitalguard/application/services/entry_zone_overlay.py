@@ -19,6 +19,9 @@ COARSE = frozenset({"15m", "30m", "1h", "2h", "4h", "1d"})  # coarser than 5m: f
 _LADDER = (("1m", 1), ("5m", 5), ("15m", 15), ("1h", 60), ("4h", 240), ("1d", 1440))
 
 
+SCALE_GUARD = 0.30  # first candle farther than 30% from the entry range: scale mismatch
+
+
 def choose_interval(start: datetime, end: datetime) -> str:
     minutes = max(1, int((end - start).total_seconds() // 60) + 1)
     for name, step in _LADDER:
@@ -95,6 +98,16 @@ def compute_overlay(
             return {"status": "UNAVAILABLE"}
     if not candles:
         return {"status": "NO_DATA", "interval": interval}
+    # Scale guard: a first candle priced far outside the entry range means the series is on another scale (a 1000x
+    # contract, a wrong symbol). Showing fills from it would be wrong, so say so instead.
+    try:
+        lo, hi = sorted((float(entry), float(entry_high)))
+        first = float(getattr(candles[0], "open", None) or getattr(candles[0], "close"))
+        gap = (lo - first) / lo if first < lo else ((first - hi) / hi if first > hi else 0.0)
+        if lo > 0 and gap > SCALE_GUARD:
+            return {"status": "UNAVAILABLE", "reason": "SCALE_MISMATCH", "interval": interval}
+    except (TypeError, ValueError, ZeroDivisionError) as exc:
+        logging.getLogger(__name__).warning("zones scale guard skipped: error_type=%s", type(exc).__name__)
     main = simulate_zones(side, entry, entry_high, stop_loss, targets, candles, start)
     if main.get("status") != "OK":
         return main
