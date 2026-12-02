@@ -18,7 +18,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
-from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first
+from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first, NO_LOCAL
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -484,9 +484,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                         parsed_status = ""
                         parsed_data = {}
                     else:
-                        parsed = parser.parse(record.get("raw_text"))
-                        parsed_status = parsed.parse_status
-                        parsed_data = dict(parsed.data or {}) if parsed_status == "PARSED" else {}
+                        parsed_status = ""  # rules reader stopped (owner 50594998): no local values in the display path
+                        parsed_data = {}
                 semantic_projection = record_metadata.get("semantic_projection") or ({} if canonical_signal else duplicate_resolution.get("previous_semantic_projection")) or {}
                 projection_canonical = semantic_projection.get("canonical") or {}
                 semantic_status = str(semantic_projection.get("status") or "").upper()
@@ -1056,19 +1055,16 @@ async def direct_historical_forward_handler(
             if live_rec is None and decision.stage:
                 live_rec = {"mode": _ST_MODE, "needs_review": True, "reasons": []}
         else:
-            # Routing contract (historical_ai_routing): local parser first, AI service only when local is not PARSED.
-            # Non-signal and provider failure are separate outcomes and are rejected BEFORE anything is staged.
-            local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
-            if ai_first_live() and ai_url:
-                # AI-first (single setting HISTORICAL_AI_ROUTING_MODE=AI_FIRST): the AI reading leads, the engines validate,
-                # the local parser is the fallback when AI is unavailable. Default OFF = the existing local-first path.
-                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
-                decision = await route_text_ai_first(local, forwarded_input.raw_text, _call)
-                # Verify the AI reading against the source BEFORE staging: an unbound price makes it PARTIAL (review).
-                decision, _contract = gate_ai_decision(decision, forwarded_input.raw_text, local)
-                live_rec = live_record(decision, forwarded_input.raw_text, local, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+            # Owner order 50594998: AI is the only reader. The local rules reader never runs; an AI failure is deferred
+            # (waiting card + sweeper retry), never answered with a rules reading.
+            if not ai_url:
+                decision = RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "ai_service", {}, "AI_PROVIDER_UNAVAILABLE")
+                live_rec = None
             else:
-                decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
+                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
+                decision = await route_text_ai_first(NO_LOCAL, forwarded_input.raw_text, _call)
+                decision, _contract = gate_ai_decision(decision, forwarded_input.raw_text, NO_LOCAL)
+                live_rec = live_record(decision, forwarded_input.raw_text, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
         if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":
             # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.

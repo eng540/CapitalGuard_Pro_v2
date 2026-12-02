@@ -89,9 +89,10 @@ class HistoricalWebIntakeService:
         return [field for field in required if not data.get(field)]
 
     def _preview_without_source(self, raw_text: str | None) -> dict[str, Any]:
-        parsed = self.parser.parse(raw_text or "")
-        data = parsed.data or {}
-        missing = self._missing_from_parser(data) if parsed.parse_status == "PARSED" else ["parse"]
+        # Rules reader stopped (owner 50594998): a web preview has no reading until the AI reads it.
+        parsed = None
+        data = {}
+        missing = ["parse"]
         return {
             "status": "SUCCESS" if parsed.parse_status == "PARSED" and not missing else "INCOMPLETE",
             "parse_status": parsed.parse_status,

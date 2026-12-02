@@ -125,6 +125,22 @@ def _consistency_report(consistency: FinancialConsistencyService | None, hydrate
         return None
 
 
+# Owner order 2026-12-02 (Telegram 50594998): the local rules reader is permanently stopped. A constant, not a setting:
+# no environment value can turn it back on. AI failure is retried, never answered by the rules reader.
+LOCAL_READER_ENABLED = False
+
+
+class _NoLocalReading:
+    parse_status = "UNPARSED"
+    parser_path = "none"
+    confidence_score = 0
+    data: dict = {}
+    errors: tuple = ()
+
+
+NO_LOCAL = _NoLocalReading()
+
+
 def local_authority_on() -> bool:
     """The local (rule-based) reading is frozen by default: the AI reading is the single record (owner decision
     2026-12-02). Setting HISTORICAL_LOCAL_AUTHORITY=1 restores the previous behaviour (local fills gaps, conflicts
@@ -372,6 +388,8 @@ async def route_text_ai_first(
         # result (failure_class names the cause, outcome LOCAL_*). When the AI answered (no signal), local never overrides.
         if not authority_local and ai_answered:
             return None
+        if not LOCAL_READER_ENABLED:
+            return None  # owner order 50594998: the local rules reader never produces a decision; AI failure = waiting for the reading
         if local_complete:
             return RoutingDecision(LOCAL_PARSED, True, "PARSED", local.parser_path, local.data, failure)
         if local_keeper:

@@ -33,6 +33,7 @@ class HistoricalSignalMaterializationService:
         """The regex candidates carry no per-target share (close_percent 0). When the deterministic parser read a full set of
         shares from the message itself (every target has one, summing to 100) and its target prices are the same ones,
         the shares are the source's own allocation: keep them even if a model reading disagrees (that stays a note)."""
+        return target_values  # rules reader stopped (owner 50594998): allocations never come from it
         try:
             from capitalguard.application.services.historical_parser_service import HistoricalParserService
             from capitalguard.application.services.parsing_service import ParsingService

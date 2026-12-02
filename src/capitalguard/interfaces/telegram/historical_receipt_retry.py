@@ -234,7 +234,7 @@ async def attempt(receipt_id: int, bot) -> str:
 
             ai_url = os.getenv("AI_SERVICE_URL")
             if ai_url:
-                local = HistoricalParserService(ParsingService(ParsingRepository)).parse(job["raw_text"])
+                from capitalguard.application.services.historical_ai_routing import NO_LOCAL as local  # rules reader stopped (owner 50594998)
                 record = await run_shadow(local, job["raw_text"], make_http_ai_call(ai_url, job["user_id"], ai_only=True))
                 landed = await asyncio.to_thread(_finish_text, job, record)
         if landed:
