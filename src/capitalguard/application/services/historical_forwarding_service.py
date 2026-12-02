@@ -1119,90 +1119,102 @@ class HistoricalForwardingService:
 
             # Network/provider work happens after the G5 savepoint has released.
             interval = self._auto_replay_interval(start, end)
-            try:
-                with session.begin_nested():
-                    replay = self.replay_service.replay_g6(
-                        session,
-                        signal_id=signal.id,
-                        materialization_id=materialization.id,
-                        start=start,
-                        replay_end=end,
-                        interval=interval,
-                        limit=limit,
-                        provider=provider,
+            if interval == "1d":
+                # A first-time forward of an old signal takes the same adaptive path as a re-forward (daily to find the day, 1m to resolve it).
+                interval = "1m"
+            adaptive_fallback_used = False
+            while True:
+                try:
+                    with session.begin_nested():
+                        replay = self.replay_service.replay_g6(
+                            session,
+                            signal_id=signal.id,
+                            materialization_id=materialization.id,
+                            start=start,
+                            replay_end=end,
+                            interval=interval,
+                            limit=limit,
+                            provider=provider,
+                        )
+                        item["market_assumed"] = bool(replay.get("market_assumed"))
+                        item["assumed_market"] = replay.get("assumed_market")
+                        item["market_fallback"] = bool(replay.get("market_fallback"))
+                        events = replay.get("events") or []
+                        result_status = str(replay.get("status") or "FAILED")
+                        run = replay.get("run")
+                        coverage = replay.get("coverage")
+                        coverage_status = getattr(run, "coverage_status", None) or (coverage.status.value if coverage else None)
+                        coverage_ratio = getattr(run, "coverage_ratio", None)
+                        if coverage_ratio is None and coverage is not None:
+                            coverage_ratio = coverage.coverage_ratio
+                        actual_start = getattr(run, "actual_start", None) or (coverage.actual_start if coverage else None)
+                        actual_end = getattr(run, "actual_end", None) or (coverage.actual_end if coverage else None)
+                        item.update({
+                            "status": "REPLAYED" if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} else "REPLAY_PARTIAL" if result_status == "REPLAY_PARTIAL" else "REPLAY_FAILED",
+                            "replay_status": result_status,
+                            "event_count": len(events),
+                            "last_event": getattr(events[-1], "event_type", None) if events else None,
+                            "lifecycle_status": self._lifecycle_status(signal, events),
+                            "interval": interval,
+                            "coverage_status": coverage_status,
+                            "replay_run_id": getattr(run, "id", None),
+                            "coverage_ratio": coverage_ratio,
+                            "coverage_start": actual_start.isoformat() if actual_start else None,
+                            "coverage_end": actual_end.isoformat() if actual_end else None,
+                            "decision_time_source": (getattr(materialization, "provenance_json", None) or {}).get("decision_time_source"),
+                            "decision_timestamp": self._utc(signal.decision_timestamp).isoformat(),
+                        })
+                        replay_statuses.append(result_status)
+                        self._attach_measurement(item, signal, events, replay, result_status, start)
+                        if result_status == "FAILED":
+                            # The provider/validation message is one of our own static strings (never a raw upstream body).
+                            failure_reason = str(replay.get("failure_reason") or getattr(run, "failure_reason", None) or "")[:200]
+                            item["failure_reason"] = failure_reason or None
+                            # Only a provider failure reaches here (other exceptions are re-raised by the replay service).
+                            item["failure_code"] = "PROVIDER_UNAVAILABLE"
+                            logging.getLogger(__name__).warning(
+                                "G6 replay run failed: receipt_id=%s signal_id=%s interval=%s reason=%s",
+                                receipt.id, signal.id, interval, failure_reason or "-")
+                        if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
+                            pass
+                        elif result_status == "REPLAY_PARTIAL":
+                            partial += 1
+                        elif result_status == "REPLAY_FAILED":
+                            failed += 1
+                        else:
+                            failed += 1
+                    break
+                except Exception as exc:
+                    if not adaptive_fallback_used and interval != "1m" and not isinstance(exc, HistoricalSignalValidationError):
+                        adaptive_fallback_used = True
+                        logging.getLogger(__name__).warning("G6 replay retry on adaptive path: receipt_id=%s from_interval=%s detail=%s", receipt.id, interval, _safe_error_detail(exc))
+                        interval = "1m"
+                        continue
+                    logging.getLogger(__name__).error(
+                        "G6 batch replay failed (%s): receipt_id=%s signal_id=%s materialization_id=%s "
+                        "interval=%s replay_end=%s validation_reason=%s detail=%s",
+                        type(exc).__name__,
+                        receipt.id,
+                        getattr(signal, "id", None),
+                        getattr(materialization, "id", None),
+                        interval,
+                        end.isoformat(),
+                        _safe_validation_reason(exc),
+                        _safe_error_detail(exc),
                     )
-                    item["market_assumed"] = bool(replay.get("market_assumed"))
-                    item["assumed_market"] = replay.get("assumed_market")
-                    item["market_fallback"] = bool(replay.get("market_fallback"))
-                    events = replay.get("events") or []
-                    result_status = str(replay.get("status") or "FAILED")
-                    run = replay.get("run")
-                    coverage = replay.get("coverage")
-                    coverage_status = getattr(run, "coverage_status", None) or (coverage.status.value if coverage else None)
-                    coverage_ratio = getattr(run, "coverage_ratio", None)
-                    if coverage_ratio is None and coverage is not None:
-                        coverage_ratio = coverage.coverage_ratio
-                    actual_start = getattr(run, "actual_start", None) or (coverage.actual_start if coverage else None)
-                    actual_end = getattr(run, "actual_end", None) or (coverage.actual_end if coverage else None)
+                    # Type only: raw provider/runtime exception text is not safe API output.
+                    error_message = f"[{type(exc).__name__}] replay failed; G5 evidence was preserved."
                     item.update({
-                        "status": "REPLAYED" if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} else "REPLAY_PARTIAL" if result_status == "REPLAY_PARTIAL" else "REPLAY_FAILED",
-                        "replay_status": result_status,
-                        "event_count": len(events),
-                        "last_event": getattr(events[-1], "event_type", None) if events else None,
-                        "lifecycle_status": self._lifecycle_status(signal, events),
+                        "status": "REPLAY_FAILED",
+                        "replay_status": "FAILED",
+                        "reason": error_message,
+                        "error_type": type(exc).__name__,
+                        "error_message": "replay failed",
                         "interval": interval,
-                        "coverage_status": coverage_status,
-                        "replay_run_id": getattr(run, "id", None),
-                        "coverage_ratio": coverage_ratio,
-                        "coverage_start": actual_start.isoformat() if actual_start else None,
-                        "coverage_end": actual_end.isoformat() if actual_end else None,
-                        "decision_time_source": (getattr(materialization, "provenance_json", None) or {}).get("decision_time_source"),
-                        "decision_timestamp": self._utc(signal.decision_timestamp).isoformat(),
+                        "replay_end": end.isoformat(),
                     })
-                    replay_statuses.append(result_status)
-                    self._attach_measurement(item, signal, events, replay, result_status, start)
-                    if result_status == "FAILED":
-                        # The provider/validation message is one of our own static strings (never a raw upstream body).
-                        failure_reason = str(replay.get("failure_reason") or getattr(run, "failure_reason", None) or "")[:200]
-                        item["failure_reason"] = failure_reason or None
-                        # Only a provider failure reaches here (other exceptions are re-raised by the replay service).
-                        item["failure_code"] = "PROVIDER_UNAVAILABLE"
-                        logging.getLogger(__name__).warning(
-                            "G6 replay run failed: receipt_id=%s signal_id=%s interval=%s reason=%s",
-                            receipt.id, signal.id, interval, failure_reason or "-")
-                    if result_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"}:
-                        pass
-                    elif result_status == "REPLAY_PARTIAL":
-                        partial += 1
-                    elif result_status == "REPLAY_FAILED":
-                        failed += 1
-                    else:
-                        failed += 1
-            except Exception as exc:
-                logging.getLogger(__name__).error(
-                    "G6 batch replay failed (%s): receipt_id=%s signal_id=%s materialization_id=%s "
-                    "interval=%s replay_end=%s validation_reason=%s detail=%s",
-                    type(exc).__name__,
-                    receipt.id,
-                    getattr(signal, "id", None),
-                    getattr(materialization, "id", None),
-                    interval,
-                    end.isoformat(),
-                    _safe_validation_reason(exc),
-                    _safe_error_detail(exc),
-                )
-                # Type only: raw provider/runtime exception text is not safe API output.
-                error_message = f"[{type(exc).__name__}] replay failed; G5 evidence was preserved."
-                item.update({
-                    "status": "REPLAY_FAILED",
-                    "replay_status": "FAILED",
-                    "reason": error_message,
-                    "error_type": type(exc).__name__,
-                    "error_message": "replay failed",
-                    "interval": interval,
-                    "replay_end": end.isoformat(),
-                })
-                failed += 1
+                    failed += 1
+                break
 
             items.append(item)
             self._log_receipt_decision(receipt, item=item, decision="REPLAY")
