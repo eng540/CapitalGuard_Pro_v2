@@ -1225,7 +1225,7 @@ async def direct_historical_forward_handler(
     try:
         await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
     except Exception:
-        if st_stored == WRITTEN and live_rec.get("mode") != _ST_MODE:
+        if st_stored == WRITTEN and live_rec.get("mode") != _ST_MODE and not live_rec.get("failure_class"):
             # The early record must not make a failed receipt look finished to the retry sweeper: take it back.
             try:
                 md = dict(getattr(receipt, "metadata_json", None) or {})
