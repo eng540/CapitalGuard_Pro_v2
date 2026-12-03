@@ -885,9 +885,13 @@ class HistoricalMarketReplayService:
         }
         run.completed_at = datetime.now(timezone.utc)
         session.flush()
-        coverage = self._coverage_from_candles(start=macro_start, end=end_utc, interval="1d", candles=[
-            MarketCandle(asset=self._provider_symbol(signal), market=signal.market, open_time=t, open=Decimal("1"), high=Decimal("1"), low=Decimal("1"), close=Decimal("1"), volume=Decimal("1"), data_source="ADAPTIVE_MACRO") for t in macro_times
-        ])
+        if macro_start >= end_utc:
+            # Same-day signal: the daily macro range (which starts tomorrow 00:00) is empty; no span to measure.
+            coverage = None
+        else:
+            coverage = self._coverage_from_candles(start=macro_start, end=end_utc, interval="1d", candles=[
+                MarketCandle(asset=self._provider_symbol(signal), market=signal.market, open_time=t, open=Decimal("1"), high=Decimal("1"), low=Decimal("1"), close=Decimal("1"), volume=Decimal("1"), data_source="ADAPTIVE_MACRO") for t in macro_times
+            ])
         return {"run": run, "events": all_events, "status": run.status, "replayed": not created, "coverage": coverage}
 
     @staticmethod

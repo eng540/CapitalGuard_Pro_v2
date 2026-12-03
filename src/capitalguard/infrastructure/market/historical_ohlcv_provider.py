@@ -142,8 +142,9 @@ class BinanceHistoricalOhlcvProvider:
         """Fetch exactly one bounded critical-day minute window; never targets the next day."""
         start_utc, end_utc = self._normalize_bounds(start, end)
         day_end = start_utc.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        bounded_end = min(end_utc, day_end) - timedelta(microseconds=1)
-        bounded_end = bounded_end.replace(second=0, microsecond=0)
+        # Floor to the completed-minute grid FIRST, then step back one microsecond so the still-open minute is excluded.
+        # (Flooring after the step lost a whole minute: a post made in the last completed minute got start >= end.)
+        bounded_end = min(end_utc, day_end).replace(second=0, microsecond=0) - timedelta(microseconds=1)
         return self.fetch_with_coverage(
             asset=asset,
             market=market,
