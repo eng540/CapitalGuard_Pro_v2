@@ -102,7 +102,38 @@ class BinanceHistoricalOhlcvProvider:
             candle_times=(candle.open_time for candle in candles),
             interval=interval_duration,
         )
+        coverage = self._exclusive_end_intraday_coverage(coverage, candles, start_utc, end_utc, interval_duration)
         return candles, endpoint, coverage
+
+    @staticmethod
+    def _exclusive_end_intraday_coverage(coverage, candles, start_utc, end_utc, interval_duration):
+        """Intraday windows are asked with an exclusive end (23:59:59.999999 for a full day), so the candle that OPENS at the
+        window start belongs to the window and the one that opens at the end boundary does not. The coverage grid labels
+        the other way round (start+1m..end), which made every complete multi-day minute fetch look PARTIAL_WINDOW (1440 of 1440
+        candles) and turned every post-activation old replay into 'open / data ended'. Re-evaluate by open time ONLY when
+        every open minute inside the window is present; any real gap keeps the original verdict."""
+        if interval_duration >= timedelta(days=1) or not candles:
+            return coverage
+        step = interval_duration
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        steps = -((epoch - start_utc) // step)  # ceil((start - epoch) / step)
+        first = epoch + step * steps
+        last_steps = (end_utc - epoch) // step
+        last = epoch + step * last_steps
+        if last + step - timedelta(microseconds=1) > end_utc:
+            last -= step  # the candle opened at `last` would still be running at the exclusive end
+        if last < first:
+            return coverage
+        expected = int((last - first) // step) + 1
+        opens = {candle.open_time for candle in candles}
+        if any((first + step * index) not in opens for index in range(expected)):
+            return coverage
+        return calculate_historical_coverage(
+            requested_start=first - timedelta(microseconds=1),
+            requested_end=last + step - timedelta(microseconds=1),
+            candle_times=(first + step * index for index in range(expected)),
+            interval=step,
+        )
 
     def fetch_daily(
         self,
