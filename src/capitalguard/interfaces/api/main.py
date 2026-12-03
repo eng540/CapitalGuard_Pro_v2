@@ -270,6 +270,11 @@ async def on_startup():
     app.state.ready = False
     app.state.degraded_tasks.clear()
     log.info("🚀 Application startup sequence initiated...")
+    try:
+        from capitalguard.application.services.loop_freeze_watchdog import start_loop_freeze_watchdog
+        start_loop_freeze_watchdog(asyncio.get_running_loop())
+    except Exception as _exc:
+        log.warning("LoopFreezeWatchdog not started (%s)", type(_exc).__name__)
 
     validate_security_settings()
     r5_controls = validate_r5_noncommercial_controls()
