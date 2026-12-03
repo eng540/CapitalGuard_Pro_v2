@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
@@ -36,6 +36,26 @@ _CONDITIONAL_CLOSE = re.compile(
     rf"|\b(?:daily|weekly|monthly|4h)\s*close\s*{_CLOSE_DIR}",
     re.IGNORECASE,
 )
+
+
+SHADOW_LOCK_WAIT_MS = 3000
+
+
+def _is_postgres(session: Session) -> bool:
+    try:
+        return session.get_bind().dialect.name == "postgresql"
+    except Exception:
+        return False
+
+
+def _short_lock_wait(session: Session) -> None:
+    if _is_postgres(session):
+        session.execute(text(f"SET LOCAL lock_timeout = {int(SHADOW_LOCK_WAIT_MS)}"))
+
+
+def _restore_lock_wait(session: Session) -> None:
+    if _is_postgres(session):
+        session.execute(text("RESET lock_timeout"))
 
 @dataclass(frozen=True)
 class DiscoveredSource:
@@ -100,6 +120,11 @@ class FrictionlessIngestionService:
                 "CANONICAL",
             )
 
+        # The shadow-channel row is shared by every forward from one source. The bot handles several forwards on ONE event
+        # loop with this synchronous session: a second forward waiting for the row lock that the first (suspended on an
+        # await, transaction still open) holds would freeze the whole loop forever. Wait at most a few seconds, then fail
+        # (the handler's retry path runs it again) instead of blocking the loop.
+        _short_lock_wait(session)
         shadow = session.execute(
             select(HistoricalShadowChannel).where(
                 HistoricalShadowChannel.telegram_channel_id == channel_id
@@ -128,6 +153,7 @@ class FrictionlessIngestionService:
             shadow.last_seen_at = now
         shadow.sample_count = int(shadow.sample_count or 0) + 1
         session.flush()
+        _restore_lock_wait(session)
         return DiscoveredSource(
             channel_id,
             shadow.title or title,
