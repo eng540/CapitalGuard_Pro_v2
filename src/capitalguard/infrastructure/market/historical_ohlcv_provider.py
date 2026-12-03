@@ -122,6 +122,11 @@ class BinanceHistoricalOhlcvProvider:
         """
         start_utc, end_utc = self._normalize_bounds(start, end)
         aligned_start = start_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        if end_utc == end_utc.replace(hour=0, minute=0, second=0, microsecond=0):
+            # An end exactly on a UTC midnight is the NEXT window's first daily candle (windows are chunked back to back).
+            # The provider treats end as inclusive, so after the last candle its paging would request start == end and the
+            # bounds validator rejects it (old posts spanning more than one 365-day chunk). Keep the window to the day before.
+            end_utc = end_utc - timedelta(microseconds=1)
         return self.fetch_with_coverage(
             asset=asset,
             market=market,
