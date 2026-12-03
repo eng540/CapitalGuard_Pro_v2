@@ -503,6 +503,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     "targets": projection_canonical.get("targets") or [],
                     "market": projection_canonical.get("market"),
                     "entry_high": projection_canonical.get("entry_high"),
+                    "stop_close": projection_canonical.get("stop_close"),
                 }
                 if st_rec is not None:
                     parsed_status = "PARSED" if semantic_status == "SUCCESS" else "PARTIAL"
@@ -822,6 +823,8 @@ def _card_data_with_reading(parsed_data: dict, materialized_data: dict, reading:
     high = (materialized_data or {}).get("entry_high")
     if high and not merged.get("entry_high") and str((materialized_data or {}).get("entry")) == str(merged.get("entry")):
         merged["entry_high"] = high  # same entry in both sources: the stated range's second price is display-only
+    if (materialized_data or {}).get("stop_close") and not merged.get("stop_close"):
+        merged["stop_close"] = materialized_data["stop_close"]
     merged["semantic_status"] = READING_STATUS
     return merged
 

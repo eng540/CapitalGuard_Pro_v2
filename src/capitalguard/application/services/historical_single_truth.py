@@ -116,7 +116,7 @@ def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
             "targets": [_plain_num(t["price"]) for t in d.get("targets", [])],
             "target_levels": [{"price": _plain_num(t["price"]), "price_to": _plain_num(t.get("price_to")), "pct": _plain_num(t.get("pct"))} for t in r.targets], "market": d.get("market"),
             "entry_high": (_plain_num(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
-            "leverage": d.get("leverage")}
+            "leverage": d.get("leverage"), "stop_close": r.stop_close}
 
 
 def _record(out: S.Outcome, needs_review: bool, reasons: list) -> dict[str, Any]:
@@ -247,6 +247,8 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
                  "stop_loss": r.get("stop_loss"), "targets": list(r.get("targets") or []), "leverage": r.get("leverage")}
     if r.get("entry_high"):
         canonical["entry_high"] = r["entry_high"]
+    if r.get("stop_close"):
+        canonical["stop_close"] = r["stop_close"]
     missing = [k for k in _REQUIRED if not canonical.get(k)]
     explicit = r.get("market")
     from capitalguard.interfaces.telegram.leverage_text import valid_leverage

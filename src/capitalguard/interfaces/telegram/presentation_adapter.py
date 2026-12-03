@@ -362,6 +362,9 @@ def build_card(
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
         f"وقف الخسارة: <code>{_text(stop_loss)}</code>",
     ]
+    _sc = str(_value(candidate, "stop_close") or "").lower()
+    if _sc and _sc[:-1].isdigit() and _sc[-1] in "mhd":
+        lines.append(f"الوقف مشروط بإغلاق شمعة {_sc.upper()} (لا يُفعَّل باللمس)")
     if _split_not_stated(targets):
         lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
     leverage = _value(candidate, "leverage")

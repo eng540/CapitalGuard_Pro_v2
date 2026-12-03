@@ -154,6 +154,7 @@ class HistoricalSignalMaterializationService:
                               "pct_observed": level.get("pct") is not None, "index": i}
                              for i, level in enumerate(levels, 1)]
             stated_market = r.get("market")
+            stop_close = r.get("stop_close")
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",
             evidence_id=revision.evidence_id,
@@ -190,6 +191,7 @@ class HistoricalSignalMaterializationService:
                     "source_timestamp": source_timestamp.isoformat() if source_timestamp is not None else None,
                     "decision_time_source": decision_time_source,
                     "decision_timestamp": decision_time.isoformat(),
+                    **({"stop_close": stop_close} if st_projection is not None and stop_close else {}),
                 },
             )
             session.add(materialization)
