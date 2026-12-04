@@ -41,7 +41,7 @@ def retry_enabled() -> bool:
 
 
 def failure_kind(meta) -> str | None:
-    """TEXT when the stored AI record is a provider failure, IMAGE when staging marked an image read failure."""
+    """TEXT when the stored AI record is a provider failure or no verdict was ever stored; IMAGE when staging marked an image read failure."""
     if not isinstance(meta, dict):
         return None
     rec = meta.get("ai_routing")
@@ -53,12 +53,20 @@ def failure_kind(meta) -> str | None:
         return "TEXT" if (rf.get("class") in IMAGE_PROVIDER_CODES and "ai_routing" not in meta) else None
     if isinstance(rf, dict) and rf.get("class") in IMAGE_PROVIDER_CODES:
         return "IMAGE"
+    if "ai_routing" not in meta and "ai_read_failure" not in meta:
+        # No verdict was ever stored (the reading never landed, like receipt 98): the same bounded re-read, on a
+        # longer first delay so a receipt whose first pass is still working is never doubled.
+        return "TEXT"
     return None
+
+
+NO_RECORD_MIN_AGE_SECONDS = 900
 
 
 def is_due(meta, created_at, now=None) -> bool:
     now = now or datetime.now(timezone.utc)
-    if failure_kind(meta) is None or created_at is None:
+    kind = failure_kind(meta)
+    if kind is None or created_at is None:
         return False
     state = (meta or {}).get("ai_retry") or {}
     if state.get("notified"):
@@ -71,6 +79,8 @@ def is_due(meta, created_at, now=None) -> bool:
     age = (now - created_at).total_seconds()
     if age < MIN_AGE_SECONDS or age > MAX_AGE_SECONDS:
         return False
+    if "ai_routing" not in (meta or {}) and "ai_read_failure" not in (meta or {}) and age < NO_RECORD_MIN_AGE_SECONDS:
+        return False  # no verdict stored yet: the first re-read waits until any in-flight first pass has surely ended
     last = state.get("last_at")
     since = (now - datetime.fromisoformat(last)).total_seconds() if last else age
     return since >= DELAYS_SECONDS[n]
@@ -275,12 +285,18 @@ def _candidate_ids() -> list:
     now = datetime.now(timezone.utc)
     with session_scope() as s:
         rows = s.execute(
-            select(R.id, R.metadata_json, R.created_at).where(
+            select(R.id, R.metadata_json, R.created_at, R.raw_text).where(
                 R.validation_status == "STAGED", R.evidence_id.is_(None),
                 R.created_at < now - timedelta(seconds=MIN_AGE_SECONDS), R.created_at > now - timedelta(seconds=MAX_AGE_SECONDS),
             ).order_by(R.id).limit(200)
         ).all()
-    return [i for i, meta, created in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and is_due(meta, created, now)]
+    def eligible(i, meta, created, raw_text):
+        if not isinstance(meta, dict) or meta.get("intake_mode") != "DIRECT_AUTO":
+            return False
+        if "ai_routing" not in meta and "ai_read_failure" not in meta and not (raw_text or "").strip():
+            return False  # a no-record media-only receipt has nothing for the text re-read
+        return is_due(meta, created, now)
+    return [i for i, meta, created, raw_text in rows if eligible(i, meta, created, raw_text)]
 
 
 async def sweep_callback(context) -> None:

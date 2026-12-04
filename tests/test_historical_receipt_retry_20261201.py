@@ -298,3 +298,20 @@ def test_ready_counts_marked_receipt_until_resolved_then_reports_give_up_as_left
         s.commit()
         assert m._count_stuck_receipts(s) == 1
         assert m._count_left_receipts(s) == 1
+
+
+def test_a_receipt_with_no_verdict_record_at_all_is_retried_then_times_out():
+    # Receipt-98 class: STAGED, the reading never landed, no ai_routing and no ai_read_failure stored.
+    from capitalguard.interfaces.telegram import historical_receipt_retry as rr
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    meta = {"intake_mode": "DIRECT_AUTO"}
+    fresh = now - timedelta(seconds=300)
+    assert rr.failure_kind(meta) == "TEXT"
+    assert not rr.is_due(meta, fresh, now)                     # an in-flight first pass is never doubled
+    old = now - timedelta(seconds=1200)
+    assert rr.is_due(meta, old, now)                           # after 15 min the bounded re-read starts
+    tried = {"intake_mode": "DIRECT_AUTO", "ai_retry": {"n": len(rr.DELAYS_SECONDS), "last_at": now.isoformat()}}
+    assert not rr.is_due(tried, old, now)                      # the queue is exhausted: no endless retry
+    done = {"intake_mode": "DIRECT_AUTO", "ai_retry": {"n": 1, "notified": "FAIL"}}
+    assert not rr.is_due(done, old, now)                       # the one final note ends it

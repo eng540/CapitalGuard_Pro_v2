@@ -608,5 +608,5 @@ def test_marker_ignored_once_a_record_exists_and_old_receipts_unchanged():
     from capitalguard.interfaces.telegram import historical_receipt_retry as rr
     marker = {"class": "provider_unavailable", "kind": "TEXT"}
     assert rr.failure_kind({"ai_read_failure": marker, "ai_routing": {"failure_class": None}}) is None
-    assert rr.failure_kind({"intake_mode": "DIRECT_AUTO"}) is None  # an old receipt with no marker stays out
+    assert rr.failure_kind({"intake_mode": "DIRECT_AUTO"}) == "TEXT"  # no verdict ever stored: the bounded re-read owns it (g)
     assert rr.failure_kind({"ai_read_failure": {"class": "provider_unavailable"}}) == "IMAGE"
