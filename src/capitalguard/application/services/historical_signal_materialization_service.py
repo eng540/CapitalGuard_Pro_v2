@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import logging
 from datetime import datetime, timezone
 import re
@@ -61,6 +63,14 @@ class HistoricalSignalMaterializationService:
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
     @staticmethod
+    def _image_evidence(session, receipt_id) -> bool:
+        """True when the receipt carries a picture (read by the vision reader, which is also an AI reading)."""
+        from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+        receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
+        meta = dict(getattr(receipt, "metadata_json", None) or {})
+        return bool(meta.get("media") or meta.get("image") or meta.get("has_image"))
+
+    @staticmethod
     def _flatten_candidate_ids(chain: dict[str, Any] | None) -> list[int]:
         values: list[Any] = []
         for item in (chain or {}).values():
@@ -113,6 +123,9 @@ class HistoricalSignalMaterializationService:
         from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
         st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
         st_projection = projection_from_record(st_record, {}, None) if st_record is not None else None
+        if st_record is None and getattr(revision, "receipt_id", None) and os.getenv("HISTORICAL_REQUIRE_AI_READING", "1") != "0" and not self._image_evidence(session, revision.receipt_id):
+            # ONE reading (owner 59622091): a text receipt with no AI reading never falls back to the old candidate rows.
+            raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:AI_READING_MISSING")
         if st_projection is not None and st_projection.get("status") != "SUCCESS":
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED")
 

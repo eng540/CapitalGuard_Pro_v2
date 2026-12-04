@@ -437,7 +437,6 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         # update loop, /ready or other users; the caller bounds it with FINALIZE_TIMEOUT_SECONDS.
         with session_scope() as session:
             preview = FrictionlessIngestionService().preview(session, batch_id=batch_id)
-            parser = HistoricalParserService(ParsingService(ParsingRepository))
             parsed_count = 0
             partial_count = 0
             parsed_assets = []
