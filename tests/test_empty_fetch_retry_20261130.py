@@ -29,6 +29,9 @@ def _setup(db_session):
     br = db_session.execute(select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.signal_id == sig.id)).scalar_one()
     start = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
     sig.decision_timestamp = start
+    # The fixture candles are at the 100 scale: the signal levels must live on the same scale (a real reading and its
+    # candle series never differ by 100x; the engine rejects that as an implausible entry).
+    sig.entry = Decimal("100"); sig.stop_loss = Decimal("90"); sig.targets = [{"price": "110", "close_percent": 100}]
     return sig, br, start, datetime(2026, 11, 30, 10, 30, tzinfo=timezone.utc)
 
 

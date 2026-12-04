@@ -104,3 +104,22 @@ def test_wrong_side_target_fails_loudly_never_simulates(db_session):
     with pytest.raises(HistoricalSignalValidationError):
         HistoricalMarketReplayService().replay_g6(db_session, signal_id=signal.id, materialization_id=bridge.id, start=signal.decision_timestamp, replay_end=datetime(2025, 1, 3, tzinfo=UTC), provider=provider)
     assert provider.daily_calls == [] and provider.minute_calls == []
+
+
+def test_implausible_entry_fails_loudly_never_simulates(db_session):
+    # Waffar TLM #8: an entry ~100x the post-time price (a dropped-zero reading) is never simulated.
+    import pytest
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+    signal, bridge = _setup(db_session)
+    signal.decision_timestamp = datetime(2025, 1, 1, 22, 30, tzinfo=UTC)
+    signal.entry = Decimal("100"); signal.stop_loss = Decimal("90"); signal.targets = [{"price": "110", "close_percent": 100}]
+    base = datetime(2025, 1, 1, 22, 30, tzinfo=UTC)
+    minutes = _flat_minutes(base, 30, "1", "1", "1", "1")
+    provider = AdaptiveFakeProvider([], minutes)
+    with pytest.raises(HistoricalSignalValidationError, match="SANITY_ENTRY_IMPLAUSIBLE"):
+        HistoricalMarketReplayService().replay_g6(db_session, signal_id=signal.id, materialization_id=bridge.id, start=signal.decision_timestamp, replay_end=datetime(2025, 1, 3, tzinfo=UTC), provider=provider)
+    # and an ordinary 20% limit entry is never tripped by the check
+    signal.entry = Decimal("1.2"); signal.stop_loss = Decimal("0.9"); signal.targets = [{"price": "1.3", "close_percent": 100}]
+    provider2 = AdaptiveFakeProvider([], _flat_minutes(base, 30, "1", "1", "1", "1"))
+    result = HistoricalMarketReplayService().replay_g6(db_session, signal_id=signal.id, materialization_id=bridge.id, start=signal.decision_timestamp, replay_end=datetime(2025, 1, 3, tzinfo=UTC), provider=provider2)
+    assert result["status"] in ("COMPLETED", "REPLAY_PARTIAL")

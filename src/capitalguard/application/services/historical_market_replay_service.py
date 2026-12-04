@@ -1329,6 +1329,12 @@ class HistoricalMarketReplayService:
         _first = min(eligible_source, key=lambda item:self._utc(item.open_time)) if eligible_source else None
         _in_window = _first is not None and self._utc(_first.open_time) <= decision_time + max(candle_step * 2, timedelta(minutes=2))
         reference_price = initial_state.reference_price if initial_state is not None and initial_state.reference_price is not None else (_first.open if _in_window else None)
+        # Price plausibility (Waffar TLM #8): an entry 10x or more away from the post-time price is a dropped-zero or
+        # wrong-series reading, never a trade plan. Simulating it would fabricate touches on a different scale.
+        if entry is not None and reference_price is not None and reference_price > 0:
+            ratio = entry / reference_price
+            if ratio > 10 or ratio < self._decimal("0.1"):
+                raise HistoricalSignalValidationError("SANITY_ENTRY_IMPLAUSIBLE: the entry is 10x or more away from the post-time price; a dropped-zero or wrong-series reading is never simulated")
         decision_candle_time = (self._utc(_first.open_time) if _in_window else None) if not (initial_state is not None and initial_state.reference_price is not None) else None
         eligible_candles=sorted(eligible_source, key=lambda item:self._utc(item.open_time)) if initial_state is not None and initial_state.activated else self._coarse_to_fine_candles(eligible_source, side=signal.side, entry=entry, stop=stop, target_levels=target_levels, reference_price=reference_price); ambiguity_status="NONE"
         market_evidence=self._record_market_evidence(session, signal_id=signal.id, asset=signal.asset, market=signal.market, interval=interval, candles=normalized, replay_end=end_time, provider_endpoint=provider_endpoint, replay_run_id=replay_run_id, fetched_at=fetched_at, data_as_of_status=data_as_of_status, ambiguity_status=ambiguity_status, quality_status="UNASSESSED")

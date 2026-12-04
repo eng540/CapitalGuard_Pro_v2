@@ -9,7 +9,9 @@ UTC = timezone.utc
 
 
 def candle(t, high=101, low=99):
-    return MarketCandle(asset="BTCUSDT", market="Futures", open_time=t, open=Decimal("100"), high=Decimal(str(high)), low=Decimal(str(low)), close=Decimal("100"), volume=Decimal("1"), data_source="FAKE")
+    # The open sits inside the candle's own range: a real series never opens 100x away from its high/low.
+    open_ = (Decimal(str(high)) + Decimal(str(low))) / 2
+    return MarketCandle(asset="BTCUSDT", market="Futures", open_time=t, open=open_, high=Decimal(str(high)), low=Decimal(str(low)), close=open_, volume=Decimal("1"), data_source="FAKE")
 
 
 class Provider:
