@@ -116,10 +116,12 @@ def test_other_modes_are_never_consumed():
         assert adapt(dict(rec, mode=mode), FET) is None
 
 
-def test_source_stated_allocations_stay_on_the_text_path():
+def test_source_stated_allocations_travel_with_the_reading():
+    # 20261204: they used to step aside to the text path and the replay then said "closing distribution not stated".
     text = "FETUSDT LONG\nEntry: 0.151\nSL: 0.14\nTP1: 0.16 30%\nTP2: 0.17 70%"
     rec = _rec(text, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [30, 70]))
-    assert adapt(rec, text) is None
+    out = adapt(rec, text)
+    assert out is not None and [l["pct"] for l in out["reading"]["target_levels"]] == [30.0, 70.0]
 
 
 def test_shadow_record_arriving_after_staging_rebuilds_the_projection_so_the_gate_passes(db_session, monkeypatch):

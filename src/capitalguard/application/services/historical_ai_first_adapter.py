@@ -192,9 +192,19 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         if not allow_provisional or any(not _provisional_ok(code, field) for code, field in found):
             return None
         provisional = True
-    if any(str(p).startswith("SOURCE_") for p in record.get("allocation_provenance") or []):
-        # The message itself states close percentages: the existing text path reads them as stated. Consuming the
-        # record here would drop them (this adapter carries prices only), so it steps aside.
+    prov = [str(p) for p in record.get("allocation_provenance") or []]
+    stated_shares = None
+    if prov and all(p.startswith("SOURCE_") for p in prov):
+        # The message itself states the close percentages and the record verified them (complete set, sum 100, each
+        # printed in the post). They travel with the reading so the replay applies them (owner: shares must reach measure()).
+        try:
+            vals = [float(t.get("close_percent")) for t in record["final_reading"]["targets"] if isinstance(t, dict)]
+        except (TypeError, ValueError):
+            vals = []
+        if len(vals) == len(record["final_reading"]["targets"]) and abs(sum(vals) - 100.0) < 1e-6:
+            stated_shares = vals
+    if any(p.startswith("SOURCE_") for p in prov) and stated_shares is None:
+        # Stated percentages that cannot be carried exactly: the existing text path reads them as stated.
         return None
     reading = record["final_reading"]
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
@@ -215,7 +225,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
             "entry": _plain(reading["entry"]),
             "stop_loss": _plain(reading["stop_loss"]),
             "targets": prices,
-            "target_levels": [{"price": p, "price_to": None, "pct": None} for p in prices],
+            "target_levels": [{"price": p, "price_to": None, "pct": (stated_shares[i] if stated_shares else None)} for i, p in enumerate(prices)],
             "market": stated_market(raw_text),
             "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
             "leverage": leverage,

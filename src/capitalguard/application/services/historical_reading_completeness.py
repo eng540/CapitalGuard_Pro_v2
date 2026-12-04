@@ -43,6 +43,30 @@ def _median(values: set[Decimal]) -> Decimal | None:
     return ordered[len(ordered) // 2] if ordered else None
 
 
+def _title_quote_span(text: str, record: dict, carried: set) -> tuple | None:
+    """Span of the first line when it is only a symbol with its live quote ("#BTCUSDT • 91,921.10"): it holds the
+    asset's name and exactly one price-like number, and the record carries none of that line's numbers. Structural:
+    a trade level never sits alone beside the bare symbol in the title; any carried number on the line cancels this."""
+    asset = str(record.get("asset") or "").upper()
+    base = re.sub(r"(USDT|USDC|BUSD|USD|PERP)$", "", asset.replace("/", "").replace("-", ""))
+    if not base:
+        return None
+    start = 0
+    while start < len(text) and text[start] in "\r\n":
+        start += 1
+    end = text.find("\n", start)
+    end = len(text) if end < 0 else end
+    line = text[start:end]
+    if base not in line.upper().replace("/", "").replace("-", ""):
+        return None
+    nums = [m for m in _TOKEN.finditer(line) if not m.group(2) and "." in m.group(1)]
+    if len(nums) != 1 or len(_TOKEN.findall(line)) != 1:
+        return None
+    if any((_d(m.group(1)) in carried) for m in _TOKEN.finditer(line)):
+        return None
+    return (start, end)
+
+
 def unread_numbers(text: str, record: dict | None) -> list[str]:
     """Price-like numbers in the post that the record does not carry.
 
@@ -61,6 +85,7 @@ def unread_numbers(text: str, record: dict | None) -> list[str]:
         return []
     low, high = mid / Decimal("2.5"), mid * Decimal("2.5")
     missing: list[str] = []
+    quote = _title_quote_span(t, record, carried)
     for m in _TRUNCATED.finditer(t):
         # A price cut off at its decimal point ("2." in a list of 1.xx targets) holds no value: no reading can carry it
         # exactly, so it is always reported (the AI may not complete it by guessing; the card says it was truncated).
@@ -87,6 +112,8 @@ def unread_numbers(text: str, record: dict | None) -> list[str]:
             continue
         if whole and (re.match(r"[-/]\d", after) or re.search(r"\d[-/]$", t[max(0, m.start() - 2):m.start()])):
             continue  # integer date part
+        if quote is not None and quote[0] <= m.start() < quote[1]:
+            continue  # the market price printed beside the symbol in the title line is a quote, not a trade level
         v = _d(raw)
         if v is None or _GLUED.search(t[m.start():m.start() + 24]):
             continue  # glued digit runs cannot be split without guessing
