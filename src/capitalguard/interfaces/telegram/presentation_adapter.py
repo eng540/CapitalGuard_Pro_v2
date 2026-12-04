@@ -493,6 +493,8 @@ def build_single_result_card(
         if replay.get("activation_risk") or replay.get("entry_ambiguity"):
             _caveats.append("ACTIVATION_RISK")
         _term = str(replay.get("termination_reason") or "")
+        if _term == "STOP_BEFORE_ENTRY":
+            meas = dict(meas); meas["status"] = "STOP_BEFORE_ENTRY"
         if _term == "DATA_TRUNCATED_NOT_ACTIVATED":
             _caveats.append("TRUNCATED_NOT_ACTIVATED")
         elif _term == "DATA_TRUNCATED_WHILE_ACTIVE":

@@ -11,6 +11,7 @@ _STATUS = {
     "CLOSED_TARGETS": "أُغلقت بتحقيق كل الأهداف",
     "OPEN": "ما زالت مفتوحة عند نهاية النافذة",
     "NOT_ENTERED": "لم يصل السعر إلى الدخول",
+    "STOP_BEFORE_ENTRY": "أُبطل الدخول: وصل السعر إلى الوقف قبل تنفيذ الدخول، فلم تُفتح الصفقة",
 }
 _REASONS = {
     "NO_COMPLETED_CANDLE": "لا توجد شمعة مكتملة منذ وقت النشر بعد؛ أعد توجيه الرسالة بعد إغلاق الشمعة التالية",
@@ -89,7 +90,7 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
         lines.append(f"السلسلة: {escape(series_label)}")
     status = str(m.get("status") or "")
     lines += [f"<b>القياس:</b> {_STATUS.get(status, '—')}"]
-    if status == "NOT_ENTERED":
+    if status in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"}:
         lines.extend(_caveat_lines(caveats))
         return "\n".join(lines)
     lines.append(f"الربح/الخسارة: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>"
