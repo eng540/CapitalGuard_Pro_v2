@@ -593,6 +593,41 @@ async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         _EVAL_TASKS.discard("PENDING")
 
 
+async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only. /purge_forwarded = dry run (counts only). /purge_forwarded execute <total> = backup tables + one-transaction
+    delete of forwarded/historical-ingested recommendations and what derives only from them (owner 59674055)."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services import historical_purge_service as P
+    from capitalguard.infrastructure.db.uow import session_scope
+    args = [a for a in (context.args or []) if a]
+    msg = update.message
+    if not args:
+        def _dry():
+            with session_scope() as s:
+                return P.dry_run(s)
+        r = await asyncio.to_thread(_dry)
+        await msg.reply_text("جرد للحذف (لم يُحذف شيء):\n" + P.format_counts(r["counts"]) + f"\nالمجموع: {r['total']}\nللتنفيذ بعد أخذ /backup: /purge_forwarded execute {r['total']}")
+        return
+    if len(args) == 2 and args[0] == "execute" and args[1].isdigit():
+        def _run():
+            with session_scope() as s:
+                return P.execute(s, int(args[1]))
+        try:
+            r = await asyncio.to_thread(_run)
+        except P.PurgeAborted as exc:
+            await msg.reply_text(f"أُلغي التنفيذ ولم يتغير شيء: {str(exc)[:120]}")
+            return
+        except Exception as exc:
+            log.warning("purge_forwarded failed: error_type=%s", type(exc).__name__)
+            await msg.reply_text(f"فشل التنفيذ ولم يتغير شيء ({type(exc).__name__}).")
+            return
+        await msg.reply_text("تم الحذف في معاملة واحدة.\nالمحذوف:\n" + P.format_counts(r["deleted"]) + f"\nالمجموع: {r['total']}\nنسخ احتياطية: bk_{r['stamp']}_* بنفس الأعداد.\nبعد الحذف: كل الأعداد صفر.")
+        return
+    await msg.reply_text("الاستخدام: /purge_forwarded (جرد) أو /purge_forwarded execute <المجموع>")
+
+
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
     if not ADMIN_USERNAMES:
@@ -615,6 +650,7 @@ def register_admin_commands(app: Application) -> None:
 
     # أوامر النسخ الاحتياطي
     app.add_handler(CommandHandler("backup", cmd_backup, filters=admin_filter))
+    app.add_handler(CommandHandler("purge_forwarded", purge_forwarded_cmd, filters=admin_filter))
 
     # استلام ملف .sql لطلب الاسترجاع (Step 1)
     app.add_handler(
