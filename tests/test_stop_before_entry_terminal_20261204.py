@@ -91,3 +91,16 @@ def test_stop_before_entry_card_line_is_explicit():
     from capitalguard.interfaces.telegram.measurement_card import measurement_card
     text = measurement_card({"status": "STOP_BEFORE_ENTRY"})
     assert "وقف" in text and "لم تُفتح الصفقة" in text
+
+
+def test_wrong_side_target_fails_loudly_never_simulates(db_session):
+    # The #171 sanity rule: a LONG with a target below the entry must fail validation, never count a "hit".
+    import pytest
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+    signal, bridge = _setup(db_session)
+    signal.decision_timestamp = datetime(2025, 1, 1, 22, 30, tzinfo=UTC)
+    signal.entry = Decimal("100"); signal.stop_loss = Decimal("90"); signal.targets = [{"price": "95", "close_percent": 100}]
+    provider = AdaptiveFakeProvider([], [])
+    with pytest.raises(HistoricalSignalValidationError):
+        HistoricalMarketReplayService().replay_g6(db_session, signal_id=signal.id, materialization_id=bridge.id, start=signal.decision_timestamp, replay_end=datetime(2025, 1, 3, tzinfo=UTC), provider=provider)
+    assert provider.daily_calls == [] and provider.minute_calls == []

@@ -389,6 +389,12 @@ class HistoricalMarketReplayService:
             level = self._decimal(target.get("price"))
             if level is None or level in seen_prices: continue
             seen_prices.add(level); target_levels.append(level)
+        _side = str(signal.side or "").upper()
+        if entry is not None and target_levels:
+            if _side == "LONG" and any(level <= entry for level in target_levels):
+                raise HistoricalSignalValidationError("SANITY_TARGET_WRONG_SIDE: a LONG target at or below the entry is never simulated (owner #171 rule)")
+            if _side == "SHORT" and any(level >= entry for level in target_levels):
+                raise HistoricalSignalValidationError("SANITY_TARGET_WRONG_SIDE: a SHORT target at or above the entry is never simulated (owner #171 rule)")
         return signal, entry, stop, target_levels
 
     @staticmethod
