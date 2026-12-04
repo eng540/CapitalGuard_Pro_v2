@@ -224,6 +224,8 @@ async def run_shadow(
         record["mode"] = SHADOW
         if unread:
             record["unread_numbers"] = list(unread)[:8]
+            from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
+            record["entry_legs"] = sorted(entry_leg_numbers(record, raw_text))
         try:
             record["contract"] = build_contract(
                 raw_text,

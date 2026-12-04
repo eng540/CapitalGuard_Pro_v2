@@ -1120,6 +1120,8 @@ async def direct_historical_forward_handler(
                 live_rec = live_record(decision, forwarded_input.raw_text, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
                 if _unread:
                     live_rec["unread_numbers"] = _unread[:8]
+                    from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
+                    live_rec["entry_legs"] = sorted(entry_leg_numbers(live_rec, forwarded_input.raw_text))
                     live_rec["needs_review"] = True
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
         if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":

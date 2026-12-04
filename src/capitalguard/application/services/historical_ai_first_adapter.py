@@ -42,6 +42,7 @@ REASON_AR = {
     "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
     "NO_CONTRACT": "لا يوجد فحص مطابقة للنص",
     "UNREAD": "رقم في نص الرسالة لم تحمله القراءة (لم يُقرأ كل ما في المنشور)",
+    "MULTI_ENTRY": "تذكر الرسالة أكثر من سعر دخول؛ الدخول المتعدد بأوزان غير مدعوم بعد فلا تُشغَّل محاكاة بسعر واحد فقط",
 }
 
 _FIELD_AR = {
@@ -64,6 +65,26 @@ def _geometry_ok(side: str, entry: Decimal, stop: Decimal, targets: list) -> boo
     if side == "SHORT":
         return targets[0] < entry < stop and all(a > b for a, b in zip(targets, targets[1:]))
     return False
+
+
+_ENTRY_LINE_WORD = re.compile(r"\bentr(?:y|ies)\b|\benter\b|(?<!\w)دخول(?!\w)", re.IGNORECASE)
+
+
+def entry_leg_numbers(record: Any, raw_text: Optional[str]) -> set:
+    """Unread numbers that sit on a line naming an entry ("Entry 2 - 2.01 (50%)"): a further entry leg the reading
+    cannot hold. Such a plan is never simulated on its first leg alone (not provisional)."""
+    if isinstance(record, dict) and isinstance(record.get("entry_legs"), list):
+        return {str(x) for x in record["entry_legs"]}   # stored with the record, where the raw text is no longer at hand
+    if not isinstance(record, dict) or not raw_text:
+        return set()
+    out = set()
+    for n in record.get("unread_numbers") or []:
+        token = str(n)
+        for line in str(raw_text).splitlines():
+            if token in line and _ENTRY_LINE_WORD.search(line):
+                out.add(token)
+                break
+    return out
 
 
 def blockers(record: Any, raw_text: Optional[str] = None) -> list:
@@ -92,8 +113,9 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     for reason in record.get("unresolved_reasons") or []:
         if reason not in ALLOCATION_ONLY and not (reason == "AI_LOCAL_CONFLICT" and record.get("conflicts")):
             out.append(("UNRESOLVED", str(reason)))
+    _legs = entry_leg_numbers(record, raw_text)
     for _n in record.get("unread_numbers") or []:
-        out.append(("UNREAD", "reading"))
+        out.append(("MULTI_ENTRY", "entry") if str(_n) in _legs else ("UNREAD", "reading"))
     contract = record.get("contract")
     if not isinstance(contract, dict):
         out.append(("NO_CONTRACT", "contract"))
@@ -242,7 +264,11 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
         label = _FIELD_AR.get(field.split("[")[0], field)
         line = f"{base} ({label})" if field not in ("record", "text", "contract", "reading") else base
         if code == "UNREAD" and isinstance(record, dict) and record.get("unread_numbers"):
-            line = f"{base}: " + "، ".join(str(n) for n in record["unread_numbers"][:6])
+            _legs = entry_leg_numbers(record, raw_text)
+            _rest = [str(n) for n in record["unread_numbers"] if str(n) not in _legs]
+            line = f"{base}: " + "، ".join(_rest[:6]) if _rest else base
+        if code == "MULTI_ENTRY":
+            line = f"{base}: " + "، ".join(sorted(entry_leg_numbers(record, raw_text)))
         if line not in seen:
             seen.add(line)
             lines.append(line)
