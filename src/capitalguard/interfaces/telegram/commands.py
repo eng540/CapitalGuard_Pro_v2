@@ -215,12 +215,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
     # 5. Welcome Message
     is_analyst = (db_user.user_type == UserType.ANALYST)
     is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
-    role_title = "Analyst 🎓" if is_analyst else "Trader 💼"
+    role_title = "محلل 🎓" if is_analyst else "متداول 💼"
     welcome = (
-        f"✅ <b>Access Granted</b>\n"
-        f"👤 Account: <b>{_h(user.first_name)}</b>\n"
-        f"🔰 Role: <b>{role_title}</b>\n\n"
-        "Ready to manage your portfolio."
+        f"✅ <b>تم تفعيل الوصول</b>\n"
+        f"👤 الحساب: <b>{_h(user.first_name)}</b>\n"
+        f"🔰 الدور: <b>{role_title}</b>\n\n"
+        "جاهز لإدارة محفظتك."
     )
     await update.message.reply_html(welcome, reply_markup=get_main_menu_keyboard(is_analyst, is_admin))
 
@@ -316,18 +316,111 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
             parse_mode="HTML"
         )
 
+UPGRADE_INFO_AR = (
+    "🎓 <b>الترقية إلى محلل</b>\n"
+    "حساب المحلل يتيح لك: بث التوصيات إلى قنواتك، إنشاء إشارة بصرياً، وأدوات التحليل المتقدمة.\n"
+    "الترقية مجانية وتُراجَع يدوياً من الإدارة.\n\n"
+    "اضغط الزر أدناه لإرسال طلبك، وسيصلك الرد هنا."
+)
+UPGRADE_ALREADY_AR = "🎓 حسابك محلل بالفعل. لا حاجة لطلب ترقية."
+UPGRADE_SENT_AR = "📨 تم إرسال طلب الترقية إلى الإدارة. سيصلك إشعار هنا عند القرار."
+UPGRADE_WAIT_AR = "⏳ طلبك قيد المراجعة بالفعل. يمكنك إعادة الطلب بعد قليل إن لم يصلك رد."
+UPGRADE_NO_ADMIN_AR = "⚠️ تعذّر إرسال الطلب الآن لأن جهة المراجعة غير مهيّأة. حاول لاحقاً."
+UPGRADE_APPROVED_AR = "🎉 تمت ترقية حسابك إلى محلل. أرسل /start لتحديث القائمة."
+UPGRADE_REJECTED_AR = "ℹ️ لم تتم الموافقة على طلب الترقية حالياً. يمكنك التواصل مع الإدارة لمعرفة السبب."
+UPGRADE_COOLDOWN_SECONDS = 600
+_UPGRADE_REQUESTS: dict = {}
+
+
+def _upgrade_admin_chat_id():
+    raw = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
+    try:
+        return int(str(raw).strip()) if raw not in (None, "") else None
+    except ValueError:
+        return None
+
+
 @uow_transaction
 @require_active_user
 async def request_analyst_upgrade(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
+    if db_user.user_type == UserType.ANALYST:
+        await update.message.reply_html(UPGRADE_ALREADY_AR)
+        return
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("📨 إرسال طلب الترقية", callback_data="upgrade:request")]])
+    await update.message.reply_html(UPGRADE_INFO_AR, reply_markup=kb)
+
+
+async def upgrade_request_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User pressed 'send request': notify the admin chat once per cooldown and tell the user what happened."""
+    query = update.callback_query
+    user = update.effective_user
+    await query.answer()
+    admin_id = _upgrade_admin_chat_id()
+    if admin_id is None:
+        await query.edit_message_text(UPGRADE_NO_ADMIN_AR)
+        return
+    now = time.monotonic()
+    last = _UPGRADE_REQUESTS.get(user.id)
+    if last is not None and now - last < UPGRADE_COOLDOWN_SECONDS:
+        await query.edit_message_text(UPGRADE_WAIT_AR)
+        return
+    uname = f"@{user.username}" if getattr(user, "username", None) else "-"
     text = (
-        "🎓 <b>Become an Analyst</b>\n"
-        "Unlock Signal Broadcasting and Advanced Tools.\n"
-        "<i>Contact support to apply.</i>"
+        "📥 <b>طلب ترقية إلى محلل</b>\n"
+        f"الاسم: {_h(user.first_name)}\n"
+        f"المعرّف: <code>{user.id}</code> · {_h(uname)}"
     )
-    admin_username = settings.ADMIN_USERNAMES.split(',')[0] if settings.ADMIN_USERNAMES else "Support"
-    if "@" in admin_username: admin_username = admin_username.replace("@", "")
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 Contact Support", url=f"https://t.me/{admin_username}")]])
-    await update.message.reply_html(text, reply_markup=kb)
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ موافقة", callback_data=f"upgrade:ok:{user.id}"),
+        InlineKeyboardButton("❌ رفض", callback_data=f"upgrade:no:{user.id}"),
+    ]])
+    try:
+        await context.bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=kb)
+    except Exception as exc:
+        log.warning("upgrade request not delivered: error_type=%s", type(exc).__name__)
+        await query.edit_message_text(UPGRADE_NO_ADMIN_AR)
+        return
+    _UPGRADE_REQUESTS[user.id] = now
+    await query.edit_message_text(UPGRADE_SENT_AR)
+
+
+async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin pressed approve/reject. Only the configured admin chat can decide."""
+    from capitalguard.infrastructure.db.uow import session_scope
+    query = update.callback_query
+    admin_id = _upgrade_admin_chat_id()
+    if admin_id is None or update.effective_user is None or update.effective_user.id != admin_id:
+        await query.answer("غير مصرّح", show_alert=True)
+        return
+    await query.answer()
+    try:
+        _, verdict, raw_id = (query.data or "").split(":", 2)
+        target = int(raw_id)
+    except ValueError:
+        return
+    if verdict == "ok":
+        with session_scope() as s:
+            u = UserRepository(s).find_by_telegram_id(target)
+            if u is None:
+                result = "⚠️ المستخدم غير موجود."
+            elif u.user_type == UserType.ANALYST:
+                result = "ℹ️ المستخدم محلل بالفعل."
+            else:
+                u.user_type = UserType.ANALYST.value
+                result = "✅ تمت الترقية."
+        if result.startswith("✅"):
+            try:
+                await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR)
+            except Exception as exc:
+                log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
+    else:
+        result = "❌ تم الرفض."
+        try:
+            await context.bot.send_message(chat_id=target, text=UPGRADE_REJECTED_AR)
+        except Exception as exc:
+            log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
+    _UPGRADE_REQUESTS.pop(target, None)
+    await query.edit_message_text(f"{query.message.text}\n\n{result}")
 
 @uow_transaction
 @require_active_user
@@ -692,6 +785,8 @@ def register_commands(app: Application):
     app.add_handler(CommandHandler("export", export_cmd))
     
     app.add_handler(CallbackQueryHandler(verify_subscription_callback, pattern="^verify_sub$"))
+    app.add_handler(CallbackQueryHandler(upgrade_request_callback, pattern="^upgrade:request$"))
+    app.add_handler(CallbackQueryHandler(upgrade_decision_callback, pattern=r"^upgrade:(ok|no):\d+$"))
 
     app.add_handler(MessageHandler(filters.Regex(r"^📚 /commands$"), commands_cmd))
     app.add_handler(MessageHandler(filters.Regex(r"^📂 My Portfolio$"), portfolio_command_entry))
