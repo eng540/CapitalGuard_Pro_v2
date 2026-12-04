@@ -226,7 +226,7 @@ def test_webapp_auth_failure_never_logs_exception_text(capsys, caplog):
 
     tok = "123:fake_test_token"
     canary = "CANARYSECRET-userpayload"
-    fields = {"auth_date": "1", "query_id": "AA", "user": canary}
+    fields = {"auth_date": str(int(__import__("time").time())), "query_id": "AA", "user": canary}
     dcs = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
     sk = hmac.new(b"WebAppData", tok.encode(), hashlib.sha256).digest()
     fields["hash"] = hmac.new(sk, dcs.encode(), hashlib.sha256).hexdigest()

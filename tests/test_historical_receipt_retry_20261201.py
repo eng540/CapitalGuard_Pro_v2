@@ -76,7 +76,7 @@ def test_is_due_rules():
     assert not rr.is_due(meta, n - timedelta(seconds=60), n)            # too young
     assert not rr.is_due(meta, n - timedelta(seconds=90000), n)         # too old
     assert not rr.is_due({"ai_routing": {"failure_class": None}}, n - timedelta(seconds=300), n)  # not a provider failure
-    assert not rr.is_due({**meta, "ai_retry": {"n": 3}}, n - timedelta(seconds=900), n)           # tries used
+    assert not rr.is_due({**meta, "ai_retry": {"n": len(rr.DELAYS_SECONDS)}}, n - timedelta(seconds=900), n)           # tries used
     assert not rr.is_due({**meta, "ai_retry": {"n": 1, "last_at": (n - timedelta(seconds=100)).isoformat()}}, n - timedelta(seconds=900), n)
     assert rr.is_due({**meta, "ai_retry": {"n": 1, "last_at": (n - timedelta(seconds=700)).isoformat()}}, n - timedelta(seconds=900), n)
     assert not rr.is_due({**meta, "ai_retry": {"notified": "OK"}}, n - timedelta(seconds=900), n)
@@ -108,7 +108,7 @@ def test_no_replace_after_user_decision(db, monkeypatch):
 
 
 def test_still_failing_gives_up_with_one_final_note_then_no_success_note(db, monkeypatch):
-    _add(db, meta={"intake_mode": "DIRECT_AUTO", "ai_routing": FAIL_REC, "ai_retry": {"n": 2, "last_at": (_now() - timedelta(seconds=3600)).isoformat()}})
+    _add(db, meta={"intake_mode": "DIRECT_AUTO", "ai_routing": FAIL_REC, "ai_retry": {"n": len(rr.DELAYS_SECONDS) - 1, "last_at": (_now() - timedelta(seconds=20000)).isoformat()}})
     _patch_ai(monkeypatch, FAIL_REC)
     bot = Bot()
     assert asyncio.run(rr.attempt(1, bot)) == "GAVE_UP"
@@ -157,7 +157,7 @@ def test_incomplete_or_inferred_reading_is_a_review_note_without_values(db, monk
 
 
 def test_exception_on_last_try_still_sends_the_final_note_once(db, monkeypatch):
-    _add(db, meta={"intake_mode": "DIRECT_AUTO", "ai_routing": FAIL_REC, "ai_retry": {"n": 2, "last_at": (_now() - timedelta(seconds=3600)).isoformat()}})
+    _add(db, meta={"intake_mode": "DIRECT_AUTO", "ai_routing": FAIL_REC, "ai_retry": {"n": len(rr.DELAYS_SECONDS) - 1, "last_at": (_now() - timedelta(seconds=20000)).isoformat()}})
     import capitalguard.application.services.historical_ai_shadow as sh
 
     async def boom(*a, **k):
@@ -271,7 +271,7 @@ def test_marked_receipt_end_to_end_one_message_record_stored_not_repicked(db, mo
 
 
 def test_marked_receipt_all_tries_fail_gives_one_labelled_final_note_and_never_non_signal(db, monkeypatch):
-    _add(db, meta={**MARK, "ai_retry": {"n": 2, "last_at": (_now() - timedelta(seconds=3600)).isoformat()}})
+    _add(db, meta={**MARK, "ai_retry": {"n": len(rr.DELAYS_SECONDS) - 1, "last_at": (_now() - timedelta(seconds=20000)).isoformat()}})
     _patch_ai(monkeypatch, FAIL_REC)
     bot = Bot()
     assert asyncio.run(rr.attempt(1, bot)) == "GAVE_UP"

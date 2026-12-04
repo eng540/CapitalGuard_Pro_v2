@@ -7,6 +7,7 @@
 import logging
 import json
 import hmac
+import time
 import hashlib
 import asyncio
 from datetime import datetime, timedelta
@@ -207,6 +208,9 @@ def validate_telegram_data(init_data: str, bot_token: str) -> dict:
         secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
         calc_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calc_hash, hash_value): raise ValueError("Invalid hash")
+        _auth = int(parsed_data.get('auth_date', ['0'])[0])
+        if _auth <= 0 or abs(time.time() - _auth) > 86400:   # replay window: Telegram issues fresh initData at each launch
+            raise ValueError("initData expired")
         return json.loads(parsed_data['user'][0])
     except Exception as e:
         log.warning("Auth Error (%s)", type(e).__name__)

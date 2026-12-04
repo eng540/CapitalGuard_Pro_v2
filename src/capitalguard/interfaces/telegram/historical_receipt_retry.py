@@ -21,7 +21,7 @@ from capitalguard.infrastructure.db.uow import session_scope
 log = logging.getLogger(__name__)
 
 ENABLED_ENV = "HISTORICAL_AI_RECEIPT_RETRY_ENABLED"
-DELAYS_SECONDS = (120, 600, 1800)
+DELAYS_SECONDS = (120, 600, 1800, 3600, 7200, 14400)   # quota windows reset hourly/daily: keep retrying for about 7h (cap MAX_AGE), then one explicit final notice
 MIN_AGE_SECONDS = 120
 MAX_AGE_SECONDS = 86400
 PER_SWEEP = 2
