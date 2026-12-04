@@ -9,8 +9,9 @@ import re
 from typing import Optional
 
 _MARKER = re.compile(r"trade\s*closed|final\s*close|net\s*result|تم\s*إغلاق\s*الصفقة|نتيجة\s*الصفقة", re.I)
-_PCT = re.compile(r"(?:net\s*)?result\s*[:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", re.I)
-_EXIT = re.compile(r"(?:exit|close)\s*price\s*[:：]?\s*([\d,]+(?:\.\d+)?)|سعر\s*(?:الخروج|الإغلاق)\s*[:：]?\s*([\d,]+(?:\.\d+)?)", re.I)
+# Posts often put an emoji between the label and the number ("Result: 🟢 +6.23%"); symbols only, never letters or digits.
+_PCT = re.compile(r"(?:net\s*)?result\s*[:：]?[^\w+\-%\n]{0,12}([+-]?\d+(?:\.\d+)?)\s*%", re.I)
+_EXIT = re.compile(r"(?:exit|close)\s*price\s*[:：]?[^\w\n]{0,12}([\d,]+(?:\.\d+)?)|(?<![\w])exit\s*[:：][^\w\n]{0,12}([\d,]+(?:\.\d+)?)|سعر\s*(?:الخروج|الإغلاق)\s*[:：]?\s*([\d,]+(?:\.\d+)?)", re.I)
 
 
 def classify_closed_result(raw_text: Optional[str]) -> Optional[dict]:
@@ -25,5 +26,5 @@ def classify_closed_result(raw_text: Optional[str]) -> Optional[dict]:
         return None
     exit_price = None
     if ex:
-        exit_price = (ex.group(1) or ex.group(2) or "").replace(",", "") or None
+        exit_price = (ex.group(1) or ex.group(2) or ex.group(3) or "").replace(",", "") or None
     return {"stated_result_pct": pct.group(1) if pct else None, "exit_price": exit_price}

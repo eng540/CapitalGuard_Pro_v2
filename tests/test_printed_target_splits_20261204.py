@@ -55,3 +55,14 @@ def test_card_shows_declared_and_simulated_side_by_side_and_labels_events():
     assert "النتيجة المعلنة في المصدر" in t and "+6.23%" in t and "+5.67%" in t and "من المحاكاة" in t
     t2 = measurement_card(m, verdict=("UNVERIFIABLE", "PARTIAL_COVERAGE"), stated_pct="+6.23")
     assert "+6.23%" in t2  # shown even when the verdict is unverifiable
+
+
+def test_closed_label_survives_emoji_between_label_and_number():
+    # The owner's live cards were not labelled: the post prints an emoji (rendered as an image) after "Result:".
+    base = (FX / "closed_doge_20261204.txt").read_text(encoding="utf-8")
+    emo = base.replace("Result:  +6.23%", "Result: \U0001F7E2 +6.23%").replace("Exit: 0.13000", "Exit: \U0001F3AF 0.13000")
+    got = classify_closed_result(emo)
+    assert got == {"stated_result_pct": "+6.23", "exit_price": "0.13000"}
+    neg = classify_closed_result("\U0001F534 TRADE CLOSED\nNet Result: \U0001F534 -4.50%")
+    assert neg["stated_result_pct"] == "-4.50"
+    assert classify_closed_result("Trade closed manually, see you") is None
