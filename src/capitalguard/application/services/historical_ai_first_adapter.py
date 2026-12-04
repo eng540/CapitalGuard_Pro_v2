@@ -144,9 +144,11 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     if f.get("value") is not None and f.get("status") != EXTRACTED:
         out.append(("NOT_IN_TEXT", "asset"))
     sf = fields.get("side") or {}
-    if sf.get("value") is not None and sf.get("status") != EXTRACTED:
-        # No word for the model's side in the text. That is fine only when the text names no side at all: a text that
-        # names the OPPOSITE side (e.g. says SHORT while the model says LONG) is a contradiction, never price order.
+    side_word_found = bool((sf.get("source") or {}).get("span"))
+    if sf.get("value") is not None and not side_word_found:
+        # No WRITTEN word for the model's side in the text (inferred, or proven by the plan geometry). That is fine
+        # only when the text names no side at all: a text that names the OPPOSITE side (e.g. says SHORT while the
+        # model says LONG) is a contradiction, never price order.
         from capitalguard.application.services.extraction_contract import _find_side
         opposite = "SHORT" if str(sf.get("value")).upper() == "LONG" else "LONG"
         if _find_side(raw_text or "", opposite):
@@ -254,12 +256,13 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         extra_reasons.append(REASON_AR["SHARES_NOT_CARRIED"])
     reading = record["final_reading"]
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
-    side_status = ((record.get("contract") or {}).get("fields") or {}).get("side", {}).get("status")
+    side_field = ((record.get("contract") or {}).get("fields") or {}).get("side") or {}
+    side_stated = bool((side_field.get("source") or {}).get("span"))  # a written word; a geometry-proven side is PRICE_ORDER
     return {
         "mode": RECORD_MODE,
         "adapted_from": ADAPTED_FROM,
         # internal statistics only; never shown on a card (owner 50586535/50588191: no "assumed/inferred" label)
-        "side_source": "STATED" if side_status == EXTRACTED_STATUS else "PRICE_ORDER",
+        "side_source": "STATED" if side_stated else "PRICE_ORDER",
         "needs_review": provisional,
         "provisional": provisional,
         "reasons": (review_reason_lines(record, raw_text) + extra_reasons) if provisional else [],

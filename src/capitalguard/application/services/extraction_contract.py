@@ -129,12 +129,33 @@ def _find_side(text: str, side: Any) -> Optional[list]:
 
 
 def _field(value: Any, span: Optional[list], method: str, conflicting: bool = False, derived: bool = False,
-           observed: bool = False) -> dict:
+           observed: bool = False, basis: Optional[str] = None) -> dict:
     if value is None or str(value) == "":
         return {"value": None, "status": CONFLICTING if conflicting else MISSING, "method": METHOD_NONE, "source": None}
-    status = CONFLICTING if conflicting else (EXTRACTED if ((span or observed) and not derived) else INFERRED)
-    source = {"kind": "text", "span": span} if span else ({"kind": "text", "span": None, "basis": "parser_observed"} if observed else None)
+    status = CONFLICTING if conflicting else (EXTRACTED if ((span or observed or basis) and not derived) else INFERRED)
+    if span:
+        source = {"kind": "text", "span": span}
+    elif observed or basis:
+        source = {"kind": "text", "span": None, "basis": basis or "parser_observed"}
+    else:
+        source = None
     return {"value": str(value), "status": status, "method": method, "source": source}
+
+
+def _side_proven_by_geometry(data: dict) -> bool:
+    """The direction of a plan whose written prices allow exactly one side (stop and every target on opposite sides of
+    the entry) is a fact of the text, not an inference: 'enter 10, stop 9, target 11' IS a long. Used only when every
+    price was itself found in the text, so an invented geometry can never certify a side."""
+    entry, stop = _dec(data.get("entry")), _dec(data.get("stop_loss"))
+    targets = [v for v in (_dec(t.get("price") if isinstance(t, dict) else t) for t in (data.get("targets") or [])) if v is not None]
+    if entry is None or stop is None or not targets:
+        return False
+    side = str(data.get("side") or "").upper()
+    if side == "LONG":
+        return stop < entry and all(t > entry for t in targets)
+    if side == "SHORT":
+        return stop > entry and all(t < entry for t in targets)
+    return False
 
 
 def build_contract(
@@ -157,9 +178,9 @@ def build_contract(
     local_targets = [t.get("price") if isinstance(t, dict) else t for t in (local.get("targets") or [])]
     entry_span, _ = _find_number(text, data.get("entry"), used, "entry", local.get("entry"))
     stop_span, _ = _find_number(text, data.get("stop_loss"), used, "stop_loss", local.get("stop_loss"))
+    side_span = _find_side(text, data.get("side"))
     fields: dict[str, Any] = {
         "asset": _field(data.get("asset"), _find_asset(text, data.get("asset")), method, "asset" in conf),
-        "side": _field(data.get("side"), _find_side(text, data.get("side")), method, "side" in conf),
         "entry": _field(data.get("entry"), entry_span, method, "entry" in conf),
         "stop_loss": _field(data.get("stop_loss"), stop_span, method, "stop_loss" in conf),
     }
@@ -176,6 +197,13 @@ def build_contract(
             "close_percent": _field(pct, None, method, "close_percent" in conf or "close_percent_unbound" in conf,
                                     derived=not pct_extracted, observed=pct_extracted),
         })
+    # Side not written as a word: verified by the plan's own geometry when every price was found in the text
+    # (compatibility-mark rule, Waffar items 161/166). Otherwise it stays INFERRED and the gate flags it.
+    side_basis = None
+    if side_span is None and data.get("side") and entry_span and stop_span and targets \
+            and all(t["price"]["status"] == EXTRACTED for t in targets) and _side_proven_by_geometry(data):
+        side_basis = "plan_geometry"
+    fields["side"] = _field(data.get("side"), side_span, method, "side" in conf, basis=side_basis)
     fields["targets"] = targets
     lev = data.get("leverage")
     if lev:
