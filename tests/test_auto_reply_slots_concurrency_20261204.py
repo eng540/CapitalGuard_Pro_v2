@@ -47,7 +47,7 @@ def test_target_hit_in_a_live_update_is_not_a_closed_event():
     from tests.test_temporal_decisioning import context, PAYLOAD
     hit = TemporalDecisionService().decide(temporal=context(age_seconds=3600), parsed_payload=PAYLOAD, timeline_relation="TARGET_HIT")
     assert hit.mode != TemporalMode.CLOSED_EVENT
-    closed = TemporalDecisionService().decide(temporal=context(age_seconds=3600), parsed_payload=PAYLOAD, timeline_relation="CLOSE")
+    closed = TemporalDecisionService().decide(temporal=context(age_seconds=60), parsed_payload={"asset": "BTCUSDT"}, timeline_relation="CLOSE", event_kind="FINAL_CLOSE")
     assert closed.mode == TemporalMode.CLOSED_EVENT
 
 

@@ -709,6 +709,7 @@ class HistoricalMarketReplayService:
         day_zero_window = planner.minute_window_for_day(
             day=day_zero, signal_source_time=source_time, now=end_utc
         )
+        day_zero_incomplete = False
         if day_zero_window is not None:
             minute_fetch = getattr(provider, "fetch_minute_day", None)
             if minute_fetch is None:
@@ -718,6 +719,14 @@ class HistoricalMarketReplayService:
                 start=day_zero_window.start, end=day_zero_window.end,
             )
             minute_statuses.append(minute_coverage.status.value)
+            # The post day is the only day the entry may be reached causally from the post time. If its minute data
+            # is missing or starts late or has gaps, later days must not decide the entry (they put the fill at the
+            # next day's open at a price the trade never had). Stop and say so.
+            _first_min = min((self._utc(c.open_time) for c in minutes), default=None)
+            day_zero_incomplete = bool(minutes) and (
+                _first_min > self._utc(day_zero_window.start) + timedelta(minutes=5)
+                or minute_coverage.status.value == "GAPPED"
+            )
             if minutes:
                 drilldown_days.append(day_zero.isoformat())
                 _mcandles.extend(minutes)
@@ -752,7 +761,8 @@ class HistoricalMarketReplayService:
                     last_processed_timestamp=last_ts, reference_price=state.reference_price if state.reference_price is not None else self._first_open_after(minutes, self._utc(signal.decision_timestamp)),
                 )
 
-        for annual in planner.annual_windows(macro_start, end_utc):
+        day_zero_stop = bool(day_zero_incomplete and not state.activated and not planner.terminal(state))
+        for annual in ([] if day_zero_stop else planner.annual_windows(macro_start, end_utc)):
             daily_fetch = getattr(provider, "fetch_daily", None)
             if daily_fetch is None:
                 raise HistoricalSignalValidationError("Adaptive G6 provider lacks daily coverage adapter")
@@ -881,6 +891,8 @@ class HistoricalMarketReplayService:
         terminal_event = next((event for event in reversed(all_events) if str(event.event_type) in {"SL", "AMBIGUOUS"} or str(event.event_type).startswith("TP")), None)
         if state.lifecycle_state == "CLOSED_UNVERIFIABLE":
             run.status = "COMPLETED_UNVERIFIABLE"; run.termination_reason = "LIFECYCLE_UNVERIFIABLE"; run.exit_timestamp = getattr(terminal_event, "event_timestamp", None)
+        elif day_zero_stop:
+            run.status = "REPLAY_PARTIAL"; run.termination_reason = "DAY_ZERO_DATA_INCOMPLETE"; run.exit_timestamp = None
         elif incomplete_after_activation:
             run.status = "REPLAY_PARTIAL"; run.termination_reason = "DATA_TRUNCATED_WHILE_ACTIVE"; run.exit_timestamp = last_actual
         elif state.lifecycle_state in terminal_states:

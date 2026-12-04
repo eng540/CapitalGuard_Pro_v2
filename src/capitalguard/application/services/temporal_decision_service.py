@@ -101,6 +101,11 @@ class TemporalDecisionService:
             "TARGET_UPDATE",
             "PARTIAL_EXIT",
         }
+        # Owner D25 (60060219): "TRADE CLOSED" is an analyst update on a recommendation that already published its data.
+        # A post carrying the full plan is an ordinary recommendation; the closure is an event from its text, never a status.
+        if terminal and complete:
+            update = False
+            terminal = False
         if timeline_conflict:
             return TemporalDecision(
                 mode=TemporalMode.CONFLICT_REVIEW,

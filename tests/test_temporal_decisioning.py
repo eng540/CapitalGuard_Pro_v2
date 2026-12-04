@@ -238,7 +238,7 @@ def test_decision_routes_timeline_update_without_creating_new_signal():
 def test_decision_routes_close_as_terminal_event():
     result = TemporalDecisionService().decide(
         temporal=context(age_seconds=60, event_time=BASE - timedelta(seconds=55)),
-        parsed_payload=PAYLOAD,
+        parsed_payload={"asset": "BTCUSDT"},   # no plan data: a pure closing update (D25: a post WITH its plan is a recommendation)
         event_kind="FINAL_CLOSE",
         timeline_relation=TimelineRelation.CLOSE,
     )

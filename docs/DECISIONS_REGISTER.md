@@ -34,6 +34,8 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 | D22 | PROCESS | process |
 | D23 | PROCESS | process |
 | D24 | PROCESS | process |
+| D25 | DONE | tests/test_closed_post_is_a_recommendation_20261204.py::test_complete_trade_closed_post_is_not_a_closed_event |
+| D26 | DONE | tests/test_closed_post_is_a_recommendation_20261204.py::test_unstated_market_defaults_to_futures_and_is_named |
 <!-- REGISTER:END -->
 
 ## Decisions
@@ -70,3 +72,7 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 ## Undecided (the only open items)
 
 - Entry expiry for pending orders (owner: leave as is).
+- D25 (60060219) "TRADE CLOSED" is not a status, tag or closed recommendation: it is an analyst update on a recommendation that
+  already published its entry, stop and targets. A post with that data is an ordinary recommendation (simulated from the post
+  time, strict entry); the closure is an event from the update text, shown as the source's claim.
+- D26 (60063782) FUTURES stays the default market when none is stated; the card names the market used. SPOT is not the default.
