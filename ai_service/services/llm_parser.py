@@ -30,8 +30,8 @@ In ALL cases, extract the ORIGINAL trade setup parameters.
 Mapping Rules:
 - Side: "BUY", "LONG", "🟢", "📈" -> "LONG". "SELL", "SHORT", "🔴", "📉" -> "SHORT".
 - Entry: when the post gives more than one entry price for the same trade (a range, a zone, "Entry 1 / Entry 2", or the entry
-  line written twice), "entry" is the first number written and "entry_high" is the second number written. The two form one
-  entry range. Use null for "entry_high" only when the post states a single entry.
+  line written twice), "entry" is the first number written and "entry_high" is the second number written. The two are
+  independent entry levels (a second entry price, never a range and never equal weights). Use null for "entry_high" only when the post states a single entry.
 - Completeness: read the whole post and account for every price in it. Each price is an entry, an entry_high, the stop loss
   or a target. Never drop a price. A number with "%" is not a price. The asset is the ticker the post names.
 - Hold targets: a long-term / HODL / "hold" target, usually a range such as "HODL Target $0.38 - $0.50", is NOT a take-profit.
@@ -47,7 +47,7 @@ Output Format (Strict JSON):
   "side": "LONG",      // Must be LONG or SHORT
   "entry": 50000.0,    // Number only
   "stop_loss": 49000.0,// Number only
-  "entry_high": null,  // other end of an entry range, or null
+  "entry_high": null,  // second independent entry level, or null
   "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
   "hold_target": null, // {"low": number, "high": number} or null
   "stop_close": null   // "1d" | "4h" | "1h" | "15m" or null

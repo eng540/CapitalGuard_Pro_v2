@@ -735,7 +735,7 @@ class HistoricalForwardingService:
                       decision_time=self._utc(signal.decision_timestamp), end_time=self._utc(window_end))
             if used_series in ("FUTURES", "SPOT"):
                 kw["market"] = used_series
-            z = compute_overlay(prov, candles=kept, **kw) if kept else {"status": "NEEDS_FETCH"}
+            z = compute_overlay(prov, candles=kept, model="INDEPENDENT", **kw) if kept else {"status": "NEEDS_FETCH"}
             if isinstance(z, dict) and z.get("status") == "NEEDS_FETCH":
                 if budget <= 0:
                     item["zones"] = {"status": "UNAVAILABLE", "reason": "BUDGET"}
@@ -745,7 +745,7 @@ class HistoricalForwardingService:
                     from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
                     from .entry_zone_overlay import MAX_PAGES
                     prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
-                z = compute_overlay(prov, **kw)
+                z = compute_overlay(prov, model="INDEPENDENT", **kw)
             if z:
                 if isinstance(z, dict) and z.get("status") == "OK":
                     z["market_used"] = kw.get("market")

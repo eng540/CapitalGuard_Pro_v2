@@ -31,9 +31,34 @@ def _r(v: Any) -> str:
         return "—"
 
 
+def _independent_lines(z: dict) -> list:
+    """Owner decision 57319353: independent entry levels. Market facts only; no weights, no blended result."""
+    out = ["", "<b>مستويات الدخول</b> (مستقلة، ليست نطاقاً)"]
+    for lv in z.get("levels") or []:
+        t = str(lv.get("first_touch_candle_open") or "")
+        when = f" ({t[:10]} {t[11:16]} UTC)" if t else ""
+        out.append(f"• المستوى {_t(lv.get('n'))} <code>{_t(lv.get('price'))}</code>: " + ("✅ لُمس" + when if lv.get("touched") else "لم يُلمس"))
+    if z.get("weights") == "STATED":
+        out.append("الأوزان: مذكورة في الرسالة")
+    else:
+        out.append("الأوزان: غير محددة في الرسالة · النتيجة المالية للدخول: غير محسومة (لا يُفترض تنفيذ الحجم كاملاً)")
+    notes = []
+    if str(z.get("market_used") or "").upper() == "SPOT":
+        notes.append("سلسلة SPOT")
+    if z.get("interval") and z.get("interval") != "1m":
+        notes.append(f"الدقة {_t(z['interval'])}")
+    if z.get("approximate"):
+        notes.append("البيانات تقريبية")
+    if notes:
+        out.append("ℹ️ " + " · ".join(notes))
+    return out
+
+
 def zones_lines(z: Any) -> list:
     if not isinstance(z, dict) or not z:
         return []
+    if z.get("mode") == "INDEPENDENT_LEVELS" and z.get("status") == "OK":
+        return _independent_lines(z)
     status = z.get("status")
     if status in ("UNAVAILABLE", "NO_DATA"):
         why = "لم تُحسب في هذه الدفعة (حد الجلب)" if z.get("reason") == "BUDGET" else "تعذّر حساب المناطق الآن (بيانات الأسعار غير متاحة)"
