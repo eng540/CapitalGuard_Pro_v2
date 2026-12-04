@@ -1,6 +1,6 @@
 # Branch governance (audit P3, 2026-12-04)
 
-Facts (counted from `git branch -r`): see the numbers in the audit report. Most remote branches are `eng540-patch-N` GitHub web-editor branches.
+Facts (git branch -r, 2026-12-04): 195 remote branches, of which 106 are `eng540-patch-N` GitHub web-editor branches.
 
 ## Rules
 1. `develop` is the deploy branch (the bot auto-deploys from it; the ai-service auto-deploy is off on purpose). Nothing reaches `develop` except a fast-forward from a branch whose CI run on that exact SHA is green.
