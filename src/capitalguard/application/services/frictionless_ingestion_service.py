@@ -31,14 +31,6 @@ _CLOSE_DIR = r"(?:فوق|أعلى|اعلى|تحت|أسفل|اسفل|بتحت|abo
 # A close CONDITION inside a stop ("stop on a daily close below X", "وقف ... إغلاق يومي تحت X"). Narrow on purpose:
 # English only the noun "close" (never "closed") after a stop word; Arabic only with a stop word in the same clause or a
 # timeframe word. "تم إغلاق الصفقة ...", "Trade closed above entry" and similar stay real CLOSE events.
-_CONDITIONAL_CLOSE = re.compile(
-    rf"{_STOP_CTX}[^.\n]{{0,30}}?(?:daily|weekly|monthly|4h)?\s*(?:candle\s*)?\bcloses?\b(?:\s*on\s*(?:a\s*)?(?:daily|weekly|monthly)\s*(?:candle\s*)?)?\s*{_CLOSE_DIR}"
-    rf"|{_STOP_CTX}[^.\n]{{0,30}}?[إا]غلاق\s*(?:{_CLOSE_TF}\s*)?{_CLOSE_DIR}"
-    rf"|{_STOP_CTX}[^.\n]{{0,40}}?(?:مشروط|بشرط)\s*(?:ب)?[إا]غلاق\s*[:=]?\s*(?:{_CLOSE_TF}|\d{{1,2}}\s*[hd]\b|[hd]\d{{1,2}}\b)"
-    rf"|[إا]غلاق\s*{_CLOSE_TF}\s*{_CLOSE_DIR}"
-    rf"|\b(?:daily|weekly|monthly|4h)\s*close\s*{_CLOSE_DIR}",
-    re.IGNORECASE,
-)
 
 
 SHADOW_LOCK_WAIT_MS = 3000
@@ -229,23 +221,6 @@ class FrictionlessIngestionService:
             return "INITIAL_SIGNAL", "INITIAL_SIGNAL"
         return None
 
-    @staticmethod
-    def _event_relation(raw_text: str | None) -> tuple[str, str]:
-        text = (raw_text or "").casefold()
-        text = _CONDITIONAL_CLOSE.sub(" ", text)  # "stop on a daily close below X" is a stop condition, not a close event
-        patterns = (
-            (r"trade\s*closed|final\s*close|closed|إغلاق|اغلاق", "CLOSE"),
-            (r"tp\s*\d+\s*(hit|✅)|target\s*hit|تحقق\s*الهدف", "TARGET_HIT"),
-            (r"partial\s*(exit|close)|خروج\s*جزئي|إغلاق\s*جزئي", "PARTIAL_EXIT"),
-            (r"stop\s*(moved|update)|break\s*even|move\s*sl|تحريك\s*الوقف", "STOP_UPDATE"),
-            (r"entry\s*(moved|update|changed)|تعديل\s*الدخول", "ENTRY_UPDATE"),
-            (r"target\s*(update|changed)|تعديل\s*الهدف", "TARGET_UPDATE"),
-            (r"update|amend|تحديث|تعديل", "AMENDMENT"),
-        )
-        for pattern, relation in patterns:
-            if re.search(pattern, text):
-                return relation, relation
-        return "INITIAL_SIGNAL", "INITIAL_SIGNAL"
 
     @staticmethod
     def _metadata_time(metadata: dict[str, Any], key: str) -> datetime | None:

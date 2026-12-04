@@ -103,19 +103,9 @@ def test_unknown_run_status_is_pending_not_failed_and_missing_materialization_is
     assert gone["status"] == "NOT_MATERIALIZED" and gone["reason"] == "NO_MATERIALIZATION_RECORD"
 
 
-def test_arabic_stop_conditional_on_candle_close_is_not_a_close_event():
+def test_a_conditional_stop_is_not_a_close_event_and_a_real_close_is():
     from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService as F
-    post = open_ar = "العملة: #AR/USDT\nالدخول: 32.7\nهدف 1: 36.\nوقف الخسارة : 31.7 بنسبه 3.06%\nوقف الخسارة مشروط بإغلاق: 4H\nملاحظة: رفع الوقف وجنى ربح"
-    assert F._event_relation(post) == ("INITIAL_SIGNAL", "INITIAL_SIGNAL")
-    assert F._event_relation("الوقف بشرط إغلاق 1D تحت 31.7\nدخول 32")[0] == "INITIAL_SIGNAL"
-    # real close reports stay close events
-    assert F._event_relation("تم إغلاق الصفقة بربح 10%")[0] == "CLOSE"
-    assert F._event_relation("Trade closed at 78000")[0] == "CLOSE"
-
-
-def test_conditional_stop_exemption_never_hides_a_real_close_report():
-    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService as F
-    assert F._event_relation("تم إغلاق الصفقة على وقف الخسارة")[0] == "CLOSE"
-    assert F._event_relation("ضرب وقف الخسارة وتم إغلاق الصفقة")[0] == "CLOSE"
-    assert F._event_relation("تم إغلاق الصفقة بربح 10%\nالدخول القادم بشرط ثبات السعر")[0] == "CLOSE"
-    assert F._event_relation("وقف الخسارة 31.7 مشروط بإغلاق 4H\nتم إغلاق الصفقة بربح")[0] == "CLOSE"
+    # the model decides the relation: a signal carrying a close-conditioned stop is still an initial signal (D25)
+    assert F._model_relation({"message_kind": "SIGNAL", "event_kind": "INITIAL"}) == ("INITIAL_SIGNAL", "INITIAL_SIGNAL")
+    assert F._model_relation({"event_kind": "CLOSED"}) == ("CLOSE", "CLOSE")
+    assert F._model_relation({"message_kind": "CLOSED_REPORT"}) == ("CLOSE", "CLOSE")

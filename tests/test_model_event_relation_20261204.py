@@ -26,9 +26,6 @@ def test_d25_closed_with_a_full_plan_is_initial():
     assert S._model_relation({"message_kind": "SIGNAL", "event_kind": "INITIAL", "entry": "100", "stop_loss": "90"}) == ("INITIAL_SIGNAL", "INITIAL_SIGNAL")
 
 
-def test_no_meaning_fields_returns_none_so_the_interim_regex_runs():
+def test_no_meaning_fields_returns_none_and_the_route_defaults_to_initial():
     assert S._model_relation({"asset": "BTCUSDT"}) is None
-    assert S._model_relation({}) is None
-    # The interim fallback itself is unchanged until removal:
-    assert S._event_relation("TRADE CLOSED ✅") == ("CLOSE", "CLOSE")
-    assert S._event_relation("#BTC long entry 100 stop 90 tp 110") == ("INITIAL_SIGNAL", "INITIAL_SIGNAL")
+    assert S._model_relation({}) is None  # logged and treated as an initial signal; no text regex runs (59996907)

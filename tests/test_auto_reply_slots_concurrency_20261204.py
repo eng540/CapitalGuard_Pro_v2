@@ -41,7 +41,7 @@ def test_market_entry_markers_survive_arabic_spelling_variants():
 
 def test_target_hit_in_a_live_update_is_not_a_closed_event():
     from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService as F
-    rel, _ = F._event_relation("CUSDT LONG LIVE\nUpdates:\nTp1 ✅\nTp3 ✅")
+    rel, _ = F._model_relation({"event_kind": "TARGET_HIT"})
     assert rel == "TARGET_HIT"
     from capitalguard.application.services.temporal_decision_service import TemporalDecisionService, TemporalMode
     from tests.test_temporal_decisioning import context, PAYLOAD
