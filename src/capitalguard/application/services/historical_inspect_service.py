@@ -1,0 +1,60 @@
+"""Read-only inspection of one forwarded receipt for the owner admin chat. No writes, no secrets, no raw provider text."""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+_REC_SCALARS = ("mode", "outcome", "failure_class", "assumptions", "unresolved_reasons", "conflicts", "unread_numbers")
+
+
+def _short(v: Any, n: int = 700) -> str:
+    try:
+        t = json.dumps(v, ensure_ascii=False, default=str)
+    except Exception:
+        t = str(v)
+    return t if len(t) <= n else t[:n] + "…"
+
+
+def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
+    from capitalguard.application.services.historical_ai_shadow import RECORD_KEY
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+    from capitalguard.infrastructure.db.models.historical_signal import HistoricalSignal, HistoricalSignalEvent
+
+    rows = (
+        session.query(HistoricalForwardReceipt)
+        .filter(HistoricalForwardReceipt.source_message_id == int(source_message_id))
+        .order_by(HistoricalForwardReceipt.id.desc())
+        .limit(limit)
+        .all()
+    )
+    if not rows:
+        return "لا إيصال لهذا المعرّف."
+    out: list[str] = []
+    for r in rows:
+        md = r.metadata_json or {}
+        rec = md.get(RECORD_KEY) or {}
+        out.append(f"إيصال {r.id} | مصدر {r.source_chat_id}/{r.source_message_id} | نشر {r.source_message_timestamp} | حالة {r.validation_status}")
+        out.append("سجل AI_FIRST: " + (_short({k: rec.get(k) for k in _REC_SCALARS if rec.get(k) not in (None, [], {})}) if rec else "لا يوجد"))
+        data = rec.get("data") or rec.get("candidate") or {}
+        if isinstance(data, dict):
+            keep = {k: data.get(k) for k in ("asset", "side", "market", "entry", "entry_high", "entry_kind", "entry_type", "stop_loss", "targets", "status", "event_kind") if k in data}
+            out.append("قيم النموذج: " + _short(keep))
+        out.append("حقول العقد: " + _short({n: (f.get("status") if isinstance(f, dict) else "list") for n, f in ((rec.get("contract") or {}).get("fields") or {}).items()}, 400))
+        out.append("بوابة: " + _short(rec.get("gate") or {}, 400))
+        out.append("مفاتيح metadata: " + ", ".join(sorted(str(k) for k in md.keys()))[:300])
+        sigs = []
+        if r.evidence_id:
+            sigs = session.query(HistoricalSignal).filter(HistoricalSignal.evidence_id == r.evidence_id).limit(2).all()
+        for s in sigs:
+            out.append(f"إشارة {s.public_ref}: {s.asset} {s.side} سوق={s.market} دخول={s.entry} وقف={s.stop_loss} أهداف={_short(s.targets, 200)}")
+            evs = (
+                session.query(HistoricalSignalEvent)
+                .filter(HistoricalSignalEvent.signal_id == s.id)
+                .order_by(HistoricalSignalEvent.event_timestamp)
+                .limit(6)
+                .all()
+            )
+            for e in evs:
+                out.append(f"  حدث {e.event_type} @ {e.event_timestamp} سعر={e.price} حالة={e.replay_status} بيانات={_short(e.event_data, 260)}")
+        out.append("—")
+    return "\n".join(out)[:3800]

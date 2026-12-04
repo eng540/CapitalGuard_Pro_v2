@@ -593,6 +593,29 @@ async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         _EVAL_TASKS.discard("PENDING")
 
 
+async def inspect_receipt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /inspect_receipt <source_message_id>: stored AI reading, contract status and simulated events."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.historical_inspect_service import inspect_receipt
+    from capitalguard.infrastructure.db.uow import session_scope
+    args = [a for a in (context.args or []) if a.isdigit()]
+    if not args:
+        await update.message.reply_text("الاستخدام: /inspect_receipt <معرّف الرسالة في المصدر>")
+        return
+
+    def _run():
+        with session_scope() as s:
+            return inspect_receipt(s, int(args[0]))
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("inspect_receipt failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر الفحص ({type(exc).__name__})."
+    await update.message.reply_text(text)
+
+
 async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only. /purge_forwarded = dry run (counts only). /purge_forwarded execute <total> = backup tables + one-transaction
     delete of forwarded/historical-ingested recommendations and what derives only from them (owner 59674055)."""
@@ -651,6 +674,7 @@ def register_admin_commands(app: Application) -> None:
     # أوامر النسخ الاحتياطي
     app.add_handler(CommandHandler("backup", cmd_backup, filters=admin_filter))
     app.add_handler(CommandHandler("purge_forwarded", purge_forwarded_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("inspect_receipt", inspect_receipt_cmd, filters=admin_filter))
 
     # استلام ملف .sql لطلب الاسترجاع (Step 1)
     app.add_handler(
