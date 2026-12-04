@@ -1092,6 +1092,25 @@ async def market_entry_price(raw_text, post_time, symbols=None):
     return None
 
 
+async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20):
+    """A fresh post has no decision candle yet (it opens up to a minute after the post). Wait for it, a few bounded tries,
+    only when the post is recent; an old post is looked up once."""
+    import asyncio
+    from datetime import datetime, timezone
+    found = await market_entry_price(raw_text, post_time)
+    if found or post_time is None:
+        return found
+    pt = post_time if post_time.tzinfo else post_time.replace(tzinfo=timezone.utc)
+    for _ in range(attempts - 1):
+        if (datetime.now(timezone.utc) - pt).total_seconds() > 300:
+            break
+        await asyncio.sleep(pause)
+        found = await market_entry_price(raw_text, post_time)
+        if found:
+            return found
+    return None
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -1144,9 +1163,16 @@ async def direct_historical_forward_handler(
                 _market_entry = None
                 if market_entry_mod.states_market_entry(forwarded_input.raw_text):
                     # Register D04: an entry at the current price (no number) is recorded at the post-time candle price.
-                    _market_entry = await market_entry_price(forwarded_input.raw_text, forwarded_input.source_message_timestamp)
+                    _market_entry = await (market_entry_price_waiting if not (forwarded_input.metadata or {}).get("media") else market_entry_price)(forwarded_input.raw_text, forwarded_input.source_message_timestamp)
                     if _market_entry:
                         _text_for_ai = market_entry_mod.augmented_text(forwarded_input.raw_text, _market_entry)
+                    elif not (forwarded_input.metadata or {}).get("media"):
+                        # Never a bare "no analyzable recommendation": say exactly what is missing. Nothing saved or simulated.
+                        if verdict_already_sent(db_session):
+                            return
+                        mark_retry_done(db_session)
+                        await message.reply_text("⚠️ الدخول في الرسالة بالسعر الحالي دون رقم، وتعذّر الحصول على سعر شمعة وقت النشر (الشمعة غير متاحة بعد أو الرمز غير معروف في البورصة). لم تُحفظ توصية ولم تُشغّل محاكاة؛ أعد التوجيه بعد دقيقتين.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                        return
                 decision, _unread = await route_text_ai_first_verified(NO_LOCAL, _text_for_ai, _call)
                 decision, _contract = gate_ai_decision(decision, _text_for_ai, NO_LOCAL)
                 live_rec = live_record(decision, _text_for_ai, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}

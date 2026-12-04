@@ -61,3 +61,19 @@ def test_reading_of_the_augmented_post_is_consumed_with_the_candle_price_and_a_l
 def test_a_number_the_reader_invents_for_the_entry_is_not_consumed():
     d, rec = _record("101.0")      # not the candle price and not in the text
     assert adapter.adapt(rec, TEXT, "20") is None or adapter.adapt(rec, TEXT, "20")["reading"]["entry"] != "101.0"
+
+
+def test_waiting_helper_retries_only_for_a_recent_post(monkeypatch):
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+    from datetime import datetime, timezone
+    calls = []
+
+    async def fake(text, post_time, symbols=None):
+        calls.append(1)
+        return ENTRY if len(calls) == 3 else None
+    monkeypatch.setattr(h, "market_entry_price", fake)
+    recent = datetime.now(timezone.utc)
+    assert asyncio.run(h.market_entry_price_waiting(TEXT, recent, attempts=4, pause=0)) == ENTRY and len(calls) == 3
+    calls.clear()
+    old = recent - timedelta(days=2)
+    assert asyncio.run(h.market_entry_price_waiting(TEXT, old, attempts=4, pause=0)) is None and len(calls) == 1
