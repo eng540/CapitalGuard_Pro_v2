@@ -107,7 +107,7 @@ def test_frictionless_temporal_metadata_classifies_close_as_timeline_event():
         raw_text="#BTCUSDT TRADE CLOSED Exit 70000",
         metadata={"receiver_date": BASE.isoformat()},
     )
-    metadata = service.temporal_metadata_for_message(message)
+    metadata = service.temporal_metadata_for_message(message, parsed_payload={"event_kind": "CLOSED"})  # the model says it is a closure (no text regex)
     assert metadata["event_kind"] == "CLOSE"
     assert metadata["timeline_relation"] == "CLOSE"
     assert metadata["temporal_decision"]["mode"] == "CLOSED_EVENT"

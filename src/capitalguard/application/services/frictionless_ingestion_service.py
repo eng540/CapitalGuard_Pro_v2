@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -19,6 +20,8 @@ from .historical_forwarding_service import ForwardedMessageInput, HistoricalForw
 from .forward_intake_router import ForwardIntakeRouter
 from .historical_signal_service import HistoricalSignalService
 from .temporal_normalizer import TemporalNormalizer
+
+log = logging.getLogger(__name__)
 
 
 
@@ -269,9 +272,10 @@ class FrictionlessIngestionService:
         if model_relation is not None:
             relation_name, event_kind = model_relation
         else:
-            # Interim fallback (removal plan 59996907): readings without meaning fields — the image route until its
-            # prompt carries them, and non-model paths — still use the text regex. Logged so the rollout is visible.
-            relation_name, event_kind = self._event_relation(message.raw_text)
+            # The text regex fallback is deleted (removal plan 59996907): the model decides what the post IS. A reading
+            # with no meaning fields at all keeps the old fall-through default and is logged so it stays visible.
+            relation_name, event_kind = "INITIAL_SIGNAL", "INITIAL_SIGNAL"
+            log.info("temporal relation defaulted to INITIAL_SIGNAL: the reading carried no meaning fields")
         metadata = dict(message.metadata or {})
         received_time = self._metadata_time(metadata, "receiver_date") or datetime.now(timezone.utc)
         temporal = self.temporal_normalizer.normalize(
