@@ -78,6 +78,10 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
     asset = raw.get("asset")
     side = str(raw.get("side") or "").upper()
     entry, stop = _dec(raw.get("entry")), _dec(raw.get("stop_loss"))
+    entry_kind = str(raw.get("entry_kind") or "").strip().upper()
+    # The model decides (register D04): entry_kind MARKET/ZONE with no number is an entry at the post-time candle
+    # price; the handler fetches and fills it. Any other kind without a price is unusable.
+    market_pending = entry is None and entry_kind in {"MARKET", "ZONE"}
     targets = []
     for t in raw.get("targets") or []:
         if not isinstance(t, dict):
@@ -92,7 +96,7 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
         if not math.isfinite(pct):  # NaN/inf close_percent would crash or fool the consistency arithmetic
             return None
         targets.append({"price": price, "close_percent": pct})
-    if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or entry is None or stop is None or not targets:
+    if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or (entry is None and not market_pending) or stop is None or not targets:
         return None
     out = {"asset": asset.strip().upper(), "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
@@ -490,8 +494,9 @@ async def route_text_ai_first(
         hydrated = _apply_unit_fix(text, hydrated)
     if hydrated is None:
         return failed("AI_UNUSABLE_DATA")
-    report = _consistency_report(consistency, hydrated)
-    if report is None or not report.is_consistent:
+    market_pending = hydrated.get("entry") is None  # MARKET/ZONE with no number: consistency runs after the handler fills the candle price
+    report = None if market_pending else _consistency_report(consistency, hydrated)
+    if not market_pending and (report is None or not report.is_consistent):
         return failed("AI_INCONSISTENT_DATA")
     _kind = str(hydrated.get("message_kind") or "").strip().upper()
     if _kind in {"ANALYSIS", "TEST", "SHOWCASE"}:
@@ -503,7 +508,7 @@ async def route_text_ai_first(
         # only the facts of a closing post (exit price, reported result) are carried over.
         record = _carry_closing_facts(d, hydrated)
         record.update(_mark_stated_splits(hydrated, text))
-        record["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
+        record["financial_consistency"] = {"is_consistent": not market_pending, "errors": ["MARKET_ENTRY_PENDING"] if market_pending else [], "warnings": [] if market_pending else list(report.warnings)}
         return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)
     if local_complete or local_keeper:
         conflict_fields = _observed_conflicts(d, hydrated)

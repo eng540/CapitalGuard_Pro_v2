@@ -7,17 +7,12 @@ from tests.test_historical_handler_routing import Env, PHOTO, IMG_OK
 
 CAPTION = "SOLUSDT / الدخول بالسعر الحالي / الوقف فريم يوم"
 NO_SIGNAL = {"status": "error", "parser_path_used": "failed"}
+# The vision reading says the entry is the current price (entry_kind, no number): the model decides, no caption regex.
+IMG_MARKET = {"status": "success", "data": {"asset": "ETHUSDT", "side": "LONG", "entry": None, "entry_kind": "MARKET", "stop_loss": "90", "targets": [{"price": "110"}]}}
 
 
 async def _no_signal(text):
     return NO_SIGNAL
-
-
-def test_caption_wording_detection():
-    for t in [CAPTION, "Entry: CMP", "enter at market", "entry now", "دخول بسعر السوق", "Current price entry"]:
-        assert h.caption_states_current_price_entry(t), t
-    for t in ["", None, "Entry: 100", "BTC long, target now reached", "TEST ONLY verification message"]:
-        assert not h.caption_states_current_price_entry(t), t
 
 
 def _patch_price(monkeypatch, value):
@@ -31,7 +26,7 @@ def _patch_price(monkeypatch, value):
 
 def test_chart_with_current_price_caption_and_no_candle_gets_one_review_notice(monkeypatch):
     _patch_price(monkeypatch, None)
-    e = Env(monkeypatch, CAPTION, ai=_no_signal, media=PHOTO, image=IMG_OK)
+    e = Env(monkeypatch, CAPTION, ai=_no_signal, media=PHOTO, image=IMG_MARKET)
     e.run()
     assert e.staged == [] and e.discovered == [] and e.materialized == []
     assert len(e.replies) == 1
@@ -43,7 +38,7 @@ def test_chart_with_current_price_caption_and_no_candle_gets_one_review_notice(m
 def test_chart_with_current_price_caption_enters_at_the_post_time_candle_price_not_the_picture_number(monkeypatch):
     me = {"price": "101.9", "source": "POST_TIME_CANDLE", "asset": "ETHUSDT", "market": "FUTURES", "at": "2026-09-04T22:46:00+00:00"}
     fake = _patch_price(monkeypatch, me)
-    e = Env(monkeypatch, CAPTION, ai=_no_signal, media=PHOTO, image=IMG_OK)   # the picture says entry 100
+    e = Env(monkeypatch, CAPTION, ai=_no_signal, media=PHOTO, image=IMG_MARKET)   # the model says: entry at the current price
     e.run()
     assert e.discovered == [1] and len(e.materialized) == 1
     got = e.materialized[0]

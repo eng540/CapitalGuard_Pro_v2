@@ -14,11 +14,19 @@ TEXT = "SOLUSDT LONG\nEntry: CMP\nTP1 109.81\nTP2 113.81\nStop: 97.53"
 ENTRY = {"price": "101.9", "source": "POST_TIME_CANDLE", "asset": "SOLUSDT", "market": "FUTURES", "at": T0.isoformat()}
 
 
-def test_states_market_entry_forms():
-    for t in [TEXT, "SOLUSDT\n🔘الدخول بالسعر الحالي\n🔻الوقف فريم يوم", "BTC long\nEntry: right here\nSL 90", "enter at market\nTP 1", "Entry now\nSL 1"]:
-        assert me.states_market_entry(t), t
-    for t in ["Entry CMP 1842", "Entry: 100", "Entry 1 - 1.943 CMP (50%)\nEntry 2 - 2.01 (50%)", "Entry 1: 100\nEntry 2: CMP", "no entry words here"]:
-        assert not me.states_market_entry(t), t
+def test_the_model_decides_a_market_entry_and_code_fills_the_candle_price():
+    # no text regex (removal plan 59996907): a MARKET/ZONE reading with no number hydrates and routes as AI_PARSED with
+    # the consistency check deferred (MARKET_ENTRY_PENDING); an entry-less reading of any other kind stays unusable.
+    h = r._hydrate({"asset": "SOLUSDT", "side": "LONG", "entry": None, "entry_kind": "MARKET", "stop_loss": "97.53", "targets": [{"price": "109.81"}]})
+    assert h is not None and h["entry"] is None and h["entry_kind"] == "MARKET"
+    assert r._hydrate({"asset": "SOLUSDT", "side": "LONG", "stop_loss": "97.53", "targets": [{"price": "109.81"}]}) is None
+    reply = {"status": "success", "data": {"asset": "SOLUSDT", "side": "LONG", "entry": None, "entry_kind": "MARKET",
+                                           "stop_loss": "97.53", "targets": [{"price": "109.81"}, {"price": "113.81"}]}}
+    async def call(_t):
+        return reply
+    d, _un = asyncio.run(r.route_text_ai_first_verified(r.NO_LOCAL, TEXT, call))
+    assert d.outcome == "AI_PARSED" and d.data["entry"] is None
+    assert d.data["financial_consistency"]["errors"] == ["MARKET_ENTRY_PENDING"]
 
 
 def test_candidate_symbols():
@@ -98,10 +106,7 @@ def test_equal_split_is_not_blocked_by_a_stop_distance_percent():
 ZONE = "#ETH \n#Short \nمناطق الدخول من السعر الحالي الى سعر 3083\nايقاف خسارة اغلاق يوم اعلى 3100\nالهدف 2900-2800-2700"
 
 
-def test_entry_zone_from_the_current_price_is_an_immediate_market_entry():
-    assert me.zone_from_market(ZONE) == "3083"
-    assert me.states_market_entry(ZONE)
-    assert not me.states_market_entry("Entry from 3000 to 3083\nSL 3100")      # a priced zone is not a market entry
+def test_zone_market_entry_text_and_card_note():
     line = me.augmented_text(ZONE, {"price": "3050", "zone_to": "3083"}).splitlines()[-1]
     assert "3050" in line and "3083" in line and "added by the system" in line
     assert "3083" in me.card_note({"price": "3050", "zone_to": "3083"})

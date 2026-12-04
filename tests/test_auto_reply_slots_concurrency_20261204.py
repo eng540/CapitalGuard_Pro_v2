@@ -33,10 +33,10 @@ def test_batch_is_not_reused_after_finalize_started_or_outside_debounce():
 
 
 def test_market_entry_markers_survive_arabic_spelling_variants():
-    from capitalguard.application.services.market_entry import zone_from_market, states_market_entry
-    assert zone_from_market("ETH\nمنطقة الدخول من السعر الحالى الى 3083") == "3083"
-    assert zone_from_market("ETH\nمنطقة الدخول من السعر الحالي إلى 3083") == "3083"
-    assert states_market_entry("BTC\nالدخول بالسعر الحالى\nهدف 1: 70000")
+    # no text regex decides a market entry anymore (removal plan 59996907): the model's entry_kind does.
+    from capitalguard.application.services.historical_ai_routing import _hydrate
+    h = _hydrate({"asset": "ETHUSDT", "side": "SHORT", "entry": None, "entry_kind": "ZONE", "entry_high": "3083", "stop_loss": "3100", "targets": [{"price": "2900"}]})
+    assert h is not None and h["entry"] is None and h["entry_kind"] == "ZONE" and str(h["entry_high"]) == "3083"
 
 
 def test_target_hit_in_a_live_update_is_not_a_closed_event():

@@ -1073,17 +1073,6 @@ def unverified_reading_text(data) -> str:
     )
 
 
-_CURRENT_PRICE_ENTRY = re.compile(
-    r"\bcmp\b|current\s+price|market\s+price|at\s+market|(?:entry|enter)\s+now|بالسعر\s+الحالي|السعر\s+الحالي|بسعر\s+السوق|سعر\s+السوق",
-    re.IGNORECASE,
-)
-
-
-def caption_states_current_price_entry(caption) -> bool:
-    """The caption of a chart photo says the entry is the current price (no number written)."""
-    return bool(caption) and bool(_CURRENT_PRICE_ENTRY.search(str(caption)))
-
-
 def current_price_entry_review_text(data) -> str:
     """One precise review notice for a chart photo whose caption says 'enter at the current price': the entry number in
     the reading was estimated from the picture, not written by the analyst, so no simulation is run on it (owner
@@ -1126,12 +1115,12 @@ async def market_entry_price(raw_text, post_time, symbols=None):
     return None
 
 
-async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20):
+async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20, symbols=None):
     """A fresh post has no decision candle yet (it opens up to a minute after the post). Wait for it, a few bounded tries,
     only when the post is recent; an old post is looked up once."""
     import asyncio
     from datetime import datetime, timezone
-    found = await market_entry_price(raw_text, post_time)
+    found = await market_entry_price(raw_text, post_time, symbols=symbols)
     if found or post_time is None:
         return found
     pt = post_time if post_time.tzinfo else post_time.replace(tzinfo=timezone.utc)
@@ -1139,7 +1128,7 @@ async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20):
         if (datetime.now(timezone.utc) - pt).total_seconds() > 300:
             break
         await asyncio.sleep(pause)
-        found = await market_entry_price(raw_text, post_time)
+        found = await market_entry_price(raw_text, post_time, symbols=symbols)
         if found:
             return found
     return None
@@ -1193,16 +1182,25 @@ async def direct_historical_forward_handler(
                 live_rec = None
             else:
                 _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
-                _text_for_ai = forwarded_input.raw_text
+                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call)
                 _market_entry = None
-                if market_entry_mod.states_market_entry(forwarded_input.raw_text):
-                    # Register D04: an entry at the current price (no number) is recorded at the post-time candle price.
-                    _market_entry = await (market_entry_price_waiting if not (forwarded_input.metadata or {}).get("media") else market_entry_price)(forwarded_input.raw_text, forwarded_input.source_message_timestamp)
-                    if _market_entry:
-                        _zone = market_entry_mod.zone_from_market(forwarded_input.raw_text)
-                        if _zone:
-                            _market_entry["zone_to"] = _zone
-                        _text_for_ai = market_entry_mod.augmented_text(forwarded_input.raw_text, _market_entry)
+                _d = decision.data if isinstance(decision.data, dict) else {}
+                if decision.stage and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+                    # The model decides (register D04, removal plan 59996907): entry at the current price with no number.
+                    # No text regex: the reading says MARKET/ZONE, and only then is the post-time candle price fetched.
+                    _asset = str(_d.get("asset") or "").upper()
+                    _found = await (market_entry_price_waiting if not (forwarded_input.metadata or {}).get("media") else market_entry_price)(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset] if _asset else None)
+                    if _found and str(_found["asset"]).upper() == _asset:
+                        _market_entry = _found
+                        if str(_d.get("entry_kind") or "").upper() == "ZONE" and _d.get("entry_high") not in (None, ""):
+                            _market_entry["zone_to"] = str(_d["entry_high"])  # the model read the zone's far edge
+                        _d["entry"] = _market_entry["price"]
+                        from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
+                        _rep = FinancialConsistencyService().check(side=_d.get("side"), entry=_d["entry"], stop_loss=_d.get("stop_loss"), targets=_d.get("targets"))
+                        _d["financial_consistency"] = {"is_consistent": _rep.is_consistent, "errors": list(_rep.errors), "warnings": list(_rep.warnings)}
+                        if not _rep.is_consistent:
+                            _market_entry = None   # the candle price contradicts the plan: never simulated silently
+                            _d["entry"] = None
                     elif not (forwarded_input.metadata or {}).get("media"):
                         # Never a bare "no analyzable recommendation": say exactly what is missing. Nothing saved or simulated.
                         if verdict_already_sent(db_session):
@@ -1210,17 +1208,13 @@ async def direct_historical_forward_handler(
                         mark_retry_done(db_session)
                         await message.reply_text("⚠️ الدخول في الرسالة بالسعر الحالي دون رقم، وتعذّر الحصول على سعر شمعة وقت النشر (الشمعة غير متاحة بعد أو الرمز غير معروف في البورصة). لم تُحفظ توصية ولم تُشغّل محاكاة؛ أعد التوجيه بعد دقيقتين.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
                         return
-                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, _text_for_ai, _call)
-                decision, _contract = gate_ai_decision(decision, _text_for_ai, NO_LOCAL)
-                live_rec = live_record(decision, _text_for_ai, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+                _text_for_check = market_entry_mod.augmented_text(forwarded_input.raw_text, _market_entry)
+                decision, _contract = gate_ai_decision(decision, _text_for_check, NO_LOCAL)
+                live_rec = live_record(decision, _text_for_check, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
                 if _market_entry:
-                    _read_entry = str((decision.data or {}).get("entry") or "").replace(",", "")
-                    if str((decision.data or {}).get("asset") or "").upper() == _market_entry["asset"]:
-                        live_rec["market_entry"] = _market_entry
-                        if _read_entry and _read_entry != _market_entry["price"]:
-                            live_rec["needs_review"] = True   # the reader did not take the market price as the entry: never simulated silently
-                    else:
-                        live_rec["needs_review"] = True   # the price came from another symbol than the reading's asset: never used
+                    live_rec["market_entry"] = _market_entry
+                elif decision.stage and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+                    live_rec["needs_review"] = True   # market entry whose candle price was not usable: never simulated silently
                 if _unread:
                     live_rec["unread_numbers"] = _unread[:8]
                     from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
@@ -1311,9 +1305,12 @@ async def direct_historical_forward_handler(
             # The caption alone was not a signal: its (empty) reading must not stay as the record of this receipt, or the
             # card shows "reader did not complete" beside the values the image gave.
             live_rec = None
-            if caption_states_current_price_entry(forwarded_input.raw_text) and isinstance(image_result, dict):
-                # Register D04: the entry is the post-time candle price, never a number read from the picture.
-                _img = image_result.get("data") if isinstance(image_result.get("data"), dict) else {}
+            _img0 = image_result.get("data") if isinstance(image_result.get("data"), dict) else {}
+            if isinstance(image_result, dict) and str(_img0.get("entry_kind") or "").upper() in {"MARKET", "ZONE"} and _img0.get("entry") in (None, "", 0):
+                # The model decides (register D04, removal plan 59996907): the vision reading says the entry is the
+                # current price with no number, so the entry is the post-time candle price, never a number read from
+                # the picture. No caption regex.
+                _img = _img0
                 _asset = str(_img.get("asset") or "").upper().replace("/", "").replace("-", "")
                 if _asset and not _asset.endswith(("USDT", "USDC")):
                     _asset += "USDT"
@@ -1321,7 +1318,9 @@ async def direct_historical_forward_handler(
                 if _asset:
                     _me = await market_entry_price(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset])
                 if _me:
-                    image_result = {**image_result, "data": {**_img, "entry": _me["price"], "entry_high": None, "entry_note": market_entry_mod.card_note(_me)}, "market_entry": _me}
+                    if str(_img0.get("entry_kind") or "").upper() == "ZONE" and _img.get("entry_high") not in (None, ""):
+                        _me["zone_to"] = str(_img["entry_high"])
+                    image_result = {**image_result, "data": {**_img, "entry": _me["price"], "entry_note": market_entry_mod.card_note(_me)}, "market_entry": _me}
                 else:
                     if verdict_already_sent(db_session):
                         return

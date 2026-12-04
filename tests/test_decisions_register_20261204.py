@@ -71,11 +71,10 @@ def test_d04_unnumbered_cmp_is_an_immediate_entry_at_post_time_price():
     from datetime import datetime, timezone
     from decimal import Decimal
     from types import SimpleNamespace
-    from capitalguard.application.services.market_entry import resolve_market_entry, states_market_entry
+    from capitalguard.application.services.market_entry import resolve_market_entry
     t = datetime(2026, 9, 4, 22, 46, tzinfo=timezone.utc)
     candles = [SimpleNamespace(open_time=t, open=Decimal("101.9"))]
     assert resolve_market_entry(candles, t) == (Decimal("101.9"), "POST_TIME_CANDLE")
-    assert states_market_entry("SOLUSDT\n🔘الدخول بالسعر الحالي\n🔻الوقف فريم يوم")
 
 
 def test_d16_stop_on_a_frame_means_candle_close_on_that_frame():
