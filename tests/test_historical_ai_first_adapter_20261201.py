@@ -89,7 +89,9 @@ def test_end_to_end_ai_first_reading_becomes_a_replayed_signal_without_rules_pro
     receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": record}
     db_session.flush()
     HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
-    result = HistoricalForwardingService().auto_progress_canonical_batch(
+    svc = HistoricalForwardingService()
+    svc._auto_replay_interval = lambda start, end: "5m"   # this fixture's provider has only 5m candles (no adaptive adapters)
+    result = svc.auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(_candles(high=111)))
     assert result["progressed"] == 1 and result["failed"] == 0 and result["items"][0]["status"] == "REPLAYED"
     assert len(db_session.execute(select(HistoricalSignal)).scalars().all()) == 1
@@ -145,7 +147,9 @@ def test_shadow_record_arriving_after_staging_rebuilds_the_projection_so_the_gat
     receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": record}
     db_session.flush()
     assert h._rematerialize_after_shadow(receipt.id) == "REMATERIALIZED"
-    result = HistoricalForwardingService().auto_progress_canonical_batch(
+    svc = HistoricalForwardingService()
+    svc._auto_replay_interval = lambda start, end: "5m"   # this fixture's provider has only 5m candles (no adaptive adapters)
+    result = svc.auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(_candles(high=111)))
     assert result["progressed"] == 1 and result["items"][0]["status"] == "REPLAYED"
 

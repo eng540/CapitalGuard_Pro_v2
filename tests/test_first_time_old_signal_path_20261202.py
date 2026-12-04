@@ -36,15 +36,17 @@ def test_old_signal_uses_adaptive_interval_not_1d(db_session):
     assert calls == ["1m"]
 
 
-def test_recent_signal_keeps_its_interval(db_session):
+def test_recent_signal_also_uses_the_one_minute_adaptive_path(db_session):
+    # P0-1 (20261204): the resolution never depends on the post's age.
     svc = HistoricalForwardingService()
     calls = _spy(svc)
     _run(db_session, svc, 20)
-    assert calls == ["1h"]
+    assert calls == ["1m"]
 
 
 def test_code_error_on_plain_path_falls_back_to_adaptive_once(db_session, caplog):
     svc = HistoricalForwardingService()
+    svc._auto_replay_interval = lambda start, end: "1h"   # force the plain path: the one-time fallback is kept as a safety net
     calls = _spy(svc, fail_on={"1h"}, exc=ValueError("boom"))
     with caplog.at_level(logging.WARNING):
         item = _run(db_session, svc, 20)
@@ -63,6 +65,7 @@ def test_error_on_adaptive_path_is_not_retried_and_reports_internal_error(db_ses
 
 def test_error_after_replay_returns_is_not_retried_and_state_is_clean(db_session):
     svc = HistoricalForwardingService()
+    svc._auto_replay_interval = lambda start, end: "1h"   # force the plain path: the one-time fallback is kept as a safety net
     calls = _spy(svc)
 
     def boom(*a, **k):
@@ -79,6 +82,7 @@ def test_error_after_replay_returns_is_not_retried_and_state_is_clean(db_session
 
 def test_fallback_marks_item_and_counts_once(db_session):
     svc = HistoricalForwardingService()
+    svc._auto_replay_interval = lambda start, end: "1h"   # force the plain path: the one-time fallback is kept as a safety net
     _spy(svc, fail_on={"1h"}, exc=ValueError("boom"))
     now = datetime.now(timezone.utc)
     batch, _, _, _ = _auto_batch(db_session, raw_text=TEXT, source_time=now - timedelta(days=20))

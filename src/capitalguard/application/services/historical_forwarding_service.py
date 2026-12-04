@@ -799,16 +799,10 @@ class HistoricalForwardingService:
 
     @staticmethod
     def _auto_replay_interval(start: datetime, end: datetime) -> str:
-        age_seconds = max(0, int((end - start).total_seconds()))
-        if age_seconds <= 2 * 24 * 60 * 60:
-            return "5m"
-        if age_seconds <= 10 * 24 * 60 * 60:
-            return "15m"
-        if age_seconds <= 45 * 24 * 60 * 60:
-            return "1h"
-        if age_seconds <= 180 * 24 * 60 * 60:
-            return "4h"
-        return "1d"
+        """P0-1 (owner directive 57282759-90): the resolution never depends on the post's age. Daily candles only find the
+        days that matter; the event itself is resolved on 1-minute candles starting at the exact publication time
+        (adaptive path), so an event time is the touch time (+-1 minute), not a coarse candle open."""
+        return "1m"
 
     @staticmethod
     def _lifecycle_status(signal, events) -> str:
