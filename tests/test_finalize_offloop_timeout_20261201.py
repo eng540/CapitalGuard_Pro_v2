@@ -8,7 +8,7 @@ from capitalguard.interfaces.telegram import historical_forwarding_handler as h
 
 
 def _ctx():
-    return SimpleNamespace(job=SimpleNamespace(data={"batch_id": 1, "chat_id": 2}), user_data={h.AUTO_PROGRESS_MESSAGE_KEY: 77}, bot=SimpleNamespace())
+    return SimpleNamespace(job=SimpleNamespace(data={"batch_id": 1, "chat_id": 2}), user_data={}, bot=SimpleNamespace(), application=SimpleNamespace(bot_data={"auto_slots": {1: {"progress": 77}}}))
 
 
 def test_hung_finalize_times_out_with_final_message_and_loop_stays_free(monkeypatch):

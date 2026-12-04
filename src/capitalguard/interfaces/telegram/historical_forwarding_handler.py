@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import threading
 import logging
 import os
@@ -318,6 +319,29 @@ def _spawn_shadow(receipt, raw_text, local, ai_url, user_id, live_decision=None)
         log.warning("Historical AI shadow spawn failed: error_type=%s", type(exc).__name__)
 
 
+def _auto_slots(context) -> dict:
+    """Per-batch reply slots (progress message, reply-to, last forward time, finalize started).
+
+    They used to live in the single per-user user_data slot, so a second forward arriving while the first was still being
+    finalized overwrote or popped the first one's reply target: the card landed under the wrong post or under none."""
+    app = getattr(context, "application", None)
+    store = getattr(app, "bot_data", None) if app is not None else None
+    if store is None:
+        store = context.__dict__.setdefault("_auto_slots_fallback", {})
+        return store.setdefault("auto_slots", {})
+    return store.setdefault("auto_slots", {})
+
+
+def _reusable_auto_batch(context):
+    batch_id = context.user_data.get(AUTO_BATCH_KEY)
+    slot = _auto_slots(context).get(batch_id) if batch_id else None
+    if not slot or slot.get("started"):
+        return None
+    if time.monotonic() - slot.get("last_ts", 0) > AUTO_DEBOUNCE_SECONDS:
+        return None
+    return batch_id
+
+
 def _auto_job_name(chat_id: int, batch_id: int) -> str:
     return f"{AUTO_JOB_PREFIX}:{chat_id}:{batch_id}"
 
@@ -432,6 +456,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         await asyncio.wait(pending, timeout=SHADOW_WAIT_SECONDS)
 
     _cancel = threading.Event()
+    _slot = _auto_slots(context).setdefault(batch_id, {})
+    _slot["started"] = True  # a forward arriving from now on opens its own batch and its own reply target
 
     def _compute():
         # Synchronous DB, gate and replay work. It runs in a worker thread so a slow provider or query can never freeze the
@@ -458,129 +484,137 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             for record in preview.manifest.get("records", []):
                 if _cancel.is_set():
                     raise RuntimeError("finalize cancelled after timeout")  # timed out: roll the session back, write nothing more
-                record_metadata = record.get("metadata") or {}
-                temporal_decision = record_metadata.get("temporal_decision") or {}
-                if temporal_decision.get("mode"):
-                    temporal_modes[temporal_decision["mode"]] += 1
-                if temporal_decision.get("route"):
-                    temporal_routes[temporal_decision["route"]] += 1
-                if temporal_decision.get("mode"):
-                    review_actions_by_mode[temporal_decision["mode"]] = list(
-                        live_review.prepare(temporal_decision).allowed_actions
-                    )
-                temporal_reasons.update(temporal_decision.get("reason_codes") or [])
-                if temporal_decision.get("age_seconds") is not None:
-                    temporal_ages.append(temporal_decision["age_seconds"])
-                validation_status = str(record_metadata.get("validation_status") or "").upper()
-                duplicate_resolution = record_metadata.get("duplicate_resolution") or {}
-                canonical_signal = duplicate_resolution.get("canonical_signal") or {}
-                st_rec = None
-                if validation_status == "DUPLICATE" and duplicate_resolution:
-                    # A duplicate is identified strictly by source chat/message ID.
-                    # Never re-run the current parser: reuse the persisted canonical
-                    # signal and prior replay result so parser drift cannot change the
-                    # result shown to the user.
-                    parsed_status = "PARSED" if canonical_signal else "DUPLICATE"
-                    parsed_data = dict(canonical_signal)
-                    parsed_data["_duplicate_resolution"] = duplicate_resolution
-                else:
-                    st_rec = single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt)
-                    if st_rec is not None:
-                        # Single truth: the AI reading (stored as the semantic projection) is the only record. The local
-                        # parser never runs in this display path, so it cannot override the reading.
-                        parsed_status = ""
-                        parsed_data = {}
+                try:
+                    record_metadata = record.get("metadata") or {}
+                    temporal_decision = record_metadata.get("temporal_decision") or {}
+                    if temporal_decision.get("mode"):
+                        temporal_modes[temporal_decision["mode"]] += 1
+                    if temporal_decision.get("route"):
+                        temporal_routes[temporal_decision["route"]] += 1
+                    if temporal_decision.get("mode"):
+                        review_actions_by_mode[temporal_decision["mode"]] = list(
+                            live_review.prepare(temporal_decision).allowed_actions
+                        )
+                    temporal_reasons.update(temporal_decision.get("reason_codes") or [])
+                    if temporal_decision.get("age_seconds") is not None:
+                        temporal_ages.append(temporal_decision["age_seconds"])
+                    validation_status = str(record_metadata.get("validation_status") or "").upper()
+                    duplicate_resolution = record_metadata.get("duplicate_resolution") or {}
+                    canonical_signal = duplicate_resolution.get("canonical_signal") or {}
+                    st_rec = None
+                    if validation_status == "DUPLICATE" and duplicate_resolution:
+                        # A duplicate is identified strictly by source chat/message ID.
+                        # Never re-run the current parser: reuse the persisted canonical
+                        # signal and prior replay result so parser drift cannot change the
+                        # result shown to the user.
+                        parsed_status = "PARSED" if canonical_signal else "DUPLICATE"
+                        parsed_data = dict(canonical_signal)
+                        parsed_data["_duplicate_resolution"] = duplicate_resolution
                     else:
-                        parsed_status = ""  # rules reader stopped (owner 50594998): no local values in the display path
-                        parsed_data = {}
-                semantic_projection = record_metadata.get("semantic_projection") or ({} if canonical_signal else duplicate_resolution.get("previous_semantic_projection")) or {}
-                projection_canonical = semantic_projection.get("canonical") or {}
-                semantic_status = str(semantic_projection.get("status") or "").upper()
-                materialized_data = {
-                    "asset": projection_canonical.get("asset"),
-                    "side": projection_canonical.get("direction", projection_canonical.get("side")),
-                    "entry": projection_canonical.get("entry"),
-                    "stop_loss": projection_canonical.get("stop_loss"),
-                    "targets": projection_canonical.get("targets") or [],
-                    "market": projection_canonical.get("market"),
-                    "entry_high": projection_canonical.get("entry_high"),
-                    "stop_close": projection_canonical.get("stop_close") or (
-                        stop_frame_timeframe(record.get("raw_text") or "") if st_rec is None else None),   # image receipt: D16 from the caption
-                }
-                if st_rec is not None:
-                    parsed_status = "PARSED" if semantic_status == "SUCCESS" else "PARTIAL"
-                    parsed_data = {**materialized_data, "semantic_status": semantic_status}
-                elif semantic_status == "SUCCESS":
-                    parsed_data = {**materialized_data, **parsed_data}
-                elif projection_canonical and (not parsed_data or (validation_status == "DUPLICATE" and not any(
-                    parsed_data.get(field) not in (None, "", [])
-                    for field in ("asset", "side", "entry", "stop_loss", "targets")
-                ))):  # a duplicate carries a "_duplicate_resolution" key, so emptiness is judged on the signal fields only
-                    parsed_data = {**materialized_data, "semantic_status": semantic_status}
-                parsed_data = _card_data_with_reading(
-                    parsed_data, materialized_data, record_metadata.get("decision_reading") or ({} if canonical_signal else duplicate_resolution.get("previous_decision_reading")) or {}, semantic_status
-                )
-                parsed_data = _mark_market_assumption(parsed_data, semantic_projection)
-                displayable = bool(parsed_data) and any(
-                    parsed_data.get(field) not in (None, "", [])
-                    for field in ("asset", "side", "entry", "stop_loss", "targets")
-                )
-                if displayable and not parsed_data.get("leverage") and (st_rec is None or st_rec.get("adapted_from")):
-                    _lev = extract_leverage(record.get("raw_text"))
-                    if _lev:
-                        parsed_data["leverage"] = _lev
-                is_complete = parsed_status == "PARSED" or semantic_status == "SUCCESS"
-                if is_complete:
-                    parsed_count += 1
-                else:
+                        st_rec = single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt)
+                        if st_rec is not None:
+                            # Single truth: the AI reading (stored as the semantic projection) is the only record. The local
+                            # parser never runs in this display path, so it cannot override the reading.
+                            parsed_status = ""
+                            parsed_data = {}
+                        else:
+                            parsed_status = ""  # rules reader stopped (owner 50594998): no local values in the display path
+                            parsed_data = {}
+                    semantic_projection = record_metadata.get("semantic_projection") or ({} if canonical_signal else duplicate_resolution.get("previous_semantic_projection")) or {}
+                    projection_canonical = semantic_projection.get("canonical") or {}
+                    semantic_status = str(semantic_projection.get("status") or "").upper()
+                    materialized_data = {
+                        "asset": projection_canonical.get("asset"),
+                        "side": projection_canonical.get("direction", projection_canonical.get("side")),
+                        "entry": projection_canonical.get("entry"),
+                        "stop_loss": projection_canonical.get("stop_loss"),
+                        "targets": projection_canonical.get("targets") or [],
+                        "market": projection_canonical.get("market"),
+                        "entry_high": projection_canonical.get("entry_high"),
+                        "stop_close": projection_canonical.get("stop_close") or (
+                            stop_frame_timeframe(record.get("raw_text") or "") if st_rec is None else None),   # image receipt: D16 from the caption
+                    }
+                    if st_rec is not None:
+                        parsed_status = "PARSED" if semantic_status == "SUCCESS" else "PARTIAL"
+                        parsed_data = {**materialized_data, "semantic_status": semantic_status}
+                    elif semantic_status == "SUCCESS":
+                        parsed_data = {**materialized_data, **parsed_data}
+                    elif projection_canonical and (not parsed_data or (validation_status == "DUPLICATE" and not any(
+                        parsed_data.get(field) not in (None, "", [])
+                        for field in ("asset", "side", "entry", "stop_loss", "targets")
+                    ))):  # a duplicate carries a "_duplicate_resolution" key, so emptiness is judged on the signal fields only
+                        parsed_data = {**materialized_data, "semantic_status": semantic_status}
+                    parsed_data = _card_data_with_reading(
+                        parsed_data, materialized_data, record_metadata.get("decision_reading") or ({} if canonical_signal else duplicate_resolution.get("previous_decision_reading")) or {}, semantic_status
+                    )
+                    parsed_data = _mark_market_assumption(parsed_data, semantic_projection)
+                    displayable = bool(parsed_data) and any(
+                        parsed_data.get(field) not in (None, "", [])
+                        for field in ("asset", "side", "entry", "stop_loss", "targets")
+                    )
+                    if displayable and not parsed_data.get("leverage") and (st_rec is None or st_rec.get("adapted_from")):
+                        _lev = extract_leverage(record.get("raw_text"))
+                        if _lev:
+                            parsed_data["leverage"] = _lev
+                    is_complete = parsed_status == "PARSED" or semantic_status == "SUCCESS"
+                    if is_complete:
+                        parsed_count += 1
+                    else:
+                        partial_count += 1
+                    outcome = parsed_data.get("financial_outcome") or {}
+                    if outcome.get("status"):
+                        financial_outcome_status[outcome["status"]] += 1
+                    financial_outcome_warnings.update(outcome.get("warnings") or [])
+                    gate = replay_gate.assess(
+                        parse_status=parsed_status,
+                        financial_outcome=outcome,
+                        market_data_available=False,
+                    )
+                    replay_gate_status[gate.status] += 1
+                    replay_gate_reasons.update(gate.reason_codes)
+                    asset = parsed_data.get("asset")
+                    display_result = (parsed_data, record, semantic_status or parsed_status)
+                    parsed_results.append(display_result)
+                    if displayable:
+                        if asset:
+                            parsed_assets.append(str(asset))
+                        extracted_item = dict(parsed_data)
+                        extracted_item["_receipt_id"] = record_metadata.get("forwarding_receipt_id")
+                        extracted_item["_semantic_status"] = semantic_projection.get("status")
+                        if parsed_data.get("semantic_status") == READING_STATUS and not single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt):
+                            extracted_item["_needs_review"] = True  # the card says: not matched with the source yet (single truth: only its own record decides)
+                        if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
+                            extracted_item["_needs_review"] = True
+                        extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
+                        extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
+                        _closed, _warn = closed_label_and_warnings(record, semantic_projection)
+                        _mt = (record or {}).get("raw_text") or ""
+                        _rt = ""
+                        if not _closed:
+                            # The manifest record may not carry the text; the stored receipt always does.
+                            try:
+                                _rid = record_metadata.get("forwarding_receipt_id")
+                                _rcp = session.get(HistoricalForwardReceipt, int(_rid)) if _rid is not None else None
+                                _rt = getattr(_rcp, "raw_text", None) or ""
+                                _closed = classify_closed_result(_rt)
+                            except Exception as exc:  # display only, never blocks the card
+                                log.warning("closed-result fallback failed (%s)", type(exc).__name__)
+                        # Counts only (no text): why a closed-trade card does or does not carry its label.
+                        log.warning("closed-result label: manifest_len=%s receipt_len=%s marker_in_manifest=%s marker_in_receipt=%s found=%s",
+                                    len(_mt), len(_rt), bool(re.search(r"trade\s*closed|final\s*close|net\s*result", _mt, re.I)),
+                                    bool(re.search(r"trade\s*closed|final\s*close|net\s*result", _rt, re.I)), bool(_closed))
+                        if _closed:
+                            extracted_item["_closed_result"] = _closed
+                            closed_result_count += 1
+                        extracted_item["_value_warnings"] = _warn
+                        extracted_items.append(extracted_item)
+                except Exception as _exc:
+                    # One broken record must never take down the cards of the others in the same batch.
+                    import traceback as _tb
+                    _fr = _tb.extract_tb(_exc.__traceback__)[-1]
+                    log.error("Finalize record skipped: error_type=%s at=%s:%s receipt_id=%s", type(_exc).__name__, _fr.filename.rsplit('/', 1)[-1], _fr.lineno, (record.get('metadata') or {}).get('forwarding_receipt_id'))
                     partial_count += 1
-                outcome = parsed_data.get("financial_outcome") or {}
-                if outcome.get("status"):
-                    financial_outcome_status[outcome["status"]] += 1
-                financial_outcome_warnings.update(outcome.get("warnings") or [])
-                gate = replay_gate.assess(
-                    parse_status=parsed_status,
-                    financial_outcome=outcome,
-                    market_data_available=False,
-                )
-                replay_gate_status[gate.status] += 1
-                replay_gate_reasons.update(gate.reason_codes)
-                asset = parsed_data.get("asset")
-                display_result = (parsed_data, record, semantic_status or parsed_status)
-                parsed_results.append(display_result)
-                if displayable:
-                    if asset:
-                        parsed_assets.append(str(asset))
-                    extracted_item = dict(parsed_data)
-                    extracted_item["_receipt_id"] = record_metadata.get("forwarding_receipt_id")
-                    extracted_item["_semantic_status"] = semantic_projection.get("status")
-                    if parsed_data.get("semantic_status") == READING_STATUS and not single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt):
-                        extracted_item["_needs_review"] = True  # the card says: not matched with the source yet (single truth: only its own record decides)
-                    if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
-                        extracted_item["_needs_review"] = True
-                    extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
-                    extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
-                    _closed, _warn = closed_label_and_warnings(record, semantic_projection)
-                    _mt = (record or {}).get("raw_text") or ""
-                    _rt = ""
-                    if not _closed:
-                        # The manifest record may not carry the text; the stored receipt always does.
-                        try:
-                            _rid = record_metadata.get("forwarding_receipt_id")
-                            _rcp = session.get(HistoricalForwardReceipt, int(_rid)) if _rid is not None else None
-                            _rt = getattr(_rcp, "raw_text", None) or ""
-                            _closed = classify_closed_result(_rt)
-                        except Exception as exc:  # display only, never blocks the card
-                            log.warning("closed-result fallback failed (%s)", type(exc).__name__)
-                    # Counts only (no text): why a closed-trade card does or does not carry its label.
-                    log.warning("closed-result label: manifest_len=%s receipt_len=%s marker_in_manifest=%s marker_in_receipt=%s found=%s",
-                                len(_mt), len(_rt), bool(re.search(r"trade\s*closed|final\s*close|net\s*result", _mt, re.I)),
-                                bool(re.search(r"trade\s*closed|final\s*close|net\s*result", _rt, re.I)), bool(_closed))
-                    if _closed:
-                        extracted_item["_closed_result"] = _closed
-                        closed_result_count += 1
-                    extracted_item["_value_warnings"] = _warn
-                    extracted_items.append(extracted_item)
+                    continue
             forwarding_service = HistoricalForwardingService()
             auto_progression = forwarding_service.auto_progress_canonical_batch(
                 session,
@@ -758,7 +792,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
 
     try:
         text, markup = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
-        progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
+        progress_message_id = _slot.get("progress")
         if progress_message_id:
             edited = await _safe_edit_historical_message(
                 context.bot,
@@ -770,7 +804,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             edited = False
         if not edited:
-            await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY))
+            await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=_slot.get("reply_to"))
     except Exception as exc:
         _cancel.set()  # a still-running worker stops at its next record and rolls back
         log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
@@ -779,7 +813,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             if isinstance(exc, asyncio.TimeoutError)
             else "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."
         )
-        progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
+        progress_message_id = _slot.get("progress")
         if progress_message_id:
             edited = await _safe_edit_historical_message(
                 context.bot,
@@ -791,12 +825,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             edited = False
         if not edited:
-            await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY), allow_sending_without_reply=True)
+            await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=_slot.get("reply_to"), allow_sending_without_reply=True)
     finally:
+        _auto_slots(context).pop(batch_id, None)
         if context.user_data.get(AUTO_BATCH_KEY) == batch_id:
             context.user_data.pop(AUTO_BATCH_KEY, None)
-        context.user_data.pop(AUTO_PROGRESS_MESSAGE_KEY, None)
-        context.user_data.pop(AUTO_REPLY_TO_KEY, None)
 
 
 def _json_safe_reading(data) -> dict:
@@ -1321,7 +1354,7 @@ async def direct_historical_forward_handler(
         db_session,
         source=source,
         requested_by_user_id=db_user.id,
-        existing_batch_id=context.user_data.get(AUTO_BATCH_KEY),
+        existing_batch_id=_reusable_auto_batch(context),
     )
     parsed_payload = None
     current_price = None
@@ -1397,11 +1430,13 @@ async def direct_historical_forward_handler(
             except Exception as exc:
                 log.warning("Live AI-first review flag failed: error_type=%s", type(exc).__name__)
     context.user_data[AUTO_BATCH_KEY] = batch.id
-
-    if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):
+    _slots = _auto_slots(context)
+    _slot = _slots.setdefault(batch.id, {})
+    _slot["last_ts"] = time.monotonic()
+    if not _slot.get("progress"):
         progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
-        context.user_data[AUTO_PROGRESS_MESSAGE_KEY] = progress_message.message_id
-        context.user_data[AUTO_REPLY_TO_KEY] = message.message_id
+        _slot["progress"] = progress_message.message_id
+        _slot["reply_to"] = message.message_id
 
     job_name = _auto_job_name(message.chat_id, batch.id)
     for job in context.job_queue.get_jobs_by_name(job_name):
