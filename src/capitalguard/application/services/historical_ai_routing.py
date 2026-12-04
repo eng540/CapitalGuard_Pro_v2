@@ -252,8 +252,10 @@ def _splits_printed_beside_targets(targets: list, text: str) -> Optional[list]:
                     continue
                 tail = line[m.end():]
                 pcts = _UNSIGNED_PCT_AFTER.findall(tail)
-                if len(pcts) == 1:
-                    hits.append(float(pcts[0]))
+                if pcts:
+                    # "TP1: 93,100 (0.1%) 50%": a gain in brackets, then the share. The share is the last one printed;
+                    # the complete-set check (sum 100) rejects any misreading.
+                    hits.append(float(pcts[-1]))
         if len(hits) != 1:
             return None
         found.append(hits[0])

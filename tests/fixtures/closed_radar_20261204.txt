@@ -1,0 +1,19 @@
+ #BTCUSDT • 93,449.90
+ LONG • 20x
+ TRADE CLOSED
+Net Result:  +0.27%
+Last Price: 93,400.00
+────────────────
+ Entry : 92,961.50
+ Stop  : 92,000.00 (1.03% Risk)
+────────────────
+ TARGETS
+ TP1: 93,100.00 (0.1%) 50%
+ TP2: 93,200.00 (0.3%) 20%
+ TP3: 93,400.00 (0.5%) 30%
+────────────────
+ Activity:
+▸ `18:12`  Target Hit
+▸ `18:12`  Partial Close
+▸ `18:12` Final Close
+ Open Analytics

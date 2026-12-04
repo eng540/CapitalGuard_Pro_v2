@@ -66,3 +66,18 @@ def test_closed_label_survives_emoji_between_label_and_number():
     neg = classify_closed_result("\U0001F534 TRADE CLOSED\nNet Result: \U0001F534 -4.50%")
     assert neg["stated_result_pct"] == "-4.50"
     assert classify_closed_result("Trade closed manually, see you") is None
+
+
+def test_share_after_bracketed_gain_is_read():
+    # "TP1: 93,100.00 (0.1%) 50%": the bracket is the gain, the last percent is the share.
+    out = _mark_stated_splits(_ai_default(["93100", "93200", "93400"]),
+                              (FX / "closed_radar_20261204.txt").read_text(encoding="utf-8"))["targets"]
+    assert [t["close_percent"] for t in out] == [50, 20, 30] and all(t["pct_observed"] for t in out)
+    assert classify_closed_result((FX / "closed_radar_20261204.txt").read_text(encoding="utf-8"))["stated_result_pct"] == "+0.27"
+
+
+def test_gain_percentages_alone_are_never_shares():
+    # TURBO post: only bracketed gains (they do not sum to 100)
+    txt = "TP1: 0.00249 (0.4%)\nTP2: 0.00240 (4.2%)\nTP3: 0.00230 (8.7%)"
+    out = _mark_stated_splits(_ai_default(["0.00249", "0.0024", "0.0023"]), txt)["targets"]
+    assert not any(t["pct_observed"] for t in out)
