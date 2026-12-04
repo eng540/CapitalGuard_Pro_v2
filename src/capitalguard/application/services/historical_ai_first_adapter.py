@@ -87,8 +87,17 @@ def entry_leg_numbers(record: Any, raw_text: Optional[str]) -> set:
     return out
 
 
+def effective_text(record: Any, raw_text: Optional[str]) -> Optional[str]:
+    """The text the reading was made from: the post plus, for a market entry (register D04), the system's entry line."""
+    if isinstance(record, dict) and raw_text and isinstance(record.get("market_entry"), dict):
+        from capitalguard.application.services.market_entry import augmented_text
+        return augmented_text(raw_text, record["market_entry"])
+    return raw_text
+
+
 def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     """List of (code, field) that stop the record from being consumed. Empty means it qualifies."""
+    raw_text = effective_text(record, raw_text)
     from capitalguard.application.services.extraction_contract import EXTRACTED, unverified_price_fields
     from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
 
@@ -207,6 +216,11 @@ def _verified_stop_close(reading: dict, raw_text: Optional[str]) -> dict:
     return {"stop_close": derived} if derived else {}
 
 
+def _market_note(record: Any) -> Optional[str]:
+    from capitalguard.application.services.market_entry import card_note
+    return card_note(record.get("market_entry")) if isinstance(record, dict) else None
+
+
 def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, allow_provisional: bool = True) -> Optional[dict]:
     """The single-truth-shaped record for a qualifying AI_FIRST record, else None. A complete reading that is only
     unmatched to the text comes back marked provisional (needs_review, with named reasons)."""
@@ -243,7 +257,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         "needs_review": provisional,
         "provisional": provisional,
         "reasons": review_reason_lines(record, raw_text) if provisional else [],
-        "entry_note": None,
+        "entry_note": _market_note(record),
         "assumptions": ["TARGET_ALLOCATION_DEFAULT"] if record.get("unresolved_reasons") else [],
         "reading": {
             "asset": str(reading["asset"]).upper(),

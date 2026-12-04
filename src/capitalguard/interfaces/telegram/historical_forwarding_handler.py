@@ -19,6 +19,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
 from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
+from capitalguard.application.services import market_entry as market_entry_mod
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -1067,6 +1068,30 @@ def current_price_entry_review_text(data) -> str:
     )
 
 
+async def market_entry_price(raw_text, post_time, symbols=None):
+    """The market entry for a post whose entry is the current price: the open of the decision candle (first candle at or
+    after the post time), FUTURES first then SPOT (the replay's series order). None when no candle can be found."""
+    if post_time is None:
+        return None
+    import asyncio
+    from datetime import timedelta
+    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+    provider = BinanceHistoricalOhlcvProvider()
+    for symbol in (symbols or market_entry_mod.candidate_symbols(raw_text)):
+        for market in ("FUTURES", "SPOT"):
+            try:
+                candles, _endpoint, _coverage = await asyncio.to_thread(
+                    provider.fetch_with_coverage, asset=symbol, market=market, interval="1m",
+                    start=post_time, end=post_time + timedelta(minutes=4), limit=10)
+            except Exception as exc:
+                log.info("market entry candle not available: market=%s error_type=%s", market, type(exc).__name__)
+                continue
+            found = market_entry_mod.resolve_market_entry(candles, post_time)
+            if found:
+                return {"price": format(found[0], "f"), "source": found[1], "asset": symbol, "market": market, "at": post_time.isoformat()}
+    return None
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -1115,9 +1140,21 @@ async def direct_historical_forward_handler(
                 live_rec = None
             else:
                 _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
-                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call)
-                decision, _contract = gate_ai_decision(decision, forwarded_input.raw_text, NO_LOCAL)
-                live_rec = live_record(decision, forwarded_input.raw_text, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+                _text_for_ai = forwarded_input.raw_text
+                _market_entry = None
+                if market_entry_mod.states_market_entry(forwarded_input.raw_text):
+                    # Register D04: an entry at the current price (no number) is recorded at the post-time candle price.
+                    _market_entry = await market_entry_price(forwarded_input.raw_text, forwarded_input.source_message_timestamp)
+                    if _market_entry:
+                        _text_for_ai = market_entry_mod.augmented_text(forwarded_input.raw_text, _market_entry)
+                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, _text_for_ai, _call)
+                decision, _contract = gate_ai_decision(decision, _text_for_ai, NO_LOCAL)
+                live_rec = live_record(decision, _text_for_ai, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+                if _market_entry:
+                    if str((decision.data or {}).get("asset") or "").upper() == _market_entry["asset"]:
+                        live_rec["market_entry"] = _market_entry
+                    else:
+                        live_rec["needs_review"] = True   # the price came from another symbol than the reading's asset: never used
                 if _unread:
                     live_rec["unread_numbers"] = _unread[:8]
                     from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
@@ -1209,11 +1246,22 @@ async def direct_historical_forward_handler(
             # card shows "reader did not complete" beside the values the image gave.
             live_rec = None
             if caption_states_current_price_entry(forwarded_input.raw_text) and isinstance(image_result, dict):
-                if verdict_already_sent(db_session):
+                # Register D04: the entry is the post-time candle price, never a number read from the picture.
+                _img = image_result.get("data") if isinstance(image_result.get("data"), dict) else {}
+                _asset = str(_img.get("asset") or "").upper().replace("/", "").replace("-", "")
+                if _asset and not _asset.endswith(("USDT", "USDC")):
+                    _asset += "USDT"
+                _me = None
+                if _asset:
+                    _me = await market_entry_price(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset])
+                if _me:
+                    image_result = {**image_result, "data": {**_img, "entry": _me["price"], "entry_high": None, "entry_note": market_entry_mod.card_note(_me)}, "market_entry": _me}
+                else:
+                    if verdict_already_sent(db_session):
+                        return
+                    mark_retry_done(db_session)
+                    await message.reply_text(current_price_entry_review_text(image_result.get("data")), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
                     return
-                mark_retry_done(db_session)
-                await message.reply_text(current_price_entry_review_text(image_result.get("data")), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
-                return
     if details.get("source_chat_id") is None:
         # No verifiable channel origin: never stage (staging rejects it and the card came out empty). Show the reading.
         reading = None

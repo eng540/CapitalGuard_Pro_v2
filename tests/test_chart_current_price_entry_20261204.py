@@ -20,7 +20,17 @@ def test_caption_wording_detection():
         assert not h.caption_states_current_price_entry(t), t
 
 
-def test_chart_with_current_price_caption_gets_one_review_notice_and_nothing_is_staged(monkeypatch):
+def _patch_price(monkeypatch, value):
+    async def fake(raw_text, post_time, symbols=None):
+        fake.calls.append((raw_text, post_time, symbols))
+        return value
+    fake.calls = []
+    monkeypatch.setattr(h, "market_entry_price", fake)
+    return fake
+
+
+def test_chart_with_current_price_caption_and_no_candle_gets_one_review_notice(monkeypatch):
+    _patch_price(monkeypatch, None)
     e = Env(monkeypatch, CAPTION, ai=_no_signal, media=PHOTO, image=IMG_OK)
     e.run()
     assert e.staged == [] and e.discovered == [] and e.materialized == []
@@ -28,6 +38,17 @@ def test_chart_with_current_price_caption_gets_one_review_notice_and_nothing_is_
     msg = e.replies[0]
     assert "بالسعر الحالي" in msg and "لم تُشغّل محاكاة" in msg and "غير مؤكدة" in msg
     assert "NON_SIGNAL" not in msg and "AI_NO_SIGNAL" not in msg
+
+
+def test_chart_with_current_price_caption_enters_at_the_post_time_candle_price_not_the_picture_number(monkeypatch):
+    me = {"price": "101.9", "source": "POST_TIME_CANDLE", "asset": "ETHUSDT", "market": "FUTURES", "at": "2026-09-04T22:46:00+00:00"}
+    fake = _patch_price(monkeypatch, me)
+    e = Env(monkeypatch, CAPTION, ai=_no_signal, media=PHOTO, image=IMG_OK)   # the picture says entry 100
+    e.run()
+    assert e.discovered == [1] and len(e.materialized) == 1
+    got = e.materialized[0]
+    assert got["data"]["entry"] == "101.9" and got["market_entry"] == me   # not the 100 read from the picture
+    assert fake.calls[-1][2] == ["ETHUSDT"]
 
 
 def test_chart_with_a_non_signal_caption_drops_the_caption_only_record(monkeypatch):

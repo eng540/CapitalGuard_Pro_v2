@@ -13,7 +13,7 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 | D01 | DONE | tests/test_equal_split_default_20261204.py::test_four_targets_25_each |
 | D02 | DONE | tests/test_equal_split_default_20261204.py::test_stated_33_each_stays_unconfirmed |
 | D03 | DONE | tests/test_cmp_entry_pending_20261204.py::test_numbered_entry_is_a_pending_order_at_that_price |
-| D04 | TODO | tests/test_decisions_register_20261204.py::test_d04_unnumbered_cmp_is_an_immediate_entry_at_post_time_price |
+| D04 | DONE | tests/test_decisions_register_20261204.py::test_d04_unnumbered_cmp_is_an_immediate_entry_at_post_time_price |
 | D05 | DONE | tests/test_decisions_register_20261204.py::test_d05_no_market_entry_comparison_line |
 | D06 | DONE | tests/test_decisions_register_20261204.py::test_d06_single_truth_is_never_the_default |
 | D07 | DONE | tests/test_decisions_register_20261204.py::test_d07_immediate_execution_is_off |
