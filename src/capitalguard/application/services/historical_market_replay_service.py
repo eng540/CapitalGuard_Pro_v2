@@ -705,6 +705,7 @@ class HistoricalMarketReplayService:
 
         # Day-0 is resolved causally from the exact signal source timestamp.
         # Daily macro traversal begins on the following UTC day.
+        _mcandles: list = []   # minute candles actually replayed, for the card's MFE/MAE
         day_zero_window = planner.minute_window_for_day(
             day=day_zero, signal_source_time=source_time, now=end_utc
         )
@@ -719,6 +720,7 @@ class HistoricalMarketReplayService:
             minute_statuses.append(minute_coverage.status.value)
             if minutes:
                 drilldown_days.append(day_zero.isoformat())
+                _mcandles.extend(minutes)
                 day_events = self.replay_candles(
                     session, signal_id=signal_id, candles=minutes, replay_end=day_zero_window.end,
                     interval="1m", provider_endpoint=minute_endpoint, replay_run_id=run.id,
@@ -839,6 +841,7 @@ class HistoricalMarketReplayService:
                     if planner.terminal(state):
                         break  # P0-2: after SL / the last target the position is closed; later days must not add events
                     continue
+                _mcandles.extend(minutes)
                 day_events = self.replay_candles(
                     session, signal_id=signal_id, candles=minutes, replay_end=window.end,
                     interval="1m", provider_endpoint=minute_endpoint, replay_run_id=run.id,
@@ -939,7 +942,7 @@ class HistoricalMarketReplayService:
             coverage = self._coverage_from_candles(start=macro_start, end=end_utc, interval="1d", candles=[
                 MarketCandle(asset=self._provider_symbol(signal), market=signal.market, open_time=t, open=Decimal("1"), high=Decimal("1"), low=Decimal("1"), close=Decimal("1"), volume=Decimal("1"), data_source="ADAPTIVE_MACRO") for t in macro_times
             ])
-        return {"run": run, "events": all_events, "status": run.status, "replayed": not created, "coverage": coverage}
+        return {"run": run, "events": all_events, "status": run.status, "replayed": not created, "coverage": coverage, "measurement_candles": _mcandles}
 
     @staticmethod
     def _assumed_market_policy() -> str | None:
