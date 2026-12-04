@@ -445,6 +445,20 @@ def _count_left_receipts(session, now=None) -> int:
     return sum(1 for (meta,) in rows if isinstance(meta, dict) and (meta.get("ai_retry") or {}).get("notified") in ("LEFT", "FAIL"))
 
 
+def _count_duplicate_events(session, now=None) -> int:
+    """Single-fire user-trade events (ACTIVATED, SL_HIT, TPn_HIT, FINAL_CLOSE, MANUAL_CLOSE) recorded more than once for the same trade in the last 7 days.
+    Counts only; 0 is the healthy value. A lost event cannot be counted from the log itself, only a repeated one."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models.user_trade_event import UserTradeEvent as E
+    from sqlalchemy import func, select
+
+    since = (now or datetime.now(timezone.utc)) - timedelta(days=7)
+    single = (E.event_type.in_(("ACTIVATED", "SL_HIT", "FINAL_CLOSE", "MANUAL_CLOSE")) | E.event_type.like("TP%\\_HIT", escape="\\"))
+    grouped = (select(E.user_trade_id, E.event_type).where(E.event_timestamp > since, single)
+               .group_by(E.user_trade_id, E.event_type).having(func.count(E.id) > 1).limit(1000).subquery())
+    return int(session.execute(select(func.count()).select_from(grouped)).scalar() or 0)
+
+
 def _refresh_stuck_receipts() -> None:
     """Background thread: /ready never waits for the DB. A 1s statement timeout bounds the query on Postgres."""
     import time
@@ -458,9 +472,11 @@ def _refresh_stuck_receipts() -> None:
                 session.execute(text("SET LOCAL statement_timeout = 1000"))
             cache["value"] = _count_stuck_receipts(session)
             cache["left"] = _count_left_receipts(session)
+            cache["dup_events"] = _count_duplicate_events(session)
     except Exception:
         cache["value"] = None
         cache["left"] = None
+        cache["dup_events"] = None
     finally:
         cache["at"] = time.monotonic()
         cache["running"] = False
@@ -586,6 +602,8 @@ def readiness_check():
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
         "historical_stuck_receipts": _stuck_receipt_count(),
         "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
+        # Informational: single-fire trade events recorded twice for one trade in 7 days (0 = healthy). Counts only.
+        "duplicate_trade_events_7d": _STUCK_CACHE.get("dup_events"),
     }
     if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind or spot_red:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
