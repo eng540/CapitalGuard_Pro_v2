@@ -1,6 +1,8 @@
 """Verify G5 materialization idempotency under real PostgreSQL concurrency."""
 
 import os
+os.environ.setdefault("HISTORICAL_REQUIRE_AI_READING", "0")  # this concurrency check builds candidate-row fixtures; it tests locking, not reading
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
