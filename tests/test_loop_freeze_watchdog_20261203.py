@@ -12,9 +12,9 @@ def test_dumps_once_when_loop_blocked(monkeypatch, capsys):
 
     async def main():
         w.start_loop_freeze_watchdog(asyncio.get_running_loop())
-        await asyncio.sleep(0.2)
-        time.sleep(0.8)  # blocks the loop
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.6)
+        time.sleep(1.5)  # blocks the loop
+        await asyncio.sleep(0.6)
 
     asyncio.run(main())
     assert len(dumps) == 1
