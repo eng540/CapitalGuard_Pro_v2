@@ -170,9 +170,9 @@ class _FuturesDetectorProvider:
             try:
                 result = target(*args, **kwargs)
             except HistoricalMarketProviderError as exc:
-                if primary:
-                    raise _FuturesUnavailable(type(exc).__name__) from exc
-                raise
+                # ANY provider error on the FUTURES attempt (not only the first fetch) abandons the whole attempt; the run
+                # is redone entirely on SPOT, so a series is never mixed and a later-fetch error no longer ends in a failed run.
+                raise _FuturesUnavailable(type(exc).__name__) from exc
             first = result[0] if isinstance(result, tuple) and result else result
             if primary and isinstance(first, (list, tuple)) and not first:
                 raise _FuturesUnavailable("no_candles")

@@ -19,3 +19,22 @@ def test_unstated_market_defaults_to_futures_and_is_named():
     from capitalguard.interfaces.telegram import presentation_adapter as pa
     src = inspect.getsource(pa)
     assert "افتراضي، غير مذكور في الرسالة" in src
+
+
+def test_a_later_futures_fetch_error_abandons_the_attempt_for_spot():
+    import pytest
+    from capitalguard.application.services import historical_market_replay_service as r
+    from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+
+    class P:
+        def __init__(self): self.n = 0
+        def fetch_daily(self, **k):
+            self.n += 1
+            if self.n == 1:
+                return ([object()], "e", None)
+            raise HistoricalMarketProviderError("later fetch failed")
+
+    w = r._FuturesDetectorProvider(P())
+    w.fetch_daily()
+    with pytest.raises(r._FuturesUnavailable):
+        w.fetch_daily()
