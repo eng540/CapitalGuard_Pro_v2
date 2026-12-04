@@ -42,6 +42,7 @@ REASON_AR = {
     "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
     "NO_CONTRACT": "لا يوجد فحص مطابقة للنص",
     "UNREAD": "رقم في نص الرسالة لم تحمله القراءة (لم يُقرأ كل ما في المنشور)",
+    "SHARES_NOT_CARRIED": "نسب الإغلاق المذكورة في الرسالة غير مكتملة أو لا يساوي مجموعها 100%؛ لم تُعتمد",
     "MULTI_ENTRY": "تذكر الرسالة أكثر من سعر دخول؛ الدخول المتعدد بأوزان غير مدعوم بعد فلا تُشغَّل محاكاة بسعر واحد فقط",
 }
 
@@ -234,6 +235,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         provisional = True
     prov = [str(p) for p in record.get("allocation_provenance") or []]
     stated_shares = None
+    extra_reasons: list = []
     if prov and all(p.startswith("SOURCE_") for p in prov):
         # The message itself states the close percentages and the record verified them (complete set, sum 100, each
         # printed in the post). They travel with the reading so the replay applies them (owner: shares must reach measure()).
@@ -244,8 +246,10 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         if len(vals) == len(record["final_reading"]["targets"]) and abs(sum(vals) - 100.0) < 1e-6:
             stated_shares = vals
     if any(p.startswith("SOURCE_") for p in prov) and stated_shares is None:
-        # Stated percentages that cannot be carried exactly: the existing text path reads them as stated.
-        return None
+        # Stated percentages that cannot be carried exactly (incomplete set or not summing to 100): no step aside to the
+        # old text path. The reading stays the one record, marked for review with a named reason, shares unconfirmed.
+        provisional = True
+        extra_reasons.append(REASON_AR["SHARES_NOT_CARRIED"])
     reading = record["final_reading"]
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
     side_status = ((record.get("contract") or {}).get("fields") or {}).get("side", {}).get("status")
@@ -256,7 +260,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         "side_source": "STATED" if side_status == EXTRACTED_STATUS else "PRICE_ORDER",
         "needs_review": provisional,
         "provisional": provisional,
-        "reasons": review_reason_lines(record, raw_text) if provisional else [],
+        "reasons": (review_reason_lines(record, raw_text) + extra_reasons) if provisional else [],
         "entry_note": _market_note(record),
         "assumptions": ["TARGET_ALLOCATION_DEFAULT"] if record.get("unresolved_reasons") else [],
         "reading": {
