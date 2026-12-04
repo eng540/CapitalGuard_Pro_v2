@@ -1,0 +1,21 @@
+ #XRPUSDT • SHORT
+
+ TRADE CLOSED
+Result:  +6.03% |  (12d 1h)
+Exit: 1.900
+────────────────
+ Entry: 2.175
+ Stop : 2.260 (Risk: -3.91%)
+
+ TARGETS
+ TP1: 2.150 (20%)
+ TP2: 2.100 (30%)
+ TP3: 2.050 (30%)
+ TP4: 1.900 (20%)
+────────────────
+ Latest Updates:
+ `17:32` Tp4 
+ `17:32`  Partial Exit
+ `17:32` Final Close
+
+ Open Analytics

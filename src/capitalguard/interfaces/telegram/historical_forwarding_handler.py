@@ -559,6 +559,16 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
                     extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
                     _closed, _warn = closed_label_and_warnings(record, semantic_projection)
+                    if not _closed:
+                        # The manifest record may not carry the text; the stored receipt always does.
+                        try:
+                            _rid = record_metadata.get("forwarding_receipt_id")
+                            _rcp = session.get(HistoricalForwardReceipt, int(_rid)) if _rid is not None else None
+                            _closed = classify_closed_result(getattr(_rcp, "raw_text", None))
+                            log.info("closed-result label: manifest_text=%s receipt_text=%s found=%s",
+                                     bool((record or {}).get("raw_text")), bool(getattr(_rcp, "raw_text", None)), bool(_closed))
+                        except Exception as exc:  # display only, never blocks the card
+                            log.warning("closed-result fallback failed (%s)", type(exc).__name__)
                     if _closed:
                         extracted_item["_closed_result"] = _closed
                         closed_result_count += 1

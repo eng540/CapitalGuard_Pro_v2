@@ -1,0 +1,20 @@
+#DOGEUSDT • SHORT
+TRADE CLOSED
+Result:  +6.23%
+(11d 0h)
+Exit: 0.13000
+────────────────
+Entry: 0.14820
+Stop : 0.15500 (Risk: -4.59%)
+TARGETS
+TP1: 0.14700 (20%)
+TP2: 0.14500 (20%)
+TP3: 0.14200 (20%)
+TP4: 0.13500 (20%)
+TP5: 0.13000 (20%)
+────────────────
+Latest Updates:
+`15:40`  Partial Exit
+`15:40` Final Close
+`14:25` Tp4
+Open Analytics

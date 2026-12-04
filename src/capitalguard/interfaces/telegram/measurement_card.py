@@ -102,7 +102,7 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
     if m.get("planned_rr") is not None:
         lines.append(f"R:R المخطط (حتى آخر هدف): <code>{_n(m.get('planned_rr'), 'R')}</code> · المتحقق: <code>{_n(m.get('r_multiple'), 'R', True)}</code>")
     lines.append(f"المدة من الدخول: <code>{_dur(m.get('duration_min'))}</code> · الوصول للدخول بعد <code>{_dur(m.get('time_to_entry_min'))}</code> من النشر")
-    lines += ["", "<b>الأحداث (UTC):</b>"]
+    lines += ["", "<b>الأحداث (من المحاكاة، UTC):</b>"]
     for e in m.get("timeline") or []:
         name = {"ENTRY": "🚪 الدخول", "SL": "🛑 وقف الخسارة"}.get(e["event"], f"🎯 {e['event']}")
         lines.append(f"{_hm(e.get('time'))} {name} <code>{escape(str(e.get('price') or '—'))}</code>")
@@ -126,8 +126,8 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
         kind, why = verdict
         tail = _claim_tail(why)
         lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, '—')}" + (f" ({escape(tail)})" if tail else ""))
-        if stated_pct is not None and kind != "UNVERIFIABLE":
-            lines.append(f"المذكور في المصدر: <code>{_n(stated_pct, '%', True)}</code> · المقاس عندنا: <code>{_n(m.get('pnl_pct'), '%', True)}</code>")
+        if stated_pct is not None:
+            lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(stated_pct, '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(m.get('pnl_pct'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
     if data_line:
         lines.append(f"<i>{escape(data_line)}</i>")
     lines.extend(_caveat_lines(caveats))

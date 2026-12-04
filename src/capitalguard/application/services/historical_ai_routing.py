@@ -216,9 +216,50 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
     if not trivial and abs(sum(vals) - 100.0) < 1e-9:
         need = Counter(v for v in vals if v > 0)
         stated = all(printed[v] >= n for v, n in need.items())
+    if not stated:
+        printed_split = _splits_printed_beside_targets(targets, text)
+        if printed_split is not None:
+            for t, v in zip(targets, printed_split):
+                t["close_percent"] = v
+            stated = True
     for t in targets:
         t["pct_observed"] = stated
     return {**hydrated, "targets": targets}
+
+
+_NUM_TOKEN = re.compile(r"(?<![\w.])([0-9][0-9,]*(?:\.[0-9]+)?)(?![\w.]*\d)")
+_UNSIGNED_PCT_AFTER = re.compile(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*%")
+
+
+def _splits_printed_beside_targets(targets: list, text: str) -> Optional[list]:
+    """The model reported no usable split (the text route returns plain target prices). Code reads the split the
+    post itself prints: for each target price, the one unsigned N% printed AFTER that price on the same line, e.g.
+    "TP2: 0.145 (20%)". Accepted only as a complete set: every target found exactly once, values sum to 100, not the
+    trivial 0..0/100 default. Anything else returns None and the card keeps saying the split is not stated."""
+    try:
+        prices = [Decimal(str(t.get("price"))) for t in targets]
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if len(prices) < 2 or len(set(prices)) != len(prices):
+        return None
+    found: list = []
+    for price in prices:
+        hits = []
+        for line in str(text or "").splitlines():
+            for m in _NUM_TOKEN.finditer(line):
+                token = _dec(m.group(1).replace(",", ""))
+                if token is None or token != price:
+                    continue
+                tail = line[m.end():]
+                pcts = _UNSIGNED_PCT_AFTER.findall(tail)
+                if len(pcts) == 1:
+                    hits.append(float(pcts[0]))
+        if len(hits) != 1:
+            return None
+        found.append(hits[0])
+    if abs(sum(found) - 100.0) > 1e-9 or (all(v == 0.0 for v in found[:-1]) and found[-1] == 100.0):
+        return None
+    return found
 
 
 def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any]) -> list:
