@@ -203,6 +203,30 @@ class FrictionlessIngestionService:
         return batch
 
     @staticmethod
+    def _model_relation(payload: dict[str, Any]) -> tuple[str, str] | None:
+        """Temporal relation from the model's meaning fields (step 1 of the model-decides plan: the model says what
+        the post IS). Returns None when the reading carries no meaning fields; the interim regex fallback then runs.
+        A full plan with CLOSED still becomes an ordinary recommendation one layer down (D25), so passing CLOSE
+        through here is safe."""
+        event = str(payload.get("event_kind") or "").strip().upper()
+        kind = str(payload.get("message_kind") or "").strip().upper()
+        if event == "TARGET_HIT":
+            return "TARGET_HIT", "TARGET_HIT"
+        if event == "CLOSED":
+            return "CLOSE", "CLOSE"
+        if event == "LIVE_UPDATE":
+            return "AMENDMENT", "AMENDMENT"
+        if event == "INITIAL":
+            return "INITIAL_SIGNAL", "INITIAL_SIGNAL"
+        if kind == "CLOSED_REPORT":
+            return "CLOSE", "CLOSE"
+        if kind == "UPDATE":
+            return "AMENDMENT", "AMENDMENT"
+        if kind:
+            return "INITIAL_SIGNAL", "INITIAL_SIGNAL"
+        return None
+
+    @staticmethod
     def _event_relation(raw_text: str | None) -> tuple[str, str]:
         text = (raw_text or "").casefold()
         text = _CONDITIONAL_CLOSE.sub(" ", text)  # "stop on a daily close below X" is a stop condition, not a close event
@@ -240,7 +264,14 @@ class FrictionlessIngestionService:
         market_data_available: bool = False,
         market_snapshot_time: datetime | None = None,
     ) -> dict[str, Any]:
-        relation_name, event_kind = self._event_relation(message.raw_text)
+        payload = parsed_payload or {}
+        model_relation = self._model_relation(payload) if payload else None
+        if model_relation is not None:
+            relation_name, event_kind = model_relation
+        else:
+            # Interim fallback (removal plan 59996907): readings without meaning fields — the image route until its
+            # prompt carries them, and non-model paths — still use the text regex. Logged so the rollout is visible.
+            relation_name, event_kind = self._event_relation(message.raw_text)
         metadata = dict(message.metadata or {})
         received_time = self._metadata_time(metadata, "receiver_date") or datetime.now(timezone.utc)
         temporal = self.temporal_normalizer.normalize(
@@ -255,7 +286,6 @@ class FrictionlessIngestionService:
             source_message_revision=message.source_message_revision,
         )
         relation = relation_name
-        payload = parsed_payload or {}
         plan = self.forward_router.plan(
             temporal=temporal,
             parsed_payload=payload,

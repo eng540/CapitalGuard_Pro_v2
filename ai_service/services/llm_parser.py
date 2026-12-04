@@ -39,11 +39,16 @@ Mapping Rules:
 - Stop type: when the text says the stop is a candle CLOSE ("daily close below", "4H close", "إغلاق يومي"), set
   "stop_close": "1d" (or "4h", "1h", "15m"); null when the stop is a plain price.
 - Meaning (read the whole post, say what it IS; never invent a number for it):
-  "message_kind": SIGNAL (a trade plan to enter), ANALYSIS (market commentary with no explicit trade plan), UPDATE (a status
-  update of an earlier trade), CLOSED_REPORT (a report of a finished trade), TEST (a system test or "not a recommendation"
+  "message_kind": SIGNAL (a trade plan to enter; a post that states entry, stop and targets is ALWAYS a SIGNAL, even
+  when it also says "trade closed" or shows a result — the closing words then belong to event_kind), ANALYSIS (market
+  commentary with no explicit trade plan), UPDATE (a status
+  update of an earlier trade), CLOSED_REPORT (a report of a finished trade that does NOT state a usable entry/stop/targets
+  plan), TEST (a system test or "not a recommendation"
   post), SHOWCASE (results or performance bragging). "entry_kind": MARKET (enter at the current price, no number needed),
   LIMIT (one stated price), ZONE (one order inside a stated range), LADDER (several separate entry orders). "event_kind":
-  INITIAL, LIVE_UPDATE (the trade is still open; a list of hit targets does not close it), TARGET_HIT, CLOSED.
+  INITIAL (a new plan starting at the post; when the post carries a full plan, event_kind is INITIAL even if it also
+  reports that an earlier trade closed), LIVE_UPDATE (the trade is still open; a list of hit targets does not close it),
+  TARGET_HIT, CLOSED (the trade is finished and the post carries no new usable plan).
 - Targets: Extract all take-profit prices.
 - SL: Extract Stop Loss.
 
