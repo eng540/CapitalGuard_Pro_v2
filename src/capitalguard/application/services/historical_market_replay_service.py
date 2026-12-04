@@ -775,6 +775,8 @@ class HistoricalMarketReplayService:
             })
 
             for day_candle in sorted(daily, key=lambda item: self._utc(item.open_time)):
+                if planner.terminal(state):
+                    break  # P0-2: day zero (or an earlier day) already closed the position; no later day may add events
                 day = planner.day_start(day_candle.open_time)
                 if day < macro_start or day >= end_utc:
                     continue
