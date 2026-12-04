@@ -29,16 +29,20 @@ class PerformanceRepository:
             log.error(f"Error calculating funnel metrics for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
     def get_activated_portfolio_summary(self, user_id: int) -> Dict[str, Any]:
         try:
-            cte = select(UserTrade.pnl_percentage).where(UserTrade.user_id == user_id, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None)).cte("activated_closed_trades")
+            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(UserTrade.user_id == user_id, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None)).cte("activated_closed_trades")
             stmt = select(
                 func.count(cte.c.pnl_percentage).label("total_trades"),
                 func.sum(case((cte.c.pnl_percentage > 0, 1), else_=0)).label("winning_trades"),
                 func.sum(cte.c.pnl_percentage).label("aggregate_score"),
                 func.sum(case((cte.c.pnl_percentage > 0, cte.c.pnl_percentage), else_=0)).label("total_profit"),
                 func.sum(case((cte.c.pnl_percentage < 0, cte.c.pnl_percentage), else_=0)).label("total_loss"),
+                # D2 option A: the aggregate mixes bases, so the mix is reported next to it, never hidden.
+                func.sum(case((cte.c.pnl_basis == "WEIGHTED_EXITS", 1), else_=0)).label("weighted_trades"),
+                func.sum(case((cte.c.pnl_basis.is_(None), 1), else_=0)).label("legacy_trades"),
+                func.sum(case((cte.c.pnl_basis == "EXITS_INCOMPLETE", 1), else_=0)).label("incomplete_trades"),
             ).select_from(cte)
             result = self.session.execute(stmt).first()
             if result and result.total_trades > 0: return dict(result._mapping)
-            return {"total_trades": 0, "winning_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0")}
+            return {"total_trades": 0, "winning_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0"), "weighted_trades": 0, "legacy_trades": 0, "incomplete_trades": 0}
         except Exception as e:
             log.error(f"Error calculating performance summary for user {user_id} ({type(e).__name__})"); return {"error": "internal"}

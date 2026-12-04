@@ -435,6 +435,19 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
 # --- PortfolioViews (Unchanged) ---
 class PortfolioViews:
     @staticmethod
+    def _basis_note(report: Dict[str, Any]) -> str:
+        """Old (last-exit) and new (volume-weighted) closed trades are summed together; say so when both exist."""
+        try:
+            legacy = int(report.get("legacy_trades") or 0) + int(report.get("incomplete_trades") or 0)
+            weighted = int(report.get("weighted_trades") or 0)
+        except (TypeError, ValueError):
+            return ""
+        if legacy <= 0:
+            return ""
+        return (f"<i>Includes {legacy} older trade(s) valued at the last exit only (not volume-weighted); "
+                f"{weighted} volume-weighted.</i>\n")
+
+    @staticmethod
     async def render_hub(update: Update, user_name: str, report: Dict[str, Any],
                         active_count: int, watchlist_count: int, is_analyst: bool,
                         direct_active_count: int = 0, tracked_active_count: int = 0,
@@ -453,6 +466,7 @@ class PortfolioViews:
                 f"• Sum of closed-trade price returns: <b>{aggregate}</b>\n"
                 f"• Closed activated personal trades: <b>{sample_text}</b>\n"
                 "<i>Additive, unleveraged trade returns. Not portfolio PnL.</i>\n"
+                f"{PortfolioViews._basis_note(report)}"
                 f"• Active Trades: <b>{active_count}</b>\n"
                 "────────────────\n"
                 "<b>Quick Access:</b>"
