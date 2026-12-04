@@ -487,7 +487,7 @@ class LifecycleService:
                     amount = _to_decimal(event_data.get("lifecycle_close_percent", event_data.get("amount")))
                     trade.open_size_percent = max(Decimal("0"), _to_decimal(trade.open_size_percent) - amount)
                     notification_title = "💰 Source Partial Close"
-                    detail = f"Closed: <b>{amount:g}%</b> at <code>{_format_price(event_data.get('price'))}</code>"
+                    detail = f"Source reported close: <b>{amount:g}%</b> at <code>{_format_price(event_data.get('price'))}</code>"
                 else:
                     notification_title = title
                     detail = f"Event: <b>{event_type}</b>"
@@ -1198,7 +1198,7 @@ class LifecycleService:
                 s,
                 trade,
                 f"🎯 TP{target_index} Hit",
-                f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Closed: <b>{close_percent:g}%</b>",
+                f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Simulated close (price touched, not an exchange order): <b>{close_percent:g}%</b>",
                 mode="AUTO",
             )
             
