@@ -38,6 +38,12 @@ Mapping Rules:
   Do not put it in "targets"; give it as "hold_target": {"low": 0.38, "high": 0.50} (null when absent).
 - Stop type: when the text says the stop is a candle CLOSE ("daily close below", "4H close", "إغلاق يومي"), set
   "stop_close": "1d" (or "4h", "1h", "15m"); null when the stop is a plain price.
+- Meaning (read the whole post, say what it IS; never invent a number for it):
+  "message_kind": SIGNAL (a trade plan to enter), ANALYSIS (market commentary with no explicit trade plan), UPDATE (a status
+  update of an earlier trade), CLOSED_REPORT (a report of a finished trade), TEST (a system test or "not a recommendation"
+  post), SHOWCASE (results or performance bragging). "entry_kind": MARKET (enter at the current price, no number needed),
+  LIMIT (one stated price), ZONE (one order inside a stated range), LADDER (several separate entry orders). "event_kind":
+  INITIAL, LIVE_UPDATE (the trade is still open; a list of hit targets does not close it), TARGET_HIT, CLOSED.
 - Targets: Extract all take-profit prices.
 - SL: Extract Stop Loss.
 
@@ -50,7 +56,10 @@ Output Format (Strict JSON):
   "entry_high": null,  // second independent entry level, or null
   "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
   "hold_target": null, // {"low": number, "high": number} or null
-  "stop_close": null   // "1d" | "4h" | "1h" | "15m" or null
+  "stop_close": null,  // "1d" | "4h" | "1h" | "15m" or null
+  "message_kind": "SIGNAL", // SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
+  "entry_kind": "LIMIT",    // MARKET | LIMIT | ZONE | LADDER or null
+  "event_kind": "INITIAL"   // INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
 }
 
 If the text contains "Closed at" or "PnL", IGNORE the exit price and PnL. Extract the original Entry and Stop Loss.

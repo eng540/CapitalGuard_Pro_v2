@@ -102,6 +102,12 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
     close_tf = normalize_stop_close(raw.get("stop_close"))
     if close_tf:
         out["stop_close"] = close_tf  # verified against the post text by the gate; never used unverified
+    for _k, _allowed in (("message_kind", {"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"}),
+                         ("entry_kind", {"MARKET", "LIMIT", "ZONE", "LADDER"}),
+                         ("event_kind", {"INITIAL", "LIVE_UPDATE", "TARGET_HIT", "CLOSED"})):
+        _v = str(raw.get(_k) or "").strip().upper()
+        if _v in _allowed:
+            out[_k] = _v  # carried and stored only: step 0 of the model-decides plan, no behaviour reads it yet
     return out
 
 
