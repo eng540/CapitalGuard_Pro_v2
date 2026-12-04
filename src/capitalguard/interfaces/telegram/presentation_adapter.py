@@ -261,6 +261,14 @@ def _format_targets(targets: Any) -> str:
     return "\n".join(rendered) or "—"
 
 
+def _split_assumed(targets: Any) -> bool:
+    """True when the shares shown were filled by the system as an equal split (the post stated none)."""
+    if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence):
+        return False
+    rows = [t for t in targets if isinstance(t, Mapping)]
+    return len(rows) > 1 and all(t.get("pct_assumed") is True for t in rows)
+
+
 def _split_not_stated(targets: Any) -> bool:
     """True when several targets carry no close split stated in the message (the parser marks it pct_observed False)."""
     if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence):
@@ -365,7 +373,9 @@ def build_card(
     _sc = str(_value(candidate, "stop_close") or "").lower()
     if _sc and _sc[:-1].isdigit() and _sc[-1] in "mhd":
         lines.append(f"الوقف مشروط بإغلاق شمعة {_sc.upper()} (لا يُفعَّل باللمس)")
-    if _split_not_stated(targets):
+    if _split_assumed(targets):
+        lines.append("ℹ️ نسب الإغلاق مفترضة (متساوية بين الأهداف) لأن الرسالة لم تذكرها")
+    elif _split_not_stated(targets):
         lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
     leverage = _value(candidate, "leverage")
     if leverage:

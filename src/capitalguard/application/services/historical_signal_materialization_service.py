@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from decimal import Decimal
+import re
+from decimal import Decimal, ROUND_DOWN
 from typing import Any
 
 from sqlalchemy import select
@@ -17,6 +18,25 @@ from capitalguard.infrastructure.db.models import (
     HistoricalSignalMaterialization,
 )
 
+
+
+_UNSIGNED_PCT = re.compile(r"(?<![\w.+\-])\d+(?:\.\d+)?\s*%")
+
+
+def assume_equal_split(target_values: list, raw_text: Any) -> bool:
+    """The post states no closing shares at all: equal split by the number of targets, marked pct_assumed (owner
+    59212842). Any percent printed in the post means shares may be stated (even unusable ones): nothing is assumed
+    then and the card keeps saying the split is unconfirmed. One target is already 100% elsewhere."""
+    n = len(target_values)
+    if n < 2 or _UNSIGNED_PCT.search(str(raw_text or "")):
+        return False
+    base = (Decimal(100) / n).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    for tv in target_values[:-1]:
+        tv["close_percent"] = float(base)
+    target_values[-1]["close_percent"] = float(Decimal(100) - base * (n - 1))
+    for tv in target_values:
+        tv["pct_assumed"] = True
+    return True
 
 class HistoricalSignalMaterializationBlocked(ValueError):
     """Raised when a G4 draft cannot be safely materialized into history."""
@@ -153,6 +173,8 @@ class HistoricalSignalMaterializationService:
             target_values = [{"price": level["price"], "close_percent": float(level["pct"]) if level.get("pct") is not None else 0,
                               "pct_observed": level.get("pct") is not None, "index": i}
                              for i, level in enumerate(levels, 1)]
+            if all(level.get("pct") is None for level in levels):
+                assume_equal_split(target_values, revision.raw_text)
             stated_market = r.get("market")
             stop_close = r.get("stop_close")
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(

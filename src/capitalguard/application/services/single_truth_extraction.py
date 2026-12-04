@@ -299,7 +299,12 @@ def _unpriced_entry_in_text(text: str) -> bool:
     for i, raw in enumerate(lines):
         ln = _norm(raw)
         if _ENTRY_WORD.search(ln) and _UNPRICED_MARK.search(ln):
-            return True
+            # "Entry CMP 1842": a real price beside the marker makes it a pending order at that price (owner 59212842);
+            # a leg ordinal ("Entry 2 - CMP") or a percent is not a price.
+            rest = _NUM.search(_PCT.sub(" ", _LABEL.sub(" ", ln)))
+            if rest is None:
+                return True
+            continue
         if _ENTRY_LINE.match(ln):
             if _ENTRY_HEADER.match(ln):
                 # a bare "Entry:" header whose priced legs sit on the next line is not an unpriced leg
