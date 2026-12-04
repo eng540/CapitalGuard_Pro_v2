@@ -125,3 +125,13 @@ def test_live_quote_line_is_not_an_unread_number_and_codes_are_never_shown():
     lines = review_reason_lines({"mode": "AI_FIRST", "outcome": "AI_UNPARSED", "unresolved_reasons": ["AI_UNVERIFIED_FIELDS"],
                                  "failure_class": "AI_UNVERIFIED"}, None)
     assert lines and not any("AI_UNVERIFIED" in x for x in lines)
+
+
+def test_bare_or_suffixed_assets_normalize_to_the_usdt_pair():
+    from capitalguard.application.services.historical_ai_routing import _hydrate
+    base = {"side": "LONG", "entry": "1", "stop_loss": "0.9", "targets": [{"price": "1.1"}]}
+    assert _hydrate({**base, "asset": "XRP"})["asset"] == "XRPUSDT"
+    assert _hydrate({**base, "asset": "xrp/usdt"})["asset"] == "XRPUSDT"
+    assert _hydrate({**base, "asset": "XRP-USD"})["asset"] == "XRPUSDT"
+    assert _hydrate({**base, "asset": "CKB/USTD"})["asset"] == "CKBUSDT"
+    assert _hydrate({**base, "asset": "ETHUSDC"})["asset"] == "ETHUSDC"

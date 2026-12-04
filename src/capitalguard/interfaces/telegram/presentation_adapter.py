@@ -112,6 +112,8 @@ def _partial_reason_line(replay: dict) -> str:
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:
         return "لا محاكاة بعد: لا توجد شموع مكتملة من المنصة للفترة المطلوبة."
+    if termination == "DAY_ZERO_DATA_INCOMPLETE":
+        return "بيانات يوم النشر غير مكتملة: الشموع المتاحة لا تغطي فترة ما بعد النشر كاملة؛ النتيجة غير نهائية وقد تتغير."
     if termination == "DATA_TRUNCATED_NOT_ACTIVATED":
         return "لم يُلمس سعر الدخول ضمن البيانات المتاحة، والتغطية جزئية: النتيجة قد تتغير."
     if termination == "DATA_TRUNCATED_WHILE_ACTIVE":
@@ -475,6 +477,9 @@ def build_single_result_card(
     if replay.get("measurement"):
         from .measurement_card import measurement_card
         meas = replay["measurement"]
+        _z = replay.get("zones")
+        if isinstance(_z, dict) and _z.get("status") == "OK" and _z.get("weights") != "STATED":
+            meas = dict(meas); meas["pnl_undecided"] = True   # never an aggregate P/L that contradicts "undecided" (#24)
         parts = []
         if replay.get("interval"):
             parts.append(f"الفاصل {replay['interval']}")
@@ -495,6 +500,8 @@ def build_single_result_card(
         _term = str(replay.get("termination_reason") or "")
         if _term == "STOP_BEFORE_ENTRY":
             meas = dict(meas); meas["status"] = "STOP_BEFORE_ENTRY"
+        if _term == "DAY_ZERO_DATA_INCOMPLETE":
+            _caveats.append("DAY_ZERO_INCOMPLETE")
         if _term == "DATA_TRUNCATED_NOT_ACTIVATED":
             _caveats.append("TRUNCATED_NOT_ACTIVATED")
         elif _term == "DATA_TRUNCATED_WHILE_ACTIVE":

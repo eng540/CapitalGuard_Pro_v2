@@ -98,7 +98,14 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
         targets.append({"price": price, "close_percent": pct})
     if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or (entry is None and not market_pending) or stop is None or not targets:
         return None
-    out = {"asset": asset.strip().upper(), "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+    asset = asset.strip().upper().replace("/", "").replace("-", "").replace(" ", "")
+    if asset.endswith("USTD") and not asset.endswith("USDT"):
+        asset = asset[:-4] + "USDT"   # the common USTD typo (CKB/USTD) is the USDT pair
+    elif asset.endswith("USD") and not asset.endswith(("USDT", "USDC")):
+        asset = asset[:-3] + "USDT"   # XRP/USD and XRP USD both mean the USDT pair in this system
+    elif not asset.endswith(("USDT", "USDC")):
+        asset += "USDT"   # a bare base (XRP) is the USDT pair; the contract still matches the written base in the text
+    out = {"asset": asset, "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
     if high is not None and high > 0 and high != entry:
         out["entry_high"] = high  # second entry of the same post = entry range (owner 50771990, option 1)

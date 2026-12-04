@@ -75,6 +75,7 @@ _CAVEAT_LINES = {
     "ACTIVATION_RISK": "⚠️ قد تكون فجوة في البيانات أخفت لمس سعر الدخول؛ النتيجة غير مؤكدة.",
     "TRUNCATED_NOT_ACTIVATED": "⚠️ لم يُلمس سعر الدخول ضمن البيانات المتاحة، والتغطية جزئية: النتيجة قد تتغير.",
     "TRUNCATED_WHILE_ACTIVE": "⚠️ النتيجة غير نهائية: البيانات انتهت قبل إغلاق الصفقة.",
+    "DAY_ZERO_INCOMPLETE": "⚠️ بيانات يوم النشر غير مكتملة: الشموع المتاحة لا تغطي فترة ما بعد النشر كاملة؛ القياس قد لا يكون كاملاً.",
 }
 
 
@@ -93,11 +94,16 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
     if status in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"}:
         lines.extend(_caveat_lines(caveats))
         return "\n".join(lines)
-    lines.append(f"الربح/الخسارة: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>"
-                 + (" (الجزء المحقق فقط)" if m.get("pnl_note") == "REALIZED_PART_ONLY" else "")
-                 + ("" if m.get("pnl_pct") is not None else " (توزيع الإغلاق غير مذكور في المصدر)"))
+    if m.get("pnl_undecided"):
+        # Multi-leg entry with no stated weights: no aggregate financial result exists. Never print a P/L that
+        # contradicts the "undecided" line; the number shown is the first touched level only (Waffar #24).
+        lines.append(f"الربح/الخسارة: غير محسومة (أوزان المستويات غير مذكورة في المصدر) · أول مستوى لُمس وحده: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>")
+    else:
+        lines.append(f"الربح/الخسارة: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>"
+                     + (" (الجزء المحقق فقط)" if m.get("pnl_note") == "REALIZED_PART_ONLY" else "")
+                     + ("" if m.get("pnl_pct") is not None else " (توزيع الإغلاق غير مذكور في المصدر)"))
     _lev = valid_leverage(leverage)
-    _pnl = float(m["pnl_pct"]) if _lev and _n(m.get("pnl_pct")) != "—" else None
+    _pnl = float(m["pnl_pct"]) if _lev and _n(m.get("pnl_pct")) != "—" and not m.get("pnl_undecided") else None
     if _pnl is not None:
         lines.append(f"على الهامش ({_lev}x، قبل الرسوم والتمويل): <code>{_n(_pnl * _lev, '%', True)}</code> (الرافعة كما ذُكرت في المنشور؛ العائد أعلاه سعري بلا رافعة)")
     if m.get("planned_rr") is not None:
