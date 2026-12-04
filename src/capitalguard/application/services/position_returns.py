@@ -46,3 +46,37 @@ def position_result(entry: Any, side: str, exits: Optional[Sequence[dict]], leve
     return {"basis": WEIGHTED, "closed_pct": total, "open_pct": Decimal(100) - total,
             "weighted_price_return_pct": weighted, "last_exit_price_return_pct": last,
             "weighted_margin_return_pct": weighted * lev if lev and lev > 0 else None}
+
+
+_PARTIAL_PREFIXES = ("MANUAL_PARTIAL_CLOSE", "SOURCE_PARTIAL")
+
+
+def _is_partial(event_type: str) -> bool:
+    t = str(event_type or "")
+    return t in _PARTIAL_PREFIXES or (t.startswith("TP") and t.endswith("_HIT"))
+
+
+def exits_from_events(events: Sequence[Any], final_price: Any, final_pct: Any) -> list[dict]:
+    """Recorded partial exits (price + share) in time order, then the final exit that takes `final_pct`."""
+    rows = []
+    for e in sorted(events or [], key=lambda e: (getattr(e, "event_timestamp", None) is None, str(getattr(e, "event_timestamp", None) or ""), getattr(e, "id", 0) or 0)):
+        if not _is_partial(getattr(e, "event_type", "")):
+            continue
+        data = getattr(e, "event_data", None) or {}
+        pct = data.get("lifecycle_close_percent", data.get("amount"))
+        rows.append({"price": data.get("price"), "pct": pct})
+    rows.append({"price": final_price, "pct": final_pct})
+    return rows
+
+
+def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any, final_pct: Any,
+                 current_pnl: Any = None) -> dict:
+    """Fields to store when a UserTrade closes. If the exits record is not exactly the whole position, the old
+    behaviour is kept untouched and the basis says so: nothing is guessed."""
+    res = position_result(entry, side, exits_from_events(events, final_price, final_pct))
+    ok = res["basis"] == WEIGHTED and abs(Decimal(res["closed_pct"]) - Decimal(100)) < Decimal("0.05")
+    last = res.get("last_exit_price_return_pct")
+    q = lambda v: None if v is None else v.quantize(Decimal("0.0001"))
+    if ok:
+        return {"pnl_percentage": q(res["weighted_price_return_pct"]), "last_exit_pnl_percentage": q(last), "pnl_basis": WEIGHTED}
+    return {"pnl_percentage": None if current_pnl is None else current_pnl, "last_exit_pnl_percentage": q(last), "pnl_basis": INCOMPLETE}

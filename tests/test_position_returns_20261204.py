@@ -35,3 +35,30 @@ def test_audit_acceptance_test_01_is_15_and_test_02_is_minus_half():
 def test_single_exit_without_partials_equals_current_behaviour():
     r = pr(100, "LONG", [{"price": 105, "pct": 100}])
     assert r["weighted_price_return_pct"] == r["last_exit_price_return_pct"] == D(5)
+
+
+from types import SimpleNamespace as NS
+from capitalguard.application.services.position_returns import close_fields
+
+
+def ev(t, price, amount, i):
+    return NS(event_type=t, event_data={"price": str(price), "amount": amount}, event_timestamp=None, id=i)
+
+
+def test_close_fields_test_01_from_recorded_events():
+    f = close_fields(D(100), "LONG", [ev("TP1_HIT", 110, 50, 1)], D(120), D(50))
+    assert f["pnl_basis"] == WEIGHTED and f["pnl_percentage"] == D("15.0000") and f["last_exit_pnl_percentage"] == D("20.0000")
+
+
+def test_close_fields_test_02_sl_after_partial():
+    f = close_fields(D(100), "SHORT", [ev("TP1_HIT", 90, 50, 1)], D(111), D(50))
+    assert f["pnl_percentage"] == D("-0.5000") and f["last_exit_pnl_percentage"] == D("-11.0000")
+
+
+def test_close_fields_no_partial_equals_old_value_and_gaps_keep_old_pnl():
+    f = close_fields(D(100), "LONG", [], D(105), D(100))
+    assert f["pnl_percentage"] == D("5.0000") == f["last_exit_pnl_percentage"]
+    g = close_fields(D(100), "LONG", [ev("TP1_HIT", 110, 50, 1)], D(120), D(20), current_pnl=D(20))   # shares do not add to 100
+    assert g["pnl_basis"] == INCOMPLETE and g["pnl_percentage"] == D(20)
+    h = close_fields(D(100), "LONG", [NS(event_type="TP1_HIT", event_data={}, event_timestamp=None, id=1)], D(120), D(100), current_pnl=D(20))
+    assert h["pnl_basis"] == INCOMPLETE and h["pnl_percentage"] == D(20)
