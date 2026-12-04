@@ -197,10 +197,14 @@ def _provisional_ok(code: str, field: str) -> bool:
 
 
 def _verified_stop_close(reading: dict, raw_text: Optional[str]) -> dict:
-    """The close-conditioned stop timeframe, only when the post states a close word and that timeframe (re-checked here)."""
-    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text
+    """The close-conditioned stop timeframe, only when the post states it (re-checked here): a close word and that
+    timeframe, or a stop stated on a frame (register D16). A frame-stated stop the reading left out is added from the text."""
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text, stop_frame_timeframe
     tf = normalize_stop_close((reading or {}).get("stop_close"))
-    return {"stop_close": tf} if tf and raw_text and stop_close_in_text(raw_text, tf) else {}
+    if tf and raw_text and stop_close_in_text(raw_text, tf):
+        return {"stop_close": tf}
+    derived = stop_frame_timeframe(raw_text) if raw_text and not tf else None
+    return {"stop_close": derived} if derived else {}
 
 
 def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, allow_provisional: bool = True) -> Optional[dict]:
