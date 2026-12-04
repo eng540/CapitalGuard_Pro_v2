@@ -43,7 +43,13 @@ def stop_frame_in_text(raw_text: str, value: Any) -> bool:
     if words is None or not raw_text:
         return False
     for line in str(raw_text).splitlines():
-        if _STOP_WORD.search(line) and _FRAME_WORD.search(line) and re.search(words, line, re.IGNORECASE):
+        if not _STOP_WORD.search(line):
+            continue
+        if _FRAME_WORD.search(line) and re.search(words, line, re.IGNORECASE):
+            return True
+        # "SL 0.3197 / 1D", "Stop 2.08 (4H)": the timeframe written right after the stop price with a slash or bracket
+        # is the frame of that stop (same meaning as the frame word, D16).
+        if re.search(r"[/(]\s*(?:" + words + r")", line, re.IGNORECASE):
             return True
     return False
 

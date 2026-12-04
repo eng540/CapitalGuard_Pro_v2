@@ -38,3 +38,12 @@ def test_a_later_futures_fetch_error_abandons_the_attempt_for_spot():
     w.fetch_daily()
     with pytest.raises(r._FuturesUnavailable):
         w.fetch_daily()
+
+
+def test_stop_with_slash_or_bracket_timeframe_is_a_close_on_that_frame():
+    from capitalguard.application.services.stop_close_evidence import stop_close_in_text, stop_frame_timeframe
+    assert stop_close_in_text("SL 0.3197 / 1D", "1d") and stop_frame_timeframe("Stop: 0.3197/1D") == "1d"
+    assert stop_frame_timeframe("🛑 SL: 2.08 /4H") == "4h"
+    assert stop_frame_timeframe("Stop 2.08 (4H)") == "4h"
+    assert stop_frame_timeframe("TP1 2.5 / 1D") is None          # not a stop line
+    assert stop_frame_timeframe("SL 0.45 daily target") is None  # no slash/bracket frame, no frame word
