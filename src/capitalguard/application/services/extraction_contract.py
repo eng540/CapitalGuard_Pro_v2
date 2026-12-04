@@ -76,16 +76,26 @@ def _find_number(text: str, value: Any, used: set, role: Optional[str] = None, l
     if target is None:
         return None, None
     anywhere = None
+    unmarked = None
     for m in _NUM.finditer(text):
         if m.start() in used or _num_value(m) != target:
             continue
-        if role is None or _role_of_number(text, m.start()) == role:
+        nearest = _role_of_number(text, m.start())
+        if role is None or nearest == role:
             used.add(m.start())
             return [m.start(), m.end()], "role_marker" if role else "text"
         anywhere = anywhere or m
+        if nearest is None:
+            unmarked = unmarked or m
     if anywhere is not None and local_value is not None and _dec(local_value) == target:
         used.add(anywhere.start())
         return [anywhere.start(), anywhere.end()], "local_parser_agreement"
+    if unmarked is not None:
+        # The model's number is literally in the post and NO role word sits near it (unlabeled levels, arrows). The model
+        # decides the role. A number that sits under a DIFFERENT explicit role word stays rejected (TP1 read as entry),
+        # and a number that is not in the text at all is removed as invented.
+        used.add(unmarked.start())
+        return [unmarked.start(), unmarked.end()], "text_no_role_marker"
     return None, None
 
 

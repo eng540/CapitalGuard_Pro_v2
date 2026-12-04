@@ -95,7 +95,8 @@ def test_list_of_targets_after_one_marker_and_arabic_markers():
 def test_local_parser_agreement_binds_a_number_without_marker():
     text = "BTCUSDT long 64200 63000 65000"
     data = {"asset": "BTCUSDT", "side": "LONG", "entry": "64200", "stop_loss": "63000", "targets": [{"price": "65000", "close_percent": 100}]}
-    assert ec.unverified_price_fields(ec.build_contract(text, data, method="ai")) == ["entry", "stop_loss", "targets[1]"]
+    # no role word near any number: the model's reading stands as long as each number is literally in the post
+    assert ec.unverified_price_fields(ec.build_contract(text, data, method="ai")) == []
     local = {"entry": "64200", "stop_loss": "63000", "targets": [{"price": "65000"}]}
     assert ec.unverified_price_fields(ec.build_contract(text, data, method="ai", local_data=local)) == []
 
