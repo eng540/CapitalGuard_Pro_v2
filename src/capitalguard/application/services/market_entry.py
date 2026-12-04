@@ -22,6 +22,14 @@ _LABEL = re.compile(r"(?<!\w)(?:entry|entries|tp|target|targets|sl|e|t|دخول|
 _PCT = re.compile(r"\(?\s*\d+(?:\.\d+)?\s*%\s*\)?")
 _NUM = re.compile(r"(?<![\w.,])[0-9][0-9,]*(?:\.[0-9]+)?(?![\w])")
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+_AR_FOLD = str.maketrans({"ى": "ي", "ئ": "ي", "ة": "ه", "أ": "ا", "إ": "ا", "آ": "ا", "ـ": None})
+_AR_MARKS = re.compile("[\u064b-\u065f\u0670]")
+
+
+def _fold(text) -> str:
+    """Arabic spelling variants (alef maksura/ya, ta marbuta/ha, hamza forms, diacritics) must never decide whether a
+    post is read: every pattern below runs on folded text."""
+    return _AR_MARKS.sub("", str(text or "")).translate(_AR_FOLD).translate(_AR_DIGITS)
 _SYMBOL = re.compile(r"(?<![A-Za-z0-9])#?([A-Z][A-Z0-9]{1,9})(?:\s*/\s*|\s*)?(USDT|USDC)?(?![A-Za-z0-9])")
 _NOT_SYMBOLS = frozenset({"LONG", "SHORT", "ENTRY", "STOP", "STOPLOSS", "SL", "TP", "TP1", "TP2", "TP3", "TP4", "TP5", "CMP", "LEV",
                           "TARGET", "TARGETS", "BUY", "SELL", "USDT", "USDC", "USD", "H1", "H4", "D1", "TEST", "ONLY", "NOT", "THE", "AND"})
@@ -32,7 +40,7 @@ MARKET_LINE_PREFIX = "Entry: "
 def _entry_line_kinds(text: str) -> tuple[int, int]:
     """(market-marked entry lines with no price, entry lines that carry a price)."""
     marked = priced = 0
-    for raw in str(text or "").translate(_AR_DIGITS).splitlines():
+    for raw in _fold(text).splitlines():
         ln = re.sub(r"\s+", " ", raw).strip()
         if not ln or not _ENTRY_WORD.search(ln):
             continue
@@ -44,7 +52,7 @@ def _entry_line_kinds(text: str) -> tuple[int, int]:
     return marked, priced
 
 
-_ZONE_CONNECT = re.compile(r"(?:الى|إلى|حتى|\bto\b|\buntil\b|\btill\b|[-–—→])", re.IGNORECASE)
+_ZONE_CONNECT = re.compile(r"(?:الى|الي|إلى|حتى|حتي|\bto\b|\buntil\b|\btill\b|[-–—→])", re.IGNORECASE)
 _FROM_MARK = re.compile(r"من\s+(?:ال)?سعر\s+الحالي|من\s+هنا|\bfrom\s+(?:the\s+)?(?:current|market)\s+price|\bfrom\s+cmp\b|من\s+cmp", re.IGNORECASE)
 
 
@@ -53,7 +61,7 @@ def zone_from_market(text: Optional[str]) -> Optional[str]:
     None. The zone contains the post-time price, so it is an immediate entry at that price (register D04); the far edge
     is kept as the zone's edge, never as a second entry."""
     found = None
-    for raw in str(text or "").translate(_AR_DIGITS).splitlines():
+    for raw in _fold(text).splitlines():
         ln = re.sub(r"\s+", " ", raw).strip()
         if not ln or not _ENTRY_WORD.search(ln) or not _FROM_MARK.search(ln):
             continue

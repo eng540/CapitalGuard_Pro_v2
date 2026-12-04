@@ -88,13 +88,12 @@ class TemporalDecisionService:
         relation = self._relation(timeline_relation)
         payload = parsed_payload or {}
         complete = self._payload_complete(payload)
-        terminal = relation in {TimelineRelation.CLOSE, TimelineRelation.TARGET_HIT} or str(event_kind or "").upper() in {
+        terminal = relation == TimelineRelation.CLOSE or str(event_kind or "").upper() in {
             "CLOSE",
             "CLOSED",
             "FINAL_CLOSE",
-            "TARGET_HIT",
             "SL",
-        }
+        }   # a hit target ("Tp3 ✅" in a live update list) is progress, not a close: only an explicit close is terminal
         update = relation not in {TimelineRelation.UNRELATED, TimelineRelation.INITIAL_SIGNAL} or str(event_kind or "").upper() in {
             "UPDATE",
             "AMENDMENT",

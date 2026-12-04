@@ -30,3 +30,22 @@ def test_batch_is_not_reused_after_finalize_started_or_outside_debounce():
     assert h._reusable_auto_batch(ctx) is None
     h._auto_slots(ctx)[5] = {"last_ts": time.monotonic() - 60, "started": False}
     assert h._reusable_auto_batch(ctx) is None
+
+
+def test_market_entry_markers_survive_arabic_spelling_variants():
+    from capitalguard.application.services.market_entry import zone_from_market, states_market_entry
+    assert zone_from_market("ETH\nمنطقة الدخول من السعر الحالى الى 3083") == "3083"
+    assert zone_from_market("ETH\nمنطقة الدخول من السعر الحالي إلى 3083") == "3083"
+    assert states_market_entry("BTC\nالدخول بالسعر الحالى\nهدف 1: 70000")
+
+
+def test_target_hit_in_a_live_update_is_not_a_closed_event():
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService as F
+    rel, _ = F._event_relation("CUSDT LONG LIVE\nUpdates:\nTp1 ✅\nTp3 ✅")
+    assert rel == "TARGET_HIT"
+    from capitalguard.application.services.temporal_decision_service import TemporalDecisionService, TemporalMode
+    from tests.test_temporal_decisioning import context, PAYLOAD
+    hit = TemporalDecisionService().decide(temporal=context(age_seconds=3600), parsed_payload=PAYLOAD, timeline_relation="TARGET_HIT")
+    assert hit.mode != TemporalMode.CLOSED_EVENT
+    closed = TemporalDecisionService().decide(temporal=context(age_seconds=3600), parsed_payload=PAYLOAD, timeline_relation="CLOSE")
+    assert closed.mode == TemporalMode.CLOSED_EVENT

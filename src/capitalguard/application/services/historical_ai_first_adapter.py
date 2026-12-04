@@ -297,6 +297,9 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
         if line not in seen:
             seen.add(line)
             lines.append(line)
+    _local = REASON_AR["AI_LOCAL_CONFLICT"]
+    if len(lines) > 1:   # the local parser is not a reader any more: its disagreement is shown only when it is the sole reason
+        lines = [x for x in lines if not x.startswith(_local)]
     # The reason that names a left-out price always comes first, so a display cap never cuts it.
     lines.sort(key=lambda x: 0 if ": " in x and any(ch.isdigit() for ch in x) else 1)
     return lines
