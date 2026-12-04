@@ -118,10 +118,8 @@ def test_gate_downgrades_consistent_ai_reading_with_a_price_not_in_source():
     d = rt.RoutingDecision(rt.AI_PARSED, True, "PARSED", "ai_service", data)
     g, contract = sh.gate_ai_decision(d, text, local)
     assert g.outcome == "AI_UNVERIFIED" and g.parse_status == "PARTIAL" and g.stage is True
-    assert g.data["stop_loss"] is None and g.data["entry"] == "2450" and "stop_loss" in g.conflicts
-    from capitalguard.application.services.temporal_decision_service import TemporalDecisionService
-    assert TemporalDecisionService._payload_complete(g.data) is False  # never a complete (auto-replayable) signal
-    assert TemporalDecisionService._payload_complete(d.data) is True   # the ungated one would have been
+    # Flag-only gate (owner 59996907): the model's values stay in the record; the conflicts name what is unverified.
+    assert g.data["stop_loss"] == "2300" and g.data["entry"] == "2450" and "stop_loss" in g.conflicts
     rec = sh.live_record(g, text, local, None, contract)
     assert rec["needs_review"] is True and rec["gate"] == {"applied": True, "unverified": ["stop_loss"]}
     assert rec["contract"]["fields"]["stop_loss"]["status"] == "INFERRED"

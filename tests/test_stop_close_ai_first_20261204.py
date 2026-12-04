@@ -52,10 +52,10 @@ def test_ai_first_reading_carries_a_verified_stop_close_to_the_projection():
     assert proj["canonical"]["stop_close"] == "1d"
 
 
-def test_unverified_stop_close_is_removed_and_sent_to_review_never_consumed():
+def test_unverified_stop_close_is_flagged_and_sent_to_review_never_consumed():
     d, rec = _route(PLAIN_POST, _reply("SAGAUSDT", "LONG", "0.5000", "0.4500", ["0.5500", "0.6000", "0.6500"], "1d"))
     assert d.outcome == "AI_UNVERIFIED" and "stop_close" in d.conflicts
-    assert "stop_close" not in d.data
+    assert d.data["stop_close"] == "1d"   # flag-only (59996907): the value stays in the record, the flag blocks consumption
     assert adapter.adapt(rec, PLAIN_POST) is None     # review path: the stop is not silently turned into a touch stop
 
 

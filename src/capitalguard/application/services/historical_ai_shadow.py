@@ -95,9 +95,11 @@ def _local_authority() -> bool:
 
 
 def gate_ai_decision(decision: Any, raw_text: str, local: Any):
-    """Verify an AI_PARSED decision against the source BEFORE staging. Any price field (entry, stop, a target price)
-    that cannot be bound to its role in the source text is removed and the result is staged as PARTIAL for review:
-    it is never a complete signal, so it is not auto-replayed or presented as clean. Returns (decision, contract).
+    """Verify an AI_PARSED decision against the source BEFORE staging. The gate only FLAGS (owner 59996907: code
+    never deletes the model's reading): a price field (entry, stop, a target price) that cannot be bound to its
+    role in the source text is NAMED in conflicts and the result is staged as PARTIAL for review. The values stay
+    in the record; a complete-but-unmatched reading is simulated provisionally and labelled (owner 50542858),
+    an incomplete one stays blocked. Returns (decision, contract).
     Never raises: on any error the decision is downgraded to PARTIAL with nothing price-related kept."""
     try:
         contract = build_contract(
@@ -116,15 +118,7 @@ def gate_ai_decision(decision: Any, raw_text: str, local: Any):
             bad.append("stop_close")  # the condition is not stated in the post: removed, and the reading goes to review
         if not bad:
             return decision, contract
-        data = dict(decision.data or {})
-        if close_unverified:
-            data.pop("stop_close", None)
-        for name in ("entry", "stop_loss"):
-            if name in bad:
-                data[name] = None
-        keep = [t for i, t in enumerate(data.get("targets") or [], 1) if f"targets[{i}]" not in bad]
-        data["targets"] = keep
-        data.pop("financial_consistency", None)
+        data = dict(decision.data or {})  # flag-only: the model's values stay; the conflicts name what is unverified
         gated = type(decision)("AI_UNVERIFIED", True, "PARTIAL", "ai_service", data, "AI_UNVERIFIED_FIELDS",
                                ai_candidate=decision.data, conflicts=tuple(bad))
         return gated, contract
