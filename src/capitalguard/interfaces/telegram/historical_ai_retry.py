@@ -37,6 +37,7 @@ VERDICT_SENT = "VERDICT_SENT"  # last_error_code marker: the shortened verdict a
 TRANSIENT_CLASSES = frozenset({
     "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED", "AI_DEADLINE", "AiProviderError",
     "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED", "AI_AI_UNEXPECTED", "SINGLE_TRUTH_PENDING",
+    "AI_UNUSABLE_DATA",   # a reply the checker could not use is retried (bounded queue), never shown as a failed card
 })
 
 # The AI ANSWERED but read nothing. Not an outage: one retry, then a plain "no trade signal" verdict (nothing saved).

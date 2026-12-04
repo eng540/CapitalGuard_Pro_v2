@@ -43,6 +43,8 @@ REASON_AR = {
     "NO_CONTRACT": "لا يوجد فحص مطابقة للنص",
     "UNREAD": "رقم في نص الرسالة لم تحمله القراءة (لم يُقرأ كل ما في المنشور)",
     "SHARES_NOT_CARRIED": "نسب الإغلاق المذكورة في الرسالة غير مكتملة أو لا يساوي مجموعها 100%؛ لم تُعتمد",
+    "AI_UNVERIFIED": "قارئ الذكاء الاصطناعي لم يعطِ قراءة نهائية موثّقة",
+    "AI_UNVERIFIED_FIELDS": "تعذّر التحقق من بعض الحقول في نص الرسالة",
     "MULTI_ENTRY": "تذكر الرسالة أكثر من سعر دخول؛ الدخول المتعدد بأوزان غير مدعوم بعد فلا تُشغَّل محاكاة بسعر واحد فقط",
 }
 
@@ -282,7 +284,7 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
     """Arabic lines naming each blocker with its field, for the card of a record that cannot be replayed yet."""
     lines, seen = [], set()
     for code, field in blockers(record, raw_text):
-        base = REASON_AR.get(code, code)
+        base = REASON_AR.get(code) or REASON_AR.get(str(field)) or "سبب غير محدد في القراءة"
         label = _FIELD_AR.get(field.split("[")[0], field)
         line = f"{base} ({label})" if field not in ("record", "text", "contract", "reading") else base
         if code == "UNREAD" and isinstance(record, dict) and record.get("unread_numbers"):
@@ -291,6 +293,7 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
             line = f"{base}: " + "، ".join(_rest[:6]) if _rest else base
         if code == "MULTI_ENTRY":
             line = f"{base}: " + "، ".join(sorted(entry_leg_numbers(record, raw_text)))
+        line = re.sub(r"\s*\((?:[A-Z][A-Z0-9_]{3,})\)\s*$", "", line)   # an internal code is never shown to the user
         if line not in seen:
             seen.add(line)
             lines.append(line)

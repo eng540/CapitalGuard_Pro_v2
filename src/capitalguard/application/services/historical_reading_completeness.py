@@ -43,6 +43,10 @@ def _median(values: set[Decimal]) -> Decimal | None:
     return ordered[len(ordered) // 2] if ordered else None
 
 
+_QUOTE_LINE = re.compile(r"^\W*(?:last\s+|current\s+|live\s+)?price\s*[:：]|^\W*(?:السعر\s+الحالي|آخر\s+سعر|السعر)\s*[:：]", re.IGNORECASE)
+_LEVEL_WORD = re.compile(r"entry|stop|\bsl\b|\btp\s*\d|target|دخول|وقف|هدف", re.IGNORECASE)
+
+
 def _title_quote_span(text: str, record: dict, carried: set) -> tuple | None:
     """Span of the first line when it is only a symbol with its live quote ("#BTCUSDT • 91,921.10"): it holds the
     asset's name and exactly one price-like number, and the record carries none of that line's numbers. Structural:
@@ -107,6 +111,11 @@ def unread_numbers(text: str, record: dict | None) -> list[str]:
             continue  # glued to letters (TP1, SL2)
         if t[m.end():m.end() + 1] == ":" or (m.start() > 0 and t[m.start() - 1] == ":"):
             continue  # ratio or clock time
+        _ls = t.rfind("\n", 0, m.start()) + 1
+        _le = t.find("\n", m.end())
+        _line = t[_ls:(len(t) if _le < 0 else _le)]
+        if _QUOTE_LINE.match(_line) and not _LEVEL_WORD.search(_line):
+            continue  # the live quote of a status post ("Price: 0.09424 (+13.5%)"): a price, never a trade level
         whole = "." not in raw
         if whole and (mid < 10 or t[m.end():m.end() + 1] in {")", "."}):
             continue

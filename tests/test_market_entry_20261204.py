@@ -105,3 +105,18 @@ def test_entry_zone_from_the_current_price_is_an_immediate_market_entry():
     line = me.augmented_text(ZONE, {"price": "3050", "zone_to": "3083"}).splitlines()[-1]
     assert "3050" in line and "3083" in line and "added by the system" in line
     assert "3083" in me.card_note({"price": "3050", "zone_to": "3083"})
+
+
+LIVE_POST = "🟢 #CUSDT • LONG\n\n🚀 LIVE\nPrice: 0.09424 (💚 +13.54%)\n────────────────\n🚪 Entry: 0.08300\n🛑 Stop : 0.07950 (Risk: -4.22%)\n\n🎯 TARGETS\n✅ TP1: 0.08500 (20%)\n🎯 TP2: 0.10000 (80%)\n"
+
+
+def test_live_quote_line_is_not_an_unread_number_and_codes_are_never_shown():
+    from capitalguard.application.services import historical_reading_completeness as c
+    rec = {"asset": "CUSDT", "side": "LONG", "entry": "0.083", "stop_loss": "0.0795",
+           "targets": [{"price": "0.085"}, {"price": "0.1"}]}
+    miss = c.unread_numbers(LIVE_POST, rec) if hasattr(c, "unread_numbers") else None
+    assert miss is None or "0.09424" not in [str(x) for x in miss]
+    from capitalguard.application.services.historical_ai_first_adapter import review_reason_lines
+    lines = review_reason_lines({"mode": "AI_FIRST", "outcome": "AI_UNPARSED", "unresolved_reasons": ["AI_UNVERIFIED_FIELDS"],
+                                 "failure_class": "AI_UNVERIFIED"}, None)
+    assert lines and not any("AI_UNVERIFIED" in x for x in lines)
