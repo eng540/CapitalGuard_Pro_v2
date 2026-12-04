@@ -41,12 +41,20 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
             out.append("قيم النموذج: " + _short(keep))
         out.append("حقول العقد: " + _short({n: (f.get("status") if isinstance(f, dict) else "list") for n, f in ((rec.get("contract") or {}).get("fields") or {}).items()}, 400))
         out.append("بوابة: " + _short(rec.get("gate") or {}, 400))
+        out.append("قراءة القرار: " + _short(md.get("decision_reading"), 500) + " | event_kind=" + _short(md.get("event_kind"), 60))
         out.append("مفاتيح metadata: " + ", ".join(sorted(str(k) for k in md.keys()))[:300])
         sigs = []
         if r.evidence_id:
             sigs = session.query(HistoricalSignal).filter(HistoricalSignal.evidence_id == r.evidence_id).limit(2).all()
         for s in sigs:
             out.append(f"إشارة {s.public_ref}: {s.asset} {s.side} سوق={s.market} دخول={s.entry} وقف={s.stop_loss} أهداف={_short(s.targets, 200)}")
+            from capitalguard.infrastructure.db.models.historical_replay_run import HistoricalReplayRun
+            for run in session.query(HistoricalReplayRun).filter(HistoricalReplayRun.signal_id == s.id).order_by(HistoricalReplayRun.id.desc()).limit(2).all():
+                out.append(
+                    f"  تشغيل {run.id} حالة={run.status} نافذة={run.window_start}→{run.window_end} فعلي={run.actual_start}→{run.actual_end} "
+                    f"تغطية={run.coverage_status}/{run.coverage_ratio} فاصل={run.interval} مصدر={run.data_source} جودة={run.quality_status} "
+                    f"غموض={run.ambiguity_status} فشل={run.failure_reason} وصف={_short(run.provider_metadata, 300)}"
+                )
             evs = (
                 session.query(HistoricalSignalEvent)
                 .filter(HistoricalSignalEvent.signal_id == s.id)
@@ -57,4 +65,4 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
             for e in evs:
                 out.append(f"  حدث {e.event_type} @ {e.event_timestamp} سعر={e.price} حالة={e.replay_status} بيانات={_short(e.event_data, 260)}")
         out.append("—")
-    return "\n".join(out)[:3800]
+    return "\n".join(out)[:3900]
