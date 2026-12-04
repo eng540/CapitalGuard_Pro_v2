@@ -75,20 +75,11 @@ def test_the_marker_never_leaks_and_a_package_is_not_a_leverage_or_a_target():
     assert extract_leverage(PARSER.parsing_service._normalize_text(no_lev.replace("📦", "PKGSHARE").replace("%", "PCT"))) is None
 
 
-def test_ai_reading_of_the_real_message_no_longer_conflicts_with_the_local_one():
+def test_ai_reading_of_the_real_message_matches_the_local_one():
     """The production record had conflict close_percent_unbound (AI read 30/20/50, local read 0/0/100 observed)."""
-    from decimal import Decimal as D
-    from capitalguard.application.services import historical_ai_routing as r
-    hydrated = {"asset": "BTCUSDT", "side": "SHORT", "entry": D("91500"), "stop_loss": D("92000"),
-                "targets": [{"price": D("91300.0"), "close_percent": 30.0}, {"price": D("91200.0"), "close_percent": 20.0},
-                            {"price": D("91100.0"), "close_percent": 50.0}]}
     local = PARSER.parse(TEXT).data
-    assert r._observed_conflicts(local, hydrated) == []
-    # the allocation the parser read is what the model read: the stored reading keeps the same 30/20/50
+    # the allocation the parser reads is what the model read: the stored reading keeps the same 30/20/50
     assert [float(t["close_percent"]) for t in local["targets"]] == [30.0, 20.0, 50.0]
-    # a model that disagrees is still a reviewable conflict (not silently accepted)
-    hydrated["targets"][0]["close_percent"] = 40.0
-    assert "close_percent" in r._observed_conflicts(local, hydrated)
 
 
 # Receipt 141 / signal 51 (prod, 2026-12-02 12:14): the stored signal had close_percent 0/0 because the regex candidates do not read 📦.

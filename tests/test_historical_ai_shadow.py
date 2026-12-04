@@ -76,9 +76,9 @@ def test_run_shadow_builds_record_without_touching_local_or_text():
     assert "Entry: 100" not in json.dumps(record)
 
 
-def test_run_shadow_conflict_is_recorded_unresolved_not_silent():
+def test_run_shadow_records_the_single_reading_without_conflicts():
     record = asyncio.run(sh.run_shadow(PARSER.parse(BARE), BARE, Seq(_reply((50, 50))), retry_delays=(0,)))
-    assert record["resolution"] == "UNRESOLVED" and "close_percent_unbound" in record["conflicts"]
+    assert record["resolution"] == "RESOLVED" and record["conflicts"] == []
 
 
 def test_run_shadow_provider_failure_is_recorded_as_failure_class():
@@ -288,7 +288,7 @@ def test_shadow_skipped_right_after_live_provider_limit(monkeypatch, cls, expect
         called.append(a)
 
     monkeypatch.setattr(h, "_shadow_ai_routing", fake)
-    decision = type("D", (), {"failure_class": cls, "outcome": "LOCAL_KEPT"})()
+    decision = type("D", (), {"failure_class": cls, "outcome": "PROVIDER_FAILURE"})()
     rec = type("R", (), {"id": 5})()
 
     async def go():
@@ -320,17 +320,14 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
     import inspect
     from datetime import datetime, timezone
     from types import SimpleNamespace
-    from capitalguard.application.services.historical_ai_routing import RoutingDecision, LOCAL_PARSED
+    from capitalguard.application.services.historical_ai_routing import RoutingDecision, AI_PARSED
 
     raw = inspect.unwrap(h.direct_historical_forward_handler)
     local_probe = PARSER.parse(BARE)
-    decision = RoutingDecision(LOCAL_PARSED, True, "PARSED", local_probe.parser_path, local_probe.data, failure_class)
+    decision = RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", local_probe.data, failure_class)
     if decision_override is not None:
         decision = decision_override
     rec = {"staged": [], "replies": [], "jobs": [], "shadow": [], "materialized": 0}
-
-    async def route(local, text, ai_call):
-        return decision
 
     class Fake:
         def discover_source(self, session, **kw):
@@ -373,7 +370,6 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
         def run_once(self, cb, **kw):
             rec["jobs"].append((cb.__name__, kw["when"], kw["data"], kw["name"]))
 
-    monkeypatch.setattr(h, "route_text", route)
     monkeypatch.setattr(h, "route_text_ai_first_verified", route_ai_first)
     monkeypatch.setattr(h, "store_record", fake_store)
     monkeypatch.setattr(h, "FrictionlessIngestionService", Fake)
@@ -557,19 +553,10 @@ def test_card_says_close_split_not_stated_only_when_parser_defaulted():
     assert "غير مؤكدة" not in card([{"price": "110"}, {"price": "120"}])  # unknown flag is not claimed
 
 
-import pytest as _pt
-
-
-@_pt.fixture(autouse=True)
-def _legacy_local_authority(monkeypatch):
-    """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
-    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")
-
-
 # --- stuck-receipt marker: a provider-limited skip leaves a retryable marker (forward only) ---
 def _spawn_with(meta, cls):
     rec = type("R", (), {"id": 5, "metadata_json": meta})()
-    decision = type("D", (), {"failure_class": cls, "outcome": "LOCAL_KEPT"})()
+    decision = type("D", (), {"failure_class": cls, "outcome": "PROVIDER_FAILURE"})()
 
     async def go():
         h._spawn_shadow(rec, BARE, PARSER.parse(BARE), "http://x", 1, decision)

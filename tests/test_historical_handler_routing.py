@@ -338,7 +338,7 @@ def test_an_all_empty_extraction_is_never_saved_it_is_queued_as_not_read(monkeyp
     from capitalguard.application.services import ai_retry_queue as q
     from capitalguard.interfaces.telegram import historical_ai_retry as hr
 
-    empty = r.RoutingDecision(r.LOCAL_KEPT, True, "PARTIAL", "x", {"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []})
+    empty = r.RoutingDecision("AI_PARSED", True, "PARTIAL", "x", {"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []})
 
     async def fake_route_text(local, text, ai_call, *a, **k):
         return empty, []
@@ -353,7 +353,7 @@ def test_an_all_empty_extraction_is_never_saved_it_is_queued_as_not_read(monkeyp
 def _empty_retry(monkeypatch, db_session, attempts):
     from capitalguard.interfaces.telegram import historical_ai_retry as hr
 
-    empty = r.RoutingDecision(r.LOCAL_KEPT, True, "PARTIAL", "x", {"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []})
+    empty = r.RoutingDecision("AI_PARSED", True, "PARTIAL", "x", {"asset": None, "side": None, "entry": None, "stop_loss": None, "targets": []})
 
     async def fake_route_text(local, text, ai_call, *a, **k):
         return empty, []

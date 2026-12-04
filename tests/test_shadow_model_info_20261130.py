@@ -56,10 +56,10 @@ def _dec(outcome, failure=None, conflicts=()):
 def test_live_record_marks_fallback_and_review():
     ai = sh.live_record(_dec(rt.AI_PARSED), "ETHUSDT long entry 2450 stop 2380 tp 2520 100%", LOCAL, {"model": "m"})
     assert ai["mode"] == "AI_FIRST" and ai["fallback_used"] is False and ai["contract"]["method"] == "ai"
-    fb = sh.live_record(_dec(rt.LOCAL_PARSED, "AI_DEADLINE"), "ETHUSDT long entry 2450 stop 2380 tp 2520", LOCAL, None)
-    assert fb["fallback_used"] is True and fb["needs_review"] is True and fb["contract"]["method"] == "local_parser"
-    conflict = sh.live_record(_dec(rt.LOCAL_KEPT, "AI_LOCAL_CONFLICT", ("entry",)), "x", LOCAL, None)
-    assert conflict["needs_review"] is True and conflict["contract"]["fields"]["entry"]["status"] == "CONFLICTING"
+    fb = sh.live_record(_dec("PROVIDER_FAILURE", "AI_DEADLINE"), "ETHUSDT long entry 2450 stop 2380 tp 2520", LOCAL, None)
+    assert fb["fallback_used"] is False and fb["needs_review"] is True
+    gated = sh.live_record(_dec("AI_UNVERIFIED", "AI_UNVERIFIED_FIELDS", ("entry",)), "x", LOCAL, None)
+    assert gated["needs_review"] is True and gated["contract"]["fields"]["entry"]["status"] == "CONFLICTING"
 
 
 def test_make_ai_first_call_retries_and_captures_model():

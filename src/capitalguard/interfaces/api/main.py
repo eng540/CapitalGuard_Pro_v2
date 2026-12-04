@@ -419,7 +419,7 @@ _STUCK_CACHE: dict = {"value": None, "left": None, "at": None, "running": False}
 def _count_stuck_receipts(session, now=None) -> int:
     """Auto-intake (DIRECT_AUTO) receipts from the last STUCK_RECEIPT_MAX_AGE_SECONDS that are still STAGED after
     STUCK_RECEIPT_AFTER_SECONDS with no AI routing record at all: the reading never arrived and no verdict was
-    stored (like receipt 98). A receipt that has a record (even LOCAL_KEPT or REVIEW_REQUIRED) got its verdict and
+    stored (like receipt 98). A receipt that has a record (even REVIEW_REQUIRED) got its verdict and
     waits for the user by design, so it is not counted. Manual batches are not counted. A receipt stays counted (marked or not) until the deferred re-read resolves it
     or gives up with its one final note (ai_retry.notified); then it leaves this count and, if it gave up, shows in left. Counts only, no content."""
     from datetime import datetime, timedelta, timezone

@@ -51,10 +51,14 @@ def test_d07_immediate_execution_is_off():
     assert entry_zones.IMMEDIATE_EXECUTION_ENABLED is False
 
 
-def test_d08_local_rules_reader_is_frozen(monkeypatch):
-    from capitalguard.application.services.historical_ai_routing import local_authority_on
-    monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
-    assert local_authority_on() is False
+def test_d08_local_rules_reader_path_is_removed():
+    # D08 (extended 2026-12-05, owner: one reading path, delete legacy): the local rules reader decides nothing —
+    # no local-first path, no local-authority switch, no local fallback, no LOCAL_* outcomes. The single reading
+    # path is route_text_ai_first.
+    from capitalguard.application.services import historical_ai_routing as r
+    assert not hasattr(r, "route_text")
+    assert not hasattr(r, "local_authority_on") and not hasattr(r, "LOCAL_READER_ENABLED")
+    assert not hasattr(r, "LOCAL_PARSED") and not hasattr(r, "LOCAL_KEPT")
 
 
 def test_d09_retry_cycle_constants():

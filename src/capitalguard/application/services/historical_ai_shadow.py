@@ -89,11 +89,6 @@ def make_ai_first_call(ai_call: Callable[[str], Awaitable[dict]], retry_delays: 
     return call, model_info
 
 
-def _local_authority() -> bool:
-    from capitalguard.application.services.historical_ai_routing import local_authority_on
-    return local_authority_on()
-
-
 def gate_ai_decision(decision: Any, raw_text: str, local: Any):
     """Verify an AI_PARSED decision against the source BEFORE staging. The gate only FLAGS (owner 59996907: code
     never deletes the model's reading): a price field (entry, stop, a target price) that cannot be bound to its
@@ -107,7 +102,7 @@ def gate_ai_decision(decision: Any, raw_text: str, local: Any):
             method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
             conflicts=decision.conflicts,
             allocation_provenance=None,
-            local_data=(getattr(local, "data", None) or {}) if _local_authority() else {},
+            local_data={},
         )
         if decision.outcome != "AI_PARSED":
             return decision, contract
@@ -137,7 +132,7 @@ def live_record(decision: Any, raw_text: str, local: Any, model_info: Optional[d
         )
         record["mode"] = AI_FIRST
         record["needs_review"] = record.get("resolution") != "RESOLVED"
-        record["fallback_used"] = decision.outcome in ("LOCAL_PARSED", "LOCAL_KEPT") and decision.failure_class is not None
+        record["fallback_used"] = False  # single reading path: there is no local fallback
         record["gate"] = {"applied": decision.outcome == "AI_UNVERIFIED", "unverified": list(decision.conflicts) if decision.outcome == "AI_UNVERIFIED" else []}
         if contract is None:
             contract = build_contract(

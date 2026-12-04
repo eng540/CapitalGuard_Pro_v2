@@ -12,6 +12,7 @@ PARSER = HistoricalParserService(ParsingService(ParsingRepository))
 SIGNAL = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110\nTP2: 120"
 PARTIAL = "BTC long entry 100 sl 90"
 NOISE = "TEST ONLY: CG Test Lab private channel verification message. Not a signal."
+NO_SIGNAL_REPLY = {"status": "error", "error": "x", "parser_path_used": "failed"}  # ai-service contract: explicit no-signal
 GOOD = {"status": "success", "data": {"asset": "ETHUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 50}, {"price": 120, "close_percent": 50}]}}
 
 
@@ -27,13 +28,7 @@ class Spy:
 
 
 def go(text, ai):
-    return asyncio.run(r.route_text(PARSER.parse(text), text, ai))
-
-
-def test_complete_local_signal_never_calls_ai():
-    s = Spy(GOOD)
-    d = go(SIGNAL, s)
-    assert (d.outcome, d.stage, s.calls, d.parser_path) == (r.LOCAL_PARSED, True, 0, "shared_normalization_regex")
+    return asyncio.run(r.route_text_ai_first(PARSER.parse(text), text, ai))
 
 
 def test_unparsed_text_goes_to_ai_and_a_valid_reply_is_staged_as_ai_parsed():
@@ -41,17 +36,16 @@ def test_unparsed_text_goes_to_ai_and_a_valid_reply_is_staged_as_ai_parsed():
     d = go("ETH long, in at one hundred, stop ninety, targets 110 and 120", s)
     assert s.calls == 1 and d.outcome == r.AI_PARSED and d.stage and d.parse_status == "PARSED" and d.parser_path == "ai_service"
     assert d.data["asset"] == "ETHUSDT" and d.data["entry"] == Decimal("100") and len(d.data["targets"]) == 2
-    assert d.data["raw_text"].startswith("ETH long")
 
 
 def test_non_signal_is_rejected_and_not_staged_when_ai_says_no_signal():
-    d = go(NOISE, Spy({"status": "failed", "data": None}))
+    d = go(NOISE, Spy(NO_SIGNAL_REPLY))
     assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
 
 
-def test_non_signal_is_rejected_when_ai_is_not_configured():
+def test_ai_not_configured_is_a_provider_failure_never_a_silent_non_signal():
     d = go(NOISE, None)
-    assert (d.outcome, d.stage, d.failure_class) == (r.NON_SIGNAL, False, "AI_NOT_CONFIGURED")
+    assert (d.outcome, d.stage, d.failure_class) == (r.PROVIDER_FAILURE, False, "AI_NOT_CONFIGURED")
 
 
 @pytest.mark.parametrize("exc", [r.AiProviderError("transport"), r.AiProviderError("http_error"), r.AiProviderError("bad_json")])
@@ -70,12 +64,6 @@ def test_provider_failure_on_unparsed_is_its_own_outcome_not_non_signal(exc):
 def test_unusable_or_inconsistent_ai_data_is_a_provider_failure_never_staged(bad):
     d = go(NOISE, Spy(bad))
     assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
-
-
-def test_partial_local_is_kept_for_review_when_ai_fails_or_says_no_signal():
-    for ai in (Spy(exc=r.AiProviderError("transport")), Spy({"status": "failed"}), None):
-        d = go(PARTIAL, ai)
-        assert d.outcome == r.LOCAL_KEPT and d.stage and d.parse_status == "PARTIAL"
 
 
 def test_partial_local_is_completed_by_a_valid_ai_reply():
@@ -118,25 +106,24 @@ EXACT_OBSERVED = "TEST ONLY: CG Test Lab private channel verification message. N
 
 def test_exact_observed_verification_text_is_unparsed_by_the_real_parser_and_rejected():
     assert PARSER.parse(EXACT_OBSERVED).parse_status == "UNPARSED"
-    for ai in (None, Spy({"status": "failed"}), Spy(exc=r.AiProviderError("transport"))):
+    for ai in (None, Spy(NO_SIGNAL_REPLY), Spy(exc=r.AiProviderError("transport"))):
         d = go(EXACT_OBSERVED, ai)
         assert d.stage is False and d.outcome in (r.NON_SIGNAL, r.PROVIDER_FAILURE)
 
 
-def test_asset_and_side_words_without_any_price_field_are_not_kept_as_partial():
+def test_asset_and_side_words_without_any_price_field_are_not_staged():
     text = EXACT_OBSERVED + " LONG"
     local = PARSER.parse(text)
     assert local.parse_status == "PARTIAL" and local.data["asset"] == "TEST" and local.data["side"] == "LONG"
-    for ai in (None, Spy({"status": "failed"})):
-        d = go(text, ai)
-        assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
+    assert go(text, None).outcome == r.PROVIDER_FAILURE  # no AI configured: a failure, never a silent verdict
+    assert go(text, Spy(NO_SIGNAL_REPLY)).outcome == r.NON_SIGNAL
 
 
 def test_http_200_error_with_validation_error_code_is_a_provider_failure_but_plain_error_is_no_signal():
     for code in ("validation_error", "provider_unavailable", "provider_rate_limited"):
         d = go(NOISE, Spy({"status": "error", "error": "x", "error_code": code}))
         assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False), code
-    d = go(NOISE, Spy({"status": "error", "error": "x", "parser_path_used": "failed"}))
+    d = go(NOISE, Spy(NO_SIGNAL_REPLY))
     assert (d.outcome, d.stage) == (r.NON_SIGNAL, False)
 
 
@@ -147,7 +134,7 @@ def test_overall_deadline_bounds_a_slow_drip_call_and_is_a_provider_failure():
 
     async def main():
         t0 = asyncio.get_event_loop().time()
-        d = await r.route_text(PARSER.parse(NOISE), NOISE, slow, deadline_seconds=0.1)
+        d = await r.route_text_ai_first(PARSER.parse(NOISE), NOISE, slow, deadline_seconds=0.1)
         return d, asyncio.get_event_loop().time() - t0
 
     d, elapsed = asyncio.run(asyncio.wait_for(main(), 5))  # outer bound: a broken deadline fails instead of hanging CI
@@ -162,7 +149,7 @@ def test_cancellation_is_not_swallowed_by_the_router():
         await asyncio.sleep(60)
 
     async def main():
-        task = asyncio.ensure_future(r.route_text(PARSER.parse(NOISE), NOISE, hang))
+        task = asyncio.ensure_future(r.route_text_ai_first(PARSER.parse(NOISE), NOISE, hang))
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -223,8 +210,8 @@ def test_unlabeled_price_text_is_rejected_unless_the_ai_rescues_it_deliberate_pr
     text = "BTC long 100"
     local = PARSER.parse(text)
     assert local.parse_status == "PARTIAL" and local.data["entry"] is None  # no label, so no entry/stop/target field
-    assert go(text, None).outcome == r.NON_SIGNAL
-    assert go(text, Spy({"status": "error", "error": "x"})).outcome == r.NON_SIGNAL
+    assert go(text, None).outcome == r.PROVIDER_FAILURE
+    assert go(text, Spy(NO_SIGNAL_REPLY)).outcome == r.NON_SIGNAL
     assert go(text, Spy(GOOD)).outcome == r.AI_PARSED
 
 

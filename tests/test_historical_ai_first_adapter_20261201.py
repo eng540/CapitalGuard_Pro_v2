@@ -31,14 +31,14 @@ def _reply(asset, side, entry, sl, tps, pcts):
             "targets": [{"price": p, "close_percent": c} for p, c in zip(tps, pcts)]}}
 
 
-def test_btc_k_suffix_text_is_consumed_with_allocation_assumption_only():
+def test_btc_k_suffix_text_is_consumed_without_blockers():
     rec = _rec(BTC, _reply("BTCUSDT", "LONG", 64500, 62000, [65900, 67700, 69300, 71300, 74200], [0, 0, 0, 0, 100]))
     assert blockers(rec, BTC) == []
     out = adapt(rec, BTC)
     assert out["reading"]["entry"] == "64500" and out["reading"]["stop_loss"] == "62000"
     assert out["reading"]["targets"] == ["65900", "67700", "69300", "71300", "74200"]
     assert all(t["pct"] is None for t in out["reading"]["target_levels"])  # model allocations are never values
-    assert out["needs_review"] is False and out["assumptions"] == ["TARGET_ALLOCATION_DEFAULT"]
+    assert out["needs_review"] is False
 
 
 def test_changed_text_is_not_consumed():
@@ -60,9 +60,13 @@ def test_incomplete_reading_is_not_consumed_and_names_the_fields():
     assert review_reason_lines(rec, XRP)
 
 
-def test_price_not_in_text_is_not_consumed():
+def test_price_not_in_text_is_provisional_and_labelled():
+    # Gate flag-only regime (owner 50542858/59996907): a complete reading with a price the text does not carry is
+    # consumed provisionally with the unverified field named, never silently clean and never dropped.
     rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.19], [50, 50]))
-    assert adapt(rec, FET) is None
+    out = adapt(rec, FET)
+    assert out is not None and out["needs_review"] is True and out["provisional"] is True
+    assert any("الأهداف" in line for line in out["reasons"])
 
 
 def test_geometry_wrong_for_side_is_not_consumed():
@@ -107,7 +111,8 @@ def test_shadow_record_is_consumed_under_the_same_strict_rules():
     bad = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.19], [50, 50]))
     bad = {k: v for k, v in bad.items() if k not in ("gate", "needs_review")}
     bad["mode"] = "SHADOW"
-    assert adapt(bad, FET) is None
+    out = adapt(bad, FET)
+    assert out is not None and out["needs_review"] is True  # unverified price: provisional, named, never clean
 
 
 def test_other_modes_are_never_consumed():
@@ -154,15 +159,6 @@ def test_shadow_record_arriving_after_staging_rebuilds_the_projection_so_the_gat
     result = svc.auto_progress_canonical_batch(
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=FakeProvider(_candles(high=111)))
     assert result["progressed"] == 1 and result["items"][0]["status"] == "REPLAYED"
-
-
-import pytest as _pt
-
-
-@_pt.fixture(autouse=True)
-def _legacy_local_authority(monkeypatch):
-    """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
-    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")
 
 
 AR = "العملة: #AR/USDT\nالدخول: 32.7\nهدف 1: 36\nهدف 2: 43\nهدف 3: 50\nوقف الخسارة : 31.7"

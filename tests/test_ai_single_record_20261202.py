@@ -58,13 +58,6 @@ def test_stated_split_marked(monkeypatch):
     assert not any(t["pct_observed"] for t in d2.data["targets"])
 
 
-def test_flag_on_restores_conflict(monkeypatch):
-    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")
-    loc = local({"asset": "BTCUSDT", "side": "SHORT", "entry": 99, "stop_loss": 95, "targets": [{"price": 80, "close_percent": 100, "pct_observed": True}]})
-    d = run(loc, AI)
-    assert d.failure_class == "AI_LOCAL_CONFLICT"
-
-
 def _conflicting_local():
     return local({"asset": "BTCUSDT", "side": "SHORT", "entry": 99, "stop_loss": 95,
                   "targets": [{"price": 80, "close_percent": 100, "pct_observed": True}], "unbound_pct_tokens": [33.0, 67.0]})

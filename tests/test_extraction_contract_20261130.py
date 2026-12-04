@@ -132,8 +132,8 @@ def test_gate_passes_a_fully_bound_ai_reading_and_ignores_non_ai_outcomes():
     data = {"asset": "ETHUSDT", "side": "LONG", "entry": "2450", "stop_loss": "2380", "targets": [{"price": "2520", "close_percent": 100.0}]}
     d = rt.RoutingDecision(rt.AI_PARSED, True, "PARSED", "ai_service", data)
     assert sh.gate_ai_decision(d, text, local)[0] is d
-    lk = rt.RoutingDecision(rt.LOCAL_KEPT, True, "PARTIAL", "local", data, "AI_DEADLINE")
-    assert sh.gate_ai_decision(lk, text, local)[0] is lk
+    pf = rt.RoutingDecision("PROVIDER_FAILURE", True, "PARTIAL", "local", data, "AI_DEADLINE")
+    assert sh.gate_ai_decision(pf, text, local)[0] is pf
 
 
 def test_an_unwritten_side_is_verified_by_the_plan_geometry_not_flagged():

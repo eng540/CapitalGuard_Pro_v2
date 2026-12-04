@@ -17,7 +17,7 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 | D05 | DONE | tests/test_decisions_register_20261204.py::test_d05_no_market_entry_comparison_line |
 | D06 | DONE | tests/test_decisions_register_20261204.py::test_d06_single_truth_is_never_the_default |
 | D07 | DONE | tests/test_decisions_register_20261204.py::test_d07_immediate_execution_is_off |
-| D08 | DONE | tests/test_decisions_register_20261204.py::test_d08_local_rules_reader_is_frozen |
+| D08 | DONE | tests/test_decisions_register_20261204.py::test_d08_local_rules_reader_path_is_removed |
 | D09 | DONE | tests/test_receipt_retry_cycle_20261204.py |
 | D10 | DONE | tests/test_provider_router.py |
 | D11 | DONE | tests/test_share_validation_20261204.py::test_shares_sum_not_one_refused |
@@ -50,7 +50,7 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 - D05 (59212842) No "had it entered at market" comparison line on cards.
 - D06 Never `HISTORICAL_AI_ROUTING_MODE=SINGLE_TRUTH`.
 - D07 Immediate execution switch stays off (entry rule: strict touch).
-- D08 The local rules parser is frozen; the AI reading is the single record.
+- D08 The local rules parser decides nothing; the AI reading is the single record. 2026-12-05: the frozen reader, the local-first path and the local-authority switch are deleted (owner: one reading path, delete legacy); the guard pins their absence.
 - D09 (59067864) AI reading failure never silent: retry sweeper cycles (120s .. 4h) then one explicit final notice.
 - D10 (59067864) No single model dependency: multi-model router tries every configured model in a cycle with retries.
 - D11 Closing shares that do not sum to 100 never produce a blended PnL (refused and flagged).
