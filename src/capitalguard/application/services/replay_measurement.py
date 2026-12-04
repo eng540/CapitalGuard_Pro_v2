@@ -121,6 +121,11 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         close_pcts = (Decimal(1),)          # one target: the whole position closes there, nothing is invented
     elif not close_pcts and stop_ev and not hits:
         close_pcts = tuple(Decimal(0) for _ in levels.targets)   # stopped before any target: the whole position took the stop
+    if close_pcts and len(close_pcts) == len(levels.targets):
+        _tot = sum(close_pcts)
+        if any(c < 0 or c > 1 for c in close_pcts) or not (_tot == 0 or abs(_tot - 1) <= Decimal("0.001")):
+            close_pcts = None                # shares not a clean 100%: refuse to invent a blended result
+            out["pnl_note"] = "SHARES_INVALID"
     if close_pcts and len(close_pcts) == len(levels.targets) and risk:
         weights, legs = Decimal(0), []
         for n, (_when, price) in sorted(hits.items()):
