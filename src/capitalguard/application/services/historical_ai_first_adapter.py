@@ -174,6 +174,13 @@ def _provisional_ok(code: str, field: str) -> bool:
     return True
 
 
+def _verified_stop_close(reading: dict, raw_text: Optional[str]) -> dict:
+    """The close-conditioned stop timeframe, only when the post states a close word and that timeframe (re-checked here)."""
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text
+    tf = normalize_stop_close((reading or {}).get("stop_close"))
+    return {"stop_close": tf} if tf and raw_text and stop_close_in_text(raw_text, tf) else {}
+
+
 def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, allow_provisional: bool = True) -> Optional[dict]:
     """The single-truth-shaped record for a qualifying AI_FIRST record, else None. A complete reading that is only
     unmatched to the text comes back marked provisional (needs_review, with named reasons)."""
@@ -212,6 +219,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
             "market": stated_market(raw_text),
             "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
             "leverage": leverage,
+            **_verified_stop_close(reading, raw_text),
         },
     }
 

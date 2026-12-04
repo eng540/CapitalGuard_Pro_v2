@@ -98,6 +98,10 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
     if high is not None and high > 0 and high != entry:
         out["entry_high"] = high  # second entry of the same post = entry range (owner 50771990, option 1)
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close
+    close_tf = normalize_stop_close(raw.get("stop_close"))
+    if close_tf:
+        out["stop_close"] = close_tf  # verified against the post text by the gate; never used unverified
     return out
 
 
