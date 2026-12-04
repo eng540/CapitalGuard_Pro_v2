@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 from typing import Any, Mapping
+from capitalguard.interfaces.telegram.leverage_text import valid_leverage
 
 _STATUS = {
     "CLOSED_STOP": "أُغلقت عند وقف الخسارة",
@@ -82,7 +83,7 @@ def _caveat_lines(caveats) -> list[str]:
 
 def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_label: str | None = None,
                      data_line: str | None = None, verdict: tuple[str, str] | None = None,
-                     caveats: tuple = (), stated_pct: str | None = None) -> str:
+                     caveats: tuple = (), stated_pct: str | None = None, leverage: Any = None) -> str:
     lines = [header] if header else []
     if series_label:
         lines.append(f"السلسلة: {escape(series_label)}")
@@ -94,6 +95,10 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
     lines.append(f"الربح/الخسارة: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>"
                  + (" (الجزء المحقق فقط)" if m.get("pnl_note") == "REALIZED_PART_ONLY" else "")
                  + ("" if m.get("pnl_pct") is not None else " (توزيع الإغلاق غير مذكور في المصدر)"))
+    _lev = valid_leverage(leverage)
+    _pnl = float(m["pnl_pct"]) if _lev and _n(m.get("pnl_pct")) != "—" else None
+    if _pnl is not None:
+        lines.append(f"على الهامش ({_lev}x، قبل الرسوم والتمويل): <code>{_n(_pnl * _lev, '%', True)}</code> (الرافعة كما ذُكرت في المنشور؛ العائد أعلاه سعري بلا رافعة)")
     if m.get("planned_rr") is not None:
         lines.append(f"R:R المخطط (حتى آخر هدف): <code>{_n(m.get('planned_rr'), 'R')}</code> · المتحقق: <code>{_n(m.get('r_multiple'), 'R', True)}</code>")
     lines.append(f"المدة من الدخول: <code>{_dur(m.get('duration_min'))}</code> · الوصول للدخول بعد <code>{_dur(m.get('time_to_entry_min'))}</code> من النشر")
