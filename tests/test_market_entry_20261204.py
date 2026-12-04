@@ -84,3 +84,24 @@ def test_image_caption_stop_on_a_frame_is_stored_as_a_close_stop(db_session, mon
     assert stop_frame_timeframe("SOLUSDT\nالدخول بالسعر الحالي\nالوقف فريم يوم") == "1d"
     assert stop_frame_timeframe("SOL\nStop on daily timeframe 97.5") == "1d"
     assert stop_frame_timeframe("SOL\nStop 97.5") is None
+
+
+def test_equal_split_is_not_blocked_by_a_stop_distance_percent():
+    from capitalguard.application.services.historical_signal_materialization_service import assume_equal_split
+    gal = "العملة: #GAL/USDT\nالدخول: 4.295\nهدف 1: 4.75\nهدف 2: 5.2\nهدف 3: 5.7\nهدف 4: 6.2\nوقف الخسارة : 4.165  بنسبه 3.03%\n"
+    tv = [{"price": p} for p in ("4.75", "5.2", "5.7", "6.2")]
+    assert assume_equal_split(tv, gal) and [t["close_percent"] for t in tv] == [25.0] * 4
+    shared = [{"price": "1"}, {"price": "2"}]
+    assert not assume_equal_split(shared, "TP1 1 (40%)\nTP2 2 (60%)\nStop 0.5 (2%)")
+
+
+ZONE = "#ETH \n#Short \nمناطق الدخول من السعر الحالي الى سعر 3083\nايقاف خسارة اغلاق يوم اعلى 3100\nالهدف 2900-2800-2700"
+
+
+def test_entry_zone_from_the_current_price_is_an_immediate_market_entry():
+    assert me.zone_from_market(ZONE) == "3083"
+    assert me.states_market_entry(ZONE)
+    assert not me.states_market_entry("Entry from 3000 to 3083\nSL 3100")      # a priced zone is not a market entry
+    line = me.augmented_text(ZONE, {"price": "3050", "zone_to": "3083"}).splitlines()[-1]
+    assert "3050" in line and "3083" in line and "added by the system" in line
+    assert "3083" in me.card_note({"price": "3050", "zone_to": "3083"})

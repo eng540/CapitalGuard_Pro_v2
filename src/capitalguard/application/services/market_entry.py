@@ -44,9 +44,34 @@ def _entry_line_kinds(text: str) -> tuple[int, int]:
     return marked, priced
 
 
+_ZONE_CONNECT = re.compile(r"(?:الى|إلى|حتى|\bto\b|\buntil\b|\btill\b|[-–—→])", re.IGNORECASE)
+_FROM_MARK = re.compile(r"من\s+(?:ال)?سعر\s+الحالي|من\s+هنا|\bfrom\s+(?:the\s+)?(?:current|market)\s+price|\bfrom\s+cmp\b|من\s+cmp", re.IGNORECASE)
+
+
+def zone_from_market(text: Optional[str]) -> Optional[str]:
+    """The far edge of an entry ZONE that starts at the current price ('entry zone from the current price to 3083'), else
+    None. The zone contains the post-time price, so it is an immediate entry at that price (register D04); the far edge
+    is kept as the zone's edge, never as a second entry."""
+    found = None
+    for raw in str(text or "").translate(_AR_DIGITS).splitlines():
+        ln = re.sub(r"\s+", " ", raw).strip()
+        if not ln or not _ENTRY_WORD.search(ln) or not _FROM_MARK.search(ln):
+            continue
+        after = _FROM_MARK.split(ln, maxsplit=1)[-1]
+        nums = _NUM.findall(_PCT.sub(" ", _LABEL.sub(" ", after)))
+        if len(nums) == 1 and _ZONE_CONNECT.search(after):
+            if found is not None:
+                return None
+            found = nums[0].replace(",", "")
+    return found
+
+
 def states_market_entry(text: Optional[str]) -> bool:
     """True when the post's entry is the current price with no number written anywhere: one market-marked entry line and
     no priced entry line (a second leg or a priced leg makes it a multi-leg plan, handled elsewhere)."""
+    if zone_from_market(text) is not None:
+        marked, priced = _entry_line_kinds(text or "")
+        return priced <= 1   # the zone line is the only priced entry line
     marked, priced = _entry_line_kinds(text or "")
     return marked == 1 and priced == 0
 
@@ -89,10 +114,13 @@ def resolve_market_entry(candles: Iterable[Any], decision_time: datetime) -> Opt
     return (d, SOURCE_POST_TIME_CANDLE) if d.is_finite() and d > 0 else None
 
 
-def entry_line(price: Any) -> str:
+def entry_line(price: Any, zone_to: Any = None) -> str:
     """The line the system adds for the reader: the entry as the post-time candle price. System-authored, labelled."""
     d = Decimal(str(price))
-    return f"{MARKET_LINE_PREFIX}{format(d.normalize(), 'f')} (market price at post time, added by the system)"
+    base = f"{MARKET_LINE_PREFIX}{format(d.normalize(), 'f')} (market price at post time, added by the system"
+    if zone_to not in (None, ""):
+        return base + f"; the post's zone runs from this price to {zone_to}, which is its far edge)"
+    return base + ")"
 
 
 def augmented_text(text: str, market_entry: Optional[dict]) -> str:
@@ -100,7 +128,7 @@ def augmented_text(text: str, market_entry: Optional[dict]) -> str:
     if not isinstance(market_entry, dict) or market_entry.get("price") in (None, ""):
         return text
     try:
-        return f"{text}\n{entry_line(market_entry['price'])}"
+        return f"{text}\n{entry_line(market_entry['price'], market_entry.get('zone_to'))}"
     except (InvalidOperation, ValueError):
         return text
 
@@ -108,4 +136,5 @@ def augmented_text(text: str, market_entry: Optional[dict]) -> str:
 def card_note(market_entry: Optional[dict]) -> Optional[str]:
     if not isinstance(market_entry, dict) or market_entry.get("price") in (None, ""):
         return None
-    return f"الدخول بالسعر الحالي (CMP): سُجّل عند سعر شمعة وقت النشر {market_entry['price']} (مصدر السعر: شمعة السوق، لا رقم مكتوب في الرسالة)"
+    zone = f"، المنطقة تمتد إلى {market_entry['zone_to']}" if market_entry.get("zone_to") else ""
+    return f"الدخول بالسعر الحالي (CMP{zone}): سُجّل عند سعر شمعة وقت النشر {market_entry['price']} (مصدر السعر: شمعة السوق، لا رقم مكتوب في الرسالة)"

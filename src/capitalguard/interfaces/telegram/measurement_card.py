@@ -116,6 +116,12 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
     if m.get("candles_used"):
         lines += ["", f"أقصى ربح غير محقق MFE (تقريبي، يشمل شمعة الدخول): <code>{_n(m.get('mfe_pct'), '%')}</code> · <code>{_n(m.get('mfe_r'), 'R')}</code> ({_hm(m.get('mfe_time'))})",
                   f"أقصى تراجع MAE: <code>{_n(m.get('mae_pct'), '%')}</code> · <code>{_n(m.get('mae_r'), 'R')}</code> ({_hm(m.get('mae_time'))})"]
+        try:
+            _over = float(m.get("mae_r")) > 1.0001
+        except (TypeError, ValueError):
+            _over = False
+        if _over:
+            lines.append("ℹ️ MAE أكبر من مسافة الوقف (أكثر من 1R): الوقف مشروط بإغلاق شمعة، والسعر تجاوزه بالفتيل قبل الإغلاق، أو أُغلقت الصفقة بسعر الإغلاق لا بسعر الوقف")
     else:
         lines += ["", "MFE/MAE: غير متاحة (لا شموع محفوظة لهذه النافذة)"]
     if m.get("time_to_first_target_min") is not None:

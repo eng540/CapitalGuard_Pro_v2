@@ -1166,6 +1166,9 @@ async def direct_historical_forward_handler(
                     # Register D04: an entry at the current price (no number) is recorded at the post-time candle price.
                     _market_entry = await (market_entry_price_waiting if not (forwarded_input.metadata or {}).get("media") else market_entry_price)(forwarded_input.raw_text, forwarded_input.source_message_timestamp)
                     if _market_entry:
+                        _zone = market_entry_mod.zone_from_market(forwarded_input.raw_text)
+                        if _zone:
+                            _market_entry["zone_to"] = _zone
                         _text_for_ai = market_entry_mod.augmented_text(forwarded_input.raw_text, _market_entry)
                     elif not (forwarded_input.metadata or {}).get("media"):
                         # Never a bare "no analyzable recommendation": say exactly what is missing. Nothing saved or simulated.
@@ -1178,8 +1181,11 @@ async def direct_historical_forward_handler(
                 decision, _contract = gate_ai_decision(decision, _text_for_ai, NO_LOCAL)
                 live_rec = live_record(decision, _text_for_ai, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
                 if _market_entry:
+                    _read_entry = str((decision.data or {}).get("entry") or "").replace(",", "")
                     if str((decision.data or {}).get("asset") or "").upper() == _market_entry["asset"]:
                         live_rec["market_entry"] = _market_entry
+                        if _read_entry and _read_entry != _market_entry["price"]:
+                            live_rec["needs_review"] = True   # the reader did not take the market price as the entry: never simulated silently
                     else:
                         live_rec["needs_review"] = True   # the price came from another symbol than the reading's asset: never used
                 if _unread:

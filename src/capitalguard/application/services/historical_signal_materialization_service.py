@@ -25,12 +25,28 @@ from capitalguard.infrastructure.db.models import (
 _UNSIGNED_PCT = re.compile(r"(?<![\w.+\-])\d+(?:\.\d+)?\s*%")
 
 
+_NON_SHARE_LINE = re.compile(
+    r"stop|\bsl\b|loss|risk|result|net\s|profit|pnl|leverage|وقف|ايقاف|إيقاف|خسار|مخاطر|رافعة|نتيجة|ربح|بنسب[ةه]", re.IGNORECASE)
+_TARGET_WORD = re.compile(r"\btp\s*\d|target|هدف|اهداف|أهداف|🎯", re.IGNORECASE)
+
+
+def _shares_may_be_stated(raw_text: Any) -> bool:
+    """A printed percent may be a closing share, except on a line that is about the stop / risk / result and names no
+    target (e.g. 'stop loss 4.165 (3.03%)'): that percent is the stop distance, not a share (register D01)."""
+    for line in str(raw_text or "").splitlines():
+        if _UNSIGNED_PCT.search(line):
+            if _NON_SHARE_LINE.search(line) and not _TARGET_WORD.search(line):
+                continue
+            return True
+    return False
+
+
 def assume_equal_split(target_values: list, raw_text: Any) -> bool:
     """The post states no closing shares at all: equal split by the number of targets, marked pct_assumed (owner
     59212842). Any percent printed in the post means shares may be stated (even unusable ones): nothing is assumed
     then and the card keeps saying the split is unconfirmed. One target is already 100% elsewhere."""
     n = len(target_values)
-    if n < 2 or _UNSIGNED_PCT.search(str(raw_text or "")):
+    if n < 2 or _shares_may_be_stated(raw_text):
         return False
     base = (Decimal(100) / n).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
     for tv in target_values[:-1]:
