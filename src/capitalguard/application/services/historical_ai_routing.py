@@ -493,6 +493,11 @@ async def route_text_ai_first(
     report = _consistency_report(consistency, hydrated)
     if report is None or not report.is_consistent:
         return failed("AI_INCONSISTENT_DATA")
+    _kind = str(hydrated.get("message_kind") or "").strip().upper()
+    if _kind in {"ANALYSIS", "TEST", "SHOWCASE"}:
+        # The model read the whole post as commentary / a test / a showcase, not a trade plan (owner 59996907 plan,
+        # step c): never staged, never simulated, whatever numbers the post contains.
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_" + _kind)
     if not authority_local:
         # Single record: the model's reading, as is. Nothing from the local reading is merged, compared or flagged;
         # only the facts of a closing post (exit price, reported result) are carried over.
