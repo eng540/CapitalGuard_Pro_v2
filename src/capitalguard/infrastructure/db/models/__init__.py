@@ -25,6 +25,7 @@ from .parsing import ParsingTemplate, ParsingAttempt
 from .watched_channel import WatchedChannel
 # ✅ R1-S1 HOTFIX 10: Import the new event model
 from .user_trade_event import UserTradeEvent
+from .source_declared_result import SourceDeclaredResult
 from .dedup import DedupLedger
 from .ai_retry_job import AiRetryJob
 from .chart_levels_record import ChartLevelsRecord
@@ -77,6 +78,7 @@ __all__ = [
     "WatchedChannel",
     # ✅ R1-S1 HOTFIX 10: Export the new event model
     "UserTradeEvent",
+    "SourceDeclaredResult",
     "DedupLedger",
     "AiRetryJob",
     "ChartLevelsRecord",
