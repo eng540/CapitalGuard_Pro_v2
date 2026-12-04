@@ -145,5 +145,5 @@ def test_text_route_gets_gemini_body_and_timeout(monkeypatch):
 
 
 def test_redactor_masks_google_api_keys():
-    out = parsing_utils.redact_sensitive_text("GET https://x/?key=AIzaSyFAKEFAKEFAKEFAKEFAKEFAKE123456 failed")
+    out = parsing_utils.redact_sensitive_text("GET https://x/?key=AIzaFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE failed")
     assert "AIza" not in out and "<redacted>" in out

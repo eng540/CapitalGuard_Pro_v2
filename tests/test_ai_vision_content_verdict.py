@@ -181,7 +181,7 @@ def test_content_answer_resets_earlier_transient_failure_count(monkeypatch):
     assert router._circuits == {}
 
 
-TOKEN = "123456789:AAFAKETOKENFAKETOKENFAKETOKEN12345"
+TOKEN = "123456789:AAFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE"
 DSN = "postgresql://user:pw-SECRETPW@db.internal:5432/app"
 
 
