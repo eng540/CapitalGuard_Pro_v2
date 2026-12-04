@@ -578,7 +578,11 @@ def build_single_result_card(
         lines.append("تم حفظ الاستخراج، وتحتاج النتيجة إلى بيانات السوق وReplay قبل اعتبارها محققة.")
     if replay_status in {"FAILED", "REPLAY_FAILED"} and replay.get("error_type"):
         # A code error inside the replay is not a data problem and must not be reported as one.
-        lines.append(f"⚠️ تعذر تشغيل المحاكاة (خطأ داخلي: <code>{_text(replay.get('error_type'))}</code>)")
+        _et = str(replay.get("error_type") or "")
+        if _et == "HistoricalMarketProviderError":
+            lines.append("⚠️ تعذر جلب بيانات الشموع التاريخية من المصدر لهذا الرمز أو هذه الفترة (غير متاح أو حُجب مؤقتًا). الرسالة محفوظة؛ أعد إرسالها لاحقًا ولا تُحسب نتيجة بلا بيانات.")
+        else:
+            lines.append(f"⚠️ تعذر تشغيل المحاكاة (خطأ داخلي: <code>{_text(_et)}</code>)")
     elif _value(candidate, "market_source") == "INFERRED_LEVERAGE" and (
         replay_status == "PROVIDER_UNAVAILABLE" or replay.get("failure_code") == "PROVIDER_UNAVAILABLE"
     ):

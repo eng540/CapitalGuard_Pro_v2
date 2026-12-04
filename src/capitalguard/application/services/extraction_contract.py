@@ -53,7 +53,7 @@ def _dec(value: Any) -> Optional[Decimal]:
 _ROLE_PATTERNS = {
     "entry": r"entry|enter|buy|sell|at|@|دخول|الدخول|شراء|بيع",
     "stop_loss": r"sl|stop\s*loss|stoploss|stop|invalidation|invalidated|close\s+(?:below|above)|وقف|ستوب|إيقاف|ايقاف",
-    "target": r"tp\s*\d*|targets?|tgt|take\s*profit|هدف|اهداف|أهداف|الهدف",
+    "target": r"🎯|tp\s*\d*|targets?|tgt|take\s*profit|هدف|اهداف|أهداف|الهدف",
 }
 _ROLE_RE = re.compile(
     "|".join(f"(?P<{k}>(?<![A-Za-z]){v}(?![A-Za-z]))" for k, v in _ROLE_PATTERNS.items()), re.IGNORECASE

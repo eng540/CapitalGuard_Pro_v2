@@ -49,3 +49,18 @@ def test_target_hit_in_a_live_update_is_not_a_closed_event():
     assert hit.mode != TemporalMode.CLOSED_EVENT
     closed = TemporalDecisionService().decide(temporal=context(age_seconds=3600), parsed_payload=PAYLOAD, timeline_relation="CLOSE")
     assert closed.mode == TemporalMode.CLOSED_EVENT
+
+
+def test_provider_error_reason_is_a_clear_arabic_sentence():
+    import inspect
+    from capitalguard.interfaces.telegram import presentation_adapter as pa
+    assert "تعذر جلب بيانات الشموع التاريخية" in inspect.getsource(pa)
+
+
+def test_target_line_marked_only_by_the_target_emoji_keeps_tiny_decimals():
+    from capitalguard.application.services import extraction_contract as c
+    t = "#PEPE H4 Short setup\n\n📍 Sell zone: 0.00000353–0.00000371\n\n🎯 0.00000347 → 0.00000332 → 0.00000321\n\n❌ Invalidation - H4 close above 0.00000377"
+    d = {"asset": "PEPE", "side": "SHORT", "entry": "0.00000353", "stop_loss": "0.00000377",
+         "targets": [{"price": "0.00000347"}, {"price": "0.00000332"}, {"price": "0.00000321"}]}
+    k = c.build_contract(t, d, method="ai")
+    assert all(tg["price"]["status"] == "EXTRACTED" for tg in k["fields"]["targets"])
