@@ -22,7 +22,7 @@ def start_loop_freeze_watchdog(loop: asyncio.AbstractEventLoop) -> threading.Thr
         state["beat"] = time.monotonic()
 
     def _run():
-        last_dump = 0.0
+        last_dump = -REPEAT_SECONDS  # monotonic() can be < REPEAT_SECONDS on a fresh host
         while True:
             time.sleep(CHECK_SECONDS)
             try:
