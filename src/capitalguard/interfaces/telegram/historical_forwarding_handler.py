@@ -1038,6 +1038,35 @@ def unverified_reading_text(data) -> str:
     )
 
 
+_CURRENT_PRICE_ENTRY = re.compile(
+    r"\bcmp\b|current\s+price|market\s+price|at\s+market|(?:entry|enter)\s+now|بالسعر\s+الحالي|السعر\s+الحالي|بسعر\s+السوق|سعر\s+السوق",
+    re.IGNORECASE,
+)
+
+
+def caption_states_current_price_entry(caption) -> bool:
+    """The caption of a chart photo says the entry is the current price (no number written)."""
+    return bool(caption) and bool(_CURRENT_PRICE_ENTRY.search(str(caption)))
+
+
+def current_price_entry_review_text(data) -> str:
+    """One precise review notice for a chart photo whose caption says 'enter at the current price': the entry number in
+    the reading was estimated from the picture, not written by the analyst, so no simulation is run on it (owner
+    59212842: an entry without a stated price is never simulated or guessed)."""
+    d = checked_reading(data) or {}
+    targets = d.get("targets") or []
+    t_txt = "  ".join(f"{i}) {_price_text(t)}" for i, t in enumerate(targets, 1)) or "-"
+    side = {"LONG": "شراء (LONG)", "SHORT": "بيع (SHORT)"}.get(str(d.get("side") or "").upper(), "-")
+    return (
+        "⚠️ تحتاج الرسالة مراجعة: الدخول «بالسعر الحالي» بلا سعر مكتوب.\n"
+        "الأرقام التالية قُرئت من الشارت (غير مؤكدة):\n"
+        f"الأصل: {d.get('asset') or '-'} | الاتجاه: {side}\n"
+        f"وقف الخسارة: {_price_text(d.get('stop_loss')) if d.get('stop_loss') is not None else '-'}\n"
+        f"الأهداف: {t_txt}\n"
+        "لم تُنشأ توصية ولم تُشغّل محاكاة. أعد إرسال الرسالة مع سعر الدخول مكتوباً."
+    )
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -1173,6 +1202,16 @@ async def direct_historical_forward_handler(
             )
             return
         image_result = image_decision.image_result
+        if decision is not None and not decision.stage:
+            # The caption alone was not a signal: its (empty) reading must not stay as the record of this receipt, or the
+            # card shows "reader did not complete" beside the values the image gave.
+            live_rec = None
+            if caption_states_current_price_entry(forwarded_input.raw_text) and isinstance(image_result, dict):
+                if verdict_already_sent(db_session):
+                    return
+                mark_retry_done(db_session)
+                await message.reply_text(current_price_entry_review_text(image_result.get("data")), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                return
     if details.get("source_chat_id") is None:
         # No verifiable channel origin: never stage (staging rejects it and the card came out empty). Show the reading.
         reading = None
