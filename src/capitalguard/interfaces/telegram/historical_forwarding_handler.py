@@ -20,6 +20,7 @@ from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS,
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
 from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
 from capitalguard.application.services import market_entry as market_entry_mod
+from capitalguard.application.services.stop_close_evidence import stop_frame_timeframe
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -503,7 +504,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     "targets": projection_canonical.get("targets") or [],
                     "market": projection_canonical.get("market"),
                     "entry_high": projection_canonical.get("entry_high"),
-                    "stop_close": projection_canonical.get("stop_close"),
+                    "stop_close": projection_canonical.get("stop_close") or (
+                        stop_frame_timeframe(record.get("raw_text") or "") if st_rec is None else None),   # image receipt: D16 from the caption
                 }
                 if st_rec is not None:
                     parsed_status = "PARSED" if semantic_status == "SUCCESS" else "PARTIAL"

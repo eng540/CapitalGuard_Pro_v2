@@ -77,3 +77,10 @@ def test_waiting_helper_retries_only_for_a_recent_post(monkeypatch):
     calls.clear()
     old = recent - timedelta(days=2)
     assert asyncio.run(h.market_entry_price_waiting(TEXT, old, attempts=4, pause=0)) is None and len(calls) == 1
+
+
+def test_image_caption_stop_on_a_frame_is_stored_as_a_close_stop(db_session, monkeypatch):
+    from capitalguard.application.services.stop_close_evidence import stop_frame_timeframe
+    assert stop_frame_timeframe("SOLUSDT\nالدخول بالسعر الحالي\nالوقف فريم يوم") == "1d"
+    assert stop_frame_timeframe("SOL\nStop on daily timeframe 97.5") == "1d"
+    assert stop_frame_timeframe("SOL\nStop 97.5") is None

@@ -177,6 +177,7 @@ class HistoricalSignalMaterializationService:
             canonical_market = (projection.get("canonical") or {}).get("market")
             if canonical_market and str(resolution.get("source") or "").upper() in {"EXPLICIT", "INFERRED_FROM_LEVERAGE"}:
                 stated_market = str(canonical_market).strip().upper()
+        stop_close = None
         if st_projection is not None:
             # The stored AI reading is the only value source. Regex candidates remain provenance, never inputs to G5.
             r = st_record["reading"]
@@ -190,6 +191,11 @@ class HistoricalSignalMaterializationService:
                 assume_equal_split(target_values, revision.raw_text)
             stated_market = r.get("market")
             stop_close = r.get("stop_close")
+        if stop_close is None and st_projection is None:
+            # Image receipt (the chart is read by the vision reader; its caption is the post's text): register D16, a stop
+            # stated "on a frame" in the caption is a close on that frame. Same helper as the text path's evidence check.
+            from capitalguard.application.services.stop_close_evidence import stop_frame_timeframe
+            stop_close = stop_frame_timeframe(revision.raw_text or "")
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",
             evidence_id=revision.evidence_id,
@@ -226,7 +232,7 @@ class HistoricalSignalMaterializationService:
                     "source_timestamp": source_timestamp.isoformat() if source_timestamp is not None else None,
                     "decision_time_source": decision_time_source,
                     "decision_timestamp": decision_time.isoformat(),
-                    **({"stop_close": stop_close} if st_projection is not None and stop_close else {}),
+                    **({"stop_close": stop_close} if stop_close else {}),
                 },
             )
             session.add(materialization)
