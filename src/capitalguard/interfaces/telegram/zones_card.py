@@ -68,14 +68,14 @@ def _edge_lines(z: dict) -> list:
         out.append(f"✅ نُفّذ الأمر عند <code>{_t(row.get('fill_price'))}</code>" + (f" ({t} UTC)" if t else ""))
         out.append(f"الحالة: {_STATE_AR.get(z.get('state'), _t(z.get('state')))}")
         if z.get("r_multiple") is not None:
-            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز من سعر الحافة)")
+            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز من سعر الحافة)" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
         else:
             try:
                 open_pct = float(z.get("open_fraction") or 0) * 100
             except (TypeError, ValueError):
                 open_pct = 0.0
-            if z.get("realized_r") is not None and open_pct > 0 and z.get("split_stated") is not False and not z.get("approximate"):
-                out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي)")
+            if z.get("realized_r") is not None and open_pct > 0 and not z.get("approximate"):
+                out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي)" + (" · تقسيم متساوٍ (غير منصوص)" if z.get("split_stated") is False else ""))
             elif z.get("split_stated") is False:
                 out.append("النتيجة بوحدة R غير متاحة: نسب الإغلاق على الأهداف غير منصوصة في الرسالة")
             elif z.get("approximate"):
@@ -147,9 +147,9 @@ def zones_lines(z: Any) -> list:
         except (TypeError, ValueError):
             open_pct = 0.0
         if z.get("r_multiple") is not None:
-            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز كاملاً عند المنتصف)")
-        elif z.get("realized_r") is not None and open_pct > 0 and z.get("split_stated") is not False and not z.get("approximate"):
-            out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي)")
+            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز كاملاً عند المنتصف)" + (" · تقسيم متساوٍ (غير منصوص في الرسالة)" if z.get("split_stated") is False else ""))
+        elif z.get("realized_r") is not None and open_pct > 0 and not z.get("approximate"):
+            out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي)" + (" · تقسيم متساوٍ (غير منصوص)" if z.get("split_stated") is False else ""))
         elif z.get("split_stated") is False:
             out.append("النتيجة بوحدة R غير متاحة: نسب الإغلاق على الأهداف غير منصوصة في الرسالة")
         elif z.get("approximate"):

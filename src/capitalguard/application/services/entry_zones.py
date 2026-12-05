@@ -83,8 +83,8 @@ def _shares(targets: Sequence[dict]) -> list:
         raw.append(v if v is not None and v > 0 else Decimal(0))
     total = sum(raw)
     if total <= 0:
-        # no stated split: the last target closes the rest (used for the state only; R is withheld in that case)
-        return [Decimal(0)] * (len(raw) - 1) + [Decimal(1)] if raw else []
+        # no stated split (owner 63130801 D28c): an equal split by target count; the card labels it "equal split"
+        return [Decimal(1) / Decimal(len(raw))] * len(raw) if raw else []
     return [v / total for v in raw]
 
 
@@ -277,8 +277,8 @@ def simulate_zones(
         state = "CLOSED_TARGETS"
     else:
         state = "ACTIVE"
-    show_r = bool(n) and stated and fully_closed       # a market-marked R only when nothing is left open
-    show_realized = bool(n) and stated
+    show_r = bool(n) and fully_closed       # a market-marked R only when nothing is left open
+    show_realized = bool(n)
     q = Decimal("0.0001")
     return {
         "status": "OK",
