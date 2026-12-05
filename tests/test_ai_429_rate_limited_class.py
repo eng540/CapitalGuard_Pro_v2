@@ -144,3 +144,56 @@ def test_mark_last_class_stores_pause_and_clears_it_on_other_class(rr_db):
     rr._mark_last_class(rec.id, "AI_PROVIDER_UNAVAILABLE", None)
     rr_db.expire_all()
     assert "rate_limited_until" not in rr_db.get(HistoricalForwardReceipt, rec.id).metadata_json["ai_retry"]
+
+
+# ---- acceptance condition 1: the 429 warning carries route, quota id and hint, never the body or user text ----
+
+def test_429_warning_logs_route_quota_and_hint_never_body_or_user_text(monkeypatch, caplog):
+    import logging
+
+    from services import llm_parser as L
+    from services.provider_router import ProviderRoute
+
+    secret_body = "fake-provider-secret-9f8e7d"
+    user_text = "fake user text SECRET-USER-7734"
+    route = ProviderRoute("gemini", "gemini-2.5-flash-lite", "https://invalid.test/chat", "fake", "openai",
+                          frozenset({"text"}), 1)
+    monkeypatch.setattr(L, "get_provider_router", lambda: ProviderRouter([route]))
+    body = {"error": {"message": f"quota exceeded {secret_body}",
+                      "details": [{"@type": "x.RetryInfo", "retryDelay": "321s"},
+                                  {"violations": [{"quotaId": "PerDayQuota-7"}]}]}}
+
+    async def post(url, headers, payload):
+        return False, body, 429, {}, 321.0
+
+    monkeypatch.setattr(L, "_post_with_retries", post)
+    with caplog.at_level(logging.DEBUG):
+        out = asyncio.run(L._parse_with_configured_routes(user_text))
+    assert out == {"__error_code__": "provider_rate_limited", "retry_after_seconds": 321.0}
+    warn = [r for r in caplog.records if r.name == L.log.name and r.levelno >= logging.WARNING]
+    assert len(warn) == 1, [r.getMessage() for r in caplog.records]
+    msg = warn[0].getMessage()
+    assert route.route_name in msg and "PerDayQuota-7" in msg and "321" in msg
+    for r in caplog.records:
+        assert secret_body not in r.getMessage()
+        assert user_text not in r.getMessage()
+        assert r.exc_info is None
+
+
+# ---- a 429 without a hint keeps the normal spacing; no quota window is guessed ----
+
+def test_rate_limited_without_hint_keeps_normal_spacing_and_guesses_no_window(rr_db):
+    now = datetime.now(timezone.utc)
+    created = now - timedelta(hours=1)
+    base = {"n": 1, "last_class": "AI_PROVIDER_RATE_LIMITED"}
+    early = dict(base, last_at=(now - timedelta(seconds=rr.DELAYS_SECONDS[1] - 1)).isoformat())
+    late = dict(base, last_at=(now - timedelta(seconds=rr.DELAYS_SECONDS[1] + 1)).isoformat())
+    assert not rr.is_due_awaiting({"ai_retry": early}, created, now)   # normal spacing still applies
+    assert rr.is_due_awaiting({"ai_retry": late}, created, now)        # no guessed window beyond it
+    batch = _batch(rr_db)
+    rec = _receipt(rr_db, batch, sid=24)
+    rr_db.commit()
+    rr._mark_last_class(rec.id, "AI_PROVIDER_RATE_LIMITED", None)
+    rr_db.expire_all()
+    st = rr_db.get(HistoricalForwardReceipt, rec.id).metadata_json["ai_retry"]
+    assert st["last_class"] == "AI_PROVIDER_RATE_LIMITED" and "rate_limited_until" not in st
