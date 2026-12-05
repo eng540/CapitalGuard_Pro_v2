@@ -133,6 +133,56 @@ _GAP_CHECKS = (
 )
 
 
+def _receipt_flags(raw_text, md, *, _dec, re, ste, RECORD_KEY, NON_SIGNAL, EXTRACTED):
+    """verify-gap flags for one receipt row from its stored record + raw text. None when no ai_routing record."""
+    rec = (md or {}).get(RECORD_KEY) or {}
+    if not rec:
+        return None
+    from decimal import Decimal
+    text = raw_text or ""
+    t = ste._norm(text)
+    final = rec.get("final_reading") or {}
+    fields = ((rec.get("contract") or {}).get("fields") or {})
+    dr = (md or {}).get("decision_reading") or {}
+    is_plan = final.get("entry") is not None or final.get("stop_loss") is not None or bool(final.get("targets"))
+    out = set()
+    if rec.get("outcome") == NON_SIGNAL and ste._PLAN_WORDS.search(t) and ste._numbers_present(t):
+        out.add("2")
+    asset = str(final.get("asset") or "")
+    if asset and is_plan:
+        base = re.sub(r"(usdt|usdc|busd|usd|perp)$", "", asset.lower()) or asset.lower()
+        if base not in t:
+            out.add("4")
+    if is_plan and ste._unpriced_entry_in_text(text):
+        out.add("5")
+    lev = dr.get("leverage")
+    lev_field = fields.get("leverage") or {}
+    if lev in (None, ""):
+        lev = lev_field.get("value")
+    if lev not in (None, ""):
+        m = re.search(r"\d+", str(lev))
+        if m and int(m.group(0)) > ste.MAX_STATED_LEVERAGE:
+            out.add("8a")
+        if lev_field and lev_field.get("status") not in (None, EXTRACTED):
+            out.add("8b")
+    e1, e2 = _dec(final.get("entry")), _dec(final.get("entry_high"))
+    if e1 is not None and e2 is not None and e1 == e2:
+        out.add("10")
+    for tf in fields.get("targets") or []:
+        cp = (tf or {}).get("close_percent") or {}
+        if cp.get("value") not in (None, "") and cp.get("status") != EXTRACTED:
+            out.add("11")
+            break
+    tvals = [tg.get("close_percent") for tg in (final.get("targets") or []) if isinstance(tg, dict)]
+    pcts = [p for p in (_dec(v) for v in tvals) if p is not None]
+    if tvals:
+        if len(pcts) == len(tvals) and pcts and sum(pcts) != Decimal(100):
+            out.add("12a")
+        elif 0 < len(pcts) < len(tvals):
+            out.add("12b")
+    return out
+
+
 def verify_gap(session, days: int = 7, limit: int = 200) -> str:
     """Read-only gap measure for the owner admin chat: over the receipts of the last `days` days (newest first,
     capped at `limit`), count how many receipts each uncovered or partial verify check would have flagged, from the
@@ -168,57 +218,12 @@ def verify_gap(session, days: int = 7, limit: int = 200) -> str:
     hits: dict[str, list[int]] = {code: [] for code, _, _ in _GAP_CHECKS}
     no_record = 0
     for rid, raw_text, md in rows:
-        rec = (md or {}).get(RECORD_KEY) or {}
-        if not rec:
+        flags = _receipt_flags(raw_text, md, _dec=_dec, re=re, ste=ste, RECORD_KEY=RECORD_KEY, NON_SIGNAL=NON_SIGNAL, EXTRACTED=EXTRACTED)
+        if flags is None:
             no_record += 1
             continue
-        text = raw_text or ""
-        t = ste._norm(text)
-        final = rec.get("final_reading") or {}
-        fields = ((rec.get("contract") or {}).get("fields") or {})
-        dr = (md or {}).get("decision_reading") or {}
-        is_plan = final.get("entry") is not None or final.get("stop_loss") is not None or bool(final.get("targets"))
-        # 2: NOT_SIGNAL_SUSPECT
-        if rec.get("outcome") == NON_SIGNAL and ste._PLAN_WORDS.search(t) and ste._numbers_present(t):
-            hits["2"].append(rid)
-        # 4: asset quoted in text (lower bound: asset base absent from the text at all)
-        asset = str(final.get("asset") or "")
-        if asset and is_plan:
-            base = re.sub(r"(usdt|usdc|busd|usd|perp)$", "", asset.lower()) or asset.lower()
-            if base not in t:
-                hits["4"].append(rid)
-        # 5: UNPRICED_ENTRY (same text predicate verify uses)
-        if is_plan and ste._unpriced_entry_in_text(text):
-            hits["5"].append(rid)
-        # 8: leverage unusual / dropped
-        lev = dr.get("leverage")
-        lev_field = fields.get("leverage") or {}
-        if lev in (None, ""):
-            lev = lev_field.get("value")
-        if lev not in (None, ""):
-            m = re.search(r"\d+", str(lev))
-            if m and int(m.group(0)) > ste.MAX_STATED_LEVERAGE:
-                hits["8a"].append(rid)
-            if lev_field and lev_field.get("status") not in (None, EXTRACTED):
-                hits["8b"].append(rid)
-        # 10: DUPLICATE_ENTRY (two legs, same price)
-        e1, e2 = _dec(final.get("entry")), _dec(final.get("entry_high"))
-        if e1 is not None and e2 is not None and e1 == e2:
-            hits["10"].append(rid)
-        # 11: target pct not observed in the text (lower bound; the ambiguous case keeps no evidence to re-check)
-        for tf in fields.get("targets") or []:
-            cp = (tf or {}).get("close_percent") or {}
-            if cp.get("value") not in (None, "") and cp.get("status") != EXTRACTED:
-                hits["11"].append(rid)
-                break
-        # 12: PCT_SUM / PARTIAL_TARGET_PCTS on the stored final targets
-        tvals = [tg.get("close_percent") for tg in (final.get("targets") or []) if isinstance(tg, dict)]
-        pcts = [p for p in (_dec(v) for v in tvals) if p is not None]
-        if tvals:
-            if len(pcts) == len(tvals) and pcts and sum(pcts) != Decimal(100):
-                hits["12a"].append(rid)
-            elif 0 < len(pcts) < len(tvals):
-                hits["12b"].append(rid)
+        for code in flags:
+            hits[code].append(rid)
 
     def _ids(code: str) -> str:
         ids = hits[code]
@@ -229,4 +234,92 @@ def verify_gap(session, days: int = 7, limit: int = 200) -> str:
     for code, name, label in _GAP_CHECKS:
         out.append(f"{code} {name} ({label}): {len(hits[code])} | إيصالات: {_ids(code)}")
     out.append("«كم منها خطأ فعلًا» يحتاج مراجعة بشرية لعينة ولا يُحسب آليًا. الفحصان 4 و11 حدان أدنى (لا تُحفظ عبارات الدليل).")
+    return "\n".join(out)
+
+
+def verify_sample(session, check: str, n: int = 10, days: int = 7, scan_limit: int = 500) -> str:
+    """Read-only receipt sampling for the owner admin chat. Numbers only: id, stored values, the numbers found in
+    the original text (no words, no quotes), and the alarm reason. No logging, no storage, no user text. `norecord`
+    lists receipts without an ai_routing record (id, status, reject reason, created date only)."""
+    import re
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
+    from capitalguard.application.services import single_truth_extraction as ste
+    from capitalguard.application.services.historical_ai_shadow import RECORD_KEY
+    from capitalguard.application.services.historical_ai_routing import NON_SIGNAL
+    from capitalguard.application.services.extraction_contract import EXTRACTED
+
+    codes = [c for c, _, _ in _GAP_CHECKS] + ["norecord"]
+    if check not in codes:
+        return "فحص غير معروف. المتاح: " + ", ".join(codes)
+    n = max(1, min(int(n), 20))
+    days = max(1, min(int(days), 30))
+    scan_limit = max(1, min(int(scan_limit), 500))
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    rows = (
+        session.query(
+            HistoricalForwardReceipt.id, HistoricalForwardReceipt.raw_text, HistoricalForwardReceipt.metadata_json,
+            HistoricalForwardReceipt.created_at, HistoricalForwardReceipt.validation_status, HistoricalForwardReceipt.rejection_reason,
+        )
+        .filter(HistoricalForwardReceipt.created_at >= since)
+        .order_by(HistoricalForwardReceipt.id.asc())
+        .limit(scan_limit)
+        .all()
+    )
+
+    def _dec(v):
+        try:
+            return Decimal(str(v))
+        except Exception:
+            return None
+
+    def _spread(ids, k):
+        if len(ids) <= k:
+            return ids
+        if k == 1:
+            return [ids[0]]
+        return sorted({ids[round(i * (len(ids) - 1) / (k - 1))] for i in range(k)})
+
+    if check == "norecord":
+        misses = [(r[0], r[3], r[4], r[5]) for r in rows if not ((r[2] or {}).get(RECORD_KEY))]
+        picked = _spread([m[0] for m in misses], n)
+        by_id = {m[0]: m for m in misses}
+        out = [f"إيصالات بلا سجل ai_routing: {len(misses)} في آخر {days} يومًا (فحص {len(rows)}). عينة {len(picked)} موزعة على المعرّفات:"]
+        for rid in picked:
+            _, created, status, reason = by_id[rid]
+            out.append(f"إيصال {rid} | حالة {status or '-'} | سبب {reason or '-'} | أُنشئ {created}")
+        return "\n".join(out)
+
+    flagged = []
+    for rid, raw_text, md, created, status, reason in rows:
+        flags = _receipt_flags(raw_text, md, _dec=_dec, re=re, ste=ste, RECORD_KEY=RECORD_KEY, NON_SIGNAL=NON_SIGNAL, EXTRACTED=EXTRACTED)
+        if flags and check in flags:
+            flagged.append((rid, raw_text, md, created))
+    picked = _spread([f[0] for f in flagged], n)
+    by_id = {f[0]: f for f in flagged}
+    label = next(lbl for c, _, lbl in _GAP_CHECKS if c == check)
+    out = [f"عينة فحص {check} ({label}): {len(flagged)} مصابًا في آخر {days} يومًا (فحص {len(rows)}). عينة {len(picked)} موزعة على المعرّفات، أرقام فقط:"]
+    for rid in picked:
+        _, raw_text, md, created = by_id[rid]
+        rec = (md or {}).get(RECORD_KEY) or {}
+        final = rec.get("final_reading") or {}
+        stored: list[str] = []
+        for k in ("entry", "entry_high", "stop_loss"):
+            v = _dec(final.get(k))
+            if v is not None:
+                stored.append(f"{k}={v}")
+        for i, tg in enumerate(final.get("targets") or [], 1):
+            if isinstance(tg, dict):
+                p, pc = _dec(tg.get("price")), _dec(tg.get("close_percent"))
+                stored.append(f"tp{i}={p}{('/' + str(pc) + '%') if pc is not None else ''}")
+        nums = []
+        seen = set()
+        for m in ste._NUM.finditer(raw_text or ""):
+            d = ste._to_decimal(m.group(1))
+            if d is not None and d not in seen:
+                seen.add(d)
+                nums.append(d)
+        nums_txt = ", ".join(str(x) for x in nums[:40])
+        out.append(f"إيصال {rid} | {created} | مخزن: {'; '.join(stored) or '-'} | أرقام النص: {nums_txt or '-'} | السبب: {check} {label}")
     return "\n".join(out)
