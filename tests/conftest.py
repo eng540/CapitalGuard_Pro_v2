@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, AsyncMock
 os.environ["DATABASE_URL"] = "sqlite:///./test.db"
 os.environ["TELEGRAM_BOT_TOKEN"] = "123:fake_token"
 os.environ["ENV"] = "test"
+# Legacy candidate-row fixtures predate the one-reading rule; tests of the rule itself set this to "1" (owner 59622091).
+os.environ.setdefault("HISTORICAL_REQUIRE_AI_READING", "0")
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker

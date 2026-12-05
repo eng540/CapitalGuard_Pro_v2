@@ -270,6 +270,11 @@ async def on_startup():
     app.state.ready = False
     app.state.degraded_tasks.clear()
     log.info("🚀 Application startup sequence initiated...")
+    try:
+        from capitalguard.application.services.loop_freeze_watchdog import start_loop_freeze_watchdog
+        start_loop_freeze_watchdog(asyncio.get_running_loop())
+    except Exception as _exc:
+        log.warning("LoopFreezeWatchdog not started (%s)", type(_exc).__name__)
 
     validate_security_settings()
     r5_controls = validate_r5_noncommercial_controls()
@@ -414,8 +419,9 @@ _STUCK_CACHE: dict = {"value": None, "left": None, "at": None, "running": False}
 def _count_stuck_receipts(session, now=None) -> int:
     """Auto-intake (DIRECT_AUTO) receipts from the last STUCK_RECEIPT_MAX_AGE_SECONDS that are still STAGED after
     STUCK_RECEIPT_AFTER_SECONDS with no AI routing record at all: the reading never arrived and no verdict was
-    stored (like receipt 98). A receipt that has a record (even LOCAL_KEPT or REVIEW_REQUIRED) got its verdict and
-    waits for the user by design, so it is not counted. Manual batches are not counted. Counts only, no content."""
+    stored (like receipt 98). A receipt that has a record (even REVIEW_REQUIRED) got its verdict and
+    waits for the user by design, so it is not counted. Manual batches are not counted. A receipt stays counted (marked or not) until the deferred re-read resolves it
+    or gives up with its one final note (ai_retry.notified); then it leaves this count and, if it gave up, shows in left. Counts only, no content."""
     from datetime import datetime, timedelta, timezone
     from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
     from sqlalchemy import select
@@ -425,18 +431,32 @@ def _count_stuck_receipts(session, now=None) -> int:
     rows = session.execute(
         select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at < cutoff, R.created_at > oldest).limit(500)
     ).all()
-    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and "ai_routing" not in meta)
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and "ai_routing" not in meta and not (meta.get("ai_retry") or {}).get("notified"))
 
 
 def _count_left_receipts(session, now=None) -> int:
-    """Auto-intake receipts the deferred AI re-read gave up on (marked LEFT after 24h) in the last 7 days. Counts only."""
+    """Auto-intake receipts the deferred AI re-read gave up on (marked LEFT after 24h, or FAIL after the last try, each with its one final note) in the last 7 days. Counts only."""
     from datetime import datetime, timedelta, timezone
     from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
     from sqlalchemy import select
 
     since = (now or datetime.now(timezone.utc)) - timedelta(days=7)
     rows = session.execute(select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at > since).limit(1000)).all()
-    return sum(1 for (meta,) in rows if isinstance(meta, dict) and (meta.get("ai_retry") or {}).get("notified") == "LEFT")
+    return sum(1 for (meta,) in rows if isinstance(meta, dict) and (meta.get("ai_retry") or {}).get("notified") in ("LEFT", "FAIL"))
+
+
+def _count_duplicate_events(session, now=None) -> int:
+    """Single-fire user-trade events (ACTIVATED, SL_HIT, TPn_HIT, FINAL_CLOSE, MANUAL_CLOSE) recorded more than once for the same trade in the last 7 days.
+    Counts only; 0 is the healthy value. A lost event cannot be counted from the log itself, only a repeated one."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models.user_trade_event import UserTradeEvent as E
+    from sqlalchemy import func, select
+
+    since = (now or datetime.now(timezone.utc)) - timedelta(days=7)
+    single = (E.event_type.in_(("ACTIVATED", "SL_HIT", "FINAL_CLOSE", "MANUAL_CLOSE")) | E.event_type.like("TP%\\_HIT", escape="\\"))
+    grouped = (select(E.user_trade_id, E.event_type).where(E.event_timestamp > since, single)
+               .group_by(E.user_trade_id, E.event_type).having(func.count(E.id) > 1).limit(1000).subquery())
+    return int(session.execute(select(func.count()).select_from(grouped)).scalar() or 0)
 
 
 def _refresh_stuck_receipts() -> None:
@@ -452,9 +472,11 @@ def _refresh_stuck_receipts() -> None:
                 session.execute(text("SET LOCAL statement_timeout = 1000"))
             cache["value"] = _count_stuck_receipts(session)
             cache["left"] = _count_left_receipts(session)
+            cache["dup_events"] = _count_duplicate_events(session)
     except Exception:
         cache["value"] = None
         cache["left"] = None
+        cache["dup_events"] = None
     finally:
         cache["at"] = time.monotonic()
         cache["running"] = False
@@ -580,6 +602,8 @@ def readiness_check():
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
         "historical_stuck_receipts": _stuck_receipt_count(),
         "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
+        # Informational: single-fire trade events recorded twice for one trade in 7 days (0 = healthy). Counts only.
+        "duplicate_trade_events_7d": _STUCK_CACHE.get("dup_events"),
     }
     if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind or spot_red:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})

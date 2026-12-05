@@ -107,11 +107,14 @@ def _simulation_start_line(replay: dict) -> str:
 def _partial_reason_line(replay: dict) -> str:
     """One specific Arabic reason for a replay that has no final result. Never the generic 'not finished' line."""
     if str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or str(replay.get("materialization_status") or "").upper() == "BLOCKED":
-        return "لا محاكاة بعد: القراءة تحتاج مراجعة قبل المحاكاة (الأسباب أعلاه)."
+        _why = str(replay.get("reason") or "").split()[0][:80] if str(replay.get("reason") or "").strip() else ""
+        return ("لا محاكاة بعد: القراءة تحتاج مراجعة قبل المحاكاة." + (f" سبب الحجب المسجَّل: {_why}" if _why else " سبب الحجب غير مسجَّل في هذه البطاقة."))
     reason = str(replay.get("failure_reason") or "")
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:
         return "لا محاكاة بعد: لا توجد شموع مكتملة من المنصة للفترة المطلوبة."
+    if termination == "DAY_ZERO_DATA_INCOMPLETE":
+        return "بيانات يوم النشر غير مكتملة: الشموع المتاحة لا تغطي فترة ما بعد النشر كاملة؛ النتيجة غير نهائية وقد تتغير."
     if termination == "DATA_TRUNCATED_NOT_ACTIVATED":
         return "لم يُلمس سعر الدخول ضمن البيانات المتاحة، والتغطية جزئية: النتيجة قد تتغير."
     if termination == "DATA_TRUNCATED_WHILE_ACTIVE":
@@ -261,6 +264,14 @@ def _format_targets(targets: Any) -> str:
     return "\n".join(rendered) or "—"
 
 
+def _split_assumed(targets: Any) -> bool:
+    """True when the shares shown were filled by the system as an equal split (the post stated none)."""
+    if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence):
+        return False
+    rows = [t for t in targets if isinstance(t, Mapping)]
+    return len(rows) > 1 and all(t.get("pct_assumed") is True for t in rows)
+
+
 def _split_not_stated(targets: Any) -> bool:
     """True when several targets carry no close split stated in the message (the parser marks it pct_observed False)."""
     if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence):
@@ -362,7 +373,12 @@ def build_card(
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
         f"وقف الخسارة: <code>{_text(stop_loss)}</code>",
     ]
-    if _split_not_stated(targets):
+    _sc = str(_value(candidate, "stop_close") or "").lower()
+    if _sc and _sc[:-1].isdigit() and _sc[-1] in "mhd":
+        lines.append(f"الوقف مشروط بإغلاق شمعة {_sc.upper()} (لا يُفعَّل باللمس)")
+    if _split_assumed(targets):
+        lines.append("ℹ️ نسب الإغلاق مفترضة (متساوية بين الأهداف) لأن الرسالة لم تذكرها")
+    elif _split_not_stated(targets):
         lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
     leverage = _value(candidate, "leverage")
     if leverage:
@@ -370,7 +386,7 @@ def build_card(
     if conflict:
         lines.extend(["", "توجد قيم متعارضة. راجعها وعدّل القيمة الصحيحة إذا لزم."])
     elif state == VisualCardState.INCOMPLETE:
-        lines.extend(["", "يمكنك إكمال أو تعديل القيم من زر التعديل في Web."])
+        lines.extend(["", "لا يوجد زر تعديل بعد: أعد إرسال الرسالة بالقيم الناقصة مكتوبة بوضوح."])
     elif state == VisualCardState.UNAVAILABLE:
         lines.extend(["", "يمكنك إعادة المحاولة أو استخدام الإدخال اليدوي إذا كان متاحًا."])
 
@@ -437,9 +453,11 @@ def build_single_result_card(
     if needs_review:
         if review_reasons:
             lines.append("⚠️ تحتاج مراجعة:")
-            lines.extend(f"• {_text(r)}" for r in review_reasons[:4])
+            lines.extend(f"• {_text(r)}" for r in review_reasons[:6])
         else:
-            lines.append("⚠️ تحتاج مراجعة: لم تُطابَق بعض القيم مع نص الرسالة")
+            lines.append("⚠️ تحتاج مراجعة: القيم قُرئت آلياً من الرسالة ولم تُراجَع بعد مقابل نصها.")
+        # The label travels with every result on this card: a simulation result cannot appear without it.
+        lines.append("🧪 نتيجة المحاكاة أدناه مؤقتة حتى تُراجَع القراءة.")
     if entry_note:
         lines.append(f"ℹ️ {_text(entry_note)}")
     if _value(candidate, "market_leverage_conflict"):
@@ -457,9 +475,19 @@ def build_single_result_card(
     if outcome.get("exit_price") is None:
         outcome["exit_price"] = _value(candidate, "exit_price")
     replay_status = str(replay.get("replay_status") or "").upper()
-    if replay.get("measurement"):
+    _ez = replay.get("zones")
+    if isinstance(_ez, dict) and _ez.get("mode") == "EDGE_ORDER" and _ez.get("status") == "OK":
+        # D27: the whole result comes from the zone order at its touched edge. The entry-price replay below it would
+        # show another entry, events and P/L for the same post, so it is not shown.
+        if replay.get("market_assumed"):
+            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
+            lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
+    elif replay.get("measurement"):
         from .measurement_card import measurement_card
         meas = replay["measurement"]
+        _z = replay.get("zones")
+        if isinstance(_z, dict) and _z.get("status") == "OK" and _z.get("weights") != "STATED":
+            meas = dict(meas); meas["pnl_undecided"] = True   # never an aggregate P/L that contradicts "undecided" (#24)
         parts = []
         if replay.get("interval"):
             parts.append(f"الفاصل {replay['interval']}")
@@ -478,6 +506,10 @@ def build_single_result_card(
         if replay.get("activation_risk") or replay.get("entry_ambiguity"):
             _caveats.append("ACTIVATION_RISK")
         _term = str(replay.get("termination_reason") or "")
+        if _term == "STOP_BEFORE_ENTRY":
+            meas = dict(meas); meas["status"] = "STOP_BEFORE_ENTRY"
+        if _term == "DAY_ZERO_DATA_INCOMPLETE":
+            _caveats.append("DAY_ZERO_INCOMPLETE")
         if _term == "DATA_TRUNCATED_NOT_ACTIVATED":
             _caveats.append("TRUNCATED_NOT_ACTIVATED")
         elif _term == "DATA_TRUNCATED_WHILE_ACTIVE":
@@ -486,7 +518,8 @@ def build_single_result_card(
         _claim = claim_from_stated(closed_result, _value(candidate, "stop_loss"))
         lines.append(measurement_card(meas, data_line=("البيانات: " + " · ".join(parts)) if parts else None,
                                       verdict=claim_verdict(_claim, meas, tuple(_caveats)) if _claim is not None else None,
-                                      caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct")))
+                                      caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct"),
+                                      leverage=_value(candidate, "leverage")))
         if replay.get("market_assumed"):
             series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             if replay.get("market_fallback"):
@@ -562,7 +595,11 @@ def build_single_result_card(
         lines.append("تم حفظ الاستخراج، وتحتاج النتيجة إلى بيانات السوق وReplay قبل اعتبارها محققة.")
     if replay_status in {"FAILED", "REPLAY_FAILED"} and replay.get("error_type"):
         # A code error inside the replay is not a data problem and must not be reported as one.
-        lines.append("⚠️ تعذر تشغيل المحاكاة (خطأ داخلي)")
+        _et = str(replay.get("error_type") or "")
+        if _et == "HistoricalMarketProviderError":
+            lines.append("⚠️ تعذر جلب بيانات الشموع التاريخية من المصدر لهذا الرمز أو هذه الفترة (غير متاح أو حُجب مؤقتًا). الرسالة محفوظة؛ أعد إرسالها لاحقًا ولا تُحسب نتيجة بلا بيانات.")
+        else:
+            lines.append(f"⚠️ تعذر تشغيل المحاكاة (خطأ داخلي: <code>{_text(_et)}</code>)")
     elif _value(candidate, "market_source") == "INFERRED_LEVERAGE" and (
         replay_status == "PROVIDER_UNAVAILABLE" or replay.get("failure_code") == "PROVIDER_UNAVAILABLE"
     ):
@@ -686,7 +723,7 @@ def build_batch_summary(
                     detail += f" · آخر حدث {_replay_event_ar(replay.get('last_event'))}"
                 lines.append(f"   {detail}")
     if incomplete or unavailable:
-        lines.append("تظهر التفاصيل الكاملة لكل عنصر، ويمكنك تعديل القيم الناقصة بسرعة من Web.")
+        lines.append("تظهر التفاصيل الكاملة لكل عنصر. لا يوجد زر تعديل بعد: أعد إرسال الرسالة بالقيم الناقصة مكتوبة بوضوح.")
     else:
         if replay_status in {"COMPLETED", "COMPLETED_UNVERIFIABLE"} and not replay_failed and not replay_pending:
             lines.append("اكتملت المعالجة والمحاكاة التاريخية.")

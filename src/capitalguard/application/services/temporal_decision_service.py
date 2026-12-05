@@ -88,13 +88,12 @@ class TemporalDecisionService:
         relation = self._relation(timeline_relation)
         payload = parsed_payload or {}
         complete = self._payload_complete(payload)
-        terminal = relation in {TimelineRelation.CLOSE, TimelineRelation.TARGET_HIT} or str(event_kind or "").upper() in {
+        terminal = relation == TimelineRelation.CLOSE or str(event_kind or "").upper() in {
             "CLOSE",
             "CLOSED",
             "FINAL_CLOSE",
-            "TARGET_HIT",
             "SL",
-        }
+        }   # a hit target ("Tp3 ✅" in a live update list) is progress, not a close: only an explicit close is terminal
         update = relation not in {TimelineRelation.UNRELATED, TimelineRelation.INITIAL_SIGNAL} or str(event_kind or "").upper() in {
             "UPDATE",
             "AMENDMENT",
@@ -102,6 +101,11 @@ class TemporalDecisionService:
             "TARGET_UPDATE",
             "PARTIAL_EXIT",
         }
+        # Owner D25 (60060219): "TRADE CLOSED" is an analyst update on a recommendation that already published its data.
+        # A post carrying the full plan is an ordinary recommendation; the closure is an event from its text, never a status.
+        if terminal and complete:
+            update = False
+            terminal = False
         if timeline_conflict:
             return TemporalDecision(
                 mode=TemporalMode.CONFLICT_REVIEW,

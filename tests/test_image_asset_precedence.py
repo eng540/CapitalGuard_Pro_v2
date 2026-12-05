@@ -106,3 +106,23 @@ def test_progression_with_withheld_asset_makes_no_replay_and_needs_review(db_ses
         db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10), limit=3, provider=prov)
     assert prov.calls == 0 and res["progressed"] == 0 and res["review_required"] == 1
     assert res["items"][0]["status"] == "REVIEW_REQUIRED" and res["items"][0].get("replay_status") is None
+
+
+def test_incomplete_card_keyboard_has_no_edit_or_complete_callback_through_real_builders():
+    import inspect
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hh
+    from capitalguard.application.services.live_review_service import LiveReviewService
+    from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
+    cand = {"asset": None, "side": "LONG", "entry": "100", "stop_loss": "90", "targets": [{"price": "110"}], "market": "FUTURES"}
+    card = build_single_result_card(cand, substatus="INCOMPLETE", internal_status="INCOMPLETE", allowed_actions={"DISMISS"},
+                                    callback_data_factory=lambda a: f"hist:1:{a}")
+    cbs = [b.callback_data for row in card.reply_markup.inline_keyboard for b in row]
+    assert cbs == ["hist:1:DISMISS"]
+    assert "تعديل القيم" not in card.text and "إكمال البيانات" not in card.text
+    # the batch keyboard wrapper can only ever emit the three informational actions
+    kb = hh._preview_action_markup(1, {"EDIT", "COMPLETE_DATA", "MANUAL_ENTRY", "ACCEPT_TEXT", "DISMISS"})
+    assert [b.callback_data.rsplit(":", 1)[-1] for row in kb.inline_keyboard for b in row] == ["DISMISS"]
+    # no caller of the card builders names an edit-type action
+    src = inspect.getsource(hh) + inspect.getsource(LiveReviewService)
+    for name in ("EDIT", "COMPLETE_DATA", "MANUAL_ENTRY"):
+        assert f'"{name}"' not in src and f"'{name}'" not in src

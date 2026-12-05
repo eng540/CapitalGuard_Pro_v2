@@ -28,11 +28,11 @@ def test_conflict_does_not_flag(monkeypatch):
     assert d.data["side"] == "LONG" and d.data["entry"] == 100
 
 
-def test_ai_failure_uses_labelled_local_fallback(monkeypatch):
+def test_ai_failure_never_falls_back_to_the_local_reader(monkeypatch):  # owner 50594998
     monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
     loc = local({"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 100}]})
     d = run(loc, r.AiProviderError("transport"))
-    assert d.outcome == r.LOCAL_PARSED and d.failure_class == "AiProviderError" and d.stage
+    assert d.outcome == r.PROVIDER_FAILURE and d.failure_class == "AiProviderError" and not d.stage
     assert run(local(None, "UNPARSED"), r.AiProviderError("transport")).outcome == r.PROVIDER_FAILURE
 
 
@@ -56,13 +56,6 @@ def test_stated_split_marked(monkeypatch):
     ai2 = {"status": "success", "data": {**AI["data"], "targets": [{"price": 110, "close_percent": 0}, {"price": 120, "close_percent": 100}]}}
     d2 = run(local(), ai2, "BTCUSDT LONG Entry 100 SL 90 TP1 110 TP2 120")
     assert not any(t["pct_observed"] for t in d2.data["targets"])
-
-
-def test_flag_on_restores_conflict(monkeypatch):
-    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")
-    loc = local({"asset": "BTCUSDT", "side": "SHORT", "entry": 99, "stop_loss": 95, "targets": [{"price": 80, "close_percent": 100, "pct_observed": True}]})
-    d = run(loc, AI)
-    assert d.failure_class == "AI_LOCAL_CONFLICT"
 
 
 def _conflicting_local():
@@ -109,7 +102,7 @@ FULL_LOCAL = {"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90,
 def test_unknown_error_is_failure_not_no_signal(monkeypatch, reply):
     monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
     d = run(local(FULL_LOCAL), reply)
-    assert d.outcome == r.LOCAL_PARSED and d.failure_class.startswith("AI_")
+    assert d.outcome == r.PROVIDER_FAILURE and d.failure_class.startswith("AI_") and not d.stage
     d2 = run(local(None, "UNPARSED"), reply)
     assert d2.outcome == r.PROVIDER_FAILURE
 
@@ -119,16 +112,10 @@ def test_success_with_no_data_is_no_signal(monkeypatch):
     assert run(local(FULL_LOCAL), {"status": "success", "data": None}).outcome == r.NON_SIGNAL
 
 
-def test_fallback_is_labelled_and_needs_review(monkeypatch):
-    from capitalguard.application.services.historical_ai_routing_record import build_routing_record, needs_review
-    from capitalguard.application.services.historical_ai_shadow import live_record
+def test_failure_is_a_deferred_waiting_state_not_a_local_reading(monkeypatch):
     monkeypatch.delenv("HISTORICAL_LOCAL_AUTHORITY", raising=False)
-    loc = local(FULL_LOCAL)
-    d = run(loc, r.AiProviderError("transport"))
-    rec = build_routing_record(d, raw_text=TEXT, local_data=loc.data)
-    assert rec["resolution"] != "RESOLVED" and needs_review(rec) and rec["failure_class"] == "AiProviderError"
-    live = live_record(d, TEXT, loc, None, None)
-    assert live["needs_review"] is True and live["fallback_used"] is True
+    d = run(local(FULL_LOCAL), r.AiProviderError("transport"))
+    assert d.outcome == r.PROVIDER_FAILURE and d.failure_class == "AiProviderError" and not d.stage and d.parse_status == "UNPARSED"
 
 
 def test_retry_is_bounded_with_final_state():

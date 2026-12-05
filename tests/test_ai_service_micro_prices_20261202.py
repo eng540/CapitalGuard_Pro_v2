@@ -80,7 +80,7 @@ def test_cg_side_accepts_string_prices_end_to_end():
     assert d.outcome == r.AI_PARSED and d.data["financial_consistency"]["is_consistent"] is True
 
 
-def test_ladder_of_separate_entries_is_not_a_range_and_prompt_says_so():
+def test_two_entries_in_one_post_are_a_range_and_prompt_says_so():
     from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService as S
     assert S._text_entry_range_second("Entry 1: 100\nEntry 2: 98", "100") is None
-    assert "Separate entries" in p.SYSTEM_PROMPT_TEXT
+    assert "entry_high" in p.SYSTEM_PROMPT_TEXT and "Never drop a price" in p.SYSTEM_PROMPT_TEXT  # owner 50771990: two entries in one post are a range

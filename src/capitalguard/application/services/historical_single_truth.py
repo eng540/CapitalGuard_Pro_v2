@@ -5,9 +5,12 @@ The AI reading is the only record. The checker (single_truth_extraction) verifie
 local parser is merged or compared. Provider failure = pending (the existing retry queue), never parser values."""
 from __future__ import annotations
 
+import logging
 import os
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Optional
+
+log = logging.getLogger(__name__)
 
 from capitalguard.application.services import single_truth_extraction as S
 from capitalguard.application.services.historical_ai_routing import (
@@ -113,7 +116,7 @@ def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
             "targets": [_plain_num(t["price"]) for t in d.get("targets", [])],
             "target_levels": [{"price": _plain_num(t["price"]), "price_to": _plain_num(t.get("price_to")), "pct": _plain_num(t.get("pct"))} for t in r.targets], "market": d.get("market"),
             "entry_high": (_plain_num(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
-            "leverage": d.get("leverage")}
+            "leverage": d.get("leverage"), "stop_close": r.stop_close}
 
 
 def _record(out: S.Outcome, needs_review: bool, reasons: list) -> dict[str, Any]:
@@ -197,15 +200,31 @@ def single_truth_record(session: Any, receipt_id: Any, receipt_model: Any) -> Op
         rec = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
         if isinstance(rec, dict) and rec.get("mode") == RECORD_MODE:
             return rec
+        if not (isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", "SHADOW")):
+            # Names only: says why no AI reading was available for this receipt.
+            log.warning("AI reading not consumed: receipt_id=%s record=%s mode=%s", receipt_id,
+                        "missing" if rec is None else type(rec).__name__,
+                        str(rec.get("mode"))[:16] if isinstance(rec, dict) else "-")
         if isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", "SHADOW"):
             # An AI-first record whose every price was found in the message text is consumed as the one reading
             # (historical_ai_first_adapter); anything else stays on the review path with named reasons.
             from capitalguard.application.services.historical_ai_first_adapter import adapt
             raw = getattr(receipt, "raw_text", None)
             if raw:
-                return adapt(rec, raw)
+                out = adapt(rec, raw)
+                if out is None:
+                    # Names only, never values: says which check kept the AI reading off the replay path.
+                    try:
+                        from capitalguard.application.services.historical_ai_first_adapter import blockers
+                        log.warning("AI reading not consumed: receipt_id=%s mode=%s blockers=%s", receipt_id, str(rec.get("mode"))[:16],
+                                    [f"{c}:{str(f)[:24]}" for c, f in blockers(rec, raw)][:10])
+                    except Exception as exc:
+                        log.warning("AI reading diagnostic skipped: error_type=%s", type(exc).__name__)
+                return out
+            log.warning("AI reading not consumed: receipt_id=%s no_raw_text", receipt_id)
         return None
-    except Exception:
+    except Exception as exc:
+        log.warning("AI reading not consumed: receipt_id=%s error_type=%s", receipt_id, type(exc).__name__)
         return None
 
 
@@ -228,6 +247,8 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
                  "stop_loss": r.get("stop_loss"), "targets": list(r.get("targets") or []), "leverage": r.get("leverage")}
     if r.get("entry_high"):
         canonical["entry_high"] = r["entry_high"]
+    if r.get("stop_close"):
+        canonical["stop_close"] = r["stop_close"]
     missing = [k for k in _REQUIRED if not canonical.get(k)]
     explicit = r.get("market")
     from capitalguard.interfaces.telegram.leverage_text import valid_leverage
@@ -242,10 +263,12 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
         resolution["stated_in"] = "TEXT"
     if market is None:
         missing.append("market")
-    status = "INCOMPLETE" if missing else ("AMBIGUOUS" if record.get("needs_review") else "SUCCESS")
+    # A provisional reading (complete, only unmatched to the text) is simulated and labelled, never blocked.
+    status = "INCOMPLETE" if missing else ("AMBIGUOUS" if (record.get("needs_review") and not record.get("provisional")) else "SUCCESS")
     out = dict(base)
     evidence = {k: [dict(e, final_semantic_status=status) for e in v] for k, v in (base.get("field_evidence") or {}).items()}
     out.update({"status": status, "canonical": canonical, "field_evidence": evidence, "missing_fields": missing,
-                "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "single_truth"})
+                "unspecified_fields": [], "conflicting_fields": [], "market_resolution": resolution, "reading_source": "single_truth",
+                "reading_needs_review": bool(record.get("needs_review")), "reading_provisional": bool(record.get("provisional"))})
     out.pop("asset_source_issue", None)
     return out

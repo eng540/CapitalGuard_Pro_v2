@@ -23,6 +23,7 @@ from capitalguard.application.services.historical_ai_routing import (
     AI_FAILURE_ERROR_CODES,
     AiProviderError,
     route_text_ai_first,
+    route_text_ai_first_verified,
 )
 from capitalguard.application.services.extraction_contract import METHOD_AI, METHOD_LOCAL, build_contract, unverified_price_fields
 from capitalguard.application.services.historical_ai_routing_record import build_routing_record
@@ -88,15 +89,12 @@ def make_ai_first_call(ai_call: Callable[[str], Awaitable[dict]], retry_delays: 
     return call, model_info
 
 
-def _local_authority() -> bool:
-    from capitalguard.application.services.historical_ai_routing import local_authority_on
-    return local_authority_on()
-
-
 def gate_ai_decision(decision: Any, raw_text: str, local: Any):
-    """Verify an AI_PARSED decision against the source BEFORE staging. Any price field (entry, stop, a target price)
-    that cannot be bound to its role in the source text is removed and the result is staged as PARTIAL for review:
-    it is never a complete signal, so it is not auto-replayed or presented as clean. Returns (decision, contract).
+    """Verify an AI_PARSED decision against the source BEFORE staging. The gate only FLAGS (owner 59996907: code
+    never deletes the model's reading): a price field (entry, stop, a target price) that cannot be bound to its
+    role in the source text is NAMED in conflicts and the result is staged as PARTIAL for review. The values stay
+    in the record; a complete-but-unmatched reading is simulated provisionally and labelled (owner 50542858),
+    an incomplete one stays blocked. Returns (decision, contract).
     Never raises: on any error the decision is downgraded to PARTIAL with nothing price-related kept."""
     try:
         contract = build_contract(
@@ -104,20 +102,15 @@ def gate_ai_decision(decision: Any, raw_text: str, local: Any):
             method=METHOD_AI if decision.outcome == "AI_PARSED" else METHOD_LOCAL,
             conflicts=decision.conflicts,
             allocation_provenance=None,
-            local_data=(getattr(local, "data", None) or {}) if _local_authority() else {},
+            local_data={},
         )
         if decision.outcome != "AI_PARSED":
             return decision, contract
-        bad = unverified_price_fields(contract)
+        bad = list(unverified_price_fields(contract))
+        # owner 63130801 (c): a stop_close the model read is never flagged or removed by a text check
         if not bad:
             return decision, contract
-        data = dict(decision.data or {})
-        for name in ("entry", "stop_loss"):
-            if name in bad:
-                data[name] = None
-        keep = [t for i, t in enumerate(data.get("targets") or [], 1) if f"targets[{i}]" not in bad]
-        data["targets"] = keep
-        data.pop("financial_consistency", None)
+        data = dict(decision.data or {})  # flag-only: the model's values stay; the conflicts name what is unverified
         gated = type(decision)("AI_UNVERIFIED", True, "PARTIAL", "ai_service", data, "AI_UNVERIFIED_FIELDS",
                                ai_candidate=decision.data, conflicts=tuple(bad))
         return gated, contract
@@ -136,7 +129,7 @@ def live_record(decision: Any, raw_text: str, local: Any, model_info: Optional[d
         )
         record["mode"] = AI_FIRST
         record["needs_review"] = record.get("resolution") != "RESOLVED"
-        record["fallback_used"] = decision.outcome in ("LOCAL_PARSED", "LOCAL_KEPT") and decision.failure_class is not None
+        record["fallback_used"] = False  # single reading path: there is no local fallback
         record["gate"] = {"applied": decision.outcome == "AI_UNVERIFIED", "unverified": list(decision.conflicts) if decision.outcome == "AI_UNVERIFIED" else []}
         if contract is None:
             contract = build_contract(
@@ -208,13 +201,17 @@ async def run_shadow(
 
     try:
         async with _semaphore():
-            decision = await route_text_ai_first(
+            decision, unread = await route_text_ai_first_verified(
                 local, raw_text, with_retry(capturing, retry_delays), deadline_seconds=deadline_seconds
             )
         record = build_routing_record(
             decision, raw_text=raw_text, local_data=getattr(local, "data", None) or {}, model_info=model_info or None
         )
         record["mode"] = SHADOW
+        if unread:
+            record["unread_numbers"] = list(unread)[:8]
+            from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
+            record["entry_legs"] = sorted(entry_leg_numbers(record, raw_text))
         try:
             record["contract"] = build_contract(
                 raw_text,

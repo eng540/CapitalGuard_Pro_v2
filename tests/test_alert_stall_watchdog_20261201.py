@@ -5,19 +5,21 @@ from capitalguard.application.services import alert_stall_watchdog as w
 def test_dump_names_the_await_and_has_no_payload(caplog):
     loop = asyncio.new_event_loop()
     ev = {}
+    started = threading.Event()
 
     async def stuck():
+        started.set()
         await asyncio.Event().wait()
 
     def run():
         asyncio.set_event_loop(loop)
-        loop.create_task(stuck(), name="router")
+        ev["task"] = loop.create_task(stuck(), name="router")  # strong ref: a pending task must never be garbage-collected
         ev["id"] = threading.get_ident()
         loop.run_forever()
 
     ready = threading.Event()
     th = threading.Thread(target=run, daemon=True); th.start()
-    loop.call_soon_threadsafe(ready.set); assert ready.wait(2); time.sleep(0.05)
+    loop.call_soon_threadsafe(ready.set); assert ready.wait(2); assert started.wait(2)
     with caplog.at_level(logging.ERROR):
         w.dump_once(loop, ev["id"], 200.0, " (price_queue=3)")
     loop.call_soon_threadsafe(loop.stop)

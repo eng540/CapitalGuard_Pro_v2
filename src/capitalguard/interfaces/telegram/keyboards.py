@@ -302,6 +302,11 @@ async def build_open_recs_keyboard(
                 pnl = getattr(item, "final_pnl_percentage", None)
                 exit_price = _get_attr(item, "exit_price")
                 pnl_str = f"PnL: {float(pnl):+.2f}%" if pnl is not None else "PnL: N/A"
+                _basis = getattr(item, "pnl_basis", None)
+                if pnl is not None and _basis == "LEGACY_LAST_EXIT":
+                    pnl_str = pnl_str.replace("PnL:", "PnL (old, last exit):", 1)
+                elif pnl is not None and _basis == "EXITS_INCOMPLETE":
+                    pnl_str = pnl_str.replace("PnL:", "PnL (partial data):", 1)
                 card_lines = [
                     f"🏁 {source_label} • {asset} ({side})",
                     f"ID: {identity_text}",

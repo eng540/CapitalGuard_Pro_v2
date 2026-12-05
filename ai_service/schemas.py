@@ -25,6 +25,7 @@ class ImageParseRequest(BaseModel):
     """
     user_id: int = Field(..., description="المعرف الداخلي (DB ID) للمستخدم الذي قام بالرفع")
     image_url: HttpUrl = Field(..., description="رابط URL العام والمؤقت لصورة التوصية")
+    caption: Optional[str] = Field(None, max_length=4000, description="Text posted with the image (same post); read together with it")
 
 # ❌ REMOVED: CorrectionRequest
 # ❌ REMOVED: TemplateSuggestRequest
@@ -55,6 +56,10 @@ class ParsedDataResponse(BaseModel):
     notes: Optional[str] = None
     hold_target: Optional[dict] = None
     stop_close: Optional[str] = None
+    # Meaning fields read by the model (additive; consumers validate them against the text, never trust them blindly).
+    message_kind: Optional[str] = None   # SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
+    entry_kind: Optional[str] = None     # MARKET | LIMIT | ZONE | LADDER
+    event_kind: Optional[str] = None     # INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
 
 class ChartLevelItem(BaseModel):
     """مستوى سعري مقروء من صورة شارت (تصميم v5 الجزء 3). مصدره صورة دائمًا ولا يبني صفقة."""

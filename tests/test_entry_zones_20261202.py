@@ -158,11 +158,11 @@ def test_short_gap_through_stop_exits_at_the_open():
 TG2 = [{"price": "70800", "close_percent": 50, "pct_observed": True}, {"price": "71000", "close_percent": 50, "pct_observed": True}]
 
 
-def test_unstated_split_withholds_r_but_keeps_fills_and_state():
+def test_unstated_split_shows_r_labelled_as_equal_split_d28c():
     tg = [{"price": "70800", "close_percent": 0, "pct_observed": False}, {"price": "71000", "close_percent": 100, "pct_observed": False}]
     cs = [C(0, 70600, 70650, 70550, 70600), C(1, 70600, 70620, 70290, 70400), C(2, 70400, 71100, 70350, 71000)]
     r = simulate_zones("LONG", "70000", "70300", "69500", tg, cs, T0)
-    assert r["zones_filled"] == 1 and r["r_multiple"] is None and r["split_stated"] is False
+    assert r["zones_filled"] == 1 and r["r_multiple"] is not None and r["split_stated"] is False
 
 
 def test_late_tranche_renormalizes_shares_over_remaining_targets():
@@ -231,3 +231,9 @@ def test_unknown_reference_fills_at_the_entry_never_the_open_and_card_renders():
     r3 = simulate_zones("LONG", "70000", "70300", "69500", TG, [_late(0, 70100, 70400, 69900, 70300)], T0)
     txt = "\n".join(zones_lines(r3))
     assert "None" not in txt and "غير معروف" in txt
+
+
+def test_no_close_percent_at_all_is_an_equal_split_by_target_count():
+    from capitalguard.application.services.entry_zones import _shares
+    assert _shares([{"price": "1"}, {"price": "2"}, {"price": "3"}, {"price": "4"}]) == [Decimal("0.25")] * 4
+    assert _shares([{"price": "1"}]) == [Decimal(1)]

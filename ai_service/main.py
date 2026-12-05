@@ -71,6 +71,16 @@ async def readiness_check():
     return {"status": "ok", "router_enabled": router_enabled()}
 
 # --- ✅ NEW (v3.1): Helper function to serialize Decimals ---
+_MESSAGE_KINDS = frozenset({"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"})
+_ENTRY_KINDS = frozenset({"MARKET", "LIMIT", "ZONE", "LADDER"})
+_EVENT_KINDS = frozenset({"INITIAL", "LIVE_UPDATE", "TARGET_HIT", "CLOSED"})
+
+
+def _enum_or_none(value, allowed):
+    v = str(value).strip().upper() if value not in (None, "", False) else None
+    return v if v in allowed else None
+
+
 def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
     """
     يحول البيانات المهيكلة (التي قد تحتوي على Decimal) إلى تنسيق الاستجابة (API Response).
@@ -97,7 +107,13 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "leverage": str(data.get("leverage")) if data.get("leverage") is not None else None,
         "market": data.get("market"),  # None when the source does not state it
         "order_type": data.get("order_type", "LIMIT"),
-        "notes": data.get("notes")
+        "notes": data.get("notes"),
+        "hold_target": data.get("hold_target") if isinstance(data.get("hold_target"), dict) else None,
+        # Close-conditioned stop timeframe as the model read it ("1d", "4h", ...). The consumer verifies it against the post.
+        "stop_close": str(data.get("stop_close")).strip().lower() if data.get("stop_close") not in (None, "", False) else None,
+        "message_kind": _enum_or_none(data.get("message_kind"), _MESSAGE_KINDS),
+        "entry_kind": _enum_or_none(data.get("entry_kind"), _ENTRY_KINDS),
+        "event_kind": _enum_or_none(data.get("event_kind"), _EVENT_KINDS),
     }
 
 @app.post("/ai/parse", response_model=ParseResponse)
@@ -212,7 +228,7 @@ async def parse_trade_image(request: ImageParseRequest):
     """
     log.info("Received image parse request for user %s, source=%s", request.user_id, redact_sensitive_url(request.image_url).split("/file/")[0])
     try:
-        manager = ParsingManager(user_id=request.user_id, image_url=str(request.image_url))
+        manager = ParsingManager(user_id=request.user_id, image_url=str(request.image_url), caption=getattr(request, "caption", None))
         result_dict = await manager.analyze_image()
         if result_dict.get("error_code") in {"provider_rate_limited", "provider_unavailable"}:
             headers = {"Retry-After": "5"}

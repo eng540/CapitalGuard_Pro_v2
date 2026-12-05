@@ -90,7 +90,13 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     stop_ev = None
     timeline = [{"event": "ENTRY", "time": entry_time.isoformat() if entry_time else None, "price": _price(entry_price),
                  "minutes_from_start": _minutes(window_start, entry_time)}]
+    after_close: list[str] = []
+    closed = False
     for kind, when, price in evs:
+        is_tp, is_sl = kind.startswith("TP") and kind[2:].isdigit(), kind in {"SL", "SL_HIT", "STOP_LOSS"}
+        if closed and (is_tp or is_sl):
+            after_close.append(kind)   # P0-2: after a terminal event nothing counts (not in state, not in the accounting)
+            continue
         if kind.startswith("TP") and kind[2:].isdigit() and int(kind[2:]) not in hits:
             hits[int(kind[2:])] = (when, price or levels.targets[int(kind[2:]) - 1])
             timeline.append({"event": kind, "time": when.isoformat() if when else None, "price": _price(hits[int(kind[2:])][1]),
@@ -99,6 +105,10 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             stop_ev = (when, price or levels.stop)
             timeline.append({"event": "SL", "time": when.isoformat() if when else None, "price": _price(stop_ev[1]),
                              "minutes_from_entry": _minutes(entry_time, when)})
+            closed = True
+        if levels.targets and len(hits) >= len(levels.targets):
+            closed = True
+    out["after_close_events"] = after_close
     ambiguous = any(e[0] == "AMBIGUOUS" for e in evs)
     closed_by_targets = bool(levels.targets) and len(hits) >= len(levels.targets)
     status = "CLOSED_STOP" if stop_ev else "CLOSED_TARGETS" if closed_by_targets else "OPEN"
@@ -111,6 +121,11 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         close_pcts = (Decimal(1),)          # one target: the whole position closes there, nothing is invented
     elif not close_pcts and stop_ev and not hits:
         close_pcts = tuple(Decimal(0) for _ in levels.targets)   # stopped before any target: the whole position took the stop
+    if close_pcts and len(close_pcts) == len(levels.targets):
+        _tot = sum(close_pcts)
+        if any(c < 0 or c > 1 for c in close_pcts) or not (_tot == 0 or abs(_tot - 1) <= Decimal("0.001")):
+            close_pcts = None                # shares not a clean 100%: refuse to invent a blended result
+            out["pnl_note"] = "SHARES_INVALID"
     if close_pcts and len(close_pcts) == len(levels.targets) and risk:
         weights, legs = Decimal(0), []
         for n, (_when, price) in sorted(hits.items()):

@@ -42,33 +42,38 @@ def test_record_is_json_serializable_and_carries_no_raw_text():
     assert record["raw_text_sha256"] == rec.raw_text_sha256(BARE)
 
 
-def test_conflict_is_unresolved_and_keeps_both_readings():
+def test_unstated_model_split_is_rewritten_to_the_source_stated_split():
+    # Bare "30%"/"70%" in the source state the split: the record carries the stated values, marked observed,
+    # whatever split the model proposed (owner: the source's stated shares win, labelled).
     d, record = _record(BARE, _reply((50, 50)))
-    assert record["resolution"] == rec.UNRESOLVED and "close_percent_unbound" in record["conflicts"]
-    assert record["ai_candidate"]["targets"][0]["close_percent"] == 50.0
-    assert record["local_reading"]["unbound_pct_tokens"] == [30.0, 70.0]
-    assert rec.needs_review(record) is True
+    assert d.outcome == r.AI_PARSED
+    assert [t["close_percent"] for t in d.data["targets"]] == [30.0, 70.0]
+    assert record["allocation_provenance"] == [rec.SOURCE_MARKER, rec.SOURCE_MARKER]
+    assert record["resolution"] == rec.RESOLVED and rec.needs_review(record) is False
 
 
-def test_source_stated_bare_allocation_is_resolved_with_bare_token_provenance():
+def test_source_stated_bare_allocation_is_resolved_with_marker_provenance():
     d, record = _record(BARE, _reply((30, 70)))
     assert record["resolution"] == rec.RESOLVED and record["unresolved_reasons"] == []
-    assert record["allocation_provenance"] == [rec.SOURCE_BARE_TOKEN, rec.SOURCE_BARE_TOKEN]
+    assert record["allocation_provenance"] == [rec.SOURCE_MARKER, rec.SOURCE_MARKER]
     assert rec.needs_review(record) is False
 
 
-def test_source_marker_allocation_is_resolved_with_marker_provenance():
+def test_at_marker_allocation_read_by_the_model_is_resolved():
+    # "@ N" stated splits are read by the model and stand as read; the single record labels them PARSER_DEFAULT
+    # (the bare-% rewrite marker does not cover "@ N" — pre-existing labelling, values unaffected).
     d, record = _record(MARK, _reply((30, 70)))
     assert record["resolution"] == rec.RESOLVED
-    assert record["allocation_provenance"] == [rec.SOURCE_MARKER, rec.SOURCE_MARKER]
+    assert [t["close_percent"] for t in d.data["targets"]] == [30.0, 70.0]
+    assert record["allocation_provenance"] == [rec.PARSER_DEFAULT, rec.PARSER_DEFAULT]
 
 
-def test_model_inferred_allocation_without_source_percentages_is_unresolved():
-    # Limit 1: token-less source, model supplies 50/50. Routing still accepts (unchanged policy); the record marks it.
+def test_model_supplied_split_without_source_percentages_is_labelled_default():
+    # No percentages in the source: the model's split stands, labelled PARSER_DEFAULT (not read from the source).
     d, record = _record(PLAIN, _reply((50, 50)))
     assert d.outcome == r.AI_PARSED
-    assert record["allocation_provenance"] == [rec.MODEL_INFERRED, rec.MODEL_INFERRED]
-    assert record["resolution"] == rec.UNRESOLVED and record["unresolved_reasons"] == ["allocation_model_inferred"]
+    assert record["allocation_provenance"] == [rec.PARSER_DEFAULT, rec.PARSER_DEFAULT]
+    assert record["resolution"] == rec.RESOLVED
 
 
 def test_provider_failure_fallback_is_unresolved_with_failure_class_only():
@@ -77,15 +82,6 @@ def test_provider_failure_fallback_is_unresolved_with_failure_class_only():
     record = rec.build_routing_record(d, raw_text=PLAIN, local_data=local.data)
     assert record["resolution"] == rec.UNRESOLVED and record["failure_class"] == "AI_PROVIDER_UNAVAILABLE"
     assert record["unresolved_reasons"] == ["AI_PROVIDER_UNAVAILABLE"]
-
-
-def test_unknown_allocation_provenance_fails_closed():
-    local_data = {"targets": [{"price": Decimal("110"), "close_percent": 0.0}, {"price": Decimal("120"), "close_percent": 100.0}]}
-    d = r.RoutingDecision(r.LOCAL_PARSED, True, "PARSED", "x", {"asset": "A", "side": "LONG", "entry": Decimal("1"),
-                          "stop_loss": Decimal("0.5"), "targets": local_data["targets"]})
-    record = rec.build_routing_record(d, raw_text="x", local_data=local_data)
-    assert record["allocation_provenance"] == [rec.UNKNOWN_PROVENANCE] * 2
-    assert record["resolution"] == rec.UNRESOLVED and record["unresolved_reasons"] == ["allocation_unknown_provenance"]
 
 
 def test_same_source_guard_detects_a_changed_message():
@@ -109,20 +105,17 @@ def test_model_info_is_recorded_as_given_and_optional():
     assert record2["model_info"] is None
 
 
-def test_final_remainder_of_source_stated_allocations_is_resolved():
+def test_final_remainder_of_a_source_stated_split_is_resolved():
     text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 30%\nTP2: 120"
     d, record = _record(text, _reply((30, 70)))
-    assert d.outcome == r.AI_PARSED
-    assert record["allocation_provenance"] == [rec.SOURCE_BARE_TOKEN, rec.SOURCE_REMAINDER]
-    assert record["resolution"] == rec.RESOLVED
+    assert d.outcome == r.AI_PARSED and record["resolution"] == rec.RESOLVED
+    assert [t["close_percent"] for t in d.data["targets"]] == [30.0, 70.0]
 
 
-def test_repeated_values_consume_source_tokens_once_each():
-    # one source "50%" states one 50; the second 50 is also the exact remainder, so it is source-derived
+def test_repeated_values_matching_the_source_split_are_resolved():
     text = "BTCUSDT LONG\nEntry: 100\nSL: 90\nTP1: 110 50%\nTP2: 120"
     d, record = _record(text, _reply((50, 50)))
-    assert d.outcome == r.AI_PARSED
-    assert record["allocation_provenance"] == [rec.SOURCE_BARE_TOKEN, rec.SOURCE_REMAINDER]
+    assert d.outcome == r.AI_PARSED and record["resolution"] == rec.RESOLVED
 
 
 def test_remainder_requires_every_other_allocation_to_be_source_stated():
@@ -149,12 +142,6 @@ def test_conflicts_alone_make_a_record_unresolved_even_with_a_clean_looking_outc
     assert record["resolution"] == rec.UNRESOLVED
 
 
-def test_only_parsed_outcomes_can_be_resolved():
-    local = PARSER.parse(MARK).data
-    record = rec.build_routing_record(_manual(r.LOCAL_KEPT), raw_text=MARK, local_data=local)
-    assert record["resolution"] == rec.UNRESOLVED and record["unresolved_reasons"] == [r.LOCAL_KEPT]
-
-
 def test_remainder_must_sum_to_exactly_100():
     prov = rec.allocation_provenance(
         {"targets": [{"price": 1, "close_percent": 0.0, "pct_observed": False}, {"price": 2, "close_percent": 0.0, "pct_observed": False},
@@ -163,10 +150,3 @@ def test_remainder_must_sum_to_exactly_100():
     assert prov == [rec.SOURCE_BARE_TOKEN, rec.SOURCE_BARE_TOKEN, rec.MODEL_INFERRED]
 
 
-import pytest as _pt
-
-
-@_pt.fixture(autouse=True)
-def _legacy_local_authority(monkeypatch):
-    """These tests pin the legacy local-authority behaviour, now behind HISTORICAL_LOCAL_AUTHORITY (default off)."""
-    monkeypatch.setenv("HISTORICAL_LOCAL_AUTHORITY", "1")

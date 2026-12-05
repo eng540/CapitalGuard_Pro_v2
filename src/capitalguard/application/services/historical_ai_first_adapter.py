@@ -9,7 +9,7 @@ A record qualifies only when ALL of these hold (each failure is a named reason s
 - it is an AI_FIRST record built from this exact message text (sha256 match),
 - the routing outcome is AI_PARSED with no failure class, no conflict with the local parser and no gate removals,
 - the only unresolved reason is a model-supplied close allocation (shown as an assumption, never used as a value),
-- asset and side are found in the message text, and entry, stop and every target price are found in the text
+- the asset is found in the message text (the side comes from the price order when no side word is written), and entry, stop and every target price are found in the text
   under their own role marker (extraction contract status EXTRACTED),
 - the price geometry fits the side (LONG: stop < entry < targets ascending; SHORT: the mirror).
 Allocations are never taken from the model: the reading carries target prices only, so the replay applies its own
@@ -22,6 +22,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 AI_FIRST = "AI_FIRST"
+EXTRACTED_STATUS = "EXTRACTED"
 # SHADOW records (the AI reading stored beside the local parser) carry the same fields and extraction contract.
 CONSUMABLE_MODES = frozenset({"AI_FIRST", "SHADOW"})
 ADAPTED_FROM = "AI_FIRST_VERIFIED"
@@ -33,13 +34,18 @@ REASON_AR = {
     "OUTCOME": "القراءة لم تكتمل (قارئ الذكاء الاصطناعي لم يعطِ قراءة نهائية)",
     "FAILURE": "تعذّر إكمال القراءة",
     "AI_LOCAL_CONFLICT": "قراءة الذكاء الاصطناعي تعارض المحلل المحلي",
-    "GATE_REMOVED": "قيمة لا تظهر في نص الرسالة وأُزيلت",
+    "GATE_REMOVED": "قيمة لا تظهر في نص الرسالة (محفوظة ومعلَّمة للمراجعة، لم تُحذف)",
     "UNRESOLVED": "سبب غير محسوم في القراءة",
     "MISSING": "حقل ناقص",
     "CONFLICTING": "حقل متعارض",
     "NOT_IN_TEXT": "القيمة لا تظهر في نص الرسالة بدور واضح",
     "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
     "NO_CONTRACT": "لا يوجد فحص مطابقة للنص",
+    "UNREAD": "رقم في نص الرسالة لم تحمله القراءة (لم يُقرأ كل ما في المنشور)",
+    "SHARES_NOT_CARRIED": "نسب الإغلاق المذكورة في الرسالة غير مكتملة أو لا يساوي مجموعها 100%؛ لم تُعتمد",
+    "AI_UNVERIFIED": "قارئ الذكاء الاصطناعي لم يعطِ قراءة نهائية موثّقة",
+    "AI_UNVERIFIED_FIELDS": "تعذّر التحقق من بعض الحقول في نص الرسالة",
+    "MULTI_ENTRY": "تذكر الرسالة أكثر من سعر دخول؛ الدخول المتعدد بأوزان غير مدعوم بعد فلا تُشغَّل محاكاة بسعر واحد فقط",
 }
 
 _FIELD_AR = {
@@ -58,14 +64,43 @@ def _geometry_ok(side: str, entry: Decimal, stop: Decimal, targets: list) -> boo
     if not targets:
         return False
     if side == "LONG":
-        return stop < entry < targets[0] and all(a < b for a, b in zip(targets, targets[1:]))
+        return stop < entry < targets[0] and all(a <= b for a, b in zip(targets, targets[1:]))
     if side == "SHORT":
-        return targets[0] < entry < stop and all(a > b for a, b in zip(targets, targets[1:]))
+        return targets[0] < entry < stop and all(a >= b for a, b in zip(targets, targets[1:]))
     return False
+
+
+_ENTRY_LINE_WORD = re.compile(r"\bentr(?:y|ies)\b|\benter\b|(?<!\w)دخول(?!\w)", re.IGNORECASE)
+
+
+def entry_leg_numbers(record: Any, raw_text: Optional[str]) -> set:
+    """Unread numbers that sit on a line naming an entry ("Entry 2 - 2.01 (50%)"): a further entry leg the reading
+    cannot hold. Such a plan is never simulated on its first leg alone (not provisional)."""
+    if isinstance(record, dict) and isinstance(record.get("entry_legs"), list):
+        return {str(x) for x in record["entry_legs"]}   # stored with the record, where the raw text is no longer at hand
+    if not isinstance(record, dict) or not raw_text:
+        return set()
+    out = set()
+    for n in record.get("unread_numbers") or []:
+        token = str(n)
+        for line in str(raw_text).splitlines():
+            if token in line and _ENTRY_LINE_WORD.search(line):
+                out.add(token)
+                break
+    return out
+
+
+def effective_text(record: Any, raw_text: Optional[str]) -> Optional[str]:
+    """The text the reading was made from: the post plus, for a market entry (register D04), the system's entry line."""
+    if isinstance(record, dict) and raw_text and isinstance(record.get("market_entry"), dict):
+        from capitalguard.application.services.market_entry import augmented_text
+        return augmented_text(raw_text, record["market_entry"])
+    return raw_text
 
 
 def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     """List of (code, field) that stop the record from being consumed. Empty means it qualifies."""
+    raw_text = effective_text(record, raw_text)
     from capitalguard.application.services.extraction_contract import EXTRACTED, unverified_price_fields
     from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
 
@@ -74,10 +109,19 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     out: list = []
     if raw_text is not None and record.get("raw_text_sha256") != raw_text_sha256(raw_text):
         out.append(("SOURCE_CHANGED", "text"))
-    if record.get("outcome") != "AI_PARSED":
+    # A reading whose only problem is that the system's text check did not locate some price (outcome AI_UNVERIFIED,
+    # class AI_UNVERIFIED_FIELDS) keeps the model's values (flag-only, owner 63130801): the unlocated fields are named
+    # by GATE_REMOVED below, which is provisional-ok, so it is simulated and labelled instead of blocked.
+    _flag_only = (record.get("outcome") == "AI_UNVERIFIED" and record.get("failure_class") == "AI_UNVERIFIED_FIELDS"
+                  and bool((record.get("gate") or {}).get("unverified")))
+    if record.get("outcome") != "AI_PARSED" and not _flag_only:
         out.append(("OUTCOME", str(record.get("outcome") or "-")))
-    if record.get("failure_class"):
+    if record.get("failure_class") and not _flag_only:
         out.append(("FAILURE", str(record.get("failure_class"))))
+    if record.get("outcome") == "PROVIDER_FAILURE":
+        # The provider returned nothing, so there is no reading to list fields from. Naming "missing asset/side/entry"
+        # here contradicted a card whose values came from an earlier reading of the same message.
+        return out
     for name in record.get("conflicts") or []:
         out.append(("AI_LOCAL_CONFLICT", str(name)))
     gate = record.get("gate") or {}
@@ -86,6 +130,12 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     for reason in record.get("unresolved_reasons") or []:
         if reason not in ALLOCATION_ONLY and not (reason == "AI_LOCAL_CONFLICT" and record.get("conflicts")):
             out.append(("UNRESOLVED", str(reason)))
+    _legs = entry_leg_numbers(record, raw_text)
+    for _n in record.get("unread_numbers") or []:
+        if str(_n) in _legs:   # D28/59-owner: only a possible further entry leg blocks; other unread numbers are shown as information (assumption_lines)
+            out.append(("MULTI_ENTRY", "entry"))
+        elif str(_n).endswith("."):
+            out.append(("UNREAD", "reading"))   # a price cut off at its decimal point holds no value: still named for review
     contract = record.get("contract")
     if not isinstance(contract, dict):
         out.append(("NO_CONTRACT", "contract"))
@@ -95,10 +145,22 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     for name in contract.get("conflicting") or []:
         out.append(("CONFLICTING", str(name)))
     fields = contract.get("fields") or {}
-    for name in ("asset", "side"):
-        f = fields.get(name) or {}
-        if f.get("value") is not None and f.get("status") != EXTRACTED:
-            out.append(("NOT_IN_TEXT", name))
+    # The direction is determined by the price order (owner 50586535/50588191): a side word is not required. A stated
+    # side that contradicts the text is still caught by contract["conflicting"], and the geometry check below blocks any
+    # reading whose prices do not fit the side.
+    f = fields.get("asset") or {}
+    if f.get("value") is not None and f.get("status") != EXTRACTED:
+        out.append(("NOT_IN_TEXT", "asset"))
+    sf = fields.get("side") or {}
+    side_word_found = bool((sf.get("source") or {}).get("span"))
+    if sf.get("value") is not None and not side_word_found:
+        # No WRITTEN word for the model's side in the text (inferred, or proven by the plan geometry). That is fine
+        # only when the text names no side at all: a text that names the OPPOSITE side (e.g. says SHORT while the
+        # model says LONG) is a contradiction, never price order.
+        from capitalguard.application.services.extraction_contract import _find_side
+        opposite = "SHORT" if str(sf.get("value")).upper() == "LONG" else "LONG"
+        if _find_side(raw_text or "", opposite):
+            out.append(("SIDE_CONTRADICTS_TEXT", "side"))
     for name in unverified_price_fields(contract):
         out.append(("NOT_IN_TEXT", str(name)))
     reading = record.get("final_reading") or {}
@@ -107,7 +169,16 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
             out.append(("MISSING", name))
     if not [t for t in (reading.get("targets") or []) if isinstance(t, dict) and t.get("price") not in (None, "")]:
         out.append(("MISSING", "targets"))
-    if not out:
+    # Owner 63130801: a stop timeframe is never injected; it is only flagged. Two cases: the model read one the text
+    # does not confirm (value withheld, named here), or the text states a frame-stop the model never read (stays
+    # unread, named here).
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text, stop_frame_timeframe
+    _tf = normalize_stop_close(reading.get("stop_close"))
+    if raw_text and not _tf and stop_frame_timeframe(raw_text):
+        out.append(("UNREAD", "stop_close_frame"))
+    if not any(c in ("MISSING", "OUTCOME", "FAILURE", "NO_CONTRACT") for c, _f in out):
+        # Geometry is always named when it conflicts (the routing layer no longer voids such a reading, D28b); it only
+        # waits for a complete reading, so a missing value is not also called a geometry conflict.
         entry, stop = _dec(reading.get("entry")), _dec(reading.get("stop_loss"))
         targets = [_dec(t.get("price")) for t in reading.get("targets") or [] if isinstance(t, dict)]
         side = str(reading.get("side") or "").upper()
@@ -138,24 +209,82 @@ def _plain(value: Any) -> Optional[str]:
     return None if d is None else format(d.normalize() if d == d.to_integral() else d, "f")
 
 
-def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None) -> Optional[dict]:
-    """The single-truth-shaped record for a qualifying AI_FIRST record, else None."""
+# Blockers that only mean "this reading is not fully matched to the text": the reading is complete and well formed, so
+# it is simulated provisionally and labelled (owner 50542858). Everything else (missing field, geometry, changed text,
+# no AI reading) still blocks.
+PROVISIONAL_OK = frozenset({"UNREAD", "NOT_IN_TEXT", "GATE_REMOVED", "UNRESOLVED", "NO_CONTRACT", "AI_LOCAL_CONFLICT"})
+
+
+_PRICE_FIELDS = frozenset({"entry", "entry_high", "stop_loss", "targets", "reading"})
+
+
+def _provisional_ok(code: str, field: str) -> bool:
+    """Only an unmatched PRICE may be simulated provisionally. An asset or side the text does not carry never is."""
+    if code not in PROVISIONAL_OK:
+        return False
+    if code in ("NOT_IN_TEXT", "GATE_REMOVED"):
+        return str(field).split("[")[0] in _PRICE_FIELDS
+    return True
+
+
+def _verified_stop_close(reading: dict, raw_text: Optional[str]) -> dict:
+    """The close-conditioned stop timeframe, only when the post states it AND the model read it (re-checked here):
+    a close word and that timeframe, or a stop stated on a frame (register D16). Owner 63130801: the system never
+    guesses or injects a stop the model did not read; a frame-stated stop the reading missed stays unread and is
+    flagged for review (see blockers: UNREAD stop_close_frame)."""
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text
+    tf = normalize_stop_close((reading or {}).get("stop_close"))
+    if tf:   # owner 63130801: the model read it; the system does not second-guess it against the text
+        return {"stop_close": tf}
+    return {}
+
+
+def _market_note(record: Any) -> Optional[str]:
+    from capitalguard.application.services.market_entry import card_note
+    return card_note(record.get("market_entry")) if isinstance(record, dict) else None
+
+
+def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, allow_provisional: bool = True) -> Optional[dict]:
+    """The single-truth-shaped record for a qualifying AI_FIRST record, else None. A complete reading that is only
+    unmatched to the text comes back marked provisional (needs_review, with named reasons)."""
     from capitalguard.application.services.historical_single_truth import RECORD_MODE
 
-    if blockers(record, raw_text):
-        return None
-    if any(str(p).startswith("SOURCE_") for p in record.get("allocation_provenance") or []):
-        # The message itself states close percentages: the existing text path reads them as stated. Consuming the
-        # record here would drop them (this adapter carries prices only), so it steps aside.
-        return None
+    found = blockers(record, raw_text)
+    provisional = False
+    if found:
+        if not allow_provisional or any(not _provisional_ok(code, field) for code, field in found):
+            return None
+        provisional = True
+    prov = [str(p) for p in record.get("allocation_provenance") or []]
+    stated_shares = None
+    extra_reasons: list = []
+    if prov and all(p.startswith("SOURCE_") for p in prov):
+        # The message itself states the close percentages and the record verified them (complete set, sum 100, each
+        # printed in the post). They travel with the reading so the replay applies them (owner: shares must reach measure()).
+        try:
+            vals = [float(t.get("close_percent")) for t in record["final_reading"]["targets"] if isinstance(t, dict)]
+        except (TypeError, ValueError):
+            vals = []
+        if len(vals) == len(record["final_reading"]["targets"]) and abs(sum(vals) - 100.0) < 1e-6:
+            stated_shares = vals
+    if any(p.startswith("SOURCE_") for p in prov) and stated_shares is None:
+        # Stated percentages that cannot be carried exactly (incomplete set or not summing to 100): no step aside to the
+        # old text path. The reading stays the one record, marked for review with a named reason, shares unconfirmed.
+        provisional = True
+        extra_reasons.append(REASON_AR["SHARES_NOT_CARRIED"])
     reading = record["final_reading"]
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
+    side_field = ((record.get("contract") or {}).get("fields") or {}).get("side") or {}
+    side_stated = bool((side_field.get("source") or {}).get("span"))  # a written word; a geometry-proven side is PRICE_ORDER
     return {
         "mode": RECORD_MODE,
         "adapted_from": ADAPTED_FROM,
-        "needs_review": False,
-        "reasons": [],
-        "entry_note": None,
+        # internal statistics only; never shown on a card (owner 50586535/50588191: no "assumed/inferred" label)
+        "side_source": "STATED" if side_stated else "PRICE_ORDER",
+        "needs_review": provisional,
+        "provisional": provisional,
+        "reasons": (review_reason_lines(record, raw_text) + extra_reasons) if provisional else [],
+        "entry_note": "\n".join(x for x in [_market_note(record), *unused_number_lines(record)] if x) or None,
         "assumptions": ["TARGET_ALLOCATION_DEFAULT"] if record.get("unresolved_reasons") else [],
         "reading": {
             "asset": str(reading["asset"]).upper(),
@@ -163,10 +292,11 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None) 
             "entry": _plain(reading["entry"]),
             "stop_loss": _plain(reading["stop_loss"]),
             "targets": prices,
-            "target_levels": [{"price": p, "price_to": None, "pct": None} for p in prices],
+            "target_levels": [{"price": p, "price_to": None, "pct": (stated_shares[i] if stated_shares else None)} for i, p in enumerate(prices)],
             "market": stated_market(raw_text),
-            "entry_high": None,
+            "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
             "leverage": leverage,
+            **_verified_stop_close(reading, raw_text),
         },
     }
 
@@ -175,13 +305,34 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
     """Arabic lines naming each blocker with its field, for the card of a record that cannot be replayed yet."""
     lines, seen = [], set()
     for code, field in blockers(record, raw_text):
-        base = REASON_AR.get(code, code)
+        base = REASON_AR.get(code) or REASON_AR.get(str(field)) or "سبب غير محدد في القراءة"
         label = _FIELD_AR.get(field.split("[")[0], field)
         line = f"{base} ({label})" if field not in ("record", "text", "contract", "reading") else base
+        if code == "UNREAD" and isinstance(record, dict) and record.get("unread_numbers"):
+            _legs = entry_leg_numbers(record, raw_text)
+            _rest = [str(n) for n in record["unread_numbers"] if str(n) not in _legs]
+            line = f"{base}: " + "، ".join(_rest[:6]) if _rest else base
+        if code == "MULTI_ENTRY":
+            line = f"{base}: " + "، ".join(sorted(entry_leg_numbers(record, raw_text)))
+        line = re.sub(r"\s*\((?:[A-Z][A-Z0-9_]{3,})\)\s*$", "", line)   # an internal code is never shown to the user
         if line not in seen:
             seen.add(line)
             lines.append(line)
+    _local = REASON_AR["AI_LOCAL_CONFLICT"]
+    if len(lines) > 1:   # the local parser is not a reader any more: its disagreement is shown only when it is the sole reason
+        lines = [x for x in lines if not x.startswith(_local)]
+    # The reason that names a left-out price always comes first, so a display cap never cuts it.
+    lines.sort(key=lambda x: 0 if ": " in x and any(ch.isdigit() for ch in x) else 1)
     return lines
+
+
+def unused_number_lines(record: Any) -> list:
+    """Information only: numbers in the post that the model did not use as plan values (context, exit price, ids)."""
+    if not isinstance(record, dict):
+        return []
+    legs = entry_leg_numbers(record, None)
+    rest = [str(n) for n in record.get("unread_numbers") or [] if str(n) not in legs and not str(n).endswith(".")]
+    return ["ℹ️ أرقام في النص لم يستخدمها النموذج كقيم للخطة: " + "، ".join(rest[:6])] if rest else []
 
 
 def assumption_lines(record: Any) -> list:

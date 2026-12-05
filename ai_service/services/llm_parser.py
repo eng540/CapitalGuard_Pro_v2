@@ -29,13 +29,32 @@ In ALL cases, extract the ORIGINAL trade setup parameters.
 
 Mapping Rules:
 - Side: "BUY", "LONG", "🟢", "📈" -> "LONG". "SELL", "SHORT", "🔴", "📉" -> "SHORT".
-- Entry: If multiple entries or a range, "entry" is the first number written and "entry_high" is the other end of the range
-  (the second number written). Separate entries (Entry 1: 100, Entry 2: 98) are NOT a range: "entry_high" is null unless the
-  text itself says range, zone, or writes two numbers joined by a dash or "to". Use null when the text states one entry.
+- Entry: when the post gives more than one entry price for the same trade (a range, a zone, "Entry 1 / Entry 2", or the entry
+  line written twice), "entry" is the first number written and "entry_high" is the second number written. A range or
+  zone (one order inside a stated range) is entry_kind ZONE; separate "Entry 1 / Entry 2" orders are LADDER. Never merge
+  or invent prices. Use null for "entry_high" only when the post states a single entry.
+- Completeness: read the whole post and account for every price in it. Each price is an entry, an entry_high, the stop loss
+  or a target. Never drop a price. A number with "%" is not a price. The asset is the ticker the post names.
 - Hold targets: a long-term / HODL / "hold" target, usually a range such as "HODL Target $0.38 - $0.50", is NOT a take-profit.
   Do not put it in "targets"; give it as "hold_target": {"low": 0.38, "high": 0.50} (null when absent).
 - Stop type: when the text says the stop is a candle CLOSE ("daily close below", "4H close", "إغلاق يومي"), set
-  "stop_close": "1d" (or "4h", "1h", "15m"); null when the stop is a plain price.
+  "stop_close": "1d" (or "4h", "2h", "1h", "30m", "15m"; "/1D" after a stop price also means 1d); null when the stop is a plain price. A stop stated on a timeframe
+  ("stop on daily timeframe", "SL 0.31 (4H)", "H1 close above") is also a candle-close stop: read it yourself and set
+  "stop_close". The system never guesses or fills a stop timeframe for you; if you leave it null it stays unread.
+- Target shares: when the post states how much to close at each target ("25% each", "50/30/20", "TP1 30%"), return each
+  target as {"price": number, "close_percent": number}, expanding "X% each" to X for every target. When the post states
+  no shares, return plain prices and never invent percentages (the system splits equally and labels it).
+- Meaning (read the whole post, say what it IS; never invent a number for it):
+  "message_kind": SIGNAL (a trade plan to enter; a post that states entry, stop and targets is ALWAYS a SIGNAL, even
+  when it also says "trade closed" or shows a result — the closing words then belong to event_kind), ANALYSIS (market
+  commentary with no explicit trade plan), UPDATE (a status
+  update of an earlier trade), CLOSED_REPORT (a report of a finished trade that does NOT state a usable entry/stop/targets
+  plan), TEST (a system test or "not a recommendation"
+  post), SHOWCASE (results or performance bragging). "entry_kind": MARKET (enter at the current price, no number needed),
+  LIMIT (one stated price), ZONE (one order inside a stated range), LADDER (several separate entry orders). "event_kind":
+  INITIAL (a new plan starting at the post; when the post carries a full plan, event_kind is INITIAL even if it also
+  reports that an earlier trade closed), LIVE_UPDATE (the trade is still open; a list of hit targets does not close it),
+  TARGET_HIT, CLOSED (the trade is finished and the post carries no new usable plan).
 - Targets: Extract all take-profit prices.
 - SL: Extract Stop Loss.
 
@@ -45,10 +64,13 @@ Output Format (Strict JSON):
   "side": "LONG",      // Must be LONG or SHORT
   "entry": 50000.0,    // Number only
   "stop_loss": 49000.0,// Number only
-  "entry_high": null,  // other end of an entry range, or null
+  "entry_high": null,  // second independent entry level, or null
   "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
   "hold_target": null, // {"low": number, "high": number} or null
-  "stop_close": null   // "1d" | "4h" | "1h" | "15m" or null
+  "stop_close": null,  // "1d" | "4h" | "2h" | "1h" | "30m" | "15m" or null
+  "message_kind": "SIGNAL", // SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
+  "entry_kind": "LIMIT",    // MARKET | LIMIT | ZONE | LADDER or null
+  "event_kind": "INITIAL"   // INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
 }
 
 If the text contains "Closed at" or "PnL", IGNORE the exit price and PnL. Extract the original Entry and Stop Loss.
@@ -58,7 +80,7 @@ If crucial data (Entry, SL, Asset) is missing, return {"error": "Missing data"}.
 def _build_google_payload(text):
     return {
         "contents": [{"parts": [{"text": SYSTEM_PROMPT_TEXT + "\n\nInput Text:\n" + text}]}],
-        "generationConfig": {"responseMimeType": "application/json"}
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0}
     }
 
 def _build_openai_payload(text, model=None):
@@ -115,7 +137,14 @@ def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
         if _present(data.get("side")) and _canonical_side(data["side"]):
             data["side"] = _canonical_side(data["side"])
         data["targets"] = normalize_targets(data.get("targets"))
-        return data if _financial_consistency_check(data) else None
+        # Owner 63130801: the conflict check never voids the model's reading; it stamps named REVIEW flags and the
+        # reading travels on (the bot gate names the conflict and decides provisional/review).
+        flags = _financial_consistency_check(data)
+        if any(f in ("ENTRY_INVALID", "STOP_LOSS_INVALID") for f in flags):
+            return None  # a price that is not a usable number is a malformed value, not a conflict: there is nothing to carry
+        if flags:
+            data["review_flags"] = flags
+        return data
     except Exception as exc:
         log.warning("LLM output normalization failed: %s", type(exc).__name__)
         return None

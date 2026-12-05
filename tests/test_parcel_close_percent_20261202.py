@@ -75,20 +75,11 @@ def test_the_marker_never_leaks_and_a_package_is_not_a_leverage_or_a_target():
     assert extract_leverage(PARSER.parsing_service._normalize_text(no_lev.replace("📦", "PKGSHARE").replace("%", "PCT"))) is None
 
 
-def test_ai_reading_of_the_real_message_no_longer_conflicts_with_the_local_one():
+def test_ai_reading_of_the_real_message_matches_the_local_one():
     """The production record had conflict close_percent_unbound (AI read 30/20/50, local read 0/0/100 observed)."""
-    from decimal import Decimal as D
-    from capitalguard.application.services import historical_ai_routing as r
-    hydrated = {"asset": "BTCUSDT", "side": "SHORT", "entry": D("91500"), "stop_loss": D("92000"),
-                "targets": [{"price": D("91300.0"), "close_percent": 30.0}, {"price": D("91200.0"), "close_percent": 20.0},
-                            {"price": D("91100.0"), "close_percent": 50.0}]}
     local = PARSER.parse(TEXT).data
-    assert r._observed_conflicts(local, hydrated) == []
-    # the allocation the parser read is what the model read: the stored reading keeps the same 30/20/50
+    # the allocation the parser reads is what the model read: the stored reading keeps the same 30/20/50
     assert [float(t["close_percent"]) for t in local["targets"]] == [30.0, 20.0, 50.0]
-    # a model that disagrees is still a reviewable conflict (not silently accepted)
-    hydrated["targets"][0]["close_percent"] = 40.0
-    assert "close_percent" in r._observed_conflicts(local, hydrated)
 
 
 # Receipt 141 / signal 51 (prod, 2026-12-02 12:14): the stored signal had close_percent 0/0 because the regex candidates do not read 📦.
@@ -112,29 +103,9 @@ Last Price: 87,000.00
 """
 
 
-def test_stored_signal_takes_the_local_shares_even_when_candidates_have_none():
+def test_no_share_is_taken_from_the_local_reader_any_more():
+    # Owner 50594998: the rules reader is stopped, so the package shares are never read locally.
     from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
     cands = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "87000.00", "close_percent": 0, "index": 2}]
-    out = M._with_local_package_shares(TEXT_141, cands)
-    assert [(t["price"], t["close_percent"], t["pct_observed"]) for t in out] == [("86900.00", 30.0, True), ("87000.00", 70.0, True)]
-
-
-def test_shares_not_applied_when_incomplete_or_prices_differ():
-    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
-    cands = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "87000.00", "close_percent": 0, "index": 2}]
-    assert M._with_local_package_shares(TEXT_141.replace(" 📦70%", ""), cands) == cands
-    other = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "88000.00", "close_percent": 0, "index": 2}]
-    assert M._with_local_package_shares(TEXT_141, other) == other
+    assert M._with_local_package_shares(TEXT_141, cands) == cands
     assert M._with_local_package_shares("", cands) == cands
-
-
-def test_shares_skipped_when_prices_repeat_and_failures_log_only_the_type(caplog):
-    import logging
-    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
-    dup_text = TEXT_141.replace("87,000.00 (0.7%)", "86,900.00 (0.7%)")
-    dup = [{"price": "86900.00", "close_percent": 0, "index": 1}, {"price": "86900.00", "close_percent": 0, "index": 2}]
-    assert M._with_local_package_shares(dup_text, dup) == dup
-    bad = [{"price": "not-a-number", "close_percent": 0, "index": 1}]
-    with caplog.at_level(logging.WARNING):
-        assert M._with_local_package_shares(TEXT_141, bad) == bad
-    assert "error_type=" in caplog.text and "not-a-number" not in caplog.text

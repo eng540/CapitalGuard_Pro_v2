@@ -24,6 +24,9 @@ class PerformanceService:
             "win_rate_pct": f"{win_rate.quantize(Decimal('0.01'), ROUND_HALF_UP)}%",
             "profit_factor": f"{profit_factor.quantize(Decimal('0.01'), ROUND_HALF_UP)}" if profit_factor != Decimal("inf") else "Infinite",
             "avg_trade_return_pct": f"{avg_trade_return.quantize(Decimal('0.01'), ROUND_HALF_UP)}%",
+            "weighted_trades": int(summary.get("weighted_trades") or 0),
+            "legacy_trades": int(summary.get("legacy_trades") or 0),
+            "incomplete_trades": int(summary.get("incomplete_trades") or 0),
             "data_source": "Activated Trade Price-Return Aggregate; not portfolio/capital return",
         }
     def get_trader_funnel_metrics(self, session: Session, user_id: int) -> Dict[str, Any]:

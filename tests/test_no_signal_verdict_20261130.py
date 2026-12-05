@@ -108,7 +108,7 @@ def test_all_routes_answering_no_signal_stays_a_plain_content_verdict(monkeypatc
 
 
 def test_parsing_manager_carries_the_count(monkeypatch):
-    async def fake(image_url):
+    async def fake(image_url, **kw):
         return {"__error_code__": "provider_unavailable", "no_signal_routes": 3}
 
     monkeypatch.setattr(parsing_manager.image_parser, "parse_with_vision", fake)
@@ -330,9 +330,8 @@ def test_routing_maps_malformed_output_to_non_signal_for_text_and_image():
         return reply
 
     loc = PARSER.parse(NOISE)
-    for fn in (lambda: hr_.route_text(loc, NOISE, call), lambda: hr_.route_text_ai_first(loc, NOISE, call)):
-        d = asyncio.run(fn())
-        assert (d.outcome, d.stage, d.failure_class) == (hr_.NON_SIGNAL, False, "AI_MALFORMED_OUTPUT")
+    d = asyncio.run(hr_.route_text_ai_first(loc, NOISE, call))
+    assert (d.outcome, d.stage, d.failure_class) == (hr_.NON_SIGNAL, False, "AI_MALFORMED_OUTPUT")
 
 
 def test_malformed_output_gets_exactly_one_retry_then_the_plain_verdict(db_session):

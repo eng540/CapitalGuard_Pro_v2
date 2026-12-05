@@ -36,9 +36,10 @@ class ParsingManager:
     يدير دورة حياة تحليل التوصية (بدون اتصال بقاعدة البيانات).
     """
 
-    def __init__(self, user_id: int, text: Optional[str] = None, image_url: Optional[str] = None, ai_only: bool = False):
+    def __init__(self, user_id: int, text: Optional[str] = None, image_url: Optional[str] = None, ai_only: bool = False, caption: Optional[str] = None):
         self.text = text or ""
         self.image_url = image_url or ""
+        self.caption = (caption or "").strip()
         self.user_id = user_id
         self.ai_only = bool(ai_only)
         self.model_info: Optional[Dict[str, str]] = None
@@ -161,7 +162,7 @@ class ParsingManager:
         # --- الخطوة 1: المسار الذكي (Vision) ---
         log.info(f"User {self.user_id}: Starting Vision model parse.")
         try:
-            vision_result = await image_parser.parse_with_vision(self.image_url)
+            vision_result = await image_parser.parse_with_vision(self.image_url, caption=self.caption)
             
             if vision_result and vision_result.get("__error_code__"):
                 self.error_code = vision_result["__error_code__"]

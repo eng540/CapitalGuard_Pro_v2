@@ -82,7 +82,7 @@ class ImageParsingService:
             log.error("Chart-levels proxy failed (%s)", type(e).__name__)
             return {"status": "error", "error_code": "ai_unreachable", "error": "Image analysis service is unreachable."}
 
-    async def parse_image_from_file_id(self, user_db_id: int, file_id: str) -> Dict[str, Any]:
+    async def parse_image_from_file_id(self, user_db_id: int, file_id: str, caption: Optional[str] = None) -> Dict[str, Any]:
         """Main method: Proxies request to AI service."""
         if not self.parse_image_url:
             return {"status": "error", "error_code": "image_service_not_configured", "error": "Image parsing service is not configured."}
@@ -95,7 +95,8 @@ class ImageParsingService:
         try:
             response = await self.http_client.post(
                 self.parse_image_url,
-                json={"user_id": user_db_id, "image_url": file_download_url}
+                json=({"user_id": user_db_id, "image_url": file_download_url, "caption": str(caption).strip()[:4000]}
+                      if caption and str(caption).strip() else {"user_id": user_db_id, "image_url": file_download_url})
             )
             
             if response.status_code >= 400:

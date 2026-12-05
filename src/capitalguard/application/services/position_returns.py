@@ -1,0 +1,82 @@
+"""D2 option A (owner 57319353): weighted return on an actual exits record, kept apart from the last-exit return,
+price return apart from margin return. Pure functions, no I/O. A position without an exits record is LEGACY_NO_EXITS:
+its stored percentage is never relabelled as weighted."""
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any, Optional, Sequence
+
+LEGACY = "LEGACY_NO_EXITS"
+WEIGHTED = "WEIGHTED_EXITS"
+INCOMPLETE = "EXITS_INCOMPLETE"
+
+
+def _d(v: Any) -> Optional[Decimal]:
+    try:
+        d = Decimal(str(v))
+    except Exception:
+        return None
+    return d if d.is_finite() else None
+
+
+def price_return_pct(entry: Any, exit_price: Any, side: str) -> Optional[Decimal]:
+    e, x = _d(entry), _d(exit_price)
+    if not e or e <= 0 or x is None or x <= 0:
+        return None
+    r = (x - e) / e * 100
+    return -r if str(side).upper() == "SHORT" else r
+
+
+def position_result(entry: Any, side: str, exits: Optional[Sequence[dict]], leverage: Any = None) -> dict:
+    """exits: [{"price":..., "pct":...}] where pct is the share of the ORIGINAL position closed there (0..100)."""
+    if not exits:
+        return {"basis": LEGACY, "weighted_price_return_pct": None, "last_exit_price_return_pct": None}
+    rows = []
+    for ex in exits:
+        p, w = _d(ex.get("price")), _d(ex.get("pct"))
+        if p is None or w is None or w <= 0 or price_return_pct(entry, p, side) is None:
+            return {"basis": INCOMPLETE, "weighted_price_return_pct": None, "last_exit_price_return_pct": None}
+        rows.append((p, w))
+    total = sum(w for _, w in rows)
+    last = price_return_pct(entry, rows[-1][0], side)
+    if total > 100:
+        return {"basis": INCOMPLETE, "weighted_price_return_pct": None, "last_exit_price_return_pct": last}
+    weighted = sum(price_return_pct(entry, p, side) * w for p, w in rows) / Decimal(100)
+    lev = _d(leverage)
+    return {"basis": WEIGHTED, "closed_pct": total, "open_pct": Decimal(100) - total,
+            "weighted_price_return_pct": weighted, "last_exit_price_return_pct": last,
+            "weighted_margin_return_pct": weighted * lev if lev and lev > 0 else None}
+
+
+_PARTIAL_PREFIXES = ("MANUAL_PARTIAL_CLOSE", "SOURCE_PARTIAL")
+
+
+def _is_partial(event_type: str) -> bool:
+    t = str(event_type or "")
+    return t in _PARTIAL_PREFIXES or (t.startswith("TP") and t.endswith("_HIT"))
+
+
+def exits_from_events(events: Sequence[Any], final_price: Any, final_pct: Any) -> list[dict]:
+    """Recorded partial exits (price + share) in time order, then the final exit that takes `final_pct`."""
+    rows = []
+    for e in sorted(events or [], key=lambda e: (getattr(e, "event_timestamp", None) is None, str(getattr(e, "event_timestamp", None) or ""), getattr(e, "id", 0) or 0)):
+        if not _is_partial(getattr(e, "event_type", "")):
+            continue
+        data = getattr(e, "event_data", None) or {}
+        pct = data.get("lifecycle_close_percent", data.get("amount"))
+        rows.append({"price": data.get("price"), "pct": pct})
+    rows.append({"price": final_price, "pct": final_pct})
+    return rows
+
+
+def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any, final_pct: Any,
+                 current_pnl: Any = None) -> dict:
+    """Fields to store when a UserTrade closes. If the exits record is not exactly the whole position, the old
+    behaviour is kept untouched and the basis says so: nothing is guessed."""
+    res = position_result(entry, side, exits_from_events(events, final_price, final_pct))
+    ok = res["basis"] == WEIGHTED and abs(Decimal(res["closed_pct"]) - Decimal(100)) < Decimal("0.05")
+    last = res.get("last_exit_price_return_pct")
+    q = lambda v: None if v is None else v.quantize(Decimal("0.0001"))
+    if ok:
+        return {"pnl_percentage": q(res["weighted_price_return_pct"]), "last_exit_pnl_percentage": q(last), "pnl_basis": WEIGHTED}
+    return {"pnl_percentage": None if current_pnl is None else current_pnl, "last_exit_pnl_percentage": q(last), "pnl_basis": INCOMPLETE}

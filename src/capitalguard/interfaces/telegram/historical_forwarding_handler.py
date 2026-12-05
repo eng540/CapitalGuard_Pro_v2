@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import threading
 import logging
 import os
@@ -18,7 +19,8 @@ from capitalguard.application.services.frictionless_ingestion_service import (
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
-from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text, route_text_ai_first
+from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
+from capitalguard.application.services import market_entry as market_entry_mod
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -68,6 +70,7 @@ SHADOW_WAIT_SECONDS = 45
 FINALIZE_TIMEOUT_SECONDS = 150
 PROVIDER_FAILURE_CLASSES = frozenset({"AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED", "AI_PROVIDER_UNAVAILABLE", "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED"})
 AI_UNAVAILABLE_REASON_AR = "خدمة قراءة الصور/النصوص بالذكاء الاصطناعي كانت غير متاحة وقت المعالجة، لذلك لم تُقرأ القيم. الرسالة محفوظة؛ أعد إرسالها لاحقًا."
+REVIEW_RECORD_MISSING_REASON_AR = "لم يُحفَظ سجل القراءة وقت المعالجة؛ الرسالة محفوظة وتحتاج مراجعة يدوية."
 PREVIEW_ACTION_PREFIX = "historical-preview"
 AUTO_PROGRESS_MESSAGE_KEY = "frictionless_auto_progress_message_id"
 AUTO_REPLY_TO_KEY = "frictionless_auto_reply_to_message_id"
@@ -139,7 +142,7 @@ async def _materialize_historical_content(db_session, db_user, receipt: Historic
     file_id = media.get("file_id")
     try:
         if file_id and image_result is None:
-            image_result = await ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id))
+            image_result = await ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id), caption=getattr(receipt, "raw_text", None))
         if file_id and isinstance(image_result, dict) and image_result.get("status") == "error" and image_result.get("error_code") in ("provider_unavailable", "provider_rate_limited"):
             # Marker only (a class, never provider text): lets the deferred re-read find a receipt the provider could not read.
             _m = dict(receipt.metadata_json or {})
@@ -262,11 +265,16 @@ def _receipt_review_reasons(session, receipt_id) -> list:
         if not receipt_id:
             return []
         receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
-        record = dict(getattr(receipt, "metadata_json", None) or {}).get("ai_routing")
+        md = dict(getattr(receipt, "metadata_json", None) or {})
+        record = md.get("ai_routing")
         reasons = review_reasons_ar(record)
         if not reasons and isinstance(record, dict) and record.get("failure_class") in PROVIDER_FAILURE_CLASSES:
             # The AI service was busy or down: say so, instead of the misleading "values did not match the text".
             return [AI_UNAVAILABLE_REASON_AR]
+        if not reasons and record is None and md.get("needs_review") is True:
+            # Staging set the review flag but the reading record was never stored: say that plainly instead of
+            # showing a review card with an empty reason list.
+            return [REVIEW_RECORD_MISSING_REASON_AR]
         return reasons
     except Exception:
         return []
@@ -297,12 +305,40 @@ def _spawn_shadow(receipt, raw_text, local, ai_url, user_id, live_decision=None)
             return
         # The live call just hit a provider limit or failure: do not add load right behind it.
         if live_hit_provider_limit(live_decision):
+            # Marker only (a class, never provider text): without it this receipt has no record and no retry job.
+            _m = dict(receipt.metadata_json or {})
+            if "ai_routing" not in _m and "ai_read_failure" not in _m:
+                _m["ai_read_failure"] = {"class": "provider_unavailable", "kind": "TEXT"}
+                receipt.metadata_json = _m
             return
         task = asyncio.get_running_loop().create_task(_shadow_ai_routing(receipt.id, raw_text, local, ai_url, user_id))
         _SHADOW_TASKS.add(task)
         task.add_done_callback(_SHADOW_TASKS.discard)
     except Exception as exc:
         log.warning("Historical AI shadow spawn failed: error_type=%s", type(exc).__name__)
+
+
+def _auto_slots(context) -> dict:
+    """Per-batch reply slots (progress message, reply-to, last forward time, finalize started).
+
+    They used to live in the single per-user user_data slot, so a second forward arriving while the first was still being
+    finalized overwrote or popped the first one's reply target: the card landed under the wrong post or under none."""
+    app = getattr(context, "application", None)
+    store = getattr(app, "bot_data", None) if app is not None else None
+    if store is None:
+        store = context.__dict__.setdefault("_auto_slots_fallback", {})
+        return store.setdefault("auto_slots", {})
+    return store.setdefault("auto_slots", {})
+
+
+def _reusable_auto_batch(context):
+    batch_id = context.user_data.get(AUTO_BATCH_KEY)
+    slot = _auto_slots(context).get(batch_id) if batch_id else None
+    if not slot or slot.get("started"):
+        return None
+    if time.monotonic() - slot.get("last_ts", 0) > AUTO_DEBOUNCE_SECONDS:
+        return None
+    return batch_id
 
 
 def _auto_job_name(chat_id: int, batch_id: int) -> str:
@@ -419,13 +455,14 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         await asyncio.wait(pending, timeout=SHADOW_WAIT_SECONDS)
 
     _cancel = threading.Event()
+    _slot = _auto_slots(context).setdefault(batch_id, {})
+    _slot["started"] = True  # a forward arriving from now on opens its own batch and its own reply target
 
     def _compute():
         # Synchronous DB, gate and replay work. It runs in a worker thread so a slow provider or query can never freeze the
         # update loop, /ready or other users; the caller bounds it with FINALIZE_TIMEOUT_SECONDS.
         with session_scope() as session:
             preview = FrictionlessIngestionService().preview(session, batch_id=batch_id)
-            parser = HistoricalParserService(ParsingService(ParsingRepository))
             parsed_count = 0
             partial_count = 0
             parsed_assets = []
@@ -446,113 +483,136 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             for record in preview.manifest.get("records", []):
                 if _cancel.is_set():
                     raise RuntimeError("finalize cancelled after timeout")  # timed out: roll the session back, write nothing more
-                record_metadata = record.get("metadata") or {}
-                temporal_decision = record_metadata.get("temporal_decision") or {}
-                if temporal_decision.get("mode"):
-                    temporal_modes[temporal_decision["mode"]] += 1
-                if temporal_decision.get("route"):
-                    temporal_routes[temporal_decision["route"]] += 1
-                if temporal_decision.get("mode"):
-                    review_actions_by_mode[temporal_decision["mode"]] = list(
-                        live_review.prepare(temporal_decision).allowed_actions
-                    )
-                temporal_reasons.update(temporal_decision.get("reason_codes") or [])
-                if temporal_decision.get("age_seconds") is not None:
-                    temporal_ages.append(temporal_decision["age_seconds"])
-                validation_status = str(record_metadata.get("validation_status") or "").upper()
-                duplicate_resolution = record_metadata.get("duplicate_resolution") or {}
-                canonical_signal = duplicate_resolution.get("canonical_signal") or {}
-                st_rec = None
-                if validation_status == "DUPLICATE" and duplicate_resolution:
-                    # A duplicate is identified strictly by source chat/message ID.
-                    # Never re-run the current parser: reuse the persisted canonical
-                    # signal and prior replay result so parser drift cannot change the
-                    # result shown to the user.
-                    parsed_status = "PARSED" if canonical_signal else "DUPLICATE"
-                    parsed_data = dict(canonical_signal)
-                    parsed_data["_duplicate_resolution"] = duplicate_resolution
-                else:
-                    st_rec = single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt)
-                    if st_rec is not None:
-                        # Single truth: the AI reading (stored as the semantic projection) is the only record. The local
-                        # parser never runs in this display path, so it cannot override the reading.
-                        parsed_status = ""
-                        parsed_data = {}
+                try:
+                    record_metadata = record.get("metadata") or {}
+                    temporal_decision = record_metadata.get("temporal_decision") or {}
+                    if temporal_decision.get("mode"):
+                        temporal_modes[temporal_decision["mode"]] += 1
+                    if temporal_decision.get("route"):
+                        temporal_routes[temporal_decision["route"]] += 1
+                    if temporal_decision.get("mode"):
+                        review_actions_by_mode[temporal_decision["mode"]] = list(
+                            live_review.prepare(temporal_decision).allowed_actions
+                        )
+                    temporal_reasons.update(temporal_decision.get("reason_codes") or [])
+                    if temporal_decision.get("age_seconds") is not None:
+                        temporal_ages.append(temporal_decision["age_seconds"])
+                    validation_status = str(record_metadata.get("validation_status") or "").upper()
+                    duplicate_resolution = record_metadata.get("duplicate_resolution") or {}
+                    canonical_signal = duplicate_resolution.get("canonical_signal") or {}
+                    st_rec = None
+                    if validation_status == "DUPLICATE" and duplicate_resolution:
+                        # A duplicate is identified strictly by source chat/message ID.
+                        # Never re-run the current parser: reuse the persisted canonical
+                        # signal and prior replay result so parser drift cannot change the
+                        # result shown to the user.
+                        parsed_status = "PARSED" if canonical_signal else "DUPLICATE"
+                        parsed_data = dict(canonical_signal)
+                        parsed_data["_duplicate_resolution"] = duplicate_resolution
                     else:
-                        parsed = parser.parse(record.get("raw_text"))
-                        parsed_status = parsed.parse_status
-                        parsed_data = dict(parsed.data or {}) if parsed_status == "PARSED" else {}
-                semantic_projection = record_metadata.get("semantic_projection") or ({} if canonical_signal else duplicate_resolution.get("previous_semantic_projection")) or {}
-                projection_canonical = semantic_projection.get("canonical") or {}
-                semantic_status = str(semantic_projection.get("status") or "").upper()
-                materialized_data = {
-                    "asset": projection_canonical.get("asset"),
-                    "side": projection_canonical.get("direction", projection_canonical.get("side")),
-                    "entry": projection_canonical.get("entry"),
-                    "stop_loss": projection_canonical.get("stop_loss"),
-                    "targets": projection_canonical.get("targets") or [],
-                    "market": projection_canonical.get("market"),
-                    "entry_high": projection_canonical.get("entry_high"),
-                }
-                if st_rec is not None:
-                    parsed_status = "PARSED" if semantic_status == "SUCCESS" else "PARTIAL"
-                    parsed_data = {**materialized_data, "semantic_status": semantic_status}
-                elif semantic_status == "SUCCESS":
-                    parsed_data = {**materialized_data, **parsed_data}
-                elif projection_canonical and (not parsed_data or (validation_status == "DUPLICATE" and not any(
-                    parsed_data.get(field) not in (None, "", [])
-                    for field in ("asset", "side", "entry", "stop_loss", "targets")
-                ))):  # a duplicate carries a "_duplicate_resolution" key, so emptiness is judged on the signal fields only
-                    parsed_data = {**materialized_data, "semantic_status": semantic_status}
-                parsed_data = _card_data_with_reading(
-                    parsed_data, materialized_data, record_metadata.get("decision_reading") or ({} if canonical_signal else duplicate_resolution.get("previous_decision_reading")) or {}, semantic_status
-                )
-                parsed_data = _mark_market_assumption(parsed_data, semantic_projection)
-                displayable = bool(parsed_data) and any(
-                    parsed_data.get(field) not in (None, "", [])
-                    for field in ("asset", "side", "entry", "stop_loss", "targets")
-                )
-                if displayable and not parsed_data.get("leverage") and (st_rec is None or st_rec.get("adapted_from")):
-                    _lev = extract_leverage(record.get("raw_text"))
-                    if _lev:
-                        parsed_data["leverage"] = _lev
-                is_complete = parsed_status == "PARSED" or semantic_status == "SUCCESS"
-                if is_complete:
-                    parsed_count += 1
-                else:
+                        st_rec = single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt)
+                        if st_rec is not None:
+                            # Single truth: the AI reading (stored as the semantic projection) is the only record. The local
+                            # parser never runs in this display path, so it cannot override the reading.
+                            parsed_status = ""
+                            parsed_data = {}
+                        else:
+                            parsed_status = ""  # rules reader stopped (owner 50594998): no local values in the display path
+                            parsed_data = {}
+                    semantic_projection = record_metadata.get("semantic_projection") or ({} if canonical_signal else duplicate_resolution.get("previous_semantic_projection")) or {}
+                    projection_canonical = semantic_projection.get("canonical") or {}
+                    semantic_status = str(semantic_projection.get("status") or "").upper()
+                    materialized_data = {
+                        "asset": projection_canonical.get("asset"),
+                        "side": projection_canonical.get("direction", projection_canonical.get("side")),
+                        "entry": projection_canonical.get("entry"),
+                        "stop_loss": projection_canonical.get("stop_loss"),
+                        "targets": projection_canonical.get("targets") or [],
+                        "market": projection_canonical.get("market"),
+                        "entry_high": projection_canonical.get("entry_high"),
+                        "stop_close": projection_canonical.get("stop_close"),   # D28(a): model value only, never filled from text
+                    }
+                    if st_rec is not None:
+                        parsed_status = "PARSED" if semantic_status == "SUCCESS" else "PARTIAL"
+                        parsed_data = {**materialized_data, "semantic_status": semantic_status}
+                    elif semantic_status == "SUCCESS":
+                        parsed_data = {**materialized_data, **parsed_data}
+                    elif projection_canonical and (not parsed_data or (validation_status == "DUPLICATE" and not any(
+                        parsed_data.get(field) not in (None, "", [])
+                        for field in ("asset", "side", "entry", "stop_loss", "targets")
+                    ))):  # a duplicate carries a "_duplicate_resolution" key, so emptiness is judged on the signal fields only
+                        parsed_data = {**materialized_data, "semantic_status": semantic_status}
+                    parsed_data = _card_data_with_reading(
+                        parsed_data, materialized_data, record_metadata.get("decision_reading") or ({} if canonical_signal else duplicate_resolution.get("previous_decision_reading")) or {}, semantic_status
+                    )
+                    parsed_data = _mark_market_assumption(parsed_data, semantic_projection)
+                    displayable = bool(parsed_data) and any(
+                        parsed_data.get(field) not in (None, "", [])
+                        for field in ("asset", "side", "entry", "stop_loss", "targets")
+                    )
+                    if displayable and not parsed_data.get("leverage") and (st_rec is None or st_rec.get("adapted_from")):
+                        _lev = extract_leverage(record.get("raw_text"))
+                        if _lev:
+                            parsed_data["leverage"] = _lev
+                    is_complete = parsed_status == "PARSED" or semantic_status == "SUCCESS"
+                    if is_complete:
+                        parsed_count += 1
+                    else:
+                        partial_count += 1
+                    outcome = parsed_data.get("financial_outcome") or {}
+                    if outcome.get("status"):
+                        financial_outcome_status[outcome["status"]] += 1
+                    financial_outcome_warnings.update(outcome.get("warnings") or [])
+                    gate = replay_gate.assess(
+                        parse_status=parsed_status,
+                        financial_outcome=outcome,
+                        market_data_available=False,
+                    )
+                    replay_gate_status[gate.status] += 1
+                    replay_gate_reasons.update(gate.reason_codes)
+                    asset = parsed_data.get("asset")
+                    display_result = (parsed_data, record, semantic_status or parsed_status)
+                    parsed_results.append(display_result)
+                    if displayable:
+                        if asset:
+                            parsed_assets.append(str(asset))
+                        extracted_item = dict(parsed_data)
+                        extracted_item["_receipt_id"] = record_metadata.get("forwarding_receipt_id")
+                        extracted_item["_semantic_status"] = semantic_projection.get("status")
+                        if parsed_data.get("semantic_status") == READING_STATUS and not single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt):
+                            extracted_item["_needs_review"] = True  # the card says: not matched with the source yet (single truth: only its own record decides)
+                        if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
+                            extracted_item["_needs_review"] = True
+                        extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
+                        extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
+                        _closed, _warn = closed_label_and_warnings(record, semantic_projection)
+                        _mt = (record or {}).get("raw_text") or ""
+                        _rt = ""
+                        if not _closed:
+                            # The manifest record may not carry the text; the stored receipt always does.
+                            try:
+                                _rid = record_metadata.get("forwarding_receipt_id")
+                                _rcp = session.get(HistoricalForwardReceipt, int(_rid)) if _rid is not None else None
+                                _rt = getattr(_rcp, "raw_text", None) or ""
+                                _closed = classify_closed_result(_rt)
+                            except Exception as exc:  # display only, never blocks the card
+                                log.warning("closed-result fallback failed (%s)", type(exc).__name__)
+                        # Counts only (no text): why a closed-trade card does or does not carry its label.
+                        log.warning("closed-result label: manifest_len=%s receipt_len=%s marker_in_manifest=%s marker_in_receipt=%s found=%s",
+                                    len(_mt), len(_rt), bool(re.search(r"trade\s*closed|final\s*close|net\s*result", _mt, re.I)),
+                                    bool(re.search(r"trade\s*closed|final\s*close|net\s*result", _rt, re.I)), bool(_closed))
+                        if _closed:
+                            extracted_item["_closed_result"] = _closed
+                            closed_result_count += 1
+                        extracted_item["_value_warnings"] = _warn
+                        extracted_items.append(extracted_item)
+                except Exception as _exc:
+                    # One broken record must never take down the cards of the others in the same batch.
+                    import traceback as _tb
+                    _fr = _tb.extract_tb(_exc.__traceback__)[-1]
+                    log.error("Finalize record skipped: error_type=%s at=%s:%s receipt_id=%s", type(_exc).__name__, _fr.filename.rsplit('/', 1)[-1], _fr.lineno, (record.get('metadata') or {}).get('forwarding_receipt_id'))
                     partial_count += 1
-                outcome = parsed_data.get("financial_outcome") or {}
-                if outcome.get("status"):
-                    financial_outcome_status[outcome["status"]] += 1
-                financial_outcome_warnings.update(outcome.get("warnings") or [])
-                gate = replay_gate.assess(
-                    parse_status=parsed_status,
-                    financial_outcome=outcome,
-                    market_data_available=False,
-                )
-                replay_gate_status[gate.status] += 1
-                replay_gate_reasons.update(gate.reason_codes)
-                asset = parsed_data.get("asset")
-                display_result = (parsed_data, record, semantic_status or parsed_status)
-                parsed_results.append(display_result)
-                if displayable:
-                    if asset:
-                        parsed_assets.append(str(asset))
-                    extracted_item = dict(parsed_data)
-                    extracted_item["_receipt_id"] = record_metadata.get("forwarding_receipt_id")
-                    extracted_item["_semantic_status"] = semantic_projection.get("status")
-                    if parsed_data.get("semantic_status") == READING_STATUS and not single_truth_record(session, record_metadata.get("forwarding_receipt_id"), HistoricalForwardReceipt):
-                        extracted_item["_needs_review"] = True  # the card says: not matched with the source yet (single truth: only its own record decides)
-                    if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
-                        extracted_item["_needs_review"] = True
-                    extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
-                    extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
-                    _closed, _warn = closed_label_and_warnings(record, semantic_projection)
-                    if _closed:
-                        extracted_item["_closed_result"] = _closed
-                        closed_result_count += 1
-                    extracted_item["_value_warnings"] = _warn
-                    extracted_items.append(extracted_item)
+                    continue
             forwarding_service = HistoricalForwardingService()
             auto_progression = forwarding_service.auto_progress_canonical_batch(
                 session,
@@ -730,7 +790,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
 
     try:
         text, markup = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
-        progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
+        progress_message_id = _slot.get("progress")
         if progress_message_id:
             edited = await _safe_edit_historical_message(
                 context.bot,
@@ -742,7 +802,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             edited = False
         if not edited:
-            await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY))
+            await _send_historical_html(context.bot, chat_id=chat_id, text=text, reply_markup=markup, reply_to_message_id=_slot.get("reply_to"))
     except Exception as exc:
         _cancel.set()  # a still-running worker stops at its next record and rolls back
         log.error("Automatic historical batch finalization failed for batch %s: error_type=%s", batch_id, type(exc).__name__)
@@ -751,7 +811,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             if isinstance(exc, asyncio.TimeoutError)
             else "⚠️ تعذر تجهيز النتيجة الآن. تم حفظ الرسالة ويمكن إعادة المحاولة لاحقًا."
         )
-        progress_message_id = context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY)
+        progress_message_id = _slot.get("progress")
         if progress_message_id:
             edited = await _safe_edit_historical_message(
                 context.bot,
@@ -763,12 +823,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             edited = False
         if not edited:
-            await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=context.user_data.get(AUTO_REPLY_TO_KEY), allow_sending_without_reply=True)
+            await context.bot.send_message(chat_id=chat_id, text=error_text, reply_to_message_id=_slot.get("reply_to"), allow_sending_without_reply=True)
     finally:
+        _auto_slots(context).pop(batch_id, None)
         if context.user_data.get(AUTO_BATCH_KEY) == batch_id:
             context.user_data.pop(AUTO_BATCH_KEY, None)
-        context.user_data.pop(AUTO_PROGRESS_MESSAGE_KEY, None)
-        context.user_data.pop(AUTO_REPLY_TO_KEY, None)
 
 
 def _json_safe_reading(data) -> dict:
@@ -812,6 +871,8 @@ def _card_data_with_reading(parsed_data: dict, materialized_data: dict, reading:
     high = (materialized_data or {}).get("entry_high")
     if high and not merged.get("entry_high") and str((materialized_data or {}).get("entry")) == str(merged.get("entry")):
         merged["entry_high"] = high  # same entry in both sources: the stated range's second price is display-only
+    if (materialized_data or {}).get("stop_close") and not merged.get("stop_close"):
+        merged["stop_close"] = materialized_data["stop_close"]
     merged["semantic_status"] = READING_STATUS
     return merged
 
@@ -1010,6 +1071,67 @@ def unverified_reading_text(data) -> str:
     )
 
 
+def current_price_entry_review_text(data) -> str:
+    """One precise review notice for a chart photo whose caption says 'enter at the current price': the entry number in
+    the reading was estimated from the picture, not written by the analyst, so no simulation is run on it (owner
+    59212842: an entry without a stated price is never simulated or guessed)."""
+    d = checked_reading(data) or {}
+    targets = d.get("targets") or []
+    t_txt = "  ".join(f"{i}) {_price_text(t)}" for i, t in enumerate(targets, 1)) or "-"
+    side = {"LONG": "شراء (LONG)", "SHORT": "بيع (SHORT)"}.get(str(d.get("side") or "").upper(), "-")
+    return (
+        "⚠️ تحتاج الرسالة مراجعة: الدخول «بالسعر الحالي» بلا سعر مكتوب.\n"
+        "الأرقام التالية قُرئت من الشارت (غير مؤكدة):\n"
+        f"الأصل: {d.get('asset') or '-'} | الاتجاه: {side}\n"
+        f"وقف الخسارة: {_price_text(d.get('stop_loss')) if d.get('stop_loss') is not None else '-'}\n"
+        f"الأهداف: {t_txt}\n"
+        "لم تُنشأ توصية ولم تُشغّل محاكاة. أعد إرسال الرسالة مع سعر الدخول مكتوباً."
+    )
+
+
+async def market_entry_price(raw_text, post_time, symbols=None):
+    """The market entry for a post whose entry is the current price: the open of the decision candle (first candle at or
+    after the post time), FUTURES first then SPOT (the replay's series order). None when no candle can be found."""
+    if post_time is None:
+        return None
+    import asyncio
+    from datetime import timedelta
+    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+    provider = BinanceHistoricalOhlcvProvider()
+    for symbol in (symbols or market_entry_mod.candidate_symbols(raw_text)):
+        for market in ("FUTURES", "SPOT"):
+            try:
+                candles, _endpoint, _coverage = await asyncio.to_thread(
+                    provider.fetch_with_coverage, asset=symbol, market=market, interval="1m",
+                    start=post_time, end=post_time + timedelta(minutes=4), limit=10)
+            except Exception as exc:
+                log.info("market entry candle not available: market=%s error_type=%s", market, type(exc).__name__)
+                continue
+            found = market_entry_mod.resolve_market_entry(candles, post_time)
+            if found:
+                return {"price": format(found[0], "f"), "source": found[1], "asset": symbol, "market": market, "at": post_time.isoformat()}
+    return None
+
+
+async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20, symbols=None):
+    """A fresh post has no decision candle yet (it opens up to a minute after the post). Wait for it, a few bounded tries,
+    only when the post is recent; an old post is looked up once."""
+    import asyncio
+    from datetime import datetime, timezone
+    found = await market_entry_price(raw_text, post_time, symbols=symbols)
+    if found or post_time is None:
+        return found
+    pt = post_time if post_time.tzinfo else post_time.replace(tzinfo=timezone.utc)
+    for _ in range(attempts - 1):
+        if (datetime.now(timezone.utc) - pt).total_seconds() > 300:
+            break
+        await asyncio.sleep(pause)
+        found = await market_entry_price(raw_text, post_time, symbols=symbols)
+        if found:
+            return found
+    return None
+
+
 @uow_transaction
 @require_active_user
 async def direct_historical_forward_handler(
@@ -1051,19 +1173,51 @@ async def direct_historical_forward_handler(
             if live_rec is None and decision.stage:
                 live_rec = {"mode": _ST_MODE, "needs_review": True, "reasons": []}
         else:
-            # Routing contract (historical_ai_routing): local parser first, AI service only when local is not PARSED.
-            # Non-signal and provider failure are separate outcomes and are rejected BEFORE anything is staged.
-            local = HistoricalParserService(ParsingService(ParsingRepository)).parse(forwarded_input.raw_text)
-            if ai_first_live() and ai_url:
-                # AI-first (single setting HISTORICAL_AI_ROUTING_MODE=AI_FIRST): the AI reading leads, the engines validate,
-                # the local parser is the fallback when AI is unavailable. Default OFF = the existing local-first path.
-                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
-                decision = await route_text_ai_first(local, forwarded_input.raw_text, _call)
-                # Verify the AI reading against the source BEFORE staging: an unbound price makes it PARTIAL (review).
-                decision, _contract = gate_ai_decision(decision, forwarded_input.raw_text, local)
-                live_rec = live_record(decision, forwarded_input.raw_text, local, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+            # Owner order 50594998: AI is the only reader. The local rules reader never runs; an AI failure is deferred
+            # (waiting card + sweeper retry), never answered with a rules reading.
+            if not ai_url:
+                decision = RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "ai_service", {}, "AI_PROVIDER_UNAVAILABLE")
+                live_rec = None
             else:
-                decision = await route_text(local, forwarded_input.raw_text, make_http_ai_call(ai_url, db_user.id) if ai_url else None)
+                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
+                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call)
+                _market_entry = None
+                _d = decision.data if isinstance(decision.data, dict) else {}
+                if decision.stage and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+                    # The model decides (register D04, removal plan 59996907): entry at the current price with no number.
+                    # No text regex: the reading says MARKET/ZONE, and only then is the post-time candle price fetched.
+                    _asset = str(_d.get("asset") or "").upper()
+                    _found = await (market_entry_price_waiting if not (forwarded_input.metadata or {}).get("media") else market_entry_price)(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset] if _asset else None)
+                    if _found and str(_found["asset"]).upper() == _asset:
+                        _market_entry = _found
+                        if str(_d.get("entry_kind") or "").upper() == "ZONE" and _d.get("entry_high") not in (None, ""):
+                            _market_entry["zone_to"] = str(_d["entry_high"])  # the model read the zone's far edge
+                        _d["entry"] = _market_entry["price"]
+                        from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
+                        _rep = FinancialConsistencyService().check(side=_d.get("side"), entry=_d["entry"], stop_loss=_d.get("stop_loss"), targets=_d.get("targets"))
+                        _d["financial_consistency"] = {"is_consistent": _rep.is_consistent, "errors": list(_rep.errors), "warnings": list(_rep.warnings)}
+                        if not _rep.is_consistent:
+                            _market_entry = None   # the candle price contradicts the plan: never simulated silently
+                            _d["entry"] = None
+                    elif not (forwarded_input.metadata or {}).get("media"):
+                        # Never a bare "no analyzable recommendation": say exactly what is missing. Nothing saved or simulated.
+                        if verdict_already_sent(db_session):
+                            return
+                        mark_retry_done(db_session)
+                        await message.reply_text("⚠️ الدخول في الرسالة بالسعر الحالي دون رقم، وتعذّر الحصول على سعر شمعة وقت النشر (الشمعة غير متاحة بعد أو الرمز غير معروف في البورصة). لم تُحفظ توصية ولم تُشغّل محاكاة؛ أعد التوجيه بعد دقيقتين.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                        return
+                _text_for_check = market_entry_mod.augmented_text(forwarded_input.raw_text, _market_entry)
+                decision, _contract = gate_ai_decision(decision, _text_for_check, NO_LOCAL)
+                live_rec = live_record(decision, _text_for_check, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+                if _market_entry:
+                    live_rec["market_entry"] = _market_entry
+                elif decision.stage and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+                    live_rec["needs_review"] = True   # market entry whose candle price was not usable: never simulated silently
+                if _unread:
+                    live_rec["unread_numbers"] = _unread[:8]
+                    from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
+                    live_rec["entry_legs"] = sorted(entry_leg_numbers(live_rec, forwarded_input.raw_text))
+                    live_rec["needs_review"] = True
         log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
         if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":
             # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.
@@ -1108,7 +1262,7 @@ async def direct_historical_forward_handler(
     if file_id and (decision is None or not decision.stage):
         # Photo whose text (if any) did not carry the signal: classify the image BEFORE staging.
         image_decision = await route_image(
-            lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)),
+            lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id), caption=getattr(forwarded_input, "raw_text", None)),
             chart_levels_allowed=chart_levels_allowed_for(message.chat_id),  # lab review chats only; decision layer
         )
         log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
@@ -1145,6 +1299,32 @@ async def direct_historical_forward_handler(
             )
             return
         image_result = image_decision.image_result
+        if decision is not None and not decision.stage:
+            # The caption alone was not a signal: its (empty) reading must not stay as the record of this receipt, or the
+            # card shows "reader did not complete" beside the values the image gave.
+            live_rec = None
+            _img0 = image_result.get("data") if isinstance(image_result.get("data"), dict) else {}
+            if isinstance(image_result, dict) and str(_img0.get("entry_kind") or "").upper() in {"MARKET", "ZONE"} and _img0.get("entry") in (None, "", 0):
+                # The model decides (register D04, removal plan 59996907): the vision reading says the entry is the
+                # current price with no number, so the entry is the post-time candle price, never a number read from
+                # the picture. No caption regex.
+                _img = _img0
+                _asset = str(_img.get("asset") or "").upper().replace("/", "").replace("-", "")
+                if _asset and not _asset.endswith(("USDT", "USDC")):
+                    _asset += "USDT"
+                _me = None
+                if _asset:
+                    _me = await market_entry_price(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset])
+                if _me:
+                    if str(_img0.get("entry_kind") or "").upper() == "ZONE" and _img.get("entry_high") not in (None, ""):
+                        _me["zone_to"] = str(_img["entry_high"])
+                    image_result = {**image_result, "data": {**_img, "entry": _me["price"], "entry_note": market_entry_mod.card_note(_me)}, "market_entry": _me}
+                else:
+                    if verdict_already_sent(db_session):
+                        return
+                    mark_retry_done(db_session)
+                    await message.reply_text(current_price_entry_review_text(image_result.get("data")), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                    return
     if details.get("source_chat_id") is None:
         # No verifiable channel origin: never stage (staging rejects it and the card came out empty). Show the reading.
         reading = None
@@ -1171,7 +1351,7 @@ async def direct_historical_forward_handler(
         db_session,
         source=source,
         requested_by_user_id=db_user.id,
-        existing_batch_id=context.user_data.get(AUTO_BATCH_KEY),
+        existing_batch_id=_reusable_auto_batch(context),
     )
     parsed_payload = None
     current_price = None
@@ -1214,10 +1394,23 @@ async def direct_historical_forward_handler(
             except Exception as exc:
                 log.warning("Decision reading not stored: error_type=%s", type(exc).__name__)
     st_stored = None
-    if live_rec is not None and live_rec.get("mode") == _ST_MODE and getattr(receipt, "id", None):
-        # Single truth: the record is the canonical reading, so it is written BEFORE materialization reads it.
+    if live_rec is not None and getattr(receipt, "id", None):
+        # The AI reading is the canonical record for every mode, so it is written BEFORE materialization reads it
+        # (it used to be written after, so the projection and the replay gate were built without it).
         st_stored = store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt)
-    await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
+    try:
+        await _materialize_historical_content(db_session, db_user, receipt, image_result=image_result)
+    except Exception:
+        if st_stored == WRITTEN and live_rec.get("mode") != _ST_MODE and not live_rec.get("failure_class"):
+            # The early record must not make a failed receipt look finished to the retry sweeper: take it back.
+            try:
+                md = dict(getattr(receipt, "metadata_json", None) or {})
+                md.pop("ai_routing", None)
+                receipt.metadata_json = md
+                db_session.flush()
+            except Exception as exc:
+                log.warning("Early AI record rollback failed: error_type=%s", type(exc).__name__)
+        raise
     # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
     if not single_truth_live():
         _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
@@ -1234,11 +1427,13 @@ async def direct_historical_forward_handler(
             except Exception as exc:
                 log.warning("Live AI-first review flag failed: error_type=%s", type(exc).__name__)
     context.user_data[AUTO_BATCH_KEY] = batch.id
-
-    if not context.user_data.get(AUTO_PROGRESS_MESSAGE_KEY):
+    _slots = _auto_slots(context)
+    _slot = _slots.setdefault(batch.id, {})
+    _slot["last_ts"] = time.monotonic()
+    if not _slot.get("progress"):
         progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
-        context.user_data[AUTO_PROGRESS_MESSAGE_KEY] = progress_message.message_id
-        context.user_data[AUTO_REPLY_TO_KEY] = message.message_id
+        _slot["progress"] = progress_message.message_id
+        _slot["reply_to"] = message.message_id
 
     job_name = _auto_job_name(message.chat_id, batch.id)
     for job in context.job_queue.get_jobs_by_name(job_name):

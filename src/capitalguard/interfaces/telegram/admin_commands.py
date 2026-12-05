@@ -593,6 +593,99 @@ async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         _EVAL_TASKS.discard("PENDING")
 
 
+async def inspect_receipt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /inspect_receipt <source_message_id>: stored AI reading, contract status and simulated events."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.historical_inspect_service import inspect_receipt
+    from capitalguard.infrastructure.db.uow import session_scope
+    args = [a for a in (context.args or []) if a.isdigit()]
+    if not args:
+        await update.message.reply_text("الاستخدام: /inspect_receipt <معرّف الرسالة في المصدر>")
+        return
+
+    def _run():
+        with session_scope() as s:
+            return inspect_receipt(s, int(args[0]))
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("inspect_receipt failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر الفحص ({type(exc).__name__})."
+    await update.message.reply_text(text)
+
+
+async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only. /purge_forwarded = dry run (counts only). /purge_forwarded execute <total> = backup tables + one-transaction
+    delete of forwarded/historical-ingested recommendations and what derives only from them (owner 59674055)."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services import historical_purge_service as P
+    from capitalguard.infrastructure.db.uow import session_scope
+    args = [a for a in (context.args or []) if a]
+    msg = update.message
+    if args and args[0] == "ids":
+        # Partial purge: only the receipts of these source message ids (and what derives only from them).
+        rest = args[1:]
+        execute = bool(rest) and rest[0] == "execute"
+        if execute:
+            rest = rest[1:]
+            if not rest or not rest[0].isdigit():
+                await msg.reply_text("الاستخدام: /purge_forwarded ids execute <المجموع> <معرّفات المنشورات...>")
+                return
+            expected, rest = int(rest[0]), rest[1:]
+        ids = [int(x) for x in rest if x.isdigit()]
+        if not ids or len(ids) != len(rest):
+            await msg.reply_text("الاستخدام: /purge_forwarded ids <معرّفات المنشورات...> (جرد) أو /purge_forwarded ids execute <المجموع> <معرّفات...>")
+            return
+        if not execute:
+            def _pdry():
+                with session_scope() as s:
+                    return P.partial_dry_run(s, ids)
+            r = await asyncio.to_thread(_pdry)
+            await msg.reply_text("جرد حذف جزئي (لم يُحذف شيء):\n" + P.format_counts(r["counts"]) + f"\nالمجموع: {r['total']}\nالإيصالات (رقم:قناة/منشور): " + ("، ".join(r["receipts"]) or "لا شيء") + f"\nللتنفيذ: /purge_forwarded ids execute {r['total']} " + " ".join(str(i) for i in ids))
+            return
+        def _prun():
+            with session_scope() as s:
+                return P.partial_execute(s, ids, expected)
+        try:
+            r = await asyncio.to_thread(_prun)
+        except P.PurgeAborted as exc:
+            await msg.reply_text(f"أُلغي التنفيذ ولم يتغير شيء: {str(exc)[:120]}")
+            return
+        except Exception as exc:
+            log.warning("purge_forwarded partial failed: error_type=%s", type(exc).__name__)
+            await msg.reply_text(f"فشل التنفيذ ولم يتغير شيء ({type(exc).__name__}).")
+            return
+        await msg.reply_text("تم الحذف الجزئي في معاملة واحدة.\nالمحذوف:\n" + P.format_counts(r["deleted"]) + f"\nالمجموع: {r['total']}\nنسخ احتياطية: bk_p_{r['stamp']}_* بنفس الأعداد.")
+        return
+    if not args:
+        def _dry():
+            with session_scope() as s:
+                return P.dry_run(s)
+        r = await asyncio.to_thread(_dry)
+        await msg.reply_text("جرد للحذف (لم يُحذف شيء):\n" + P.format_counts(r["counts"]) + f"\nالمجموع: {r['total']}\nللتنفيذ بعد أخذ /backup: /purge_forwarded execute {r['total']}")
+        return
+    if len(args) == 2 and args[0] == "execute" and args[1].isdigit():
+        def _run():
+            with session_scope() as s:
+                return P.execute(s, int(args[1]))
+        try:
+            r = await asyncio.to_thread(_run)
+        except P.PurgeAborted as exc:
+            await msg.reply_text(f"أُلغي التنفيذ ولم يتغير شيء: {str(exc)[:120]}")
+            return
+        except Exception as exc:
+            log.warning("purge_forwarded failed: error_type=%s", type(exc).__name__)
+            await msg.reply_text(f"فشل التنفيذ ولم يتغير شيء ({type(exc).__name__}).")
+            return
+        await msg.reply_text("تم الحذف في معاملة واحدة.\nالمحذوف:\n" + P.format_counts(r["deleted"]) + f"\nالمجموع: {r['total']}\nنسخ احتياطية: bk_{r['stamp']}_* بنفس الأعداد.\nبعد الحذف: كل الأعداد صفر.")
+        return
+    await msg.reply_text("الاستخدام: /purge_forwarded (جرد) أو /purge_forwarded execute <المجموع>")
+
+
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
     if not ADMIN_USERNAMES:
@@ -615,6 +708,8 @@ def register_admin_commands(app: Application) -> None:
 
     # أوامر النسخ الاحتياطي
     app.add_handler(CommandHandler("backup", cmd_backup, filters=admin_filter))
+    app.add_handler(CommandHandler("purge_forwarded", purge_forwarded_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("inspect_receipt", inspect_receipt_cmd, filters=admin_filter))
 
     # استلام ملف .sql لطلب الاسترجاع (Step 1)
     app.add_handler(

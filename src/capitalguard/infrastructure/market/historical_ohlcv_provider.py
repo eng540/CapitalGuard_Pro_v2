@@ -102,7 +102,38 @@ class BinanceHistoricalOhlcvProvider:
             candle_times=(candle.open_time for candle in candles),
             interval=interval_duration,
         )
+        coverage = self._exclusive_end_intraday_coverage(coverage, candles, start_utc, end_utc, interval_duration)
         return candles, endpoint, coverage
+
+    @staticmethod
+    def _exclusive_end_intraday_coverage(coverage, candles, start_utc, end_utc, interval_duration):
+        """Intraday windows are asked with an exclusive end (23:59:59.999999 for a full day), so the candle that OPENS at the
+        window start belongs to the window and the one that opens at the end boundary does not. The coverage grid labels
+        the other way round (start+1m..end), which made every complete multi-day minute fetch look PARTIAL_WINDOW (1440 of 1440
+        candles) and turned every post-activation old replay into 'open / data ended'. Re-evaluate by open time ONLY when
+        every open minute inside the window is present; any real gap keeps the original verdict."""
+        if interval_duration >= timedelta(days=1) or not candles:
+            return coverage
+        step = interval_duration
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        steps = -((epoch - start_utc) // step)  # ceil((start - epoch) / step)
+        first = epoch + step * steps
+        last_steps = (end_utc - epoch) // step
+        last = epoch + step * last_steps
+        if last + step - timedelta(microseconds=1) > end_utc:
+            last -= step  # the candle opened at `last` would still be running at the exclusive end
+        if last < first:
+            return coverage
+        expected = int((last - first) // step) + 1
+        opens = {candle.open_time for candle in candles}
+        if any((first + step * index) not in opens for index in range(expected)):
+            return coverage
+        return calculate_historical_coverage(
+            requested_start=first - timedelta(microseconds=1),
+            requested_end=last + step - timedelta(microseconds=1),
+            candle_times=(first + step * index for index in range(expected)),
+            interval=step,
+        )
 
     def fetch_daily(
         self,
@@ -122,6 +153,11 @@ class BinanceHistoricalOhlcvProvider:
         """
         start_utc, end_utc = self._normalize_bounds(start, end)
         aligned_start = start_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        if end_utc == end_utc.replace(hour=0, minute=0, second=0, microsecond=0):
+            # An end exactly on a UTC midnight is the NEXT window's first daily candle (windows are chunked back to back).
+            # The provider treats end as inclusive, so after the last candle its paging would request start == end and the
+            # bounds validator rejects it (old posts spanning more than one 365-day chunk). Keep the window to the day before.
+            end_utc = end_utc - timedelta(microseconds=1)
         return self.fetch_with_coverage(
             asset=asset,
             market=market,
@@ -142,8 +178,9 @@ class BinanceHistoricalOhlcvProvider:
         """Fetch exactly one bounded critical-day minute window; never targets the next day."""
         start_utc, end_utc = self._normalize_bounds(start, end)
         day_end = start_utc.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        bounded_end = min(end_utc, day_end) - timedelta(microseconds=1)
-        bounded_end = bounded_end.replace(second=0, microsecond=0)
+        # Floor to the completed-minute grid FIRST, then step back one microsecond so the still-open minute is excluded.
+        # (Flooring after the step lost a whole minute: a post made in the last completed minute got start >= end.)
+        bounded_end = min(end_utc, day_end).replace(second=0, microsecond=0) - timedelta(microseconds=1)
         return self.fetch_with_coverage(
             asset=asset,
             market=market,

@@ -89,12 +89,12 @@ class HistoricalWebIntakeService:
         return [field for field in required if not data.get(field)]
 
     def _preview_without_source(self, raw_text: str | None) -> dict[str, Any]:
-        parsed = self.parser.parse(raw_text or "")
-        data = parsed.data or {}
-        missing = self._missing_from_parser(data) if parsed.parse_status == "PARSED" else ["parse"]
+        # Rules reader stopped (owner 50594998): a web preview has no reading until the AI reads it.
+        data: dict[str, Any] = {}
+        missing = ["parse"]
         return {
-            "status": "SUCCESS" if parsed.parse_status == "PARSED" and not missing else "INCOMPLETE",
-            "parse_status": parsed.parse_status,
+            "status": "INCOMPLETE",
+            "parse_status": "AWAITING_AI_READING",
             "canonical": data,
             "missing_fields": missing,
             "conflicting_fields": data.get("conflicting_fields", []),
@@ -111,6 +111,20 @@ class HistoricalWebIntakeService:
         direct_preview = metadata.get("historical_preview")
         if isinstance(direct_preview, dict) and direct_preview:
             return direct_preview
+        routing = metadata.get("ai_routing")
+        reading = (routing or {}).get("final_reading") if isinstance(routing, dict) else None
+        if isinstance(reading, dict) and routing.get("outcome") == "AI_PARSED" and reading.get("asset"):
+            # The AI reading stored for this receipt is the preview; nothing is read locally.
+            canonical = {k: v for k, v in reading.items() if v not in (None, "", [])}
+            return {
+                "status": "INCOMPLETE" if routing.get("needs_review") else "READY",
+                "parse_status": "AI_READING",
+                "canonical": canonical,
+                "missing_fields": self._missing_from_parser(canonical),
+                "conflicting_fields": [],
+                "source_verification": self._source_verification(receipt, metadata),
+                "extraction_source": "AI_READING",
+            }
         revision = session.execute(
             select(HistoricalMessageRevision)
             .where(HistoricalMessageRevision.receipt_id == receipt.id)

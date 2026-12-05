@@ -28,6 +28,7 @@ Rules, in order of importance:
    Targets written as multiples ("Targets - 2x - 10x") are gain multiples, never prices: a message with only multiple targets has no numeric targets, return an empty targets list.
    A price may carry a suffix: "$64.5k" means 64500. Return the full number and quote the original words.
 5. stop_loss: the stop/invalidation price. If the stop is written like "H4 close above $4" the price is 4 and the evidence is that phrase.
+   stop_close: ONLY when the message says the stop works on a candle CLOSE ("daily close below", "close on the 4H", "إغلاق يومي", "مشروط بإغلاق 1D"), return {"value": "1d", "4h", "2h", "1h", "30m", "15m" (the timeframe written, as number+m/h/d), "evidence": the exact words, which must contain both the close word and the timeframe}. A plain stop price, with no close condition written, is {"value": null, "evidence": ""}. Never infer it.
 6. side: set side.source to STATED only if the message contains a direction word (long, short, buy, sell, بيع, شراء). Otherwise, when entries/stop/targets make the direction unambiguous, give it with source INFERRED_FROM_PRICES and leave evidence empty; else null with source NONE. A message with "Spot" and a stop below the entry is LONG; the word "Spot" alone is not a direction.
 7. market: SPOT or FUTURES only if the message says so (spot, futures, perp); otherwise null. Never guess it from the asset or leverage.
 8. asset: the base symbol as the message writes it (e.g. "ONDO", "ETH"); add USDT as quote only if the message says the pair; otherwise return the symbol alone.
@@ -41,6 +42,7 @@ Return exactly this JSON and nothing else:
  "entries":[{"price":"0.3297","price_to":null,"pct":50,"evidence":"Entry 1 - 0.3297 (50%)"}],
  "stop_loss":{"value":"0.2902","evidence":"Stoploss - 0.2902"},
  "targets":[{"price":"0.343","price_to":null,"pct":40,"evidence":"TP1: 0.343 (4.0%) 📦40%"}],
+ "stop_close":{"value":null,"evidence":""},
  "market":{"value":null,"evidence":""},"leverage":{"value":5,"evidence":"Lev - 5x"},"unpriced_entries":false}
 """
 
@@ -53,7 +55,7 @@ def build_payload(text: str, feedback: Optional[str], model: str) -> Dict[str, A
     messages = [{"role": "system", "content": SYSTEM_PROMPT_SINGLE_TRUTH}, {"role": "user", "content": "MESSAGE:\n" + text}]
     if feedback:
         messages.append({"role": "user", "content": feedback})
-    return {"model": model, "messages": messages, "response_format": {"type": "json_object"}, "max_tokens": 2048, "temperature": 0.0}
+    return {"model": model, "messages": messages, "response_format": {"type": "json_object"}, "max_tokens": 4096, "temperature": 0.0}
 
 
 async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]:

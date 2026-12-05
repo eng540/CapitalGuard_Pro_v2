@@ -152,8 +152,8 @@ def test_01_long_ladder_to_final_target_closes_and_clears_triggers(h):
     h.tick("TESTBTCUSDT", 108, 121)
     st = h.state(t)
     assert st["status"] == "CLOSED" and st["open"] == "0.00" and st["events"] == ["TP1_HIT", "TP2_HIT"]
-    # OBSERVED, owner decision D2 open: pnl is the final exit only (120 vs entry 100 = 20%), not volume weighted (15%).
-    assert st["pnl"] == "20.0000" and st["close_price"] == "120.00000000"
+    # D2 option A (20261204): pnl is volume weighted (15%); the last exit (120 vs 100 = 20%) is its own column.
+    assert st["pnl"] == "15.0000" and st["close_price"] == "120.00000000"
     h.tick("TESTBTCUSDT", 50, 200)  # closed trade: nothing may change
     assert h.state(t) == st
 
@@ -166,8 +166,8 @@ def test_02_short_partial_profit_then_stop_closes_remainder(h):
     st = h.state(t)
     assert st["status"] == "CLOSED" and st["events"] == ["TP1_HIT", "SL_HIT"]
     # Prospective fill guard: candle closes at 111 beyond the 110 stop, so the SHORT fill is max(stop, observed)=111.
-    # D2 still open: pnl is the last exit only (-11%), not volume weighted.
-    assert st["pnl"] == "-11.0000"
+    # D2 option A: 0.5*10 + 0.5*(-11) = -0.5 weighted; the last exit alone (-11) is its own column.
+    assert st["pnl"] == "-0.5000"
 
 
 def test_03_long_stop_loss_hit(h):
@@ -218,8 +218,8 @@ def test_08_manual_partial_then_target_then_breakeven_then_stop_at_entry(h):
     h.tick(A, 99, 105)
     st = h.state(t)
     assert st["status"] == "CLOSED" and st["events"][-1] == "SL_HIT" and st["close_price"] == "100.00000000"
-    # OBSERVED, D2 open: two profitable exits earlier, yet pnl is 0.0000 (stop at entry is the last exit).
-    assert st["pnl"] == "0.0000"
+    # D2 option A: 30%@105 (+5) + 40%@110 (+10) + 30%@100 (0) = 5.5 weighted, no longer the last exit's 0.
+    assert st["pnl"] == "5.5000"
 
 
 def test_09_cancelled_pending_trade_is_never_activated_by_a_later_touch(h):

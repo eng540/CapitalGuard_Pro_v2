@@ -37,7 +37,11 @@ def entry_high_from_metadata(receipt_metadata: Any, entry: Any, stop_loss: Any) 
         first = dict(((receipt_metadata or {}).get("semantic_projection") or {}).get("canonical") or {})
         high = first.get("entry_high")
         if high in (None, ""):
-            return None
+            # same rule from the stored AI reading, so the stored record and the replay never disagree
+            stored = dict(((receipt_metadata or {}).get("ai_routing") or {}).get("final_reading") or {})
+            if stored.get("entry_high") in (None, ""):
+                return None
+            first, high = stored, stored.get("entry_high")
         if Decimal(str(first.get("entry"))) != Decimal(str(entry)) or Decimal(str(first.get("stop_loss"))) != Decimal(str(stop_loss)):
             return None
         return str(high)
@@ -59,10 +63,15 @@ def compute_overlay(
     end_time: datetime,
     now: Optional[datetime] = None,
     candles: Optional[Sequence[Any]] = None,
+    model: str = "THREE_ZONE",
 ) -> Optional[dict]:
     """None when the post has no usable range. Otherwise a JSON-safe dict: the model result, the one-price baselines
     and the resolution used. Provider errors give {"status": "UNAVAILABLE"} (never an exception)."""
-    if zone_levels(side, entry, entry_high) is None:
+    if model == "INDEPENDENT":
+        from .entry_levels import entry_levels as _levels
+        if len(_levels(entry, entry_high)) < 2:
+            return None
+    elif zone_levels(side, entry, entry_high) is None:
         return None
     now = now or datetime.now(timezone.utc)
     start = decision_time if decision_time.tzinfo else decision_time.replace(tzinfo=timezone.utc)
@@ -117,6 +126,29 @@ def compute_overlay(
             return {"status": "UNAVAILABLE", "reason": "SCALE_MISMATCH", "interval": interval}
     except (TypeError, ValueError, ZeroDivisionError) as exc:
         logging.getLogger(__name__).warning("zones scale guard skipped: error_type=%s", type(exc).__name__)
+    if model == "INDEPENDENT":
+        # Owner decision 57319353: independent levels, weights only if stated, no blended result.
+        from .entry_levels import independent_levels
+        res = independent_levels(side, entry, entry_high, candles, start)
+        res["interval"] = interval
+        res["coverage"] = cov
+        res["approximate"] = bool(interval in COARSE or gap_note or (cov is not None and str(cov).upper() != "FULL"))
+        return res
+    if model == "EDGE_ORDER":
+        # Owner decision 62228736 (register D27): the zone is ONE order at the first touched edge, result from the
+        # edge price only. No three-zone tranches and no single-price baselines: the edge IS the result.
+        from .entry_zones import zone_edge_order
+        main = zone_edge_order(side, entry, entry_high, stop_loss, targets, candles, start)
+        if main.get("status") != "OK":
+            return main
+        main["interval"] = interval
+        main["coverage"] = cov
+        approx = interval in COARSE or gap_note or (cov is not None and str(cov).upper() != "FULL")
+        if approx:
+            main["approximate"] = True
+            for key in ("r_multiple", "realized_r", "pnl_points"):
+                main[key] = None
+        return main
     main = simulate_zones(side, entry, entry_high, stop_loss, targets, candles, start)
     if main.get("status") != "OK":
         return main

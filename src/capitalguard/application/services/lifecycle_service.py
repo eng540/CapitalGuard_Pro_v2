@@ -152,6 +152,9 @@ CARD_UPDATE_FAILED_KEY = "cg_card_update_failed"
 
 # --- Main Service Class ---
 
+from capitalguard.application.services.position_returns import close_fields as _close_fields
+
+
 class LifecycleService:
     def __init__(
         self,
@@ -458,7 +461,12 @@ class LifecycleService:
                 pnl = float(price_return_pct(trade.entry, event_data.get("price"), trade.side)) if trade.activated_at else 0.0
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = _to_decimal(event_data.get("price"))
-                trade.pnl_percentage = Decimal(str(pnl))
+                if trade.activated_at:
+                    for _k, _v in _close_fields(trade.entry, trade.side, trade.events, event_data.get("price"), trade.open_size_percent, Decimal(str(pnl))).items():
+                        setattr(trade, _k, _v)
+                    pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
+                else:
+                    trade.pnl_percentage = Decimal(str(pnl))
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
                 notification_title = "🏁 Source Recommendation Closed"
@@ -479,7 +487,7 @@ class LifecycleService:
                     amount = _to_decimal(event_data.get("lifecycle_close_percent", event_data.get("amount")))
                     trade.open_size_percent = max(Decimal("0"), _to_decimal(trade.open_size_percent) - amount)
                     notification_title = "💰 Source Partial Close"
-                    detail = f"Closed: <b>{amount:g}%</b> at <code>{_format_price(event_data.get('price'))}</code>"
+                    detail = f"Source reported close: <b>{amount:g}%</b> at <code>{_format_price(event_data.get('price'))}</code>"
                 else:
                     notification_title = title
                     detail = f"Event: <b>{event_type}</b>"
@@ -1126,6 +1134,9 @@ class LifecycleService:
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = price
                 trade.pnl_percentage = Decimal(str(pnl))
+                for _k, _v in _close_fields(trade.entry, trade.side, trade.events, price, trade.open_size_percent, Decimal(str(pnl))).items():
+                    setattr(trade, _k, _v)
+                pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
                 s.add(UserTradeEvent(
@@ -1187,7 +1198,7 @@ class LifecycleService:
                 s,
                 trade,
                 f"🎯 TP{target_index} Hit",
-                f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Closed: <b>{close_percent:g}%</b>",
+                f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Simulated close (price touched, not an exchange order): <b>{close_percent:g}%</b>",
                 mode="AUTO",
             )
             
@@ -1196,6 +1207,9 @@ class LifecycleService:
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = price
                 trade.pnl_percentage = Decimal(str(pnl))
+                for _k, _v in _close_fields(trade.entry, trade.side, trade.events, price, close_percent + _to_decimal(trade.open_size_percent), Decimal(str(pnl))).items():
+                    setattr(trade, _k, _v)
+                pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
                 
@@ -1239,6 +1253,10 @@ class LifecycleService:
         trade.status = UserTradeStatusEnum.CLOSED
         trade.close_price = exit_price
         trade.pnl_percentage = Decimal(str(pnl))
+        if trade.events is not None:
+            for _k, _v in _close_fields(trade.entry, trade.side, trade.events, exit_price, trade.open_size_percent, Decimal(str(pnl))).items():
+                setattr(trade, _k, _v)
+            pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
         trade.open_size_percent = Decimal("0")
         trade.closed_at = datetime.now(timezone.utc)
         

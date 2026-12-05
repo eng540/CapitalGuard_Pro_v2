@@ -90,6 +90,7 @@ class Reading:
     leverage: Optional[int] = None
     leverage_evidence: str = ""
     entry_kind: Optional[str] = None
+    stop_close: Optional[str] = None   # timeframe whose CLOSE triggers the stop ("1d","4h","1h","15m"); None = plain touch
     raw: dict = field(default_factory=dict)
 
     @property
@@ -222,18 +223,49 @@ def _parse_reading(reply: Any) -> Reading:
     lv = lev.get("value")
     if lv is not None and (isinstance(lv, bool) or not isinstance(lv, (int, float)) or lv != lv or not 1 <= lv <= 1000):
         raise ValueError("leverage.value must be a number from 1 to 1000 or null")
+    sc = reply.get("stop_close")
+    sc_value = str((sc.get("value") if isinstance(sc, dict) else sc) or "").strip().lower() or None
+    if sc_value is not None and not re.fullmatch(r"(?:[1-9]|[1-5][0-9]|[1-9][0-9]?)(?:m|h|d)", sc_value):
+        sc_value = None
+    elif sc_value is not None:
+        _n, _u = int(sc_value[:-1]), sc_value[-1]
+        if {"m": _n * 60, "h": _n * 3600, "d": _n * 86400}[_u] > 86400 or 86400 % {"m": _n * 60, "h": _n * 3600, "d": _n * 86400}[_u]:
+            sc_value = None   # must divide the UTC day: boundaries are then well defined (1d, 12h, 6h, 4h, 2h, 1h, 30m, 15m ...)
     return Reading(
         kind=kind, asset=(str(asset.get("value") or "").upper() or None), asset_evidence=str(asset.get("evidence") or ""),
         side=side_value, side_source=source, side_evidence=str(side.get("evidence") or ""),
         entries=_levels(reply.get("entries"), "entries"), stop_loss=_dec(stop.get("value")),
         stop_evidence=str(stop.get("evidence") or ""), targets=_levels(reply.get("targets"), "targets"),
-        market=market_value, market_evidence=str(market.get("evidence") or ""), entry_kind=entry_kind,
+        market=market_value, market_evidence=str(market.get("evidence") or ""), entry_kind=entry_kind, stop_close=sc_value,
         leverage=int(lv) if lv is not None else None, leverage_evidence=str(lev.get("evidence") or ""), raw=reply)
 
 
 # ---------------------------------------------------------------- verification
 def _word_in(words: tuple, s: str) -> bool:
     return any(re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", s) for w in words)
+
+
+_CLOSE_WORDS = ("close", "closing", "closes", "closed", "إغلاق", "اغلاق", "إقفال", "اقفال", "يغلق", "إغلاقها")
+_TF_TOKENS = {
+    "1d": ("daily", "1d", "d1", "1 day", "يومي", "اليومي"),
+    "4h": ("4h", "h4", "4 hour", "4-hour", "4 ساعات", "4 ساعة"),
+    "1h": ("1h", "h1", "hourly", "1 hour", "1-hour", "ساعة", "ساعي"),
+    "15m": ("15m", "m15", "15 min", "15-min", "15 دقيقة"),
+}
+
+
+def _close_phrase_matches(evidence_n: str, value: str) -> bool:
+    """The evidence phrase itself must say CLOSE and name the same timeframe as the returned value."""
+    latin = re.search(r"(?<![a-z])(?:close|closes|closed|closing)(?![a-z])", evidence_n)
+    arabic = any(root in evidence_n for root in ("غلاق", "قفال", "يغلق", "تغلق"))   # Arabic takes prefixes (بإغلاق, والإغلاق)
+    if not (latin or arabic):
+        return False
+    tokens = list(_TF_TOKENS.get(value, ()))
+    if re.fullmatch(r"\d+[mhd]", value or ""):
+        n, u = value[:-1], value[-1]
+        tokens += [n + u, u + n] + ([f"{n} hour", f"{n}-hour", f"{n} ساعة", f"{n} ساعات"] if u == "h" else [f"{n} min", f"{n} دقيقة"] if u == "m" else [f"{n} day"])
+    # whole-token match only: "14h" is not 4h, "11d" is not 1d, "اليوم" (today) is not a timeframe
+    return any(re.search(r"(?<!\w)" + re.escape(tok) + r"(?!\w)", evidence_n) for tok in tokens)
 
 
 def _evidence_in_text(text_n: str, evidence: str) -> bool:
@@ -267,7 +299,12 @@ def _unpriced_entry_in_text(text: str) -> bool:
     for i, raw in enumerate(lines):
         ln = _norm(raw)
         if _ENTRY_WORD.search(ln) and _UNPRICED_MARK.search(ln):
-            return True
+            # "Entry CMP 1842": a real price beside the marker makes it a pending order at that price (owner 59212842);
+            # a leg ordinal ("Entry 2 - CMP") or a percent is not a price.
+            rest = _NUM.search(_PCT.sub(" ", _LABEL.sub(" ", ln)))
+            if rest is None:
+                return True
+            continue
         if _ENTRY_LINE.match(ln):
             if _ENTRY_HEADER.match(ln):
                 # a bare "Entry:" header whose priced legs sit on the next line is not an unpriced leg
@@ -316,6 +353,12 @@ def verify(text: str, r: Reading) -> list:
     """Format, evidence, arithmetic and geometry only. Nothing here proposes or corrects a value."""
     out: list = []
     t = _norm(text)
+    if r.stop_close:
+        # A close-conditioned stop must be backed by words the message really contains; otherwise it is dropped (plain touch).
+        _sc = r.raw.get("stop_close") if isinstance(r.raw, dict) else None
+        _ev = _norm(str(_sc.get("evidence") or "")) if isinstance(_sc, dict) else ""
+        if not (_ev and _evidence_in_text(t, _ev) and _close_phrase_matches(_ev, r.stop_close)):
+            r.stop_close = None
     if r.kind == "NOT_SIGNAL":
         if _PLAN_WORDS.search(t) and _numbers_present(t):
             out.append(Failure("NOT_SIGNAL_SUSPECT", "message_kind", "the message holds entry/stop/target words with numbers; re-read it and say whether it is a trade plan"))

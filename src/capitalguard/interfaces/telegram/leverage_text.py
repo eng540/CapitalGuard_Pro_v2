@@ -16,6 +16,9 @@ _PATTERNS = (
 )
 
 
+_RANGE = re.compile(r"(?<![\w.])(\d{1,4})\s*[-–]\s*(\d{1,4})\s*[xX×](?![\w])", re.IGNORECASE)
+
+
 def extract_leverage(text) -> str | None:
     if not text:
         return None
@@ -28,6 +31,16 @@ def extract_leverage(text) -> str | None:
             value = int(match.group(1))
             if 1 <= value <= 1000:
                 values.add(value)
+    # Owner batch 63130801: a stated range ("10-20x") is shown as stated, never collapsed to one end. A range whose
+    # endpoints are the only values wins; any other stated value makes the leverage unclear (never guessed).
+    ranges = {(int(a), int(b)) for a, b in _RANGE.findall(clean) if 1 <= int(a) < int(b) <= 1000}
+    if len(ranges) == 1:
+        r = next(iter(ranges))
+        if not {v for v in values if v not in r}:
+            return f"{r[0]}-{r[1]}x"
+        return None
+    if ranges:
+        return None
     if len(values) != 1:
         return None
     return f"{values.pop()}x"

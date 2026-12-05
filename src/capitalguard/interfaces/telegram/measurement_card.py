@@ -4,12 +4,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 from typing import Any, Mapping
+from capitalguard.interfaces.telegram.leverage_text import valid_leverage
 
 _STATUS = {
     "CLOSED_STOP": "أُغلقت عند وقف الخسارة",
     "CLOSED_TARGETS": "أُغلقت بتحقيق كل الأهداف",
     "OPEN": "ما زالت مفتوحة عند نهاية النافذة",
     "NOT_ENTERED": "لم يصل السعر إلى الدخول",
+    "STOP_BEFORE_ENTRY": "أُبطل الدخول: وصل السعر إلى الوقف قبل تنفيذ الدخول، فلم تُفتح الصفقة",
 }
 _REASONS = {
     "NO_COMPLETED_CANDLE": "لا توجد شمعة مكتملة منذ وقت النشر بعد؛ أعد توجيه الرسالة بعد إغلاق الشمعة التالية",
@@ -73,6 +75,7 @@ _CAVEAT_LINES = {
     "ACTIVATION_RISK": "⚠️ قد تكون فجوة في البيانات أخفت لمس سعر الدخول؛ النتيجة غير مؤكدة.",
     "TRUNCATED_NOT_ACTIVATED": "⚠️ لم يُلمس سعر الدخول ضمن البيانات المتاحة، والتغطية جزئية: النتيجة قد تتغير.",
     "TRUNCATED_WHILE_ACTIVE": "⚠️ النتيجة غير نهائية: البيانات انتهت قبل إغلاق الصفقة.",
+    "DAY_ZERO_INCOMPLETE": "⚠️ بيانات يوم النشر غير مكتملة: الشموع المتاحة لا تغطي فترة ما بعد النشر كاملة؛ القياس قد لا يكون كاملاً.",
 }
 
 
@@ -82,22 +85,31 @@ def _caveat_lines(caveats) -> list[str]:
 
 def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_label: str | None = None,
                      data_line: str | None = None, verdict: tuple[str, str] | None = None,
-                     caveats: tuple = (), stated_pct: str | None = None) -> str:
+                     caveats: tuple = (), stated_pct: str | None = None, leverage: Any = None) -> str:
     lines = [header] if header else []
     if series_label:
         lines.append(f"السلسلة: {escape(series_label)}")
     status = str(m.get("status") or "")
     lines += [f"<b>القياس:</b> {_STATUS.get(status, '—')}"]
-    if status == "NOT_ENTERED":
+    if status in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"}:
         lines.extend(_caveat_lines(caveats))
         return "\n".join(lines)
-    lines.append(f"الربح/الخسارة: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>"
-                 + (" (الجزء المحقق فقط)" if m.get("pnl_note") == "REALIZED_PART_ONLY" else "")
-                 + ("" if m.get("pnl_pct") is not None else " (توزيع الإغلاق غير مذكور في المصدر)"))
+    if m.get("pnl_undecided"):
+        # Multi-leg entry with no stated weights: no aggregate financial result exists. Never print a P/L that
+        # contradicts the "undecided" line; the number shown is the first touched level only (Waffar #24).
+        lines.append(f"الربح/الخسارة: غير محسومة (أوزان المستويات غير مذكورة في المصدر) · أول مستوى لُمس وحده: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>")
+    else:
+        lines.append(f"الربح/الخسارة: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>"
+                     + (" (الجزء المحقق فقط)" if m.get("pnl_note") == "REALIZED_PART_ONLY" else "")
+                     + ("" if m.get("pnl_pct") is not None else " (توزيع الإغلاق غير مذكور في المصدر)"))
+    _lev = valid_leverage(leverage)
+    _pnl = float(m["pnl_pct"]) if _lev and _n(m.get("pnl_pct")) != "—" and not m.get("pnl_undecided") else None
+    if _pnl is not None:
+        lines.append(f"على الهامش ({_lev}x، قبل الرسوم والتمويل): <code>{_n(_pnl * _lev, '%', True)}</code> (الرافعة كما ذُكرت في المنشور؛ العائد أعلاه سعري بلا رافعة)")
     if m.get("planned_rr") is not None:
         lines.append(f"R:R المخطط (حتى آخر هدف): <code>{_n(m.get('planned_rr'), 'R')}</code> · المتحقق: <code>{_n(m.get('r_multiple'), 'R', True)}</code>")
     lines.append(f"المدة من الدخول: <code>{_dur(m.get('duration_min'))}</code> · الوصول للدخول بعد <code>{_dur(m.get('time_to_entry_min'))}</code> من النشر")
-    lines += ["", "<b>الأحداث (UTC):</b>"]
+    lines += ["", "<b>الأحداث (من المحاكاة، UTC):</b>"]
     for e in m.get("timeline") or []:
         name = {"ENTRY": "🚪 الدخول", "SL": "🛑 وقف الخسارة"}.get(e["event"], f"🎯 {e['event']}")
         lines.append(f"{_hm(e.get('time'))} {name} <code>{escape(str(e.get('price') or '—'))}</code>")
@@ -111,6 +123,12 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
     if m.get("candles_used"):
         lines += ["", f"أقصى ربح غير محقق MFE (تقريبي، يشمل شمعة الدخول): <code>{_n(m.get('mfe_pct'), '%')}</code> · <code>{_n(m.get('mfe_r'), 'R')}</code> ({_hm(m.get('mfe_time'))})",
                   f"أقصى تراجع MAE: <code>{_n(m.get('mae_pct'), '%')}</code> · <code>{_n(m.get('mae_r'), 'R')}</code> ({_hm(m.get('mae_time'))})"]
+        try:
+            _over = float(m.get("mae_r")) > 1.0001
+        except (TypeError, ValueError):
+            _over = False
+        if _over:
+            lines.append("ℹ️ MAE أكبر من مسافة الوقف (أكثر من 1R): الوقف مشروط بإغلاق شمعة، والسعر تجاوزه بالفتيل قبل الإغلاق، أو أُغلقت الصفقة بسعر الإغلاق لا بسعر الوقف")
     else:
         lines += ["", "MFE/MAE: غير متاحة (لا شموع محفوظة لهذه النافذة)"]
     if m.get("time_to_first_target_min") is not None:
@@ -121,8 +139,8 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
         kind, why = verdict
         tail = _claim_tail(why)
         lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, '—')}" + (f" ({escape(tail)})" if tail else ""))
-        if stated_pct is not None and kind != "UNVERIFIABLE":
-            lines.append(f"المذكور في المصدر: <code>{_n(stated_pct, '%', True)}</code> · المقاس عندنا: <code>{_n(m.get('pnl_pct'), '%', True)}</code>")
+        if stated_pct is not None:
+            lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(stated_pct, '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(m.get('pnl_pct'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
     if data_line:
         lines.append(f"<i>{escape(data_line)}</i>")
     lines.extend(_caveat_lines(caveats))

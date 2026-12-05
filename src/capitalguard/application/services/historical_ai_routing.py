@@ -1,14 +1,15 @@
-"""Explicit routing contract for historical-intake TEXT: local parser first, AI service only when local is not PARSED.
+"""Explicit routing contract for historical-intake TEXT: AI-first, the only reading path.
 
-Outcomes are separate on purpose:
-- LOCAL_PARSED          local parser produced a complete consistent signal; AI is not called.
-- AI_PARSED             local was not PARSED; the AI service returned a complete, consistent signal.
-- LOCAL_KEPT            local was PARTIAL with at least one real price field (entry, stop or target); AI said not-a-signal, returned unusable data or failed; the partial is staged
-                        for review as before (nothing is invented).
-- NON_SIGNAL            local was UNPARSED and the AI service (or local alone, when AI is not configured) found no
-                        signal. Nothing is staged.
-- PROVIDER_FAILURE      local was UNPARSED and the AI service failed (transport, HTTP error, unreadable or unusable
-                        reply). Nothing is staged. Never reported as "not a signal".
+The AI service is the sole reader (owner direction 2026-11-30: AI first for understanding, deterministic engines
+validate; owner order 2026-12-02 / 50594998: the local rules reader never produces a decision; 2026-12-05: the
+legacy local-first path is removed — no second reader, no local fallback).
+
+Outcomes:
+- AI_PARSED           the AI service returned a complete, consistent signal; staged as the single record.
+- NON_SIGNAL          the AI service found no signal, or read the post as non-trade commentary. Nothing is staged.
+- PROVIDER_FAILURE    the AI service is not configured or failed (transport, HTTP error, unreadable, unusable or
+                      inconsistent reply). Nothing is staged. Never reported as "not a signal"; the retry queue
+                      and the sweeper own the next attempt.
 Provider text is never returned, logged or stored; only the failure class is.
 """
 from __future__ import annotations
@@ -25,9 +26,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
 
-LOCAL_PARSED = "LOCAL_PARSED"
 AI_PARSED = "AI_PARSED"
-LOCAL_KEPT = "LOCAL_KEPT"
 NON_SIGNAL = "NON_SIGNAL"
 PROVIDER_FAILURE = "PROVIDER_FAILURE"
 
@@ -56,8 +55,8 @@ class RoutingDecision:
     parser_path: str
     data: dict[str, Any]
     failure_class: Optional[str] = None
-    # On AI_LOCAL_CONFLICT only: the model's hydrated candidate (values only, never provider text) and the names
-    # of the locally observed fields it disagrees with, so review keeps both readings with provenance.
+    # On AI_UNVERIFIED (the flag-only gate): the model's reading as given (values only, never provider text) and
+    # the names of the price fields the gate could not bind to the source text, so review sees what is unverified.
     ai_candidate: Optional[dict[str, Any]] = None
     conflicts: tuple[str, ...] = ()
 
@@ -78,6 +77,10 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
     asset = raw.get("asset")
     side = str(raw.get("side") or "").upper()
     entry, stop = _dec(raw.get("entry")), _dec(raw.get("stop_loss"))
+    entry_kind = str(raw.get("entry_kind") or "").strip().upper()
+    # The model decides (register D04): entry_kind MARKET/ZONE with no number is an entry at the post-time candle
+    # price; the handler fetches and fills it. Any other kind without a price is unusable.
+    market_pending = entry is None and entry_kind in {"MARKET", "ZONE"}
     targets = []
     for t in raw.get("targets") or []:
         if not isinstance(t, dict):
@@ -92,9 +95,30 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
         if not math.isfinite(pct):  # NaN/inf close_percent would crash or fool the consistency arithmetic
             return None
         targets.append({"price": price, "close_percent": pct})
-    if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or entry is None or stop is None or not targets:
+    if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or (entry is None and not market_pending) or stop is None or not targets:
         return None
-    return {"asset": asset.strip().upper(), "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+    asset = asset.strip().upper().replace("/", "").replace("-", "").replace(" ", "")
+    if asset.endswith("USTD") and not asset.endswith("USDT"):
+        asset = asset[:-4] + "USDT"   # the common USTD typo (CKB/USTD) is the USDT pair
+    elif asset.endswith("USD") and not asset.endswith(("USDT", "USDC")):
+        asset = asset[:-3] + "USDT"   # XRP/USD and XRP USD both mean the USDT pair in this system
+    elif not asset.endswith(("USDT", "USDC")):
+        asset += "USDT"   # a bare base (XRP) is the USDT pair; the contract still matches the written base in the text
+    out = {"asset": asset, "side": side, "entry": entry, "stop_loss": stop, "targets": targets}
+    high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
+    if high is not None and high > 0 and high != entry:
+        out["entry_high"] = high  # second entry of the same post = entry range (owner 50771990, option 1)
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close
+    close_tf = normalize_stop_close(raw.get("stop_close"))
+    if close_tf:
+        out["stop_close"] = close_tf  # verified against the post text by the gate; never used unverified
+    for _k, _allowed in (("message_kind", {"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"}),
+                         ("entry_kind", {"MARKET", "LIMIT", "ZONE", "LADDER"}),
+                         ("event_kind", {"INITIAL", "LIVE_UPDATE", "TARGET_HIT", "CLOSED"})):
+        _v = str(raw.get(_k) or "").strip().upper()
+        if _v in _allowed:
+            out[_k] = _v  # carried and stored only: step 0 of the model-decides plan, no behaviour reads it yet
+    return out
 
 
 def unit_fix_on() -> bool:
@@ -125,11 +149,15 @@ def _consistency_report(consistency: FinancialConsistencyService | None, hydrate
         return None
 
 
-def local_authority_on() -> bool:
-    """The local (rule-based) reading is frozen by default: the AI reading is the single record (owner decision
-    2026-12-02). Setting HISTORICAL_LOCAL_AUTHORITY=1 restores the previous behaviour (local fills gaps, conflicts
-    are flagged, local is the fallback). Unset = off. Read in code only; no deployment setting is needed to keep it off."""
-    return os.getenv("HISTORICAL_LOCAL_AUTHORITY", "").strip().lower() in {"1", "on", "true", "yes"}
+class _NoLocalReading:
+    parse_status = "UNPARSED"
+    parser_path = "none"
+    confidence_score = 0
+    data: dict = {}
+    errors: tuple = ()
+
+
+NO_LOCAL = _NoLocalReading()
 
 
 _CARRY_KEYS = ("exit_price", "reported_pnl_pct")   # facts of a closing post, not a reading of a recommendation
@@ -192,142 +220,57 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
     if not trivial and abs(sum(vals) - 100.0) < 1e-9:
         need = Counter(v for v in vals if v > 0)
         stated = all(printed[v] >= n for v, n in need.items())
+        if not stated and len(need) == 1:
+            # Owner batch 63130801: "25% each" / "25% لكل هدف" prints the share once for every target. The model
+            # reports the equal set; code only verifies the post prints that value with an each-phrase.
+            (only,) = need
+            stated = bool(re.search(rf"(?<![\w.]){re.escape(('%g' % only))}\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)", str(text or ""), re.IGNORECASE))
+    if not stated:
+        printed_split = _splits_printed_beside_targets(targets, text)
+        if printed_split is not None:
+            for t, v in zip(targets, printed_split):
+                t["close_percent"] = v
+            stated = True
     for t in targets:
         t["pct_observed"] = stated
     return {**hydrated, "targets": targets}
 
 
-def _observed_conflicts(local_data: dict[str, Any], hydrated: dict[str, Any]) -> list:
-    """Fields where a value the local parser actually observed disagrees with the model's reading. Only observed
-    fields are compared (a missing local field is a gap to fill, not a conflict). Asset/side identity is checked
-    for any staged local so numbers from different instruments or directions never merge silently. Target
-    allocation (close_percent) is compared per target price only where the parser/source marked it observed
-    (pct_observed); an absent marker means unknown provenance, which is never presumed a safe default — it is
-    treated as observed and conflict-protected."""
-    fields: list = []
-    local_asset = str(local_data.get("asset") or "").upper()
-    local_side = str(local_data.get("side") or "").upper()
-    if local_asset and local_asset != hydrated["asset"]:
-        fields.append("asset")
-    if local_side and local_side != hydrated["side"]:
-        fields.append("side")
-    local_entry = _dec(local_data.get("entry"))
-    if local_entry is not None and local_entry != hydrated["entry"]:
-        fields.append("entry")
-    local_stop = _dec(local_data.get("stop_loss"))
-    if local_stop is not None and local_stop != hydrated["stop_loss"]:
-        fields.append("stop_loss")
-    local_targets: list = []
-    for t in (local_data.get("targets") or []):
-        if isinstance(t, dict):
-            price = _dec(t.get("price"))
-            try:
-                pct = float(t.get("close_percent") or 0.0)
-            except (TypeError, ValueError):
-                pct = None
-            observed = bool(t.get("pct_observed", True))
-        else:
-            price, pct, observed = _dec(t), None, False
-        local_targets.append((price, pct, observed))
-    ai_by_price = {t["price"]: t for t in hydrated["targets"]}
-    if any(price is not None and price not in ai_by_price for price, _, _ in local_targets):
-        fields.append("targets")
-    # Allocation changes real financial outcomes: a differing observed close_percent is a reviewable conflict.
-    for price, pct, observed in local_targets:
-        if price is None or pct is None or not observed:
-            continue
-        ai_t = ai_by_price.get(price)
-        if ai_t is not None and float(ai_t["close_percent"]) != pct:
-            fields.append("close_percent")
-            break
-    if "close_percent" not in fields and _unbound_allocation_conflict(local_data, local_targets, hydrated):
-        fields.append("close_percent_unbound")
-    return fields
+_NUM_TOKEN = re.compile(r"(?<![\w.])([0-9][0-9,]*(?:\.[0-9]+)?)(?![\w.]*\d)")
+_UNSIGNED_PCT_AFTER = re.compile(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*%")
 
 
-def _unbound_allocation_conflict(local_data: dict[str, Any], local_targets: list, hydrated: dict[str, Any]) -> bool:
-    """Bare "30%" in the source is evidence the parser cannot bind to a target. When the source carries such
-    tokens, a model allocation on an unobserved target is accepted only if the source states it: each
-    allocation (zero included) must equal a bare token, except a final-remainder allocation (100 minus the others) when every
-    other allocation is source-stated. Anything else is a reviewable conflict, never a silent fill. Plain
-    comparison against source tokens: the model reports, code verifies."""
-    raw = local_data.get("unbound_pct_tokens")
-    if not raw:
-        return False
+def _splits_printed_beside_targets(targets: list, text: str) -> Optional[list]:
+    """The model reported no usable split (the text route returns plain target prices). Code reads the split the
+    post itself prints: for each target price, the one unsigned N% printed AFTER that price on the same line, e.g.
+    "TP2: 0.145 (20%)". Accepted only as a complete set: every target found exactly once, values sum to 100, not the
+    trivial 0..0/100 default. Anything else returns None and the card keeps saying the split is not stated."""
     try:
-        tokens = [float(x) for x in raw]
-    except (TypeError, ValueError):
-        return True  # unreadable provenance is protected, never presumed safe
-    if not any(price is not None and not observed for price, _, observed in local_targets):
-        return False
-    allocs = [float(t["close_percent"]) for t in hydrated["targets"]]
-    # Tokens are consumed as a MULTISET: each source token can state at most one allocation, so a duplicated
-    # model value cannot reuse a single token and a dropped token cannot hide.
-    remaining = Counter(tokens)
-    unmatched: list[int] = []
-    for index, alloc in enumerate(allocs):
-        if remaining[alloc] > 0:
-            remaining[alloc] -= 1
-        else:
-            unmatched.append(index)
-    if not unmatched:
-        return False
-    # At most one allocation may lack a source token, and only as the exact final-remainder of the position.
-    if len(unmatched) == 1 and unmatched[0] == len(allocs) - 1:
-        matched_sum = sum(a for i, a in enumerate(allocs) if i != unmatched[0])
-        if abs(matched_sum + allocs[unmatched[0]] - 100.0) < 1e-9:
-            return False
-    return True
-
-
-async def route_text(
-    local: Any,
-    text: str,
-    ai_call: Optional[Callable[[str], Awaitable[dict]]],
-    consistency: FinancialConsistencyService | None = None,
-    deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS,
-) -> RoutingDecision:
-    """`local` is a HistoricalParseResult. `ai_call(text)` returns the service JSON or raises AiProviderError."""
-    if local.parse_status == "PARSED":
-        return RoutingDecision(LOCAL_PARSED, True, "PARSED", local.parser_path, local.data)
-    # PARTIAL is kept for review only when a real price field was found. An asset-like word plus a side word with no
-    # entry, stop or target (for example "TEST ... LONG") is noise, not a partial signal.
-    d = local.data or {}
-    keep = local.parse_status != "UNPARSED" and (d.get("entry") is not None or d.get("stop_loss") is not None or bool(d.get("targets")))
-
-    def fallback(failure: Optional[str], provider_failed: bool) -> RoutingDecision:
-        if keep:
-            return RoutingDecision(LOCAL_KEPT, True, local.parse_status, local.parser_path, local.data, failure)
-        return RoutingDecision(PROVIDER_FAILURE if provider_failed else NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data, failure)
-
-    if ai_call is None:
-        return fallback("AI_NOT_CONFIGURED", False)
-    try:
-        reply = await asyncio.wait_for(ai_call(text), timeout=deadline_seconds)
-    except AiProviderError as exc:
-        return fallback(type(exc).__name__, True)
-    except asyncio.TimeoutError:
-        return fallback("AI_DEADLINE", True)
-    if not isinstance(reply, dict):
-        return fallback("BAD_REPLY", True)
-    if reply.get("status") != "success" or not reply.get("data"):
-        if reply.get("error_code") == "malformed_output":
-            return fallback("AI_MALFORMED_OUTPUT", False)
-        if reply.get("error_code") in AI_FAILURE_ERROR_CODES:
-            return fallback("AI_" + str(reply.get("error_code")).upper(), True)
-        return fallback("AI_NO_SIGNAL", False)
-    hydrated = _hydrate(reply.get("data"))
-    if hydrated is not None:
-        hydrated = _apply_unit_fix(text, hydrated)
-    if hydrated is None:
-        return fallback("AI_UNUSABLE_DATA", True)
-    report = _consistency_report(consistency, hydrated)
-    if report is None or not report.is_consistent:
-        return fallback("AI_INCONSISTENT_DATA", True)
-    merged = dict(local.data)
-    merged.update(hydrated)
-    merged["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
-    return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", merged)
+        prices = [Decimal(str(t.get("price"))) for t in targets]
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if len(prices) < 2 or len(set(prices)) != len(prices):
+        return None
+    found: list = []
+    for price in prices:
+        hits = []
+        for line in str(text or "").splitlines():
+            for m in _NUM_TOKEN.finditer(line):
+                token = _dec(m.group(1).replace(",", ""))
+                if token is None or token != price:
+                    continue
+                tail = line[m.end():]
+                pcts = _UNSIGNED_PCT_AFTER.findall(tail)
+                if pcts:
+                    # "TP1: 93,100 (0.1%) 50%": a gain in brackets, then the share. The share is the last one printed;
+                    # the complete-set check (sum 100) rejects any misreading.
+                    hits.append(float(pcts[-1]))
+        if len(hits) != 1:
+            return None
+        found.append(hits[0])
+    if abs(sum(found) - 100.0) > 1e-9 or (all(v == 0.0 for v in found[:-1]) and found[-1] == 100.0):
+        return None
+    return found
 
 
 async def route_text_ai_first(
@@ -337,51 +280,28 @@ async def route_text_ai_first(
     consistency: FinancialConsistencyService | None = None,
     deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS,
 ) -> RoutingDecision:
-    """AI-primary routing for historical-intake TEXT (owner direction 2026-11-30: AI first for understanding,
-    deterministic engines validate, rules are the fallback). `local` is still computed first: it validates and
-    backstops the model, it never gates whether the model is consulted.
+    """AI-primary routing for historical-intake TEXT, the only reading path (owner direction 2026-11-30: AI first
+    for understanding, deterministic engines validate; owner orders 2026-12-02 / 50594998 and 2026-12-05: the local
+    rules reader never produces a decision and the legacy local-first path is removed — no second reader, no local
+    fallback). `local` is still computed first: it validates the model and carries closing-post facts; it never
+    gates, merges with or overrides the model's reading.
 
     Order:
-    1. `ai_call` is None (AI not configured) -> legacy local-first `route_text` semantics, unchanged.
-    2. AI success + hydrated + financially consistent -> AI_PARSED; the model fills gaps in the local reading.
-       Any disagreement on a field the local parser actually observed (asset/side identity, entry, stop or
-       target prices, or a source-observed target allocation marked pct_observed, for any staged local) is a
-       CONFLICT, never a silent override:
-       the local result is staged for review with failure_class AI_LOCAL_CONFLICT, the conflicting fields are
-       named in `conflicts`, and the model's full candidate reading is retained in `ai_candidate`.
-    3. AI explicit no-signal -> a local result with any real price field is still staged for review
-       (failure_class AI_NO_SIGNAL_LOCAL_PARSED / AI_NO_SIGNAL); with nothing local, NON_SIGNAL.
-    4. AI failure (transport, deadline, unreadable/unusable/inconsistent reply) -> deterministic fallback: the
-       complete or partial local result is staged with the failure class recorded; with nothing local,
-       PROVIDER_FAILURE. A provider failure is never reported as "not a signal".
+    1. `ai_call` is None (AI not configured) -> PROVIDER_FAILURE (AI_NOT_CONFIGURED). Never silent, never NON_SIGNAL.
+    2. AI success + hydrated + financially consistent -> AI_PARSED: the model's reading, as is, is the single
+       record; only the facts of a closing post (exit price, reported result) are carried over from `local`.
+    3. AI explicit no-signal -> NON_SIGNAL (AI_NO_SIGNAL). A malformed model answer is NON_SIGNAL with
+       failure_class AI_MALFORMED_OUTPUT (recorded, never silent).
+    4. AI failure (transport, deadline, unreadable/unusable/inconsistent reply) -> PROVIDER_FAILURE with the
+       failure class recorded. A provider failure is never reported as "not a signal".
     Provider text is never returned, logged or stored; only the failure class is.
     """
     if ai_call is None:
-        return await route_text(local, text, None, consistency=consistency, deadline_seconds=deadline_seconds)
+        return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", local.parser_path, local.data, "AI_NOT_CONFIGURED")
 
     d = local.data or {}
-    local_complete = local.parse_status == "PARSED"
-    has_prices = d.get("entry") is not None or d.get("stop_loss") is not None or bool(d.get("targets"))
-    local_keeper = local_complete or (local.parse_status != "UNPARSED" and has_prices)
-
-    authority_local = local_authority_on()
-
-    def keep_local(failure: str, ai_answered: bool = False) -> Optional[RoutingDecision]:
-        # Stage the deterministic local result for review; never drop it silently on the model's word.
-        # Single-record mode: the local reading is used ONLY as a labelled fallback when the AI failed to produce a
-        # result (failure_class names the cause, outcome LOCAL_*). When the AI answered (no signal), local never overrides.
-        if not authority_local and ai_answered:
-            return None
-        if local_complete:
-            return RoutingDecision(LOCAL_PARSED, True, "PARSED", local.parser_path, local.data, failure)
-        if local_keeper:
-            return RoutingDecision(LOCAL_KEPT, True, local.parse_status, local.parser_path, local.data, failure)
-        return None
 
     def failed(failure: str) -> RoutingDecision:
-        kept = keep_local(failure)
-        if kept is not None:
-            return kept
         return RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", local.parser_path, local.data, failure)
 
     try:
@@ -394,10 +314,7 @@ async def route_text_ai_first(
         return failed("BAD_REPLY")
     if reply.get("status") != "success" or not reply.get("data"):
         if reply.get("error_code") == "malformed_output":
-            kept = keep_local("AI_MALFORMED_OUTPUT")  # the AI failed to produce a result: labelled local fallback
-            if kept is not None:
-                return kept
-            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, "AI_MALFORMED_OUTPUT")
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_MALFORMED_OUTPUT")
         code = str(reply.get("error_code") or "").strip().lower()
         # ai-service contract (tests/test_ai_service_error_contract.py): a "no recognisable signal" answer is
         # status=error with NO error_code (or error_code=no_signal); every real failure carries a code.
@@ -406,39 +323,34 @@ async def route_text_ai_first(
         if not answered_no_signal:
             # Anything that is not an explicit "no signal" answer (known or unknown code, or no code) is an AI failure.
             return failed("AI_" + (code.upper() if code and code.replace("_", "").isalnum() and len(code) <= 40 else "UNKNOWN_ERROR"))
-        kept = keep_local("AI_NO_SIGNAL_LOCAL_PARSED" if local_complete else "AI_NO_SIGNAL", ai_answered=True)
-        if kept is not None:
-            return kept
-        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, local.data if authority_local else {}, "AI_NO_SIGNAL")
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_NO_SIGNAL")
     hydrated = _hydrate(reply.get("data"))
     if hydrated is not None:
         hydrated = _apply_unit_fix(text, hydrated)
     if hydrated is None:
         return failed("AI_UNUSABLE_DATA")
-    report = _consistency_report(consistency, hydrated)
-    if report is None or not report.is_consistent:
-        return failed("AI_INCONSISTENT_DATA")
-    if not authority_local:
-        # Single record: the model's reading, as is. Nothing from the local reading is merged, compared or flagged;
-        # only the facts of a closing post (exit price, reported result) are carried over.
-        record = _carry_closing_facts(d, hydrated)
-        record.update(_mark_stated_splits(hydrated, text))
-        record["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
-        return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)
-    if local_complete or local_keeper:
-        conflict_fields = _observed_conflicts(d, hydrated)
-        if conflict_fields:
-            # The model may never silently override a deterministic observation: stage the local reading and keep
-            # the model's candidate values with provenance for review.
-            return RoutingDecision(
-                LOCAL_KEPT, True, local.parse_status, local.parser_path, local.data, "AI_LOCAL_CONFLICT",
-                ai_candidate=hydrated, conflicts=tuple(conflict_fields),
-            )
-    # No observed-field disagreement: the model fills the gaps; overlapping keys agree by construction.
-    merged = dict(local.data)
-    merged.update(hydrated)
-    merged["financial_consistency"] = {"is_consistent": True, "errors": [], "warnings": list(report.warnings)}
-    return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", merged)
+    market_pending = hydrated.get("entry") is None  # MARKET/ZONE with no number: consistency runs after the handler fills the candle price
+    report = None if market_pending else _consistency_report(consistency, hydrated)
+    _unusable = {"SIDE_INVALID", "ENTRY_INVALID", "STOP_INVALID", "TARGETS_INVALID"}
+    if not market_pending and (report is None or (not report.is_consistent and _unusable & set(report.errors))):
+        return failed("AI_INCONSISTENT_DATA")   # a value that is not a number at all stays unread (D28b)
+    _logic_flags = [] if (market_pending or report is None or report.is_consistent) else list(report.errors)
+    _kind = str(hydrated.get("message_kind") or "").strip().upper()
+    if _kind in {"ANALYSIS", "TEST", "SHOWCASE"}:
+        # The model read the whole post as commentary / a test / a showcase, not a trade plan (owner 59996907 plan,
+        # step c): never staged, never simulated, whatever numbers the post contains.
+        return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_" + _kind)
+    # Single record: the model's reading, as is. Nothing from the local reading is merged, compared or flagged;
+    # only the facts of a closing post (exit price, reported result) are carried over.
+    record = _carry_closing_facts(d, hydrated)
+    record.update(_mark_stated_splits(hydrated, text))
+    if _logic_flags:
+        # D28b (owner 63130801): a logic conflict (stop or target on the wrong side, targets out of order) never voids
+        # the model's reading. It travels named; the simulator's own sanity rule decides whether a result exists.
+        record["review_flags"] = sorted(set(list(record.get("review_flags") or []) + _logic_flags))
+        record["needs_review"] = True
+    record["financial_consistency"] = {"is_consistent": not market_pending and not _logic_flags, "errors": ["MARKET_ENTRY_PENDING"] if market_pending else _logic_flags, "warnings": [] if market_pending else list(report.warnings)}
+    return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)
 
 
 def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False) -> Callable[[str], Awaitable[dict]]:
@@ -537,3 +449,37 @@ async def _route_image_once(
             nsr = 0
         return ImageDecision(PROVIDER_FAILURE, False, None, "AI_" + str(code).upper(), max(0, nsr))
     return ImageDecision(NON_SIGNAL, False, None, "AI_NO_SIGNAL")
+
+
+READ_ATTEMPTS = 3
+MIN_REREAD_SECONDS = 8.0
+
+
+async def route_text_ai_first_verified(local, text, ai_call, consistency=None, deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS * 1.6):
+    """Ask the AI, then check the reading against the post: every decimal price written in the post must be carried by
+    the record. A reading that left one out is asked again (up to READ_ATTEMPTS); the fullest reading is kept. Returns
+    (decision, unread) where `unread` lists the numbers still not carried (empty when the reading is complete).
+    Generic check, no per-format rules (owner 50767844). Failures and no-signal answers are returned as they are."""
+    from capitalguard.application.services.historical_reading_completeness import unread_numbers
+
+    import time as _time
+
+    best, best_unread = None, None
+    started = _time.monotonic()
+    for attempt_no in range(READ_ATTEMPTS):
+        remaining = deadline_seconds - (_time.monotonic() - started)
+        if attempt_no and remaining < MIN_REREAD_SECONDS:
+            break  # one shared overall deadline: no new attempt without time to finish it
+        decision = await route_text_ai_first(local, text, ai_call, consistency=consistency, deadline_seconds=max(remaining, 1.0))
+        if decision.outcome != AI_PARSED:
+            if best is None or best.outcome != AI_PARSED:
+                best, best_unread = decision, []
+            if getattr(decision, "failure_class", None) == "AI_UNUSABLE_DATA":
+                continue  # the model answered but left a required field empty (stop, targets): ask again
+            break  # failure or no-signal: the retry queue and the sweeper own the next attempt
+        unread = unread_numbers(text, decision.data)
+        if best is None or best.outcome != AI_PARSED or len(unread) < len(best_unread):
+            best, best_unread = decision, unread
+        if not unread:
+            break
+    return best, list(best_unread or [])

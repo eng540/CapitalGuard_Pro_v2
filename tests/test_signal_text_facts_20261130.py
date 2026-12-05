@@ -119,10 +119,10 @@ def test_routing_applies_the_unit_fix_only_when_the_flag_is_on(monkeypatch):
 
     local = SimpleNamespace(parse_status="UNPARSED", data={}, parser_path="x")
     monkeypatch.delenv("HISTORICAL_UNIT_EXPANSION", raising=False)
-    off = asyncio.run(r.route_text(local, text, call))
+    off = asyncio.run(r.route_text_ai_first(local, text, call))
     assert off.outcome != r.AI_PARSED or off.data["targets"][0]["price"] == D(95)
     monkeypatch.setenv("HISTORICAL_UNIT_EXPANSION", "on")
-    on = asyncio.run(r.route_text(local, text, call))
+    on = asyncio.run(r.route_text_ai_first(local, text, call))
     assert on.outcome == r.AI_PARSED and on.data["stop_loss"] == D(98000) and on.data["targets"][0]["price"] == D(95000)
     assert on.data["unit_fix"]
 

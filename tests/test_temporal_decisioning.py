@@ -107,7 +107,7 @@ def test_frictionless_temporal_metadata_classifies_close_as_timeline_event():
         raw_text="#BTCUSDT TRADE CLOSED Exit 70000",
         metadata={"receiver_date": BASE.isoformat()},
     )
-    metadata = service.temporal_metadata_for_message(message)
+    metadata = service.temporal_metadata_for_message(message, parsed_payload={"event_kind": "CLOSED"})  # the model says it is a closure (no text regex)
     assert metadata["event_kind"] == "CLOSE"
     assert metadata["timeline_relation"] == "CLOSE"
     assert metadata["temporal_decision"]["mode"] == "CLOSED_EVENT"
@@ -238,7 +238,7 @@ def test_decision_routes_timeline_update_without_creating_new_signal():
 def test_decision_routes_close_as_terminal_event():
     result = TemporalDecisionService().decide(
         temporal=context(age_seconds=60, event_time=BASE - timedelta(seconds=55)),
-        parsed_payload=PAYLOAD,
+        parsed_payload={"asset": "BTCUSDT"},   # no plan data: a pure closing update (D25: a post WITH its plan is a recommendation)
         event_kind="FINAL_CLOSE",
         timeline_relation=TimelineRelation.CLOSE,
     )

@@ -711,7 +711,8 @@ class HistoricalForwardingService:
     ZONES_FETCH_BUDGET = 3  # provider fetches for the zone overlay per auto-progress batch
 
     def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int) -> int:
-        """Three-zone simulation for a ranged post (display + measurement overlay; the simulator is unchanged).
+        """Zone-as-one-order overlay for a ranged post (owner 62228736, register D27: one order at the first touched
+        edge, result from the edge price only; display + measurement overlay; the simulator is unchanged).
         Reads only the receipt's own reading for the range. Reuses the replay's own candles when it kept them, else one
         bounded fetch (budgeted per batch). Never raises. Returns the remaining fetch budget."""
         try:
@@ -735,7 +736,7 @@ class HistoricalForwardingService:
                       decision_time=self._utc(signal.decision_timestamp), end_time=self._utc(window_end))
             if used_series in ("FUTURES", "SPOT"):
                 kw["market"] = used_series
-            z = compute_overlay(prov, candles=kept, **kw) if kept else {"status": "NEEDS_FETCH"}
+            z = compute_overlay(prov, candles=kept, model="EDGE_ORDER", **kw) if kept else {"status": "NEEDS_FETCH"}
             if isinstance(z, dict) and z.get("status") == "NEEDS_FETCH":
                 if budget <= 0:
                     item["zones"] = {"status": "UNAVAILABLE", "reason": "BUDGET"}
@@ -745,7 +746,7 @@ class HistoricalForwardingService:
                     from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
                     from .entry_zone_overlay import MAX_PAGES
                     prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
-                z = compute_overlay(prov, **kw)
+                z = compute_overlay(prov, model="EDGE_ORDER", **kw)
             if z:
                 if isinstance(z, dict) and z.get("status") == "OK":
                     z["market_used"] = kw.get("market")
@@ -799,16 +800,10 @@ class HistoricalForwardingService:
 
     @staticmethod
     def _auto_replay_interval(start: datetime, end: datetime) -> str:
-        age_seconds = max(0, int((end - start).total_seconds()))
-        if age_seconds <= 2 * 24 * 60 * 60:
-            return "5m"
-        if age_seconds <= 10 * 24 * 60 * 60:
-            return "15m"
-        if age_seconds <= 45 * 24 * 60 * 60:
-            return "1h"
-        if age_seconds <= 180 * 24 * 60 * 60:
-            return "4h"
-        return "1d"
+        """P0-1 (owner directive 57282759-90): the resolution never depends on the post's age. Daily candles only find the
+        days that matter; the event itself is resolved on 1-minute candles starting at the exact publication time
+        (adaptive path), so an event time is the touch time (+-1 minute), not a coarse candle open."""
+        return "1m"
 
     @staticmethod
     def _lifecycle_status(signal, events) -> str:
@@ -1025,6 +1020,7 @@ class HistoricalForwardingService:
                         session.flush()
                     except Exception as exc:
                         failed += 1
+                        logging.getLogger(__name__).warning("G6 duplicate retry failed: receipt_id=%s previous_receipt_id=%s detail=%s", receipt.id, previous_receipt_id, _safe_error_detail(exc))
                         replay = {**replay, "replay_status": "FAILED", "retry_error_type": type(exc).__name__}
                         resolution["replay"] = replay
                         receipt.metadata_json = {**(receipt.metadata_json or {}), "duplicate_resolution": resolution}

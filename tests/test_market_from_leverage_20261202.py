@@ -161,7 +161,7 @@ def test_card_label_matches_the_failure_kind():
     out = _mark_market_assumption({"market": None}, {"market_resolution": res})
     card = lambda r: build_single_result_card({**BASE, **out}, replay_result=r).text
     code_error = card({"replay_status": "FAILED", "error_type": "ValueError"})
-    assert "تعذر تشغيل المحاكاة (خطأ داخلي)" in code_error and "بيانات العقود غير متاحة" not in code_error
+    assert "تعذر تشغيل المحاكاة (خطأ داخلي:" in code_error and "بيانات العقود غير متاحة" not in code_error
     provider = card({"replay_status": "FAILED", "failure_code": "PROVIDER_UNAVAILABLE", "failure_reason": "x"})
     assert "بيانات العقود غير متاحة" in provider and "خطأ داخلي" not in provider
     partial = card({"replay_status": "REPLAY_PARTIAL"})
@@ -202,6 +202,6 @@ def test_except_path_value_error_sets_error_type_card_and_log(db_session, caplog
     res = {"source": "INFERRED_FROM_LEVERAGE", "value": "FUTURES"}
     out = _mark_market_assumption({"market": None}, {"market_resolution": res})
     text = build_single_result_card({**BASE, **out}, replay_result=item).text
-    assert "تعذر تشغيل المحاكاة (خطأ داخلي)" in text and "بيانات العقود غير متاحة" not in text
+    assert "تعذر تشغيل المحاكاة (خطأ داخلي:" in text and "بيانات العقود غير متاحة" not in text
     rec = [r.getMessage() for r in caplog.records if "G6 batch replay failed" in r.getMessage()]
     assert rec and "detail=ValueError@" in rec[0] and " app=" in rec[0] and "secret" not in rec[0] and "123456" not in rec[0]

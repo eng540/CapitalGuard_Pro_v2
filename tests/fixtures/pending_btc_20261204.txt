@@ -1,0 +1,12 @@
+ #BTCUSDT • SHORT
+ PENDING
+ Entry: 98,000.00 (Diff: 7.57%)
+────────────────
+ Entry: 98,000.00
+ Stop : 100,000.00 (Risk: -2.04%)
+ TARGETS
+ TP1: 92,500.00 (20%)
+ TP2: 90,000.00 (10%)
+ TP3: 87,000.00 (20%)
+ TP4: 77,000.00 (50%)
+ Open Analytics

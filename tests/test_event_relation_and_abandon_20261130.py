@@ -10,22 +10,6 @@ from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
 T0 = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("text", [
-    "وقف الخسارة: إغلاق يومي تحت 0.00975",
-    "stop on a daily close above 3100",
-    "stop: weekly close above 78K",
-    "اغلاق شهري فوق 3200",
-    "SL: إغلاق يومي بتحت 3100",
-])
-def test_a_close_condition_inside_a_stop_is_not_a_close_event(text):
-    assert F._event_relation(text) == ("INITIAL_SIGNAL", "INITIAL_SIGNAL")
-
-
-@pytest.mark.parametrize("text", ["Trade closed at 60000", "تم إغلاق الصفقة", "final close 59000"])
-def test_real_close_events_are_still_close_events(text):
-    assert F._event_relation(text)[0] == "CLOSE"
-
-
 def test_unknown_source_never_reuses_a_batch(db_session):
     svc = F()
     unknown = DiscoveredSource(None, "A", None, None, None, "UNVERIFIED")
@@ -49,29 +33,3 @@ def test_http_error_is_not_transient_for_the_queue():
     assert "AI_AI_HTTP_ERROR" not in hr.TRANSIENT_CLASSES and "AI_PROVIDER_UNAVAILABLE" in hr.TRANSIENT_CLASSES
 
 
-@pytest.mark.parametrize("text", [
-    "تم إغلاق الصفقة بعد تحقق الهدف",
-    "تم اغلاق الصفقة بعد ساعة",
-    "إغلاق الصفقة فوق الدخول",
-    "Trade closed above entry at 61000",
-    "position closed below entry",
-    "Trade closed under 59000 stop hit",
-    "closed above 100 for +5%",
-])
-def test_real_closes_that_mention_a_direction_stay_close_events(text):
-    assert F._event_relation(text)[0] == "CLOSE"
-
-
-@pytest.mark.parametrize("text", [
-    "Stop: a daily close below 59000",
-    "SL on weekly close above 78K",
-    "وقف الخسارة إغلاق يومي تحت 0.00975",
-    "ويفشل اذا اغلاق اسبوع اعلى 78K",
-])
-def test_stop_close_conditions_in_more_wordings(text):
-    assert F._event_relation(text)[0] == "INITIAL_SIGNAL"
-
-
-def test_past_tense_closed_after_a_stop_word_is_still_a_close_event():
-    assert F._event_relation("stop hit, trade closed below 59000")[0] == "CLOSE"
-    assert F._event_relation("SL moved, position closed above entry")[0] == "CLOSE"

@@ -21,13 +21,14 @@ from capitalguard.infrastructure.db.uow import session_scope
 log = logging.getLogger(__name__)
 
 ENABLED_ENV = "HISTORICAL_AI_RECEIPT_RETRY_ENABLED"
-DELAYS_SECONDS = (120, 600, 1800)
+DELAYS_SECONDS = (120, 600, 1800, 3600, 7200, 14400)   # quota windows reset hourly/daily: keep retrying for about 7h (cap MAX_AGE), then one explicit final notice
 MIN_AGE_SECONDS = 120
 MAX_AGE_SECONDS = 86400
 PER_SWEEP = 2
 PAUSE_AFTER_FAILURE_SECONDS = 300
 _PAUSE = {"until": 0.0}
 TEXT_PROVIDER_CLASSES = frozenset({"AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED", "AI_PROVIDER_UNAVAILABLE", "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED"})
+# The TEXT marker (kind=TEXT) deliberately borrows these two provider codes: same meaning, one retry path.
 IMAGE_PROVIDER_CODES = frozenset({"provider_unavailable", "provider_rate_limited"})
 
 FOLLOWUP_OK_AR = "✅ تمت قراءة الرسالة بعد أن كانت خدمة الذكاء الاصطناعي غير متاحة.\n{values}\nهذه قراءة آلية غير معتمدة بعد. لم تُنشأ أي صفقة؛ للاعتماد استخدم مسار المراجعة المعتاد."
@@ -40,21 +41,32 @@ def retry_enabled() -> bool:
 
 
 def failure_kind(meta) -> str | None:
-    """TEXT when the stored AI record is a provider failure, IMAGE when staging marked an image read failure."""
+    """TEXT when the stored AI record is a provider failure or no verdict was ever stored; IMAGE when staging marked an image read failure."""
     if not isinstance(meta, dict):
         return None
     rec = meta.get("ai_routing")
     if isinstance(rec, dict) and rec.get("failure_class") in TEXT_PROVIDER_CLASSES:
         return "TEXT"
     rf = meta.get("ai_read_failure")
+    if isinstance(rf, dict) and rf.get("kind") == "TEXT":
+        # Text receipt whose AI reading was never stored because the provider was busy: same retry path.
+        return "TEXT" if (rf.get("class") in IMAGE_PROVIDER_CODES and "ai_routing" not in meta) else None
     if isinstance(rf, dict) and rf.get("class") in IMAGE_PROVIDER_CODES:
         return "IMAGE"
+    if "ai_routing" not in meta and "ai_read_failure" not in meta:
+        # No verdict was ever stored (the reading never landed, like receipt 98): the same bounded re-read, on a
+        # longer first delay so a receipt whose first pass is still working is never doubled.
+        return "TEXT"
     return None
+
+
+NO_RECORD_MIN_AGE_SECONDS = 900
 
 
 def is_due(meta, created_at, now=None) -> bool:
     now = now or datetime.now(timezone.utc)
-    if failure_kind(meta) is None or created_at is None:
+    kind = failure_kind(meta)
+    if kind is None or created_at is None:
         return False
     state = (meta or {}).get("ai_retry") or {}
     if state.get("notified"):
@@ -67,6 +79,8 @@ def is_due(meta, created_at, now=None) -> bool:
     age = (now - created_at).total_seconds()
     if age < MIN_AGE_SECONDS or age > MAX_AGE_SECONDS:
         return False
+    if "ai_routing" not in (meta or {}) and "ai_read_failure" not in (meta or {}) and age < NO_RECORD_MIN_AGE_SECONDS:
+        return False  # no verdict stored yet: the first re-read waits until any in-flight first pass has surely ended
     last = state.get("last_at")
     since = (now - datetime.fromisoformat(last)).total_seconds() if last else age
     return since >= DELAYS_SECONDS[n]
@@ -201,7 +215,7 @@ async def attempt(receipt_id: int, bot) -> str:
             from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
             from capitalguard.interfaces.telegram.historical_forwarding_handler import _materialize_historical_content
 
-            result = await ImageParsingService().parse_image_from_file_id(job["user_id"], str(job["file_id"]))
+            result = await ImageParsingService().parse_image_from_file_id(job["user_id"], str(job["file_id"]), caption=job.get("raw_text"))
             if isinstance(result, dict) and result.get("status") == "error" and result.get("error_code") in IMAGE_FINAL_CODES:
                 terminal = True  # the file is gone: final, no endless retry (any other error is temporary and counts as a try)
             elif not (isinstance(result, dict) and result.get("status") == "error"):
@@ -230,7 +244,7 @@ async def attempt(receipt_id: int, bot) -> str:
 
             ai_url = os.getenv("AI_SERVICE_URL")
             if ai_url:
-                local = HistoricalParserService(ParsingService(ParsingRepository)).parse(job["raw_text"])
+                from capitalguard.application.services.historical_ai_routing import NO_LOCAL as local  # rules reader stopped (owner 50594998)
                 record = await run_shadow(local, job["raw_text"], make_http_ai_call(ai_url, job["user_id"], ai_only=True))
                 landed = await asyncio.to_thread(_finish_text, job, record)
         if landed:
@@ -271,12 +285,18 @@ def _candidate_ids() -> list:
     now = datetime.now(timezone.utc)
     with session_scope() as s:
         rows = s.execute(
-            select(R.id, R.metadata_json, R.created_at).where(
+            select(R.id, R.metadata_json, R.created_at, R.raw_text).where(
                 R.validation_status == "STAGED", R.evidence_id.is_(None),
                 R.created_at < now - timedelta(seconds=MIN_AGE_SECONDS), R.created_at > now - timedelta(seconds=MAX_AGE_SECONDS),
             ).order_by(R.id).limit(200)
         ).all()
-    return [i for i, meta, created in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and is_due(meta, created, now)]
+    def eligible(i, meta, created, raw_text):
+        if not isinstance(meta, dict) or meta.get("intake_mode") != "DIRECT_AUTO":
+            return False
+        if "ai_routing" not in meta and "ai_read_failure" not in meta and not (raw_text or "").strip():
+            return False  # a no-record media-only receipt has nothing for the text re-read
+        return is_due(meta, created, now)
+    return [i for i, meta, created, raw_text in rows if eligible(i, meta, created, raw_text)]
 
 
 async def sweep_callback(context) -> None:

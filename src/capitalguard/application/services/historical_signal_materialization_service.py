@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import os
+
 import logging
 from datetime import datetime, timezone
-from decimal import Decimal
+import re
+from decimal import Decimal, ROUND_DOWN
 from typing import Any
 
 from sqlalchemy import select
@@ -18,6 +21,41 @@ from capitalguard.infrastructure.db.models import (
 )
 
 
+
+_UNSIGNED_PCT = re.compile(r"(?<![\w.+\-])\d+(?:\.\d+)?\s*%")
+
+
+_NON_SHARE_LINE = re.compile(
+    r"stop|\bsl\b|loss|risk|result|net\s|profit|pnl|leverage|وقف|ايقاف|إيقاف|خسار|مخاطر|رافعة|نتيجة|ربح|بنسب[ةه]", re.IGNORECASE)
+_TARGET_WORD = re.compile(r"\btp\s*\d|target|هدف|اهداف|أهداف|🎯", re.IGNORECASE)
+
+
+def _shares_may_be_stated(raw_text: Any) -> bool:
+    """A printed percent may be a closing share, except on a line that is about the stop / risk / result and names no
+    target (e.g. 'stop loss 4.165 (3.03%)'): that percent is the stop distance, not a share (register D01)."""
+    for line in str(raw_text or "").splitlines():
+        if _UNSIGNED_PCT.search(line):
+            if _NON_SHARE_LINE.search(line) and not _TARGET_WORD.search(line):
+                continue
+            return True
+    return False
+
+
+def assume_equal_split(target_values: list, raw_text: Any) -> bool:
+    """The post states no closing shares at all: equal split by the number of targets, marked pct_assumed (owner
+    59212842). Any percent printed in the post means shares may be stated (even unusable ones): nothing is assumed
+    then and the card keeps saying the split is unconfirmed. One target is already 100% elsewhere."""
+    n = len(target_values)
+    if n < 2 or _shares_may_be_stated(raw_text):
+        return False
+    base = (Decimal(100) / n).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    for tv in target_values[:-1]:
+        tv["close_percent"] = float(base)
+    target_values[-1]["close_percent"] = float(Decimal(100) - base * (n - 1))
+    for tv in target_values:
+        tv["pct_assumed"] = True
+    return True
+
 class HistoricalSignalMaterializationBlocked(ValueError):
     """Raised when a G4 draft cannot be safely materialized into history."""
 
@@ -26,38 +64,32 @@ class HistoricalSignalMaterializationService:
     """G5-only writer: materializes accepted drafts, never market outcomes or live entities."""
 
     REQUIRED_NEW = {"ASSET", "DIRECTION", "ENTRY"}
+    @staticmethod
+    def asset_base(value) -> str:
+        t = re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+        return re.sub(r"(USDT|USDC|BUSD|USD)$", "", t) or t
+
     UNIQUE_FIELDS = {"ASSET", "DIRECTION", "ENTRY", "STOP_LOSS", "LEVERAGE", "RISK_PERCENT", "MARKET"}
 
     @staticmethod
     def _with_local_package_shares(raw_text, target_values):
-        """The regex candidates carry no per-target share (close_percent 0). When the deterministic parser read a full set of
-        shares from the message itself (every target has one, summing to 100) and its target prices are the same ones,
-        the shares are the source's own allocation: keep them even if a model reading disagrees (that stays a note)."""
-        try:
-            from capitalguard.application.services.historical_parser_service import HistoricalParserService
-            from capitalguard.application.services.parsing_service import ParsingService
-            from capitalguard.infrastructure.db.repository import ParsingRepository
-            local = HistoricalParserService(ParsingService(ParsingRepository)).parse(raw_text or "")
-            lt = (local.data or {}).get("targets") or []
-            if not lt or any(not isinstance(t, dict) for t in lt):
-                return target_values
-            shares = [Decimal(str(t.get("close_percent") or 0)) for t in lt]
-            prices = [Decimal(str(t["price"])) for t in lt]
-            mine = [Decimal(str(t["price"])) for t in target_values]
-            if prices != mine or len(set(prices)) != len(prices):
-                return target_values   # different targets, or duplicate prices (the engine drops those, shares would not sum to 100)
-            if any(x <= 0 for x in shares) or abs(sum(shares) - Decimal(100)) > Decimal("0.1"):
-                return target_values
-            return [{**t, "close_percent": float(shares[i]), "pct_observed": True} for i, t in enumerate(target_values)]
-        except Exception as exc:  # never block a materialization on the optional share read
-            logging.getLogger(__name__).warning("package_share_read_failed error_type=%s", type(exc).__name__)
-            return target_values
+        """Kept as a no-op seam. The local rules reader is stopped (owner 50594998), so no per-target share is taken from it;
+        shares come from the AI reading only."""
+        return target_values  # rules reader stopped (owner 50594998): allocations never come from it
 
     @staticmethod
     def _utc(value: datetime | None) -> datetime:
         if value is None:
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SOURCE_TIMESTAMP_MISSING")
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+    @staticmethod
+    def _image_evidence(session, receipt_id) -> bool:
+        """True when the receipt carries a picture (read by the vision reader, which is also an AI reading)."""
+        from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+        receipt = session.get(HistoricalForwardReceipt, int(receipt_id))
+        meta = dict(getattr(receipt, "metadata_json", None) or {})
+        return bool(meta.get("media") or meta.get("image") or meta.get("has_image"))
 
     @staticmethod
     def _flatten_candidate_ids(chain: dict[str, Any] | None) -> list[int]:
@@ -112,6 +144,9 @@ class HistoricalSignalMaterializationService:
         from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
         st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
         st_projection = projection_from_record(st_record, {}, None) if st_record is not None else None
+        if st_record is None and getattr(revision, "receipt_id", None) and os.getenv("HISTORICAL_REQUIRE_AI_READING", "1") != "0" and not self._image_evidence(session, revision.receipt_id):
+            # ONE reading (owner 59622091): a text receipt with no AI reading never falls back to the old candidate rows.
+            raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:AI_READING_MISSING")
         if st_projection is not None and st_projection.get("status") != "SUCCESS":
             raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED")
 
@@ -127,12 +162,18 @@ class HistoricalSignalMaterializationService:
         by_field: dict[str, list[HistoricalFinancialCandidate]] = {}
         for item in candidates:
             by_field.setdefault(item.field_type, []).append(item)
+        def _cmp(field, item):
+            v = str(self._candidate_value(item))
+            return self.asset_base(v) if field == "ASSET" else v   # "HANA" and "HANAUSDT" are one asset, not a conflict
         conflicting_fields = {
             field
             for field, items in by_field.items()
             if field in self.UNIQUE_FIELDS
-            and len({str(self._candidate_value(item)) for item in items}) > 1
+            and len({_cmp(field, item) for item in items}) > 1
         }
+        if "ASSET" in by_field and "ASSET" not in conflicting_fields and len(by_field["ASSET"]) > 1:
+            # keep the spelling that carries the quote currency, so the provider symbol resolves
+            by_field["ASSET"].sort(key=lambda it: 0 if re.search(r"(USDT|USDC|BUSD|USD)$", str(self._candidate_value(it)).upper()) else 1)
         if conflicting_fields and st_projection is None:
             fields = ",".join(sorted(conflicting_fields))
             raise HistoricalSignalMaterializationBlocked(
@@ -163,6 +204,7 @@ class HistoricalSignalMaterializationService:
             canonical_market = (projection.get("canonical") or {}).get("market")
             if canonical_market and str(resolution.get("source") or "").upper() in {"EXPLICIT", "INFERRED_FROM_LEVERAGE"}:
                 stated_market = str(canonical_market).strip().upper()
+        stop_close = None
         if st_projection is not None:
             # The stored AI reading is the only value source. Regex candidates remain provenance, never inputs to G5.
             r = st_record["reading"]
@@ -172,7 +214,18 @@ class HistoricalSignalMaterializationService:
             target_values = [{"price": level["price"], "close_percent": float(level["pct"]) if level.get("pct") is not None else 0,
                               "pct_observed": level.get("pct") is not None, "index": i}
                              for i, level in enumerate(levels, 1)]
+            if all(level.get("pct") is None for level in levels):
+                assume_equal_split(target_values, revision.raw_text)
             stated_market = r.get("market")
+            stop_close = r.get("stop_close")
+        if stop_close is None and st_projection is None:
+            # Image receipt: owner 63130801 — the system never guesses or injects a stop the vision reader did not
+            # read. A frame-stated stop in the caption stays UNREAD and is flagged in provenance (was regex-injected
+            # before this decision).
+            from capitalguard.application.services.stop_close_evidence import stop_frame_timeframe
+            frame_flag = stop_frame_timeframe(revision.raw_text or "")
+        else:
+            frame_flag = None
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",
             evidence_id=revision.evidence_id,
@@ -208,7 +261,9 @@ class HistoricalSignalMaterializationService:
                     "evidence_id": revision.evidence_id,
                     "source_timestamp": source_timestamp.isoformat() if source_timestamp is not None else None,
                     "decision_time_source": decision_time_source,
+                    "stop_close_frame_unread": frame_flag,  # owner 63130801: flagged, never injected
                     "decision_timestamp": decision_time.isoformat(),
+                    **({"stop_close": stop_close} if stop_close else {}),
                 },
             )
             session.add(materialization)

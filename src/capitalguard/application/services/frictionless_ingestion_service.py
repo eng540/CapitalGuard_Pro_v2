@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
@@ -20,6 +21,8 @@ from .forward_intake_router import ForwardIntakeRouter
 from .historical_signal_service import HistoricalSignalService
 from .temporal_normalizer import TemporalNormalizer
 
+log = logging.getLogger(__name__)
+
 
 
 _STOP_CTX = r"(?:stop(?:\s*loss)?|\bsl\b|invalid\w*|fails?|وقف|ستوب|الوقف|يفشل|ويفشل|فشل)"
@@ -28,13 +31,26 @@ _CLOSE_DIR = r"(?:فوق|أعلى|اعلى|تحت|أسفل|اسفل|بتحت|abo
 # A close CONDITION inside a stop ("stop on a daily close below X", "وقف ... إغلاق يومي تحت X"). Narrow on purpose:
 # English only the noun "close" (never "closed") after a stop word; Arabic only with a stop word in the same clause or a
 # timeframe word. "تم إغلاق الصفقة ...", "Trade closed above entry" and similar stay real CLOSE events.
-_CONDITIONAL_CLOSE = re.compile(
-    rf"{_STOP_CTX}[^.\n]{{0,30}}?(?:daily|weekly|monthly|4h)?\s*(?:candle\s*)?\bcloses?\b(?:\s*on\s*(?:a\s*)?(?:daily|weekly|monthly)\s*(?:candle\s*)?)?\s*{_CLOSE_DIR}"
-    rf"|{_STOP_CTX}[^.\n]{{0,30}}?[إا]غلاق\s*(?:{_CLOSE_TF}\s*)?{_CLOSE_DIR}"
-    rf"|[إا]غلاق\s*{_CLOSE_TF}\s*{_CLOSE_DIR}"
-    rf"|\b(?:daily|weekly|monthly|4h)\s*close\s*{_CLOSE_DIR}",
-    re.IGNORECASE,
-)
+
+
+SHADOW_LOCK_WAIT_MS = 3000
+
+
+def _is_postgres(session: Session) -> bool:
+    try:
+        return session.get_bind().dialect.name == "postgresql"
+    except Exception:
+        return False
+
+
+def _short_lock_wait(session: Session) -> None:
+    if _is_postgres(session):
+        session.execute(text(f"SET LOCAL lock_timeout = {int(SHADOW_LOCK_WAIT_MS)}"))
+
+
+def _restore_lock_wait(session: Session) -> None:
+    if _is_postgres(session):
+        session.execute(text("RESET lock_timeout"))
 
 @dataclass(frozen=True)
 class DiscoveredSource:
@@ -99,6 +115,11 @@ class FrictionlessIngestionService:
                 "CANONICAL",
             )
 
+        # The shadow-channel row is shared by every forward from one source. The bot handles several forwards on ONE event
+        # loop with this synchronous session: a second forward waiting for the row lock that the first (suspended on an
+        # await, transaction still open) holds would freeze the whole loop forever. Wait at most a few seconds, then fail
+        # (the handler's retry path runs it again) instead of blocking the loop.
+        _short_lock_wait(session)
         shadow = session.execute(
             select(HistoricalShadowChannel).where(
                 HistoricalShadowChannel.telegram_channel_id == channel_id
@@ -127,6 +148,7 @@ class FrictionlessIngestionService:
             shadow.last_seen_at = now
         shadow.sample_count = int(shadow.sample_count or 0) + 1
         session.flush()
+        _restore_lock_wait(session)
         return DiscoveredSource(
             channel_id,
             shadow.title or title,
@@ -176,22 +198,29 @@ class FrictionlessIngestionService:
         return batch
 
     @staticmethod
-    def _event_relation(raw_text: str | None) -> tuple[str, str]:
-        text = (raw_text or "").casefold()
-        text = _CONDITIONAL_CLOSE.sub(" ", text)  # "stop on a daily close below X" is a stop condition, not a close event
-        patterns = (
-            (r"trade\s*closed|final\s*close|closed|إغلاق|اغلاق", "CLOSE"),
-            (r"tp\s*\d+\s*(hit|✅)|target\s*hit|تحقق\s*الهدف", "TARGET_HIT"),
-            (r"partial\s*(exit|close)|خروج\s*جزئي|إغلاق\s*جزئي", "PARTIAL_EXIT"),
-            (r"stop\s*(moved|update)|break\s*even|move\s*sl|تحريك\s*الوقف", "STOP_UPDATE"),
-            (r"entry\s*(moved|update|changed)|تعديل\s*الدخول", "ENTRY_UPDATE"),
-            (r"target\s*(update|changed)|تعديل\s*الهدف", "TARGET_UPDATE"),
-            (r"update|amend|تحديث|تعديل", "AMENDMENT"),
-        )
-        for pattern, relation in patterns:
-            if re.search(pattern, text):
-                return relation, relation
-        return "INITIAL_SIGNAL", "INITIAL_SIGNAL"
+    def _model_relation(payload: dict[str, Any]) -> tuple[str, str] | None:
+        """Temporal relation from the model's meaning fields (step 1 of the model-decides plan: the model says what
+        the post IS). Returns None when the reading carries no meaning fields; the interim regex fallback then runs.
+        A full plan with CLOSED still becomes an ordinary recommendation one layer down (D25), so passing CLOSE
+        through here is safe."""
+        event = str(payload.get("event_kind") or "").strip().upper()
+        kind = str(payload.get("message_kind") or "").strip().upper()
+        if event == "TARGET_HIT":
+            return "TARGET_HIT", "TARGET_HIT"
+        if event == "CLOSED":
+            return "CLOSE", "CLOSE"
+        if event == "LIVE_UPDATE":
+            return "AMENDMENT", "AMENDMENT"
+        if event == "INITIAL":
+            return "INITIAL_SIGNAL", "INITIAL_SIGNAL"
+        if kind == "CLOSED_REPORT":
+            return "CLOSE", "CLOSE"
+        if kind == "UPDATE":
+            return "AMENDMENT", "AMENDMENT"
+        if kind:
+            return "INITIAL_SIGNAL", "INITIAL_SIGNAL"
+        return None
+
 
     @staticmethod
     def _metadata_time(metadata: dict[str, Any], key: str) -> datetime | None:
@@ -213,7 +242,15 @@ class FrictionlessIngestionService:
         market_data_available: bool = False,
         market_snapshot_time: datetime | None = None,
     ) -> dict[str, Any]:
-        relation_name, event_kind = self._event_relation(message.raw_text)
+        payload = parsed_payload or {}
+        model_relation = self._model_relation(payload) if payload else None
+        if model_relation is not None:
+            relation_name, event_kind = model_relation
+        else:
+            # The text regex fallback is deleted (removal plan 59996907): the model decides what the post IS. A reading
+            # with no meaning fields at all keeps the old fall-through default and is logged so it stays visible.
+            relation_name, event_kind = "INITIAL_SIGNAL", "INITIAL_SIGNAL"
+            log.info("temporal relation defaulted to INITIAL_SIGNAL: the reading carried no meaning fields")
         metadata = dict(message.metadata or {})
         received_time = self._metadata_time(metadata, "receiver_date") or datetime.now(timezone.utc)
         temporal = self.temporal_normalizer.normalize(
@@ -228,7 +265,6 @@ class FrictionlessIngestionService:
             source_message_revision=message.source_message_revision,
         )
         relation = relation_name
-        payload = parsed_payload or {}
         plan = self.forward_router.plan(
             temporal=temporal,
             parsed_payload=payload,

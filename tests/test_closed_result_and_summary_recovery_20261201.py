@@ -101,3 +101,11 @@ def test_unknown_run_status_is_pending_not_failed_and_missing_materialization_is
     db_session.execute(delete(HistoricalReplayRun)); db_session.execute(delete(HistoricalSignalMaterialization)); db_session.flush()
     gone = HistoricalForwardingService._item_from_db(db_session, receipt)
     assert gone["status"] == "NOT_MATERIALIZED" and gone["reason"] == "NO_MATERIALIZATION_RECORD"
+
+
+def test_a_conditional_stop_is_not_a_close_event_and_a_real_close_is():
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService as F
+    # the model decides the relation: a signal carrying a close-conditioned stop is still an initial signal (D25)
+    assert F._model_relation({"message_kind": "SIGNAL", "event_kind": "INITIAL"}) == ("INITIAL_SIGNAL", "INITIAL_SIGNAL")
+    assert F._model_relation({"event_kind": "CLOSED"}) == ("CLOSE", "CLOSE")
+    assert F._model_relation({"message_kind": "CLOSED_REPORT"}) == ("CLOSE", "CLOSE")

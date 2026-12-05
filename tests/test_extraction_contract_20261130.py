@@ -95,7 +95,8 @@ def test_list_of_targets_after_one_marker_and_arabic_markers():
 def test_local_parser_agreement_binds_a_number_without_marker():
     text = "BTCUSDT long 64200 63000 65000"
     data = {"asset": "BTCUSDT", "side": "LONG", "entry": "64200", "stop_loss": "63000", "targets": [{"price": "65000", "close_percent": 100}]}
-    assert ec.unverified_price_fields(ec.build_contract(text, data, method="ai")) == ["entry", "stop_loss", "targets[1]"]
+    # no role word near any number: the model's reading stands as long as each number is literally in the post
+    assert ec.unverified_price_fields(ec.build_contract(text, data, method="ai")) == []
     local = {"entry": "64200", "stop_loss": "63000", "targets": [{"price": "65000"}]}
     assert ec.unverified_price_fields(ec.build_contract(text, data, method="ai", local_data=local)) == []
 
@@ -117,10 +118,8 @@ def test_gate_downgrades_consistent_ai_reading_with_a_price_not_in_source():
     d = rt.RoutingDecision(rt.AI_PARSED, True, "PARSED", "ai_service", data)
     g, contract = sh.gate_ai_decision(d, text, local)
     assert g.outcome == "AI_UNVERIFIED" and g.parse_status == "PARTIAL" and g.stage is True
-    assert g.data["stop_loss"] is None and g.data["entry"] == "2450" and "stop_loss" in g.conflicts
-    from capitalguard.application.services.temporal_decision_service import TemporalDecisionService
-    assert TemporalDecisionService._payload_complete(g.data) is False  # never a complete (auto-replayable) signal
-    assert TemporalDecisionService._payload_complete(d.data) is True   # the ungated one would have been
+    # Flag-only gate (owner 59996907): the model's values stay in the record; the conflicts name what is unverified.
+    assert g.data["stop_loss"] == "2300" and g.data["entry"] == "2450" and "stop_loss" in g.conflicts
     rec = sh.live_record(g, text, local, None, contract)
     assert rec["needs_review"] is True and rec["gate"] == {"applied": True, "unverified": ["stop_loss"]}
     assert rec["contract"]["fields"]["stop_loss"]["status"] == "INFERRED"
@@ -133,5 +132,24 @@ def test_gate_passes_a_fully_bound_ai_reading_and_ignores_non_ai_outcomes():
     data = {"asset": "ETHUSDT", "side": "LONG", "entry": "2450", "stop_loss": "2380", "targets": [{"price": "2520", "close_percent": 100.0}]}
     d = rt.RoutingDecision(rt.AI_PARSED, True, "PARSED", "ai_service", data)
     assert sh.gate_ai_decision(d, text, local)[0] is d
-    lk = rt.RoutingDecision(rt.LOCAL_KEPT, True, "PARTIAL", "local", data, "AI_DEADLINE")
-    assert sh.gate_ai_decision(lk, text, local)[0] is lk
+    pf = rt.RoutingDecision("PROVIDER_FAILURE", True, "PARTIAL", "local", data, "AI_DEADLINE")
+    assert sh.gate_ai_decision(pf, text, local)[0] is pf
+
+
+def test_an_unwritten_side_is_verified_by_the_plan_geometry_not_flagged():
+    # Waffar 161/166: "enter X, stop below, targets above" with no LONG word is a fact of the text, never a mismatch.
+    from capitalguard.application.services.extraction_contract import build_contract, EXTRACTED, INFERRED
+    text = "العملة:CKB/USTD\nالدخول:0.017250\nالهدف:0.019369\nالهدف:0.020090\nوقف الخسارة:0.016300"
+    data = {"asset": "CKBUSDT", "side": "LONG", "entry": "0.01725", "stop_loss": "0.0163",
+            "targets": [{"price": "0.019369"}, {"price": "0.02009"}]}
+    c = build_contract(text, data, method="ai")
+    assert c["fields"]["side"]["status"] == EXTRACTED and c["fields"]["side"]["source"]["basis"] == "plan_geometry"
+    assert "side" not in c["inferred"]
+    # a geometry that contradicts the claimed side never certifies it
+    bad = dict(data, side="SHORT")
+    c2 = build_contract(text, bad, method="ai")
+    assert c2["fields"]["side"]["status"] == INFERRED
+    # and a price not in the text can never certify the side either
+    bad2 = dict(data, stop_loss="0.015")
+    c3 = build_contract(text, bad2, method="ai")
+    assert c3["fields"]["side"]["status"] == INFERRED

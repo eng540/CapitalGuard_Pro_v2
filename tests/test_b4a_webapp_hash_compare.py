@@ -63,3 +63,14 @@ def test_hash_comparison_uses_compare_digest(monkeypatch):
     monkeypatch.setattr(hmac, "compare_digest", spy)
     assert validate_telegram_data(_sign(_fields()), TOK)["id"] == 111
     assert calls, "validate_telegram_data did not use hmac.compare_digest"
+
+
+def test_stale_or_missing_auth_date_rejected_fresh_accepted():
+    old = _fields(); old["auth_date"] = str(int(time.time()) - 90000)
+    with pytest.raises(HTTPException):
+        validate_telegram_data(_sign(old), TOK)
+    none = _fields(); none.pop("auth_date")
+    with pytest.raises(HTTPException):
+        validate_telegram_data(_sign(none), TOK)
+    ok = _fields(); ok["auth_date"] = str(int(time.time()) - 3600)
+    assert validate_telegram_data(_sign(ok), TOK)["id"] == 111
