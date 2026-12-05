@@ -27,7 +27,7 @@ def test_one_function_boundary_and_no_other_copy():
     assert ez.entry_has_expired(t, t + ENTRY_EXPIRY - timedelta(seconds=1), False) is False
     assert ez.entry_has_expired(t, t + ENTRY_EXPIRY * 3, True) is False
     assert "+ ENTRY_EXPIRY" not in inspect.getsource(m)   # the replay service holds no copy of the rule
-    assert inspect.getsource(ez).count("+ ENTRY_EXPIRY") == 1
+    assert inspect.getsource(ez).count("decision_time + ENTRY_EXPIRY") == 2  # docstring + the one code line
 
 
 def test_a_touch_after_expiry_is_no_entry_and_a_touch_before_still_fills():
