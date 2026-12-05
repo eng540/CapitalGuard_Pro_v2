@@ -29,7 +29,7 @@ def _install(monkeypatch, router, body):
 
     async def post(url, headers, payload):
         calls.append(payload["model"])
-        return True, body, 200, "", None
+        return True, body, 200, "", None, None
 
     monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(llm_parser, "_post_with_retries", post)
@@ -90,7 +90,7 @@ def test_a_valid_object_after_a_malformed_route_is_used(monkeypatch):
     good = {"asset": "BTCUSDT", "side": "LONG", "entry": 60000, "stop_loss": 59500, "targets": [60500, 61000]}
     answers = iter([json.dumps({"asset": "BTCUSDT", "side": "UP", "entry": 1}), json.dumps(good)])
     async def post(url, headers, payload):
-        return True, {"choices": [{"message": {"content": next(answers)}}]}, 200, "", None
+        return True, {"choices": [{"message": {"content": next(answers)}}]}, 200, "", None, None
     monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(llm_parser, "_post_with_retries", post)
     out = asyncio.run(llm_parser._parse_with_configured_routes("BTCUSDT LONG entry 60000"))
@@ -112,7 +112,7 @@ def test_parsing_manager_reports_no_signal_with_honest_message(monkeypatch):
 def test_real_outage_still_reports_unavailable(monkeypatch):
     router = _router(monkeypatch)
     async def post(url, headers, payload):
-        return False, None, 503, "", None
+        return False, None, 503, "", None, None
     monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(llm_parser, "_post_with_retries", post)
     assert asyncio.run(llm_parser._parse_with_configured_routes("ETH long")) == {"__error_code__": "provider_unavailable"}
@@ -177,7 +177,7 @@ def test_text_route_calls_run_inside_the_routed_limits(monkeypatch):
     seen = []
     async def post(url, headers, payload):
         seen.append(parsing_utils._ROUTED_CALL.get())
-        return False, None, 503, "", None
+        return False, None, 503, "", None, None
     monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(llm_parser, "_post_with_retries", post)
     asyncio.run(llm_parser._parse_with_configured_routes("ETH long"))
@@ -195,7 +195,7 @@ def test_vision_route_calls_run_inside_the_routed_limits(monkeypatch):
 
     async def post(url, headers, payload):
         seen.append(parsing_utils._ROUTED_CALL.get())
-        return False, None, 503, "", None
+        return False, None, 503, "", None, None
 
     monkeypatch.setattr(image_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(image_parser, "router_enabled", lambda: True)

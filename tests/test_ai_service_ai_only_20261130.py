@@ -25,7 +25,7 @@ def _setup(monkeypatch):
 
     async def post(url, headers, payload):
         calls["llm"] += 1
-        return True, GOOD, 200, "", None
+        return True, GOOD, 200, "", None, None
 
     def regex(text, user_id):
         calls["regex"] += 1

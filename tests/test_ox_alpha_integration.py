@@ -51,7 +51,7 @@ async def test_ox_alpha_text_uses_openrouter_contract_and_preserves_normalizatio
                 "stop_loss": "69000",
                 "targets": ["71000", "72000"],
             }
-        ), 200, "ok", None
+        ), 200, "ok", None, None
 
     monkeypatch.setattr(llm_parser, "LLM_PROVIDER", "openrouter")
     monkeypatch.setattr(llm_parser, "LLM_API_KEY", "test-openrouter-key")
@@ -90,7 +90,7 @@ async def test_ox_alpha_text_rejects_financially_inconsistent_output(monkeypatch
                 "stop_loss": "71000",
                 "targets": ["72000"],
             }
-        ), 200, "ok", None
+        ), 200, "ok", None, None
 
     monkeypatch.setattr(llm_parser, "LLM_PROVIDER", "openrouter")
     monkeypatch.setattr(llm_parser, "LLM_API_KEY", "test-openrouter-key")
@@ -138,7 +138,7 @@ async def test_ox_alpha_vision_uses_existing_openrouter_branch(monkeypatch):
                 "stop_loss": "69000",
                 "targets": [{"price": "71000", "close_percent": 100.0}],
             }
-        ), 200, "ok", None
+        ), 200, "ok", None, None
 
     monkeypatch.setattr(image_parser, "LLM_PROVIDER", "openrouter")
     monkeypatch.setattr(image_parser, "LLM_API_KEY", "test-openrouter-key")
@@ -188,7 +188,7 @@ async def test_vision_fails_closed_for_unknown_provider(monkeypatch):
 @pytest.mark.asyncio
 async def test_ox_alpha_429_is_classified_as_provider_rate_limited(monkeypatch):
     async def fake_post(*_args, **_kwargs):
-        return False, {"error": "rate limited"}, 429, "provider returned 429", None
+        return False, {"error": "rate limited"}, 429, "provider returned 429", None, None
 
     monkeypatch.setattr(llm_parser, "LLM_PROVIDER", "openrouter")
     monkeypatch.setattr(llm_parser, "LLM_API_KEY", "test-openrouter-key")
@@ -232,7 +232,7 @@ async def test_post_with_retries_is_bounded_for_429(monkeypatch):
     monkeypatch.setattr(parsing_utils.httpx, "AsyncClient", lambda: _Client())
     monkeypatch.setattr(parsing_utils.asyncio, "sleep", fake_sleep)
 
-    success, body, status, text, _hint = await parsing_utils._post_with_retries(
+    success, body, status, text, _hint, _diag = await parsing_utils._post_with_retries(
         OPENROUTER_URL, {"Authorization": "Bearer test-key"}, {"model": OX_ALPHA_MODEL}
     )
 
@@ -326,7 +326,7 @@ async def test_fal_vision_route_uses_official_payload_shape(monkeypatch):
             "entry": "70000",
             "stop_loss": "69000",
             "targets": [{"price": "71000", "close_percent": 100.0}],
-        })}, 200, "ok", None
+        })}, 200, "ok", None, None
 
     monkeypatch.setattr(image_parser, "LLM_API_KEY", "test-fal-key")
     monkeypatch.setattr(image_parser, "LLM_API_URL", "https://unused.test")

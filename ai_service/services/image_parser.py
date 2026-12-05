@@ -25,6 +25,7 @@ from services.parsing_utils import (
     _model_family,
     _headers_for_call,
     _post_with_retries, routed_call,
+    _error_detail_types, _mentions_retry, _quota_id,
     _safe_outer_json_extract,
     _extract_claude_response,
     _extract_qwen_response,
@@ -340,7 +341,7 @@ async def parse_with_vision(image_url: str, caption: str = "") -> Optional[Dict[
         telemetry_log.info(json.dumps({**meta, "attempt": "primary"}))
         
         with (routed_call(active_route.timeout) if active_route is not None else contextlib.nullcontext()):
-            success, resp_json, status, resp_text, _retry_hint = await _post_with_retries(api_url, headers, payload)
+            success, resp_json, status, resp_text, _retry_hint, _diag = await _post_with_retries(api_url, headers, payload)
         attempted.append({
             "route": active_route.route_name if active_route is not None else call_family,
             "provider": active_route.provider if active_route is not None else provider,
@@ -488,6 +489,18 @@ async def parse_with_vision(image_url: str, caption: str = "") -> Optional[Dict[
         else: # Primary call failed
             if router is not None and active_route is not None:
                 router.record_failure(active_route, status)
+            if status == 429:
+                # Rate-limit diagnostics: route, quota id and the provider's own wait hint plus the response diag
+                # (numbers and tokens only, same bounds as the text path). Never keys, never user text, never bodies.
+                d = _diag or {}
+                log.warning("AI vision route rate limited route=%s status=%s quota_id=%s retry_after_seconds=%s "
+                            "body_json=%s detail_types=%s retry_word=%s body_chars=%s body_shape=%s "
+                            "content_type=%s headers=%s rate_headers=%s host_class=%s server=%s",
+                            active_route.route_name if active_route is not None else call_family, status,
+                            _quota_id(resp_json), _retry_hint,
+                            isinstance(resp_json, dict), _error_detail_types(resp_json), _mentions_retry(resp_json),
+                            d.get("body_chars"), d.get("body_shape"), d.get("content_type"),
+                            d.get("header_names"), d.get("rate_headers"), d.get("host_class"), d.get("server"))
             telemetry_log.info(json.dumps({**meta, "success": False, "status": status}))
 
     # nothing succeeded

@@ -34,15 +34,15 @@ def _text(monkeypatch, router, first):
         calls.append(payload["model"])
         if payload["model"] == "m1":
             return first
-        return True, GOOD, 200, "", None
+        return True, GOOD, 200, "", None, None
 
     monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(llm_parser, "_post_with_retries", post)
     return asyncio.run(llm_parser._parse_with_configured_routes("ETH long")), calls
 
 
-@pytest.mark.parametrize("first", [(False, None, 429, "", None), (False, None, 503, "", None), (True, {"choices": []}, 200, "", None),
-                                   (True, {"choices": [{"message": {"content": ""}}]}, 200, "", None)])
+@pytest.mark.parametrize("first", [(False, None, 429, "", None, None), (False, None, 503, "", None, None), (True, {"choices": []}, 200, "", None, None),
+                                   (True, {"choices": [{"message": {"content": ""}}]}, 200, "", None, None)])
 def test_text_primary_quota_outage_or_unusable_200_falls_over(monkeypatch, first):
     router = _routes(monkeypatch, [_entry("a", "m1", 10), _entry("b", "m2", 20)])
     out, calls = _text(monkeypatch, router, first)
@@ -51,10 +51,10 @@ def test_text_primary_quota_outage_or_unusable_200_falls_over(monkeypatch, first
 
 def test_text_all_fail_reports_rate_limit_or_unavailable(monkeypatch):
     router = _routes(monkeypatch, [_entry("a", "m1", 10)])
-    out, _ = _text(monkeypatch, router, (False, None, 429, "", None))
+    out, _ = _text(monkeypatch, router, (False, None, 429, "", None, None))
     assert out == {"__error_code__": "provider_rate_limited"}
     router = _routes(monkeypatch, [_entry("a", "m1", 10)])
-    out, _ = _text(monkeypatch, router, (False, None, 503, "", None))
+    out, _ = _text(monkeypatch, router, (False, None, 503, "", None, None))
     assert out == {"__error_code__": "provider_unavailable"}
 
 
@@ -79,7 +79,7 @@ def _circ(router, name):
     return router._circuits.get(name)
 
 
-@pytest.mark.parametrize("first", [(False, None, 429, "", None), (False, None, 503, "", None), (True, {"choices": []}, 200, "", None)])
+@pytest.mark.parametrize("first", [(False, None, 429, "", None, None), (False, None, 503, "", None, None), (True, {"choices": []}, 200, "", None, None)])
 def test_text_transient_or_unusable_200_counts_one_failure_without_opening_primary(monkeypatch, first):
     router = _routes(monkeypatch, [_entry("a", "m1", 10), _entry("b", "m2", 20)])
     _text(monkeypatch, router, first)
@@ -90,7 +90,7 @@ def test_text_transient_or_unusable_200_counts_one_failure_without_opening_prima
 
 def test_text_permanent_status_opens_primary_immediately(monkeypatch):
     router = _routes(monkeypatch, [_entry("a", "m1", 10), _entry("b", "m2", 20)])
-    _text(monkeypatch, router, (False, None, 401, "", None))
+    _text(monkeypatch, router, (False, None, 401, "", None, None))
     assert _circ(router, "a").opened_until > 0.0 and _circ(router, "b") is None
 
 
@@ -98,13 +98,13 @@ def test_success_clears_a_previously_failing_route(monkeypatch):
     router = _routes(monkeypatch, [_entry("b", "m2", 20)])
     router.record_failure(router.routes[0], 503)
     assert _circ(router, "b").failures == 1
-    _text(monkeypatch, router, (True, GOOD, 200, "", None))  # m2 succeeds in _text
+    _text(monkeypatch, router, (True, GOOD, 200, "", None, None))  # m2 succeeds in _text
     assert _circ(router, "b") is None
 
 
 def test_three_unusable_200s_open_the_circuit_like_transient_failures(monkeypatch):
     router = _routes(monkeypatch, [_entry("a", "m1", 10), _entry("b", "m2", 20)])
     for _ in range(3):
-        _text(monkeypatch, router, (True, {"choices": []}, 200, "", None))
+        _text(monkeypatch, router, (True, {"choices": []}, 200, "", None, None))
     assert _circ(router, "a").opened_until > 0.0
     assert [r.model for r in router.routes_for("text")] == ["m2"]

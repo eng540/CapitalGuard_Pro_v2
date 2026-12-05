@@ -73,7 +73,7 @@ async def read_once(text: str, feedback: Optional[str] = None) -> Dict[str, Any]
         payload = build_payload(text, feedback, route.model)
         payload.update(dict(route.extra_body))
         with routed_call(route.timeout):
-            success, body, status, _, _retry_hint = await _post_with_retries(route.api_url, route.headers(), payload)
+            success, body, status, _, _retry_hint, _diag = await _post_with_retries(route.api_url, route.headers(), payload)
         if not success:
             router.record_failure(route, status)
             continue

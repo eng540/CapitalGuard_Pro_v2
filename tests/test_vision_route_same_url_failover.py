@@ -50,8 +50,8 @@ def _run(monkeypatch, first_status, first_body=None, first_ok=False, pre=None):
     async def fake_post(url, headers, payload):
         calls.append(payload["model"])
         if payload["model"] == "m-primary":
-            return first_ok, first_body, first_status, "", None
-        return True, GOOD, 200, "", None
+            return first_ok, first_body, first_status, "", None, None
+        return True, GOOD, 200, "", None, None
 
     monkeypatch.setattr(image_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(image_parser, "router_enabled", lambda: True)
@@ -101,7 +101,7 @@ def test_all_routes_failing_returns_none_and_opens_both_circuits_on_permanent_er
     router = ProviderRouter.from_env()
 
     async def always_401(url, headers, payload):
-        return False, None, 401, "", None
+        return False, None, 401, "", None, None
 
     monkeypatch.setattr(image_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(image_parser, "router_enabled", lambda: True)
@@ -177,7 +177,7 @@ def test_router_only_image_url_never_reaches_the_provider_payload(monkeypatch):
 
     async def fake_post(url, headers, payload):
         payloads.append(json.dumps(payload))
-        return True, GOOD, 200, "", None
+        return True, GOOD, 200, "", None, None
 
     class _C(_Client):
         async def get(self, url, *a, **k):
