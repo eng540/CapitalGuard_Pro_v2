@@ -594,20 +594,25 @@ async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def inspect_receipt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin only, read-only. /inspect_receipt <source_message_id>: stored AI reading, contract status and simulated events."""
+    """Admin only, read-only. /inspect_receipt <source_message_id>: stored AI reading, contract status and simulated events.
+    /inspect_receipt r:<receipt_id>: ops state of one receipt by its own id (numbers, keys, hash prefix only)."""
     if not _is_admin(update.effective_chat.id):
         return
     import asyncio
-    from capitalguard.application.services.historical_inspect_service import inspect_receipt
+    from capitalguard.application.services.historical_inspect_service import inspect_receipt, inspect_receipt_state
     from capitalguard.infrastructure.db.uow import session_scope
-    args = [a for a in (context.args or []) if a.isdigit()]
-    if not args:
-        await update.message.reply_text("الاستخدام: /inspect_receipt <معرّف الرسالة في المصدر>")
+    raw_args = list(context.args or [])
+    state_id = None
+    if raw_args and raw_args[0].lower().startswith("r:") and raw_args[0][2:].isdigit():
+        state_id = int(raw_args[0][2:])
+    args = [a for a in raw_args if a.isdigit()]
+    if state_id is None and not args:
+        await update.message.reply_text("الاستخدام: /inspect_receipt <معرّف الرسالة في المصدر> أو /inspect_receipt r:<معرّف الإيصال>")
         return
 
     def _run():
         with session_scope() as s:
-            return inspect_receipt(s, int(args[0]))
+            return inspect_receipt_state(s, state_id) if state_id is not None else inspect_receipt(s, int(args[0]))
     try:
         text = await asyncio.to_thread(_run)
     except Exception as exc:
