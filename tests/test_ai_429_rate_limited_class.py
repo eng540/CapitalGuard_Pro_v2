@@ -197,3 +197,91 @@ def test_rate_limited_without_hint_keeps_normal_spacing_and_guesses_no_window(rr
     rr_db.expire_all()
     st = rr_db.get(HistoricalForwardReceipt, rec.id).metadata_json["ai_retry"]
     assert st["last_class"] == "AI_PROVIDER_RATE_LIMITED" and "rate_limited_until" not in st
+
+
+# ---- 429 diagnostics: body_json, detail @type names, retry-word boolean; never values or text ----
+
+def test_error_detail_types_names_only_and_never_raises():
+    body = {"error": {"details": [
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "9s"},
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": "q"}]},
+        {"violations": []},
+        "junk",
+    ]}}
+    assert parsing_utils._error_detail_types(body) == "google.rpc.QuotaFailure,google.rpc.RetryInfo"
+    assert parsing_utils._error_detail_types({}) == "none"
+    assert parsing_utils._error_detail_types(None) == "none"
+    assert parsing_utils._error_detail_types("not a dict") == "none"
+    assert parsing_utils._error_detail_types({"error": {"details": "junk"}}) == "none"
+
+
+def test_mentions_retry_boolean_only_and_never_raises():
+    assert parsing_utils._mentions_retry({"error": {"message": "Please RETRY in 32s"}}) is True
+    assert parsing_utils._mentions_retry({"error": {"message": "quota exceeded"}}) is False
+    assert parsing_utils._mentions_retry({}) is False
+    assert parsing_utils._mentions_retry(None) is False
+    assert parsing_utils._mentions_retry({"error": {"message": 42}}) is False
+
+
+def test_429_warning_carries_diagnostics_and_still_never_body_or_user_text(monkeypatch, caplog):
+    import logging
+
+    from services import llm_parser as L
+    from services.provider_router import ProviderRoute
+
+    secret_body = "fake-provider-secret-5a6b7c"
+    user_text = "fake user text SECRET-USER-990011"
+    route = ProviderRoute("gemini", "gemini-2.5-flash-lite", "https://invalid.test/chat", "fake", "openai",
+                          frozenset({"text"}), 1)
+    monkeypatch.setattr(L, "get_provider_router", lambda: ProviderRouter([route]))
+    body = {"error": {"message": f"Quota exceeded, please retry later. {secret_body}",
+                      "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "44s"},
+                                  {"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                                   "violations": [{"quotaId": "PerDay-9"}]}]}}
+
+    async def post(url, headers, payload):
+        return False, body, 429, {}, 44.0
+
+    monkeypatch.setattr(L, "_post_with_retries", post)
+    with caplog.at_level(logging.DEBUG):
+        out = asyncio.run(L._parse_with_configured_routes(user_text))
+    assert out == {"__error_code__": "provider_rate_limited", "retry_after_seconds": 44.0}
+    warn = [r for r in caplog.records if r.name == L.log.name and r.levelno >= logging.WARNING]
+    assert len(warn) == 1, [r.getMessage() for r in caplog.records]
+    msg = warn[0].getMessage()
+    assert "body_json=True" in msg
+    assert "detail_types=google.rpc.QuotaFailure,google.rpc.RetryInfo" in msg
+    assert "retry_word=True" in msg
+    assert "PerDay-9" in msg and "44" in msg and route.route_name in msg
+    for r in caplog.records:
+        assert secret_body not in r.getMessage()
+        assert user_text not in r.getMessage()
+        assert r.exc_info is None
+
+
+def test_429_warning_non_json_body_logs_flags_only(monkeypatch, caplog):
+    import logging
+
+    from services import llm_parser as L
+    from services.provider_router import ProviderRoute
+
+    user_text = "fake user text SECRET-USER-554433"
+    route = ProviderRoute("gemini", "gemini-2.5-flash-lite", "https://invalid.test/chat", "fake", "openai",
+                          frozenset({"text"}), 1)
+    monkeypatch.setattr(L, "get_provider_router", lambda: ProviderRouter([route]))
+
+    async def post(url, headers, payload):
+        return False, None, 429, {}, None   # non-JSON 429 body: parsed body is None
+
+    monkeypatch.setattr(L, "_post_with_retries", post)
+    with caplog.at_level(logging.DEBUG):
+        out = asyncio.run(L._parse_with_configured_routes(user_text))
+    assert out == {"__error_code__": "provider_rate_limited"}
+    warn = [r for r in caplog.records if r.name == L.log.name and r.levelno >= logging.WARNING]
+    assert len(warn) == 1, [r.getMessage() for r in caplog.records]
+    msg = warn[0].getMessage()
+    assert "body_json=False" in msg and "detail_types=none" in msg and "retry_word=False" in msg
+    assert "quota_id=None" in msg and "retry_after_seconds=None" in msg
+    for r in caplog.records:
+        assert user_text not in r.getMessage()
+        assert r.exc_info is None

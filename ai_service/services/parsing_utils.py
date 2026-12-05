@@ -298,6 +298,29 @@ def _quota_id(body) -> Optional[str]:
     return found
 
 
+def _error_detail_types(body) -> str:
+    """Comma-joined @type names (last path segment) found in error.details[], for rate-limit diagnostics only.
+    These are fixed protocol identifiers, never content. Never raises."""
+    names = set()
+    try:
+        for item in (((body or {}).get("error") or {}).get("details") or []):
+            if isinstance(item, dict) and item.get("@type"):
+                names.add(str(item["@type"]).rsplit("/", 1)[-1][:80])
+    except (TypeError, AttributeError):
+        names = set()
+    return ",".join(sorted(names)) or "none"
+
+
+def _mentions_retry(body) -> bool:
+    """True when error.message contains the word "retry" (case-insensitive). A boolean only, never the text.
+    Never raises."""
+    try:
+        msg = ((body or {}).get("error") or {}).get("message")
+        return isinstance(msg, str) and "retry" in msg.lower()
+    except (TypeError, AttributeError):
+        return False
+
+
 async def _post_with_retries(url, headers, payload):
     """POST with bounded exponential backoff for transient provider failures."""
     request_timeout = 30.0

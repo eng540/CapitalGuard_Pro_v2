@@ -9,7 +9,7 @@ import logging
 from typing import Optional, Dict, Any
 from services.parsing_utils import (
     normalize_targets, _financial_consistency_check,
-    _model_family, _headers_for_call, _post_with_retries, _quota_id, routed_call,
+    _error_detail_types, _mentions_retry, _model_family, _headers_for_call, _post_with_retries, _quota_id, routed_call,
     configured_fallback_models, _safe_outer_json_extract, _extract_google_response, _extract_openai_response
 )
 from services.provider_router import get_provider_router, extract_text_response, router_enabled
@@ -273,8 +273,10 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             if status == 429:
                 # Rate-limit diagnostics: route, quota id and the provider's own wait hint only. Never keys,
                 # never user text, never message content.
-                log.warning("AI text route rate limited route=%s status=%s quota_id=%s retry_after_seconds=%s",
-                            route.route_name, status, _quota_id(body), retry_hint)
+                log.warning("AI text route rate limited route=%s status=%s quota_id=%s retry_after_seconds=%s "
+                            "body_json=%s detail_types=%s retry_word=%s",
+                            route.route_name, status, _quota_id(body), retry_hint,
+                            isinstance(body, dict), _error_detail_types(body), _mentions_retry(body))
                 if retry_hint is not None:
                     retry_hints.append(retry_hint)
             else:
