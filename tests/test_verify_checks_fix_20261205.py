@@ -235,3 +235,17 @@ def test_11z_zero_next_to_bare_zero_token_still_counts_apart():
     out = verify_gap(s, days=7, limit=200)
     assert _count(out, "11") == 0
     assert _count(out, "11z") == 1
+
+
+def test_zero_stored_with_real_pct_in_text_is_11z_and_12c_still_catches_it():
+    """Trade-off: a stored 0 with a real share number beside its target is informational (11z) and never 11,
+    and 12c (unspecified pcts with share numbers near the targets) must still catch exactly this shape."""
+    s = _session()
+    contract = [{"price": {"value": "110"}, "close_percent": {"value": "0", "status": "INFERRED"}},
+                {"price": {"value": "120"}, "close_percent": {"value": "0", "status": "INFERRED"}}]
+    _receipt(s, 1, "eth long 100 90 110 30 120 40", _md(_plan(pcts=(0, 0)), contract))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11z") == 1
+    assert _count(out, "11") == 0
+    assert _count(out, "12c") == 1
