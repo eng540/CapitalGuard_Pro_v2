@@ -101,8 +101,14 @@ def ops_counters(session) -> str:
         .scalar()
     )
     closed = session.query(func.count(UserTrade.id)).filter(UserTrade.status == UserTradeStatusEnum.CLOSED).scalar()
+    import os
+    modes = (
+        "الأوضاع (عملية البوت، قيمتان غير سرّيتين فقط): "
+        f"HISTORICAL_AI_ROUTING_MODE={(os.getenv('HISTORICAL_AI_ROUTING_MODE') or '').strip() or '(غير مضبوط)'}"
+        f" ، SINGLE_TRUTH_READER_ENABLED={(os.getenv('SINGLE_TRUTH_READER_ENABLED') or '').strip() or '(غير مضبوط)'}"
+    )
     return "\n".join(
-        ["ai_retry_jobs: " + " | ".join(_by_status(AiRetryJob, AiRetryJob.updated_at)),
+        [modes, "ai_retry_jobs: " + " | ".join(_by_status(AiRetryJob, AiRetryJob.updated_at)),
          "publication_deliveries: " + " | ".join(_by_status(PublicationDelivery, PublicationDelivery.updated_at)),
          "ai_retry مفتوحة:" + ("\n" + "\n".join(open_lines) if open_lines else " لا شيء"),
          f"صفقات مغلقة: {closed or 0} ، منها بسعر إغلاق وPnL فارغ/صفر: {zero or 0}"]
