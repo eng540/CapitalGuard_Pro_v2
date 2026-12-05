@@ -43,6 +43,10 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
         out.append("بوابة: " + _short(rec.get("gate") or {}, 400))
         out.append("قراءة القرار: " + _short(md.get("decision_reading"), 500) + " | event_kind=" + _short(md.get("event_kind"), 60))
         out.append("مفاتيح metadata: " + ", ".join(sorted(str(k) for k in md.keys()))[:300])
+        # Retry bookkeeping (counts, classes, ISO times only; no secrets, no provider text): initial failed-read class
+        # (ai_read_failure), attempt count and last attempt time (ai_retry.n / last_at), final mark (notified).
+        out.append("فشل القراءة الأولى: " + _short(md.get("ai_read_failure") or {}, 300))
+        out.append("إعادة المحاولة: " + _short(md.get("ai_retry") or {}, 300))
         sigs = []
         if r.evidence_id:
             sigs = session.query(HistoricalSignal).filter(HistoricalSignal.evidence_id == r.evidence_id).limit(2).all()

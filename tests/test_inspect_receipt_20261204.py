@@ -18,6 +18,20 @@ def test_unknown_receipt_is_reported_without_writes():
     assert "لا إيصال" in inspect_receipt(_S(), 1)
 
 
+def test_retry_state_and_initial_read_failure_are_printed():
+    from types import SimpleNamespace
+    row = SimpleNamespace(id=5, source_chat_id=-1, source_message_id=7, source_message_timestamp=None,
+                          validation_status="STAGED", evidence_id=None,
+                          metadata_json={"ai_retry": {"n": 6, "last_at": "2026-12-05T05:03:00+00:00", "notified": "TEXT"},
+                                         "ai_read_failure": {"class": "provider_unavailable", "kind": "TEXT"}})
+
+    class S(_S):
+        def query(self, model): return _Q([row])
+
+    out = inspect_receipt(S(), 7)
+    assert "provider_unavailable" in out and '"n": 6' in out and "notified" in out
+
+
 def test_command_is_registered_for_admin_only():
     import inspect
     from capitalguard.interfaces.telegram import admin_commands as a
