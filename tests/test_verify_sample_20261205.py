@@ -105,3 +105,45 @@ def test_command_registered_admin_only():
     import inspect
     from capitalguard.interfaces.telegram import admin_commands as a
     assert 'CommandHandler("verify_sample", verify_sample_cmd, filters=admin_filter)' in inspect.getsource(a)
+
+
+_ALPHA = r"[^\W\d_]+"
+_FIXED_TEMPLATES = [
+    "عينة فحص", "مصابًا في آخر", "يومًا (فحص", "موزعة على المعرّفات، أرقام فقط:",
+    "إيصال", "مخزن:", "أرقام النص:", "السبب:", "سبب", "فحص غير معروف. المتاح:",
+    "إيصالات بلا سجل ai_routing", "حالة", "أُنشئ",
+]
+_FIELD_TOKENS = {"entry", "high", "stop", "loss", "tp", "x", "a", "b", "ai", "routing", "norecord"}
+
+
+def _allowed_tokens():
+    from capitalguard.application.services.historical_inspect_service import _GAP_CHECKS
+    allowed = set(_FIELD_TOKENS)
+    for t in _FIXED_TEMPLATES + [lbl for _, _, lbl in _GAP_CHECKS]:
+        allowed.update(re.findall(_ALPHA, t))
+    return allowed
+
+
+def test_every_line_has_no_letters_outside_fixed_labels():
+    """Random Arabic and English words (including the text's first word) must never leak; only the closed list of
+    fixed labels, field names, codes and numbers may appear on any output line."""
+    import random
+    rng = random.Random(7)
+    ar = "ابتجثحخدذرزسشصضطظعغفقكلمنهوي"
+    en = "abcdefghijklmnopqrstuvwxyz"
+
+    def rw(alpha):
+        return "".join(rng.choice(alpha) for _ in range(rng.randint(3, 7)))
+
+    s = _session()
+    for i in range(1, 13):
+        words = [rw(ar if i % 2 else en) for _ in range(5)]
+        raw = f"{words[0]} {100 + i} {words[1]} {90} {words[2]} {110} {words[3]} 40 {words[4]} 40"
+        _receipt(s, i, raw, {"ai_routing": {"outcome": "AI_PARSED", "final_reading": _plan((40, 40))}})
+    _receipt(s, 99, rw(ar) + " " + rw(en), {}, status="REJECTED", reason="duplicate")
+    s.commit()
+    allowed = _allowed_tokens() | {"REJECTED", "duplicate"}  # app-generated status strings, not user text
+    for out in (verify_sample(s, "12a", n=10, days=7), verify_sample(s, "norecord", n=5, days=7)):
+        for line in out.splitlines():
+            for tok in re.findall(_ALPHA, line):
+                assert tok in allowed, f"leaked token {tok!r} in line: {line!r}"
