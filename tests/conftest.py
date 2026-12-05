@@ -22,7 +22,11 @@ from capitalguard.boot import build_services
 @pytest.fixture(scope="session")
 def db_engine():
     """Creates a test database engine and handles schema creation/teardown."""
-    engine = create_engine(os.environ["DATABASE_URL"], echo=False)
+    # isolation_level=None: driver-level autocommit so SQLAlchemy emits a real BEGIN for
+    # connection.begin(). The pysqlite dialect default (legacy "") defers BEGIN, so the first
+    # SAVEPOINT became the outermost statement and its RELEASE committed for real, letting rows
+    # from one test leak into another (order-dependent failures under pytest-randomly).
+    engine = create_engine(os.environ["DATABASE_URL"], echo=False, isolation_level=None)
     Base.metadata.create_all(engine)
     yield engine
     Base.metadata.drop_all(engine)
@@ -33,15 +37,21 @@ def db_engine():
 def db_session(db_engine):
     """Provides a clean, transactional database session for each test function."""
     connection = db_engine.connect()
-    transaction = connection.begin()
-    Session = sessionmaker(bind=connection)
+    # Explicit driver-level BEGIN. The pysqlite dialect emits no BEGIN before the session's first
+    # SAVEPOINT (lazy autobegin only fires on DML), so with connection.begin() alone the session's
+    # savepoint became the outermost statement and its RELEASE committed the transaction for real:
+    # rows from one test leaked into the next (order-dependent failures under pytest-randomly).
+    connection.exec_driver_sql("BEGIN")
+    # create_savepoint: the session's own transaction is ALWAYS a SAVEPOINT inside that real BEGIN,
+    # so a test (or service code) calling session.commit() only releases the SAVEPOINT and the
+    # teardown ROLLBACK still undoes everything.
+    Session = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
     session = Session()
-    
+
     yield session
-    
+
     session.close()
-    if transaction.is_active:
-        transaction.rollback()
+    connection.exec_driver_sql("ROLLBACK")
     connection.close()
 
 @pytest.fixture(scope="function")
