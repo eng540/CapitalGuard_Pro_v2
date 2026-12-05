@@ -152,3 +152,11 @@ def test_card_with_edge_order_zone_hides_entry_price_measurement():
     from capitalguard.interfaces.telegram import presentation_adapter as A
     src = inspect.getsource(A)
     assert 'elif replay.get("measurement"):' in src and '"EDGE_ORDER" and _ez.get("status") == "OK"' in src
+
+
+def test_parse_decimal_token_accepts_exponent_form():
+    import sys
+    sys.path.insert(0, "ai_service")
+    from decimal import Decimal
+    from services.parsing_utils import parse_decimal_token as p
+    assert p("3.6e-06") == Decimal("0.0000036") and p("1e-05") == Decimal("0.00001") and p("0.0000036") == Decimal("0.0000036")

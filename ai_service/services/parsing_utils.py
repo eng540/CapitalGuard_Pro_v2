@@ -44,6 +44,9 @@ def parse_decimal_token(token: str) -> Optional[Decimal]:
     try:
         s = _normalize_arabic_numerals(str(token)).strip().lower().replace(',', '')
         if not s: return None
+        if re.fullmatch(r"\d+(?:\.\d+)?e[-+]?\d+", s):   # a float printed in exponent form (3.6e-06): a number, never a token to strip
+            _v = Decimal(s)
+            return _v if _v.is_finite() and _v >= 0 else None
         multiplier = Decimal("1")
         num_part = s
         if s.endswith('k'):
