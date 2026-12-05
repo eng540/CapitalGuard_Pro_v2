@@ -1773,7 +1773,7 @@ async def historical_forward_ingest_cmd(update: Update, context: ContextTypes.DE
         return
     try:
         batch_id = int(context.args[0])
-        ingested, skipped = HistoricalEvidenceIngestionService().ingest_reviewed_batch(
+        ingested, skipped, deferred = HistoricalEvidenceIngestionService().ingest_reviewed_batch(
             db_session,
             batch_id=batch_id,
             reviewer_user_id=db_user.id,
@@ -1783,6 +1783,7 @@ async def historical_forward_ingest_cmd(update: Update, context: ContextTypes.DE
             f"batch_id={batch_id}\\n"
             f"ingested={ingested}\\n"
             f"skipped={skipped}\\n"
+            f"deferred={deferred}\\n"
             "No live recommendation or trader position was created."
         )
     except (ValueError, HistoricalEvidenceIngestionError) as exc:

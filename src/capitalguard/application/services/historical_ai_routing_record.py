@@ -60,6 +60,33 @@ def raw_text_sha256(raw_text: str) -> str:
     return hashlib.sha256((raw_text or "").encode("utf-8")).hexdigest()
 
 
+# Failure classes that mean the model never produced a usable answer: provider failures (transport/quota/deadline,
+# same set the receipt-retry sweeper uses, duplicated here because the application layer must not import the
+# telegram layer), an empty read, and a malformed answer. Everything else (AI_NO_SIGNAL, AI_NON_TRADE_*,
+# AI_UNUSABLE_DATA, or no failure_class) is a real model answer.
+NO_READ_FAILURE_CLASSES = frozenset({
+    "AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED",
+    "AI_PROVIDER_UNAVAILABLE", "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED",
+    "AI_EMPTY_READ", "AI_MALFORMED_OUTPUT",
+})
+
+# Content-level failure classes: retrying is bounded by a low attempt cap (the answer itself failed, not the
+# provider). Provider classes above stay retryable for the long provider-outage window.
+CONTENT_FAILURE_CLASSES = frozenset({"AI_EMPTY_READ", "AI_MALFORMED_OUTPUT"})
+
+
+def has_usable_read(metadata: Any, raw_text: str) -> bool:
+    """D1 (oversight 2026-12-05): a receipt 'has a read' when an ai_routing record exists for THIS exact text
+    (same sha256) and it is not a provider failure, not an empty read, not a malformed answer. NON_SIGNAL and an
+    UNRESOLVED record with a model answer both count as reads."""
+    rec = (metadata or {}).get("ai_routing")
+    if not isinstance(rec, dict) or not rec:
+        return False
+    if rec.get("failure_class") in NO_READ_FAILURE_CLASSES:
+        return False
+    return same_source(rec, raw_text)
+
+
 def _tokens(local_data: dict[str, Any]) -> Counter:
     try:
         return Counter(float(x) for x in (local_data.get("unbound_pct_tokens") or []))

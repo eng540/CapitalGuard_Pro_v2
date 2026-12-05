@@ -110,9 +110,6 @@ def test_forwarding_batch_stages_dedups_reviews_and_ingests_without_live_trade(d
         owner_note="Approved demo forwarding source and channel ownership",
     )
     assert validated.status == "VALIDATED"
-    evidence = service.ingest_validated_batch(db_session, batch_id=batch.id)
-    assert len(evidence) == 1
-    assert evidence[0].telegram_message_id == 77
 
     assert db_session.scalar(select(func.count()).select_from(Recommendation)) == 0
     assert db_session.scalar(select(func.count()).select_from(UserTrade)) == 0

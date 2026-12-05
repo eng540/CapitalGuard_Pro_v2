@@ -153,6 +153,7 @@ class HistoricalSignalService:
         ownership_proof_type: str | None = None,
         ownership_proof_ref: str | None = None,
         metadata: dict[str, Any] | None = None,
+        allow_ingested_batch: bool = False,
     ) -> HistoricalSignalEvidence:
         source = source_kind.strip().upper()
         if source not in self.SOURCE_CONFIDENCE:
@@ -166,7 +167,13 @@ class HistoricalSignalService:
             from capitalguard.infrastructure.db.models import HistoricalImportBatch
 
             batch = session.get(HistoricalImportBatch, batch_id)
-            if batch is None or batch.status != "VALIDATED":
+            # EVIDENCE_INGESTED is accepted only for the deferred-read settlement (T4): a receipt deferred at batch
+            # ingestion settles AFTER the batch flipped state. The caller must still prove owner-approval coverage
+            # and an unchanged manifest from stored data; every other path keeps the strict VALIDATED requirement.
+            status_ok = batch is not None and (
+                batch.status == "VALIDATED" or (allow_ingested_batch and batch.status == "EVIDENCE_INGESTED")
+            )
+            if not status_ok:
                 raise HistoricalSignalValidationError("Evidence import requires a VALIDATED batch")
             if batch.source_kind != source:
                 raise HistoricalSignalValidationError("Evidence source does not match import batch source")

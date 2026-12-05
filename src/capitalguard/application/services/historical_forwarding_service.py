@@ -1359,33 +1359,3 @@ class HistoricalForwardingService:
         session.flush()
         return batch
 
-    def ingest_validated_batch(self, session: Session, *, batch_id: int) -> list[Any]:
-        batch = session.get(HistoricalImportBatch, batch_id)
-        if batch is None or batch.status != "VALIDATED":
-            raise HistoricalSignalValidationError("Only VALIDATED forwarding batches can ingest evidence")
-        receipts = list(session.execute(
-            select(HistoricalForwardReceipt).where(
-                HistoricalForwardReceipt.batch_id == batch_id,
-                HistoricalForwardReceipt.validation_status == "STAGED",
-            )
-        ).scalars().all())
-        evidence = []
-        for receipt in receipts:
-            item = self.signal_service.ingest_evidence(
-                session,
-                batch_id=batch.id,
-                source_kind=self.SOURCE_KIND,
-                channel_catalog_id=batch.channel_catalog_id,
-                telegram_channel_id=receipt.source_chat_id,
-                telegram_message_id=receipt.source_message_id,
-                message_revision=receipt.source_message_revision,
-                message_timestamp=receipt.source_message_timestamp,
-                raw_text=receipt.raw_text,
-                source_uri=f"telegram-forward://{receipt.receiver_chat_id}/{receipt.receiver_message_id}",
-                metadata=receipt.metadata_json,
-            )
-            receipt.evidence_id = item.id
-            receipt.validation_status = "INGESTED"
-            evidence.append(item)
-        session.flush()
-        return evidence

@@ -100,9 +100,10 @@ def inspect_receipt_state(session, receipt_id: int) -> str:
 
 
 def ops_counters(session) -> str:
-    """Read-only counters for the owner admin chat: retry queue, publication deliveries, and a silent-zero proxy
-    (closed user trades that have a close price but a null or zero stored pnl). SELECT only, no raw content."""
-    from sqlalchemy import func
+    """Read-only counters for the owner admin chat: retry queue, publication deliveries, a silent-zero proxy
+    (closed user trades that have a close price but a null or zero stored pnl), and the deferred-read states.
+    SELECT only, no raw content."""
+    from sqlalchemy import cast, func, String
     from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum
     from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
     from capitalguard.infrastructure.db.models.publication_delivery import PublicationDelivery
@@ -127,6 +128,24 @@ def ops_counters(session) -> str:
         .filter((UserTrade.pnl_percentage.is_(None)) | (UserTrade.pnl_percentage == 0))
         .scalar()
     )
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
+
+    def _state_line(status):
+        n, oldest = session.query(func.count(HistoricalForwardReceipt.id), func.min(HistoricalForwardReceipt.created_at)).filter(
+            HistoricalForwardReceipt.validation_status == status).first()
+        return f"{status}: {n or 0} أقدم={oldest.isoformat() if oldest else '-'}"
+
+    auto_after_defer = session.query(func.count(HistoricalForwardReceipt.id)).filter(
+        HistoricalForwardReceipt.validation_status == "INGESTED",
+        cast(HistoricalForwardReceipt.metadata_json, String).like('%"auto_ingested_after_defer": true%'),
+    ).scalar()
+    from capitalguard.interfaces.telegram.historical_receipt_retry import (
+        AWAITING_CONTENT_MAX_ATTEMPTS, AWAITING_MAX_ATTEMPTS, AWAITING_PROVIDER_MAX_AGE_SECONDS, AWAITING_STEADY_SPACING_SECONDS,
+    )
+    deferred_caps = (
+        f"حدود إعادة قراءة المؤجلة: مزوّد حتى {AWAITING_PROVIDER_MAX_AGE_SECONDS // 3600}س بتباعد متزايد حتى {AWAITING_STEADY_SPACING_SECONDS // 3600}س"
+        f" (سقف {AWAITING_MAX_ATTEMPTS} محاولة)؛ محتوى {AWAITING_CONTENT_MAX_ATTEMPTS} محاولتان"
+    )
     closed = session.query(func.count(UserTrade.id)).filter(UserTrade.status == UserTradeStatusEnum.CLOSED).scalar()
     modes = (
         "الأوضاع (قيمة عملية البوت فقط، ليست دليلًا على ai-service؛ قيمتان غير سرّيتين): "
@@ -138,7 +157,10 @@ def ops_counters(session) -> str:
         [modes, "ai_retry_jobs: " + " | ".join(_by_status(AiRetryJob, AiRetryJob.updated_at)),
          "publication_deliveries: " + " | ".join(_by_status(PublicationDelivery, PublicationDelivery.updated_at)),
          "ai_retry مفتوحة:" + ("\n" + "\n".join(open_lines) if open_lines else " لا شيء"),
-         f"صفقات مغلقة: {closed or 0} ، منها بسعر إغلاق وPnL فارغ/صفر: {zero or 0}"]
+         f"صفقات مغلقة: {closed or 0} ، منها بسعر إغلاق وPnL فارغ/صفر: {zero or 0}",
+         "إيصالات مؤجلة/مستنفدة: " + _state_line("AWAITING_AI_READ") + " | " + _state_line("AI_READ_EXHAUSTED")
+         + " | " + _state_line("REVIEW_REQUIRED") + f" | AUTO_INGESTED_AFTER_DEFER: {auto_after_defer or 0}",
+         deferred_caps]
     )
 
 
