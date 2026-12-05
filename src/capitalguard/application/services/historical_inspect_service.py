@@ -152,7 +152,47 @@ _GAP_CHECKS = (
     ("11", "PCT_NOT_IN_EVIDENCE", "نسبة غير مرصودة في النص (حد أدنى)"),
     ("12a", "PCT_SUM", "نسب لا تجمع 100"),
     ("12b", "PARTIAL_TARGET_PCTS", "نسب لبعض الأهداف فقط"),
+    ("12c", "PCT_UNSPECIFIED_WITH_NUMBERS", "نسب غير محددة (صفر) وأرقام حصص قرب الأهداف"),
+    ("13a", "ENTRY_EQ_STOP", "الدخول يساوي الوقف"),
+    ("13b", "STOP_WRONG_SIDE", "الوقف في جهة مخالفة للاتجاه"),
+    ("13c", "TARGET_WRONG_SIDE", "هدف في جهة مخالفة للاتجاه"),
+    ("14", "PRICE_SCALE_SUSPECT", "فاصل آلاف قُرئ فاصلة عشرية (مقياس ×1000)"),
 )
+
+
+def _price_levels(final, _dec):
+    """All stored price levels of the final reading as Decimals, plus the target prices in order."""
+    prices = set()
+    t_prices = []
+    for pv in (final.get("entry"), final.get("entry_high"), final.get("stop_loss"), final.get("stop_close")):
+        dp = _dec(pv)
+        if dp is not None:
+            prices.add(dp)
+    for tg in (final.get("targets") or []):
+        if isinstance(tg, dict):
+            dp = _dec(tg.get("price"))
+            if dp is not None:
+                t_prices.append(dp)
+                prices.add(dp)
+    return prices, t_prices
+
+
+def _text_numbers(t, ste):
+    """Bare number tokens of the normalized text as (value, token index); k/m multipliers applied."""
+    out = []
+    for i, m in enumerate(ste._NUM.finditer(t)):
+        d = ste._to_decimal(m.group(1))
+        if d is None:
+            continue
+        out.append((d * {"k": 1000, "m": 1000000}.get(m.group(2), 1), i))
+    return out
+
+
+def _near_value(tokens, value, anchor):
+    """True when a token equal to `value` sits within two tokens of a token equal to `anchor`."""
+    vi = [i for d, i in tokens if d == value]
+    ai = [i for d, i in tokens if d == anchor]
+    return any(abs(a - b) <= 2 for a in vi for b in ai)
 
 
 def _receipt_flags(raw_text, md, *, _dec, re, ste, RECORD_KEY, NON_SIGNAL, EXTRACTED):
@@ -190,18 +230,74 @@ def _receipt_flags(raw_text, md, *, _dec, re, ste, RECORD_KEY, NON_SIGNAL, EXTRA
     e1, e2 = _dec(final.get("entry")), _dec(final.get("entry_high"))
     if e1 is not None and e2 is not None and e1 == e2:
         out.add("10")
-    for tf in fields.get("targets") or []:
+    prices, t_prices = _price_levels(final, _dec)
+    tokens = _text_numbers(t, ste)
+
+    def _share_like(d):
+        return d is not None and Decimal(0) < d <= Decimal(100) and d not in prices and any(
+            _near_value(tokens, d, tp) for tp in t_prices)
+
+    ft = [tg for tg in (final.get("targets") or []) if isinstance(tg, dict)]
+    for idx, tf in enumerate(fields.get("targets") or []):
         cp = (tf or {}).get("close_percent") or {}
-        if cp.get("value") not in (None, "") and cp.get("status") != EXTRACTED:
-            out.add("11")
-            break
+        if cp.get("value") in (None, "") or cp.get("status") == EXTRACTED:
+            continue
+        # A stored pct the contract could not link is accepted only when the text carries the same number bare, next
+        # to its own target price, and it collides with no other stored level; anything else stays an alarm.
+        pct = _dec(cp.get("value"))
+        tp = _dec(((tf or {}).get("price") or {}).get("value"))
+        if tp is None and idx < len(ft):
+            tp = _dec(ft[idx].get("price"))
+        if pct is not None and tp is not None and pct not in prices and _near_value(tokens, pct, tp):
+            continue
+        out.add("11")
+        break
     tvals = [tg.get("close_percent") for tg in (final.get("targets") or []) if isinstance(tg, dict)]
     pcts = [p for p in (_dec(v) for v in tvals) if p is not None]
     if tvals:
-        if len(pcts) == len(tvals) and pcts and sum(pcts) != Decimal(100):
+        if pcts and all(p == 0 for p in pcts):
+            # Placeholder zeros: the shares were never set, so there is no sum to judge. Low-severity signal for the
+            # linking gap only when the text still carries share-like numbers next to the targets.
+            if any(_share_like(d) for d, _ in tokens):
+                out.add("12c")
+        elif len(pcts) == len(tvals) and pcts and sum(pcts) != Decimal(100):
             out.add("12a")
         elif 0 < len(pcts) < len(tvals):
             out.add("12b")
+    entry, stop = _dec(final.get("entry")), _dec(final.get("stop_loss"))
+    side = str(final.get("side") or "").strip().lower()
+    eh = _dec(final.get("entry_high"))
+    lo_e = hi_e = None
+    if entry is not None:
+        lo_e, hi_e = (min(entry, eh), max(entry, eh)) if eh is not None else (entry, entry)
+    if entry is not None and stop is not None:
+        if entry == stop:
+            out.add("13a")
+        else:
+            # Range-aware: a LONG stop must sit below the whole entry zone, a SHORT stop above it.
+            if side in ("long", "buy", "لونج", "شراء") and stop >= lo_e:
+                out.add("13b")
+            elif side in ("short", "sell", "شورت", "بيع") and stop <= hi_e:
+                out.add("13b")
+    if lo_e is not None and side in ("long", "buy", "لونج", "شراء", "short", "sell", "شورت", "بيع"):
+        is_long = side in ("long", "buy", "لونج", "شراء")
+        for tg in (final.get("targets") or []):
+            if not isinstance(tg, dict):
+                continue
+            tp = _dec(tg.get("price"))
+            if tp is None:
+                continue
+            if (is_long and tp < lo_e) or (not is_long and tp > hi_e):
+                out.add("13c")
+                break
+    if prices:
+        for m in re.finditer(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", t):
+            grouped = _dec(m.group(0).replace(",", ""))
+            if grouped is None:
+                continue
+            if any(grouped == p * 1000 or p == grouped * 1000 for p in prices):
+                out.add("14")
+                break
     return out
 
 
