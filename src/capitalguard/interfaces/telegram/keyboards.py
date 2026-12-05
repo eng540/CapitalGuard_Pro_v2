@@ -190,7 +190,9 @@ class StatusDeterminer:
                 if live_price is not None:
                     side = _get_attr(item, 'side')
                     if entry_dec > 0:
-                        pnl = price_return_pct(entry_dec, live_price, side)
+                        pnl = price_return_pct(entry_dec, live_price, side, strict=True)
+                        if pnl is None:
+                            return StatusIcons.ACTIVE  # price not usable: no profit/loss icon
                         if pnl > 0.05:
                             return StatusIcons.PROFIT
                         elif pnl < -0.05:
@@ -288,8 +290,9 @@ async def build_open_recs_keyboard(
             if list_type == "activated":
                 pnl_str = "PnL: N/A"
                 if live_price is not None:
-                    pnl = price_return_pct(entry, live_price, side)
-                    pnl_str = f"PnL: {pnl:+.2f}%"
+                    pnl = price_return_pct(entry, live_price, side, strict=True)
+                    if pnl is not None:
+                        pnl_str = f"PnL: {pnl:+.2f}%"
                 
                 card_lines = [
                     f"{status_icon} {source_label} • {asset} ({side})",

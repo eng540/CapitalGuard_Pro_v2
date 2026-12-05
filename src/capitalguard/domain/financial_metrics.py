@@ -2,19 +2,24 @@ from __future__ import annotations
 
 import logging
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Optional
 
 _log = logging.getLogger(__name__)
 
 
-def _bad(reason: str) -> Decimal:
-    # Invalid input used to become 0 silently; it still returns 0 (display callers rely on it) but is now logged.
+def _bad(reason: str, strict: bool = False) -> Optional[Decimal]:
+    # Invalid input: strict callers (cards) get None and show "not available"; the others still get 0 (logged).
+    if strict:
+        _log.warning("price_return_pct: invalid input (%s); unavailable", reason)
+        return None
     _log.warning("price_return_pct: invalid input (%s); returning 0", reason)
     return Decimal("0")
 
 
-def price_return_pct(entry: Any, exit_price: Any, side: Any) -> Decimal:
+def price_return_pct(entry: Any, exit_price: Any, side: Any, *, strict: bool = False) -> Optional[Decimal]:
     """Canonical unleveraged price-return percentage.
+
+    strict=True returns None for invalid input (or a price <= 0) instead of 0 or -100%, so a display can say "not available".
 
     This metric is price return only. It is not exchange execution, realized
     monetary PnL, leverage-adjusted return, or portfolio return.
@@ -25,11 +30,13 @@ def price_return_pct(entry: Any, exit_price: Any, side: Any) -> Decimal:
         side_value = getattr(side, "value", side)
         side_upper = str(side_value or "").upper()
         if not entry_dec.is_finite() or entry_dec <= 0 or not exit_dec.is_finite():
-            return _bad("entry/exit")
+            return _bad("entry/exit", strict)
+        if strict and exit_dec <= 0:
+            return _bad("exit<=0", strict)  # a price of 0 is a missing price, not a -100% result
         if side_upper == "LONG":
             return ((exit_dec - entry_dec) / entry_dec) * Decimal("100")
         if side_upper == "SHORT":
             return ((entry_dec - exit_dec) / entry_dec) * Decimal("100")
-        return _bad("side")
+        return _bad("side", strict)
     except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
-        return _bad("unparsable")
+        return _bad("unparsable", strict)
