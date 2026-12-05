@@ -86,6 +86,7 @@ def verify_awaiting_claim_concurrency(database_url: str) -> None:
             conn.execute(text("CREATE DATABASE cg_test_awaiting"))
     finally:
         admin.dispose()
+    # Pass the URL object, never str(it): str(URL) masks the password as *** and authentication fails.
     test_url = make_url(database_url).set(database="cg_test_awaiting")
     run_two_writer_claim_check(test_url)
     print("Deferred-read claim concurrency (real PostgreSQL): PASS")

@@ -36,7 +36,8 @@ def run_two_writer_claim_check(pg_url) -> None:
     Raises on any violation. DESTRUCTIVE: creates the schema if needed and TRUNCATEs
     historical_import_batches and users — pass only a disposable test database URL.
     """
-    engine = create_engine(str(pg_url), pool_pre_ping=True)
+    # NOTE: pass the URL through untouched — str(URL) masks the password as *** and breaks auth.
+    engine = create_engine(pg_url, pool_pre_ping=True)
     try:
         Base.metadata.create_all(engine)
         with engine.begin() as conn:
