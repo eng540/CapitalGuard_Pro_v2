@@ -78,7 +78,7 @@ F-75,Full trigger rebuild drops profit-stop of tracked user trades; writes 0 ins
 F-76,CANCELLED user trade mapped to entity status PENDING; keyboards treat it as unknown,LOW,,RUN-PURE,repro/repro_f76_cancelled_normalize.py; repro/repro_f76b_cancelled_keyboard.py,T5,NUM,,
 F-77,Historical parser label regex has no word boundary ('Bitcoin' supplies entry),MEDIUM-LOW,,RUN-PURE,repro/repro_f77_hist_label_boundary.py,T4,PAR,,the 'SL in a word' case in the script shows no effect
 F-78,AnalyticsService calls a repo method that does not exist,LOW,latent,RUN-REAL,repro/repro_f78_analytics_missing_repo_method.py,T6,,,
-F-79,Three stale model modules redefine existing tables; import fails,LOW,latent,RUN-REAL,repro/repro_f79_duplicate_models.py,T6,,,doc 17 grouped it under Outbox; it is dead code
+F-79,Three stale model modules redefine existing tables; import fails,LOW,latent,RUN-REAL,,T6,,,"RESOLVED 2026-12-05: the three stale modules were deleted (dead shadow copies; zero importers). Repro removed with its subject."
 F-80,Idempotent replay flag never set,LOW,,RUN-REAL (helper),repro/repro_f80_replayed_flag.py,T5,,,"script covers the L192 path only, not the batch-replay path claim (L287)"
 F-81,Redis URL prefix (30 chars) written to the log,LOW,severity stays LOW; tier raised because it is a credential in the monitoring/observability path,STATIC,(none; the old repro_f81_cancelled_keyboard.py was F-76 evidence),T3,MON,D6,
 F-82,TP1+TP2 then SL gets the same label as a clean stop-out,LOW,,RUN-REAL,repro/repro_f82_lifecycle_status_tp_then_sl.py,T5,NUM,,
