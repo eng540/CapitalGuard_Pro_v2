@@ -78,6 +78,27 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
     return "\n".join(out)[:3900]
 
 
+def inspect_receipt_state(session, receipt_id: int) -> str:
+    """Read-only ops state for ONE receipt by its own id: numbers, keys and an 8-char hash prefix only, never text.
+    Companion to inspect_receipt (which keys on the source message id); built to trace how a receipt moved."""
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch
+
+    r = session.query(HistoricalForwardReceipt).filter(HistoricalForwardReceipt.id == int(receipt_id)).one_or_none()
+    if r is None:
+        return "لا إيصال لهذا المعرّف."
+    md = r.metadata_json or {}
+    batch = session.query(HistoricalImportBatch).filter(HistoricalImportBatch.id == r.batch_id).one_or_none() if r.batch_id else None
+    review = ((batch.metadata_json or {}).get("owner_review") or {}) if batch else {}
+    approved = review.get("approved")
+    hash8 = str(r.content_hash or "")[:8]
+    return "\n".join([
+        f"إيصال {r.id} | حالة {r.validation_status or '-'} | سبب {r.rejection_reason or '-'} | أُنشئ {r.created_at}",
+        f"دفعة {r.batch_id or '-'} | حالة الدفعة {(batch.status if batch else '-')} | اعتماد المالك {('نعم' if approved is True else 'لا' if approved is False else '-')}",
+        f"intake_mode: {md.get('intake_mode') or '-'} | evidence_id: {r.evidence_id or '-'}",
+        f"مصدر {r.source_chat_id or '-'}/{r.source_message_id or '-'} | هاش: {hash8 or '-'}",
+    ])
+
+
 def ops_counters(session) -> str:
     """Read-only counters for the owner admin chat: retry queue, publication deliveries, and a silent-zero proxy
     (closed user trades that have a close price but a null or zero stored pnl). SELECT only, no raw content."""
@@ -111,6 +132,7 @@ def ops_counters(session) -> str:
         "الأوضاع (قيمة عملية البوت فقط، ليست دليلًا على ai-service؛ قيمتان غير سرّيتين): "
         f"HISTORICAL_AI_ROUTING_MODE={_env_flag('HISTORICAL_AI_ROUTING_MODE')}"
         f" ، SINGLE_TRUTH_READER_ENABLED={_env_flag('SINGLE_TRUTH_READER_ENABLED')}"
+        f" ، HISTORICAL_AI_RECEIPT_RETRY_ENABLED={_env_flag('HISTORICAL_AI_RECEIPT_RETRY_ENABLED')}"
     )
     return "\n".join(
         [modes, "ai_retry_jobs: " + " | ".join(_by_status(AiRetryJob, AiRetryJob.updated_at)),
