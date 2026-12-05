@@ -60,6 +60,16 @@ def dry_run(session: Session) -> dict:
 
 def execute(session: Session, expected_total: int, *, stamp: Optional[str] = None) -> dict:
     """One transaction (the caller's session): count check, backup copies, deletes, zero check. Raises PurgeAborted."""
+    try:
+        _pg = session.get_bind().dialect.name == "postgresql"
+    except Exception:  # noqa: BLE001
+        _pg = False
+    if _pg:
+        # Writers (in-flight jobs) wait while the purge counts, copies and deletes: no row can appear between the
+        # count and the backup. Waits at most 10 s for the locks, then aborts with nothing changed.
+        session.execute(text("SET LOCAL lock_timeout = '10s'"))
+        for _t in TARGET_TABLES:
+            session.execute(text(f"LOCK TABLE {_t} IN SHARE ROW EXCLUSIVE MODE"))
     before = count_targets(session)
     total = sum(before.values())
     if total != int(expected_total):
