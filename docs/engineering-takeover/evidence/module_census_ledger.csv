@@ -102,10 +102,8 @@ src/capitalguard/infrastructure/db/models/historical_signal_materialization.py,3
 src/capitalguard/infrastructure/db/models/identity.py,18,2,0
 src/capitalguard/infrastructure/db/models/parsing.py,75,1,0
 src/capitalguard/infrastructure/db/models/publication_delivery.py,56,1,0
-src/capitalguard/infrastructure/db/models/published_message.py,36,0,0
 src/capitalguard/infrastructure/db/models/recommendation.py,170,1,0
 src/capitalguard/infrastructure/db/models/recommendation_channel_ref.py,23,1,0
-src/capitalguard/infrastructure/db/models/recommendation_event.py,38,0,0
 src/capitalguard/infrastructure/db/models/temporal_forward_decision.py,39,1,0
 src/capitalguard/infrastructure/db/models/user_trade_event.py,45,1,0
 src/capitalguard/infrastructure/db/models/watched_channel.py,49,1,0
@@ -117,7 +115,6 @@ src/capitalguard/infrastructure/execution/binance_exec.py,133,2,0
 src/capitalguard/infrastructure/market/binance_client.py,262,4,4
 src/capitalguard/infrastructure/market/historical_ohlcv_provider.py,176,1,3
 src/capitalguard/infrastructure/market/intra_candle_resolver.py,95,1,3
-src/capitalguard/infrastructure/market/price_provider.py,10,0,0
 src/capitalguard/infrastructure/market/symbol_catalog.py,43,1,1
 src/capitalguard/infrastructure/market/ws_client.py,190,1,0
 src/capitalguard/infrastructure/monitoring/system_monitor.py,94,0,0
@@ -127,7 +124,6 @@ src/capitalguard/infrastructure/pricing/binance.py,129,1,0
 src/capitalguard/infrastructure/pricing/coingecko_client.py,152,2,0
 src/capitalguard/infrastructure/sched/price_streamer.py,381,1,1
 src/capitalguard/infrastructure/sched/shared_queue.py,59,0,0
-src/capitalguard/infrastructure/session_manager.py,144,0,0
 src/capitalguard/interfaces/api/deps.py,84,1,1
 src/capitalguard/interfaces/api/main.py,470,1,3
 src/capitalguard/interfaces/api/metrics.py,18,1,0
@@ -136,7 +132,6 @@ src/capitalguard/interfaces/api/routers/v1.py,61,1,1
 src/capitalguard/interfaces/api/routers/webapp.py,1607,1,4
 src/capitalguard/interfaces/api/schemas.py,65,0,0
 src/capitalguard/interfaces/api/security/auth.py,55,7,1
-src/capitalguard/interfaces/formatting/telegram_templates.py,55,0,0
 src/capitalguard/interfaces/telegram/admin_commands.py,445,2,1
 src/capitalguard/interfaces/telegram/auth.py,146,9,0
 src/capitalguard/interfaces/telegram/bot_polling_runner.py,73,0,0
@@ -154,10 +149,8 @@ src/capitalguard/interfaces/telegram/log_handler.py,274,1,1
 src/capitalguard/interfaces/telegram/management_handlers.py,498,3,0
 src/capitalguard/interfaces/telegram/parsers.py,205,6,0
 src/capitalguard/interfaces/telegram/presentation_adapter.py,479,1,2
-src/capitalguard/interfaces/telegram/presenters.py,49,0,0
 src/capitalguard/interfaces/telegram/schemas.py,78,1,0
 src/capitalguard/interfaces/telegram/session.py,50,1,0
 src/capitalguard/interfaces/telegram/ui_texts.py,459,4,3
 src/capitalguard/interfaces/webhook/tradingview.py,150,1,0
 src/capitalguard/logging_conf.py,13,1,0
-src/capitalguard/service_registry.py,10,0,0

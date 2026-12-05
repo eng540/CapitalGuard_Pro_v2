@@ -110,10 +110,8 @@ src/capitalguard/infrastructure/db/models/historical_signal_materialization.py,3
 src/capitalguard/infrastructure/db/models/identity.py,17,0,0,0,0,Initial Read
 src/capitalguard/infrastructure/db/models/parsing.py,75,0,0,0,0,Initial Read
 src/capitalguard/infrastructure/db/models/publication_delivery.py,55,0,0,0,0,Initial Read
-src/capitalguard/infrastructure/db/models/published_message.py,36,1,0,0,0,Inventory Only
 src/capitalguard/infrastructure/db/models/recommendation.py,170,6,7,4,0,Initial Read
 src/capitalguard/infrastructure/db/models/recommendation_channel_ref.py,22,0,0,0,0,Not Reviewed (no evidence of reading)
-src/capitalguard/infrastructure/db/models/recommendation_event.py,38,1,0,0,0,Initial Read
 src/capitalguard/infrastructure/db/models/temporal_forward_decision.py,38,0,0,0,0,Not Reviewed (no evidence of reading)
 src/capitalguard/infrastructure/db/models/user_trade_event.py,45,0,0,0,0,Initial Read
 src/capitalguard/infrastructure/db/models/watched_channel.py,49,0,0,0,0,Initial Read
@@ -126,7 +124,6 @@ src/capitalguard/infrastructure/market/__init__.py,0,0,0,0,0,Inventory Only
 src/capitalguard/infrastructure/market/binance_client.py,261,2,96,37,2,"Runtime Verified (function-scoped, synthetic/local only)"
 src/capitalguard/infrastructure/market/historical_ohlcv_provider.py,175,1,96,55,1,"Runtime Verified (function-scoped, synthetic/local only)"
 src/capitalguard/infrastructure/market/intra_candle_resolver.py,94,1,0,0,0,Inventory Only
-src/capitalguard/infrastructure/market/price_provider.py,9,1,0,0,0,Inventory Only
 src/capitalguard/infrastructure/market/symbol_catalog.py,42,1,0,0,0,Inventory Only
 src/capitalguard/infrastructure/market/ws_client.py,189,3,2,1,0,Initial Read
 src/capitalguard/infrastructure/monitoring/system_monitor.py,94,1,0,0,0,Inventory Only
@@ -139,7 +136,6 @@ src/capitalguard/infrastructure/pricing/coingecko_client.py,151,1,0,0,0,Inventor
 src/capitalguard/infrastructure/sched/__init__.py,0,0,0,0,0,Inventory Only
 src/capitalguard/infrastructure/sched/price_streamer.py,380,6,5,1,1,"Runtime Verified (function-scoped, synthetic/local only)"
 src/capitalguard/infrastructure/sched/shared_queue.py,59,2,0,0,0,Inventory Only
-src/capitalguard/infrastructure/session_manager.py,144,2,0,0,0,Inventory Only
 src/capitalguard/interfaces/__init__.py,0,0,0,0,0,Inventory Only
 src/capitalguard/interfaces/api/__init__.py,0,0,0,0,0,Inventory Only
 src/capitalguard/interfaces/api/deps.py,83,3,1,1,0,Initial Read
@@ -153,7 +149,6 @@ src/capitalguard/interfaces/api/schemas.py,65,1,0,0,0,Inventory Only
 src/capitalguard/interfaces/api/security/__init__.py,1,0,0,0,0,Inventory Only
 src/capitalguard/interfaces/api/security/auth.py,54,0,0,0,0,Initial Read
 src/capitalguard/interfaces/formatting/__init__.py,1,0,0,0,0,Inventory Only
-src/capitalguard/interfaces/formatting/telegram_templates.py,55,1,0,0,0,Inventory Only
 src/capitalguard/interfaces/telegram/__init__.py,7,0,0,0,0,Inventory Only
 src/capitalguard/interfaces/telegram/admin_commands.py,444,11,328,74,0,Detailed Static Review
 src/capitalguard/interfaces/telegram/auth.py,146,1,0,0,2,"Runtime Verified (function-scoped, synthetic/local only)"
@@ -172,11 +167,9 @@ src/capitalguard/interfaces/telegram/log_handler.py,273,4,243,89,0,Detailed Stat
 src/capitalguard/interfaces/telegram/management_handlers.py,498,5,95,19,5,"Runtime Verified (function-scoped, synthetic/local only)"
 src/capitalguard/interfaces/telegram/parsers.py,205,1,23,11,3,"Runtime Verified (function-scoped, synthetic/local only)"
 src/capitalguard/interfaces/telegram/presentation_adapter.py,478,5,16,3,2,"Runtime Verified (function-scoped, synthetic/local only)"
-src/capitalguard/interfaces/telegram/presenters.py,49,2,1,2,0,Initial Read
 src/capitalguard/interfaces/telegram/schemas.py,78,1,0,0,3,"Runtime Verified (function-scoped, synthetic/local only)"
 src/capitalguard/interfaces/telegram/session.py,50,0,0,0,0,Not Reviewed (no evidence of reading)
 src/capitalguard/interfaces/telegram/ui_texts.py,458,5,458,100,12,"Runtime Verified (function-scoped, synthetic/local only)"
 src/capitalguard/interfaces/webhook/__init__.py,0,0,0,0,0,Inventory Only
 src/capitalguard/interfaces/webhook/tradingview.py,150,1,4,3,0,Initial Read
 src/capitalguard/logging_conf.py,13,1,0,0,0,Inventory Only
-src/capitalguard/service_registry.py,10,2,0,0,0,Inventory Only
