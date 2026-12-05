@@ -598,6 +598,8 @@ def build_single_result_card(
         _et = str(replay.get("error_type") or "")
         if _et == "HistoricalMarketProviderError":
             lines.append("⚠️ تعذر جلب بيانات الشموع التاريخية من المصدر لهذا الرمز أو هذه الفترة (غير متاح أو حُجب مؤقتًا). الرسالة محفوظة؛ أعد إرسالها لاحقًا ولا تُحسب نتيجة بلا بيانات.")
+        elif str(replay.get("failure_reason") or "").startswith("SANITY_ENTRY_IMPLAUSIBLE"):
+            lines.append("⚠️ لم تُشغَّل المحاكاة: سعر الدخول يبعد 10 أضعاف أو أكثر عن سعر السوق وقت النشر (غالباً صفر محذوف أو سلسلة أسعار أخرى)، فلا تُحاكى خطة بسعر غير معقول.")
         else:
             lines.append(f"⚠️ تعذر تشغيل المحاكاة (خطأ داخلي: <code>{_text(_et)}</code>)")
     elif _value(candidate, "market_source") == "INFERRED_LEVERAGE" and (
