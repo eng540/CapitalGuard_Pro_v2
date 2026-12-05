@@ -1,0 +1,170 @@
+"""Check-logic fixes approved by the oversight review: placeholder-zero pcts are not a sum problem (12c instead),
+check 11 accepts a bare pct only next to its own target and colliding with no stored level, and new flag-only
+geometry (13a/13b) and price-scale (14) checks. verify itself is untouched; alarms only, no data edits."""
+from datetime import datetime, timezone
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from capitalguard.infrastructure.db.models.base import Base
+from capitalguard.infrastructure.db.models.historical_signal import HistoricalImportBatch
+from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
+from capitalguard.application.services.historical_inspect_service import verify_gap, verify_sample
+
+
+def _session():
+    e = create_engine("sqlite://")
+    Base.metadata.create_all(e)
+    return sessionmaker(bind=e)()
+
+
+def _receipt(s, rid, raw_text, md, created=None):
+    b = s.query(HistoricalImportBatch).first()
+    if b is None:
+        b = HistoricalImportBatch(batch_ref="b1", source_kind="FORWARD", manifest_hash="h")
+        s.add(b)
+        s.flush()
+    r = HistoricalForwardReceipt(
+        batch_id=b.id, receiver_chat_id=1, receiver_message_id=rid,
+        source_origin_type="CHANNEL", content_hash=f"h{rid}",
+        raw_text=raw_text, metadata_json=md,
+        created_at=created or datetime.now(timezone.utc),
+    )
+    s.add(r)
+    s.flush()
+    return r.id
+
+
+def _plan(asset="ETHUSDT", side="LONG", entry=100, entry_high=None, sl=90, pcts=(100,), tps=None):
+    prices = tps if tps is not None else [110 + 10 * i for i, _ in enumerate(pcts)]
+    return {
+        "asset": asset, "side": side, "entry": entry, "entry_high": entry_high, "stop_loss": sl,
+        "targets": [{"price": p, "close_percent": pc} for p, pc in zip(prices, pcts)],
+    }
+
+
+def _md(final, targets_contract=None):
+    rec = {"outcome": "AI_PARSED", "final_reading": final}
+    if targets_contract is not None:
+        rec["contract"] = {"fields": {"targets": targets_contract}}
+    return {"ai_routing": rec}
+
+
+def _count(out, code):
+    for line in out.splitlines():
+        if line.split(" ", 1)[0] == code:
+            return int(line.split(":")[1].strip().split(" ", 1)[0])
+    raise AssertionError("no line for " + code)
+
+
+def test_zero_pcts_suppress_sum_and_partial_alarms():
+    s = _session()
+    _receipt(s, 1, "eth long 100 90 110 120", _md(_plan(pcts=(0, 0))))
+    _receipt(s, 2, "eth long 100 90 110 120", _md(_plan(pcts=(0, None))))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "12a") == 0
+    assert _count(out, "12b") == 0
+    assert _count(out, "12c") == 0  # no share-like numbers near the targets
+
+
+def test_12c_unspecified_pcts_with_share_numbers_near_targets():
+    s = _session()
+    _receipt(s, 1, "eth long 100 90 110 30 120 40", _md(_plan(pcts=(0, 0))))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "12c") == 1
+    assert _count(out, "12a") == 0
+
+
+def test_12a_real_bad_sum_still_flags():
+    s = _session()
+    _receipt(s, 1, "eth long 100 90 110 120", _md(_plan(pcts=(40, 40))))
+    _receipt(s, 2, "eth long 100 90 110 120", _md(_plan(pcts=(50, None))))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "12a") == 1
+    assert _count(out, "12b") == 1
+
+
+def test_11_bare_pct_next_to_own_target_accepted():
+    s = _session()
+    contract = [{"price": {"value": "110"}, "close_percent": {"value": "30", "status": "INFERRED"}}]
+    _receipt(s, 1, "eth long 100 90 110 30", _md(_plan(pcts=(30,)), contract))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11") == 0
+
+
+def test_11_invented_pct_still_flags():
+    s = _session()
+    contract = [{"price": {"value": "110"}, "close_percent": {"value": "30", "status": "INFERRED"}}]
+    _receipt(s, 1, "eth long 100 90 110", _md(_plan(pcts=(30,)), contract))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11") == 1
+
+
+def test_11_chance_coincidence_still_flags():
+    """The pct number appears in the text but nowhere near its target: a coincidence, not an observation."""
+    s = _session()
+    contract = [{"price": {"value": "110"}, "close_percent": {"value": "30", "status": "INFERRED"}}]
+    _receipt(s, 1, "risk 30 eth long 100 90 110", _md(_plan(pcts=(30,)), contract))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11") == 1
+
+
+def test_11_pct_colliding_with_another_level_still_flags():
+    """The bare number sits next to the target but equals the stop price: ambiguous, stays an alarm."""
+    s = _session()
+    contract = [{"price": {"value": "110"}, "close_percent": {"value": "90", "status": "INFERRED"}}]
+    _receipt(s, 1, "eth long 100 90 110", _md(_plan(pcts=(90,)), contract))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11") == 1
+
+
+def test_13a_entry_equals_stop():
+    s = _session()
+    _receipt(s, 1, "eth long 100 110", _md(_plan(entry=100, sl=100)))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "13a") == 1
+    assert _count(out, "13b") == 0
+
+
+def test_13b_wrong_side_both_directions_and_clean_sides():
+    s = _session()
+    _receipt(s, 1, "eth long 100 110 120", _md(_plan(entry=100, sl=110)))                    # LONG stop above entry
+    _receipt(s, 2, "eth short 100 90 80", _md(_plan(side="SHORT", entry=100, sl=90, pcts=(100,), tps=[80])))   # SHORT stop below entry
+    _receipt(s, 3, "eth long 100 90 110", _md(_plan()))                                       # clean LONG
+    _receipt(s, 4, "eth short 100 110 90", _md(_plan(side="SHORT", entry=100, sl=110, pcts=(100,), tps=[90])))  # clean SHORT
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "13b") == 2
+    assert _count(out, "13a") == 0
+
+
+def test_14_thousands_separator_read_as_decimal():
+    s = _session()
+    misread = _plan(entry=6.971, sl=6.5, pcts=(100,), tps=[7.0])
+    _receipt(s, 1, "eth long 6,971 7,000 6,500", _md(misread))                                # stored 1000x smaller
+    correct = _plan(entry=6971, sl=6500, pcts=(100,), tps=[7000])
+    _receipt(s, 2, "eth long 6,971 7,000 6,500", _md(correct))                                # stored matches the grouping
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "14") == 1
+
+
+def test_new_checks_sampleable_and_no_text_leak():
+    s = _session()
+    _receipt(s, 1, "eth long ZZLEAK 100 110 120", _md(_plan(entry=100, sl=110)))
+    s.commit()
+    out = verify_sample(s, "13b", n=5, days=7)
+    assert "إيصال 1 |" in out and "السبب: 13b" in out
+    assert "ZZLEAK" not in out
+    for code in ("12c", "13a", "14"):
+        out = verify_sample(s, code, n=5, days=7)
+        assert "عينة فحص " + code in out
+    out = verify_gap(s, days=7, limit=200)
+    for code in ("12c", "13a", "13b", "14"):
+        _count(out, code)  # every new check has its own output line
