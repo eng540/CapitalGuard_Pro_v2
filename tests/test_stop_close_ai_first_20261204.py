@@ -52,11 +52,11 @@ def test_ai_first_reading_carries_a_verified_stop_close_to_the_projection():
     assert proj["canonical"]["stop_close"] == "1d"
 
 
-def test_unverified_stop_close_is_flagged_and_sent_to_review_never_consumed():
+def test_a_stop_close_the_model_read_is_never_flagged_or_removed_by_a_text_check():
     d, rec = _route(PLAIN_POST, _reply("SAGAUSDT", "LONG", "0.5000", "0.4500", ["0.5500", "0.6000", "0.6500"], "1d"))
-    assert d.outcome == "AI_UNVERIFIED" and "stop_close" in d.conflicts
-    assert d.data["stop_close"] == "1d"   # flag-only (59996907): the value stays in the record, the flag blocks consumption
-    assert adapter.adapt(rec, PLAIN_POST) is None     # review path: the stop is not silently turned into a touch stop
+    assert d.outcome == "AI_PARSED" and d.data["stop_close"] == "1d"   # owner 63130801 (main 16:21)
+    out = adapter.adapt(rec, PLAIN_POST)
+    assert out is not None and out["reading"]["stop_close"] == "1d" and not out["needs_review"]
 
 
 def test_plain_stop_has_no_stop_close_and_still_consumes():

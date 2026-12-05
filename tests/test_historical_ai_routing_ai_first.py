@@ -272,7 +272,7 @@ def test_repeated_source_tokens_can_state_repeated_values():
 
 def test_unread_number_blocks_the_record_and_the_card_says_so():
     from capitalguard.application.services import historical_ai_first_adapter as a
-    rec = {"mode": "AI_FIRST", "unread_numbers": ["0.115"]}
+    rec = {"mode": "AI_FIRST", "unread_numbers": ["2."]}
     codes = [c for c, _ in a.blockers(rec)]
     assert "UNREAD" in codes
     assert any("لم تحمله القراءة" in line for line in a.review_reason_lines(rec))

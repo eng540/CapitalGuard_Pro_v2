@@ -48,7 +48,8 @@ def test_a_stray_unread_number_off_the_entry_lines_stays_provisional():
     reply = {"status": "success", "data": {"asset": "ICPUSDT", "side": "SHORT", "entry": "1.943", "stop_loss": "2.08", "targets": [{"price": "1.88"}]}}
     d, unread, rec = _rec(text, reply)
     if unread:
-        assert adapter.blockers(rec, text) == [("UNREAD", "reading")]
+        assert adapter.blockers(rec, text) == []     # informational only (main 16:21); named by unused_number_lines
+        assert adapter.unused_number_lines(rec)
 
 
 def test_numbered_cmp_leg_is_priced_but_unpriced_cmp_leg_is_not():

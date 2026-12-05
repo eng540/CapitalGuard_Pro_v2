@@ -107,10 +107,7 @@ def gate_ai_decision(decision: Any, raw_text: str, local: Any):
         if decision.outcome != "AI_PARSED":
             return decision, contract
         bad = list(unverified_price_fields(contract))
-        from capitalguard.application.services.stop_close_evidence import stop_close_in_text
-        close_unverified = bool((decision.data or {}).get("stop_close")) and not stop_close_in_text(raw_text, (decision.data or {}).get("stop_close"))
-        if close_unverified:
-            bad.append("stop_close")  # the condition is not stated in the post: removed, and the reading goes to review
+        # owner 63130801 (c): a stop_close the model read is never flagged or removed by a text check
         if not bad:
             return decision, contract
         data = dict(decision.data or {})  # flag-only: the model's values stay; the conflicts name what is unverified

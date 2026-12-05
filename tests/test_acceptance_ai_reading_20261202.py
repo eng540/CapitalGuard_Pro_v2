@@ -61,7 +61,9 @@ def test_a_persistently_incomplete_reading_is_flagged_for_review_and_not_consume
     d, unread, call = run(DUSK, bad)
     assert call.calls == r.READ_ATTEMPTS and unread == ["0.115"]
     rec = {"mode": "AI_FIRST", "unread_numbers": unread}
-    assert ("UNREAD", "reading") in adapter.blockers(rec)
+    # owner 63130801 via main (16:21): an unused number no longer blocks or flags; it is named as information
+    assert ("UNREAD", "reading") not in adapter.blockers(rec)
+    assert any("0.115" in x for x in adapter.unused_number_lines(rec))
 
 
 def test_atom_missing_stop_is_reasked():
@@ -164,8 +166,8 @@ def test_unmatched_but_complete_reading_is_simulated_provisionally_not_blocked(m
     rec = _record_for(DUSK, bad)
     assert rec["unread_numbers"] == ["0.115"]
     out = adapter.adapt(rec, DUSK)
-    assert out is not None and out["provisional"] is True and out["needs_review"] is True
-    assert any("لم تحمله القراءة" in line for line in out["reasons"])
+    assert out is not None and out["provisional"] is False and out["needs_review"] is False
+    assert "0.115" in (out["entry_note"] or "")          # named, not silent
     assert projection_from_record(out, {}, None)["status"] == "SUCCESS"  # the replay gate lets it through
 
 
@@ -187,15 +189,16 @@ def test_card_names_the_unread_price_and_the_result_cannot_appear_without_the_la
     from capitalguard.interfaces.telegram.presentation_adapter import build_single_result_card
     monkeypatch.setattr(st, "assumed_market", lambda default=None: "FUTURES")
     rec = _record_for(DUSK, _reply("DUSKUSDT", "LONG", 0.12422, 0.11, DUSK_T))
+    rec["unread_numbers"] = ["0.115", "2."]            # a cut-off price still flags for review
     reasons = tuple(adapter.review_reason_lines(rec, DUSK))
-    assert any("0.115" in x for x in reasons)
+    assert any("2." in x for x in reasons)
     cand = {"asset": "DUSKUSDT", "side": "LONG", "entry": "0.12422", "stop_loss": "0.11", "market": "FUTURES",
             "targets": [{"price": str(t)} for t in DUSK_T]}
     replay = {"status": "COMPLETED", "replay_status": "COMPLETED", "outcome": {"status": "TP1_HIT"}}
     card = build_single_result_card(cand, temporal_route="HISTORICAL_CANDIDATE", internal_status="PARSED",
                                     replay_result=replay, needs_review=True, review_reasons=reasons)
     t = card.text
-    assert "0.115" in t and "تحتاج مراجعة" in t and "نتيجة المحاكاة أدناه مؤقتة" in t
+    assert "تحتاج مراجعة" in t and "نتيجة المحاكاة أدناه مؤقتة" in t
     assert t.index("نتيجة المحاكاة أدناه مؤقتة") < t.index("نتيجة ما عمله النظام")
     open("/tmp/provisional_card.txt", "w").write(t)
 
@@ -206,9 +209,9 @@ def test_truncated_price_is_named_on_the_card():
 
 
 def test_unread_price_reason_is_first():
-    rec = {"mode": "AI_FIRST", "unread_numbers": ["0.115"], "unresolved_reasons": ["x"]}
+    rec = {"mode": "AI_FIRST", "unread_numbers": ["2."], "unresolved_reasons": ["x"]}
     lines = adapter.review_reason_lines(rec)
-    assert "0.115" in lines[0]
+    assert "2." in lines[0]
 
 
 def test_provisional_record_is_never_rank_eligible():
@@ -224,6 +227,7 @@ def test_provisional_record_with_an_attached_image_keeps_needs_review_in_the_pro
     from tests.test_historical_forwarding_auto_progression import _auto_batch
     monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
     rec = _record_for(DUSK, _reply("DUSKUSDT", "LONG", 0.12422, 0.11, DUSK_T))
+    rec["unread_numbers"] = ["2."]
     out = adapter.adapt(rec, DUSK)
     assert out is not None and out["provisional"] is True
     batch, receipt, revision, _ = _auto_batch(db_session, raw_text=DUSK)

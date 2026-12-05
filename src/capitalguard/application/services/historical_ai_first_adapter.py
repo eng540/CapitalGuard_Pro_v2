@@ -127,7 +127,10 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
             out.append(("UNRESOLVED", str(reason)))
     _legs = entry_leg_numbers(record, raw_text)
     for _n in record.get("unread_numbers") or []:
-        out.append(("MULTI_ENTRY", "entry") if str(_n) in _legs else ("UNREAD", "reading"))
+        if str(_n) in _legs:   # D28/59-owner: only a possible further entry leg blocks; other unread numbers are shown as information (assumption_lines)
+            out.append(("MULTI_ENTRY", "entry"))
+        elif str(_n).endswith("."):
+            out.append(("UNREAD", "reading"))   # a price cut off at its decimal point holds no value: still named for review
     contract = record.get("contract")
     if not isinstance(contract, dict):
         out.append(("NO_CONTRACT", "contract"))
@@ -166,11 +169,8 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     # unread, named here).
     from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text, stop_frame_timeframe
     _tf = normalize_stop_close(reading.get("stop_close"))
-    if raw_text:
-        if _tf and not stop_close_in_text(raw_text, _tf):
-            out.append(("UNREAD", "stop_close"))
-        elif not _tf and stop_frame_timeframe(raw_text):
-            out.append(("UNREAD", "stop_close_frame"))
+    if raw_text and not _tf and stop_frame_timeframe(raw_text):
+        out.append(("UNREAD", "stop_close_frame"))
     if not any(c in ("MISSING", "OUTCOME", "FAILURE", "NO_CONTRACT") for c, _f in out):
         # Geometry is always named when it conflicts (the routing layer no longer voids such a reading, D28b); it only
         # waits for a complete reading, so a missing value is not also called a geometry conflict.
@@ -229,7 +229,7 @@ def _verified_stop_close(reading: dict, raw_text: Optional[str]) -> dict:
     flagged for review (see blockers: UNREAD stop_close_frame)."""
     from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text
     tf = normalize_stop_close((reading or {}).get("stop_close"))
-    if tf and raw_text and stop_close_in_text(raw_text, tf):
+    if tf:   # owner 63130801: the model read it; the system does not second-guess it against the text
         return {"stop_close": tf}
     return {}
 
@@ -279,7 +279,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
         "needs_review": provisional,
         "provisional": provisional,
         "reasons": (review_reason_lines(record, raw_text) + extra_reasons) if provisional else [],
-        "entry_note": _market_note(record),
+        "entry_note": "\n".join(x for x in [_market_note(record), *unused_number_lines(record)] if x) or None,
         "assumptions": ["TARGET_ALLOCATION_DEFAULT"] if record.get("unresolved_reasons") else [],
         "reading": {
             "asset": str(reading["asset"]).upper(),
@@ -319,6 +319,15 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
     # The reason that names a left-out price always comes first, so a display cap never cuts it.
     lines.sort(key=lambda x: 0 if ": " in x and any(ch.isdigit() for ch in x) else 1)
     return lines
+
+
+def unused_number_lines(record: Any) -> list:
+    """Information only: numbers in the post that the model did not use as plan values (context, exit price, ids)."""
+    if not isinstance(record, dict):
+        return []
+    legs = entry_leg_numbers(record, None)
+    rest = [str(n) for n in record.get("unread_numbers") or [] if str(n) not in legs and not str(n).endswith(".")]
+    return ["ℹ️ أرقام في النص لم يستخدمها النموذج كقيم للخطة: " + "، ".join(rest[:6])] if rest else []
 
 
 def assumption_lines(record: Any) -> list:
