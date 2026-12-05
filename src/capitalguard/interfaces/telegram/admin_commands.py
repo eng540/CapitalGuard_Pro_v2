@@ -734,6 +734,39 @@ async def verify_gap_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text(text)
 
 
+async def verify_sample_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /verify_sample <check|norecord> [n] [days] prints a spread sample of flagged
+    receipts: id, stored values and text numbers only (no words, no quotes), plus the alarm reason."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.historical_inspect_service import verify_sample
+    from capitalguard.infrastructure.db.uow import session_scope
+
+    args = context.args or []
+    check = str(args[0]).strip().lower() if args else ""
+
+    def _arg(i: int, default: int, lo: int, hi: int) -> int:
+        try:
+            v = int(args[i])
+        except (IndexError, TypeError, ValueError):
+            return default
+        return max(lo, min(v, hi))
+
+    n, days = _arg(1, 10, 1, 20), _arg(2, 7, 1, 30)
+
+    def _run():
+        with session_scope() as s:
+            return verify_sample(s, check, n=n, days=days)
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("verify_sample failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر القراءة ({type(exc).__name__})."
+    for i in range(0, len(text), 3800):
+        await update.message.reply_text(text[i:i + 3800])
+
+
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
     if not ADMIN_USERNAMES:
@@ -744,6 +777,7 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("verify_sample", verify_sample_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("extracteval", extract_eval_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("charteval", chart_eval_cmd, filters=admin_filter))
