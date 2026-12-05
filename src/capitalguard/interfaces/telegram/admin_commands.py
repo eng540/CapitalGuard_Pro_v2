@@ -686,6 +686,25 @@ async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     await msg.reply_text("الاستخدام: /purge_forwarded (جرد) أو /purge_forwarded execute <المجموع>")
 
 
+async def ops_counters_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /ops_counters prints retry-queue, publication-delivery and silent-zero counters."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.historical_inspect_service import ops_counters
+    from capitalguard.infrastructure.db.uow import session_scope
+
+    def _run():
+        with session_scope() as s:
+            return ops_counters(s)
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("ops_counters failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر القراءة ({type(exc).__name__})."
+    await update.message.reply_text(text)
+
+
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
     if not ADMIN_USERNAMES:
@@ -694,6 +713,7 @@ def register_admin_commands(app: Application) -> None:
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("extracteval", extract_eval_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("charteval", chart_eval_cmd, filters=admin_filter))

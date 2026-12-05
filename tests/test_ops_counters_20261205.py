@@ -1,0 +1,35 @@
+"""/ops_counters is read-only, admin-only, and counts what the owner needs to prove sweepers and silent zeros."""
+from decimal import Decimal
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from capitalguard.infrastructure.db.models.base import Base
+from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum, User
+from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
+from capitalguard.application.services.historical_inspect_service import ops_counters
+
+
+def _session():
+    e = create_engine("sqlite://")
+    Base.metadata.create_all(e)
+    return sessionmaker(bind=e)()
+
+
+def test_empty_db_prints_zero_counts():
+    out = ops_counters(_session())
+    assert "ai_retry_jobs: لا صفوف" in out and "صفقات مغلقة: 0" in out
+
+
+def test_counts_and_no_writes():
+    s = _session()
+    s.add(AiRetryJob(update_id=1, telegram_user_id=1, chat_id=1, status="QUEUED"))
+    s.add(AiRetryJob(update_id=2, telegram_user_id=1, chat_id=1, status="DONE"))
+    s.commit()
+    out = ops_counters(s)
+    assert "QUEUED=1" in out and "DONE=1" in out
+    assert s.query(AiRetryJob).count() == 2
+
+
+def test_command_registered_admin_only():
+    import inspect
+    from capitalguard.interfaces.telegram import admin_commands as a
+    assert 'CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter)' in inspect.getsource(a)

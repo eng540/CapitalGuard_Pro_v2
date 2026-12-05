@@ -70,3 +70,29 @@ def inspect_receipt(session, source_message_id: int, limit: int = 2) -> str:
                 out.append(f"  حدث {e.event_type} @ {e.event_timestamp} سعر={e.price} حالة={e.replay_status} بيانات={_short(e.event_data, 260)}")
         out.append("—")
     return "\n".join(out)[:3900]
+
+
+def ops_counters(session) -> str:
+    """Read-only counters for the owner admin chat: retry queue, publication deliveries, and a silent-zero proxy
+    (closed user trades that have a close price but a null or zero stored pnl). SELECT only, no raw content."""
+    from sqlalchemy import func
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum
+    from capitalguard.infrastructure.db.models.ai_retry_job import AiRetryJob
+    from capitalguard.infrastructure.db.models.publication_delivery import PublicationDelivery
+
+    def _by_status(model, ts_col):
+        rows = session.query(model.status, func.count(model.id), func.max(ts_col)).group_by(model.status).all()
+        return [f"{s}={n} آخر={t.isoformat() if t else '-'}" for s, n, t in rows] or ["لا صفوف"]
+
+    zero = (
+        session.query(func.count(UserTrade.id))
+        .filter(UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.close_price.isnot(None))
+        .filter((UserTrade.pnl_percentage.is_(None)) | (UserTrade.pnl_percentage == 0))
+        .scalar()
+    )
+    closed = session.query(func.count(UserTrade.id)).filter(UserTrade.status == UserTradeStatusEnum.CLOSED).scalar()
+    return "\n".join(
+        ["ai_retry_jobs: " + " | ".join(_by_status(AiRetryJob, AiRetryJob.updated_at)),
+         "publication_deliveries: " + " | ".join(_by_status(PublicationDelivery, PublicationDelivery.updated_at)),
+         f"صفقات مغلقة: {closed or 0} ، منها بسعر إغلاق وPnL فارغ/صفر: {zero or 0}"]
+    )
