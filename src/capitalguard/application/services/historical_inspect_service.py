@@ -133,6 +133,7 @@ _GAP_CHECKS = (
     ("12c", "PCT_UNSPECIFIED_WITH_NUMBERS", "نسب غير محددة (صفر) وأرقام حصص قرب الأهداف"),
     ("13a", "ENTRY_EQ_STOP", "الدخول يساوي الوقف"),
     ("13b", "STOP_WRONG_SIDE", "الوقف في جهة مخالفة للاتجاه"),
+    ("13c", "TARGET_WRONG_SIDE", "هدف في جهة مخالفة للاتجاه"),
     ("14", "PRICE_SCALE_SUSPECT", "فاصل آلاف قُرئ فاصلة عشرية (مقياس ×1000)"),
 )
 
@@ -242,15 +243,31 @@ def _receipt_flags(raw_text, md, *, _dec, re, ste, RECORD_KEY, NON_SIGNAL, EXTRA
         elif 0 < len(pcts) < len(tvals):
             out.add("12b")
     entry, stop = _dec(final.get("entry")), _dec(final.get("stop_loss"))
+    side = str(final.get("side") or "").strip().lower()
+    eh = _dec(final.get("entry_high"))
+    lo_e = hi_e = None
+    if entry is not None:
+        lo_e, hi_e = (min(entry, eh), max(entry, eh)) if eh is not None else (entry, entry)
     if entry is not None and stop is not None:
         if entry == stop:
             out.add("13a")
         else:
-            side = str(final.get("side") or "").strip().lower()
-            if side in ("long", "buy", "لونج", "شراء") and stop > entry:
+            # Range-aware: a LONG stop must sit below the whole entry zone, a SHORT stop above it.
+            if side in ("long", "buy", "لونج", "شراء") and stop >= lo_e:
                 out.add("13b")
-            elif side in ("short", "sell", "شورت", "بيع") and stop < entry:
+            elif side in ("short", "sell", "شورت", "بيع") and stop <= hi_e:
                 out.add("13b")
+    if lo_e is not None and side in ("long", "buy", "لونج", "شراء", "short", "sell", "شورت", "بيع"):
+        is_long = side in ("long", "buy", "لونج", "شراء")
+        for tg in (final.get("targets") or []):
+            if not isinstance(tg, dict):
+                continue
+            tp = _dec(tg.get("price"))
+            if tp is None:
+                continue
+            if (is_long and tp < lo_e) or (not is_long and tp > hi_e):
+                out.add("13c")
+                break
     if prices:
         for m in re.finditer(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", t):
             grouped = _dec(m.group(0).replace(",", ""))

@@ -144,6 +144,36 @@ def test_13b_wrong_side_both_directions_and_clean_sides():
     assert _count(out, "13a") == 0
 
 
+def test_13b_entry_range_both_directions():
+    """With an entry range, a LONG stop is judged against min(entry, entry_high), a SHORT stop against the max."""
+    s = _session()
+    # LONG range [100,110]: stop 105 sits inside/above the zone bottom -> wrong side
+    _receipt(s, 1, "eth long 100 110 105 120", _md(_plan(entry=100, entry_high=110, sl=105, pcts=(100,), tps=[120])))
+    # LONG range [100,110]: stop 95 below the whole zone -> clean
+    _receipt(s, 2, "eth long 100 110 95 120", _md(_plan(entry=100, entry_high=110, sl=95, pcts=(100,), tps=[120])))
+    # SHORT range [100,110]: stop 105 inside/below the zone top -> wrong side
+    _receipt(s, 3, "eth short 100 110 105 90", _md(_plan(side="SHORT", entry=100, entry_high=110, sl=105, pcts=(100,), tps=[90])))
+    # SHORT range [100,110]: stop 115 above the whole zone -> clean
+    _receipt(s, 4, "eth short 100 110 115 90", _md(_plan(side="SHORT", entry=100, entry_high=110, sl=115, pcts=(100,), tps=[90])))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "13b") == 2
+
+
+def test_13c_target_wrong_side_both_directions():
+    s = _session()
+    _receipt(s, 1, "eth long 100 90 80", _md(_plan(entry=100, sl=90, pcts=(100,), tps=[80])))                    # LONG target below entry
+    _receipt(s, 2, "eth short 100 110 120", _md(_plan(side="SHORT", entry=100, sl=110, pcts=(100,), tps=[120])))  # SHORT target above entry
+    _receipt(s, 3, "eth long 100 90 110", _md(_plan()))                                                            # clean LONG
+    _receipt(s, 4, "eth short 100 110 90", _md(_plan(side="SHORT", entry=100, sl=110, pcts=(100,), tps=[90])))     # clean SHORT
+    # LONG range [100,110] with a target inside the zone: not flagged (alarm stays conservative)
+    _receipt(s, 5, "eth long 100 110 95 105", _md(_plan(entry=100, entry_high=110, sl=95, pcts=(100,), tps=[105])))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "13c") == 2
+    assert _count(out, "13b") == 0
+
+
 def test_14_thousands_separator_read_as_decimal():
     s = _session()
     misread = _plan(entry=6.971, sl=6.5, pcts=(100,), tps=[7.0])
