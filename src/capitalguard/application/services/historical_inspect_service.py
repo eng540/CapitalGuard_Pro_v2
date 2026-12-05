@@ -118,3 +118,115 @@ def ops_counters(session) -> str:
          "ai_retry مفتوحة:" + ("\n" + "\n".join(open_lines) if open_lines else " لا شيء"),
          f"صفقات مغلقة: {closed or 0} ، منها بسعر إغلاق وPnL فارغ/صفر: {zero or 0}"]
     )
+
+
+_GAP_CHECKS = (
+    ("2", "NOT_SIGNAL_SUSPECT", "«ليست توصية» وفيها كلمات خطة وأرقام"),
+    ("4", "NO_EVIDENCE/asset", "أصل بلا ذكر في النص (حد أدنى)"),
+    ("5", "UNPRICED_ENTRY", "دخول بلا سعر"),
+    ("8a", "LEVERAGE_UNUSUAL", "رافعة فوق 150x"),
+    ("8b", "LEVERAGE_DROPPED", "رافعة بلا دليل في النص"),
+    ("10", "DUPLICATE_ENTRY", "دخولان بالسعر نفسه"),
+    ("11", "PCT_NOT_IN_EVIDENCE", "نسبة غير مرصودة في النص (حد أدنى)"),
+    ("12a", "PCT_SUM", "نسب لا تجمع 100"),
+    ("12b", "PARTIAL_TARGET_PCTS", "نسب لبعض الأهداف فقط"),
+)
+
+
+def verify_gap(session, days: int = 7, limit: int = 200) -> str:
+    """Read-only gap measure for the owner admin chat: over the receipts of the last `days` days (newest first,
+    capped at `limit`), count how many receipts each uncovered or partial verify check would have flagged, from the
+    stored ai_routing record, contract and decision_reading plus the same text predicates verify uses. SELECT only:
+    no writes, no message text, no user data in the output; counts and receipt IDs only. Checks 4 and 11 are lower
+    bounds (the stored record keeps no evidence strings), and 'how many are actual errors' needs a human sample."""
+    import re
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
+    from capitalguard.application.services import single_truth_extraction as ste
+    from capitalguard.application.services.historical_ai_shadow import RECORD_KEY
+    from capitalguard.application.services.historical_ai_routing import NON_SIGNAL
+    from capitalguard.application.services.extraction_contract import EXTRACTED
+
+    days = max(1, min(int(days), 30))
+    limit = max(1, min(int(limit), 500))
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    rows = (
+        session.query(HistoricalForwardReceipt.id, HistoricalForwardReceipt.raw_text, HistoricalForwardReceipt.metadata_json)
+        .filter(HistoricalForwardReceipt.created_at >= since)
+        .order_by(HistoricalForwardReceipt.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+    def _dec(v):
+        try:
+            return Decimal(str(v))
+        except Exception:
+            return None
+
+    hits: dict[str, list[int]] = {code: [] for code, _, _ in _GAP_CHECKS}
+    no_record = 0
+    for rid, raw_text, md in rows:
+        rec = (md or {}).get(RECORD_KEY) or {}
+        if not rec:
+            no_record += 1
+            continue
+        text = raw_text or ""
+        t = ste._norm(text)
+        final = rec.get("final_reading") or {}
+        fields = ((rec.get("contract") or {}).get("fields") or {})
+        dr = (md or {}).get("decision_reading") or {}
+        is_plan = final.get("entry") is not None or final.get("stop_loss") is not None or bool(final.get("targets"))
+        # 2: NOT_SIGNAL_SUSPECT
+        if rec.get("outcome") == NON_SIGNAL and ste._PLAN_WORDS.search(t) and ste._numbers_present(t):
+            hits["2"].append(rid)
+        # 4: asset quoted in text (lower bound: asset base absent from the text at all)
+        asset = str(final.get("asset") or "")
+        if asset and is_plan:
+            base = re.sub(r"(usdt|usdc|busd|usd|perp)$", "", asset.lower()) or asset.lower()
+            if base not in t:
+                hits["4"].append(rid)
+        # 5: UNPRICED_ENTRY (same text predicate verify uses)
+        if is_plan and ste._unpriced_entry_in_text(text):
+            hits["5"].append(rid)
+        # 8: leverage unusual / dropped
+        lev = dr.get("leverage")
+        lev_field = fields.get("leverage") or {}
+        if lev in (None, ""):
+            lev = lev_field.get("value")
+        if lev not in (None, ""):
+            m = re.search(r"\d+", str(lev))
+            if m and int(m.group(0)) > ste.MAX_STATED_LEVERAGE:
+                hits["8a"].append(rid)
+            if lev_field and lev_field.get("status") not in (None, EXTRACTED):
+                hits["8b"].append(rid)
+        # 10: DUPLICATE_ENTRY (two legs, same price)
+        e1, e2 = _dec(final.get("entry")), _dec(final.get("entry_high"))
+        if e1 is not None and e2 is not None and e1 == e2:
+            hits["10"].append(rid)
+        # 11: target pct not observed in the text (lower bound; the ambiguous case keeps no evidence to re-check)
+        for tf in fields.get("targets") or []:
+            cp = (tf or {}).get("close_percent") or {}
+            if cp.get("value") not in (None, "") and cp.get("status") != EXTRACTED:
+                hits["11"].append(rid)
+                break
+        # 12: PCT_SUM / PARTIAL_TARGET_PCTS on the stored final targets
+        tvals = [tg.get("close_percent") for tg in (final.get("targets") or []) if isinstance(tg, dict)]
+        pcts = [p for p in (_dec(v) for v in tvals) if p is not None]
+        if tvals:
+            if len(pcts) == len(tvals) and pcts and sum(pcts) != Decimal(100):
+                hits["12a"].append(rid)
+            elif 0 < len(pcts) < len(tvals):
+                hits["12b"].append(rid)
+
+    def _ids(code: str) -> str:
+        ids = hits[code]
+        shown = ", ".join(str(i) for i in ids[:12])
+        return shown + (f" +{len(ids) - 12}" if len(ids) > 12 else "") if ids else "-"
+
+    out = [f"فجوة verify (قراءة فقط): آخر {days} يومًا، حد {limit} إيصالًا", f"فُحص {len(rows)} | بلا سجل ai_routing: {no_record}"]
+    for code, name, label in _GAP_CHECKS:
+        out.append(f"{code} {name} ({label}): {len(hits[code])} | إيصالات: {_ids(code)}")
+    out.append("«كم منها خطأ فعلًا» يحتاج مراجعة بشرية لعينة ولا يُحسب آليًا. الفحصان 4 و11 حدان أدنى (لا تُحفظ عبارات الدليل).")
+    return "\n".join(out)
