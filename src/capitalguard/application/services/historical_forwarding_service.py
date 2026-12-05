@@ -1273,6 +1273,7 @@ class HistoricalForwardingService:
                         "replay_status": "FAILED",
                         "reason": error_message,
                         "error_type": type(exc).__name__,
+                        "failure_reason": (_safe_validation_reason(exc).split(":")[0] if _safe_validation_reason(exc).startswith("SANITY_") else None),
                         "error_message": "replay failed",
                         "interval": interval,
                         "replay_end": end.isoformat(),
