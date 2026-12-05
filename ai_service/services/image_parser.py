@@ -456,11 +456,11 @@ async def parse_with_vision(image_url: str) -> Optional[Dict[str, Any]]:
                     parsed_object["entry_high"] = _eh if _ok else None
                 parsed_object["stop_loss"] = sl_val # Return Decimal
                 
-                if not _financial_consistency_check(parsed_object):
-                    final_errors.append("financial_consistency_failed")
-                    _credit_content_answer(router, active_route)
-                    telemetry_log.info(json.dumps({**meta, "success": False, "error": "financial_check"}))
-                    continue
+                # Owner 63130801: the conflict check stamps named REVIEW flags and the reading travels on; it never
+                # voids the model's reading (no silent "service unavailable").
+                _flags = _financial_consistency_check(parsed_object)
+                if _flags:
+                    parsed_object["review_flags"] = _flags
 
                 parsed_object.setdefault("market", None)  # never assume a market the image does not state
                 parsed_object.setdefault("order_type", parsed_object.get("order_type", "LIMIT"))

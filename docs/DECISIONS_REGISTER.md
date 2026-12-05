@@ -36,6 +36,8 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
 | D24 | PROCESS | process |
 | D25 | DONE | tests/test_closed_post_is_a_recommendation_20261204.py::test_complete_trade_closed_post_is_not_a_closed_event |
 | D26 | DONE | tests/test_closed_post_is_a_recommendation_20261204.py::test_unstated_market_defaults_to_futures_and_is_named |
+| D27 | DONE | tests/test_zone_edge_order_20261205.py::test_zone_is_one_order_at_first_touched_edge_short |
+| D28 | DONE | tests/test_zone_edge_order_20261205.py::test_ai_service_keeps_the_reading_and_stamps_flags |
 <!-- REGISTER:END -->
 
 ## Decisions
@@ -76,3 +78,13 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
   already published its entry, stop and targets. A post with that data is an ordinary recommendation (simulated from the post
   time, strict entry); the closure is an event from the update text, shown as the source's claim.
 - D26 (60063782) FUTURES stays the default market when none is stated; the card names the market used. SPOT is not the default.
+- D27 (62228736, 2026-12-05; current, revisable) A stated entry zone is ONE order: it fills at the first edge the price
+  touches and the financial result is computed from that edge price only. Multi-entry plans stay single-entry for now (G2
+  deferred). Supersedes the independent-levels treatment (57319353) for ranged entries in the live overlay; entry_levels.py
+  stays only to render OLD stored records. Implemented as entry_zones.zone_edge_order + compute_overlay(model="EDGE_ORDER").
+- D28 (63130801, 2026-12-05) The model reasons; the system never guesses or injects. (a) The stop-timeframe regex injection
+  is removed from both places (historical_ai_first_adapter._verified_stop_close, historical_signal_materialization_service
+  image path): a stop the model did not read stays unread and is flagged (UNREAD stop_close_frame / provenance
+  stop_close_frame_unread). (b) The ai-service consistency check never voids the model's reading: it stamps named
+  review_flags and the reading travels on for the bot gate to name. (c) Unstated target percentages stay unstated (equal
+  split by target count per D01/59212842, labelled); a single target is 100%; never a forced "last target 100%".

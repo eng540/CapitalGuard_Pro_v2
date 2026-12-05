@@ -131,7 +131,14 @@ def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
         if _present(data.get("side")) and _canonical_side(data["side"]):
             data["side"] = _canonical_side(data["side"])
         data["targets"] = normalize_targets(data.get("targets"))
-        return data if _financial_consistency_check(data) else None
+        # Owner 63130801: the conflict check never voids the model's reading; it stamps named REVIEW flags and the
+        # reading travels on (the bot gate names the conflict and decides provisional/review).
+        flags = _financial_consistency_check(data)
+        if any(f in ("ENTRY_INVALID", "STOP_LOSS_INVALID") for f in flags):
+            return None  # a price that is not a usable number is a malformed value, not a conflict: there is nothing to carry
+        if flags:
+            data["review_flags"] = flags
+        return data
     except Exception as exc:
         log.warning("LLM output normalization failed: %s", type(exc).__name__)
         return None

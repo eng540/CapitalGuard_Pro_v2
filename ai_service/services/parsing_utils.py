@@ -102,9 +102,10 @@ def normalize_targets(targets_raw: Any, source_text: str = "") -> List[Dict[str,
         if price and price > 0:
             normalized.append({"price": price, "close_percent": pct})
 
-    # Default last target to 100% if all are 0
-    if normalized and all(t["close_percent"] == 0.0 for t in normalized):
-        normalized[-1]["close_percent"] = 100.0
+    # Owner 59212842/63130801: unstated percentages stay unstated (the bot splits equally by target count and labels
+    # the assumption). A single target closes the whole position: 100%. Never force "last target = 100%".
+    if len(normalized) == 1 and normalized[0]["close_percent"] == 0.0:
+        normalized[0]["close_percent"] = 100.0
 
     return normalized
 
@@ -130,39 +131,39 @@ def normalize_side(side_raw: Any) -> Optional[str]:
     return None
 
 # --- 2. Validation ---
-def _financial_consistency_check(data: Dict[str, Any]) -> bool:
+def _financial_consistency_check(data: Dict[str, Any]) -> List[str]:
+    """Value/logic check only (owner 63130801, 2026-12-05): the system checks values and logic, never infers or
+    extracts, and NEVER voids the model's reading. Returns named REVIEW flags; an empty list means clean. The reading
+    always travels on with its flags; naming the conflict is the bot gate's job."""
+    flags: List[str] = []
     try:
-        # 1. Normalize Side First
-        data["side"] = normalize_side(data.get("side"))
-        if not data["side"]:
-            log.warning(f"Financial check failed: Invalid side value: {data.get('side')}")
-            return False
+        side = normalize_side(data.get("side"))
+        if side:
+            data["side"] = side
+        else:
+            log.warning("Financial check: invalid side value kept for review")
+            flags.append("SIDE_INVALID")
 
-        # 2. Parse Numbers
         entry = parse_decimal_token(str(data.get("entry")))
         sl = parse_decimal_token(str(data.get("stop_loss")))
+        if entry is None:
+            flags.append("ENTRY_INVALID")
+        else:
+            data["entry"] = entry
+        if sl is None:
+            flags.append("STOP_LOSS_INVALID")
+        else:
+            data["stop_loss"] = sl
 
-        if entry is None or sl is None:
-            # Allow missing SL if it's a spot buy signal sometimes, but generally we want strictness.
-            # For now, fail if missing.
-            log.warning(f"Financial check failed: Missing valid Entry or SL. Entry={entry}, SL={sl}")
-            return False
-
-        data["entry"] = entry
-        data["stop_loss"] = sl
-
-        # 3. Validate Logic
-        if data["side"] == "LONG" and sl >= entry:
-            log.warning(f"Logic Error: LONG SL ({sl}) must be < Entry ({entry})")
-            return False
-        if data["side"] == "SHORT" and sl <= entry:
-            log.warning(f"Logic Error: SHORT SL ({sl}) must be > Entry ({entry})")
-            return False
-
-        return True
+        if entry is not None and sl is not None and side:
+            if side == "LONG" and sl >= entry:
+                flags.append("GEOMETRY_LONG_STOP_NOT_BELOW_ENTRY")
+            elif side == "SHORT" and sl <= entry:
+                flags.append("GEOMETRY_SHORT_STOP_NOT_ABOVE_ENTRY")
+        return flags
     except Exception as e:
-        log.warning(f"Financial check exception: {e}")
-        return False
+        log.warning("Financial check exception: %s", type(e).__name__)
+        return flags + ["CONSISTENCY_CHECK_ERROR"]
 
 # --- 3. LLM Helpers ---
 def _safe_outer_json_extract(text: str) -> Optional[str]:

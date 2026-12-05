@@ -32,7 +32,8 @@ def test_attach_adds_zones_for_a_ranged_post():
     _svc()._attach_zones(item, SimpleNamespace(metadata_json=MD), SIG, {"run": SimpleNamespace(exit_timestamp=T0 + timedelta(hours=1))}, P(), T0 + timedelta(hours=2), 3)
     z = item["zones"]
     # 20261204: independent levels (owner 57319353), no equal-weight zones and no blended result
-    assert z["mode"] == "INDEPENDENT_LEVELS" and z["level_count"] == 2 and "baselines" not in z and "zones_filled" not in z
+    # 20261205: the zone is ONE order at the first touched edge (owner 62228736, D27)
+    assert z["mode"] == "EDGE_ORDER" and z["zones_total"] == 1 and "baselines" not in z
 
 
 def test_attach_skips_a_post_without_a_range_and_never_raises():
@@ -47,7 +48,7 @@ def test_card_lines_label_the_model_and_show_counts():
     item = {}
     _svc()._attach_zones(item, SimpleNamespace(metadata_json=MD), SIG, {}, P(), T0 + timedelta(hours=2), 3)
     text = "\n".join(zones_lines(item["zones"]))
-    assert "مستقلة" in text and "غير محسومة" in text and "متساوية" not in text and "ثلاث مناطق" not in text
+    assert "المنطقة أمر واحد" in text and "مستقلة" not in text and "متساوية" not in text and "ثلاث مناطق" not in text
 
 
 def test_card_lines_not_entered_and_unavailable():

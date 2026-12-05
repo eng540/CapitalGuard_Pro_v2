@@ -220,6 +220,11 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
     if not trivial and abs(sum(vals) - 100.0) < 1e-9:
         need = Counter(v for v in vals if v > 0)
         stated = all(printed[v] >= n for v, n in need.items())
+        if not stated and len(need) == 1:
+            # Owner batch 63130801: "25% each" / "25% لكل هدف" prints the share once for every target. The model
+            # reports the equal set; code only verifies the post prints that value with an each-phrase.
+            (only,) = need
+            stated = bool(re.search(rf"(?<![\w.]){re.escape(('%g' % only))}\s*%\s*(?:each|per\s+target|لكل\s+هدف|لكل)", str(text or ""), re.IGNORECASE))
     if not stated:
         printed_split = _splits_printed_beside_targets(targets, text)
         if printed_split is not None:

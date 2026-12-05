@@ -711,7 +711,8 @@ class HistoricalForwardingService:
     ZONES_FETCH_BUDGET = 3  # provider fetches for the zone overlay per auto-progress batch
 
     def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int) -> int:
-        """Three-zone simulation for a ranged post (display + measurement overlay; the simulator is unchanged).
+        """Zone-as-one-order overlay for a ranged post (owner 62228736, register D27: one order at the first touched
+        edge, result from the edge price only; display + measurement overlay; the simulator is unchanged).
         Reads only the receipt's own reading for the range. Reuses the replay's own candles when it kept them, else one
         bounded fetch (budgeted per batch). Never raises. Returns the remaining fetch budget."""
         try:
@@ -735,7 +736,7 @@ class HistoricalForwardingService:
                       decision_time=self._utc(signal.decision_timestamp), end_time=self._utc(window_end))
             if used_series in ("FUTURES", "SPOT"):
                 kw["market"] = used_series
-            z = compute_overlay(prov, candles=kept, model="INDEPENDENT", **kw) if kept else {"status": "NEEDS_FETCH"}
+            z = compute_overlay(prov, candles=kept, model="EDGE_ORDER", **kw) if kept else {"status": "NEEDS_FETCH"}
             if isinstance(z, dict) and z.get("status") == "NEEDS_FETCH":
                 if budget <= 0:
                     item["zones"] = {"status": "UNAVAILABLE", "reason": "BUDGET"}
@@ -745,7 +746,7 @@ class HistoricalForwardingService:
                     from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
                     from .entry_zone_overlay import MAX_PAGES
                     prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
-                z = compute_overlay(prov, model="INDEPENDENT", **kw)
+                z = compute_overlay(prov, model="EDGE_ORDER", **kw)
             if z:
                 if isinstance(z, dict) and z.get("status") == "OK":
                     z["market_used"] = kw.get("market")

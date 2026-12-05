@@ -54,11 +54,65 @@ def _independent_lines(z: dict) -> list:
     return out
 
 
+def _edge_lines(z: dict) -> list:
+    """Owner decision 62228736 (register D27): the zone is ONE order at the first touched edge; result from the edge
+    price only. Replaces the old independent-levels display for ranged posts."""
+    out = ["", "<b>الدخول: المنطقة أمر واحد</b> (" + _t(z.get("label") or "محاكاة") + ")"]
+    out.append(f"النطاق: <code>{_t(z.get('zone_low'))}</code> — <code>{_t(z.get('zone_high'))}</code> · حافة التنفيذ: <code>{_t(z.get('edge'))}</code>")
+    row = (z.get("zones") or [{}])[0]
+    st = row.get("state")
+    if z.get("state") == "MISSED":
+        out.append("فاتت: بلغ السعر هدفاً قبل لمس الحافة، أُلغي الأمر")
+    elif st == "FILLED":
+        t = str(row.get("fill_time") or "")[11:16]
+        out.append(f"✅ نُفّذ الأمر عند <code>{_t(row.get('fill_price'))}</code>" + (f" ({t} UTC)" if t else ""))
+        out.append(f"الحالة: {_STATE_AR.get(z.get('state'), _t(z.get('state')))}")
+        if z.get("r_multiple") is not None:
+            out.append(f"النتيجة: {_r(z.get('r_multiple'))} (وحدة R = مخاطرة المركز من سعر الحافة)")
+        else:
+            try:
+                open_pct = float(z.get("open_fraction") or 0) * 100
+            except (TypeError, ValueError):
+                open_pct = 0.0
+            if z.get("realized_r") is not None and open_pct > 0 and z.get("split_stated") is not False and not z.get("approximate"):
+                out.append(f"المحقق: {_r(z.get('realized_r'))} · جزء مفتوح {open_pct:.0f}% (بلا تقييم سوقي)")
+            elif z.get("split_stated") is False:
+                out.append("النتيجة بوحدة R غير متاحة: نسب الإغلاق على الأهداف غير منصوصة في الرسالة")
+            elif z.get("approximate"):
+                out.append("النتيجة بوحدة R غير معروضة: البيانات تقريبية (دقة أكبر من 5 دقائق أو تغطية ناقصة)")
+    elif st == "CANCELLED":
+        why = _CANCEL_AR.get(row.get("cancel_reason"), "انتهت الصفقة قبل ملامسة الحافة")
+        out.append(f"أُلغي الأمر ({why})")
+    else:
+        out.append("الحافة لم تُلمس: لم يدخل")
+    notes = []
+    if z.get("gap_through_stop_no_entry"):
+        gp, gt = z.get("gap_open_price"), str(z.get("gap_time") or "")[11:16]
+        if z.get("gap_candle_index") in (0, None):
+            notes.append("سعر بداية المحاكاة" + (f" <code>{_t(gp or z.get('reference_price'))}</code>" if (gp or z.get("reference_price")) else "") + " عند الوقف أو دونه: لم يدخل (الوقف يغلب)")
+        else:
+            notes.append("فجوة: فتحت الشمعة عند" + (f" <code>{_t(gp)}</code>" if gp else "") + (f" ({gt} UTC)" if gt else "") + " عند الوقف أو دونه قبل الدخول (الوقف يغلب)")
+    if z.get("reference_unknown"):
+        notes.append("سعر بداية المحاكاة غير معروف: اختيرت الحافة المتحفظة وقد يكون التنفيذ تقريبياً")
+    if str(z.get("market_used") or "").upper() == "SPOT":
+        notes.append("سلسلة SPOT")
+    if z.get("interval") and z.get("interval") not in ("1m",):
+        notes.append(f"الدقة {z['interval']}")
+    if int(z.get("ambiguous_same_candle") or 0):
+        notes.append("ترتيب الهدف والدخول داخل الشمعة نفسها غير محسوم (لم يُحتسب في تلك الشمعة)")
+    if notes:
+        out.append("ℹ️ " + " · ".join(notes))
+    return out
+
+
 def zones_lines(z: Any) -> list:
     if not isinstance(z, dict) or not z:
         return []
     if z.get("mode") == "INDEPENDENT_LEVELS" and z.get("status") == "OK":
         return _independent_lines(z)
+    if z.get("mode") == "EDGE_ORDER" and z.get("status") == "OK":
+        return _edge_lines(z)
+    _hdr = "<b>الدخول: المنطقة أمر واحد</b> (محاكاة: التنفيذ عند أول حافة تُلمس)" if z.get("mode") == "EDGE_ORDER" else "<b>الدخول من ثلاث مناطق</b> (محاكاة، أوزان متساوية (افتراض))"
     status = z.get("status")
     if status in ("UNAVAILABLE", "NO_DATA"):
         why = "لم تُحسب في هذه الدفعة (حد الجلب)" if z.get("reason") == "BUDGET" else "تعذّر حساب المناطق الآن (بيانات الأسعار غير متاحة)"
@@ -66,10 +120,10 @@ def zones_lines(z: Any) -> list:
             why = "لا توجد شمعة مكتملة منذ وقت النشر بعد"
         if z.get("reason") == "SCALE_MISMATCH":
             why = "قد تكون سلسلة السعر بمقياس مختلف عن نطاق الدخول"
-        return ["", "<b>الدخول من ثلاث مناطق</b> (محاكاة، أوزان متساوية (افتراض))", "ℹ️ " + why + "."]
+        return ["", _hdr, "ℹ️ " + why + "."]
     if status == "UNUSABLE":
         why = {"target_inside_range": "هدف داخل نطاق الدخول", "stop_inside_range": "وقف داخل نطاق الدخول"}.get(z.get("reason"))
-        return ["", "<b>الدخول من ثلاث مناطق</b> (محاكاة، أوزان متساوية (افتراض))", "ℹ️ لم تُحسب المناطق: " + (why or "مستويات الصفقة لا تسمح بالحساب")]
+        return ["", _hdr, "ℹ️ لم تُحسب المناطق: " + (why or "مستويات الصفقة لا تسمح بالحساب")]
     if status != "OK":
         return []
     n = int(z.get("zones_filled") or 0)

@@ -208,10 +208,13 @@ class HistoricalSignalMaterializationService:
             stated_market = r.get("market")
             stop_close = r.get("stop_close")
         if stop_close is None and st_projection is None:
-            # Image receipt (the chart is read by the vision reader; its caption is the post's text): register D16, a stop
-            # stated "on a frame" in the caption is a close on that frame. Same helper as the text path's evidence check.
+            # Image receipt: owner 63130801 — the system never guesses or injects a stop the vision reader did not
+            # read. A frame-stated stop in the caption stays UNREAD and is flagged in provenance (was regex-injected
+            # before this decision).
             from capitalguard.application.services.stop_close_evidence import stop_frame_timeframe
-            stop_close = stop_frame_timeframe(revision.raw_text or "")
+            frame_flag = stop_frame_timeframe(revision.raw_text or "")
+        else:
+            frame_flag = None
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",
             evidence_id=revision.evidence_id,
@@ -247,6 +250,7 @@ class HistoricalSignalMaterializationService:
                     "evidence_id": revision.evidence_id,
                     "source_timestamp": source_timestamp.isoformat() if source_timestamp is not None else None,
                     "decision_time_source": decision_time_source,
+                    "stop_close_frame_unread": frame_flag,  # owner 63130801: flagged, never injected
                     "decision_timestamp": decision_time.isoformat(),
                     **({"stop_close": stop_close} if stop_close else {}),
                 },

@@ -134,6 +134,21 @@ def compute_overlay(
         res["coverage"] = cov
         res["approximate"] = bool(interval in COARSE or gap_note or (cov is not None and str(cov).upper() != "FULL"))
         return res
+    if model == "EDGE_ORDER":
+        # Owner decision 62228736 (register D27): the zone is ONE order at the first touched edge, result from the
+        # edge price only. No three-zone tranches and no single-price baselines: the edge IS the result.
+        from .entry_zones import zone_edge_order
+        main = zone_edge_order(side, entry, entry_high, stop_loss, targets, candles, start)
+        if main.get("status") != "OK":
+            return main
+        main["interval"] = interval
+        main["coverage"] = cov
+        approx = interval in COARSE or gap_note or (cov is not None and str(cov).upper() != "FULL")
+        if approx:
+            main["approximate"] = True
+            for key in ("r_multiple", "realized_r", "pnl_points"):
+                main[key] = None
+        return main
     main = simulate_zones(side, entry, entry_high, stop_loss, targets, candles, start)
     if main.get("status") != "OK":
         return main

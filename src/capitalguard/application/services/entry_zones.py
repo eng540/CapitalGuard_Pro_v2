@@ -102,6 +102,7 @@ def simulate_zones(
     fee_bps: Decimal = Decimal(0),
     levels_override: Optional[list] = None,
     r_unit_override: Optional[Decimal] = None,
+    edge_price_only: bool = False,
 ) -> dict:
     """Run the three-zone model. Candles need open_time, open, high, low, close. Returns a plain dict (JSON-safe)."""
     is_long = str(side or "").upper().startswith("LONG")
@@ -185,12 +186,16 @@ def simulate_zones(
                     reached = (hi >= t.level + slack) if far else (lo <= t.level - slack)
                     if reached:
                         gap = (o > t.level + slack) if far else (o < t.level - slack)
-                        t.fill_price, t.fill_kind = (o if gap else t.level), ("GAP_OPEN" if gap else "TOUCH")
+                        # edge_price_only (owner 62228736): the one-order zone model scores from the edge price only,
+                        # even when the candle opens beyond it; the kind still records the gap.
+                        px = t.level if (edge_price_only or not gap) else o
+                        t.fill_price, t.fill_kind = px, ("GAP_OPEN" if gap else "TOUCH")
                 else:
                     reached = (lo <= t.level - slack) if far else (hi >= t.level + slack)
                     if reached:
                         gap = (o < t.level - slack) if far else (o > t.level + slack)
-                        t.fill_price, t.fill_kind = (o if gap else t.level), ("GAP_OPEN" if gap else "TOUCH")
+                        px = t.level if (edge_price_only or not gap) else o
+                        t.fill_price, t.fill_kind = px, ("GAP_OPEN" if gap else "TOUCH")
                 if t.fill_price is not None:
                     t.fill_time, t.fill_index = c.open_time, idx
                     t.plan = plan_for_fill()
@@ -313,6 +318,62 @@ def simulate_zones(
         ],
         "through_ticks": str(through_ticks),
     }
+
+
+ONE_ORDER_LABEL = "محاكاة: المنطقة أمر واحد، التنفيذ عند أول حافة تُلمس والنتيجة من سعر الحافة"
+
+
+def zone_edge_order(side: str, entry: Any, entry_high: Any, stop_loss: Any, targets: Sequence[dict],
+                    candles: Iterable[Any], decision_time: Any) -> dict:
+    """Owner decision 62228736 (2026-12-05, register D27; current, revisable): a stated entry zone is ONE order. It
+    fills at the first edge the price touches and the financial result is computed from that edge price only.
+    Implemented on simulate_zones with the whole position at the chosen edge (three identical levels keep the tranche
+    math intact; the result is collapsed back to one order). Edge choice: the edge nearest the reference price (the
+    side the price approaches from). Reference unknown: LONG takes the upper edge, SHORT the lower (the worse edge).
+    Multi-entry plans stay single-entry for now (G2 deferred by the same decision)."""
+    is_long = str(side or "").upper().startswith("LONG")
+    if not is_long and not str(side or "").upper().startswith("SHORT"):
+        return {"status": "UNUSABLE", "reason": "side"}
+    lv = zone_levels(side, entry, entry_high)
+    if lv is None:
+        return {"status": "UNUSABLE", "reason": "levels"}
+    low, high = lv[2][1], lv[0][1]
+    mid = (low + high) / 2
+    stop = _d(stop_loss)
+    if stop is None:
+        return {"status": "UNUSABLE", "reason": "levels"}
+    cl = sorted((c for c in (candles or []) if getattr(c, "open_time", None) is not None and c.open_time >= decision_time),
+                key=lambda c: c.open_time)
+    # Same reference rule as simulate_zones: the first candle's open, only when that candle starts within
+    # max(2 candle steps, 2 minutes) of the decision time; otherwise the approach side is unknown.
+    ref = None
+    if cl and _d(getattr(cl[0], "open", None)) is not None:
+        _opens = sorted({c.open_time for c in cl})
+        _gaps = [b - a for a, b in zip(_opens, _opens[1:]) if b > a]
+        _step = min(_gaps) if _gaps else timedelta(minutes=1)
+        if cl[0].open_time <= decision_time + max(_step * 2, timedelta(minutes=2)):
+            ref = _d(cl[0].open)
+    if ref is None:
+        edge = high if is_long else low
+    elif is_long:
+        edge = low if ref < mid else high
+    else:
+        edge = high if ref > mid else low
+    out = simulate_zones(side, edge, edge, stop_loss, targets, cl, decision_time,
+                         r_unit_override=abs(edge - stop),
+                         levels_override=[("EDGE", edge), ("EDGE", edge), ("EDGE", edge)],
+                         edge_price_only=True)
+    out["mode"] = "EDGE_ORDER"
+    if out.get("status") != "OK":
+        return out
+    out["label"] = ONE_ORDER_LABEL
+    out["edge"] = str(edge)
+    out["zone_low"] = str(low)
+    out["zone_high"] = str(high)
+    out["zones_total"] = 1
+    out["zones_filled"] = 1 if out.get("zones_filled") else 0
+    out["zones"] = (out.get("zones") or [])[:1]  # three identical tranches collapse into the one order
+    return out
 
 
 def single_price_baselines(side: str, entry: Any, entry_high: Any, stop_loss: Any, targets: Sequence[dict],

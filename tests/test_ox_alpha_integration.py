@@ -66,7 +66,8 @@ async def test_ox_alpha_text_uses_openrouter_contract_and_preserves_normalizatio
     assert str(result["entry"]) == "70000"
     assert str(result["stop_loss"]) == "69000"
     assert [str(target["price"]) for target in result["targets"]] == ["71000", "72000"]
-    assert result["targets"][-1]["close_percent"] == 100.0
+    # D28(c): unstated percentages stay unstated (no forced last-target-100)
+    assert all(target["close_percent"] == 0.0 for target in result["targets"])
 
     assert len(calls) == 1
     url, headers, payload = calls[0]
@@ -99,7 +100,8 @@ async def test_ox_alpha_text_rejects_financially_inconsistent_output(monkeypatch
 
     result = await llm_parser.parse_with_llm("invalid LONG signal")
 
-    assert result == {"__error_code__": "no_signal"}
+    # D28(b): a geometry conflict never voids the reading; it is carried with a named review flag
+    assert result["asset"] == "BTCUSDT" and result["review_flags"] == ["GEOMETRY_LONG_STOP_NOT_BELOW_ENTRY"]
 
 
 class _ImageResponse:

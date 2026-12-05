@@ -161,6 +161,16 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
             out.append(("MISSING", name))
     if not [t for t in (reading.get("targets") or []) if isinstance(t, dict) and t.get("price") not in (None, "")]:
         out.append(("MISSING", "targets"))
+    # Owner 63130801: a stop timeframe is never injected; it is only flagged. Two cases: the model read one the text
+    # does not confirm (value withheld, named here), or the text states a frame-stop the model never read (stays
+    # unread, named here).
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text, stop_frame_timeframe
+    _tf = normalize_stop_close(reading.get("stop_close"))
+    if raw_text:
+        if _tf and not stop_close_in_text(raw_text, _tf):
+            out.append(("UNREAD", "stop_close"))
+        elif not _tf and stop_frame_timeframe(raw_text):
+            out.append(("UNREAD", "stop_close_frame"))
     if not out:
         entry, stop = _dec(reading.get("entry")), _dec(reading.get("stop_loss"))
         targets = [_dec(t.get("price")) for t in reading.get("targets") or [] if isinstance(t, dict)]
@@ -211,14 +221,15 @@ def _provisional_ok(code: str, field: str) -> bool:
 
 
 def _verified_stop_close(reading: dict, raw_text: Optional[str]) -> dict:
-    """The close-conditioned stop timeframe, only when the post states it (re-checked here): a close word and that
-    timeframe, or a stop stated on a frame (register D16). A frame-stated stop the reading left out is added from the text."""
-    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text, stop_frame_timeframe
+    """The close-conditioned stop timeframe, only when the post states it AND the model read it (re-checked here):
+    a close word and that timeframe, or a stop stated on a frame (register D16). Owner 63130801: the system never
+    guesses or injects a stop the model did not read; a frame-stated stop the reading missed stays unread and is
+    flagged for review (see blockers: UNREAD stop_close_frame)."""
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close, stop_close_in_text
     tf = normalize_stop_close((reading or {}).get("stop_close"))
     if tf and raw_text and stop_close_in_text(raw_text, tf):
         return {"stop_close": tf}
-    derived = stop_frame_timeframe(raw_text) if raw_text and not tf else None
-    return {"stop_close": derived} if derived else {}
+    return {}
 
 
 def _market_note(record: Any) -> Optional[str]:

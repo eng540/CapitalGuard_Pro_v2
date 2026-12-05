@@ -285,10 +285,10 @@ def _validate_financials(cand: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
                 validated_targets.append({"price": price, "close_percent": pct_dec})
         data["targets"] = validated_targets
         
-        # Call the SSoT validator
-        ok = _financial_consistency_check(data)
+        # Call the SSoT validator (returns named flags since owner 63130801; empty list = clean)
+        flags = _financial_consistency_check(data)
         
-        if ok:
+        if not flags:
             return True, None
         return False, "financial_consistency_failed"
     except Exception as e:
