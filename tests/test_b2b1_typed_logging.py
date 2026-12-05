@@ -45,7 +45,6 @@ B2B3_CONVERTED = [
     "infrastructure/sched/shared_queue.py",
     "application/services/autotrade_service.py",
     "interfaces/telegram/forward_parsing_handler.py",
-    "interfaces/telegram/image_parsing_handler.py",
 ]
 
 LOG_METHODS = {"exception", "error", "warning", "warn", "info", "debug", "critical"}
