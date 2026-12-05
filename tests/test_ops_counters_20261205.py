@@ -41,3 +41,20 @@ def test_open_retry_jobs_show_attempts_error_and_due_time():
     s.commit()
     out = ops_counters(s)
     assert "QUEUED خطأ=PROVIDER_FAILURE عدد=1 محاولات=4..4" in out and "أقدم موعد=" in out
+
+
+def test_modes_line_shows_only_the_two_flags(monkeypatch):
+    monkeypatch.setenv("HISTORICAL_AI_ROUTING_MODE", "AI_FIRST")
+    monkeypatch.delenv("SINGLE_TRUTH_READER_ENABLED", raising=False)
+    monkeypatch.setenv("SOME_SECRET_TOKEN", "do-not-print")
+    out = ops_counters(_session())
+    assert "HISTORICAL_AI_ROUTING_MODE=AI_FIRST" in out and "SINGLE_TRUTH_READER_ENABLED=(غير مضبوط)" in out
+    assert "do-not-print" not in out and "SOME_SECRET_TOKEN" not in out
+
+
+def test_modes_line_labels_bot_process_only_and_truncates(monkeypatch):
+    monkeypatch.setenv("HISTORICAL_AI_ROUTING_MODE", "X" * 200 + "\nINJECTED")
+    out = ops_counters(_session())
+    assert "قيمة عملية البوت فقط" in out
+    line = [l for l in out.splitlines() if "HISTORICAL_AI_ROUTING_MODE" in l][0]
+    assert "INJECTED" not in line and "X" * 81 not in line
