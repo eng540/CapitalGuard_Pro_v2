@@ -64,7 +64,7 @@ def execute(session: Session, expected_total: int, *, stamp: Optional[str] = Non
     total = sum(before.values())
     if total != int(expected_total):
         raise PurgeAborted(f"COUNT_CHANGED: dry run {expected_total}, now {total}")
-    stamp = stamp or datetime.now(timezone.utc).strftime("%Y%m%d")
+    stamp = stamp or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     backups = {}
     for t in TARGET_TABLES:
         name = f"bk_{stamp}_{t}"[:63]

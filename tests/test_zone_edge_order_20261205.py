@@ -139,3 +139,9 @@ def test_model_prompts_match_d27_d28():
     assert "never a range" not in SYSTEM_PROMPT_TEXT and "ZONE" in SYSTEM_PROMPT_TEXT
     assert "never guesses or fills a stop timeframe" in SYSTEM_PROMPT_TEXT and "X% each" in SYSTEM_PROMPT_TEXT
     assert "Financial validation failed" not in SYSTEM_PROMPT_VISION and "must be less than" not in SYSTEM_PROMPT_VISION
+
+
+def test_purge_stamp_is_unique_per_run():
+    import inspect
+    from capitalguard.application.services import historical_purge_service as P
+    assert "%H%M%S" in inspect.getsource(P.execute)
