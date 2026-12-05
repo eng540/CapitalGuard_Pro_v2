@@ -14,6 +14,7 @@ from capitalguard.infrastructure.db.models import (
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
 
+from .historical_ai_routing_record import has_usable_read
 from .historical_parser_service import HistoricalParserService
 from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
 from .parsing_service import ParsingService
@@ -161,13 +162,66 @@ class HistoricalEvidenceIngestionService:
             policy_version=policy_version,
         )
 
+    def ingest_reviewed_receipt(
+        self,
+        session: Session,
+        *,
+        batch,
+        receipt,
+        reviewer_user_id: int,
+    ):
+        """Ingest ONE owner-approved STAGED receipt into evidence (the T1 step, shared by the batch loop and the
+        deferred auto-ingest T4). Caller guarantees the receipt carries a usable read (has_usable_read)."""
+        try:
+            evidence = self.signal_service.ingest_evidence(
+                session,
+                source_kind=batch.source_kind,
+                batch_id=batch.id,
+                channel_catalog_id=batch.channel_catalog_id,
+                telegram_channel_id=receipt.source_chat_id,
+                telegram_message_id=receipt.source_message_id,
+                message_revision=receipt.source_message_revision or 0,
+                message_timestamp=receipt.source_message_timestamp,
+                raw_text=receipt.raw_text,
+                source_uri=(receipt.metadata_json or {}).get("source_uri")
+                or (
+                    f"telegram://{receipt.source_chat_id}/{receipt.source_message_id}"
+                    if receipt.source_chat_id is not None and receipt.source_message_id is not None
+                    else f"manual://batch/{batch.id}/receipt/{receipt.id}"
+                ),
+                ownership_proof_type="OWNER_REVIEW",
+                ownership_proof_ref=f"batch:{batch.id}:reviewer:{reviewer_user_id}",
+                metadata={
+                    "receipt_id": receipt.id,
+                    "source_edit_date": receipt.source_edit_date.isoformat() if receipt.source_edit_date else None,
+                    "source_reply_to_message_id": receipt.source_reply_to_message_id,
+                    "owner_reviewed_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+        except HistoricalSignalValidationError as exc:
+            raise HistoricalEvidenceIngestionError(str(exc)) from exc
+        receipt.evidence_id = evidence.id
+        linked_revisions = session.execute(
+            select(HistoricalMessageRevision).where(HistoricalMessageRevision.receipt_id == receipt.id)
+        ).scalars().all()
+        for revision in linked_revisions:
+            revision.evidence_id = evidence.id
+        receipt.validation_status = "INGESTED"
+        receipt.metadata_json = {
+            **(receipt.metadata_json or {}),
+            "evidence_id": evidence.id,
+            "ingested_by_user_id": reviewer_user_id,
+        }
+        self._ensure_replayable_signal(session, receipt=receipt)
+        return evidence
+
     def ingest_reviewed_batch(
         self,
         session: Session,
         *,
         batch_id: int,
         reviewer_user_id: int,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, int]:
         batch = session.get(HistoricalImportBatch, batch_id)
         if batch is None:
             raise HistoricalEvidenceIngestionError("Historical batch does not exist")
@@ -175,7 +229,7 @@ class HistoricalEvidenceIngestionService:
         if batch.status == "EVIDENCE_INGESTED":
             created = self.ensure_replayable_signals(session, batch_id=batch_id)
             existing_receipts = session.execute(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.batch_id == batch_id)).scalars().all()
-            return created, sum(1 for receipt in existing_receipts if receipt.validation_status == "INGESTED")
+            return created, sum(1 for receipt in existing_receipts if receipt.validation_status == "INGESTED"), 0
         if batch.status != "VALIDATED" or owner_review.get("approved") is not True:
             raise HistoricalEvidenceIngestionError("Batch requires approved owner review before evidence ingestion")
         if not reviewer_user_id:
@@ -187,6 +241,7 @@ class HistoricalEvidenceIngestionService:
         ).scalars().all()
         ingested = 0
         skipped = 0
+        deferred = 0
         for receipt in receipts:
             if receipt.validation_status != "STAGED":
                 skipped += 1
@@ -194,57 +249,28 @@ class HistoricalEvidenceIngestionService:
             if receipt.source_message_timestamp is None:
                 skipped += 1
                 continue
-            try:
-                evidence = self.signal_service.ingest_evidence(
-                    session,
-                    source_kind=batch.source_kind,
-                    batch_id=batch.id,
-                    channel_catalog_id=batch.channel_catalog_id,
-                    telegram_channel_id=receipt.source_chat_id,
-                    telegram_message_id=receipt.source_message_id,
-                    message_revision=receipt.source_message_revision or 0,
-                    message_timestamp=receipt.source_message_timestamp,
-                    raw_text=receipt.raw_text,
-                    source_uri=(receipt.metadata_json or {}).get("source_uri")
-                    or (
-                        f"telegram://{receipt.source_chat_id}/{receipt.source_message_id}"
-                        if receipt.source_chat_id is not None and receipt.source_message_id is not None
-                        else f"manual://batch/{batch.id}/receipt/{receipt.id}"
-                    ),
-                    ownership_proof_type="OWNER_REVIEW",
-                    ownership_proof_ref=f"batch:{batch.id}:reviewer:{reviewer_user_id}",
-                    metadata={
-                        "receipt_id": receipt.id,
-                        "source_edit_date": receipt.source_edit_date.isoformat() if receipt.source_edit_date else None,
-                        "source_reply_to_message_id": receipt.source_reply_to_message_id,
-                        "owner_reviewed_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
-            except HistoricalSignalValidationError as exc:
-                raise HistoricalEvidenceIngestionError(str(exc)) from exc
-            receipt.evidence_id = evidence.id
-            linked_revisions = session.execute(
-                select(HistoricalMessageRevision).where(HistoricalMessageRevision.receipt_id == receipt.id)
-            ).scalars().all()
-            for revision in linked_revisions:
-                revision.evidence_id = evidence.id
-            receipt.validation_status = "INGESTED"
-            receipt.metadata_json = {
-                **(receipt.metadata_json or {}),
-                "evidence_id": evidence.id,
-                "ingested_by_user_id": reviewer_user_id,
-            }
-            self._ensure_replayable_signal(session, receipt=receipt)
+            if not has_usable_read(receipt.metadata_json, receipt.raw_text):
+                # T2: an approved receipt without a usable AI read is never ingested; it moves to an explicit
+                # deferred state and the receipt-retry sweeper owns its re-read (no silent state, no loss).
+                receipt.metadata_json = {
+                    **(receipt.metadata_json or {}),
+                    "ai_deferred": {"at": datetime.now(timezone.utc).isoformat(), "content_hash": receipt.content_hash},
+                }
+                receipt.validation_status = "AWAITING_AI_READ"
+                deferred += 1
+                continue
+            self.ingest_reviewed_receipt(session, batch=batch, receipt=receipt, reviewer_user_id=reviewer_user_id)
             ingested += 1
         batch.metadata_json = {
             **(batch.metadata_json or {}),
             "evidence_ingestion": {
                 "ingested": ingested,
                 "skipped": skipped,
+                "deferred": deferred,
                 "ingested_by_user_id": reviewer_user_id,
                 "ingested_at": datetime.now(timezone.utc).isoformat(),
             },
         }
         batch.status = "EVIDENCE_INGESTED"
         session.flush()
-        return ingested, skipped
+        return ingested, skipped, deferred

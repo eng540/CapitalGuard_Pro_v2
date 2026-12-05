@@ -233,12 +233,12 @@ class WebCommandService:
         existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
         if existing is not None:
             return existing
-        ingested, skipped = HistoricalEvidenceIngestionService().ingest_reviewed_batch(
+        ingested, skipped, deferred = HistoricalEvidenceIngestionService().ingest_reviewed_batch(
             session,
             batch_id=batch_id,
             reviewer_user_id=owner.id,
         )
-        response = {"ok": True, "batch_id": batch_id, "ingested": ingested, "skipped": skipped, "replayed": False}
+        response = {"ok": True, "batch_id": batch_id, "ingested": ingested, "skipped": skipped, "deferred": deferred, "replayed": False}
         self._record(session, idempotency_key=idempotency_key, command_type=self.INGEST, actor_user_id=owner.id, target_type="HISTORICAL_IMPORT_BATCH", target_id=batch_id, request_hash=request_hash, response=response)
         return response
 

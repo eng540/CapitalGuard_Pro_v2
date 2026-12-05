@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from capitalguard.infrastructure.db.models import HistoricalImportBatch
+from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch
 
 
 class HistoricalOwnerReviewError(ValueError):
@@ -39,6 +40,16 @@ class HistoricalOwnerReviewService:
             "note": note,
             "reviewed_at": datetime.now(timezone.utc).isoformat(),
         }
+        if approved:
+            # Coverage snapshot for the deferred-read gate (T4): which receipts this approval explicitly covers and
+            # the batch manifest at approval time, so a late auto-ingest can verify both from stored data.
+            metadata["owner_review"]["receipt_ids"] = [rid for (rid,) in session.execute(
+                select(HistoricalForwardReceipt.id).where(
+                    HistoricalForwardReceipt.batch_id == batch_id,
+                    HistoricalForwardReceipt.validation_status == "STAGED",
+                )
+            ).all()]
+            metadata["owner_review"]["manifest_hash"] = batch.manifest_hash
         batch.metadata_json = metadata
         batch.status = "VALIDATED" if approved else "REJECTED"
         session.flush()

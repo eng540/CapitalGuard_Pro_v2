@@ -7,6 +7,7 @@ from capitalguard.application.services.historical_evidence_ingestion_service imp
     HistoricalEvidenceIngestionError,
     HistoricalEvidenceIngestionService,
 )
+from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
 from capitalguard.application.services.historical_signal_service import HistoricalSignalService
 from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalSignal
 
@@ -33,7 +34,8 @@ def make_reviewed_batch(db_session):
         raw_text="#BTCUSDT LONG Entry 69000 Stop 68000 TP1 70000",
         content_hash="a" * 64,
         validation_status="STAGED",
-        metadata_json={},
+        metadata_json={"ai_routing": {"outcome": "AI_PARSED", "failure_class": None,
+                                      "raw_text_sha256": raw_text_sha256("#BTCUSDT LONG Entry 69000 Stop 68000 TP1 70000")}},
     )
     db_session.add(receipt)
     db_session.flush()
@@ -57,12 +59,12 @@ def test_ingestion_requires_owner_approval(db_session):
 def test_reviewed_receipts_become_evidence_and_require_g5_materialization(db_session):
     batch, receipt = make_reviewed_batch(db_session)
     service = HistoricalEvidenceIngestionService()
-    ingested, skipped = service.ingest_reviewed_batch(
+    ingested, skipped, deferred = service.ingest_reviewed_batch(
         db_session,
         batch_id=batch.id,
         reviewer_user_id=99,
     )
-    assert (ingested, skipped) == (1, 0)
+    assert (ingested, skipped, deferred) == (1, 0, 0)
     assert receipt.validation_status == "INGESTED"
     assert receipt.evidence_id is not None
     evidence_id = receipt.evidence_id
@@ -70,11 +72,11 @@ def test_reviewed_receipts_become_evidence_and_require_g5_materialization(db_ses
     assert receipt.metadata_json["legacy_direct_signal_creation"] == "BLOCKED"
     assert db_session.execute(select(HistoricalSignal).where(HistoricalSignal.evidence_id == evidence_id)).scalars().all() == []
 
-    ingested_again, skipped_again = service.ingest_reviewed_batch(
+    ingested_again, skipped_again, deferred_again = service.ingest_reviewed_batch(
         db_session,
         batch_id=batch.id,
         reviewer_user_id=99,
     )
-    assert (ingested_again, skipped_again) == (0, 1)
+    assert (ingested_again, skipped_again, deferred_again) == (0, 1, 0)
     assert receipt.evidence_id == evidence_id
     assert db_session.execute(select(HistoricalSignal).where(HistoricalSignal.evidence_id == evidence_id)).scalars().all() == []

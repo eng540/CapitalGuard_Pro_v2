@@ -26,6 +26,16 @@ MIN_AGE_SECONDS = 120
 MAX_AGE_SECONDS = 86400
 PER_SWEEP = 2
 PAUSE_AFTER_FAILURE_SECONDS = 300
+# Deferred-read caps (oversight 2026-12-05): a provider outage (429 and similar) must not exhaust a deferred batch
+# at content-failure speed. Provider failures retry up to 72h with growing spacing; content failures (empty or
+# malformed answers) exhaust after 2 tries. Values are reported by /ops_counters.
+AWAITING_PROVIDER_MAX_AGE_SECONDS = 259200  # 72h
+AWAITING_STEADY_SPACING_SECONDS = 14400     # 4h once the initial delays are used up
+AWAITING_CONTENT_MAX_ATTEMPTS = 2
+AWAITING_MAX_ATTEMPTS = 30                  # hard stop, far beyond the 72h spacing schedule
+AWAITING_AI_READ = "AWAITING_AI_READ"
+AI_READ_EXHAUSTED = "AI_READ_EXHAUSTED"
+REVIEW_REQUIRED = "REVIEW_REQUIRED"
 _PAUSE = {"until": 0.0}
 TEXT_PROVIDER_CLASSES = frozenset({"AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED", "AI_PROVIDER_UNAVAILABLE", "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED"})
 # The TEXT marker (kind=TEXT) deliberately borrows these two provider codes: same meaning, one retry path.
@@ -61,6 +71,31 @@ def failure_kind(meta) -> str | None:
 
 
 NO_RECORD_MIN_AGE_SECONDS = 900
+
+
+def is_due_awaiting(meta, created_at, now=None) -> bool:
+    """Due rule for a deferred (AWAITING_AI_READ) receipt: provider failures retry up to 72h with growing spacing;
+    content failures stop at AWAITING_CONTENT_MAX_ATTEMPTS (the exhaust pass moves them to AI_READ_EXHAUSTED)."""
+    from capitalguard.application.services.historical_ai_routing_record import CONTENT_FAILURE_CLASSES
+
+    now = now or datetime.now(timezone.utc)
+    if created_at is None:
+        return False
+    state = (meta or {}).get("ai_retry") or {}
+    n = int(state.get("n") or 0)
+    if n >= AWAITING_MAX_ATTEMPTS:
+        return False
+    if state.get("last_class") in CONTENT_FAILURE_CLASSES and n >= AWAITING_CONTENT_MAX_ATTEMPTS:
+        return False
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    age = (now - created_at).total_seconds()
+    if age < MIN_AGE_SECONDS or age > AWAITING_PROVIDER_MAX_AGE_SECONDS:
+        return False
+    last = state.get("last_at")
+    since = (now - datetime.fromisoformat(last)).total_seconds() if last else age
+    schedule = DELAYS_SECONDS[n] if n < len(DELAYS_SECONDS) else AWAITING_STEADY_SPACING_SECONDS
+    return since >= schedule
 
 
 def is_due(meta, created_at, now=None) -> bool:
@@ -132,24 +167,47 @@ def _abandon_old() -> int:
 
 
 def _claim(receipt_id: int):
-    """Lock the receipt, re-check it is still due, count the try, commit. Returns a plain dict or None."""
+    """Lock the receipt, re-check it is still due, count the try, commit. Returns a plain dict or None.
+    Single writer: the status guard inside the same transaction is what keeps two workers from one receipt."""
     from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
 
     with session_scope() as s:
         r = s.execute(select(R).where(R.id == receipt_id).with_for_update(skip_locked=True)).scalar_one_or_none()
-        if r is None or r.validation_status != "STAGED" or r.evidence_id is not None:
+        if r is None or r.validation_status not in ("STAGED", AWAITING_AI_READ) or r.evidence_id is not None:
             return None
         meta = dict(r.metadata_json or {})
-        if not is_due(meta, r.created_at):
+        due = is_due_awaiting(meta, r.created_at) if r.validation_status == AWAITING_AI_READ else is_due(meta, r.created_at)
+        if not due:
             return None
-        n = int((meta.get("ai_retry") or {}).get("n") or 0) + 1
-        meta["ai_retry"] = {"n": n, "last_at": datetime.now(timezone.utc).isoformat()}
+        state = dict(meta.get("ai_retry") or {})
+        n = int(state.get("n") or 0) + 1
+        state["n"] = n
+        state["last_at"] = datetime.now(timezone.utc).isoformat()
+        meta["ai_retry"] = state
         r.metadata_json = meta
         return {
             "id": r.id, "n": n, "kind": failure_kind(meta), "raw_text": r.raw_text, "user_id": r.forwarding_user_id,
-            "chat_id": r.receiver_chat_id, "message_id": r.receiver_message_id,
+            "chat_id": r.receiver_chat_id, "message_id": r.receiver_message_id, "vstatus": r.validation_status,
             "file_id": ((meta.get("media") or {}).get("file_id")),
         }
+
+
+def _mark_last_class(receipt_id: int, failure_class) -> None:
+    """Record the class of the just-failed deferred try (drives the provider-vs-content caps). Never raises."""
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
+
+    try:
+        with session_scope() as s:
+            r = s.get(R, receipt_id)
+            if r is None:
+                return
+            meta = dict(r.metadata_json or {})
+            state = dict(meta.get("ai_retry") or {})
+            state["last_class"] = str(failure_class)[:64] if failure_class else None
+            meta["ai_retry"] = state
+            r.metadata_json = meta
+    except Exception as exc:
+        log.warning("Receipt AI retry class mark failed: error_type=%s", type(exc).__name__)
 
 
 def _values_line(meta) -> str:
@@ -190,7 +248,7 @@ def _finish_text(job, record) -> bool:
     with session_scope() as s:
         r = s.execute(select(R).where(R.id == job["id"]).with_for_update()).scalar_one_or_none()
         # The condition is checked inside the write: a receipt the user decided on or that left STAGED is never replaced.
-        if r is None or r.validation_status != "STAGED" or r.evidence_id is not None or failure_kind(dict(r.metadata_json or {})) != "TEXT":
+        if r is None or r.validation_status not in ("STAGED", AWAITING_AI_READ) or r.evidence_id is not None or failure_kind(dict(r.metadata_json or {})) != "TEXT":
             return False
         meta = dict(r.metadata_json or {})
         meta["ai_routing"] = record
@@ -199,11 +257,85 @@ def _finish_text(job, record) -> bool:
     return True
 
 
+def _settle_awaiting(receipt_id: int) -> str:
+    """T4/T5: after a deferred read landed, auto-ingest ONLY under the recorded approval coverage, an unchanged
+    batch manifest and a usable read for the same text. Anything else — including old receipts whose approval
+    carries no coverage snapshot — goes to the explicit REVIEW_REQUIRED state, never auto-ingested."""
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R, HistoricalImportBatch
+    from capitalguard.application.services.historical_ai_routing_record import has_usable_read
+
+    with session_scope() as s:
+        r = s.execute(select(R).where(R.id == receipt_id).with_for_update()).scalar_one_or_none()
+        if r is None or r.validation_status != AWAITING_AI_READ:
+            return "SKIPPED"
+        batch = s.get(HistoricalImportBatch, r.batch_id) if r.batch_id else None
+        review = ((batch.metadata_json or {}).get("owner_review") or {}) if batch else {}
+        reasons = []
+        if batch is None or batch.status not in ("VALIDATED", "EVIDENCE_INGESTED"):
+            reasons.append("BATCH_STATE")
+        if review.get("approved") is not True:
+            reasons.append("NOT_APPROVED")
+        ids = review.get("receipt_ids")
+        if not isinstance(ids, list) or r.id not in ids:
+            reasons.append("RECEIPT_NOT_COVERED")
+        manifest_at_approval = review.get("manifest_hash")
+        if not manifest_at_approval or batch is None or manifest_at_approval != batch.manifest_hash:
+            reasons.append("BATCH_CHANGED")
+        if not has_usable_read(r.metadata_json, r.raw_text):
+            reasons.append("NO_USABLE_READ")
+        if reasons:
+            meta = dict(r.metadata_json or {})
+            meta["ai_deferred_review"] = {"reasons": reasons, "at": datetime.now(timezone.utc).isoformat()}
+            r.metadata_json = meta
+            r.validation_status = REVIEW_REQUIRED
+            return "REVIEW_REQUIRED"
+        from capitalguard.application.services.historical_evidence_ingestion_service import HistoricalEvidenceIngestionService
+
+        HistoricalEvidenceIngestionService().ingest_reviewed_receipt(
+            s, batch=batch, receipt=r, reviewer_user_id=int(review.get("reviewer_user_id") or 0))
+        meta = dict(r.metadata_json or {})
+        meta["auto_ingested_after_defer"] = True
+        r.metadata_json = meta
+        return "INGESTED"
+
+
+def _exhaust_awaiting(now=None) -> tuple:
+    """T6: deferred receipts past their cap move to the explicit AI_READ_EXHAUSTED state (never deleted, counted).
+    Returns (ids newly exhausted, whether any receipt was already in that state)."""
+    from capitalguard.application.services.historical_ai_routing_record import CONTENT_FAILURE_CLASSES
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
+
+    now = now or datetime.now(timezone.utc)
+    done = []
+    with session_scope() as s:
+        already = s.execute(select(R.id).where(R.validation_status == AI_READ_EXHAUSTED).limit(1)).first() is not None
+        rows = s.execute(
+            select(R).where(R.validation_status == AWAITING_AI_READ).with_for_update(skip_locked=True).limit(100)
+        ).scalars().all()
+        for r in rows:
+            meta = dict(r.metadata_json or {})
+            state = meta.get("ai_retry") or {}
+            n = int(state.get("n") or 0)
+            created = r.created_at
+            if created is not None and created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            age = (now - created).total_seconds() if created else 0
+            content_capped = state.get("last_class") in CONTENT_FAILURE_CLASSES and n >= AWAITING_CONTENT_MAX_ATTEMPTS
+            if age <= AWAITING_PROVIDER_MAX_AGE_SECONDS and n < AWAITING_MAX_ATTEMPTS and not content_capped:
+                continue
+            meta["ai_read_exhausted"] = {"at": now.isoformat(), "attempts": n, "last_class": state.get("last_class")}
+            r.metadata_json = meta
+            r.validation_status = AI_READ_EXHAUSTED
+            done.append(r.id)
+    return done, already
+
+
 async def attempt(receipt_id: int, bot) -> str:
     """One claimed retry. Returns a short status word for logs and tests. Never raises."""
     import asyncio
 
     job = None
+    record = None
     try:
         job = await asyncio.to_thread(_claim, receipt_id)
         if job is None:
@@ -248,6 +380,9 @@ async def attempt(receipt_id: int, bot) -> str:
                 record = await run_shadow(local, job["raw_text"], make_http_ai_call(ai_url, job["user_id"], ai_only=True))
                 landed = await asyncio.to_thread(_finish_text, job, record)
         if landed:
+            if job.get("vstatus") == AWAITING_AI_READ:
+                # T4/T5: no user message; the settlement is visible in /ops_counters and the batch view.
+                return await asyncio.to_thread(_settle_awaiting, job["id"])
             from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
 
             def _meta():
@@ -261,6 +396,9 @@ async def attempt(receipt_id: int, bot) -> str:
                 text = FOLLOWUP_OK_AR.format(values=_values_line(meta)) if trusted else FOLLOWUP_REVIEW_AR
                 await bot.send_message(chat_id=job["chat_id"], text=text, reply_to_message_id=job["message_id"], allow_sending_without_reply=True)
             return "LANDED" if trusted else "LANDED_REVIEW"
+        if job.get("vstatus") == AWAITING_AI_READ:
+            await asyncio.to_thread(_mark_last_class, job["id"], (record.get("failure_class") if isinstance(record, dict) else None))
+            return "RETRY_LATER"  # the exhaust pass owns the AI_READ_EXHAUSTED transition
         if terminal or job["n"] >= len(DELAYS_SECONDS):
             if await asyncio.to_thread(_mark_notified, job["id"], "FAIL"):
                 await bot.send_message(chat_id=job["chat_id"], text=FOLLOWUP_FAIL_AR, reply_to_message_id=job["message_id"], allow_sending_without_reply=True)
@@ -285,18 +423,26 @@ def _candidate_ids() -> list:
     now = datetime.now(timezone.utc)
     with session_scope() as s:
         rows = s.execute(
-            select(R.id, R.metadata_json, R.created_at, R.raw_text).where(
-                R.validation_status == "STAGED", R.evidence_id.is_(None),
-                R.created_at < now - timedelta(seconds=MIN_AGE_SECONDS), R.created_at > now - timedelta(seconds=MAX_AGE_SECONDS),
+            select(R.id, R.metadata_json, R.created_at, R.raw_text, R.validation_status).where(
+                R.validation_status.in_(("STAGED", AWAITING_AI_READ)), R.evidence_id.is_(None),
+                R.created_at < now - timedelta(seconds=MIN_AGE_SECONDS), R.created_at > now - timedelta(seconds=AWAITING_PROVIDER_MAX_AGE_SECONDS),
             ).order_by(R.id).limit(200)
         ).all()
-    def eligible(i, meta, created, raw_text):
-        if not isinstance(meta, dict) or meta.get("intake_mode") != "DIRECT_AUTO":
+    def eligible(i, meta, created, raw_text, vstatus):
+        if not isinstance(meta, dict):
             return False
-        if "ai_routing" not in meta and "ai_read_failure" not in meta and not (raw_text or "").strip():
-            return False  # a no-record media-only receipt has nothing for the text re-read
-        return is_due(meta, created, now)
-    return [i for i, meta, created, raw_text in rows if eligible(i, meta, created, raw_text)]
+        if vstatus == "STAGED":
+            # The DIRECT_AUTO path is unchanged (T8).
+            if meta.get("intake_mode") != "DIRECT_AUTO":
+                return False
+            if "ai_routing" not in meta and "ai_read_failure" not in meta and not (raw_text or "").strip():
+                return False  # a no-record media-only receipt has nothing for the text re-read
+            return is_due(meta, created, now)
+        # AWAITING_AI_READ: any intake mode; a media-only receipt has nothing for the text re-read
+        if not (raw_text or "").strip():
+            return False
+        return is_due_awaiting(meta, created, now)
+    return [i for i, meta, created, raw_text, vstatus in rows if eligible(i, meta, created, raw_text, vstatus)]
 
 
 async def sweep_callback(context) -> None:
@@ -306,6 +452,13 @@ async def sweep_callback(context) -> None:
         return
     try:
         await asyncio.to_thread(_abandon_old)
+        exhausted, already = await asyncio.to_thread(_exhaust_awaiting)
+        if exhausted and not already:
+            # One honest note on first appearance: the count of ids only, never content.
+            from capitalguard.config import settings as _settings
+            admin_id = getattr(_settings, "TELEGRAM_ADMIN_CHAT_ID", None)
+            if admin_id:
+                await context.bot.send_message(chat_id=int(admin_id), text=f"⚠️ {len(exhausted)} إيصالًا مؤجلًا استنفد محاولات القراءة (AI_READ_EXHAUSTED).")
         if _paused():
             return
         ids = await asyncio.to_thread(_candidate_ids)
