@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 _REC_SCALARS = ("mode", "outcome", "failure_class", "assumptions", "unresolved_reasons", "conflicts", "unread_numbers")
+
+
+def _env_flag(name: str) -> str:
+    v = (os.getenv(name) or "").strip().replace("\n", " ").replace("\r", " ")[:80]
+    return v or "(غير مضبوط)"
 
 
 def _short(v: Any, n: int = 700) -> str:
@@ -101,11 +107,10 @@ def ops_counters(session) -> str:
         .scalar()
     )
     closed = session.query(func.count(UserTrade.id)).filter(UserTrade.status == UserTradeStatusEnum.CLOSED).scalar()
-    import os
     modes = (
-        "الأوضاع (عملية البوت، قيمتان غير سرّيتين فقط): "
-        f"HISTORICAL_AI_ROUTING_MODE={(os.getenv('HISTORICAL_AI_ROUTING_MODE') or '').strip() or '(غير مضبوط)'}"
-        f" ، SINGLE_TRUTH_READER_ENABLED={(os.getenv('SINGLE_TRUTH_READER_ENABLED') or '').strip() or '(غير مضبوط)'}"
+        "الأوضاع (قيمة عملية البوت فقط، ليست دليلًا على ai-service؛ قيمتان غير سرّيتين): "
+        f"HISTORICAL_AI_ROUTING_MODE={_env_flag('HISTORICAL_AI_ROUTING_MODE')}"
+        f" ، SINGLE_TRUTH_READER_ENABLED={_env_flag('SINGLE_TRUTH_READER_ENABLED')}"
     )
     return "\n".join(
         [modes, "ai_retry_jobs: " + " | ".join(_by_status(AiRetryJob, AiRetryJob.updated_at)),
