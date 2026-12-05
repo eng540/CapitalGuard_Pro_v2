@@ -172,6 +172,7 @@ _GAP_CHECKS = (
     ("8b", "LEVERAGE_DROPPED", "رافعة بلا دليل في النص"),
     ("10", "DUPLICATE_ENTRY", "دخولان بالسعر نفسه"),
     ("11", "PCT_NOT_IN_EVIDENCE", "نسبة غير مرصودة في النص (حد أدنى)"),
+    ("11z", "PCT_UNSET", "نسبة صفر بديلة (الحصص لم تُحدد أصلًا؛ معلوماتي ويُحسب منفصلًا)"),
     ("12a", "PCT_SUM", "نسب لا تجمع 100"),
     ("12b", "PARTIAL_TARGET_PCTS", "نسب لبعض الأهداف فقط"),
     ("12c", "PCT_UNSPECIFIED_WITH_NUMBERS", "نسب غير محددة (صفر) وأرقام حصص قرب الأهداف"),
@@ -260,20 +261,27 @@ def _receipt_flags(raw_text, md, *, _dec, re, ste, RECORD_KEY, NON_SIGNAL, EXTRA
             _near_value(tokens, d, tp) for tp in t_prices)
 
     ft = [tg for tg in (final.get("targets") or []) if isinstance(tg, dict)]
+    pct_unset = False
     for idx, tf in enumerate(fields.get("targets") or []):
         cp = (tf or {}).get("close_percent") or {}
         if cp.get("value") in (None, "") or cp.get("status") == EXTRACTED:
             continue
+        pct = _dec(cp.get("value"))
+        if pct is not None and pct == 0:
+            # Placeholder zero: the shares were never set, so there is nothing to look for in the text. Informational
+            # class counted apart (11z); check 11 stays for a genuinely unstated stored pct only.
+            pct_unset = True
+            continue
         # A stored pct the contract could not link is accepted only when the text carries the same number bare, next
         # to its own target price, and it collides with no other stored level; anything else stays an alarm.
-        pct = _dec(cp.get("value"))
         tp = _dec(((tf or {}).get("price") or {}).get("value"))
         if tp is None and idx < len(ft):
             tp = _dec(ft[idx].get("price"))
         if pct is not None and tp is not None and pct not in prices and _near_value(tokens, pct, tp):
             continue
         out.add("11")
-        break
+    if pct_unset:
+        out.add("11z")
     tvals = [tg.get("close_percent") for tg in (final.get("targets") or []) if isinstance(tg, dict)]
     pcts = [p for p in (_dec(v) for v in tvals) if p is not None]
     if tvals:
