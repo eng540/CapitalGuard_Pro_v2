@@ -22,7 +22,7 @@ from capitalguard.application.services.historical_single_truth import single_tru
 from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
 from capitalguard.application.services import market_entry as market_entry_mod
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
-from capitalguard.application.services.historical_ai_shadow import STORE_RETRY_DELAYS, MISSING, live_hit_provider_limit, run_shadow, shadow_enabled, store_record, ai_first_live, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
+from capitalguard.application.services.historical_ai_shadow import store_record, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
@@ -66,7 +66,6 @@ BATCH_KEY = "historical_forward_batch_id"
 AUTO_BATCH_KEY = "frictionless_auto_batch_id"
 AUTO_JOB_PREFIX = "frictionless-historical"
 AUTO_DEBOUNCE_SECONDS = 3
-SHADOW_WAIT_SECONDS = 45
 FINALIZE_TIMEOUT_SECONDS = 150
 PROVIDER_FAILURE_CLASSES = frozenset({"AiProviderError", "AI_DEADLINE", "BAD_REPLY", "AI_PROVIDER_RATE_LIMITED", "AI_PROVIDER_UNAVAILABLE", "AI_AI_UNREACHABLE", "AI_LLM_UNEXPECTED"})
 AI_UNAVAILABLE_REASON_AR = "خدمة قراءة الصور/النصوص بالذكاء الاصطناعي كانت غير متاحة وقت المعالجة، لذلك لم تُقرأ القيم. الرسالة محفوظة؛ أعد إرسالها لاحقًا."
@@ -192,15 +191,7 @@ async def _materialize_historical_content(db_session, db_user, receipt: Historic
         return None
 
 
-_SHADOW_TASKS: set = set()
-
-
-def _shadow_store_once(receipt_id, record):
-    with session_scope() as session:
-        return store_record(session, receipt_id, record, HistoricalForwardReceipt)
-
-
-def _rematerialize_after_shadow(receipt_id):
+def _rematerialize_after_read(receipt_id):
     """The SHADOW record arrives after staging, when the draft projection was already built from the rules reading.
     Rebuild the projection once, for a still-staged receipt with no evidence, so a verified reading is seen by the gate.
     Same strict conditions as the adapter (an unqualified record changes nothing). Never raises."""
@@ -223,30 +214,6 @@ def _rematerialize_after_shadow(receipt_id):
     except Exception as exc:
         log.warning("Historical shadow rematerialize failed: error_type=%s", type(exc).__name__)
         return "ERROR"
-
-
-async def _shadow_ai_routing(receipt_id, raw_text, local, ai_url, user_id):
-    """SHADOW only: compute the AI-first reading and store it under metadata_json["ai_routing"]. Own session, never
-    raises, never touches staging, routing or the reply."""
-    try:
-        record = await run_shadow(local, raw_text, make_http_ai_call(ai_url, user_id, ai_only=True))
-        if record is None:
-            return
-        # The handler's transaction may not have committed the receipt yet: retry only while it is not visible.
-        # Only MISSING retries; WRITTEN, EXISTS and ERROR stop. DB work runs off the event loop.
-        for delay in (0.0,) + tuple(STORE_RETRY_DELAYS):
-            if delay:
-                await asyncio.sleep(delay)
-            result = await asyncio.to_thread(_shadow_store_once, receipt_id, record)
-            if result != MISSING:
-                if result == WRITTEN:
-                    log.info("Historical shadow rematerialize: %s", await asyncio.to_thread(_rematerialize_after_shadow, receipt_id))
-                return
-        log.warning("Historical AI shadow abandoned: error_type=ReceiptNotVisible")
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        log.warning("Historical AI shadow task failed: error_type=%s", type(exc).__name__)
 
 
 def _receipt_entry_note(session, receipt_id):
@@ -297,25 +264,6 @@ def _receipt_needs_review(session, receipt_id) -> bool:
         return isinstance(rec, dict) and rec.get("mode") in ("AI_FIRST", _ST_MODE) and rec.get("needs_review") is True
     except Exception:
         return False
-
-
-def _spawn_shadow(receipt, raw_text, local, ai_url, user_id, live_decision=None):
-    try:
-        if not (shadow_enabled() and ai_url and raw_text and local is not None and getattr(receipt, "id", None)):
-            return
-        # The live call just hit a provider limit or failure: do not add load right behind it.
-        if live_hit_provider_limit(live_decision):
-            # Marker only (a class, never provider text): without it this receipt has no record and no retry job.
-            _m = dict(receipt.metadata_json or {})
-            if "ai_routing" not in _m and "ai_read_failure" not in _m:
-                _m["ai_read_failure"] = {"class": "provider_unavailable", "kind": "TEXT"}
-                receipt.metadata_json = _m
-            return
-        task = asyncio.get_running_loop().create_task(_shadow_ai_routing(receipt.id, raw_text, local, ai_url, user_id))
-        _SHADOW_TASKS.add(task)
-        task.add_done_callback(_SHADOW_TASKS.discard)
-    except Exception as exc:
-        log.warning("Historical AI shadow spawn failed: error_type=%s", type(exc).__name__)
 
 
 def _auto_slots(context) -> dict:
@@ -449,11 +397,6 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     chat_id = data.get("chat_id")
     if not batch_id or not chat_id:
         return
-    pending = [t for t in list(_SHADOW_TASKS) if not t.done()]
-    if pending:
-        # SHADOW: the stored AI reading and its rebuild must land before the gate decides (bounded wait).
-        await asyncio.wait(pending, timeout=SHADOW_WAIT_SECONDS)
-
     _cancel = threading.Event()
     _slot = _auto_slots(context).setdefault(batch_id, {})
     _slot["started"] = True  # a forward arriving from now on opens its own batch and its own reply target
@@ -1149,7 +1092,6 @@ async def direct_historical_forward_handler(
     details = _origin_details(message)
     forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
     decision = None
-    local = None
     ai_url = None
     live_rec = None
     if single_truth_live() and ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
@@ -1411,9 +1353,6 @@ async def direct_historical_forward_handler(
             except Exception as exc:
                 log.warning("Early AI record rollback failed: error_type=%s", type(exc).__name__)
         raise
-    # SHADOW (default OFF): observation only; the decision above is the one that governs staging.
-    if not single_truth_live():
-        _spawn_shadow(receipt, forwarded_input.raw_text, local, ai_url, db_user.id, decision)
     if live_rec is not None:
         # Same transaction as staging. A missing or failed record is itself a review state (fail closed).
         stored = st_stored if st_stored is not None else (store_record(db_session, receipt.id, live_rec, HistoricalForwardReceipt) if getattr(receipt, "id", None) else None)

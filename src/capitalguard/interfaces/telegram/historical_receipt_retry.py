@@ -183,7 +183,7 @@ def reading_is_trustworthy(meta) -> bool:
 def _finish_text(job, record) -> bool:
     """Replace the failed record only when it was a provider failure; rebuild the projection. True = a reading landed."""
     from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
-    from capitalguard.interfaces.telegram.historical_forwarding_handler import _rematerialize_after_shadow
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _rematerialize_after_read
 
     if record is None or record.get("failure_class") in TEXT_PROVIDER_CLASSES:
         return False
@@ -195,7 +195,7 @@ def _finish_text(job, record) -> bool:
         meta = dict(r.metadata_json or {})
         meta["ai_routing"] = record
         r.metadata_json = meta
-    _rematerialize_after_shadow(job["id"])
+    _rematerialize_after_read(job["id"])
     return True
 
 

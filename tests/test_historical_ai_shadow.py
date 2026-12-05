@@ -36,13 +36,6 @@ class Seq:
         return item
 
 
-@pytest.mark.parametrize("value,expected", [(None, False), ("", False), ("OFF", False), ("off", False), ("shadow", False),
-                                            ("RESTRICTED", False), ("SHADOW", True), (" SHADOW ", True)])
-def test_mode_default_off_only_exact_shadow_activates(monkeypatch, value, expected):
-    monkeypatch.delenv(sh.MODE_ENV, raising=False)
-    if value is not None:
-        monkeypatch.setenv(sh.MODE_ENV, value)
-    assert sh.shadow_enabled() is expected
 
 
 def test_retry_recovers_from_provider_limit_then_returns_usable_reply():
@@ -136,41 +129,8 @@ def test_store_missing_receipt_returns_false_and_error_logs_type_only(caplog):
     assert "error_type=" in caplog.text
 
 
-def test_spawn_is_noop_when_off_or_unconfigured(monkeypatch):
-    called = []
-
-    async def fake(*a):
-        called.append(a)
-
-    monkeypatch.setattr(h, "_shadow_ai_routing", fake)
-    local = PARSER.parse(BARE)
-    rec = type("R", (), {"id": 5})()
-
-    async def go(env, url, text=BARE, loc=local, receipt=rec):
-        if env is None:
-            monkeypatch.delenv(sh.MODE_ENV, raising=False)
-        else:
-            monkeypatch.setenv(sh.MODE_ENV, env)
-        h._spawn_shadow(receipt, text, loc, url, 1)
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-
-    for args in [(None, "http://x"), ("OFF", "http://x"), ("SHADOW", None), ("SHADOW", "http://x", ""), ("SHADOW", "http://x", BARE, None),
-                 ("SHADOW", "http://x", BARE, local, type("R", (), {"id": None})())]:
-        asyncio.run(go(*args))
-    assert called == []
-    asyncio.run(go("SHADOW", "http://x"))
-    assert len(called) == 1 and called[0][0] == 5
 
 
-def test_shadow_task_swallows_any_failure(monkeypatch, caplog):
-    async def boom(*a, **k):
-        raise RuntimeError("PROVIDER-SECRET")
-
-    monkeypatch.setattr(h, "run_shadow", boom)
-    caplog.set_level(logging.WARNING)
-    asyncio.run(h._shadow_ai_routing(1, BARE, PARSER.parse(BARE), "http://x", 1))
-    assert "RuntimeError" in caplog.text and "PROVIDER-SECRET" not in caplog.text
 
 
 def test_handler_decision_path_is_ai_only_and_never_the_local_reader():
@@ -194,55 +154,18 @@ def _patch_store_env(monkeypatch, results, sleeps):
     async def fake_sleep(d):
         sleeps.append(d)
 
-    monkeypatch.setattr(h, "run_shadow", fast_run)
-    monkeypatch.setattr(h, "_shadow_store_once", fake_once)
+    monkeypatch.setattr(h, "run_shadow", fast_run, raising=False)
+    monkeypatch.setattr(h, "_shadow_store_once", fake_once, raising=False)
     monkeypatch.setattr(h.asyncio, "sleep", fake_sleep)
     return seen
 
 
-def test_store_retries_only_while_missing_then_stops_on_written(monkeypatch):
-    sleeps = []
-    seen = _patch_store_env(monkeypatch, iter([sh.MISSING, sh.MISSING, sh.WRITTEN]), sleeps)
-    asyncio.run(h._shadow_ai_routing(7, BARE, PARSER.parse(BARE), "http://x", 1))
-    assert seen == [7, 7, 7] and sleeps == list(sh.STORE_RETRY_DELAYS[:2])
 
 
-@pytest.mark.parametrize("stop", [sh.EXISTS, sh.ERROR, sh.WRITTEN])
-def test_store_does_not_retry_on_exists_error_or_written(monkeypatch, stop):
-    seen = _patch_store_env(monkeypatch, iter([stop, sh.MISSING]), [])
-    asyncio.run(h._shadow_ai_routing(7, BARE, PARSER.parse(BARE), "http://x", 1))
-    assert seen == [7]
 
 
-def test_store_abandons_after_schedule_with_one_type_only_log_and_covers_30_seconds(monkeypatch, caplog):
-    sleeps = []
-    seen = _patch_store_env(monkeypatch, iter([sh.MISSING] * 50), sleeps)
-    caplog.set_level(logging.WARNING)
-    asyncio.run(h._shadow_ai_routing(7, BARE, PARSER.parse(BARE), "http://x", 1))
-    assert len(seen) == 1 + len(sh.STORE_RETRY_DELAYS) and sum(sleeps) >= 30
-    assert caplog.text.count("abandoned") == 1 and "ReceiptNotVisible" in caplog.text
 
 
-def test_db_work_runs_off_the_event_loop_thread(monkeypatch):
-    import threading
-    where = {}
-
-    async def fast_run(*a, **k):
-        return {"version": "v"}
-
-    def once(rid, record):
-        where["t"] = threading.get_ident()
-        return sh.WRITTEN
-
-    monkeypatch.setattr(h, "run_shadow", fast_run)
-    monkeypatch.setattr(h, "_shadow_store_once", once)
-
-    async def go():
-        where["loop"] = threading.get_ident()
-        await h._shadow_ai_routing(1, BARE, PARSER.parse(BARE), "http://x", 1)
-
-    asyncio.run(go())
-    assert where["t"] != where["loop"]
 
 
 def test_uncommitted_receipt_is_invisible_then_written_after_commit(tmp_path):
@@ -277,27 +200,6 @@ def test_shadow_calls_are_serialized_never_parallel():
     assert all(r["resolution"] == "RESOLVED" for r in out) and state["max"] == 1
 
 
-@pytest.mark.parametrize("cls,expected", [("AiProviderError", True), ("AI_DEADLINE", True), ("BAD_REPLY", True),
-                                          ("AI_PROVIDER_RATE_LIMITED", True), ("AI_PROVIDER_UNAVAILABLE", True),
-                                          ("AI_NO_SIGNAL", False), ("AI_INCONSISTENT_DATA", False), (None, False)])
-def test_shadow_skipped_right_after_live_provider_limit(monkeypatch, cls, expected):
-    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
-    called = []
-
-    async def fake(*a):
-        called.append(a)
-
-    monkeypatch.setattr(h, "_shadow_ai_routing", fake)
-    decision = type("D", (), {"failure_class": cls, "outcome": "PROVIDER_FAILURE"})()
-    rec = type("R", (), {"id": 5})()
-
-    async def go():
-        h._spawn_shadow(rec, BARE, PARSER.parse(BARE), "http://x", 1, decision)
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-
-    asyncio.run(go())
-    assert (called == []) is expected
 
 
 def test_shadow_module_never_selects_a_model_or_provider():
@@ -374,7 +276,7 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
     monkeypatch.setattr(h, "store_record", fake_store)
     monkeypatch.setattr(h, "FrictionlessIngestionService", Fake)
     monkeypatch.setattr(h, "_materialize_historical_content", materialize)
-    monkeypatch.setattr(h, "_shadow_ai_routing", fake_shadow)
+    monkeypatch.setattr(h, "_shadow_ai_routing", fake_shadow, raising=False)
     rec["http_kwargs"] = []
 
     def fake_http(url, uid, **k):
@@ -385,9 +287,9 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
         return _call
     monkeypatch.setattr(h, "make_http_ai_call", fake_http)
     monkeypatch.setenv("AI_SERVICE_URL", "http://ai.internal")
-    monkeypatch.delenv(sh.MODE_ENV, raising=False)
+    monkeypatch.delenv("HISTORICAL_AI_ROUTING_MODE", raising=False)
     if mode:
-        monkeypatch.setenv(sh.MODE_ENV, mode)
+        monkeypatch.setenv("HISTORICAL_AI_ROUTING_MODE", mode)
     origin_chat = SimpleNamespace(id=-100123, title="Test", username="test")
     origin = type("MessageOriginChannel", (), {})()
     origin.chat, origin.date, origin.message_id, origin.author_signature = origin_chat, datetime(2026, 8, 19, tzinfo=timezone.utc), 77, None
@@ -566,29 +468,10 @@ def _spawn_with(meta, cls):
     return rec
 
 
-def test_provider_limit_skip_writes_text_retry_marker(monkeypatch):
-    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
-    rec = _spawn_with({"intake_mode": "DIRECT_AUTO"}, "AI_PROVIDER_UNAVAILABLE")
-    assert rec.metadata_json["ai_read_failure"] == {"class": "provider_unavailable", "kind": "TEXT"}
-    assert rec.metadata_json["intake_mode"] == "DIRECT_AUTO"
-    from capitalguard.interfaces.telegram import historical_receipt_retry as rr
-    assert rr.failure_kind(rec.metadata_json) == "TEXT"
 
 
-def test_successful_read_is_never_marked_failed(monkeypatch):
-    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
-    rec = _spawn_with({"intake_mode": "DIRECT_AUTO"}, None)
-    assert "ai_read_failure" not in rec.metadata_json
-    rec = _spawn_with({"intake_mode": "DIRECT_AUTO"}, "AI_NO_SIGNAL")
-    assert "ai_read_failure" not in rec.metadata_json
 
 
-def test_existing_record_or_marker_is_not_touched(monkeypatch):
-    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
-    meta = {"ai_routing": {"failure_class": None}}
-    assert _spawn_with(dict(meta), "AiProviderError").metadata_json == meta
-    meta2 = {"ai_read_failure": {"class": "provider_rate_limited"}}
-    assert _spawn_with(dict(meta2), "AiProviderError").metadata_json == meta2
 
 
 def test_marker_ignored_once_a_record_exists_and_old_receipts_unchanged():
@@ -597,3 +480,12 @@ def test_marker_ignored_once_a_record_exists_and_old_receipts_unchanged():
     assert rr.failure_kind({"ai_read_failure": marker, "ai_routing": {"failure_class": None}}) is None
     assert rr.failure_kind({"intake_mode": "DIRECT_AUTO"}) == "TEXT"  # no verdict ever stored: the bounded re-read owns it (g)
     assert rr.failure_kind({"ai_read_failure": {"class": "provider_unavailable"}}) == "IMAGE"
+
+
+def test_no_background_shadow_reading_exists_in_the_intake_handler():
+    """Cleanup 01: the SHADOW background reading was unreachable (the handler's `local` was always None). The one live
+    reader is the AI-first read; the deferred re-read uses the same reader. No second reading is spawned for any mode value."""
+    for name in ("_spawn_shadow", "_shadow_ai_routing", "_shadow_store_once", "_SHADOW_TASKS"):
+        assert not hasattr(h, name)
+    for name in ("shadow_enabled", "ai_first_live", "live_hit_provider_limit"):
+        assert not hasattr(sh, name)

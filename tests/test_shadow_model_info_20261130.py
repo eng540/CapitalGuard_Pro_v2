@@ -40,12 +40,6 @@ def test_http_call_sends_ai_only_only_when_asked(monkeypatch):
     assert "ai_only" not in sent[0] and sent[1]["ai_only"] is True
 
 
-def test_ai_first_setting_only_exact_value(monkeypatch):
-    for v, exp in ((None, False), ("", False), ("AI_FIRST", True), ("ai_first", False), ("SHADOW", False), ("OFF", False)):
-        monkeypatch.delenv(sh.MODE_ENV, raising=False)
-        if v is not None:
-            monkeypatch.setenv(sh.MODE_ENV, v)
-        assert sh.ai_first_live() is exp
 
 
 def _dec(outcome, failure=None, conflicts=()):
