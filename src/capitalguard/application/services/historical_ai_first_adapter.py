@@ -109,9 +109,14 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     out: list = []
     if raw_text is not None and record.get("raw_text_sha256") != raw_text_sha256(raw_text):
         out.append(("SOURCE_CHANGED", "text"))
-    if record.get("outcome") != "AI_PARSED":
+    # A reading whose only problem is that the system's text check did not locate some price (outcome AI_UNVERIFIED,
+    # class AI_UNVERIFIED_FIELDS) keeps the model's values (flag-only, owner 63130801): the unlocated fields are named
+    # by GATE_REMOVED below, which is provisional-ok, so it is simulated and labelled instead of blocked.
+    _flag_only = (record.get("outcome") == "AI_UNVERIFIED" and record.get("failure_class") == "AI_UNVERIFIED_FIELDS"
+                  and bool((record.get("gate") or {}).get("unverified")))
+    if record.get("outcome") != "AI_PARSED" and not _flag_only:
         out.append(("OUTCOME", str(record.get("outcome") or "-")))
-    if record.get("failure_class"):
+    if record.get("failure_class") and not _flag_only:
         out.append(("FAILURE", str(record.get("failure_class"))))
     if record.get("outcome") == "PROVIDER_FAILURE":
         # The provider returned nothing, so there is no reading to list fields from. Naming "missing asset/side/entry"
