@@ -147,13 +147,13 @@ def test_shadow_record_arriving_after_staging_rebuilds_the_projection_so_the_gat
         yield db_session
 
     monkeypatch.setattr(h, "session_scope", scope)
-    assert h._rematerialize_after_shadow(receipt.id) == "NOT_QUALIFIED"  # no record yet: nothing changes
+    assert h._rematerialize_after_read(receipt.id) == "NOT_QUALIFIED"  # no record yet: nothing changes
     record = _rec(text, _reply("FETUSDT", "LONG", 100, 90, [110, 120], [50, 50]))
     record = {k: v for k, v in record.items() if k not in ("gate", "needs_review")}
     record["mode"] = "SHADOW"
     receipt.metadata_json = {**(receipt.metadata_json or {}), "ai_routing": record}
     db_session.flush()
-    assert h._rematerialize_after_shadow(receipt.id) == "REMATERIALIZED"
+    assert h._rematerialize_after_read(receipt.id) == "REMATERIALIZED"
     svc = HistoricalForwardingService()
     svc._auto_replay_interval = lambda start, end: "5m"   # this fixture's provider has only 5m candles (no adaptive adapters)
     result = svc.auto_progress_canonical_batch(

@@ -1,16 +1,15 @@
-"""SHADOW execution of AI-first routing for historical TEXT (observation only).
+"""The deferred AI reader for historical TEXT receipts.
 
-The live decision (route_text) is never touched. In SHADOW mode a second reading (route_text_ai_first) is computed
-in the background and stored as values under receipt.metadata_json["ai_routing"] for review and measurement.
+The live intake reads once through the AI-first route. This module holds the single reader used when that read must be
+repeated later (the retry sweeper), and stores its result as values under receipt.metadata_json["ai_routing"]. The
+stored records keep the mode label "SHADOW" for compatibility with existing records; there is no background shadow
+reading and no mode switch.
 
 Safety contract:
-- Mode comes from one env var, HISTORICAL_AI_ROUTING_MODE. Only the exact value SHADOW activates it. Anything else,
-  including unset, is OFF.
-- Nothing here can change staging, routing, the user's reply or any financial value. Failures are logged by exception
-  class name only (no provider text, no message text) and never raise out of `run_shadow` / `store_record`.
+- Failures are logged by exception class name only (no provider text, no message text) and never raise out of
+  `run_shadow` / `store_record`.
 - Free models only and no call cap by owner decision (2026-11-30 14:19). Provider limits are handled by bounded
-  retry with backoff here plus the ai-service route fallback; failures are recorded, never disable the system.
-  This module never selects a model or a paid service.
+  retry with backoff here plus the ai-service route fallback. This module never selects a model or a paid service.
 """
 from __future__ import annotations
 
@@ -30,8 +29,7 @@ from capitalguard.application.services.historical_ai_routing_record import build
 
 log = logging.getLogger(__name__)
 
-MODE_ENV = "HISTORICAL_AI_ROUTING_MODE"
-SHADOW = "SHADOW"
+SHADOW = "SHADOW"  # record label written by the deferred re-read; stored records carry it, so it stays readable
 RECORD_KEY = "ai_routing"
 SHADOW_DEADLINE_SECONDS = 90.0  # background task: not on the trader's reply path
 RETRY_DELAYS = (2.0, 5.0)  # up to 3 attempts
@@ -59,17 +57,7 @@ LIVE_PROVIDER_LIMIT_CLASSES = frozenset({
 })
 
 
-def live_hit_provider_limit(decision: Any) -> bool:
-    return getattr(decision, "failure_class", None) in LIVE_PROVIDER_LIMIT_CLASSES
-
-
 AI_FIRST = "AI_FIRST"
-
-
-def ai_first_live() -> bool:
-    """Same single setting as SHADOW. Only the exact value AI_FIRST makes the AI-first reading the live decision.
-    Anything else, including unset, is OFF. Default is the existing behavior."""
-    return (os.getenv(MODE_ENV) or "").strip() == AI_FIRST
 
 
 def make_ai_first_call(ai_call: Callable[[str], Awaitable[dict]], retry_delays: tuple[float, ...] = RETRY_DELAYS):
@@ -148,10 +136,6 @@ def live_record(decision: Any, raw_text: str, local: Any, model_info: Optional[d
     except Exception as exc:
         log.warning("Live AI-first record skipped: error_type=%s", type(exc).__name__)
         return None
-
-
-def shadow_enabled() -> bool:
-    return (os.getenv(MODE_ENV) or "").strip() == SHADOW
 
 
 def with_retry(

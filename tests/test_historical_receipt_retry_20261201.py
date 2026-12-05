@@ -65,7 +65,7 @@ def _patch_ai(monkeypatch, record):
 
     monkeypatch.setenv("AI_SERVICE_URL", "http://ai")
     monkeypatch.setattr(sh, "run_shadow", fake_shadow)
-    monkeypatch.setattr(h, "_rematerialize_after_shadow", lambda rid: "REMATERIALIZED")
+    monkeypatch.setattr(h, "_rematerialize_after_read", lambda rid: "REMATERIALIZED")
     monkeypatch.setattr("capitalguard.application.services.historical_parser_service.HistoricalParserService.parse", lambda self, t: SimpleNamespace(data={}))
 
 
@@ -232,28 +232,6 @@ def test_image_success_runs_materialization_in_a_worker_thread_with_its_own_loop
 MARK = {"intake_mode": "DIRECT_AUTO", "ai_read_failure": {"class": "provider_unavailable", "kind": "TEXT"}}
 
 
-def test_marker_set_before_commit_is_persisted_by_the_real_spawn_and_commit(db, monkeypatch):
-    """Real ORM receipt and real session: the marker set inside _spawn_shadow (before the handler's commit) is stored."""
-    import capitalguard.application.services.historical_ai_shadow as sh
-    import capitalguard.interfaces.telegram.historical_forwarding_handler as h
-    from capitalguard.application.services.historical_parser_service import HistoricalParserService
-    from capitalguard.application.services.parsing_service import ParsingService
-    from capitalguard.infrastructure.db.repository import ParsingRepository
-
-    monkeypatch.setenv(sh.MODE_ENV, "SHADOW")
-    _add(db, rid=3, meta={"intake_mode": "DIRECT_AUTO"})
-    receipt = db.get(R, 3)
-    local = HistoricalParserService(ParsingService(ParsingRepository)).parse("BTC long entry 1 sl 0.9 tp 1.1")
-    decision = SimpleNamespace(failure_class="AI_PROVIDER_UNAVAILABLE", outcome="LOCAL_KEPT")
-
-    async def go():
-        h._spawn_shadow(receipt, "BTC long", local, "http://ai", 5, decision)
-
-    asyncio.run(go())
-    db.commit()          # the handler's commit
-    db.expire_all()      # read back from the database, not the in-memory object
-    assert db.get(R, 3).metadata_json["ai_read_failure"] == {"class": "provider_unavailable", "kind": "TEXT"}
-    assert db.get(R, 3).metadata_json["intake_mode"] == "DIRECT_AUTO"
 
 
 def test_marked_receipt_end_to_end_one_message_record_stored_not_repicked(db, monkeypatch):
