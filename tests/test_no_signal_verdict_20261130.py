@@ -38,12 +38,12 @@ def _prose(text):
     return {"choices": [{"message": {"content": text}}]}
 
 
-MISSING = (True, _body({"error": "Missing required fields."}), 200, "")
-PROSE = (True, _prose("no trade signal visible in this chart"), 200, "")
-MALFORMED = (True, _body({"asset": 123, "side": "LONG"}), 200, "")  # wrong types: malformed, NOT a no-signal verdict
-DOWN503 = (False, None, 503, "")
-LIMITED = (False, None, 429, "")
-DOWN500 = (False, None, 500, "")
+MISSING = (True, _body({"error": "Missing required fields."}), 200, "", None)
+PROSE = (True, _prose("no trade signal visible in this chart"), 200, "", None)
+MALFORMED = (True, _body({"asset": 123, "side": "LONG"}), 200, "", None)  # wrong types: malformed, NOT a no-signal verdict
+DOWN503 = (False, None, 503, "", None)
+LIMITED = (False, None, 429, "", None)
+DOWN500 = (False, None, 500, "", None)
 
 
 def _setup(monkeypatch, replies):

@@ -204,7 +204,7 @@ def test_t6_exhaust_respects_content_and_provider_caps(rr_db):
         "ai_retry": {"n": rr.AWAITING_MAX_ATTEMPTS, "last_class": "AI_PROVIDER_RATE_LIMITED",
                      "last_at": datetime.now(timezone.utc).isoformat()}})
     aged = _receipt(rr_db, batch, sid=13, status="AWAITING_AI_READ", age=rr.AWAITING_PROVIDER_MAX_AGE_SECONDS + 100, meta={
-        "ai_retry": {"n": 3, "last_class": "AI_PROVIDER_RATE_LIMITED",
+        "ai_retry": {"n": 3, "last_class": "AI_PROVIDER_UNAVAILABLE",
                      "last_at": datetime.now(timezone.utc).isoformat()}})
     young = _receipt(rr_db, batch, sid=14, status="AWAITING_AI_READ", age=3600, meta={
         "ai_retry": {"n": 2, "last_class": "AI_PROVIDER_RATE_LIMITED",

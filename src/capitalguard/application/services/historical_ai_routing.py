@@ -20,7 +20,7 @@ import math
 import os
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Optional
 
@@ -43,6 +43,15 @@ AI_FAILURE_ERROR_CODES = frozenset({
 })
 
 
+class AiRateLimitedError(Exception):
+    """The ai-service answered 429 (its providers are rate-limited). Carries the provider's own wait hint
+    (Retry-After seconds) when the ai-service passed one through. Subclassed usage keeps the recorded failure
+    class explicit below; it is never recorded under this type's name."""
+    def __init__(self, retry_after_seconds=None):
+        super().__init__("rate_limited")
+        self.retry_after_seconds = retry_after_seconds
+
+
 class AiProviderError(Exception):
     """The AI service could not give a usable reply (class only; no provider text)."""
 
@@ -55,6 +64,9 @@ class RoutingDecision:
     parser_path: str
     data: dict[str, Any]
     failure_class: Optional[str] = None
+    # On AI_PROVIDER_RATE_LIMITED: the provider's own wait hint in seconds, when the ai-service passed one
+    # through. The deferred-read sweeper pauses the receipt until then instead of burning retries.
+    retry_after_seconds: Optional[float] = None
     # On AI_UNVERIFIED (the flag-only gate): the model's reading as given (values only, never provider text) and
     # the names of the price fields the gate could not bind to the source text, so review sees what is unverified.
     ai_candidate: Optional[dict[str, Any]] = None
@@ -306,6 +318,10 @@ async def route_text_ai_first(
 
     try:
         reply = await asyncio.wait_for(ai_call(text), timeout=deadline_seconds)
+    except AiRateLimitedError as exc:
+        # Recorded under the explicit class name (already in every provider/no-read set), never the type name.
+        decision = failed("AI_PROVIDER_RATE_LIMITED")
+        return replace(decision, retry_after_seconds=exc.retry_after_seconds)
     except AiProviderError as exc:
         return failed(type(exc).__name__)
     except asyncio.TimeoutError:
@@ -365,6 +381,15 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
                 response = await client.post(url, json=payload, timeout=timeout)
         except httpx.RequestError as exc:
             raise AiProviderError("transport") from None
+        if response.status_code == 429:
+            retry_after = None
+            try:
+                raw = response.headers.get("retry-after")
+                if raw is not None and str(raw).strip():
+                    retry_after = max(0.0, float(str(raw).strip()))
+            except (TypeError, ValueError):
+                retry_after = None
+            raise AiRateLimitedError(retry_after) from None
         if response.status_code >= 400:
             raise AiProviderError("http_error")
         try:

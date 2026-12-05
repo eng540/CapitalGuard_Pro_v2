@@ -44,12 +44,12 @@ def _run():
     return asyncio.run(image_parser.parse_with_vision("https://example.invalid/synthetic.png"))
 
 
-MISSING = (True, _body({"error": "Missing required fields."}), 200, "")
-INVALID = (True, _body({"error": "Financial validation failed (e.g., SL vs Entry)."}), 200, "")
-DOWN = (False, None, 503, "")
-EMPTY = (True, {"choices": [{"message": {"content": ""}}]}, 200, "")
+MISSING = (True, _body({"error": "Missing required fields."}), 200, "", None)
+INVALID = (True, _body({"error": "Financial validation failed (e.g., SL vs Entry)."}), 200, "", None)
+DOWN = (False, None, 503, "", None)
+EMPTY = (True, {"choices": [{"message": {"content": ""}}]}, 200, "", None)
 GOOD = (True, _body({"asset": "ETHUSDT", "side": "LONG", "entry": "100", "stop_loss": "90",
-                     "targets": [{"price": "110", "close_percent": 100}]}), 200, "")
+                     "targets": [{"price": "110", "close_percent": 100}]}), 200, "", None)
 
 
 def test_all_routes_answer_missing_fields_is_no_signal(monkeypatch):
@@ -81,7 +81,7 @@ def test_empty_body_is_a_provider_side_failure(monkeypatch):
 
 
 def test_rate_limit_still_wins(monkeypatch):
-    _setup(monkeypatch, [MISSING, (False, None, 429, "")])
+    _setup(monkeypatch, [MISSING, (False, None, 429, "", None)])
     assert _run() == {"__error_code__": "provider_rate_limited"}
 
 
@@ -128,7 +128,7 @@ def test_provider_failures_still_open_the_circuit(monkeypatch):
 
 
 def test_a_postprocess_exception_is_not_credited_as_healthy(monkeypatch):
-    bad = (True, _body({"asset": "ETHUSDT", "side": "LONG", "entry": "x1", "stop_loss": "90", "targets": 5}), 200, "")
+    bad = (True, _body({"asset": "ETHUSDT", "side": "LONG", "entry": "x1", "stop_loss": "90", "targets": 5}), 200, "", None)
     router = _routes_for(monkeypatch, [bad, bad])
     seen = []
     real = router.record_success
@@ -152,7 +152,7 @@ SECRET = "SECRETMARK-9f3a"
 def test_model_declared_error_text_is_not_logged(monkeypatch, caplog):
     import logging
     caplog.set_level(logging.DEBUG)
-    reply = (True, _body({"error": f"Missing required fields {SECRET}"}), 200, "")
+    reply = (True, _body({"error": f"Missing required fields {SECRET}"}), 200, "", None)
     _setup(monkeypatch, [reply, reply])
     assert _run() == {"__error_code__": "no_signal"}
     assert SECRET not in caplog.text
@@ -161,7 +161,7 @@ def test_model_declared_error_text_is_not_logged(monkeypatch, caplog):
 def test_exception_and_undecodable_model_text_are_not_logged(monkeypatch, caplog):
     import logging
     caplog.set_level(logging.DEBUG)
-    garbled = (True, {"choices": [{"message": {"content": "{" + SECRET + " not json"}}]}, 200, "")
+    garbled = (True, {"choices": [{"message": {"content": "{" + SECRET + " not json"}}]}, 200, "", None)
     _setup(monkeypatch, [garbled, garbled])
     _run()
     assert SECRET not in caplog.text
@@ -191,11 +191,11 @@ def test_no_token_dsn_url_or_model_text_reaches_any_log_across_paths(monkeypatch
     leaky = f"model saw {TOKEN} and {DSN}"
     boom = RuntimeError(f"{DSN} {TOKEN}")
     variants = [
-        (True, _body({"error": leaky}), 200, ""),
-        (True, _body({"asset": "X", "side": "LONG", "entry": leaky, "stop_loss": "9", "targets": [1]}), 200, ""),
-        (True, _body([{"note": leaky}]), 200, ""),
-        (True, {"choices": [{"message": {"content": "{" + leaky}}]}, 200, ""),
-        (True, _body(leaky), 200, ""),
+        (True, _body({"error": leaky}), 200, "", None),
+        (True, _body({"asset": "X", "side": "LONG", "entry": leaky, "stop_loss": "9", "targets": [1]}), 200, "", None),
+        (True, _body([{"note": leaky}]), 200, "", None),
+        (True, {"choices": [{"message": {"content": "{" + leaky}}]}, 200, "", None),
+        (True, _body(leaky), 200, "", None),
     ]
     for reply in variants:
         _setup(monkeypatch, [reply, reply])
@@ -211,7 +211,7 @@ def test_no_token_dsn_url_or_model_text_reaches_any_log_across_paths(monkeypatch
 
 def test_truncated_json_is_explicitly_no_signal_not_invalid(monkeypatch):
     """Documented semantics: undecodable 2xx model text is a content verdict (no_signal), never invalid_signal."""
-    garbled = (True, {"choices": [{"message": {"content": '{"asset": "ETHUSDT", "side"'}}]}, 200, "")
+    garbled = (True, {"choices": [{"message": {"content": '{"asset": "ETHUSDT", "side"'}}]}, 200, "", None)
     _setup(monkeypatch, [garbled, garbled])
     assert _run() == {"__error_code__": "no_signal"}
 
@@ -256,7 +256,7 @@ def _routed_credentials(monkeypatch, response):
 def test_config_url_credentials_never_reach_telemetry_primary_and_google_fallback(monkeypatch, caplog):
     import logging
     caplog.set_level(logging.DEBUG)
-    calls = _routed_credentials(monkeypatch, (True, _body({"error": "Missing required fields."}), 200, ""))
+    calls = _routed_credentials(monkeypatch, (True, _body({"error": "Missing required fields."}), 200, "", None))
     _run()
     assert "openrouter.example/v1/chat" in caplog.text
     assert len(calls) == 1

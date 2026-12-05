@@ -119,13 +119,23 @@ class ProviderRouter:
     def record_success(self, route: ProviderRoute) -> None:
         self._circuits.pop(route.route_name, None)
 
-    def record_failure(self, route: ProviderRoute, status: int) -> None:
+    def record_failure(self, route: ProviderRoute, status: int, retry_after: Optional[float] = None) -> None:
         circuit = self._circuits.setdefault(route.route_name, _Circuit())
         circuit.failures += 1
         permanent_failure = status in {400, 401, 402, 403, 404, 422}
         if status == 429:
             # Not an open circuit (a 429 counts once, as before): the route is only demoted to last place for a while.
-            self._resting[route.route_name] = time.monotonic() + self.rate_limit_cooldown_seconds
+            # The provider's own retry hint (Retry-After / retryDelay) wins when it is longer than the fixed
+            # cooldown, so a daily-quota exhaustion rests the route instead of re-hitting it every 45s.
+            rest = self.rate_limit_cooldown_seconds
+            if retry_after is not None:
+                try:
+                    rest = max(rest, min(float(retry_after), 86400.0))
+                except (TypeError, ValueError):
+                    log.warning("AI route retry hint unreadable route=%s", route.route_name)
+            if rest > self.rate_limit_cooldown_seconds:
+                log.info("AI route resting on provider retry hint route=%s rest_seconds=%s", route.route_name, int(rest))
+            self._resting[route.route_name] = time.monotonic() + rest
         if permanent_failure or circuit.failures >= self.failure_threshold:
             cooldown = self.permanent_cooldown_seconds if permanent_failure else self.cooldown_seconds
             circuit.opened_until = time.monotonic() + cooldown

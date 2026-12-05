@@ -190,7 +190,7 @@ async def _read_once(image_b64: str, mime: str, exclude_route: Optional[str] = N
         payload.update(dict(route.extra_body))
         payload["temperature"] = 0.0
         try:
-            success, resp_json, status, _resp_text = await _post_with_retries(route.api_url, route.headers(), payload)
+            success, resp_json, status, _resp_text, _retry_hint = await _post_with_retries(route.api_url, route.headers(), payload)
         except Exception as exc:
             log.warning("chart-levels call failed (%s)", type(exc).__name__)
             continue

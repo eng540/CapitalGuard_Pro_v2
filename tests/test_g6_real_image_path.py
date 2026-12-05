@@ -43,7 +43,7 @@ def _make_signal_png(path):
 
 async def _fake_post_with_retries(*_args, **_kwargs):
     response = {"choices": [{"message": {"content": json.dumps({"asset": "BTCUSDT", "market": "Futures", "side": "LONG", "entry": "77000", "stop_loss": "76000", "targets": [{"price": "78000", "close_percent": 100.0}], "leverage": "5"})}}]}
-    return True, response, 200, json.dumps(response)
+    return True, response, 200, json.dumps(response), None
 
 
 @pytest.mark.asyncio
