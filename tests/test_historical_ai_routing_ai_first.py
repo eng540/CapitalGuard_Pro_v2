@@ -90,11 +90,11 @@ def test_deadline_is_a_provider_failure_never_a_local_fallback():
     assert d.failure_class == "AI_DEADLINE"
 
 
-def test_inconsistent_ai_output_is_a_provider_failure():
+def test_inconsistent_ai_output_is_kept_and_flagged_never_a_provider_failure():
     bad = {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 110, "targets": [{"price": 120, "close_percent": 100}]}}
     d = go(SIGNAL, Spy(bad))
-    assert d.outcome == r.PROVIDER_FAILURE and d.stage is False
-    assert d.failure_class == "AI_INCONSISTENT_DATA"
+    assert d.outcome == r.AI_PARSED and d.stage is True
+    assert "LONG_STOP_MUST_BE_BELOW_ENTRY" in d.data["review_flags"]
 
 
 def test_unusable_ai_data_with_nothing_local_is_provider_failure():

@@ -331,8 +331,10 @@ async def route_text_ai_first(
         return failed("AI_UNUSABLE_DATA")
     market_pending = hydrated.get("entry") is None  # MARKET/ZONE with no number: consistency runs after the handler fills the candle price
     report = None if market_pending else _consistency_report(consistency, hydrated)
-    if not market_pending and (report is None or not report.is_consistent):
-        return failed("AI_INCONSISTENT_DATA")
+    _unusable = {"SIDE_INVALID", "ENTRY_INVALID", "STOP_INVALID", "TARGETS_INVALID"}
+    if not market_pending and (report is None or (not report.is_consistent and _unusable & set(report.errors))):
+        return failed("AI_INCONSISTENT_DATA")   # a value that is not a number at all stays unread (D28b)
+    _logic_flags = [] if (market_pending or report is None or report.is_consistent) else list(report.errors)
     _kind = str(hydrated.get("message_kind") or "").strip().upper()
     if _kind in {"ANALYSIS", "TEST", "SHOWCASE"}:
         # The model read the whole post as commentary / a test / a showcase, not a trade plan (owner 59996907 plan,
@@ -342,7 +344,12 @@ async def route_text_ai_first(
     # only the facts of a closing post (exit price, reported result) are carried over.
     record = _carry_closing_facts(d, hydrated)
     record.update(_mark_stated_splits(hydrated, text))
-    record["financial_consistency"] = {"is_consistent": not market_pending, "errors": ["MARKET_ENTRY_PENDING"] if market_pending else [], "warnings": [] if market_pending else list(report.warnings)}
+    if _logic_flags:
+        # D28b (owner 63130801): a logic conflict (stop or target on the wrong side, targets out of order) never voids
+        # the model's reading. It travels named; the simulator's own sanity rule decides whether a result exists.
+        record["review_flags"] = sorted(set(list(record.get("review_flags") or []) + _logic_flags))
+        record["needs_review"] = True
+    record["financial_consistency"] = {"is_consistent": not market_pending and not _logic_flags, "errors": ["MARKET_ENTRY_PENDING"] if market_pending else _logic_flags, "warnings": [] if market_pending else list(report.warnings)}
     return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)
 
 

@@ -171,7 +171,9 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
             out.append(("UNREAD", "stop_close"))
         elif not _tf and stop_frame_timeframe(raw_text):
             out.append(("UNREAD", "stop_close_frame"))
-    if not out:
+    if not any(c in ("MISSING", "OUTCOME", "FAILURE", "NO_CONTRACT") for c, _f in out):
+        # Geometry is always named when it conflicts (the routing layer no longer voids such a reading, D28b); it only
+        # waits for a complete reading, so a missing value is not also called a geometry conflict.
         entry, stop = _dec(reading.get("entry")), _dec(reading.get("stop_loss"))
         targets = [_dec(t.get("price")) for t in reading.get("targets") or [] if isinstance(t, dict)]
         side = str(reading.get("side") or "").upper()

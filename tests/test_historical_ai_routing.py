@@ -55,13 +55,12 @@ def test_provider_failure_on_unparsed_is_its_own_outcome_not_non_signal(exc):
 
 
 @pytest.mark.parametrize("bad", [
-    {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": 100, "stop_loss": 110, "targets": [{"price": 120}]}},  # stop above long entry
     {"status": "success", "data": {"asset": "X", "side": "UP", "entry": 1, "stop_loss": 0.5, "targets": [{"price": 2}]}},
     {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": "NaN", "stop_loss": 1, "targets": [{"price": 2}]}},
     {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": 1, "stop_loss": 0.5, "targets": []}},
     ["not a dict"],
 ])
-def test_unusable_or_inconsistent_ai_data_is_a_provider_failure_never_staged(bad):
+def test_unusable_ai_data_is_a_provider_failure_never_staged(bad):
     d = go(NOISE, Spy(bad))
     assert (d.outcome, d.stage) == (r.PROVIDER_FAILURE, False)
 
@@ -292,3 +291,11 @@ def test_image_retry_deadline_accounts_for_time_already_spent():
     calls.clear()
     asyncio.run(r.route_image(slow_busy, deadline_seconds=5.3, retry_delay=0.1))
     assert len(calls) == 1
+
+
+def test_logic_conflict_in_the_reading_is_kept_and_named_never_voided():
+    # D28b (owner 63130801): stop above a long entry travels as a named flag; the reading is not a provider failure.
+    bad = {"status": "success", "data": {"asset": "X", "side": "LONG", "entry": 100, "stop_loss": 110, "targets": [{"price": 120}]}}
+    d = go(NOISE, Spy(bad))
+    assert (d.outcome, d.stage) == (r.AI_PARSED, True)
+    assert "LONG_STOP_MUST_BE_BELOW_ENTRY" in d.data.get("review_flags", []) and d.data.get("needs_review") is True
