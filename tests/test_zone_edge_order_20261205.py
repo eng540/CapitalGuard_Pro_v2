@@ -145,3 +145,10 @@ def test_purge_stamp_is_unique_per_run():
     import inspect
     from capitalguard.application.services import historical_purge_service as P
     assert "%H%M%S" in inspect.getsource(P.execute)
+
+
+def test_card_with_edge_order_zone_hides_entry_price_measurement():
+    import inspect
+    from capitalguard.interfaces.telegram import presentation_adapter as A
+    src = inspect.getsource(A)
+    assert 'elif replay.get("measurement"):' in src and '"EDGE_ORDER" and _ez.get("status") == "OK"' in src

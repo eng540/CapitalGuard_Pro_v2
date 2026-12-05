@@ -107,7 +107,8 @@ def _simulation_start_line(replay: dict) -> str:
 def _partial_reason_line(replay: dict) -> str:
     """One specific Arabic reason for a replay that has no final result. Never the generic 'not finished' line."""
     if str(replay.get("status") or "").upper() == "REVIEW_REQUIRED" or str(replay.get("materialization_status") or "").upper() == "BLOCKED":
-        return "لا محاكاة بعد: القراءة تحتاج مراجعة قبل المحاكاة (الأسباب أعلاه)."
+        _why = str(replay.get("reason") or "").split()[0][:80] if str(replay.get("reason") or "").strip() else ""
+        return ("لا محاكاة بعد: القراءة تحتاج مراجعة قبل المحاكاة." + (f" سبب الحجب المسجَّل: {_why}" if _why else " سبب الحجب غير مسجَّل في هذه البطاقة."))
     reason = str(replay.get("failure_reason") or "")
     termination = str(replay.get("termination_reason") or "")
     if "no evidence" in reason:
@@ -474,7 +475,14 @@ def build_single_result_card(
     if outcome.get("exit_price") is None:
         outcome["exit_price"] = _value(candidate, "exit_price")
     replay_status = str(replay.get("replay_status") or "").upper()
-    if replay.get("measurement"):
+    _ez = replay.get("zones")
+    if isinstance(_ez, dict) and _ez.get("mode") == "EDGE_ORDER" and _ez.get("status") == "OK":
+        # D27: the whole result comes from the zone order at its touched edge. The entry-price replay below it would
+        # show another entry, events and P/L for the same post, so it is not shown.
+        if replay.get("market_assumed"):
+            series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
+            lines.append(f"ℹ️ المحاكاة استخدمت سلسلة أسعار {series} (افتراضي، السوق غير مذكور)")
+    elif replay.get("measurement"):
         from .measurement_card import measurement_card
         meas = replay["measurement"]
         _z = replay.get("zones")
