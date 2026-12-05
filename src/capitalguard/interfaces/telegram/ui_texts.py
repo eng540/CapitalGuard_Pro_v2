@@ -37,7 +37,8 @@ def _get_webapp_link(rec_id: int, bot_username: str) -> str:
         return f"https://t.me/{safe_username}/{WEBAPP_SHORT_NAME}?startapp={rec_id}"
     except: return "https://t.me/CapitalGuardBot"
 
-def _format_pnl_display(pnl: float) -> str:
+def _format_pnl_display(pnl: Optional[float]) -> str:
+    if pnl is None: return "⚪ غير متاح"
     if pnl > 0: return f"💚 +{pnl:.2f}%"
     if pnl < 0: return f"🔻 {pnl:.2f}%"
     return "⚪ 0.00%"
@@ -145,6 +146,7 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
         
         partial_closes = []
         total_closed_pct = 0.0
+        unavailable = False  # a needed price was unusable: the result is shown as not available, never as 0
         
         if rec.events:
             for event in rec.events:
@@ -154,7 +156,11 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
                     close_price = event_data.get('price')
                     close_pct = event_data.get('amount', 0) or event_data.get('closed_percent', 0)
                     if close_price and close_pct > 0:
-                        profit = float(price_return_pct(entry, Decimal(str(close_price)), side))
+                        profit_dec = price_return_pct(entry, Decimal(str(close_price)), side, strict=True)
+                        if profit_dec is None:
+                            unavailable = True
+                            continue
+                        profit = float(profit_dec)
                         partial_closes.append({'profit': profit, 'percentage': float(close_pct), 'price': float(close_price)})
                         total_closed_pct += float(close_pct)
         
@@ -171,8 +177,11 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
                 # UserTrade carries the authoritative PnL calculated at close.
                 final_pnl = float(stored_pnl)
             elif remaining_pct > 0.1:
-                remaining_pnl = float(price_return_pct(entry, exit_price, side))
-                final_pnl += (remaining_pnl * remaining_pct / 100)
+                remaining_dec = price_return_pct(entry, exit_price, side, strict=True)
+                if remaining_dec is None:
+                    unavailable = True
+                else:
+                    final_pnl += (float(remaining_dec) * remaining_pct / 100)
             
             if partial_closes:
                 weighted_sum = sum(c['price'] * c['percentage'] for c in partial_closes)
@@ -182,13 +191,13 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
                 weighted_exit_price = float(exit_price)
         
         return {
-            'total_pnl': round(final_pnl, 2),
+            'total_pnl': None if unavailable else round(final_pnl, 2),
             'realized_pnl': round(realized_pnl, 2),
             'closed_percentage': round(total_closed_pct, 2),
             'weighted_exit_price': weighted_exit_price
         }
     except Exception:
-        return {'total_pnl': 0.0, 'realized_pnl': 0.0, 'closed_percentage': 0.0, 'weighted_exit_price': None}
+        return {'total_pnl': None, 'realized_pnl': None, 'closed_percentage': 0.0, 'weighted_exit_price': None}
 
 # --- UI Constants ---
 ICON_LONG = "🟢 LONG"
@@ -226,8 +235,9 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
         if status_str == "PENDING":
             txt = f"⏳ <b>PENDING</b>\nEntry: <code>{_format_price_clean(entry)}</code>"
             if live_price and live_price != float(entry):
-                dist = float(price_return_pct(entry, live_price, _get_attr(rec, 'side')))
-                txt += f" (Diff: {abs(dist):.2f}%)"
+                dist = price_return_pct(entry, live_price, _get_attr(rec, 'side'), strict=True)
+                if dist is not None:
+                    txt += f" (Diff: {abs(float(dist)):.2f}%)"
             return txt
             
         if status_str == "CLOSED":
@@ -247,7 +257,8 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             return "⚡ <b>ACTIVE</b>\nPRICE OBSERVED"
         
         current_price = live_price if live_price else float(entry)
-        pnl = float(price_return_pct(entry, current_price, _get_attr(rec, 'side', 'LONG')))
+        pnl_dec = price_return_pct(entry, current_price, _get_attr(rec, 'side', 'LONG'), strict=True)
+        pnl = None if pnl_dec is None else float(pnl_dec)
         
         # ✅ FIX: Simplified Live View
         return (
