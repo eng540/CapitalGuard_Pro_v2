@@ -155,6 +155,9 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
                 if "PARTIAL" in str(event_type):
                     close_price = event_data.get('price')
                     close_pct = event_data.get('amount', 0) or event_data.get('closed_percent', 0)
+                    if close_pct > 0 and not close_price:
+                        unavailable = True   # a partial close with a missing or zero price is never skipped silently
+                        continue
                     if close_price and close_pct > 0:
                         profit_dec = price_return_pct(entry, Decimal(str(close_price)), side, strict=True)
                         if profit_dec is None:
@@ -256,7 +259,10 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
         if is_initial_publish:
             return "⚡ <b>ACTIVE</b>\nPRICE OBSERVED"
         
-        current_price = live_price if live_price else float(entry)
+        if not live_price:
+            # no live price: the entry is not a current price, so no result is shown (never a 0.00% that looks real)
+            return "🚀 <b>LIVE</b>\nPrice: ⚪ غير متاح"
+        current_price = live_price
         pnl_dec = price_return_pct(entry, current_price, _get_attr(rec, 'side', 'LONG'), strict=True)
         pnl = None if pnl_dec is None else float(pnl_dec)
         

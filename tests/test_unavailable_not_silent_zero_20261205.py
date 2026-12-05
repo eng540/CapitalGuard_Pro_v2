@@ -90,3 +90,30 @@ def test_format_zero_is_still_a_real_zero():
 def test_strict_rejects_zero_exit_but_default_is_unchanged():
     assert price_return_pct(100, 0, "LONG", strict=True) is None
     assert price_return_pct(100, 0, "LONG") == Decimal("-100")  # non-strict callers unchanged
+
+
+@pytest.mark.parametrize("price", [0, "0", None])
+def test_partial_close_with_zero_or_missing_price_is_unavailable(price):
+    ev = SimpleNamespace(event_type="PARTIAL_CLOSE", event_data={"price": price, "amount": 50})
+    out = ui_texts.calculate_real_pnl(_rec("CLOSED", Decimal("110"), events=[ev]))
+    assert out["total_pnl"] is None
+
+
+def test_partial_event_without_amount_is_ignored_as_before():
+    ev = SimpleNamespace(event_type="PARTIAL_CLOSE", event_data={"price": 0, "amount": 0})
+    assert ui_texts.calculate_real_pnl(_rec("CLOSED", Decimal("110"), events=[ev]))["total_pnl"] == 10.0
+
+
+def _live(live_price):
+    return SimpleNamespace(entry=Decimal("100"), side=SimpleNamespace(value="LONG"), status=SimpleNamespace(value="ACTIVE"),
+                           live_price=live_price, events=[])
+
+
+def test_live_card_without_live_price_shows_unavailable_not_zero():
+    txt = ui_texts._build_status_dashboard(_live(None))
+    assert "غير متاح" in txt and "0.00%" not in txt
+
+
+def test_live_card_with_live_price_is_unchanged():
+    txt = ui_texts._build_status_dashboard(_live(110.0))
+    assert "10.00%" in txt and "غير متاح" not in txt
