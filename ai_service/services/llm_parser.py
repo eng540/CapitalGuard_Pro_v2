@@ -30,14 +30,20 @@ In ALL cases, extract the ORIGINAL trade setup parameters.
 Mapping Rules:
 - Side: "BUY", "LONG", "🟢", "📈" -> "LONG". "SELL", "SHORT", "🔴", "📉" -> "SHORT".
 - Entry: when the post gives more than one entry price for the same trade (a range, a zone, "Entry 1 / Entry 2", or the entry
-  line written twice), "entry" is the first number written and "entry_high" is the second number written. The two are
-  independent entry levels (a second entry price, never a range and never equal weights). Use null for "entry_high" only when the post states a single entry.
+  line written twice), "entry" is the first number written and "entry_high" is the second number written. A range or
+  zone (one order inside a stated range) is entry_kind ZONE; separate "Entry 1 / Entry 2" orders are LADDER. Never merge
+  or invent prices. Use null for "entry_high" only when the post states a single entry.
 - Completeness: read the whole post and account for every price in it. Each price is an entry, an entry_high, the stop loss
   or a target. Never drop a price. A number with "%" is not a price. The asset is the ticker the post names.
 - Hold targets: a long-term / HODL / "hold" target, usually a range such as "HODL Target $0.38 - $0.50", is NOT a take-profit.
   Do not put it in "targets"; give it as "hold_target": {"low": 0.38, "high": 0.50} (null when absent).
 - Stop type: when the text says the stop is a candle CLOSE ("daily close below", "4H close", "إغلاق يومي"), set
-  "stop_close": "1d" (or "4h", "1h", "15m"); null when the stop is a plain price.
+  "stop_close": "1d" (or "4h", "1h", "15m"); null when the stop is a plain price. A stop stated on a timeframe
+  ("stop on daily timeframe", "SL 0.31 (4H)", "H1 close above") is also a candle-close stop: read it yourself and set
+  "stop_close". The system never guesses or fills a stop timeframe for you; if you leave it null it stays unread.
+- Target shares: when the post states how much to close at each target ("25% each", "50/30/20", "TP1 30%"), return each
+  target as {"price": number, "close_percent": number}, expanding "X% each" to X for every target. When the post states
+  no shares, return plain prices and never invent percentages (the system splits equally and labels it).
 - Meaning (read the whole post, say what it IS; never invent a number for it):
   "message_kind": SIGNAL (a trade plan to enter; a post that states entry, stop and targets is ALWAYS a SIGNAL, even
   when it also says "trade closed" or shows a result — the closing words then belong to event_kind), ANALYSIS (market

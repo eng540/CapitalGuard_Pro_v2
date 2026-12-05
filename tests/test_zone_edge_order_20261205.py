@@ -129,3 +129,13 @@ def test_each_phrase_counts_as_stated_split_and_leverage_range_is_shown_as_state
     from capitalguard.interfaces.telegram.leverage_text import extract_leverage
     assert extract_leverage("Lev - 10-20x (As per your Risk Management)") == "10-20x"
     assert extract_leverage("leverage 20x") == "20x"
+
+
+def test_model_prompts_match_d27_d28():
+    import sys
+    sys.path.insert(0, "ai_service")
+    from services.llm_parser import SYSTEM_PROMPT_TEXT
+    from services.image_parser import SYSTEM_PROMPT_VISION
+    assert "never a range" not in SYSTEM_PROMPT_TEXT and "ZONE" in SYSTEM_PROMPT_TEXT
+    assert "never guesses or fills a stop timeframe" in SYSTEM_PROMPT_TEXT and "X% each" in SYSTEM_PROMPT_TEXT
+    assert "Financial validation failed" not in SYSTEM_PROMPT_VISION and "must be less than" not in SYSTEM_PROMPT_VISION
