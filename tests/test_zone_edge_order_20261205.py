@@ -173,3 +173,9 @@ def test_image_caption_reaches_every_vision_payload_and_the_stop_frame_list_is_c
     I._CAPTION.set("")
     assert "Caption posted" not in str(I._build_openai_vision_payload("AAAA", "image/jpeg"))
     assert '"2h"' in SYSTEM_PROMPT_TEXT and '"30m"' in SYSTEM_PROMPT_TEXT
+
+
+def test_asset_spellings_of_one_symbol_are_not_a_candidate_conflict():
+    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
+    assert M.asset_base("HANAUSDT") == M.asset_base("#HANA") == M.asset_base("hana/usdt") == "HANA"
+    assert M.asset_base("QTUMUSDT") != M.asset_base("TLMUSDT")

@@ -64,6 +64,11 @@ class HistoricalSignalMaterializationService:
     """G5-only writer: materializes accepted drafts, never market outcomes or live entities."""
 
     REQUIRED_NEW = {"ASSET", "DIRECTION", "ENTRY"}
+    @staticmethod
+    def asset_base(value) -> str:
+        t = re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+        return re.sub(r"(USDT|USDC|BUSD|USD)$", "", t) or t
+
     UNIQUE_FIELDS = {"ASSET", "DIRECTION", "ENTRY", "STOP_LOSS", "LEVERAGE", "RISK_PERCENT", "MARKET"}
 
     @staticmethod
@@ -157,12 +162,18 @@ class HistoricalSignalMaterializationService:
         by_field: dict[str, list[HistoricalFinancialCandidate]] = {}
         for item in candidates:
             by_field.setdefault(item.field_type, []).append(item)
+        def _cmp(field, item):
+            v = str(self._candidate_value(item))
+            return self.asset_base(v) if field == "ASSET" else v   # "HANA" and "HANAUSDT" are one asset, not a conflict
         conflicting_fields = {
             field
             for field, items in by_field.items()
             if field in self.UNIQUE_FIELDS
-            and len({str(self._candidate_value(item)) for item in items}) > 1
+            and len({_cmp(field, item) for item in items}) > 1
         }
+        if "ASSET" in by_field and "ASSET" not in conflicting_fields and len(by_field["ASSET"]) > 1:
+            # keep the spelling that carries the quote currency, so the provider symbol resolves
+            by_field["ASSET"].sort(key=lambda it: 0 if re.search(r"(USDT|USDC|BUSD|USD)$", str(self._candidate_value(it)).upper()) else 1)
         if conflicting_fields and st_projection is None:
             fields = ",".join(sorted(conflicting_fields))
             raise HistoricalSignalMaterializationBlocked(
