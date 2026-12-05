@@ -71,6 +71,12 @@ def zone_levels(side: str, entry: Any, entry_high: Any) -> Optional[list]:
 ENTRY_EXPIRY = timedelta(days=7)
 
 
+def entry_has_expired(decision_time, at, filled: bool) -> bool:
+    """D29, the one decision: a pending order not filled by `at` (a candle or day start) expires when
+    `at` reaches decision_time + ENTRY_EXPIRY. A filled order never expires."""
+    return (not filled) and at >= decision_time + ENTRY_EXPIRY
+
+
 def split_is_stated(targets: Sequence[dict]) -> bool:
     """True only when the close split is the post's own: one target, or every target carries pct_observed True.
     A missing marker means unknown provenance, never presumed stated (same rule as the AI routing record)."""
@@ -169,7 +175,7 @@ def simulate_zones(
         if None in (o, hi, lo, cl):
             continue
         last_close = cl
-        if c.open_time >= decision_time + ENTRY_EXPIRY and not any(t.fill_price is not None for t in tr):
+        if entry_has_expired(decision_time, c.open_time, any(t.fill_price is not None for t in tr)):
             for t in tr:
                 t.cancelled = True
             entry_expired = True   # D29: no zone filled within the expiry: no trade, no events, no P/L

@@ -16,7 +16,18 @@ def C(minutes, o, h, l, c):
 
 def test_constant_is_seven_days_and_single_source():
     from capitalguard.application.services import historical_market_replay_service as m
-    assert ENTRY_EXPIRY == timedelta(days=7) and m.ENTRY_EXPIRY is ez.ENTRY_EXPIRY
+    assert ENTRY_EXPIRY == timedelta(days=7) and m.entry_has_expired is ez.entry_has_expired
+
+
+def test_one_function_boundary_and_no_other_copy():
+    import inspect, re
+    from capitalguard.application.services import historical_market_replay_service as m
+    t = T0
+    assert ez.entry_has_expired(t, t + ENTRY_EXPIRY, False) is True
+    assert ez.entry_has_expired(t, t + ENTRY_EXPIRY - timedelta(seconds=1), False) is False
+    assert ez.entry_has_expired(t, t + ENTRY_EXPIRY * 3, True) is False
+    assert "+ ENTRY_EXPIRY" not in inspect.getsource(m)   # the replay service holds no copy of the rule
+    assert inspect.getsource(ez).count("+ ENTRY_EXPIRY") == 1
 
 
 def test_a_touch_after_expiry_is_no_entry_and_a_touch_before_still_fills():
