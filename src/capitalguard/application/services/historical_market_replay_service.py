@@ -44,7 +44,7 @@ NO_EVIDENCE_REASON = "Historical candle provider returned no evidence"
 
 # Owner decision 63547638 (register D29): a pending order that is not filled within this time of the post expires: no trade,
 # no events, no P/L. One named constant, easy to change.
-from capitalguard.application.services.entry_zones import ENTRY_EXPIRY  # noqa: E402  (one constant, D29)
+from capitalguard.application.services.entry_zones import entry_has_expired  # noqa: E402  (one constant, D29)
 
 
 def entry_is_immediate(direction: str, entry, reference_price) -> bool:
@@ -812,7 +812,7 @@ class HistoricalMarketReplayService:
                 day = planner.day_start(day_candle.open_time)
                 if day < macro_start or day >= end_utc:
                     continue
-                if not state.activated and day >= self._utc(signal.decision_timestamp) + ENTRY_EXPIRY:
+                if entry_has_expired(self._utc(signal.decision_timestamp), day, bool(state.activated)):
                     self._entry_expired = True   # D29: the pending order expired unfilled; no later day may fill it
                     break
                 is_day_zero = day == macro_start
@@ -1352,7 +1352,7 @@ class HistoricalMarketReplayService:
         for candle in eligible_candles:
             clock.advance_to(self._utc(candle.open_time)); candle_time=clock.current_time
             if closed: continue
-            if not activated and candle_time >= self._utc(signal.decision_timestamp) + ENTRY_EXPIRY:
+            if entry_has_expired(self._utc(signal.decision_timestamp), candle_time, bool(activated)):
                 closed=True; self._entry_expired = True; continue   # D29: expired unfilled
             _stop_gates_pending = stop is not None and (reference_price is None or (str(signal.side or "").upper()=="LONG" and reference_price > stop) or (str(signal.side or "").upper()=="SHORT" and reference_price < stop))
             if not activated and _stop_gates_pending and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)):
