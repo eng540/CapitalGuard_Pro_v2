@@ -339,10 +339,13 @@ def test_rate_limit_diag_numbers_and_tokens_only_never_secrets():
     assert "via" in names
     for banned in ("authorization", "cookie", "set-cookie", "x-api-key"):
         assert banned not in names
+    assert d["other_headers"] == 4                       # the four sensitive names: counted, never named
     joined = ",".join(str(v) for v in d.values())
     for secret in ("fake-secret-aaa111", "fake-secret-bbb222", "fake-secret-ccc333",
                    "fake-secret-ddd444", "fake-secret-eee555"):
         assert secret not in joined
+    assert "1.1 google" not in joined                    # the Via VALUE is never a diag value
+    assert "utf-8" not in joined                         # content-type parameters are never a diag value
 
 
 def test_rate_limit_diag_body_shapes_and_never_raises():
@@ -390,13 +393,48 @@ def test_429_warning_carries_response_diagnostics_and_still_never_secrets(monkey
     assert f"body_chars={len(raw)}" in msg
     assert "body_shape=html_like" in msg
     assert "content_type=text/html" in msg
-    assert "headers=content-type,retry-after,server,via" in msg  # safe names only, none of the sensitive ones
+    assert "headers=content-type,retry-after,server,via" in msg  # allowlisted names only
+    assert "other_headers=4" in msg                  # Authorization/Cookie/Set-Cookie/X-Api-Key: counted, never named
     assert "rate_headers=retry-after=17" in msg
     assert "host_class=google" in msg
     assert "server=gfe#v2" in msg                    # sanitized: space replaced by the fixed token
     for r in caplog.records:
         m = r.getMessage()
         for secret in ("fake-secret-hdr-445566", "fake-secret-hdr-778899", "fake-secret-hdr-101010",
-                       "fake-secret-hdr-121212", "fake-secret-body-131313", user_text, raw):
+                       "fake-secret-hdr-121212", "fake-secret-body-131313", user_text, raw,
+                       "1.1 google", "utf-8"):       # no disallowed header VALUE either (Via value, ct parameters)
             assert secret not in m
         assert r.exc_info is None
+
+
+# ---- shape proof: every diag value matches its allowed format; unlisted names are counted, never named ----
+
+def test_diag_values_match_the_allowed_shapes_and_unlisted_names_are_counted():
+    import re as _re
+    token = _re.compile(r"[A-Za-z0-9./-]{1,40}")
+    rate = _re.compile(r"[a-z0-9-]+=[0-9]+(\.[0-9]+)?(,[a-z0-9-]+=[0-9]+(\.[0-9]+)?)*")
+    headers = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Retry-After": "9",
+        "Server": "ESF",
+        "Via": "1.1 google",
+        "X-Session-Id": "fake-secret-sess-1",
+        "X-Csrf": "fake-secret-csrf-2",
+    }
+    d = parsing_utils._rate_limit_diag(headers, None, "<html>x</html>")
+    assert isinstance(d["body_chars"], int) and d["body_chars"] >= 0
+    assert isinstance(d["body_json"], bool)
+    assert d["body_shape"] in {"none", "json_dict", "json_non_dict", "html_like", "other_text"}
+    assert d["host_class"] in {"google", "proxy", "other", "unknown"}
+    assert isinstance(d["other_headers"], int)
+    for field in ("content_type", "server"):
+        assert d[field] == "none" or token.fullmatch(d[field])
+    names = [] if d["header_names"] == "none" else d["header_names"].split(",")
+    for n in names:
+        assert parsing_utils._allowed_name(n)
+    assert d["rate_headers"] == "none" or rate.fullmatch(d["rate_headers"])
+    assert d["other_headers"] == 2                        # x-session-id and x-csrf: counted, never named
+    assert "x-session-id" not in d["header_names"] and "x-csrf" not in d["header_names"]
+    joined = ",".join(str(v) for v in d.values())
+    for leaked in ("1.1 google", "utf-8", "fake-secret-sess-1", "fake-secret-csrf-2"):
+        assert leaked not in joined

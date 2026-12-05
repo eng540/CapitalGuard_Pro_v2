@@ -276,11 +276,12 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
                 d = diag or {}
                 log.warning("AI text route rate limited route=%s status=%s quota_id=%s retry_after_seconds=%s "
                             "body_json=%s detail_types=%s retry_word=%s body_chars=%s body_shape=%s "
-                            "content_type=%s headers=%s rate_headers=%s host_class=%s server=%s",
+                            "content_type=%s headers=%s other_headers=%s rate_headers=%s host_class=%s server=%s",
                             route.route_name, status, _quota_id(body), retry_hint,
                             isinstance(body, dict), _error_detail_types(body), _mentions_retry(body),
                             d.get("body_chars"), d.get("body_shape"), d.get("content_type"),
-                            d.get("header_names"), d.get("rate_headers"), d.get("host_class"), d.get("server"))
+                            d.get("header_names"), d.get("other_headers"), d.get("rate_headers"),
+                            d.get("host_class"), d.get("server"))
                 if retry_hint is not None:
                     retry_hints.append(retry_hint)
             else:

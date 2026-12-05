@@ -325,6 +325,17 @@ def _mentions_retry(body) -> bool:
 _TOKEN_SAFE_RE = re.compile(r"[^A-Za-z0-9./-]")
 _SENSITIVE_NAME_PARTS = ("auth", "cookie", "key", "token", "secret")
 
+# The only header NAMES a 429 diagnostic may log: an allowlist, not a substring filter. Anything else is
+# counted once in other_headers and never named.
+_ALLOWED_HEADER_NAMES = frozenset({
+    "content-type", "content-length", "server", "via", "date", "retry-after", "alt-svc", "cf-ray",
+})
+_ALLOWED_HEADER_PREFIXES = ("x-ratelimit-", "ratelimit-", "x-goog-", "x-envoy-")
+
+
+def _allowed_name(name: str) -> bool:
+    return name in _ALLOWED_HEADER_NAMES or name.startswith(_ALLOWED_HEADER_PREFIXES)
+
 
 def _safe_token(value, cap: int = 40):
     """A header value reduced to a log-safe token: at most `cap` chars, letters/digits/dot/dash/slash kept,
@@ -393,8 +404,17 @@ def _rate_limit_diag(headers, body, raw_text) -> dict:
         lower = {}
         for k, v in raw_items:
             lower[str(k).strip().lower()] = v
-        names = {n for n in lower if n and not any(part in n for part in _SENSITIVE_NAME_PARTS)}
+        names = set()
+        other = 0
+        for n in lower:
+            if not n:
+                continue
+            if _allowed_name(n):
+                names.add(n)
+            else:
+                other += 1
         diag["header_names"] = ",".join(sorted(names)) or "none"
+        diag["other_headers"] = other
         ct = lower.get("content-type")
         diag["content_type"] = _safe_token(str(ct).split(";")[0].strip().lower() if ct else "") or "none"
         nums = []
@@ -409,7 +429,7 @@ def _rate_limit_diag(headers, body, raw_text) -> dict:
         diag["server"] = _safe_token(server or "") or "none"
     except Exception:
         return {"body_chars": None, "body_json": isinstance(body, dict), "body_shape": "unknown",
-                "header_names": "none", "content_type": "none", "rate_headers": "none",
+                "header_names": "none", "other_headers": 0, "content_type": "none", "rate_headers": "none",
                 "host_class": "unknown", "server": "none"}
     return diag
 
