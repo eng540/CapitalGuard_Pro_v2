@@ -42,6 +42,11 @@ NO_EVIDENCE_REASON = "Historical candle provider returned no evidence"
 # The immediate-execution switch lives in entry_zones.IMMEDIATE_EXECUTION_ENABLED (one switch for the replay and the zones model).
 
 
+# Owner decision 63547638 (register D29): a pending order that is not filled within this time of the post expires: no trade,
+# no events, no P/L. One named constant, easy to change.
+from capitalguard.application.services.entry_zones import ENTRY_EXPIRY  # noqa: E402  (one constant, D29)
+
+
 def entry_is_immediate(direction: str, entry, reference_price) -> bool:
     d = str(direction or "").upper()
     from . import entry_zones as _ez
@@ -719,6 +724,7 @@ class HistoricalMarketReplayService:
         )
         day_zero_incomplete = False
         self._stop_before_entry = False
+        self._entry_expired = False
         if day_zero_window is not None:
             minute_fetch = getattr(provider, "fetch_minute_day", None)
             if minute_fetch is None:
@@ -806,6 +812,9 @@ class HistoricalMarketReplayService:
                 day = planner.day_start(day_candle.open_time)
                 if day < macro_start or day >= end_utc:
                     continue
+                if not state.activated and day >= self._utc(signal.decision_timestamp) + ENTRY_EXPIRY:
+                    self._entry_expired = True   # D29: the pending order expired unfilled; no later day may fill it
+                    break
                 is_day_zero = day == macro_start
                 if is_day_zero:
                     critical = True
@@ -917,6 +926,8 @@ class HistoricalMarketReplayService:
             run.status = "COMPLETED"; run.termination_reason = "STOP_BEFORE_ENTRY" if getattr(self, "_stop_before_entry", False) else "LIFECYCLE_COMPLETED"; run.exit_timestamp = getattr(terminal_event, "event_timestamp", None)
         elif state.activated:
             run.status = "COMPLETED"; run.termination_reason = "HORIZON_REACHED_ACTIVE"; run.exit_timestamp = end_utc
+        elif getattr(self, "_entry_expired", False):
+            run.status = "COMPLETED"; run.termination_reason = "ENTRY_EXPIRED"; run.exit_timestamp = None
         else:
             run.status = "COMPLETED"; run.termination_reason = "HORIZON_REACHED_UNTRIGGERED"; run.exit_timestamp = end_utc
 
@@ -956,7 +967,7 @@ class HistoricalMarketReplayService:
             "event_ids": [event.id for event in all_events], "event_count": len(all_events),
             "events": [{"id": event.id, "type": event.event_type, "timestamp": event.event_timestamp.isoformat(), "price": str(event.price) if event.price is not None else None, "replay_status": event.replay_status, "confidence": str(event.event_confidence), "data": event.event_data} for event in all_events],
             "ambiguity_status": run.ambiguity_status, "lifecycle_status": state.lifecycle_state, "pnl_percentage": "0" if state.lifecycle_state == "PENDING_ORDER" else None,
-            "termination_reason": run.termination_reason,
+            "termination_reason": run.termination_reason, "entry_expired": bool(getattr(self, "_entry_expired", False)),
             "exit_timestamp": run.exit_timestamp.isoformat() if run.exit_timestamp else None,
             "evidence_metadata": {"resolution_mode": "HYBRID_MACRO_DRILLDOWN", "macro_chunk_days": 365, "critical_days_count": len(drilldown_days)},
             "source_lifecycle": source_lifecycle,
@@ -1341,6 +1352,8 @@ class HistoricalMarketReplayService:
         for candle in eligible_candles:
             clock.advance_to(self._utc(candle.open_time)); candle_time=clock.current_time
             if closed: continue
+            if not activated and candle_time >= self._utc(signal.decision_timestamp) + ENTRY_EXPIRY:
+                closed=True; self._entry_expired = True; continue   # D29: expired unfilled
             _stop_gates_pending = stop is not None and (reference_price is None or (str(signal.side or "").upper()=="LONG" and reference_price > stop) or (str(signal.side or "").upper()=="SHORT" and reference_price < stop))
             if not activated and _stop_gates_pending and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)):
                 closed=True; self._pre_fill_invalidated = True; continue  # opens beyond the stop before any fill: no entry, the stop wins (same rule as the zones model)

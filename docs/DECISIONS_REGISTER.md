@@ -88,3 +88,8 @@ Status: DONE (implemented + test), TODO (decided, implementation open, strict xf
   stop_close_frame_unread). (b) The ai-service consistency check never voids the model's reading: it stamps named
   review_flags and the reading travels on for the bot gate to name. (c) Unstated target percentages stay unstated (equal
   split by target count per D01/59212842, labelled); a single target is 100%; never a forced "last target 100%".
+
+D29 (owner 63547638, 2026-12-05): "no pending order stays pending" = YES. A pending order not filled within 7 days of the post time
+expires: status "انتهت الصلاحية", no trade, no events, no P/L. The duration was not stated by the owner; 7 days was proposed by main and
+not objected to. One constant: `entry_zones.ENTRY_EXPIRY` (shared by the replay engine, the daily/minute adaptive path and the zone model).
+Guard tests: tests/test_entry_expiry_d29_20261205.py.

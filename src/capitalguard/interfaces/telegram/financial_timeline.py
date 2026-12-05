@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 
 _LIFECYCLE_LABELS = {
     "PENDING_ORDER": "أمر معلق — لم يتفعل الدخول",
+    "ENTRY_EXPIRED": "انتهت الصلاحية — لم يُملأ الأمر خلال 7 أيام من النشر",
     "ACTIVE_POSITION": "صفقة نشطة — الدخول تحقق ولم تُغلق بعد",
     "CLOSED_STOP": "صفقة مغلقة عند وقف الخسارة",
     "CLOSED_TARGETS": "صفقة مغلقة بتحقيق الأهداف",
@@ -127,6 +128,8 @@ def format_financial_replay_result(replay: Mapping[str, Any] | None, *, events: 
     replay = replay or {}
     lifecycle = str(replay.get("lifecycle_status") or replay.get("lifecycle_state") or "").upper() or "UNKNOWN"
     status = str(replay.get("replay_status") or replay.get("status") or "").upper()
+    if lifecycle == "PENDING_ORDER" and (replay.get("entry_expired") or str(replay.get("termination_reason") or "").upper() == "ENTRY_EXPIRED"):
+        lifecycle = "ENTRY_EXPIRED"   # D29
     lines = ["<b>📊 النتيجة المالية للمحاكاة</b>", f"الحالة المالية: <code>{_text(_LIFECYCLE_LABELS.get(lifecycle, lifecycle))}</code>"]
     if status == "COMPLETED_UNVERIFIABLE":
         lines.append("المحاكاة: <code>COMPLETED_UNVERIFIABLE</code> — اكتملت مع تعذر التحقق الكامل من ترتيب بعض الأحداث اللحظية.")
@@ -145,10 +148,12 @@ def format_financial_replay_result(replay: Mapping[str, Any] | None, *, events: 
             lines.append(f"النتيجة الصافية: <code>{value:+.2f}%</code> ({marker})")
         except (TypeError, ValueError):
             lines.append(f"النتيجة الصافية: <code>{_text(net_pnl)}</code>")
-    elif lifecycle == "PENDING_ORDER":
+    elif lifecycle in ("PENDING_ORDER", "ENTRY_EXPIRED"):
         lines.append("النتيجة الصافية: <code>0.00%</code> — لم يدخل رأس المال حيز المخاطرة.")
     timeline = format_events_timeline(events if events is not None else _replay_events(replay))
-    if lifecycle == "PENDING_ORDER" and not timeline:
+    if lifecycle == "ENTRY_EXPIRED" and not timeline:
+        lines += ["", "<b>📜 سجل مسار التوصية</b>", "▫️ انتهت صلاحية الأمر المعلق: لم يلامس السعر نقطة الدخول خلال 7 أيام من وقت النشر؛ لم تُفتح صفقة ولا أحداث ولا ربح أو خسارة."]
+    elif lifecycle == "PENDING_ORDER" and not timeline:
         lines += ["", "<b>📜 سجل مسار التوصية</b>", "▫️ لم يلامس السعر نقطة الدخول خلال الأفق التاريخي المتحقق؛ لم تُفتح صفقة."]
     elif timeline:
         lines += ["", "<b>📜 سجل مسار الصفقة والأحداث</b>", *timeline]

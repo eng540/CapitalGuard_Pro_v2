@@ -67,6 +67,10 @@ def zone_levels(side: str, entry: Any, entry_high: Any) -> Optional[list]:
     return [("UPPER", high), ("MIDDLE", (low + high) / 2), ("LOWER", low)]
 
 
+# Owner decision 63547638 (register D29): an unfilled pending order expires this long after the post. ONE named constant.
+ENTRY_EXPIRY = timedelta(days=7)
+
+
 def split_is_stated(targets: Sequence[dict]) -> bool:
     """True only when the close split is the post's own: one target, or every target carries pct_observed True.
     A missing marker means unknown provenance, never presumed stated (same rule as the AI routing record)."""
@@ -149,6 +153,7 @@ def simulate_zones(
     stop_hit_at = None
     last_target_at = None
     last_close = None
+    entry_expired = False
 
     def plan_for_fill() -> dict:
         rest = [i for i in range(len(tvals)) if not touched[i]]
@@ -164,6 +169,11 @@ def simulate_zones(
         if None in (o, hi, lo, cl):
             continue
         last_close = cl
+        if c.open_time >= decision_time + ENTRY_EXPIRY and not any(t.fill_price is not None for t in tr):
+            for t in tr:
+                t.cancelled = True
+            entry_expired = True   # D29: no zone filled within the expiry: no trade, no events, no P/L
+            break
         gap_through_stop = (o <= stop) if is_long else (o >= stop)
         # 1) fills. A candle that opens beyond the stop gives no entry: the stop wins (rule).
         if not gap_through_stop:
@@ -291,6 +301,7 @@ def simulate_zones(
         "average_entry": str(avg) if avg is not None else None,
         "r_unit_points": str(r_unit),
         "split_stated": stated,
+        "entry_expired": entry_expired,
         "r_multiple": str((pnl_total / r_unit).quantize(q)) if show_r else None,
         "realized_r": str((pnl_points / r_unit).quantize(q)) if show_realized else None,
         "pnl_points": str(pnl_total.quantize(q)) if show_r else None,

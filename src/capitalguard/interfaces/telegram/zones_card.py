@@ -61,7 +61,9 @@ def _edge_lines(z: dict) -> list:
     out.append(f"النطاق: <code>{_t(z.get('zone_low'))}</code> — <code>{_t(z.get('zone_high'))}</code> · حافة التنفيذ: <code>{_t(z.get('edge'))}</code>")
     row = (z.get("zones") or [{}])[0]
     st = row.get("state")
-    if z.get("state") == "MISSED":
+    if z.get("entry_expired"):
+        out.append("انتهت الصلاحية: لم تُلمس الحافة خلال 7 أيام من النشر، فلا صفقة ولا أحداث ولا ربح أو خسارة")
+    elif z.get("state") == "MISSED":
         out.append("فاتت: بلغ السعر هدفاً قبل لمس الحافة، أُلغي الأمر")
     elif st == "FILLED":
         t = str(row.get("fill_time") or "")[11:16]
