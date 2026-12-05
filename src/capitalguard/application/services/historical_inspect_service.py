@@ -84,6 +84,16 @@ def ops_counters(session) -> str:
         rows = session.query(model.status, func.count(model.id), func.max(ts_col)).group_by(model.status).all()
         return [f"{s}={n} آخر={t.isoformat() if t else '-'}" for s, n, t in rows] or ["لا صفوف"]
 
+    open_jobs = (
+        session.query(AiRetryJob.status, AiRetryJob.last_error_code, func.count(AiRetryJob.id), func.min(AiRetryJob.attempts),
+                      func.max(AiRetryJob.attempts), func.min(AiRetryJob.next_attempt_at), func.min(AiRetryJob.created_at))
+        .filter(AiRetryJob.status.in_(("QUEUED", "RUNNING", "EXHAUSTED")))
+        .group_by(AiRetryJob.status, AiRetryJob.last_error_code).all()
+    )
+    open_lines = [
+        f"  {st} خطأ={err or '-'} عدد={n} محاولات={lo}..{hi} أقدم موعد={nx.isoformat() if nx else '-'} أقدم إنشاء={cr.isoformat() if cr else '-'}"
+        for st, err, n, lo, hi, nx, cr in open_jobs
+    ]
     zero = (
         session.query(func.count(UserTrade.id))
         .filter(UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.close_price.isnot(None))
@@ -94,5 +104,6 @@ def ops_counters(session) -> str:
     return "\n".join(
         ["ai_retry_jobs: " + " | ".join(_by_status(AiRetryJob, AiRetryJob.updated_at)),
          "publication_deliveries: " + " | ".join(_by_status(PublicationDelivery, PublicationDelivery.updated_at)),
+         "ai_retry مفتوحة:" + ("\n" + "\n".join(open_lines) if open_lines else " لا شيء"),
          f"صفقات مغلقة: {closed or 0} ، منها بسعر إغلاق وPnL فارغ/صفر: {zero or 0}"]
     )
