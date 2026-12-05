@@ -121,7 +121,7 @@ def test_image_file_gone_is_final_not_endless(db, monkeypatch):
     meta = {"intake_mode": "DIRECT_AUTO", "ai_read_failure": {"class": "provider_unavailable"}, "media": {"file_id": "F"}}
     _add(db, meta=meta)
 
-    async def gone(self, user_id, file_id):
+    async def gone(self, user_id, file_id, **kw):
         return {"status": "error", "error_code": "telegram_file_unavailable"}
 
     monkeypatch.setattr("capitalguard.application.services.image_parsing_service.ImageParsingService.parse_image_from_file_id", gone)
@@ -176,7 +176,7 @@ def test_image_error_other_than_file_gone_is_temporary(db, monkeypatch):
     meta = {"intake_mode": "DIRECT_AUTO", "ai_read_failure": {"class": "provider_unavailable"}, "media": {"file_id": "F"}}
     _add(db, meta=meta)
 
-    async def odd(self, user_id, file_id):
+    async def odd(self, user_id, file_id, **kw):
         return {"status": "error", "error_code": "ai_http_error"}
 
     monkeypatch.setattr("capitalguard.application.services.image_parsing_service.ImageParsingService.parse_image_from_file_id", odd)
@@ -214,7 +214,7 @@ def test_image_success_runs_materialization_in_a_worker_thread_with_its_own_loop
     _add(db, meta=meta)
     seen = {}
 
-    async def ok(self, user_id, file_id):
+    async def ok(self, user_id, file_id, **kw):
         return {"status": "success", "data": {}}
 
     async def fake_materialize(session, user, receipt, image_result=None):

@@ -38,7 +38,7 @@ Mapping Rules:
 - Hold targets: a long-term / HODL / "hold" target, usually a range such as "HODL Target $0.38 - $0.50", is NOT a take-profit.
   Do not put it in "targets"; give it as "hold_target": {"low": 0.38, "high": 0.50} (null when absent).
 - Stop type: when the text says the stop is a candle CLOSE ("daily close below", "4H close", "إغلاق يومي"), set
-  "stop_close": "1d" (or "4h", "1h", "15m"); null when the stop is a plain price. A stop stated on a timeframe
+  "stop_close": "1d" (or "4h", "2h", "1h", "30m", "15m"; "/1D" after a stop price also means 1d); null when the stop is a plain price. A stop stated on a timeframe
   ("stop on daily timeframe", "SL 0.31 (4H)", "H1 close above") is also a candle-close stop: read it yourself and set
   "stop_close". The system never guesses or fills a stop timeframe for you; if you leave it null it stays unread.
 - Target shares: when the post states how much to close at each target ("25% each", "50/30/20", "TP1 30%"), return each
@@ -67,7 +67,7 @@ Output Format (Strict JSON):
   "entry_high": null,  // second independent entry level, or null
   "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
   "hold_target": null, // {"low": number, "high": number} or null
-  "stop_close": null,  // "1d" | "4h" | "1h" | "15m" or null
+  "stop_close": null,  // "1d" | "4h" | "2h" | "1h" | "30m" | "15m" or null
   "message_kind": "SIGNAL", // SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
   "entry_kind": "LIMIT",    // MARKET | LIMIT | ZONE | LADDER or null
   "event_kind": "INITIAL"   // INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED

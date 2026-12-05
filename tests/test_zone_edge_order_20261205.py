@@ -160,3 +160,16 @@ def test_parse_decimal_token_accepts_exponent_form():
     from decimal import Decimal
     from services.parsing_utils import parse_decimal_token as p
     assert p("3.6e-06") == Decimal("0.0000036") and p("1e-05") == Decimal("0.00001") and p("0.0000036") == Decimal("0.0000036")
+
+
+def test_image_caption_reaches_every_vision_payload_and_the_stop_frame_list_is_complete():
+    import sys
+    sys.path.insert(0, "ai_service")
+    from services import image_parser as I
+    from services.llm_parser import SYSTEM_PROMPT_TEXT
+    I._CAPTION.set("Stop 4H close below 1.2")
+    for build in (I._build_google_vision_payload, I._build_openai_vision_payload, I._build_claude_vision_payload):
+        assert "Stop 4H close below 1.2" in str(build("AAAA", "image/jpeg"))
+    I._CAPTION.set("")
+    assert "Caption posted" not in str(I._build_openai_vision_payload("AAAA", "image/jpeg"))
+    assert '"2h"' in SYSTEM_PROMPT_TEXT and '"30m"' in SYSTEM_PROMPT_TEXT

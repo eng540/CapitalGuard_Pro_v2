@@ -108,7 +108,7 @@ def test_all_routes_answering_no_signal_stays_a_plain_content_verdict(monkeypatc
 
 
 def test_parsing_manager_carries_the_count(monkeypatch):
-    async def fake(image_url):
+    async def fake(image_url, **kw):
         return {"__error_code__": "provider_unavailable", "no_signal_routes": 3}
 
     monkeypatch.setattr(parsing_manager.image_parser, "parse_with_vision", fake)

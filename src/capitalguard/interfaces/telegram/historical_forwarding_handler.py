@@ -142,7 +142,7 @@ async def _materialize_historical_content(db_session, db_user, receipt: Historic
     file_id = media.get("file_id")
     try:
         if file_id and image_result is None:
-            image_result = await ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id))
+            image_result = await ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id), caption=getattr(receipt, "raw_text", None))
         if file_id and isinstance(image_result, dict) and image_result.get("status") == "error" and image_result.get("error_code") in ("provider_unavailable", "provider_rate_limited"):
             # Marker only (a class, never provider text): lets the deferred re-read find a receipt the provider could not read.
             _m = dict(receipt.metadata_json or {})
@@ -1262,7 +1262,7 @@ async def direct_historical_forward_handler(
     if file_id and (decision is None or not decision.stage):
         # Photo whose text (if any) did not carry the signal: classify the image BEFORE staging.
         image_decision = await route_image(
-            lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id)),
+            lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id), caption=getattr(forwarded_input, "raw_text", None)),
             chart_levels_allowed=chart_levels_allowed_for(message.chat_id),  # lab review chats only; decision layer
         )
         log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)

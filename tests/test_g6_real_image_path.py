@@ -140,7 +140,7 @@ async def test_historical_handler_helper_runs_file_id_to_semantic_materializatio
     receipt.metadata_json = {"media": {"media_type": "PHOTO", "file_id": "telegram-photo-file-2", "media_unique_id": "telegram-photo-unique-2"}}
     revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=receipt)
     payload = {"status": "success", "data": {"asset": "BTCUSDT", "market": "Futures", "side": "LONG", "entry": "77000", "stop_loss": "76000", "targets": [{"price": "78000", "close_percent": 100.0}], "leverage": "5"}}
-    async def fake_parse(self, user_id, file_id):
+    async def fake_parse(self, user_id, file_id, **kw):
         assert user_id == 99; assert file_id == "telegram-photo-file-2"; return payload
     monkeypatch.setattr("capitalguard.interfaces.telegram.historical_forwarding_handler.ImageParsingService.parse_image_from_file_id", fake_parse)
     result = await _materialize_historical_content(db_session, SimpleNamespace(id=99), receipt)
@@ -162,7 +162,7 @@ async def test_historical_handler_helper_preserves_text_image_conflict(db_sessio
     receipt.raw_text = "BTCUSDT Futures LONG Entry 77K SL 76K TP 78K"
     receipt.metadata_json = {"media": {"media_type": "PHOTO", "file_id": "telegram-photo-conflict", "media_unique_id": "telegram-photo-conflict-unique"}}
     image_payload = {"status": "success", "data": {"asset": "BTCUSDT", "market": "Futures", "side": "LONG", "entry": "78000", "stop_loss": "76000", "targets": [{"price": "79000", "close_percent": 100.0}], "leverage": "5"}}
-    async def fake_parse(self, user_id, file_id):
+    async def fake_parse(self, user_id, file_id, **kw):
         assert user_id == 99; assert file_id == "telegram-photo-conflict"; return image_payload
     monkeypatch.setattr("capitalguard.interfaces.telegram.historical_forwarding_handler.ImageParsingService.parse_image_from_file_id", fake_parse)
     result = await _materialize_historical_content(db_session, SimpleNamespace(id=99), receipt)

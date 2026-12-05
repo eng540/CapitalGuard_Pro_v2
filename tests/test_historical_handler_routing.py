@@ -58,7 +58,7 @@ class Env:
         class Img:
             calls = 0
 
-            async def parse_image_from_file_id(s, uid, fid):
+            async def parse_image_from_file_id(s, uid, fid, **kw):
                 Img.calls += 1
                 if isinstance(image, Exception):
                     raise image
@@ -159,7 +159,7 @@ def test_photo_with_non_signal_caption_is_judged_by_the_image_not_the_caption(mo
 
 def _real_materialize_env(monkeypatch, parse_calls):
     class Img:
-        async def parse_image_from_file_id(self, uid, fid):
+        async def parse_image_from_file_id(self, uid, fid, **kw):
             parse_calls.append(fid)
             return {"status": "success", "data": {"asset": "X"}}
 

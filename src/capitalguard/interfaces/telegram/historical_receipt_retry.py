@@ -215,7 +215,7 @@ async def attempt(receipt_id: int, bot) -> str:
             from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
             from capitalguard.interfaces.telegram.historical_forwarding_handler import _materialize_historical_content
 
-            result = await ImageParsingService().parse_image_from_file_id(job["user_id"], str(job["file_id"]))
+            result = await ImageParsingService().parse_image_from_file_id(job["user_id"], str(job["file_id"]), caption=job.get("raw_text"))
             if isinstance(result, dict) and result.get("status") == "error" and result.get("error_code") in IMAGE_FINAL_CODES:
                 terminal = True  # the file is gone: final, no endless retry (any other error is temporary and counts as a try)
             elif not (isinstance(result, dict) and result.get("status") == "error"):

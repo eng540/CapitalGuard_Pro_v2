@@ -269,7 +269,7 @@ async def test_image_handler_critical_error_static_reply(monkeypatch, caplog):
     _install_common_fakes(monkeypatch)
 
     class BoomImgService:
-        async def parse_image_from_file_id(self, user_id, file_id):
+        async def parse_image_from_file_id(self, user_id, file_id, **kw):
             raise RuntimeError(SECRET)
 
     monkeypatch.setattr(fph, "get_service", lambda *a, **k: BoomImgService())

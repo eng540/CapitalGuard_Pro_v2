@@ -228,7 +228,7 @@ async def parse_trade_image(request: ImageParseRequest):
     """
     log.info("Received image parse request for user %s, source=%s", request.user_id, redact_sensitive_url(request.image_url).split("/file/")[0])
     try:
-        manager = ParsingManager(user_id=request.user_id, image_url=str(request.image_url))
+        manager = ParsingManager(user_id=request.user_id, image_url=str(request.image_url), caption=getattr(request, "caption", None))
         result_dict = await manager.analyze_image()
         if result_dict.get("error_code") in {"provider_rate_limited", "provider_unavailable"}:
             headers = {"Retry-After": "5"}

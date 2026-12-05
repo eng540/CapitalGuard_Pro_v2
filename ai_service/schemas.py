@@ -25,6 +25,7 @@ class ImageParseRequest(BaseModel):
     """
     user_id: int = Field(..., description="المعرف الداخلي (DB ID) للمستخدم الذي قام بالرفع")
     image_url: HttpUrl = Field(..., description="رابط URL العام والمؤقت لصورة التوصية")
+    caption: Optional[str] = Field(None, max_length=4000, description="Text posted with the image (same post); read together with it")
 
 # ❌ REMOVED: CorrectionRequest
 # ❌ REMOVED: TemplateSuggestRequest
