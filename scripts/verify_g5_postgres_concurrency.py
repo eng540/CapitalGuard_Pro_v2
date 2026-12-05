@@ -6,7 +6,7 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 
 from capitalguard.application.services.historical_signal_materialization_service import (
@@ -71,5 +71,26 @@ def main() -> None:
     print("G5 PostgreSQL concurrency verification: PASS")
 
 
+def verify_awaiting_claim_concurrency(database_url: str) -> None:
+    """Deferred-read single-writer claim under real PostgreSQL concurrency (Waffar review of the deferred-read
+    gate). Runs ONLY here, in the fresh-postgres-migration CI job against the disposable cluster: no skip path —
+    a missing or unreachable database raises and fails this script, and with it the CI job."""
+    from sqlalchemy.engine import make_url
+
+    from tests.test_historical_awaiting_claim_pg_concurrency import run_two_writer_claim_check
+
+    admin = create_engine(database_url, isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as conn:
+            conn.execute(text("DROP DATABASE IF EXISTS cg_test_awaiting"))
+            conn.execute(text("CREATE DATABASE cg_test_awaiting"))
+    finally:
+        admin.dispose()
+    test_url = make_url(database_url).set(database="cg_test_awaiting")
+    run_two_writer_claim_check(test_url)
+    print("Deferred-read claim concurrency (real PostgreSQL): PASS")
+
+
 if __name__ == "__main__":
     main()
+    verify_awaiting_claim_concurrency(os.environ["DATABASE_URL"])
