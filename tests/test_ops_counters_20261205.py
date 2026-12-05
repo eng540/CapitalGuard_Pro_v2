@@ -33,3 +33,11 @@ def test_command_registered_admin_only():
     import inspect
     from capitalguard.interfaces.telegram import admin_commands as a
     assert 'CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter)' in inspect.getsource(a)
+
+
+def test_open_retry_jobs_show_attempts_error_and_due_time():
+    s = _session()
+    s.add(AiRetryJob(update_id=3, telegram_user_id=1, chat_id=1, status="QUEUED", attempts=4, last_error_code="PROVIDER_FAILURE"))
+    s.commit()
+    out = ops_counters(s)
+    assert "QUEUED خطأ=PROVIDER_FAILURE عدد=1 محاولات=4..4" in out and "أقدم موعد=" in out
