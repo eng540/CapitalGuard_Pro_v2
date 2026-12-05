@@ -64,9 +64,9 @@ def _geometry_ok(side: str, entry: Decimal, stop: Decimal, targets: list) -> boo
     if not targets:
         return False
     if side == "LONG":
-        return stop < entry < targets[0] and all(a < b for a, b in zip(targets, targets[1:]))
+        return stop < entry < targets[0] and all(a <= b for a, b in zip(targets, targets[1:]))
     if side == "SHORT":
-        return targets[0] < entry < stop and all(a > b for a, b in zip(targets, targets[1:]))
+        return targets[0] < entry < stop and all(a >= b for a, b in zip(targets, targets[1:]))
     return False
 
 

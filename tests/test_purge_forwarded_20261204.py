@@ -31,3 +31,24 @@ def test_a_changed_total_aborts_and_a_second_backup_name_is_refused(db_session):
 
 def test_only_listed_constant_tables_are_targeted():
     assert "users" not in P.TARGET_TABLES and "channel_catalog" not in P.TARGET_TABLES and "historical_shadow_channels" not in P.TARGET_TABLES
+
+
+def test_partial_purge_removes_only_the_listed_receipts_with_backup(db_session):
+    accepted_g5_draft(db_session)
+    rec = db_session.execute(select(HistoricalForwardReceipt)).scalars().first()
+    sid = int(rec.source_message_id)
+    other = sid + 999999
+    assert P.partial_dry_run(db_session, [other])["total"] == 0
+    with pytest.raises(P.PurgeAborted):
+        P.partial_execute(db_session, [other], 0, stamp="p0")        # nothing to purge: refuses, changes nothing
+    dry = P.partial_dry_run(db_session, [sid])
+    assert dry["total"] > 0 and dry["counts"]["historical_forward_receipts"] == 1 and len(dry["receipts"]) == 1
+    users_before = db_session.execute(text("SELECT count(*) FROM users")).scalar()
+    with pytest.raises(P.PurgeAborted):
+        P.partial_execute(db_session, [sid], dry["total"] + 1, stamp="p1")
+    assert P.partial_dry_run(db_session, [sid])["total"] == dry["total"]   # a wrong total changed nothing
+    out = P.partial_execute(db_session, [sid], dry["total"], stamp="p2")
+    assert out["backup_counts"] == out["deleted"] and out["total"] == dry["total"]
+    assert db_session.execute(text("SELECT count(*) FROM bk_p_p2_historical_forward_receipts")).scalar() == 1
+    assert P.partial_dry_run(db_session, [sid])["total"] == 0
+    assert db_session.execute(text("SELECT count(*) FROM users")).scalar() == users_before

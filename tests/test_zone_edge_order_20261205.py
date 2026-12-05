@@ -179,3 +179,11 @@ def test_asset_spellings_of_one_symbol_are_not_a_candidate_conflict():
     from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService as M
     assert M.asset_base("HANAUSDT") == M.asset_base("#HANA") == M.asset_base("hana/usdt") == "HANA"
     assert M.asset_base("QTUMUSDT") != M.asset_base("TLMUSDT")
+
+
+def test_equal_target_prices_are_not_a_geometry_conflict_but_wrong_side_still_is():
+    from decimal import Decimal as D
+    from capitalguard.application.services.historical_ai_first_adapter import _geometry_ok as g
+    assert g("SHORT", D("85274.3"), D("85500"), [D("84300"), D("84300"), D("84200")])
+    assert g("LONG", D(1), D("0.9"), [D("1.1"), D("1.1"), D("1.2")])
+    assert not g("LONG", D(1), D("0.9"), [D("1.2"), D("1.1")]) and not g("SHORT", D(1), D("1.1"), [D("1.2")])

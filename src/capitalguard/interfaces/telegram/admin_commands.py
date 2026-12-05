@@ -626,6 +626,41 @@ async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     from capitalguard.infrastructure.db.uow import session_scope
     args = [a for a in (context.args or []) if a]
     msg = update.message
+    if args and args[0] == "ids":
+        # Partial purge: only the receipts of these source message ids (and what derives only from them).
+        rest = args[1:]
+        execute = bool(rest) and rest[0] == "execute"
+        if execute:
+            rest = rest[1:]
+            if not rest or not rest[0].isdigit():
+                await msg.reply_text("الاستخدام: /purge_forwarded ids execute <المجموع> <معرّفات المنشورات...>")
+                return
+            expected, rest = int(rest[0]), rest[1:]
+        ids = [int(x) for x in rest if x.isdigit()]
+        if not ids or len(ids) != len(rest):
+            await msg.reply_text("الاستخدام: /purge_forwarded ids <معرّفات المنشورات...> (جرد) أو /purge_forwarded ids execute <المجموع> <معرّفات...>")
+            return
+        if not execute:
+            def _pdry():
+                with session_scope() as s:
+                    return P.partial_dry_run(s, ids)
+            r = await asyncio.to_thread(_pdry)
+            await msg.reply_text("جرد حذف جزئي (لم يُحذف شيء):\n" + P.format_counts(r["counts"]) + f"\nالمجموع: {r['total']}\nالإيصالات (رقم:قناة/منشور): " + ("، ".join(r["receipts"]) or "لا شيء") + f"\nللتنفيذ: /purge_forwarded ids execute {r['total']} " + " ".join(str(i) for i in ids))
+            return
+        def _prun():
+            with session_scope() as s:
+                return P.partial_execute(s, ids, expected)
+        try:
+            r = await asyncio.to_thread(_prun)
+        except P.PurgeAborted as exc:
+            await msg.reply_text(f"أُلغي التنفيذ ولم يتغير شيء: {str(exc)[:120]}")
+            return
+        except Exception as exc:
+            log.warning("purge_forwarded partial failed: error_type=%s", type(exc).__name__)
+            await msg.reply_text(f"فشل التنفيذ ولم يتغير شيء ({type(exc).__name__}).")
+            return
+        await msg.reply_text("تم الحذف الجزئي في معاملة واحدة.\nالمحذوف:\n" + P.format_counts(r["deleted"]) + f"\nالمجموع: {r['total']}\nنسخ احتياطية: bk_p_{r['stamp']}_* بنفس الأعداد.")
+        return
     if not args:
         def _dry():
             with session_scope() as s:
