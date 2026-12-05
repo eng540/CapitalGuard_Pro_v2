@@ -14,7 +14,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from sqlalchemy import select
+from sqlalchemy import String, cast, select
 
 from capitalguard.infrastructure.db.uow import session_scope
 
@@ -251,6 +251,13 @@ def _finish_text(job, record) -> bool:
 
     if record is None or record.get("failure_class") in TEXT_PROVIDER_CLASSES:
         return False
+    if job.get("vstatus") == AWAITING_AI_READ:
+        # A deferred read only lands when it is a usable read for this exact text. An empty/malformed answer is NOT
+        # a landing: the content cap owns it (2 tries, then AI_READ_EXHAUSTED), never straight to REVIEW_REQUIRED.
+        from capitalguard.application.services.historical_ai_routing_record import has_usable_read
+
+        if not has_usable_read({"ai_routing": record}, job["raw_text"]):
+            return False
     with session_scope() as s:
         r = s.execute(select(R).where(R.id == job["id"]).with_for_update()).scalar_one_or_none()
         # The condition is checked inside the write: a receipt the user decided on, that changed state since the claim,
@@ -300,8 +307,20 @@ def _settle_awaiting(receipt_id: int) -> str:
             return "REVIEW_REQUIRED"
         from capitalguard.application.services.historical_evidence_ingestion_service import HistoricalEvidenceIngestionService
 
-        HistoricalEvidenceIngestionService().ingest_reviewed_receipt(
-            s, batch=batch, receipt=r, reviewer_user_id=int(review.get("reviewer_user_id") or 0))
+        try:
+            # The real state: the batch already flipped to EVIDENCE_INGESTED when the other receipts ingested.
+            HistoricalEvidenceIngestionService().ingest_reviewed_receipt(
+                s, batch=batch, receipt=r, reviewer_user_id=int(review.get("reviewer_user_id") or 0),
+                allow_ingested_batch=True)
+        except Exception as exc:
+            # An ingest failure is NOT a read failure: the receipt goes to explicit review with a clear reason and
+            # never burns the deferred-read budget.
+            meta = dict(r.metadata_json or {})
+            meta["ai_deferred_review"] = {"reasons": ["INGEST_FAILED"], "error_type": type(exc).__name__,
+                                          "at": datetime.now(timezone.utc).isoformat()}
+            r.metadata_json = meta
+            r.validation_status = REVIEW_REQUIRED
+            return "REVIEW_REQUIRED"
         meta = dict(r.metadata_json or {})
         meta["auto_ingested_after_defer"] = True
         r.metadata_json = meta
@@ -310,14 +329,14 @@ def _settle_awaiting(receipt_id: int) -> str:
 
 def _exhaust_awaiting(now=None) -> tuple:
     """T6: deferred receipts past their cap move to the explicit AI_READ_EXHAUSTED state (never deleted, counted).
-    Returns (ids newly exhausted, whether any receipt was already in that state)."""
+    Returns (ids newly exhausted, ids still awaiting the admin notice). The notice is marked sent only AFTER the
+    send succeeds (_mark_exhaust_notice), so a failed send is retried on the next sweep and never silently lost."""
     from capitalguard.application.services.historical_ai_routing_record import CONTENT_FAILURE_CLASSES
     from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
 
     now = now or datetime.now(timezone.utc)
     done = []
     with session_scope() as s:
-        already = s.execute(select(R.id).where(R.validation_status == AI_READ_EXHAUSTED).limit(1)).first() is not None
         rows = s.execute(
             select(R).where(R.validation_status == AWAITING_AI_READ).with_for_update(skip_locked=True).limit(100)
         ).scalars().all()
@@ -332,11 +351,37 @@ def _exhaust_awaiting(now=None) -> tuple:
             content_capped = state.get("last_class") in CONTENT_FAILURE_CLASSES and n >= AWAITING_CONTENT_MAX_ATTEMPTS
             if age <= AWAITING_PROVIDER_MAX_AGE_SECONDS and n < AWAITING_MAX_ATTEMPTS and not content_capped:
                 continue
-            meta["ai_read_exhausted"] = {"at": now.isoformat(), "attempts": n, "last_class": state.get("last_class")}
+            meta["ai_read_exhausted"] = {"at": now.isoformat(), "attempts": n, "last_class": state.get("last_class"),
+                                         "notified": False}
             r.metadata_json = meta
             r.validation_status = AI_READ_EXHAUSTED
             done.append(r.id)
-    return done, already
+        pending = [
+            rid for (rid,) in s.execute(
+                select(R.id).where(
+                    R.validation_status == AI_READ_EXHAUSTED,
+                    cast(R.metadata_json, String).like('%"notified": false%'),
+                )
+            ).all()
+        ]
+    return done, pending
+
+
+def _mark_exhaust_notice(ids) -> None:
+    """Mark the admin notice as actually sent for these exhausted receipts. Never raises."""
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
+
+    try:
+        with session_scope() as s:
+            rows = s.execute(select(R).where(R.id.in_(list(ids)), R.validation_status == AI_READ_EXHAUSTED)).scalars().all()
+            for r in rows:
+                meta = dict(r.metadata_json or {})
+                exhausted = dict(meta.get("ai_read_exhausted") or {})
+                exhausted["notified"] = True
+                meta["ai_read_exhausted"] = exhausted
+                r.metadata_json = meta
+    except Exception as exc:
+        log.warning("Receipt exhaust notice mark failed: error_type=%s", type(exc).__name__)
 
 
 async def attempt(receipt_id: int, bot) -> str:
@@ -461,13 +506,19 @@ async def sweep_callback(context) -> None:
         return
     try:
         await asyncio.to_thread(_abandon_old)
-        exhausted, already = await asyncio.to_thread(_exhaust_awaiting)
-        if exhausted and not already:
-            # One honest note on first appearance: the count of ids only, never content.
+        _, pending_notice = await asyncio.to_thread(_exhaust_awaiting)
+        if pending_notice:
+            # One honest note, the count of ids only, never content. Marked sent only after a successful send:
+            # a failed send keeps the notice pending so the next sweep retries it.
             from capitalguard.config import settings as _settings
             admin_id = getattr(_settings, "TELEGRAM_ADMIN_CHAT_ID", None)
             if admin_id:
-                await context.bot.send_message(chat_id=int(admin_id), text=f"⚠️ {len(exhausted)} إيصالًا مؤجلًا استنفد محاولات القراءة (AI_READ_EXHAUSTED).")
+                try:
+                    await context.bot.send_message(chat_id=int(admin_id), text=f"⚠️ {len(pending_notice)} إيصالًا مؤجلًا استنفد محاولات القراءة (AI_READ_EXHAUSTED).")
+                except Exception as exc:
+                    log.warning("Receipt exhaust notice send failed: error_type=%s", type(exc).__name__)
+                else:
+                    await asyncio.to_thread(_mark_exhaust_notice, pending_notice)
         if _paused():
             return
         ids = await asyncio.to_thread(_candidate_ids)

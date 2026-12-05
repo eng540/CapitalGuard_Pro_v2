@@ -169,13 +169,17 @@ class HistoricalEvidenceIngestionService:
         batch,
         receipt,
         reviewer_user_id: int,
+        allow_ingested_batch: bool = False,
     ):
         """Ingest ONE owner-approved STAGED receipt into evidence (the T1 step, shared by the batch loop and the
-        deferred auto-ingest T4). Caller guarantees the receipt carries a usable read (has_usable_read)."""
+        deferred auto-ingest T4). Caller guarantees the receipt carries a usable read (has_usable_read).
+        allow_ingested_batch is only for the T4 settlement, where the batch already flipped to EVIDENCE_INGESTED
+        while this receipt was deferred; the caller proves approval coverage and an unchanged manifest first."""
         try:
             evidence = self.signal_service.ingest_evidence(
                 session,
                 source_kind=batch.source_kind,
+                allow_ingested_batch=allow_ingested_batch,
                 batch_id=batch.id,
                 channel_catalog_id=batch.channel_catalog_id,
                 telegram_channel_id=receipt.source_chat_id,

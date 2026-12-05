@@ -123,6 +123,9 @@ def test_t3_t4_deferred_receipt_auto_ingests_only_under_unchanged_approval(rr_db
     meta["owner_review"]["receipt_ids"] = [receipt.id]
     meta["owner_review"]["manifest_hash"] = batch.manifest_hash
     batch.metadata_json = meta
+    # The real state at settlement time: the batch already flipped to EVIDENCE_INGESTED when the other receipts
+    # ingested. The coverage and manifest checks above are what still guard this path.
+    batch.status = "EVIDENCE_INGESTED"
     rr_db.commit()
     _patch_shadow(monkeypatch, _usable_rec())
     result = asyncio.run(rr.attempt(receipt.id, bot=SimpleNamespace()))
@@ -207,13 +210,14 @@ def test_t6_exhaust_respects_content_and_provider_caps(rr_db):
         "ai_retry": {"n": 2, "last_class": "AI_PROVIDER_RATE_LIMITED",
                      "last_at": datetime.now(timezone.utc).isoformat()}})
     rr_db.commit()
-    done, already = rr._exhaust_awaiting()
-    assert already is False
+    done, pending = rr._exhaust_awaiting()
     assert set(done) == {content.id, hard.id, aged.id}
+    assert set(pending) == set(done)  # newly exhausted receipts await the admin notice
     assert rr_db.get(HistoricalForwardReceipt, young.id).validation_status == "AWAITING_AI_READ"
     assert rr_db.get(HistoricalForwardReceipt, content.id).validation_status == "AI_READ_EXHAUSTED"
-    _, already = rr._exhaust_awaiting()
-    assert already is True  # second pass sees the existing state: no repeated notice
+    rr._mark_exhaust_notice(pending)
+    done2, pending2 = rr._exhaust_awaiting()
+    assert done2 == [] and pending2 == []  # noticed: nothing pending, no repeated notice
 
 
 def test_t6_sweep_sends_the_one_time_admin_notice(rr_db, monkeypatch):
@@ -236,7 +240,36 @@ def test_t6_sweep_sends_the_one_time_admin_notice(rr_db, monkeypatch):
     asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
     assert len(bot.sent) == 1 and "AI_READ_EXHAUSTED" in bot.sent[0] and "1" in bot.sent[0]
     asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
-    assert len(bot.sent) == 1  # no repeated notice
+    assert len(bot.sent) == 1  # no repeated notice once the send succeeded
+
+
+def test_t6_failed_notice_send_is_retried_not_lost(rr_db, monkeypatch):
+    batch = _batch(rr_db)
+    _receipt(rr_db, batch, meta={"ai_retry": {"n": rr.AWAITING_MAX_ATTEMPTS,
+                                              "last_at": datetime.now(timezone.utc).isoformat()}})
+    rr_db.commit()
+    monkeypatch.setenv(rr.ENABLED_ENV, "1")
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_CHAT_ID", "123", raising=False)
+
+    class FlakyBot:
+        def __init__(self):
+            self.calls = 0
+            self.sent = []
+
+        async def send_message(self, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("telegram down")
+            self.sent.append(kw["text"])
+
+    bot = FlakyBot()
+    asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
+    assert bot.sent == []  # the failed send is not marked
+    asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
+    assert len(bot.sent) == 1  # the next sweep retries the notice
+    asyncio.run(rr.sweep_callback(SimpleNamespace(bot=bot)))
+    assert len(bot.sent) == 1  # and then it is done
 
 
 # ---- due rules, single writer, T8 ----
@@ -284,3 +317,64 @@ def test_t8_direct_auto_candidates_unchanged(rr_db):
     ids = set(rr._candidate_ids())
     assert direct.id in ids and awaiting.id in ids
     assert reviewed.id not in ids  # a STAGED receipt from the reviewed path stays out (owner approval owns it)
+
+
+def test_ingest_failure_inside_settle_goes_to_review_required_not_read_attempt(rr_db, monkeypatch):
+    batch = _batch(rr_db)
+    receipt = _receipt(rr_db, batch)
+    meta = copy.deepcopy(batch.metadata_json)
+    meta["owner_review"]["receipt_ids"] = [receipt.id]
+    meta["owner_review"]["manifest_hash"] = batch.manifest_hash
+    batch.metadata_json = meta
+    batch.status = "EVIDENCE_INGESTED"
+    rr_db.commit()
+    _patch_shadow(monkeypatch, _usable_rec())
+    from capitalguard.application.services.historical_evidence_ingestion_service import HistoricalEvidenceIngestionService
+
+    def boom(*a, **k):
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(HistoricalEvidenceIngestionService, "ingest_reviewed_receipt", boom)
+    assert asyncio.run(rr.attempt(receipt.id, bot=SimpleNamespace())) == "REVIEW_REQUIRED"
+    rr_db.expire_all()
+    r = rr_db.get(HistoricalForwardReceipt, receipt.id)
+    review = r.metadata_json["ai_deferred_review"]
+    assert r.validation_status == "REVIEW_REQUIRED"
+    assert review["reasons"] == ["INGEST_FAILED"] and review["error_type"] == "RuntimeError"
+    # the read itself landed and stays stored: the failure is the ingest, not the read
+    assert r.metadata_json["ai_routing"]["failure_class"] is None
+
+
+def test_empty_read_after_retry_uses_content_cap_never_straight_to_review(rr_db, monkeypatch):
+    batch = _batch(rr_db)
+    receipt = _receipt(rr_db, batch)
+    rr_db.commit()
+    _patch_shadow(monkeypatch, _failed_rec("AI_EMPTY_READ"))
+    for expected_n in (1, 2):
+        # force due again for the second try
+        meta = copy.deepcopy(rr_db.get(HistoricalForwardReceipt, receipt.id).metadata_json)
+        meta.setdefault("ai_retry", {})["last_at"] = "2026-01-01T00:00:00+00:00"
+        rr_db.get(HistoricalForwardReceipt, receipt.id).metadata_json = meta
+        rr_db.commit()
+        assert asyncio.run(rr.attempt(receipt.id, bot=SimpleNamespace())) == "RETRY_LATER"
+        rr_db.expire_all()
+        r = rr_db.get(HistoricalForwardReceipt, receipt.id)
+        assert r.validation_status == "AWAITING_AI_READ"  # never straight to REVIEW_REQUIRED
+        assert r.metadata_json["ai_retry"]["last_class"] == "AI_EMPTY_READ"
+        assert r.metadata_json["ai_retry"]["n"] == expected_n
+        assert r.metadata_json["ai_routing"]["failure_class"] == "AI_PROVIDER_UNAVAILABLE"  # old record kept
+    done, pending = rr._exhaust_awaiting()
+    assert done == [receipt.id]  # content cap reached: explicit exhaustion, never deletion
+
+
+def test_claim_recheck_rejects_decided_or_linked_receipt(rr_db):
+    """Mutation guard: removing the state re-check inside _claim must fail this test."""
+    batch = _batch(rr_db)
+    decided = _receipt(rr_db, batch, sid=31, status="INGESTED")
+    linked = _receipt(rr_db, batch, sid=32, status="AWAITING_AI_READ")
+    linked.evidence_id = 4242
+    rejected = _receipt(rr_db, batch, sid=33, status="REVIEW_REQUIRED")
+    rr_db.commit()
+    assert rr._claim(decided.id) is None
+    assert rr._claim(linked.id) is None
+    assert rr._claim(rejected.id) is None
