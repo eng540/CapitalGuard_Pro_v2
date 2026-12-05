@@ -869,6 +869,8 @@ class HistoricalForwardingService:
             "event_count": result.get("event_count", len(events)),
             "last_event": events[-1].get("type") if events else None,
             "lifecycle_status": result.get("lifecycle_status"),
+            "termination_reason": result.get("termination_reason"),
+            "entry_expired": bool(result.get("entry_expired")),
             "coverage_status": run.coverage_status,
             "replay_run_id": run.id,
             "decision_time_source": (getattr(materialization, "provenance_json", None) or {}).get("decision_time_source"),

@@ -39,3 +39,33 @@ def test_card_for_expired_single_entry_has_no_trade_or_pnl():
     lines = format_financial_replay_result({"lifecycle_status": "PENDING_ORDER", "termination_reason": "ENTRY_EXPIRED", "status": "COMPLETED"})
     text = "\n".join(lines)
     assert "انتهت الصلاحية" in text and "0.00%" in text and "لم تُفتح صفقة" in text
+
+
+def test_adaptive_replay_marks_an_unfilled_order_expired_and_does_not_fill_it_late(db_session):
+    from decimal import Decimal
+    from tests.test_stop_before_entry_terminal_20261204 import AdaptiveFakeProvider, _setup, c, _flat_minutes
+    from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+    UTC = timezone.utc
+    signal, bridge = _setup(db_session)
+    signal.decision_timestamp = datetime(2025, 1, 1, 22, 30, tzinfo=UTC)
+    signal.entry = Decimal("90"); signal.stop_loss = Decimal("85"); signal.targets = [{"price": "110", "close_percent": 100}]
+    base = signal.decision_timestamp
+    minutes = _flat_minutes(base, 60)
+    daily = []
+    for d in range(2, 20):   # price stays at 100 for days; on day 12 it dips to the entry
+        low = "89" if d == 14 else "99"
+        daily.append(c(datetime(2025, 1, d, tzinfo=UTC), "100", "101", low, "100"))
+    provider = AdaptiveFakeProvider(daily, minutes)
+    result = HistoricalMarketReplayService().replay_g6(db_session, signal_id=signal.id, materialization_id=bridge.id, start=signal.decision_timestamp, replay_end=datetime(2025, 1, 20, tzinfo=UTC), provider=provider)
+    assert result["run"].termination_reason == "ENTRY_EXPIRED"
+    assert "ACTIVATED" not in [e.event_type for e in result["events"]]
+    assert result["run"].result_json["entry_expired"] is True
+
+
+def test_progression_item_carries_the_expiry_so_the_card_says_so():
+    import inspect
+    from capitalguard.application.services import historical_forwarding_service as f
+    src = inspect.getsource(f)
+    assert '"termination_reason": result.get("termination_reason"),\n            "entry_expired"' in src
+    text = "\n".join(format_financial_replay_result({"lifecycle_status": "PENDING_ORDER", "replay_status": "COMPLETED", "entry_expired": True, "termination_reason": "ENTRY_EXPIRED"}))
+    assert "انتهت الصلاحية" in text and "لم يلامس السعر نقطة الدخول خلال الأفق" not in text
