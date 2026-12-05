@@ -164,7 +164,7 @@ def test_429_warning_logs_route_quota_and_hint_never_body_or_user_text(monkeypat
                                   {"violations": [{"quotaId": "PerDayQuota-7"}]}]}}
 
     async def post(url, headers, payload):
-        return False, body, 429, {}, 321.0
+        return False, body, 429, {}, 321.0, None
 
     monkeypatch.setattr(L, "_post_with_retries", post)
     with caplog.at_level(logging.DEBUG):
@@ -240,7 +240,7 @@ def test_429_warning_carries_diagnostics_and_still_never_body_or_user_text(monke
                                    "violations": [{"quotaId": "PerDay-9"}]}]}}
 
     async def post(url, headers, payload):
-        return False, body, 429, {}, 44.0
+        return False, body, 429, {}, 44.0, None
 
     monkeypatch.setattr(L, "_post_with_retries", post)
     with caplog.at_level(logging.DEBUG):
@@ -271,7 +271,7 @@ def test_429_warning_non_json_body_logs_flags_only(monkeypatch, caplog):
     monkeypatch.setattr(L, "get_provider_router", lambda: ProviderRouter([route]))
 
     async def post(url, headers, payload):
-        return False, None, 429, {}, None   # non-JSON 429 body: parsed body is None
+        return False, None, 429, {}, None, None   # non-JSON 429 body: parsed body is None
 
     monkeypatch.setattr(L, "_post_with_retries", post)
     with caplog.at_level(logging.DEBUG):
@@ -284,4 +284,119 @@ def test_429_warning_non_json_body_logs_flags_only(monkeypatch, caplog):
     assert "quota_id=None" in msg and "retry_after_seconds=None" in msg
     for r in caplog.records:
         assert user_text not in r.getMessage()
+        assert r.exc_info is None
+
+
+# ---- 429 response diagnostics: _safe_token / _host_class / _rate_limit_diag, secrets never logged ----
+
+def test_safe_token_keeps_safe_chars_replaces_others_caps_at_40():
+    assert parsing_utils._safe_token("nginx/1.25.4") == "nginx/1.25.4"
+    assert parsing_utils._safe_token("gfe") == "gfe"
+    assert parsing_utils._safe_token("a b") == "a#b"
+    assert parsing_utils._safe_token("gfe v2") == "gfe#v2"
+    assert parsing_utils._safe_token("x" * 100) == "x" * 40
+    assert parsing_utils._safe_token("") is None
+    assert parsing_utils._safe_token("$$$") == "###"
+
+
+def test_host_class_google_proxy_other_unknown():
+    assert parsing_utils._host_class({}, "gfe") == "google"
+    assert parsing_utils._host_class({}, "ESF") == "google"
+    assert parsing_utils._host_class({"cf-ray": "abc"}, "cloudflare") == "proxy"
+    assert parsing_utils._host_class({"cf-ray": "abc"}, "") == "proxy"
+    assert parsing_utils._host_class({"x-envoy-upstream-service-time": "5"}, "") == "proxy"
+    assert parsing_utils._host_class({}, "my-custom-server") == "other"
+    assert parsing_utils._host_class({}, "") == "unknown"
+    assert parsing_utils._host_class(None, "") == "unknown"
+    # the server token wins over proxy markers: a Google front end behind a proxy is still google
+    assert parsing_utils._host_class({"cf-ray": "abc"}, "gfe") == "google"
+
+
+def test_rate_limit_diag_numbers_and_tokens_only_never_secrets():
+    headers = {
+        "Authorization": "Bearer fake-secret-aaa111",
+        "Cookie": "session=fake-secret-bbb222",
+        "Set-Cookie": "x=fake-secret-ccc333",
+        "X-Api-Key": "fake-secret-ddd444",
+        "Content-Type": "application/json; charset=utf-8",
+        "Retry-After": "30",
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "soon",
+        "Server": "gfe",
+        "Via": "1.1 google",
+    }
+    raw = "raw body fake-secret-eee555"
+    body = {"error": {"message": "fake-secret-eee555"}}
+    d = parsing_utils._rate_limit_diag(headers, body, raw)
+    assert d["body_chars"] == len(raw)
+    assert d["body_json"] is True
+    assert d["body_shape"] == "json_dict"
+    assert d["content_type"] == "application/json"
+    assert d["rate_headers"] == "retry-after=30,x-ratelimit-remaining=0"
+    assert d["host_class"] == "google"
+    assert d["server"] == "gfe"
+    names = d["header_names"].split(",")
+    assert "via" in names
+    for banned in ("authorization", "cookie", "set-cookie", "x-api-key"):
+        assert banned not in names
+    joined = ",".join(str(v) for v in d.values())
+    for secret in ("fake-secret-aaa111", "fake-secret-bbb222", "fake-secret-ccc333",
+                   "fake-secret-ddd444", "fake-secret-eee555"):
+        assert secret not in joined
+
+
+def test_rate_limit_diag_body_shapes_and_never_raises():
+    assert parsing_utils._rate_limit_diag({}, None, "")["body_shape"] == "none"
+    assert parsing_utils._rate_limit_diag({}, None, "<html>down</html>")["body_shape"] == "html_like"
+    assert parsing_utils._rate_limit_diag({}, ["x"], '["x"]')["body_shape"] == "json_non_dict"
+    assert parsing_utils._rate_limit_diag({}, None, "weird")["body_shape"] == "other_text"
+    d = parsing_utils._rate_limit_diag(None, None, None)
+    assert d["body_chars"] == 0 and d["host_class"] == "unknown"
+
+
+def test_429_warning_carries_response_diagnostics_and_still_never_secrets(monkeypatch, caplog):
+    import logging
+
+    from services import llm_parser as L
+    from services.provider_router import ProviderRoute
+
+    user_text = "fake user text SECRET-USER-112233"
+    route = ProviderRoute("gemini", "gemini-2.5-flash-lite", "https://invalid.test/chat", "fake", "openai",
+                          frozenset({"text"}), 1)
+    monkeypatch.setattr(L, "get_provider_router", lambda: ProviderRouter([route]))
+    headers = {
+        "Authorization": "Bearer fake-secret-hdr-445566",
+        "Cookie": "session=fake-secret-hdr-778899",
+        "Set-Cookie": "x=fake-secret-hdr-101010",
+        "X-Api-Key": "fake-secret-hdr-121212",
+        "Content-Type": "text/html; charset=utf-8",
+        "Retry-After": "17",
+        "Server": "gfe v2",
+        "Via": "1.1 google",
+    }
+    raw = "<html>fake-secret-body-131313</html>"
+    diag = parsing_utils._rate_limit_diag(headers, None, raw)
+
+    async def post(url, hdrs, payload):
+        return False, None, 429, raw, 17.0, diag
+
+    monkeypatch.setattr(L, "_post_with_retries", post)
+    with caplog.at_level(logging.DEBUG):
+        out = asyncio.run(L._parse_with_configured_routes(user_text))
+    assert out == {"__error_code__": "provider_rate_limited", "retry_after_seconds": 17.0}
+    warn = [r for r in caplog.records if r.name == L.log.name and r.levelno >= logging.WARNING]
+    assert len(warn) == 1, [r.getMessage() for r in caplog.records]
+    msg = warn[0].getMessage()
+    assert f"body_chars={len(raw)}" in msg
+    assert "body_shape=html_like" in msg
+    assert "content_type=text/html" in msg
+    assert "headers=content-type,retry-after,server,via" in msg  # safe names only, none of the sensitive ones
+    assert "rate_headers=retry-after=17" in msg
+    assert "host_class=google" in msg
+    assert "server=gfe#v2" in msg                    # sanitized: space replaced by the fixed token
+    for r in caplog.records:
+        m = r.getMessage()
+        for secret in ("fake-secret-hdr-445566", "fake-secret-hdr-778899", "fake-secret-hdr-101010",
+                       "fake-secret-hdr-121212", "fake-secret-body-131313", user_text, raw):
+            assert secret not in m
         assert r.exc_info is None

@@ -340,7 +340,7 @@ async def parse_with_vision(image_url: str, caption: str = "") -> Optional[Dict[
         telemetry_log.info(json.dumps({**meta, "attempt": "primary"}))
         
         with (routed_call(active_route.timeout) if active_route is not None else contextlib.nullcontext()):
-            success, resp_json, status, resp_text, _retry_hint = await _post_with_retries(api_url, headers, payload)
+            success, resp_json, status, resp_text, _retry_hint, _diag = await _post_with_retries(api_url, headers, payload)
         attempted.append({
             "route": active_route.route_name if active_route is not None else call_family,
             "provider": active_route.provider if active_route is not None else provider,

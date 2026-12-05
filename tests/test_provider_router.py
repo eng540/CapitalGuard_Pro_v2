@@ -109,7 +109,7 @@ async def test_text_router_fails_over_from_openrouter_to_huggingface(monkeypatch
     async def fake_post(url, headers, payload):
         attempts.append((url, headers, payload))
         if "openrouter.ai" in url:
-            return False, {"error": "rate limited"}, 429, "rate limited", None
+            return False, {"error": "rate limited"}, 429, "rate limited", None, None
         return True, {
             "choices": [{"message": {"content": json.dumps({
                 "asset": "BTCUSDT",
@@ -118,7 +118,7 @@ async def test_text_router_fails_over_from_openrouter_to_huggingface(monkeypatch
                 "stop_loss": 95,
                 "targets": [{"price": 110, "close_percent": 100}],
             })}}],
-        }, 200, "ok", None
+        }, 200, "ok", None, None
 
     monkeypatch.setattr(llm_parser, "_post_with_retries", fake_post)
     result = await llm_parser.parse_with_llm("#BTC LONG entry 100 stop 95 target 110")

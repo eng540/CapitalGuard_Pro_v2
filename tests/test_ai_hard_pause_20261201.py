@@ -67,7 +67,7 @@ def test_router_vision_failure_excludes_populated_legacy_fallback(monkeypatch):
     seen=[]
     async def post(url,headers,payload):
         seen.append(url)
-        return False,None,503,'',None
+        return False,None,503,'',None, None
     monkeypatch.setattr(I,'_post_with_retries',post)
     out=asyncio.run(I.parse_with_vision('https://invalid.test/image'))
     assert out == {'__error_code__':'provider_unavailable'}
@@ -84,7 +84,7 @@ def test_both_on_reader_one_mocked_call(monkeypatch):
     calls=[]
     async def post(*a):
         calls.append(a)
-        return True,{'choices':[{'message':{'content':'{"message_kind":"NOT_SIGNAL"}'}}]},200,'',None
+        return True,{'choices':[{'message':{'content':'{"message_kind":"NOT_SIGNAL"}'}}]},200,'',None, None
     monkeypatch.setattr(R,'_post_with_retries',post)
     assert asyncio.run(R.read_once('dummy'))['status']=='ok'
     assert len(calls)==1

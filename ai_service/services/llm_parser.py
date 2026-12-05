@@ -241,7 +241,7 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             payload = _build_openai_payload(text, model=route.model)
             payload.update(dict(route.extra_body))
         with routed_call(route.timeout):
-            success, body, status, _, retry_hint = await _post_with_retries(route.api_url, route.headers(), payload)
+            success, body, status, _, retry_hint, diag = await _post_with_retries(route.api_url, route.headers(), payload)
         if success:
             raw_text = extract_text_response(body)
             verdict, parsed = _classify_llm_output(raw_text)
@@ -273,10 +273,14 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             if status == 429:
                 # Rate-limit diagnostics: route, quota id and the provider's own wait hint only. Never keys,
                 # never user text, never message content.
+                d = diag or {}
                 log.warning("AI text route rate limited route=%s status=%s quota_id=%s retry_after_seconds=%s "
-                            "body_json=%s detail_types=%s retry_word=%s",
+                            "body_json=%s detail_types=%s retry_word=%s body_chars=%s body_shape=%s "
+                            "content_type=%s headers=%s rate_headers=%s host_class=%s server=%s",
                             route.route_name, status, _quota_id(body), retry_hint,
-                            isinstance(body, dict), _error_detail_types(body), _mentions_retry(body))
+                            isinstance(body, dict), _error_detail_types(body), _mentions_retry(body),
+                            d.get("body_chars"), d.get("body_shape"), d.get("content_type"),
+                            d.get("header_names"), d.get("rate_headers"), d.get("host_class"), d.get("server"))
                 if retry_hint is not None:
                     retry_hints.append(retry_hint)
             else:
