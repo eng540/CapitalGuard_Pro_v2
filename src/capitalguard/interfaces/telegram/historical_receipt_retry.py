@@ -185,8 +185,13 @@ def _claim(receipt_id: int):
         state["last_at"] = datetime.now(timezone.utc).isoformat()
         meta["ai_retry"] = state
         r.metadata_json = meta
+        kind = failure_kind(meta)
+        if kind is None and r.validation_status == AWAITING_AI_READ and (r.raw_text or "").strip():
+            # A deferred receipt whose stored record is a CONTENT failure (empty/malformed answer) has no failure_kind,
+            # yet the deferred path is always a bounded text re-read.
+            kind = "TEXT"
         return {
-            "id": r.id, "n": n, "kind": failure_kind(meta), "raw_text": r.raw_text, "user_id": r.forwarding_user_id,
+            "id": r.id, "n": n, "kind": kind, "raw_text": r.raw_text, "user_id": r.forwarding_user_id,
             "chat_id": r.receiver_chat_id, "message_id": r.receiver_message_id, "vstatus": r.validation_status,
             "file_id": ((meta.get("media") or {}).get("file_id")),
         }
@@ -203,7 +208,8 @@ def _mark_last_class(receipt_id: int, failure_class) -> None:
                 return
             meta = dict(r.metadata_json or {})
             state = dict(meta.get("ai_retry") or {})
-            state["last_class"] = str(failure_class)[:64] if failure_class else None
+            if failure_class:  # keep the previous class when this try produced no record at all
+                state["last_class"] = str(failure_class)[:64]
             meta["ai_retry"] = state
             r.metadata_json = meta
     except Exception as exc:
@@ -247,8 +253,11 @@ def _finish_text(job, record) -> bool:
         return False
     with session_scope() as s:
         r = s.execute(select(R).where(R.id == job["id"]).with_for_update()).scalar_one_or_none()
-        # The condition is checked inside the write: a receipt the user decided on or that left STAGED is never replaced.
-        if r is None or r.validation_status not in ("STAGED", AWAITING_AI_READ) or r.evidence_id is not None or failure_kind(dict(r.metadata_json or {})) != "TEXT":
+        # The condition is checked inside the write: a receipt the user decided on, that changed state since the claim,
+        # or whose retry path is not a text re-read is never replaced. A deferred receipt is always a text re-read.
+        if r is None or r.evidence_id is not None or r.validation_status != job.get("vstatus"):
+            return False
+        if job.get("vstatus") != AWAITING_AI_READ and failure_kind(dict(r.metadata_json or {})) != "TEXT":
             return False
         meta = dict(r.metadata_json or {})
         meta["ai_routing"] = record
