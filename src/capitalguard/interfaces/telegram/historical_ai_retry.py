@@ -170,6 +170,9 @@ async def retry_job_callback(context) -> None:
         if state["marked"]:
             return  # the handler committed its result before failing afterwards: never re-run it
         new_status = q.reschedule(s, job_id, VERDICT_SENT if verdict_sent else (error_code or "PROVIDER_FAILURE"))
+    # One counts-only line per failed retry (no message text): lets an operator tell "no signal in the image" from a provider outage.
+    log.warning("AI retry attempt failed: job=%s attempt=%s status=%s error_code=%s no_signal_routes=%s verdict_sent=%s",
+                job_id, attempts, new_status, error_code or "PROVIDER_FAILURE", int(state.get("no_signal_routes") or 0), verdict_sent)
     note = EXHAUSTED_NOTE if (new_status == q.EXHAUSTED and attempts == q.MAX_ATTEMPTS) else ABANDONED_NOTE if new_status == q.ABANDONED else None
     if note and update is not None and update.message is not None:
         try:
