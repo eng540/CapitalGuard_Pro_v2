@@ -71,8 +71,8 @@ def test_vision_failover_nvidia_then_gemini_with_gemini_body_and_timeout(monkeyp
     async def fake_post(url, headers, payload):
         seen.append((payload["model"], payload.get("reasoning_effort"), parsing_utils._ROUTE_TIMEOUT.get(), headers["Authorization"]))
         if payload["model"].startswith("m-"):
-            return False, None, 503, ""
-        return True, GOOD, 200, ""
+            return False, None, 503, "", None
+        return True, GOOD, 200, "", None
 
     monkeypatch.setattr(image_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(image_parser, "router_enabled", lambda: True)
@@ -136,7 +136,7 @@ def test_text_route_gets_gemini_body_and_timeout(monkeypatch):
 
     async def post(url, headers, payload):
         seen.append((payload.get("reasoning_effort"), parsing_utils._ROUTE_TIMEOUT.get()))
-        return True, GOOD, 200, ""
+        return True, GOOD, 200, "", None
 
     monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)
     monkeypatch.setattr(llm_parser, "_post_with_retries", post)

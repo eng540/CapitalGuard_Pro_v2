@@ -136,14 +136,24 @@ async def parse_trade_text(request: ParseRequest):
                 model_info=result_dict.get("model_info"),
             )
         else:
-            if result_dict.get("error_code") in {"provider_rate_limited", "provider_unavailable"}:
+            if result_dict.get("error_code") == "provider_rate_limited":
+                # Text path: rate limiting is carried through as a real 429 with the provider's own wait hint
+                # when one was seen (Retry-After / retryDelay), so the caller rests for the real window instead
+                # of a fixed 5s. Unavailable routes stay a plain 503.
+                hint = result_dict.get("retry_after_seconds")
+                try:
+                    hint = int(hint) if hint is not None and float(hint) > 0 else None
+                except (TypeError, ValueError):
+                    hint = None
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="AI provider is temporarily rate-limited; retry later.",
+                    headers={"Retry-After": str(hint) if hint else "5"},
+                )
+            if result_dict.get("error_code") == "provider_unavailable":
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=(
-                        "AI provider is temporarily rate-limited; retry later."
-                        if result_dict.get("error_code") == "provider_rate_limited"
-                        else "AI provider routes are unavailable; retry later."
-                    ),
+                    detail="AI provider routes are unavailable; retry later.",
                     headers={"Retry-After": "5"},
                 )
             return ParseResponse(

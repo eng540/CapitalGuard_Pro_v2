@@ -34,6 +34,8 @@ AWAITING_STEADY_SPACING_SECONDS = 14400     # 4h once the initial delays are use
 AWAITING_CONTENT_MAX_ATTEMPTS = 2
 AWAITING_MAX_ATTEMPTS = 30                  # hard stop, far beyond the 72h spacing schedule
 AWAITING_AI_READ = "AWAITING_AI_READ"
+RATE_LIMITED_CLASS = "AI_PROVIDER_RATE_LIMITED"
+RATE_LIMITED_MAX_PAUSE_SECONDS = 86400  # a provider retry hint is honored at most 24h out
 AI_READ_EXHAUSTED = "AI_READ_EXHAUSTED"
 REVIEW_REQUIRED = "REVIEW_REQUIRED"
 _PAUSE = {"until": 0.0}
@@ -90,8 +92,20 @@ def is_due_awaiting(meta, created_at, now=None) -> bool:
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
     age = (now - created_at).total_seconds()
-    if age < MIN_AGE_SECONDS or age > AWAITING_PROVIDER_MAX_AGE_SECONDS:
+    rate_limited = state.get("last_class") == RATE_LIMITED_CLASS
+    # Rate limiting is its own class: the receipt WAITS for the provider's window and is not bounded by the
+    # 72h provider-outage cap (a daily quota resets daily), and it never touches the content cap above.
+    if age < MIN_AGE_SECONDS or (age > AWAITING_PROVIDER_MAX_AGE_SECONDS and not rate_limited):
         return False
+    if rate_limited:
+        until_raw = state.get("rate_limited_until")
+        until_dt = None
+        try:
+            until_dt = datetime.fromisoformat(str(until_raw)) if until_raw else None
+        except (TypeError, ValueError):
+            until_dt = None  # unreadable pause stamp: fall back to the normal spacing below
+        if until_dt is not None:
+            return now >= until_dt
     last = state.get("last_at")
     since = (now - datetime.fromisoformat(last)).total_seconds() if last else age
     schedule = DELAYS_SECONDS[n] if n < len(DELAYS_SECONDS) else AWAITING_STEADY_SPACING_SECONDS
@@ -197,8 +211,9 @@ def _claim(receipt_id: int):
         }
 
 
-def _mark_last_class(receipt_id: int, failure_class) -> None:
-    """Record the class of the just-failed deferred try (drives the provider-vs-content caps). Never raises."""
+def _mark_last_class(receipt_id: int, failure_class, retry_after_seconds=None) -> None:
+    """Record the class of the just-failed deferred try (drives the provider-vs-content caps). A rate-limited
+    try with a provider wait hint also stores the pause-until timestamp. Never raises."""
     from capitalguard.infrastructure.db.models import HistoricalForwardReceipt as R
 
     try:
@@ -210,6 +225,15 @@ def _mark_last_class(receipt_id: int, failure_class) -> None:
             state = dict(meta.get("ai_retry") or {})
             if failure_class:  # keep the previous class when this try produced no record at all
                 state["last_class"] = str(failure_class)[:64]
+                if state["last_class"] == RATE_LIMITED_CLASS and retry_after_seconds:
+                    try:
+                        until = datetime.now(timezone.utc) + timedelta(
+                            seconds=min(float(retry_after_seconds), RATE_LIMITED_MAX_PAUSE_SECONDS))
+                        state["rate_limited_until"] = until.isoformat()
+                    except (TypeError, ValueError):
+                        log.warning("Receipt AI retry: unreadable retry hint ignored")
+                elif state["last_class"] != RATE_LIMITED_CLASS:
+                    state.pop("rate_limited_until", None)
             meta["ai_retry"] = state
             r.metadata_json = meta
     except Exception as exc:
@@ -349,7 +373,11 @@ def _exhaust_awaiting(now=None) -> tuple:
                 created = created.replace(tzinfo=timezone.utc)
             age = (now - created).total_seconds() if created else 0
             content_capped = state.get("last_class") in CONTENT_FAILURE_CLASSES and n >= AWAITING_CONTENT_MAX_ATTEMPTS
-            if age <= AWAITING_PROVIDER_MAX_AGE_SECONDS and n < AWAITING_MAX_ATTEMPTS and not content_capped:
+            rate_limited = state.get("last_class") == RATE_LIMITED_CLASS
+            # A rate-limited wait is not a provider outage: the 72h age cap never exhausts it (daily quotas
+            # reset daily); only the hard attempt cap does.
+            age_capped = age > AWAITING_PROVIDER_MAX_AGE_SECONDS and not rate_limited
+            if not age_capped and n < AWAITING_MAX_ATTEMPTS and not content_capped:
                 continue
             meta["ai_read_exhausted"] = {"at": now.isoformat(), "attempts": n, "last_class": state.get("last_class"),
                                          "notified": False}
@@ -451,7 +479,14 @@ async def attempt(receipt_id: int, bot) -> str:
                 await bot.send_message(chat_id=job["chat_id"], text=text, reply_to_message_id=job["message_id"], allow_sending_without_reply=True)
             return "LANDED" if trusted else "LANDED_REVIEW"
         if job.get("vstatus") == AWAITING_AI_READ:
-            await asyncio.to_thread(_mark_last_class, job["id"], (record.get("failure_class") if isinstance(record, dict) else None))
+            rec_class = record.get("failure_class") if isinstance(record, dict) else None
+            rec_hint = record.get("retry_after_seconds") if isinstance(record, dict) else None
+            await asyncio.to_thread(_mark_last_class, job["id"], rec_class, rec_hint)
+            if rec_class == RATE_LIMITED_CLASS and rec_hint:
+                try:
+                    _PAUSE["until"] = time.monotonic() + min(float(rec_hint), RATE_LIMITED_MAX_PAUSE_SECONDS)
+                except (TypeError, ValueError):
+                    _PAUSE["until"] = time.monotonic() + PAUSE_AFTER_FAILURE_SECONDS
             return "RETRY_LATER"  # the exhaust pass owns the AI_READ_EXHAUSTED transition
         if terminal or job["n"] >= len(DELAYS_SECONDS):
             if await asyncio.to_thread(_mark_notified, job["id"], "FAIL"):

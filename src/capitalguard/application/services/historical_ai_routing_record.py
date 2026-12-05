@@ -153,6 +153,8 @@ def build_routing_record(
         "allocation_provenance": [SOURCE_MARKER if t.get("pct_observed") is True else PARSER_DEFAULT for t in final_targets],
         "model_info": {str(k): str(v) for k, v in (model_info or {}).items()} or None,
     }
+    if decision.retry_after_seconds is not None:
+        record["retry_after_seconds"] = decision.retry_after_seconds
     if not resolved_clean:
         record["unresolved_reasons"] = [decision.failure_class or decision.outcome]
     else:

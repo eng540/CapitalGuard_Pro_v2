@@ -9,7 +9,7 @@ import logging
 from typing import Optional, Dict, Any
 from services.parsing_utils import (
     normalize_targets, _financial_consistency_check,
-    _model_family, _headers_for_call, _post_with_retries, routed_call,
+    _model_family, _headers_for_call, _post_with_retries, _quota_id, routed_call,
     configured_fallback_models, _safe_outer_json_extract, _extract_google_response, _extract_openai_response
 )
 from services.provider_router import get_provider_router, extract_text_response, router_enabled
@@ -230,6 +230,7 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
     rate_limited = False
     malformed_seen = False
     failed_seen = False
+    retry_hints: list = []
     routes = router.routes_for("text")
     if not routes:
         return {"__error_code__": "provider_unavailable"}
@@ -240,7 +241,7 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             payload = _build_openai_payload(text, model=route.model)
             payload.update(dict(route.extra_body))
         with routed_call(route.timeout):
-            success, body, status, _ = await _post_with_retries(route.api_url, route.headers(), payload)
+            success, body, status, _, retry_hint = await _post_with_retries(route.api_url, route.headers(), payload)
         if success:
             raw_text = extract_text_response(body)
             verdict, parsed = _classify_llm_output(raw_text)
@@ -267,12 +268,23 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
             failed_seen = True
             log.warning("AI text route returned an unusable response route=%s status=%s", route.route_name, status)
         else:
-            router.record_failure(route, status)
+            router.record_failure(route, status, retry_hint)
             failed_seen = True
-            log.warning("AI text route failed route=%s status=%s", route.route_name, status)
+            if status == 429:
+                # Rate-limit diagnostics: route, quota id and the provider's own wait hint only. Never keys,
+                # never user text, never message content.
+                log.warning("AI text route rate limited route=%s status=%s quota_id=%s retry_after_seconds=%s",
+                            route.route_name, status, _quota_id(body), retry_hint)
+                if retry_hint is not None:
+                    retry_hints.append(retry_hint)
+            else:
+                log.warning("AI text route failed route=%s status=%s", route.route_name, status)
             rate_limited = rate_limited or status == 429
     if rate_limited:
-        return {"__error_code__": "provider_rate_limited"}
+        out = {"__error_code__": "provider_rate_limited"}
+        if retry_hints:
+            out["retry_after_seconds"] = max(retry_hints)
+        return out
     if malformed_seen and not failed_seen:
         # Every route answered, none gave a usable object. Keep this distinct from prose/[] no-signal so the bot can
         # do exactly one background retry before the plain verdict; it is not a provider outage.

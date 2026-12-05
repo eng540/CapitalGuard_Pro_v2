@@ -258,6 +258,46 @@ def routed_call(timeout=None):
     return _Ctx()
 
 
+
+def _retry_hint_seconds(headers, body) -> Optional[float]:
+    """The provider's own retry hint for a 429: the Retry-After header (seconds) or a Google-style RetryInfo
+    retryDelay ("12.5s") in the error body. Unparsable means no hint. Never raises."""
+    candidates = []
+    try:
+        candidates.append((headers or {}).get("retry-after"))
+    except AttributeError:
+        candidates.append(None)
+    try:
+        for item in (((body or {}).get("error") or {}).get("details") or []):
+            if isinstance(item, dict):
+                candidates.append(item.get("retryDelay"))
+    except (TypeError, AttributeError):
+        candidates.append(None)
+    for raw in candidates:
+        if raw is None or not str(raw).strip():
+            continue
+        try:
+            return max(0.0, float(str(raw).strip().rstrip("s")))
+        except ValueError:
+            log.warning("AI provider retry hint unreadable")
+    return None
+
+
+def _quota_id(body) -> Optional[str]:
+    """The quota id from a Google-style QuotaFailure detail, for rate-limit logs only (never keys or user text)."""
+    found = None
+    try:
+        for item in (((body or {}).get("error") or {}).get("details") or []):
+            if not isinstance(item, dict):
+                continue
+            for violation in (item.get("violations") or []):
+                if found is None and isinstance(violation, dict) and violation.get("quotaId"):
+                    found = str(violation["quotaId"])[:120]
+    except (TypeError, AttributeError):
+        found = None
+    return found
+
+
 async def _post_with_retries(url, headers, payload):
     """POST with bounded exponential backoff for transient provider failures."""
     request_timeout = 30.0
@@ -277,6 +317,7 @@ async def _post_with_retries(url, headers, payload):
     retryable_statuses = {408, 409, 425, 429, 500, 502, 503, 504}
     last_status = 503
     last_text = ""
+    last_hint = None
     for attempt in range(max_attempts):
         try:
             async with httpx.AsyncClient() as client:
@@ -287,16 +328,20 @@ async def _post_with_retries(url, headers, payload):
                 body = resp.json()
             except ValueError:
                 body = None
+            if resp.status_code == 429:
+                # The provider's own wait hint travels with the failure so the router and the caller can rest for
+                # the provider's real window instead of the fixed cooldown.
+                last_hint = _retry_hint_seconds(getattr(resp, "headers", None), body if isinstance(body, dict) else None)
             if 200 <= resp.status_code < 300 and body is not None:
-                return True, body, resp.status_code, last_text
+                return True, body, resp.status_code, last_text, None
             if resp.status_code not in retryable_statuses or attempt == max_attempts - 1:
-                return False, body, resp.status_code, last_text
+                return False, body, resp.status_code, last_text, last_hint
         except (httpx.TimeoutException, httpx.NetworkError, httpx.RequestError) as exc:
             last_text = redact_sensitive_text(str(exc))
             if attempt == max_attempts - 1:
-                return False, None, last_status, last_text
+                return False, None, last_status, last_text, None
         await asyncio.sleep(min(backoff_base * (2 ** attempt), 8.0))
-    return False, None, last_status, last_text
+    return False, None, last_status, last_text, last_hint
 
 def _extract_google_response(resp):
     try: return resp["candidates"][0]["content"]["parts"][0]["text"]
