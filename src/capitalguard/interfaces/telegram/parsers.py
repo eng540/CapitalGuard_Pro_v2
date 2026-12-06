@@ -8,6 +8,7 @@ percentages (which default to 0) were provided.
 
 import re
 import logging
+from math import isfinite
 from typing import Dict, Any, List, Optional, Union
 from decimal import Decimal, InvalidOperation
 
@@ -99,6 +100,45 @@ def parse_targets_list(tokens: List[str]) -> List[Dict[str, Any]]:
         parsed_targets[-1]["close_percent"] = 100.0
 
     return parsed_targets
+
+def targets_from_structured(raw_targets: Any) -> List[Dict[str, Any]]:
+    """
+    F-71: rebuild target dicts from stored structured values (a list of
+    {"price": ..., "close_percent": ...} mappings) without a string round-trip.
+    The old "price@close_percent" re-serialization turned a stored None percent
+    into the text "None" and parse_targets_list then dropped that target.
+    A missing/invalid percent defaults to 0.0; when every target is 0 the
+    established parse_targets_list convention (last target closes 100%) applies.
+    """
+    parsed_targets: List[Dict[str, Any]] = []
+    if not raw_targets or isinstance(raw_targets, (str, bytes)):
+        return parsed_targets
+
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            continue
+        try:
+            price = parse_number(item.get("price"))
+            if price is None or price <= 0:
+                log.warning("Ignoring invalid target price")
+                continue
+            pct_raw = item.get("close_percent")
+            try:
+                close_pct = float(pct_raw) if pct_raw is not None else 0.0
+            except (TypeError, ValueError):
+                close_pct = 0.0
+            if not isfinite(close_pct) or close_pct < 0 or close_pct > 100:
+                close_pct = 0.0
+            parsed_targets.append({"price": price, "close_percent": close_pct})
+        except Exception as e:
+            log.warning("Failed to restore target (%s)", type(e).__name__)
+            continue
+
+    if parsed_targets and all(t["close_percent"] == 0.0 for t in parsed_targets):
+        parsed_targets[-1]["close_percent"] = 100.0
+
+    return parsed_targets
+
 
 def parse_trailing_distance(input_str: str) -> Optional[Dict[str, Union[str, Decimal]]]:
     """

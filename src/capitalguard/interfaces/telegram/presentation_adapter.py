@@ -250,7 +250,11 @@ def _format_targets(targets: Any) -> str:
         if isinstance(target, Mapping):
             price = target.get("price", target.get("value", target.get("target")))
             percentage = target.get("percentage", target.get("allocation"))
-            if percentage is None and target.get("pct_observed") is True and target.get("close_percent") is not None:
+            # F-60: fall back to close_percent. Withheld only when the parser
+            # explicitly marked the share as not stated (pct_observed is False);
+            # targets with no provenance key (forward/review card data) show the
+            # allocation they carry instead of hiding it.
+            if percentage is None and target.get("pct_observed") is not False and target.get("close_percent") is not None:
                 try:
                     _cp = float(target.get("close_percent"))
                     if math.isfinite(_cp):

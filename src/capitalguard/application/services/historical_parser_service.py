@@ -25,6 +25,35 @@ class HistoricalParserService:
 
     _NUMBER = r"[0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[KkMmBb]?"
 
+    # Share marker after a target number. Binds ONLY:
+    #   glued integer, % optional .......... 120@50, 120@50%
+    #   glued decimal, % required .......... 120@50.5%
+    #   spaced form, % required ............ 120 @ 50%
+    # Any other GLUED @text stays bound as a typed (invalid) marker (120@abc
+    # -> observed 0.0, never silently fillable). SPACED non-% text is never a
+    # share: `@ 12:30`, `@ 5 pm`, `@ 12.30`, `@ 1230` (times) stay unbound.
+    _SHARE = (
+        r"(?:@[0-9٠-٩]+%?(?![\w.:])"
+        r"|@[0-9٠-٩]+\.[0-9٠-٩]+%(?![\w.:])"
+        r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?%(?![\w.:])"
+        r"|@\S+)"
+    )
+
+    # Labeled markers (`TP1: 110 @ 40`) keep the established looser convention:
+    # a spaced bare number binds (pinned live-compatibility behavior, incl.
+    # `@ 0.0` and pct_observed provenance), and spaced non-numeric garbage
+    # stays bound as a typed-invalid marker (`@ abc` -> observed 0.0). A spaced
+    # clock time or time-of-day never binds: the number guard rejects `:` and a
+    # following am/pm (`@ 5 pm`, `@ 12 a.m.`).
+    _SHARE_LABELED = (
+        r"(?:@[0-9٠-٩]+%?(?![\w.:])"
+        r"|@[0-9٠-٩]+\.[0-9٠-٩]+%(?![\w.:])"
+        r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?%(?![\w.:])"
+        r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?(?![\w.:٠-٩])(?!\s*[aApP]\.?\s?[mM]\.?\b)"
+        r"|\s+@\s*(?![0-9٠-٩])\S+"
+        r"|@\S+)"
+    )
+
     def __init__(
         self,
         parsing_service: ParsingService,
@@ -76,12 +105,12 @@ class HistoricalParserService:
         matches = []
         shares: list = []   # per matched target: the 📦 share written on its line, or None
         follow = re.compile(
-            r"[ \t,;/|]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?)"
+            rf"[ \t,;/|]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?{self._SHARE}?)"
             r"(?![\w:%@])(?!\.\d)(?![ \t]*[-\u2013]\s*\$?\d)(?![ \t]*(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|pips?|pts?|points?|min\w*|hours?|hrs?|days?|lots?|usdt|usd|dollars?|contracts?|\$|x\b|ساعة|دقيقة|يوم|نقطة|نقاط))",
             re.IGNORECASE,
         )
         for found in re.finditer(
-            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}(?:\s*@\s*\S+)?)",
+            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}{self._SHARE_LABELED}?)",
             text,
             re.IGNORECASE,
         ):
@@ -98,7 +127,7 @@ class HistoricalParserService:
                 m = follow.match(text, pos)
                 if not m:
                     break
-                value = self.parsing_service._parse_one_number(m.group(1))
+                value = self.parsing_service._parse_one_number(re.sub(r"\s*@.*", "", m.group(1)))
                 pos = m.end()
                 if not (first and value and Decimal("0.2") <= value / first <= Decimal("5")):
                     continue

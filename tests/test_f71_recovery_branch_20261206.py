@@ -1,0 +1,92 @@
+"""F-71, review item 3: the recovery branch of review_callback_handler.
+
+Before: when the in-memory session keys were gone, the handler rebuilt the
+review data from the stored attempt (dropping any target whose close_percent
+was None) and executed the pressed action (e.g. Confirm) on that silently
+rebuilt data. After: the handler restores the data (no target drops), re-shows
+the review card, returns AWAIT_REVIEW, and does NOT execute the pressed action.
+"""
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import capitalguard.application.services  # import-cycle guard
+from capitalguard.interfaces.telegram import forward_parsing_handler as fh
+
+pytestmark = pytest.mark.asyncio
+
+STORED_RESULT = {
+    "asset": "BTCUSDT",
+    "side": "LONG",
+    "entry": "60000",
+    "stop_loss": "59000",
+    "targets": [
+        {"price": "61000", "close_percent": None},
+        {"price": "62000", "close_percent": 100.0},
+    ],
+}
+
+
+def _raw_handler():
+    func = fh.review_callback_handler
+    while hasattr(func, "__wrapped__"):
+        func = func.__wrapped__
+    return func
+
+
+def _update():
+    message = SimpleNamespace(chat=SimpleNamespace(id=111), message_id=42)
+    query = SimpleNamespace(data="cf", message=message, answer=AsyncMock())
+    return SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=7))
+
+
+def _db_session_with_attempt():
+    attempt = SimpleNamespace(result_data=dict(STORED_RESULT), raw_content="BTCUSDT LONG ...")
+    return SimpleNamespace(get=lambda model, pk: attempt)
+
+
+async def test_recovery_reshows_card_and_waits_for_explicit_confirmation(monkeypatch):
+    monkeypatch.setattr(
+        fh.CallbackBuilder, "parse", staticmethod(lambda data: {"action": fh.CallbackAction.CONFIRM.value, "params": []})
+    )
+    edit = AsyncMock()
+    monkeypatch.setattr(fh, "smart_safe_edit", edit)
+
+    def _fail_get_service(*args, **kwargs):  # the pressed Confirm must not reach trade creation
+        raise AssertionError("get_service called: the stale action was executed")
+
+    monkeypatch.setattr(fh, "get_service", _fail_get_service)
+
+    context = SimpleNamespace(user_data={fh.PARSING_ATTEMPT_ID_KEY: 5}, bot=SimpleNamespace())
+    result = await _raw_handler()(_update(), context, _db_session_with_attempt(), SimpleNamespace(id=7))
+
+    # after: back to the review state, nothing created
+    assert result == fh.AWAIT_REVIEW
+    edit.assert_awaited_once()
+    kwargs = edit.await_args.kwargs
+    assert kwargs["reply_markup"] is not None
+    assert "Session recovered" in kwargs["text"]
+
+    # restored session data: the None-percent target survived (before: dropped)
+    restored = context.user_data[fh.CURRENT_EDIT_DATA_KEY]
+    assert len(restored["targets"]) == 2
+    assert [t["close_percent"] for t in restored["targets"]] == [0.0, 100.0]
+    assert context.user_data[fh.ORIGINAL_PARSED_DATA_KEY] == restored
+    assert context.user_data[fh.FORWARD_AUDIT_DATA_KEY] == {"channel_info": {"title": "Unknown (Recovered)"}}
+
+
+async def test_recovery_without_attempt_data_ends_conversation(monkeypatch):
+    monkeypatch.setattr(
+        fh.CallbackBuilder, "parse", staticmethod(lambda data: {"action": fh.CallbackAction.CONFIRM.value, "params": []})
+    )
+    edit = AsyncMock()
+    monkeypatch.setattr(fh, "smart_safe_edit", edit)
+    session = SimpleNamespace(get=lambda model, pk: None)
+
+    context = SimpleNamespace(user_data={fh.PARSING_ATTEMPT_ID_KEY: 5}, bot=SimpleNamespace())
+    result = await _raw_handler()(_update(), context, session, SimpleNamespace(id=7))
+
+    from telegram.ext import ConversationHandler
+    assert result == ConversationHandler.END
+    edit.assert_awaited_once()
