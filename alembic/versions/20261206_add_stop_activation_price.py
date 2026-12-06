@@ -2,13 +2,13 @@
 Nothing existing is altered or deleted.
 
 Revision ID: 20261206_add_stop_activation_price
-Revises: 20261205_add_source_declared_results
+Revises: 20261206b_add_trailing_unit
 """
 from alembic import op
 import sqlalchemy as sa
 
 revision = "20261206_add_stop_activation_price"
-down_revision = "20261205_add_source_declared_results"
+down_revision = "20261206b_add_trailing_unit"
 branch_labels = None
 depends_on = None
 
