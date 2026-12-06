@@ -53,7 +53,7 @@ from capitalguard.infrastructure.db.models import (
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.db.uow import session_scope, uow_transaction
-from capitalguard.interfaces.telegram.admin_commands import _is_admin
+from capitalguard.interfaces.telegram.admin_commands import _is_admin, _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
 from capitalguard.interfaces.telegram.handler_flow import consumes_update
 from capitalguard.interfaces.telegram.leverage_text import extract_leverage
@@ -1416,8 +1416,8 @@ async def historical_preview_decision_callback(update: Update, context: ContextT
         await query.message.reply_text(f"⚠️ Historical decision rejected: {_safe_rejection_text(exc)}")
 
 
-def _allowed(db_user, chat_id: int) -> bool:
-    return bool(_is_admin(chat_id) or (db_user and db_user.user_type == UserType.ANALYST))
+def _allowed(db_user, update) -> bool:
+    return bool(_is_admin_private_user(update) or (db_user and db_user.user_type == UserType.ANALYST))
 
 
 def _parse_channel_arg(context: ContextTypes.DEFAULT_TYPE) -> str | None:
@@ -1533,7 +1533,7 @@ async def historical_forward_status_cmd(update: Update, context: ContextTypes.DE
 @uow_transaction
 @require_active_user
 async def historical_forward_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    if not update.message or not _allowed(db_user, update.effective_chat.id):
+    if not update.message or not _allowed(db_user, update):
         if update.message:
             await update.message.reply_text("🚫 Historical forwarding is limited to analysts and administrators.")
         return ConversationHandler.END
@@ -1571,7 +1571,7 @@ async def historical_forward_start_cmd(update: Update, context: ContextTypes.DEF
 @uow_transaction
 @require_active_user
 async def historical_forward_one_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    if not update.message or not _allowed(db_user, update.effective_chat.id):
+    if not update.message or not _allowed(db_user, update):
         if update.message:
             await update.message.reply_text("🚫 Historical forwarding is limited to analysts and administrators.")
         return ConversationHandler.END
@@ -1609,8 +1609,8 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
     message = update.message
     if not message:
         return STAGING
-    if not batch_id or not _allowed(db_user, update.effective_chat.id):
-        if _allowed(db_user, update.effective_chat.id):
+    if not batch_id or not _allowed(db_user, update):
+        if _allowed(db_user, update):
             await message.reply_text(
                 "⚠️ This message was not attached to an active historical batch. "
                 "Use /historical_forward_start first."
@@ -1730,7 +1730,7 @@ async def historical_forward_review_cmd(update: Update, context: ContextTypes.DE
     """Approve or reject a dry-run batch; approval never creates live entities."""
     if not update.message:
         return
-    if not _is_admin(update.effective_chat.id):
+    if not _is_admin_private_user(update):
         await update.message.reply_text("🚫 Historical batch review is restricted to administration.")
         return
     if len(context.args or []) < 2:
@@ -1765,7 +1765,7 @@ async def historical_forward_ingest_cmd(update: Update, context: ContextTypes.DE
     """Ingest reviewed receipts as immutable evidence; never creates live entities."""
     if not update.message:
         return
-    if not _is_admin(update.effective_chat.id):
+    if not _is_admin_private_user(update):
         await update.message.reply_text("🚫 Evidence ingestion is restricted to administration.")
         return
     if not context.args:

@@ -47,7 +47,7 @@ ADMIN_USERNAMES = [
     for u in (os.getenv("ADMIN_USERNAMES") or "").split(",")
     if u.strip()
 ]
-admin_filter = filters.User(username=ADMIN_USERNAMES)
+admin_filter = filters.User(username=ADMIN_USERNAMES) & filters.ChatType.PRIVATE
 
 # Callback data constants
 _CB_CONFIRM_RESTORE = "admin:confirm_restore"
@@ -102,6 +102,8 @@ async def grant_access_cmd(
     **kwargs,
 ):
     """Admin Command: منح مستخدم حق الوصول."""
+    if not _is_admin(update.effective_chat.id):
+        return
     if not context.args:
         await update.message.reply_text("Usage: /grantaccess <user_id>")
         return
@@ -134,6 +136,8 @@ async def make_analyst_cmd(
     **kwargs,
 ):
     """Admin Command: ترقية مستخدم إلى محلل."""
+    if not _is_admin(update.effective_chat.id):
+        return
     if not context.args:
         await update.message.reply_text("Usage: /makeanalyst <user_id>")
         return
@@ -166,6 +170,8 @@ async def revoke_access_cmd(
     **kwargs,
 ):
     """Admin Command: سحب حق الوصول."""
+    if not _is_admin(update.effective_chat.id):
+        return
     if not context.args:
         await update.message.reply_text("Usage: /revokeaccess <user_id>")
         return
@@ -245,6 +251,17 @@ def _is_admin(chat_id) -> bool:
     if not admin_id:
         return False
     return str(chat_id) == str(admin_id)
+
+
+def _is_admin_private_user(update: "Update") -> bool:
+    """F-43/F-74: admin by numeric user id in a private chat. A TELEGRAM_ADMIN_CHAT_ID that is a
+    group must never grant admin from inside that group; in a private chat the user id is the
+    chat id."""
+    chat = getattr(update, "effective_chat", None)
+    user = getattr(update, "effective_user", None)
+    if chat is None or user is None or getattr(chat, "type", None) != "private":
+        return False
+    return _is_admin(user.id)
 
 
 def _safe_failure_label(exc: BaseException) -> str:

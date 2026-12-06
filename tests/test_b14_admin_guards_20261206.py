@@ -1,0 +1,68 @@
+"""B14 (F-74/F-43): admin commands gated by numeric user id in a private chat."""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+import capitalguard.interfaces.telegram.admin_commands as ac
+import capitalguard.interfaces.telegram.historical_forwarding_handler as hfh
+from capitalguard.config import settings
+
+
+def _update(chat_id, user_id, chat_type="private", text_args=None):
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=SimpleNamespace(id=user_id),
+        message=SimpleNamespace(reply_text=AsyncMock()),
+    )
+
+
+@pytest.fixture
+def admin_id(monkeypatch):
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_CHAT_ID", "555000", raising=False)
+    return 555000
+
+
+def test_grant_access_rejects_non_admin_chat(admin_id):
+    update = _update(chat_id=999, user_id=999)
+    context = SimpleNamespace(args=["12345"])
+    asyncio.run(ac.grant_access_cmd.__wrapped__(update, context, MagicMock()))
+    update.message.reply_text.assert_not_called()
+
+
+def test_grant_access_admin_proceeds(admin_id):
+    update = _update(chat_id=555000, user_id=555000)
+    context = SimpleNamespace(args=["12345"])
+    session = MagicMock()
+    asyncio.run(ac.grant_access_cmd.__wrapped__(update, context, session))
+    # Reached the handler body: looked up the target user and reported not found.
+    update.message.reply_text.assert_awaited_once()
+    assert "User 12345" in update.message.reply_text.await_args.args[0]
+
+
+def test_make_analyst_and_revoke_reject_non_admin(admin_id):
+    for cmd in (ac.make_analyst_cmd, ac.revoke_access_cmd):
+        update = _update(chat_id=999, user_id=999)
+        asyncio.run(cmd.__wrapped__(update, SimpleNamespace(args=["12345"]), MagicMock()))
+        update.message.reply_text.assert_not_called()
+
+
+def test_admin_private_user_group_chat_never_admin(admin_id):
+    # F-43: even if the admin chat id were a group, issuing from inside it grants nothing.
+    update = _update(chat_id=555000, user_id=555000, chat_type="group")
+    assert ac._is_admin_private_user(update) is False
+
+
+def test_admin_private_user_numeric_id_in_private(admin_id):
+    assert ac._is_admin_private_user(_update(chat_id=555000, user_id=555000)) is True
+    assert ac._is_admin_private_user(_update(chat_id=555000, user_id=999)) is False
+
+
+def test_historical_review_rejects_group_admin_chat(admin_id):
+    update = _update(chat_id=555000, user_id=555000, chat_type="group")
+    update.message = SimpleNamespace(reply_text=AsyncMock())
+    context = SimpleNamespace(args=["1", "approve"])
+    raw = hfh.historical_forward_review_cmd.__wrapped__.__wrapped__
+    asyncio.run(raw(update, context, MagicMock(), SimpleNamespace(id=1)))
+    assert "restricted to administration" in update.message.reply_text.await_args.args[0]
