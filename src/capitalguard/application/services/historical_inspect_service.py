@@ -180,6 +180,7 @@ _GAP_CHECKS = (
     ("13b", "STOP_WRONG_SIDE", "الوقف في جهة مخالفة للاتجاه"),
     ("13c", "TARGET_WRONG_SIDE", "هدف في جهة مخالفة للاتجاه"),
     ("14", "PRICE_SCALE_SUSPECT", "فاصل آلاف قُرئ فاصلة عشرية (مقياس ×1000)"),
+    ("15", "PRICE_SCALE_PLAIN", "سعر مخزن = ×1000 أو ÷1000 من رقم صريح بلا فاصل في النص (معلوماتي)"),
 )
 
 
@@ -327,6 +328,20 @@ def _receipt_flags(raw_text, md, *, _dec, re, ste, RECORD_KEY, NON_SIGNAL, EXTRA
                 continue
             if any(grouped == p * 1000 or p == grouped * 1000 for p in prices):
                 out.add("14")
+                break
+    if prices:
+        # Check 15 (flag-only): a plain no-comma text number n with a stored price p where p == n*1000 or n == p*1000, and n
+        # itself is not a stored price. Percent figures, labels (tp1, e2), leverage (20x) and k/m figures are skipped.
+        plain = ste._LABEL.sub(" ", ste._PCT.sub(" ", t))
+        for m in ste._NUM.finditer(plain):
+            token = m.group(1)
+            if "," in token or m.group(2) or m.group(0).endswith("x"):
+                continue
+            n = ste._to_decimal(token)
+            if n is None or n <= 0 or n in prices:
+                continue
+            if any(n == p * 1000 or p == n * 1000 for p in prices):
+                out.add("15")
                 break
     return out
 

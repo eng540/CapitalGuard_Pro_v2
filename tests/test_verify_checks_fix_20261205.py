@@ -249,3 +249,20 @@ def test_zero_stored_with_real_pct_in_text_is_11z_and_12c_still_catches_it():
     assert _count(out, "11z") == 1
     assert _count(out, "11") == 0
     assert _count(out, "12c") == 1
+
+
+def test_15_plain_text_number_scaled_1000_from_stored_price():
+    """Check 15 (flag-only): stored price is x1000 or /1000 of a plain no-comma text number."""
+    s = _session()
+    _receipt(s, 1, "eth long 65000 64000 66000", _md(_plan(entry=65, sl=64, pcts=(100,), tps=[66])))            # stored /1000
+    _receipt(s, 2, "eth long 65 64 66", _md(_plan(entry=65000, sl=64000, pcts=(100,), tps=[66000])))            # stored x1000
+    _receipt(s, 3, "eth long 65000 64000 66000", _md(_plan(entry=65000, sl=64000, pcts=(100,), tps=[66000])))   # correct
+    _receipt(s, 4, "eth long 100 90 110 20x 5%", _md(_plan(entry=100, sl=90, pcts=(100,), tps=[110])))          # leverage / pct, nothing scaled
+    _receipt(s, 5, "eth long tp1 100 sl 90 tp2 110 1100%", _md(_plan(entry=100, sl=90, pcts=(100,), tps=[110])))  # pct figure skipped
+    _receipt(s, 6, "eth long 65k 64k 66k", _md(_plan(entry=65000, sl=64000, pcts=(100,), tps=[66000])))         # k figures skipped, match anyway
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "15") == 2
+    assert "15 PRICE_SCALE_PLAIN" in out
+    sample = verify_sample(s, "15", n=5, days=7)
+    assert "عينة فحص 15" in sample and "إيصال 1 |" in sample
