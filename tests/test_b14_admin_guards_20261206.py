@@ -110,3 +110,12 @@ def test_admin_filter_is_private_only():
 
     assert filters.ChatType.PRIVATE.check_update(upd("private"))
     assert not filters.ChatType.PRIVATE.check_update(upd("group"))
+
+
+def test_three_commands_use_private_user_helper_not_chat_id(admin_id):
+    """Waffar #502 note: pin the wiring. Admin numeric id inside a GROUP chat whose chat id is the
+    admin id must be rejected by grant/make_analyst/revoke (a chat-id check would let it through)."""
+    for cmd in (ac.grant_access_cmd, ac.make_analyst_cmd, ac.revoke_access_cmd):
+        update = _update(chat_id=555000, user_id=555000, chat_type="group")
+        asyncio.run(cmd.__wrapped__(update, SimpleNamespace(args=["12345"]), MagicMock()))
+        update.message.reply_text.assert_not_called()
