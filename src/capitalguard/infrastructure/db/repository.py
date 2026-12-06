@@ -321,6 +321,8 @@ class RecommendationRepository:
                 closed_at=row.closed_at,
                 open_size_percent=float(row.open_size_percent),
                 is_shadow=row.is_shadow,
+                entry_activation_price=getattr(row, "entry_activation_price", None),
+                entry_activation_late=getattr(row, "entry_activation_late", None),
                 events=list(row.events or []),
                 exit_strategy=ExitStrategyEntity(row.exit_strategy.value),
             )

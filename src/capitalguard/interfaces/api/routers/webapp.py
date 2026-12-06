@@ -35,7 +35,7 @@ from capitalguard.application.services.historical_trust_release_service import H
 from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService
 from capitalguard.interfaces.telegram.helpers import _to_decimal
-from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
 from capitalguard.infrastructure.market.symbol_catalog import SymbolCatalog
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -257,7 +257,8 @@ async def verify_telegram_session(payload: TelegramSessionVerification, request:
 def _serialize_live_position(entity: Any, live_price: float | None) -> dict[str, Any]:
     asset = getattr(getattr(entity, "asset", None), "value", getattr(entity, "asset", ""))
     side = getattr(getattr(entity, "side", None), "value", getattr(entity, "side", ""))
-    entry = _to_decimal(getattr(getattr(entity, "entry", None), "value", 0))
+    _eff = effective_entry(entity)
+    entry = _to_decimal(getattr(_eff, "value", _eff) or 0)
     stop_loss = _to_decimal(getattr(getattr(entity, "stop_loss", None), "value", 0))
     targets = []
     for target in getattr(getattr(entity, "targets", None), "values", []) or []:
@@ -688,7 +689,8 @@ async def get_user_portfolio(initData: str, request: Request):
                 asset_val = getattr(i.asset, 'value')
                 live = price_map.get(asset_val)
                 side_val = getattr(i.side, 'value')
-                entry_val = _to_decimal(getattr(i.entry, 'value'))
+                _eff = effective_entry(i)
+                entry_val = _to_decimal(getattr(_eff, 'value', _eff))
                 pnl = float(price_return_pct(entry_val, live, side_val)) if live else 0.0
                 
                 targets_ui = []
@@ -1568,7 +1570,8 @@ async def get_signal_details(rec_id: int, request: Request):
                  live_price = float(_to_decimal(rec.entry.value))
 
             # Calculate PnL
-            entry_val = _to_decimal(rec.entry.value)
+            _eff = effective_entry(rec)
+            entry_val = _to_decimal(getattr(_eff, 'value', _eff))
             side_val = rec.side.value
             pnl = float(price_return_pct(entry_val, live_price, side_val))
             

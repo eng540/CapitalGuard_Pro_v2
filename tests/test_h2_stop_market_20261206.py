@@ -217,3 +217,146 @@ def test_limit_creation_is_not_price_checked(registry, monkeypatch):
     svc.price_service.get_cached_price = _AM(side_effect=AssertionError("LIMIT must not fetch a price"))
     analyst, _ch = _analyst(s, 880102)
     asyncio.run(svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **PAYLOAD))
+
+
+# ---- display / live PnL surfaces use the activation price too
+def _rec_obj(entry="100", act="103", status="ACTIVE", exit_price=None):
+    import types
+    return types.SimpleNamespace(
+        id=1, asset=types.SimpleNamespace(value="BTCUSDT"), side=types.SimpleNamespace(value="LONG"),
+        entry=D(entry), entry_activation_price=None if act is None else D(act),
+        stop_loss=D("90"), targets=[], status=types.SimpleNamespace(value=status), events=[],
+        exit_price=exit_price, live_price=101.0, open_size_percent=100, market="Futures")
+
+
+def test_ui_realized_pnl_uses_activation_price():
+    from capitalguard.interfaces.telegram.ui_texts import calculate_real_pnl
+    gap = calculate_real_pnl(_rec_obj(status="CLOSED", exit_price=101.0))
+    plain = calculate_real_pnl(_rec_obj(act=None, status="CLOSED", exit_price=101.0))
+    assert plain["total_pnl"] == pytest.approx(1.0, abs=0.01) and gap["total_pnl"] == pytest.approx(-1.94, abs=0.01)
+
+
+def test_ui_live_status_uses_activation_price():
+    from capitalguard.interfaces.telegram.ui_texts import _build_status_dashboard
+    assert "-1.94" in _build_status_dashboard(_rec_obj()) or "1.94" in _build_status_dashboard(_rec_obj())
+    assert "+1.00" in _build_status_dashboard(_rec_obj(act=None)) or "1.00" in _build_status_dashboard(_rec_obj(act=None))
+
+
+def test_webapp_live_position_uses_activation_price():
+    import types
+    from capitalguard.interfaces.api.routers import webapp
+    ent = types.SimpleNamespace(
+        id=1, asset=types.SimpleNamespace(value="BTCUSDT"), side=types.SimpleNamespace(value="LONG"),
+        entry=types.SimpleNamespace(value=D("100")), entry_activation_price=D("103"),
+        stop_loss=types.SimpleNamespace(value=D("90")), targets=types.SimpleNamespace(values=[]),
+        market="Futures", open_size_percent=100, created_at=None, unified_status="ACTIVE")
+    out = webapp._serialize_live_position(ent, 101.0)
+    assert out["pnl_live_pct"] == pytest.approx(-1.9417, abs=1e-3) and out["entry"] == 103.0
+    ent.entry_activation_price = None
+    out2 = webapp._serialize_live_position(ent, 101.0)
+    assert out2["pnl_live_pct"] == pytest.approx(1.0) and out2["entry"] == 100.0
+
+
+def _req(services):
+    import types as _t
+    return _t.SimpleNamespace(app=_t.SimpleNamespace(state=_t.SimpleNamespace(services=services)))
+
+
+def _ent(act):
+    import types as _t
+    return _t.SimpleNamespace(
+        id=1, asset=_t.SimpleNamespace(value="BTCUSDT"), side=_t.SimpleNamespace(value="LONG"),
+        entry=_t.SimpleNamespace(value=D("100")), entry_activation_price=act,
+        stop_loss=_t.SimpleNamespace(value=D("90")), targets=_t.SimpleNamespace(values=[]),
+        market="Futures", open_size_percent=100, created_at=None, unified_status="ACTIVE",
+        status=webapp_mod().RecommendationStatusEnum.ACTIVE, events=[])
+
+
+def webapp_mod():
+    from capitalguard.interfaces.api.routers import webapp
+    return webapp
+
+
+def test_webapp_portfolio_uses_activation_price(monkeypatch):
+    import contextlib
+    from unittest.mock import AsyncMock
+    webapp = webapp_mod()
+    monkeypatch.setattr(webapp, "validate_telegram_data", lambda data, token: {"id": 1})
+    monkeypatch.setattr(webapp, "session_scope", lambda: contextlib.nullcontext(object()))
+    trade = _rec = None
+    class TS:
+        def get_open_positions_for_user(self, session, uid):
+            return [_ent(D("103"))]
+    class PS:
+        get_cached_price = AsyncMock(return_value=101.0)
+    out = asyncio.run(webapp.get_user_portfolio("x", _req({"trade_service": TS(), "price_service": PS()})))
+    item = out["portfolio"]["items"][0]
+    assert item["pnl_live"] == pytest.approx(-1.9417, abs=1e-3) and item["entry"] == 103.0
+    class TS2(TS):
+        def get_open_positions_for_user(self, session, uid):
+            return [_ent(None)]
+    out2 = asyncio.run(webapp.get_user_portfolio("x", _req({"trade_service": TS2(), "price_service": PS()})))
+    item2 = out2["portfolio"]["items"][0]
+    assert item2["pnl_live"] == pytest.approx(1.0) and item2["entry"] == 100.0
+
+
+def test_webapp_signal_details_uses_activation_price(monkeypatch):
+    import contextlib
+    from unittest.mock import AsyncMock
+    webapp = webapp_mod()
+    monkeypatch.setattr(webapp, "session_scope", lambda: contextlib.nullcontext(object()))
+    class Repo:
+        def __init__(self, ent): self._ent = ent
+        def get(self, session, rid): return object()
+        def _to_entity(self, orm): return self._ent
+    class PS:
+        get_cached_price = AsyncMock(return_value=101.0)
+    class LC:
+        def __init__(self, ent): self.repo = Repo(ent)
+    out = asyncio.run(webapp.get_signal_details(1, _req({"lifecycle_service": LC(_ent(D("103"))), "price_service": PS()})))
+    assert out["signal"]["pnl"] == pytest.approx(-1.9417, abs=1e-3) and out["signal"]["entry"] == 103.0
+    out2 = asyncio.run(webapp.get_signal_details(1, _req({"lifecycle_service": LC(_ent(None)), "price_service": PS()})))
+    assert out2["signal"]["pnl"] == pytest.approx(1.0) and out2["signal"]["entry"] == 100.0
+
+
+def test_entity_and_repo_carry_the_activation_price(db_session):
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    from capitalguard.infrastructure.db.models import Recommendation as RM
+    row = RM(analyst_id=1, asset="ETHUSDT", side="LONG", entry=D("2000"), stop_loss=D("1950"),
+             targets=[{"price": "2100", "close_percent": 100.0}], status=R.ACTIVE, order_type=O.STOP_MARKET,
+             market="Futures", is_shadow=False, entry_activation_price=D("2003"))
+    db_session.add(row); db_session.flush()
+    ent = RecommendationRepository()._to_entity(row)
+    assert ent.entry_activation_price == D("2003")
+
+
+def test_keyboard_status_icon_uses_activation_price():
+    import types
+    from capitalguard.interfaces.telegram import keyboards as kb
+    item = types.SimpleNamespace(status=types.SimpleNamespace(value="ACTIVE"), entry=D("100"),
+                                 entry_activation_price=D("103"), stop_loss=D("90"), side="LONG")
+    assert kb.StatusDeterminer.determine_icon(item, 101.0) == kb.StatusIcons.LOSS
+    item.entry_activation_price = None
+    assert kb.StatusDeterminer.determine_icon(item, 101.0) == kb.StatusIcons.PROFIT
+
+
+def test_keyboard_card_uses_activation_price():
+    import types
+    from unittest.mock import AsyncMock
+    from capitalguard.interfaces.telegram import keyboards as kb
+
+    def _item(act):
+        return types.SimpleNamespace(id=1, asset="BTC", side="LONG", market="Futures",
+                                     status=types.SimpleNamespace(value="ACTIVE"),
+                                     entry=D("100"), entry_activation_price=act, stop_loss=D("90"))
+
+    ps = types.SimpleNamespace(get_cached_price=AsyncMock(return_value=101.0))
+
+    def _text(it):
+        mk = asyncio.run(kb.build_open_recs_keyboard([it], 1, ps, "activated"))
+        return "\n".join(b.text for row in mk.inline_keyboard for b in row)
+
+    text = _text(_item(D("103")))
+    assert "PnL: -1.94%" in text and "Entry: 103" in text
+    text2 = _text(_item(None))
+    assert "PnL: +1.00%" in text2 and "Entry: 100" in text2

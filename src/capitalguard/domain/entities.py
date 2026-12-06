@@ -7,6 +7,7 @@ Defines the core business entities of the system. This is the heart of the domai
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional, List, Any
 from enum import Enum
 
@@ -84,6 +85,9 @@ class Recommendation:
     open_size_percent: float = 100.0
     
     is_shadow: bool = False
+    # H2: STOP_MARKET activation price (None for LIMIT/MARKET and legacy rows); results use it instead of entry.
+    entry_activation_price: Optional[Decimal] = None
+    entry_activation_late: Optional[bool] = None
 
     # This relationship is populated by the repository, not part of the core domain.
     events: Optional[List[Any]] = field(default_factory=list, repr=False)
