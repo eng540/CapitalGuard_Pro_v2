@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
@@ -55,12 +55,16 @@ class HistoricalOutcomeReconciliationService:
         exit_price: Any,
         reported_pnl_pct: Any,
         tolerance_pct: Any = DEFAULT_TOLERANCE_PCT,
+        leverage: Any = None,
     ) -> ReportedOutcomeReport:
         normalized_side = str(side or "").upper()
         entry_value = self._decimal(entry)
         exit_value = self._decimal(exit_price)
         reported = self._decimal(reported_pnl_pct)
-        tolerance = self._decimal(tolerance_pct) or self.DEFAULT_TOLERANCE_PCT
+        tolerance = self._decimal(tolerance_pct)
+        if tolerance is None or tolerance < 0:
+            tolerance = self.DEFAULT_TOLERANCE_PCT
+        leverage_value = self._decimal(leverage)
         errors: list[str] = []
         warnings: list[str] = []
         if normalized_side not in {"LONG", "SHORT"}:
@@ -76,6 +80,8 @@ class HistoricalOutcomeReconciliationService:
             derived = ((exit_value - entry_value) / entry_value) * Decimal("100")
         else:
             derived = ((entry_value - exit_value) / entry_value) * Decimal("100")
+        if leverage_value is not None and leverage_value > 0:
+            derived = derived * leverage_value
         if reported is None:
             warnings.append("SOURCE_RESULT_MISSING")
             return ReportedOutcomeReport("UNVERIFIABLE", derived, None, tuple(errors), tuple(warnings))
@@ -91,8 +97,6 @@ class HistoricalOutcomeReconciliationService:
             return None
         if value.tzinfo is None:
             return None
-        from datetime import timezone
-
         return value.astimezone(timezone.utc)
 
     def reconcile_timeline(
@@ -112,7 +116,10 @@ class HistoricalOutcomeReconciliationService:
                     warnings.append(f"EDIT_AFTER_EVENT:{item.event_type}")
         ordered = sorted(
             items,
-            key=lambda item: self._utc(item.event_time) or datetime.max,
+            key=lambda item: (
+                self._utc(item.event_time) is None,
+                self._utc(item.event_time) or datetime.min.replace(tzinfo=timezone.utc),
+            ),
         )
         ordered_types = tuple(item.event_type for item in ordered)
         seen: set[tuple[str, int | None]] = set()
