@@ -141,7 +141,7 @@ async def test_outbox_update_delivery_edits_existing_message(db_session, monkeyp
     repo = RecommendationRepository()
     notifier = MagicMock()
     notifier.bot_username = "TestBot"
-    notifier.edit_recommendation_card_by_ids = AsyncMock()
+    notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
     service = PublicationOutboxService(repo, notifier)
     db_session.add(PublishedMessage(
         recommendation_id=recommendation.id,
@@ -174,7 +174,7 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
     recommendation = _recommendation(db_session)
     repo = RecommendationRepository()
     notifier = MagicMock()
-    notifier.post_notification_reply = AsyncMock()
+    notifier.post_notification_reply = AsyncMock(return_value=True)
     service = PublicationOutboxService(repo, notifier)
     db_session.add(PublishedMessage(
         recommendation_id=recommendation.id,

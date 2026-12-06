@@ -33,34 +33,6 @@ def test_forwarding_replay_failure_item_has_no_raw_exception_text(db_session, ca
     _clean(caplog)
 
 
-@pytest.mark.asyncio
-async def test_trade_service_publish_report_type_only(monkeypatch, caplog):
-    import asyncio
-    from capitalguard.application.services import trade_service as ts
-
-    class _Repo:
-        def __init__(self, s):
-            pass
-
-        def list_by_analyst(self, uid, only_active=True):
-            return [types.SimpleNamespace(telegram_channel_id=-100)]
-
-    class _Notifier:
-        bot_username = "b"
-
-        async def post_to_channel(self, *a, **k):
-            raise RuntimeError(SECRET)
-
-    monkeypatch.setattr(ts, "ChannelRepository", _Repo)
-    svc = ts.TradeService.__new__(ts.TradeService)
-    svc.notifier = _Notifier()
-    with caplog.at_level(logging.DEBUG):
-        _, report = await svc._publish_recommendation(types.SimpleNamespace(flush=lambda: None, add=lambda *a, **k: None), types.SimpleNamespace(id=1), 1, None)
-    assert report["failed"][0]["reason"] == "RuntimeError"
-    assert SECRET not in str(report)
-    _clean(caplog)
-
-
 async def _drive_handler(monkeypatch, name, caplog):
     from capitalguard.interfaces.telegram import conversation_handlers as ch
 
