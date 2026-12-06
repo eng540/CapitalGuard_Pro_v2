@@ -119,3 +119,18 @@ def test_zero_leverage_is_none_in_every_form():
     assert _lev("BTCUSDT LONG 0x") is None
     assert _lev("BTCUSDT LONG\nleverage: 0x") is None
     assert _lev("BTCUSDT LONG\nleverage 0") is None
+
+
+def test_only_the_first_long_short_line_is_the_headline():
+    """Waffar #502/#504: with two LONG/SHORT lines only the first is the headline. Removing the break
+    after it would read the second line's 3x as leverage."""
+    assert _lev("BTCUSDT LONG\nETHUSDT SHORT 3x") is None
+
+
+def test_closed_rec_with_other_event_types_keeps_closed_icon():
+    """Waffar #502: only PENDING_CANCELLED / INVALIDATED show the cancelled icon; a CLOSED rec whose
+    events are an activation and a stop (or only a target) stays CLOSED."""
+    for events in (["ACTIVATED", "SL"], ["ACTIVATED", "TP1", "TP2"], ["REVERSED_BEFORE_ENTRY"], []):
+        item = SimpleNamespace(is_user_trade=False, status=SimpleNamespace(value="CLOSED"),
+                               events=[SimpleNamespace(event_type=e) for e in events])
+        assert StatusDeterminer.determine_icon(item) == StatusIcons.CLOSED, events
