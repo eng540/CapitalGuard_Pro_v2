@@ -5,7 +5,7 @@ are backfilled to 'legacy_guess', which keeps the pre-F-50 <=10 heuristic for
 them verbatim; only rows with an explicit stored unit change interpretation.
 
 Revision ID: 20261206b_add_trailing_unit
-Revises: 20261206_add_recommendation_cancelled_status
+Revises: 20261205_add_source_declared_results
 """
 
 from alembic import op
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 
 revision = "20261206b_add_trailing_unit"
-down_revision = "20261206_add_recommendation_cancelled_status"
+down_revision = "20261205_add_source_declared_results"
 branch_labels = None
 depends_on = None
 
