@@ -22,6 +22,7 @@
 import html
 import logging
 import os
+import uuid
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -344,7 +345,9 @@ async def handle_restore_document(
     try:
         file = await context.bot.get_file(doc.file_id)
         os.makedirs("backups", exist_ok=True)
-        download_path = f"backups/restore_{doc.file_name}"
+        # F-47: the on-disk name never comes from the client (no path parts, no collisions); the original
+        # name is kept only for display.
+        download_path = f"backups/restore_{uuid.uuid4().hex}.sql"
         await file.download_to_drive(download_path)
     except Exception as e:
         log.error("handle_restore_document: download failed (%s)", type(e).__name__)
@@ -366,7 +369,7 @@ async def handle_restore_document(
 
     await update.message.reply_text(
         "⚠️ <b>تحذير: عملية خطرة وغير قابلة للتراجع!</b>\n\n"
-        f"الملف: <code>{doc.file_name}</code> ({file_size_mb:.1f} MB)\n\n"
+        f"الملف: <code>{html.escape(doc.file_name)}</code> ({file_size_mb:.1f} MB)\n\n"
         "🔴 <b>سيتم استبدال قاعدة البيانات الإنتاجية بالكامل.</b>\n\n"
         "⚠️ <b>تنبيه:</b> الخدمات (API + Bot) تعمل الآن.\n"
         "يُنصح بإيقافها قبل الاسترجاع لتجنب تعارض البيانات.\n\n"
@@ -419,7 +422,7 @@ async def handle_restore_confirmation(
             await BackupService.restore_backup(download_path)
             await query.message.reply_text(
                 "✅ <b>تمت عملية الاسترجاع بنجاح.</b>\n\n"
-                f"الملف المُستخدم: <code>{file_name}</code>\n\n"
+                f"الملف المُستخدم: <code>{html.escape(file_name)}</code>\n\n"
                 "⚠️ يُنصح بإعادة تشغيل الخدمات للتأكد من تحميل البيانات الجديدة.",
                 parse_mode="HTML",
             )

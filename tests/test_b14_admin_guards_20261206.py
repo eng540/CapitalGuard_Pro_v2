@@ -119,3 +119,54 @@ def test_three_commands_use_private_user_helper_not_chat_id(admin_id):
         update = _update(chat_id=555000, user_id=555000, chat_type="group")
         asyncio.run(cmd.__wrapped__(update, SimpleNamespace(args=["12345"]), MagicMock()))
         update.message.reply_text.assert_not_called()
+
+
+# ---- F-47: restore upload name and escaping
+def _doc_update(chat_id, user_id, name, chat_type="private"):
+    u = _update(chat_id, user_id, chat_type)
+    u.message.document = SimpleNamespace(file_name=name, file_id="f1")
+    return u
+
+
+def _ctx(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    saved = {}
+    async def dl(path):
+        saved["path"] = path
+        open(path, "wb").write(b"-- sql")
+    tg_file = SimpleNamespace(download_to_drive=dl)
+    bot = SimpleNamespace(get_file=AsyncMock(return_value=tg_file))
+    return SimpleNamespace(bot=bot, user_data={}), saved
+
+
+def test_restore_upload_name_is_server_generated_and_display_name_escaped(admin_id, tmp_path, monkeypatch):
+    ctx, saved = _ctx(tmp_path, monkeypatch)
+    evil = "../../x<b>y</b>.sql"
+    update = _doc_update(555000, 555000, evil)
+    asyncio.run(ac.handle_restore_document(update, ctx))
+    p = saved["path"]
+    assert p.startswith("backups/restore_") and p.endswith(".sql") and ".." not in p and "x<b>" not in p and p.count("/") == 1
+    assert ctx.user_data["pending_restore_path"] == p
+    shown = update.message.reply_text.await_args_list[-1].args[0]
+    assert "<b>y</b>" not in shown.split("<code>")[1] and "&lt;b&gt;y&lt;/b&gt;" in shown
+
+
+def test_restore_upload_names_do_not_collide(admin_id, tmp_path, monkeypatch):
+    paths = []
+    for _ in range(2):
+        ctx, saved = _ctx(tmp_path, monkeypatch)
+        asyncio.run(ac.handle_restore_document(_doc_update(555000, 555000, "same.sql"), ctx))
+        paths.append(saved["path"])
+    assert paths[0] != paths[1]
+
+
+def test_restore_confirmation_escapes_the_shown_file_name(admin_id, monkeypatch):
+    monkeypatch.setattr(ac.BackupService, "restore_backup", AsyncMock(return_value=None))
+    query = SimpleNamespace(
+        data=ac._CB_CONFIRM_RESTORE, from_user=SimpleNamespace(id=555000), answer=AsyncMock(),
+        edit_message_text=AsyncMock(), message=SimpleNamespace(reply_text=AsyncMock()),
+    )
+    ctx = SimpleNamespace(user_data={"pending_restore_path": "backups/restore_ab.sql", "pending_restore_file": "<i>n</i>.sql"})
+    asyncio.run(ac.handle_restore_confirmation(SimpleNamespace(callback_query=query), ctx))
+    shown = query.message.reply_text.await_args.args[0]
+    assert "&lt;i&gt;n&lt;/i&gt;.sql" in shown and "<i>n</i>" not in shown
