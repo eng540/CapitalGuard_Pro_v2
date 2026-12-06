@@ -4,6 +4,10 @@ from sqlalchemy import inspect, text
 
 from tests.test_pg_migrations_roundtrip import cfg, pytestmark  # noqa: F401
 
+# These tests prove the reconcile migration's downgrade. "-1" from head stopped meaning that once newer
+# migrations were added, so revert explicitly to the revision just before it (newer additive steps revert too).
+REVERT_TO = "20260909_add_replay_lineage"
+
 
 def test_reconcile_migration_backfills_enforces_and_reverses(cfg):
     from alembic import command
@@ -28,7 +32,7 @@ def test_reconcile_migration_backfills_enforces_and_reverses(cfg):
     assert cols["created_at"]["nullable"] is False and cols["updated_at"]["nullable"] is False
     for t in ("channels", "watched_channels"):
         assert any(fk["constrained_columns"] == ["channel_catalog_id"] and fk["referred_table"] == "channel_catalog" for fk in insp.get_foreign_keys(t))
-    command.downgrade(c, "-1")
+    command.downgrade(c, REVERT_TO)
     insp = inspect(eng)
     assert not any(fk["constrained_columns"] == ["channel_catalog_id"] for fk in insp.get_foreign_keys("watched_channels"))
     with eng.connect() as conn:
@@ -72,7 +76,7 @@ def test_backfill_is_logged_synthetic_and_restored_to_null_on_downgrade(cfg):
     with eng.connect() as conn:
         log = conn.execute(text("select object_name, note from migration_audit_reconcile_log where kind='TS_BACKFILL' order by object_name")).all()
         assert [tuple(r) for r in log] == [("watched_channels.created_at", "synthetic now() placeholder"), ("watched_channels.updated_at", "synthetic now() placeholder")]
-    command.downgrade(c, "-1")
+    command.downgrade(c, REVERT_TO)
     with eng.connect() as conn:
         rows = conn.execute(text("select telegram_channel_id, created_at is null, updated_at is null from watched_channels order by telegram_channel_id")).all()
         assert [tuple(r) for r in rows] == [(-6, False, False), (-5, True, True)]  # only the backfilled row returns to NULL
@@ -91,7 +95,7 @@ def test_preexisting_same_named_index_survives_upgrade_and_downgrade(cfg):
         mine = conn.execute(text("select count(*) from migration_audit_reconcile_log where kind='INDEX_CREATED' and object_name='ix_recommendations_is_shadow'")).scalar()
         assert mine == 0  # not recorded as created by this revision
         assert conn.execute(text("select count(*) from migration_audit_reconcile_log where kind='INDEX_CREATED'")).scalar() == 33
-    command.downgrade(c, "-1")
+    command.downgrade(c, REVERT_TO)
     with eng.connect() as conn:
         assert conn.execute(text("select to_regclass('ix_recommendations_is_shadow')")).scalar() is not None  # survived
         assert conn.execute(text("select to_regclass('ix_historical_message_revisions_message_id')")).scalar() is None  # ours removed
@@ -109,7 +113,7 @@ def test_downgrade_does_not_clobber_real_post_upgrade_timestamp_updates(cfg):
     command.upgrade(c, "head")
     with eng.begin() as conn:  # real application writes after the upgrade, to ONE row only
         conn.execute(text("UPDATE watched_channels SET created_at = '2026-01-02T03:04:05Z', updated_at = '2026-01-03T00:00:00Z' WHERE telegram_channel_id = -5"))
-    command.downgrade(c, "-1")
+    command.downgrade(c, REVERT_TO)
     with eng.connect() as conn:
         rows = {r[0]: tuple(r[1:]) for r in conn.execute(text("select telegram_channel_id, created_at is null, updated_at is null, created_at = timestamptz '2026-01-02T03:04:05Z' from watched_channels"))}
         assert rows[-5][0] is False and rows[-5][1] is False and rows[-5][2] is True  # real values preserved
@@ -130,7 +134,7 @@ def test_unrestored_orphan_audit_rows_are_retained(cfg):
     with eng.begin() as conn:
         conn.execute(text("INSERT INTO channel_catalog (id, public_ref, channel_code, telegram_channel_id, is_active) VALUES (7, 'CH-X', 'CH-000007', -6, true)"))
         conn.execute(text("UPDATE channels SET channel_catalog_id = 7"))  # real post-upgrade link
-    command.downgrade(c, "-1")
+    command.downgrade(c, REVERT_TO)
     with eng.connect() as conn:
         assert conn.execute(text("select channel_catalog_id from channels")).scalar() == 7  # not overwritten
         assert conn.execute(text("select old_channel_catalog_id from migration_audit_orphan_channel_refs")).scalar() == 424242  # evidence kept
