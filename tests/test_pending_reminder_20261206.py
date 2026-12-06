@@ -373,3 +373,19 @@ def test_notice_line_format_is_pinned_for_callback_marker_binding():
     rec = SimpleNamespace(id=777, asset="BTCUSDT", side="LONG", entry=D("1"), created_at=NOW)
     assert prs._rec_line(rec).startswith("#777 ")
     assert any(line.startswith("#777 ") for line in prs.reminder_text([rec]).split("\n"))
+
+
+def test_notice_exactly_one_interval_old_is_listed_again(registry):
+    """Waffar #502 note: boundary of the retry-skip. A rec noticed exactly `interval` ago is due
+    again (>=), one second less is skipped. Flipping the comparison fails this."""
+    s = registry()
+    user, rec = _rec(s, 993044, age=timedelta(days=30))
+    interval = timedelta(hours=settings.PENDING_REMINDER_INTERVAL_HOURS)
+    s.add(RecommendationEvent(recommendation_id=rec.id, event_type=prs.EVENT_TYPE, event_data={},
+                              event_timestamp=NOW - interval))
+    s.commit()
+    assert [r.id for rs in prs.due_pending_by_analyst(s, NOW, interval).values() for r in rs] == [rec.id]
+    ev = s.query(RecommendationEvent).filter_by(recommendation_id=rec.id, event_type=prs.EVENT_TYPE).one()
+    ev.event_timestamp = NOW - interval + timedelta(seconds=1)
+    s.commit()
+    assert prs.due_pending_by_analyst(s, NOW, interval) == {}
