@@ -270,6 +270,7 @@ class RecommendationRepository:
         if s == "PENDING_ACTIVATION": return UserTradeStatusEnum.PENDING_ACTIVATION
         if s == "ACTIVATED": return UserTradeStatusEnum.ACTIVATED
         if s == "CLOSED": return UserTradeStatusEnum.CLOSED
+        if s == "CANCELLED": return UserTradeStatusEnum.CANCELLED
         
         # Legacy/Garbage Handling -> Default to CLOSED
         logger.warning(f"⚠️ Normalizing unknown UserTrade status '{s}' to CLOSED.")
@@ -366,6 +367,8 @@ class RecommendationRepository:
                 domain_status = RecommendationStatusEntity.CLOSED
             elif safe_trade_status == UserTradeStatusEnum.ACTIVATED:
                 domain_status = RecommendationStatusEntity.ACTIVE
+            elif safe_trade_status == UserTradeStatusEnum.CANCELLED:
+                domain_status = RecommendationStatusEntity.CANCELLED
             else: 
                 domain_status = RecommendationStatusEntity.PENDING
 
