@@ -766,13 +766,12 @@ class LifecycleService:
     async def set_exit_strategy_async(self, rec_id: int, user_id: str, mode: str, 
                                       price: Optional[Decimal] = None, 
                                       trailing_value: Optional[Decimal] = None, 
-                                      trailing_unit: Optional[str] = None, 
-
-                                      active: bool = True, session: Optional[Session] = None):
+                                      active: bool = True, session: Optional[Session] = None,
+                                      trailing_unit: Optional[str] = None):
         if session is None: 
             with session_scope() as s: 
                 return await self.set_exit_strategy_async(
-                    rec_id, user_id, mode, price, trailing_value, active, s
+                    rec_id, user_id, mode, price, trailing_value, active, s, trailing_unit=trailing_unit
                 )
         
         rec = self.repo.get_for_update(session, rec_id)
