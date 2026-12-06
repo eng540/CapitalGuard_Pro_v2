@@ -169,6 +169,37 @@ class PublicationOutboxService:
             report[result["bucket"]].append(result["item"])
         return report
 
+    async def _notify_analyst_card_build_failed(self, recommendation_id: int, channel_id: int, operation: str) -> None:
+        """Best effort private notice to the analyst (Recommendation.analyst_id -> User.telegram_user_id).
+        A notice failure is logged and never changes the FAILED delivery record."""
+        try:
+            from capitalguard.infrastructure.db.models import User
+
+            with session_scope() as session:
+                chat_id = (
+                    session.query(User.telegram_user_id)
+                    .join(Recommendation, Recommendation.analyst_id == User.id)
+                    .filter(Recommendation.id == recommendation_id)
+                    .scalar()
+                )
+            if chat_id is None:
+                logger.error("PublicationOutbox card build failure: no analyst chat recommendation_id=%s", recommendation_id)
+                return
+            text = (
+                f"⚠️ Publication failed: the card for recommendation #{recommendation_id} could not be built, "
+                f"so nothing was posted to channel {channel_id} ({operation}). The delivery is marked FAILED."
+            )
+            fn = self.notifier.send_private_text
+            if inspect.iscoroutinefunction(fn):
+                await fn(chat_id, text)
+            else:
+                await asyncio.get_running_loop().run_in_executor(None, fn, chat_id, text)
+        except Exception as notify_exc:
+            logger.error(
+                "PublicationOutbox analyst notice failed recommendation_id=%s error=%s",
+                recommendation_id, _safe_error_code(notify_exc),
+            )
+
     async def _deliver_one(
         self,
         delivery_id: int,
@@ -362,16 +393,19 @@ class PublicationOutboxService:
             )
             return {"bucket": "success", "item": {"channel_id": channel_id, "attempt": attempt}}
         except Exception as exc:
+            from capitalguard.interfaces.telegram.ui_texts import CardBuildError
+
+            card_build_failed = isinstance(exc, CardBuildError)
             next_status = (
                 PublicationDeliveryStatus.FAILED.value
-                if attempt >= self.max_attempts
+                if card_build_failed or attempt >= self.max_attempts
                 else PublicationDeliveryStatus.RETRY.value
             )
             with session_scope() as session:
                 delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one_or_none()
                 if delivery:
                     delivery.status = next_status
-                    delivery.last_error = _safe_error_code(exc)
+                    delivery.last_error = "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc)
                     delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(
                         seconds=min(300, 2 ** max(0, attempt - 1))
                     )
@@ -388,9 +422,15 @@ class PublicationOutboxService:
                 attempt,
                 _safe_error_code(exc),
             )
+            if card_build_failed:
+                await self._notify_analyst_card_build_failed(recommendation_id, channel_id, operation)
             return {
                 "bucket": "retry" if next_status == PublicationDeliveryStatus.RETRY.value else "failed",
-                "item": {"channel_id": channel_id, "attempt": attempt, "error": _safe_error_code(exc)},
+                "item": {
+                    "channel_id": channel_id,
+                    "attempt": attempt,
+                    "error": "CARD_BUILD_FAILED" if card_build_failed else _safe_error_code(exc),
+                },
             }
 
     @staticmethod

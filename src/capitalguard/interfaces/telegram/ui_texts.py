@@ -352,7 +352,18 @@ def _build_clean_timeline(rec: Recommendation) -> str:
     except Exception: return ""
 
 # --- MAIN BUILDER (Async) ---
-async def build_trade_card_text(rec: Recommendation, bot_username: str, is_initial_publish: bool = False) -> str:
+class CardBuildError(Exception):
+    """The trade card could not be built. The delivery path must publish nothing and fail visibly."""
+
+
+async def build_trade_card_text(
+    rec: Recommendation,
+    bot_username: str,
+    is_initial_publish: bool = False,
+    raise_on_error: bool = False,
+) -> str:
+    """Build the trade card. With raise_on_error=True (public delivery) a build failure raises CardBuildError
+    instead of returning the SIGNAL ERROR placeholder, so an error card is never published."""
     try:
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
         market = getattr(rec, 'market', 'Futures') or 'Futures'
@@ -416,6 +427,8 @@ async def build_trade_card_text(rec: Recommendation, bot_username: str, is_initi
         return "\n".join(parts)
     except Exception as e:
         log.error("Card Error: error_type=%s", type(e).__name__)
+        if raise_on_error:
+            raise CardBuildError(type(e).__name__) from e
         return "📊 <b>SIGNAL ERROR</b>"
 
 # --- Review Function ---

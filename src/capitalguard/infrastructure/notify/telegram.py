@@ -119,7 +119,7 @@ class TelegramNotifier:
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 
                             keyboard: Optional[InlineKeyboardMarkup] = None) -> Optional[Tuple[int, int]]:
         # ✅ CRITICAL FIX: Added 'await' here
-        text = await build_trade_card_text(rec, self.bot_username, is_initial_publish=True)
+        text = await build_trade_card_text(rec, self.bot_username, is_initial_publish=True, raise_on_error=True)
         
         if keyboard is None:
             keyboard = public_channel_keyboard(rec.id, self.bot_username)
@@ -132,7 +132,7 @@ class TelegramNotifier:
         uname = bot_username or self.bot_username
         
         # ✅ CRITICAL FIX: Added 'await' here
-        text = await build_trade_card_text(rec, uname, is_initial_publish=False)
+        text = await build_trade_card_text(rec, uname, is_initial_publish=False, raise_on_error=True)
         
         keyboard = None
         if rec.status != RecommendationStatus.CLOSED:
