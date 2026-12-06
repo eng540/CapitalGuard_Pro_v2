@@ -132,6 +132,12 @@ class HistoricalParserService:
 
     _LEVERAGE = re.compile(r"(?<![\w.])([0-9]{1,3})\s*[xX\u00d7](?![\w])")
 
+    # A bare "Nx" on the headline counts only when it sits right next to LONG/SHORT
+    # ("BTCUSDT LONG 20x", "20x LONG"); "risk 3x reward" on the same line does not.
+    _HEADLINE_LEVERAGE = re.compile(
+        r"(?i)(?<![\w])(?:LONG|SHORT)(?![\w])[^\w\n]{0,4}([0-9]{1,3})\s*[xX\u00d7](?![\w])"
+        r"|(?<![\w.])([0-9]{1,3})\s*[xX\u00d7][^\w\n]{0,4}(?:LONG|SHORT)(?![\w])")
+
     _KEYWORD_LEVERAGE = re.compile(
         r"(?:leverage|lev|\u0631\u0627\u0641\u0639\u0629|\u0631\u0627\u0641\u0639\u0647)"
         r"\s*[:=]?\s*([0-9]{1,3})\s*[xX\u00d7]?(?![\w])"
@@ -152,9 +158,9 @@ class HistoricalParserService:
         else:
             for line in text.split("\n"):
                 if re.search(r"(?i)(?<![\w])(LONG|SHORT)(?![\w])", line):
-                    lm = self._LEVERAGE.search(line)
+                    lm = self._HEADLINE_LEVERAGE.search(line)
                     if lm:
-                        value = Decimal(lm.group(1))
+                        value = Decimal(next(g for g in lm.groups() if g))
                     break
         if value is None or value <= 0:
             return None

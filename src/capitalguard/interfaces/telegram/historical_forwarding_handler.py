@@ -53,7 +53,7 @@ from capitalguard.infrastructure.db.models import (
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.db.uow import session_scope, uow_transaction
-from capitalguard.interfaces.telegram.admin_commands import _is_admin, _is_admin_private_user
+from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
 from capitalguard.interfaces.telegram.handler_flow import consumes_update
 from capitalguard.interfaces.telegram.leverage_text import extract_leverage

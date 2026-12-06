@@ -102,7 +102,7 @@ async def grant_access_cmd(
     **kwargs,
 ):
     """Admin Command: منح مستخدم حق الوصول."""
-    if not _is_admin(update.effective_chat.id):
+    if not _is_admin_private_user(update):
         return
     if not context.args:
         await update.message.reply_text("Usage: /grantaccess <user_id>")
@@ -136,7 +136,7 @@ async def make_analyst_cmd(
     **kwargs,
 ):
     """Admin Command: ترقية مستخدم إلى محلل."""
-    if not _is_admin(update.effective_chat.id):
+    if not _is_admin_private_user(update):
         return
     if not context.args:
         await update.message.reply_text("Usage: /makeanalyst <user_id>")
@@ -170,7 +170,7 @@ async def revoke_access_cmd(
     **kwargs,
 ):
     """Admin Command: سحب حق الوصول."""
-    if not _is_admin(update.effective_chat.id):
+    if not _is_admin_private_user(update):
         return
     if not context.args:
         await update.message.reply_text("Usage: /revokeaccess <user_id>")
