@@ -271,3 +271,50 @@ async def test_activation_that_always_fails_tells_the_user_once(monkeypatch):
     assert await svc.background_publish_and_index(rec_id=7, user_db_id=1) is False
     assert calls["flip"] == 4 and calls["index"] == 0
     assert len(calls["notes"]) == 1 and "#7" in calls["notes"][0] and "تعذّر" in calls["notes"][0]
+
+
+def _grace_expired(db_session, rec_id):
+    db_session.query(PublicationDelivery).filter_by(recommendation_id=rec_id).update(
+        {"created_at": datetime.now(timezone.utc) - timedelta(hours=3)})
+    db_session.flush()
+
+
+@pytest.mark.asyncio
+async def test_f44_shadow_failure_tells_the_analyst_once_per_recommendation(db_session, monkeypatch):
+    from capitalguard.infrastructure.db.models import User
+    n = MagicMock(); n.bot_username = "B"; n.post_to_channel = AsyncMock(return_value=(-1001, 1))
+    n.send_private_text = AsyncMock(return_value=True)
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "CREATE", n, shadow=True)
+    u = User(id=rec.analyst_id, telegram_user_id=424242); db_session.add(u); db_session.flush()
+    d2 = svc.enqueue_create_deliveries(db_session, rec.id, [-1002])[0]
+    _grace_expired(db_session, rec.id)
+    await svc._deliver_one(d.id, repo._to_entity(rec))
+    await svc._deliver_one(d2.id, repo._to_entity(rec))
+    assert _status(db_session, d).last_error == "SHADOW_NOT_ACTIVATED" and _status(db_session, d2).last_error == "SHADOW_NOT_ACTIVATED"
+    assert n.send_private_text.await_count == 1  # two channels, one notice
+    chat_id, text = n.send_private_text.await_args.args[:2]
+    assert chat_id == 424242 and f"#{rec.id}" in text and "not published" in text
+    n.post_to_channel.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_f44_no_notice_while_inside_the_grace_window(db_session, monkeypatch):
+    from capitalguard.infrastructure.db.models import User
+    n = MagicMock(); n.bot_username = "B"; n.send_private_text = AsyncMock(return_value=True)
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "CREATE", n, shadow=True)
+    db_session.add(User(id=rec.analyst_id, telegram_user_id=424242)); db_session.flush()
+    await svc._deliver_one(d.id, repo._to_entity(rec))
+    assert _status(db_session, d).status == St.PENDING.value
+    n.send_private_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_f44_notice_failure_never_changes_the_failed_record(db_session, monkeypatch):
+    from capitalguard.infrastructure.db.models import User
+    n = MagicMock(); n.bot_username = "B"; n.send_private_text = AsyncMock(side_effect=RuntimeError("tg down"))
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "CREATE", n, shadow=True)
+    db_session.add(User(id=rec.analyst_id, telegram_user_id=424242)); db_session.flush()
+    _grace_expired(db_session, rec.id)
+    await svc._deliver_one(d.id, repo._to_entity(rec))
+    row = _status(db_session, d)
+    assert row.status == St.FAILED.value and row.last_error == "SHADOW_NOT_ACTIVATED"

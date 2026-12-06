@@ -169,9 +169,12 @@ class PublicationOutboxService:
             report[result["bucket"]].append(result["item"])
         return report
 
-    async def _notify_analyst_card_build_failed(self, recommendation_id: int, channel_id: int, operation: str) -> None:
+    async def _notify_analyst_card_build_failed(
+        self, recommendation_id: int, channel_id: int, operation: str, text: Optional[str] = None
+    ) -> None:
         """Best effort private notice to the analyst (Recommendation.analyst_id -> User.telegram_user_id).
-        A notice failure is logged and never changes the FAILED delivery record."""
+        A notice failure is logged and never changes the FAILED delivery record. `text` overrides the default
+        card-build wording (F-44: shadow recommendation that never activated)."""
         try:
             from capitalguard.infrastructure.db.models import User
 
@@ -185,10 +188,11 @@ class PublicationOutboxService:
             if chat_id is None:
                 logger.error("PublicationOutbox card build failure: no analyst chat recommendation_id=%s", recommendation_id)
                 return
-            text = (
-                f"⚠️ Publication failed: the card for recommendation #{recommendation_id} could not be built, "
-                f"so nothing was posted to channel {channel_id} ({operation}). The delivery is marked FAILED."
-            )
+            if text is None:
+                text = (
+                    f"⚠️ Publication failed: the card for recommendation #{recommendation_id} could not be built, "
+                    f"so nothing was posted to channel {channel_id} ({operation}). The delivery is marked FAILED."
+                )
             fn = self.notifier.send_private_text
             if inspect.iscoroutinefunction(fn):
                 await fn(chat_id, text)
@@ -226,13 +230,31 @@ class PublicationOutboxService:
                 ).scalar()
                 if is_shadow:
                     age = (datetime.now(timezone.utc) - (_utc(delivery.created_at) or datetime.now(timezone.utc))).total_seconds()
+                    notify_shadow = None
                     if age > self.shadow_grace_seconds:
+                        # F-44: tell the analyst once per recommendation (several channels fail together).
+                        already_told = session.query(PublicationDelivery.id).filter(
+                            PublicationDelivery.recommendation_id == delivery.recommendation_id,
+                            PublicationDelivery.id != delivery.id,
+                            PublicationDelivery.last_error == "SHADOW_NOT_ACTIVATED",
+                        ).first() is not None
                         delivery.status = PublicationDeliveryStatus.FAILED.value
                         delivery.last_error = "SHADOW_NOT_ACTIVATED"
                         OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
+                        if not already_told:
+                            notify_shadow = (delivery.recommendation_id, delivery.telegram_channel_id, delivery.operation)
                     else:
                         delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=10)
                     session.commit()
+                    if notify_shadow:
+                        await self._notify_analyst_card_build_failed(
+                            *notify_shadow,
+                            text=(
+                                f"⚠️ Recommendation #{notify_shadow[0]} was not published: it never finished activating "
+                                f"(an internal step was interrupted), so nothing was posted ({notify_shadow[2]}). "
+                                "It is not being monitored either. Please create it again."
+                            ),
+                        )
                     return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Recommendation not activated"}}
             # Atomic compare-and-set claim: only one worker can move the row from
             # PENDING/RETRY to PROCESSING. A loser (rowcount != 1) must not send.
