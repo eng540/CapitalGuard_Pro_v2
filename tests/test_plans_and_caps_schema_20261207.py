@@ -78,9 +78,19 @@ def test_assignment_window_and_unlimited(seeded):
     assert svc.limit_for(seeded, u.id, "CHANNELS") is None  # unlimited
 
 
-def test_unknown_limit_key_is_unlimited_not_error(seeded):
+def test_unknown_key_and_missing_row_never_read_as_unlimited(seeded):
     u = _user(seeded, 6103)
-    assert EntitlementService(billing_enabled=False).limit_for(seeded, u.id, "NO_SUCH_KEY") is None
+    svc = EntitlementService(billing_enabled=False)
+    with pytest.raises(ValueError):
+        svc.limit_for(seeded, u.id, "NO_SUCH_KEY")
+    seeded.query(PlanLimit).filter_by(plan_code="FREE", limit_key="CHANNELS").delete()
+    seeded.flush()
+    with pytest.raises(LookupError):
+        svc.limit_for(seeded, u.id, "CHANNELS")
+
+
+def test_limit_keys_constant_matches_seed_keys():
+    assert EntitlementService.LIMIT_KEYS == {k for _, k, _ in _mig().SEED_LIMITS}
 
 
 def test_usage_events_idempotency_key_is_unique(seeded):
