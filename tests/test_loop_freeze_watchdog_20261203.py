@@ -92,3 +92,29 @@ def test_runtime_error_with_open_loop_still_warns(monkeypatch, caplog):
     th = w.start_loop_freeze_watchdog(OpenLoop())
     th.join(timeout=2.0)
     assert any("LoopFreezeWatchdog error" in r.getMessage() for r in caplog.records)
+
+
+def test_generic_exception_in_loop_still_warns_once_per_tick_and_keeps_running(monkeypatch, caplog):
+    """Review note on #522: the generic (non-RuntimeError) exception path keeps its warning and the thread keeps going."""
+    import logging
+    import time
+    monkeypatch.setattr(w, "CHECK_SECONDS", 0.02)
+
+    class BrokenLoop:
+        closed = False
+
+        def is_closed(self):
+            return self.closed
+
+        def call_soon_threadsafe(self, cb):
+            raise ValueError("boom")
+
+    loop = BrokenLoop()
+    caplog.set_level(logging.DEBUG)
+    th = w.start_loop_freeze_watchdog(loop)
+    time.sleep(0.2)
+    alive_while_open = th.is_alive()
+    loop.closed = True
+    th.join(timeout=2.0)
+    assert alive_while_open and not th.is_alive()
+    assert len([r for r in caplog.records if "LoopFreezeWatchdog error (ValueError)" in r.getMessage()]) >= 2
