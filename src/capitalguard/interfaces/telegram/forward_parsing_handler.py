@@ -37,7 +37,7 @@ from capitalguard.interfaces.telegram.keyboards import (
     CallbackBuilder, CallbackNamespace, CallbackAction,
     build_editable_review_card, ButtonTexts
 )
-from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list
+from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list, targets_from_structured
 from capitalguard.infrastructure.db.models import ParsingAttempt
 from capitalguard.infrastructure.db.repository import ParsingRepository
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -119,6 +119,20 @@ def _serialize_data_for_db(data: Dict[str, Any]) -> Dict[str, Any]:
         "market": data.get("market", "Futures"),
         "order_type": data.get("order_type", "LIMIT"),
         "notes": data.get("notes")
+    }
+
+
+def _hydrate_review_data(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """F-71: build review-session data from AI-service JSON or a stored attempt's
+    result_data. Targets come from the structured values (no 'price@percent'
+    string round-trip), so a null close_percent defaults to 0 and never drops
+    its target."""
+    return {
+        "asset": raw.get("asset"),
+        "side": raw.get("side"),
+        "entry": parse_number(raw.get("entry")),
+        "stop_loss": parse_number(raw.get("stop_loss")),
+        "targets": targets_from_structured(raw.get("targets", [])),
     }
 
 def clean_parsing_conversation_state(context: ContextTypes.DEFAULT_TYPE):
@@ -263,15 +277,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
             if json_data.get("status") == "success" and json_data.get("data"):
                 try:
                     raw = json_data["data"]
-                    hydrated_data = {
-                        "asset": raw.get("asset"),
-                        "side": raw.get("side"),
-                        "entry": parse_number(raw.get("entry")),
-                        "stop_loss": parse_number(raw.get("stop_loss")),
-                        "targets": parse_targets_list(
-                            [f"{t.get('price')}@{t.get('close_percent')}" for t in raw.get("targets", [])]
-                        )
-                    }
+                    hydrated_data = _hydrate_review_data(raw)
                     trade_service: TradeService = get_service(context, "trade_service", TradeService)
                     
                     # ✅ الإصلاح: استخدام التوقيع الجديد لدالة التحقق
@@ -429,15 +435,7 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
         if parsing_result_json.get("status") == "success" and parsing_result_json.get("data"):
             try:
                 raw = parsing_result_json["data"]
-                hydrated_data = {
-                    "asset": raw.get("asset"),
-                    "side": raw.get("side"),
-                    "entry": parse_number(raw.get("entry")),
-                    "stop_loss": parse_number(raw.get("stop_loss")),
-                    "targets": parse_targets_list(
-                        [f"{t.get('price')}@{t.get('close_percent')}" for t in raw.get("targets", [])]
-                    )
-                }
+                hydrated_data = _hydrate_review_data(raw)
                 trade_service: TradeService = get_service(context, "trade_service", TradeService)
                 
                 # ✅ الإصلاح: استخدام التوقيع الجديد لدالة التحقق
@@ -584,23 +582,24 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 attempt = db_session.get(ParsingAttempt, attempt_id)
                 if attempt and getattr(attempt, "result_data", None):
                     raw = attempt.result_data
-                    restored = {
-                        "asset": raw.get("asset"),
-                        "side": raw.get("side"),
-                        "entry": parse_number(raw.get("entry")),
-                        "stop_loss": parse_number(raw.get("stop_loss")),
-                        "targets": parse_targets_list(
-                            [f"{t.get('price')}@{t.get('close_percent')}" for t in raw.get("targets", [])]
-                        )
-                    }
+                    restored = _hydrate_review_data(raw)
                     context.user_data[CURRENT_EDIT_DATA_KEY] = restored
                     context.user_data[ORIGINAL_PARSED_DATA_KEY] = restored
-                    current_data = restored
                     if getattr(attempt, "raw_content", None):
                          context.user_data[RAW_FORWARDED_TEXT_KEY] = attempt.raw_content
                     context.user_data[FORWARD_AUDIT_DATA_KEY] = {"channel_info": {"title": "Unknown (Recovered)"}}
-                    audit_data = context.user_data[FORWARD_AUDIT_DATA_KEY]
                     log.info(f"Successfully recovered session for user {update.effective_user.id} from attempt {attempt_id}")
+                    # F-71: show the restored card again and require explicit
+                    # confirmation instead of acting on the stale button press
+                    # with silently rebuilt data.
+                    keyboard = build_editable_review_card(restored, channel_name="Unknown (Recovered)")
+                    await smart_safe_edit(
+                        context.bot, query.message.chat.id, query.message.message_id,
+                        text="📊 <b>Session recovered</b>\n<b>Source:</b> <code>Unknown (Recovered)</code>\n\nThe parsed data was restored from the saved attempt. Please verify it and choose an action again:",
+                        reply_markup=keyboard,
+                        parse_mode=ParseMode.HTML
+                    )
+                    return AWAIT_REVIEW
                 else:
                     raise ValueError("Attempt not found or has no result data.")
             except Exception as e_recover:

@@ -79,7 +79,13 @@ class ParsingService:
             'LONG': ('long', 'buy', 'شراء', 'صعود'),
             'SHORT': ('short', 'sell', 'بيع', 'هبوط'),
         }
-        self.ASSET_BLACKLIST = {'ACTIVE', 'SIGNAL', 'PERFORMANCE', 'ENTRY', 'STOP', 'PLAN', 'EXIT', 'NOTES', 'LONG', 'SHORT'}
+        self.ASSET_BLACKLIST = {
+            'ACTIVE', 'SIGNAL', 'PERFORMANCE', 'ENTRY', 'STOP', 'PLAN', 'EXIT',
+            'NOTES', 'LONG', 'SHORT',
+            # F-59: order verbs are never assets; without these the bare-word
+            # fallback in _find_asset_and_side returned "BUY"/"SELL" as the asset.
+            'BUY', 'SELL',
+        }
 
     # ---------------- Normalization & Numeric Helpers ----------------
     def _normalize_text(self, text: str) -> str:
@@ -227,18 +233,29 @@ class ParsingService:
             if hashtag_match and not hashtag_match.group(1).isdigit() and hashtag_match.group(1).upper() not in self.ASSET_BLACKLIST:
                 asset = hashtag_match.group(1).upper()
             else:
-                fallback = re.search(r'\b([A-Z]{3,8})\b', txt)
-                if fallback and fallback.group(1).upper() not in self.ASSET_BLACKLIST:
-                    if fallback.group(1).upper() not in ['ENTRY', 'STOP', 'LONG', 'SHORT', 'TARGET']:
-                        base_asset = fallback.group(1).upper()
-                        # Telegram often writes the base symbol (e.g. BTC) while the
-                        # execution market is the canonical USDT pair.
-                        usdt_bases = {
-                            'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'ADA', 'DOGE', 'AVAX',
-                            'LINK', 'DOT', 'TRX', 'LTC', 'BCH', 'UNI', 'ATOM', 'ETC',
-                            'FIL', 'NEAR', 'APT', 'ARB', 'OP', 'SUI', 'TON', 'PEPE',
-                        }
-                        asset = f"{base_asset}USDT" if base_asset in usdt_bases else base_asset
+                # F-59: skip leading order verbs (BUY/SELL) so they no longer hide
+                # the real asset behind them ("BUY BTC entry ..."). The first
+                # remaining word decides exactly as before: a blacklisted or
+                # guard word still yields no asset instead of scanning on to a
+                # word that was never the asset (e.g. LEVERAGE).
+                for fallback in re.finditer(r'\b([A-Z]{3,8})\b', txt):
+                    candidate = fallback.group(1).upper()
+                    if candidate in ('BUY', 'SELL'):
+                        continue
+                    if candidate in self.ASSET_BLACKLIST:
+                        break
+                    if candidate in ['ENTRY', 'STOP', 'LONG', 'SHORT', 'TARGET']:
+                        break
+                    base_asset = candidate
+                    # Telegram often writes the base symbol (e.g. BTC) while the
+                    # execution market is the canonical USDT pair.
+                    usdt_bases = {
+                        'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'ADA', 'DOGE', 'AVAX',
+                        'LINK', 'DOT', 'TRX', 'LTC', 'BCH', 'UNI', 'ATOM', 'ETC',
+                        'FIL', 'NEAR', 'APT', 'ARB', 'OP', 'SUI', 'TON', 'PEPE',
+                    }
+                    asset = f"{base_asset}USDT" if base_asset in usdt_bases else base_asset
+                    break
         return asset, side
 
     def _apply_regex_template(self, text: str, template_snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -281,6 +298,40 @@ class ParsingService:
             log.warning("Error applying regex template snapshot %s (%s)", template_snapshot.get('id'), type(e).__name__)
             return None
 
+    def _has_out_of_range_pct_marker(self, tokens: List[str]) -> bool:
+        """F-59: True when a token carries a typed `@ N` marker whose value is a
+        finite number outside 0..100. The established sanitize-to-0.0 behavior in
+        _parse_pct_marker must not apply here: an out-of-range allocation silently
+        zeroed changes the stored trade, so the caller rejects the parse instead."""
+        for token in tokens:
+            if "@" not in token:
+                continue
+            pct_text = token.split("@", 1)[1].strip().replace("%", "")
+            try:
+                t = unicodedata.normalize("NFKC", pct_text).strip().replace(",", "")
+                t = t.translate(self._AR_TO_EN_DIGITS)
+                if not t or not re.fullmatch(r"[+\-]?\d*\.?\d+", t):
+                    continue  # unparseable marker: kept by the established 0.0 handling
+                val = Decimal(t)
+                if val.is_finite() and not (Decimal("0") <= val <= Decimal("100")):
+                    return True
+            except Exception as _exc:
+                _log_swallowed(log, "parsing_service:pct_marker_range", _exc, level=logging.DEBUG)
+                continue
+        return False
+
+    def _target_tokens_historical(self, text: str) -> List[str]:
+        """F-59: tokenize targets with the historical parser's tokenizer so the
+        interactive fallback and the historical path read the same text the same
+        way (`tp1: x tp2: y` markers with lookaheads). Deferred import: the
+        historical parser module imports this service at module level."""
+        try:
+            from capitalguard.application.services.historical_parser_service import HistoricalParserService
+            return HistoricalParserService(self)._target_tokens(text)
+        except Exception as e:
+            log.debug("Historical target tokenizer unavailable in NER fallback (%s)", type(e).__name__)
+            return []
+
     def _apply_ner_fallback(self, text: str) -> Optional[Dict[str, Any]]:
         # The fallback is intentionally deterministic and regex-based. The
         # optional spaCy model can enrich parsing when present, but must not be
@@ -294,12 +345,21 @@ class ParsingService:
             if em: parsed['entry'] = self._parse_one_number(em.group(1))
             sm = re.search(r'(?:STOP|SL|STOPLOSS|وقف)\s*[:=>]?\s*([\d.,]+[KMB]?)', text, re.IGNORECASE)
             if sm: parsed['stop_loss'] = self._parse_one_number(sm.group(1))
-            # "TP<n>" glues its index to the keyword (atomic, so "Tp2 11:54" never reads 2 as a target);
-            # a number followed by ":<digit>" is a clock time, never a target.
-            tpat = r'(?:TARGETS?|TPS?(?:(?=(\d{1,2}(?![\d.,])))\1(?:\s*[:=>])?|(?!\d)|(?=\d{3}))|هدف|اهداف)\s*(?!\d{1,2}:\d{2}(?!\d))(?:(?:\d+)\s*[:=>]\s*)?(?P<t>(?:(?![\d.,]*:\d)[\d.,]+[KMB]?\s*(?:@\d+%?)?\s*[\s,\n]*)+)'
-            tm = re.search(tpat, text, re.IGNORECASE)
-            if tm:
-                tokens = [t for t in re.split(r'[\s,\n,]+', tm.group('t')) if t]
+            # F-59: reuse the historical target tokenizer first so indexed
+            # markers (`tp1: x tp2: y`) all survive; the legacy single-regex
+            # path below is kept as a fallback when it finds nothing.
+            tokens = self._target_tokens_historical(text)
+            if not tokens:
+                # "TP<n>" glues its index to the keyword (atomic, so "Tp2 11:54" never reads 2 as a target);
+                # a number followed by ":<digit>" is a clock time, never a target.
+                tpat = r'(?:TARGETS?|TPS?(?:(?=(\d{1,2}(?![\d.,])))\1(?:\s*[:=>])?|(?!\d)|(?=\d{3}))|هدف|اهداف)\s*(?!\d{1,2}:\d{2}(?!\d))(?:(?:\d+)\s*[:=>]\s*)?(?P<t>(?:(?![\d.,]*:\d)[\d.,]+[KMB]?\s*(?:@\d+%?)?\s*[\s,\n]*)+)'
+                tm = re.search(tpat, text, re.IGNORECASE)
+                if tm:
+                    tokens = [t for t in re.split(r'[\s,\n,]+', tm.group('t')) if t]
+            if tokens:
+                if self._has_out_of_range_pct_marker(tokens):
+                    log.info("NER fallback rejected: a target carries a percent outside 0-100.")
+                    return None
                 parsed['targets'] = self._parse_targets_list(tokens)
             else:
                 parsed['targets'] = []

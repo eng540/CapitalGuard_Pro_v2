@@ -87,17 +87,24 @@ class DedupLedgerService:
             targets=targets,
             source_text=source_text,
         )
-        started = self.window_start(now)
-        stmt = select(DedupLedger).where(
-            DedupLedger.user_id == user_id,
-            DedupLedger.source_channel_id == source_channel_id,
-            DedupLedger.fingerprint == fingerprint,
-            DedupLedger.window_started_at == started,
-        )
-        existing = session.execute(stmt).scalar_one_or_none()
         current = now or datetime.now(timezone.utc)
         if current.tzinfo is None:
             current = current.replace(tzinfo=timezone.utc)
+        # F-65: rolling window. Fixed 5-minute buckets let identical forwards
+        # 2 s apart across a bucket edge both pass; compare against the most
+        # recent sighting (last_seen_at) instead of the bucket key.
+        cutoff = current - timedelta(seconds=self.window_seconds)
+        stmt = (
+            select(DedupLedger)
+            .where(
+                DedupLedger.user_id == user_id,
+                DedupLedger.source_channel_id == source_channel_id,
+                DedupLedger.fingerprint == fingerprint,
+                DedupLedger.last_seen_at >= cutoff,
+            )
+            .order_by(DedupLedger.last_seen_at.desc())
+        )
+        existing = session.execute(stmt).scalars().first()
         if existing:
             existing.last_seen_at = current
             existing.outcome = "duplicate"
@@ -107,7 +114,7 @@ class DedupLedgerService:
             user_id=user_id,
             source_channel_id=source_channel_id,
             fingerprint=fingerprint,
-            window_started_at=started,
+            window_started_at=self.window_start(current),
             first_seen_at=current,
             last_seen_at=current,
             outcome="accepted",
@@ -117,7 +124,7 @@ class DedupLedgerService:
                 session.add(ledger)
                 session.flush()
         except IntegrityError:
-            existing = session.execute(stmt).scalar_one_or_none()
+            existing = session.execute(stmt).scalars().first()
             if existing:
                 existing.last_seen_at = current
                 existing.outcome = "duplicate"

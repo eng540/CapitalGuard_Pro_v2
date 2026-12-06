@@ -76,7 +76,7 @@ class HistoricalParserService:
         matches = []
         shares: list = []   # per matched target: the 📦 share written on its line, or None
         follow = re.compile(
-            r"[ \t,;/|]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?)"
+            r"[ \t,;/|]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?(?:\s*@\s*\S+)?)"
             r"(?![\w:%@])(?!\.\d)(?![ \t]*[-\u2013]\s*\$?\d)(?![ \t]*(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|pips?|pts?|points?|min\w*|hours?|hrs?|days?|lots?|usdt|usd|dollars?|contracts?|\$|x\b|ساعة|دقيقة|يوم|نقطة|نقاط))",
             re.IGNORECASE,
         )
@@ -98,7 +98,7 @@ class HistoricalParserService:
                 m = follow.match(text, pos)
                 if not m:
                     break
-                value = self.parsing_service._parse_one_number(m.group(1))
+                value = self.parsing_service._parse_one_number(re.sub(r"\s*@.*", "", m.group(1)))
                 pos = m.end()
                 if not (first and value and Decimal("0.2") <= value / first <= Decimal("5")):
                     continue

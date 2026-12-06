@@ -12,6 +12,13 @@ from capitalguard.application.services.price_service import PriceService
     ("BTCUSDT", "BTCUSDT"), ("ETHBTC", "ETHBTC"), ("SOL", "SOLUSDT"), ("DOGE", "DOGEUSDT"),
     ("WBTC", "WBTC"), ("usdc", "USDC"), ("BTCUSDTPERP", "BTCUSDTPERP"), ("", ""), (None, ""),
     ("TOOLONGSYM", "TOOLONGSYM"),
+    # F-52: a quote token only counts as a pair when it is the suffix; short symbols
+    # that merely contain one (leveraged tokens) expand to the USDT pair.
+    ("BTCUP", "BTCUPUSDT"), ("ETHUP", "ETHUPUSDT"),
+    # the established 2-5 char expansion guard still applies to longer symbols
+    ("ETHDOWN", "ETHDOWN"),
+    # real pairs keep passing through untouched
+    ("SOLUSDT", "SOLUSDT"), ("BTCPERP", "BTCPERP"), ("ETHBUSD", "ETHBUSD"),
 ])
 def test_normalize_symbol(raw, expected):
     assert PriceService()._normalize_symbol(raw) == expected
