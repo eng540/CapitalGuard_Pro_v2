@@ -359,3 +359,17 @@ def test_every_reply_quotes_the_command_message(monkeypatch):
     upd2, m2 = _update(111)
     _invoke(upd2)
     assert m2.kw[0].get("do_quote") is True
+
+
+def test_summary_lists_every_card_verdict_ids_only():
+    from capitalguard.application.services.golden_replay_audit import format_summary
+    rows = [{"post_id": 5, "verdict": "MATCH"}, {"post_id": 2, "verdict": "MATCH"}, {"post_id": 9, "verdict": "AMBIGUOUS"},
+            {"post_id": 7, "verdict": "NOT_COMPARABLE"}, {"post_id": 3, "verdict": "MISMATCH", "reason": "R", "window_min": 10,
+             "interval": "1m", "first_candle_offset_min": 0, "stated_tps": 0, "engine_tps": 0}]
+    out = format_summary({"total": 5, "counts": {"MATCH": 2, "AMBIGUOUS": 1, "NOT_COMPARABLE": 1, "MISMATCH": 1}, "rows": rows})
+    lines = out.splitlines()
+    assert "Per card MATCH: 2 5" in lines
+    assert "Per card AMBIGUOUS: 9" in lines
+    assert "Per card NOT_COMPARABLE: 7" in lines
+    assert "Per card MISMATCH: 3" in lines
+    assert len(out) < 4000

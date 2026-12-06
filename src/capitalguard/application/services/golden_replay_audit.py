@@ -176,6 +176,11 @@ def format_summary(result: dict) -> str:
             reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
     if reasons:
         lines.append("Reasons: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
+    by_verdict: dict[str, list] = {}
+    for r in result["rows"]:
+        by_verdict.setdefault(r["verdict"], []).append(r["post_id"])
+    for verdict in sorted(by_verdict):   # every card's verdict, ids only, so two runs can be compared card by card
+        lines.append(f"Per card {verdict}: " + " ".join(str(i) for i in sorted(by_verdict[verdict])))
     bad = [r for r in result["rows"] if r["verdict"] in {"MISMATCH", "NO_DATA", "FETCH_FAILED"}]
     for r in bad[:30]:
         parts = [str(r["post_id"]), r["verdict"]]
