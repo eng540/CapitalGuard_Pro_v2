@@ -63,42 +63,67 @@ def interval_for(start: datetime, end: datetime) -> str:
     return "1m" if (end - start) <= timedelta(minutes=MAX_1M_MINUTES) else "15m"
 
 
-def engine_outcome(card: dict, candles) -> Engine:
+@dataclass(frozen=True)
+class Scan:
+    """One pass over the candles: the ordered events plus what the NO_ENTRY finding needs."""
+    events: list            # dicts: {"type": ENTRY | AMBIGUOUS | SL | TPn, "candle": candle, "price": Decimal | None}
+    entered: bool
+    closest: Decimal | None  # closest approach of the candle range to the entry, before the entry touch
+
+
+def scan_card(card: dict, candles) -> Scan:
+    """The single candle scan shared by the audit (engine_outcome) and the MAE/MFE command (card_events), so the
+    two can never disagree on the same candles. Entry candle: a touch of the stop or a target there is ambiguous
+    (order unknowable). A stop candle that also touches a target not hit earlier is ambiguous; nothing counts after
+    the stop. Targets touched in the stop candle are not counted as hit."""
     side, stop, entry = card["side"], Decimal(card["stop"]), Decimal(card["entry"])
     tps = [Decimal(v) for v in card.get("tps") or []]
+    events: list = []
     hit: set[int] = set()
-    ambiguous = False
     entered = False
+    closest: Decimal | None = None
+    for candle in sorted(candles, key=lambda c: c.open_time):
+        if not entered:
+            gap = Decimal(0) if candle.low <= entry <= candle.high else min(abs(candle.low - entry), abs(candle.high - entry))
+            closest = gap if closest is None else min(closest, gap)
+            if candle.low <= entry <= candle.high:
+                entered = True
+                events.append({"type": "ENTRY", "candle": candle, "price": entry})
+                if _R._candle_stop_hit(side, candle, stop) or any(_R._candle_target_hit(side, candle, v) for v in tps):
+                    events.append({"type": "AMBIGUOUS", "candle": candle, "price": None})
+            continue
+        touched = {i for i, level in enumerate(tps) if _R._candle_target_hit(side, candle, level)}
+        stopped = _R._candle_stop_hit(side, candle, stop)
+        if stopped and touched - hit:
+            events.append({"type": "AMBIGUOUS", "candle": candle, "price": None})
+        if stopped:
+            events.append({"type": "SL", "candle": candle, "price": stop})
+            return Scan(events, entered, closest)
+        for i in sorted(touched - hit):
+            events.append({"type": f"TP{i + 1}", "candle": candle, "price": tps[i]})
+        hit |= touched
+    return Scan(events, entered, closest)
+
+
+def engine_outcome(card: dict, candles) -> Engine:
+    entry = Decimal(card["entry"])
     ordered = sorted(candles, key=lambda c: c.open_time)
     t0 = ordered[0].open_time if ordered else None
 
     def minutes(candle) -> int:
         return int((candle.open_time - t0).total_seconds() // 60)
 
-    entry_offset = None
-    closest: Decimal | None = None
-    for candle in ordered:
-        if not entered:
-            gap = Decimal(0) if candle.low <= entry <= candle.high else min(abs(candle.low - entry), abs(candle.high - entry))
-            closest = gap if closest is None else min(closest, gap)
-            if candle.low <= entry <= candle.high:
-                entered = True
-                entry_offset = minutes(candle)
-                # Order inside the entry candle is unknowable: a touch of the stop or a target there is ambiguous.
-                if _R._candle_stop_hit(side, candle, stop) or any(_R._candle_target_hit(side, candle, v) for v in tps):
-                    ambiguous = True
-            continue
-        touched = {i for i, level in enumerate(tps) if _R._candle_target_hit(side, candle, level)}
-        stopped = _R._candle_stop_hit(side, candle, stop)
-        if stopped and touched - hit:
-            ambiguous = True
-        if stopped:
-            return Engine("STOP", len(hit), ambiguous, entry_offset, minutes(candle))
-        hit |= touched
-    if not entered:
-        gap_pct = (closest / entry * 100).quantize(Decimal("1")) if closest is not None and entry else None
+    scan = scan_card(card, ordered)
+    if not scan.entered:
+        gap_pct = (scan.closest / entry * 100).quantize(Decimal("1")) if scan.closest is not None and entry else None
         return Engine("NO_ENTRY", 0, False, None, None, gap_pct)
-    return Engine("NONE", len(hit), ambiguous, entry_offset)
+    ambiguous = any(e["type"] == "AMBIGUOUS" for e in scan.events)
+    entry_offset = minutes(next(e["candle"] for e in scan.events if e["type"] == "ENTRY"))
+    tp_hits = sum(1 for e in scan.events if e["type"].startswith("TP"))
+    stop_ev = next((e for e in scan.events if e["type"] == "SL"), None)
+    if stop_ev is not None:
+        return Engine("STOP", tp_hits, ambiguous, entry_offset, minutes(stop_ev["candle"]))
+    return Engine("NONE", tp_hits, ambiguous, entry_offset)
 
 
 def compare(stated: Stated, engine: Engine) -> str:

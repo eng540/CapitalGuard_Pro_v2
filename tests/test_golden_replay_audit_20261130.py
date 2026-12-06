@@ -359,3 +359,43 @@ def test_every_reply_quotes_the_command_message(monkeypatch):
     upd2, m2 = _update(111)
     _invoke(upd2)
     assert m2.kw[0].get("do_quote") is True
+
+
+# ---- boundary cases of the shared scan (scan_card), pinned for the audit and the MAE command ----
+
+def _ec(i, high, low):
+    return candle(i, high, low)
+
+
+def test_entry_equal_to_candle_low_enters():
+    out = A.engine_outcome(LONG, [_ec(0, 105, 100)])          # low == entry
+    assert out.final == "NONE" and out.entry_offset_min == 0
+
+
+def test_entry_equal_to_candle_high_enters():
+    out = A.engine_outcome(LONG, [_ec(0, 100, 95)])           # high == entry
+    assert out.final == "NONE" and out.entry_offset_min == 0
+
+
+def test_entry_just_outside_the_range_does_not_enter():
+    assert A.engine_outcome(LONG, [_ec(0, 105, 101)]).final == "NO_ENTRY"
+    assert A.engine_outcome(LONG, [_ec(0, 99, 95)]).final == "NO_ENTRY"
+
+
+def test_stop_candle_touching_a_target_hit_earlier_is_not_ambiguous():
+    c = [_ec(0, 105, 99), _ec(1, 111, 100), _ec(2, 112, 89)]  # TP1 in candle 1; candle 2 stops AND re-touches TP1
+    out = A.engine_outcome(LONG, c)
+    assert out == A.Engine("STOP", 1, False)
+
+
+def test_stop_candle_touching_a_new_target_is_ambiguous():
+    c = [_ec(0, 105, 99), _ec(1, 111, 89)]                    # TP1 first touched in the stop candle
+    out = A.engine_outcome(LONG, c)
+    assert out.ambiguous and out.tps_hit == 0
+
+
+def test_shared_scan_events_drive_both_the_audit_and_the_mae_events():
+    from capitalguard.application.services import golden_replay_mae as M
+    c = [_ec(0, 105, 99), _ec(1, 111, 100), _ec(2, 105, 89)]
+    kinds = [e["type"] for e in A.scan_card(LONG, c).events]
+    assert kinds == [e["type"] for e in M.card_events(LONG, c)] == ["ENTRY", "TP1", "SL"]

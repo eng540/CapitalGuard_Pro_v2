@@ -6,40 +6,16 @@ import logging
 from decimal import Decimal
 
 from capitalguard.application.services import golden_replay_audit as audit
-from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService as _R
 from capitalguard.application.services.replay_measurement import Levels, measure
 
 logger = logging.getLogger(__name__)
 
 
 def card_events(card: dict, candles) -> list[dict]:
-    """Engine events (ENTRY / TPn / SL / AMBIGUOUS) synthesized from the same candle scan and the same touch
-    logic the audit uses, so a measurement always agrees with the audit's verdict on the same inputs."""
-    side, stop, entry = card["side"], Decimal(card["stop"]), Decimal(card["entry"])
-    tps = [Decimal(v) for v in card.get("tps") or []]
-    events: list[dict] = []
-    hit: set[int] = set()
-    entered = False
-    for candle in sorted(candles, key=lambda c: c.open_time):
-        if not entered:
-            if candle.low <= entry <= candle.high:
-                entered = True
-                events.append({"type": "ENTRY", "timestamp": candle.open_time, "price": entry})
-                # Order inside the entry candle is unknowable: a touch of the stop or a target there is ambiguous.
-                if _R._candle_stop_hit(side, candle, stop) or any(_R._candle_target_hit(side, candle, v) for v in tps):
-                    events.append({"type": "AMBIGUOUS", "timestamp": candle.open_time, "price": None})
-            continue
-        touched = {i for i, level in enumerate(tps) if _R._candle_target_hit(side, candle, level)}
-        stopped = _R._candle_stop_hit(side, candle, stop)
-        if stopped and touched - hit:
-            events.append({"type": "AMBIGUOUS", "timestamp": candle.open_time, "price": None})
-        if stopped:
-            events.append({"type": "SL", "timestamp": candle.open_time, "price": stop})
-            return events          # nothing after the stop counts, same as the audit
-        for i in sorted(touched - hit):
-            events.append({"type": f"TP{i + 1}", "timestamp": candle.open_time, "price": tps[i]})
-        hit |= touched
-    return events
+    """Engine events (ENTRY / TPn / SL / AMBIGUOUS) from the audit's own shared scan (golden_replay_audit.scan_card),
+    so a measurement always agrees with the audit's verdict on the same candles."""
+    return [{"type": e["type"], "timestamp": e["candle"].open_time, "price": e["price"]}
+            for e in audit.scan_card(card, candles).events]
 
 
 def run_mae(cards: list[dict], provider, *, market: str = "FUTURES") -> dict:
