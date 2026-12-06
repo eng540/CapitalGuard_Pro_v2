@@ -59,11 +59,17 @@ class FinancialConsistencyService:
             if target_values != sorted(target_values, reverse=True):
                 errors.append("SHORT_TARGETS_NOT_DESCENDING")
 
-        percentages = [
-            Decimal(str(item.get("close_percent")))
-            for item in (targets or [])
-            if isinstance(item, dict) and item.get("close_percent") is not None
-        ]
+        percentages = []
+        for item in targets or []:
+            if isinstance(item, dict) and item.get("close_percent") is not None:
+                try:
+                    value = Decimal(str(item.get("close_percent")))
+                except (ArithmeticError, ValueError):
+                    value = None
+                if value is None or not value.is_finite():
+                    errors.append("TARGET_CLOSE_PERCENT_INVALID")
+                    return ConsistencyReport(False, tuple(errors), tuple(warnings))
+                percentages.append(value)
         if percentages:
             if any(value < 0 or value > 100 for value in percentages):
                 errors.append("TARGET_CLOSE_PERCENT_INVALID")

@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import HistoricalContentInterpretation, HistoricalFinancialCandidate, HistoricalForwardReceipt, HistoricalImportBatch, HistoricalMessageRevision, HistoricalRecommendationDraft, HistoricalSignal, HistoricalSignalEvent, HistoricalReplayRun, HistoricalSignalEvidence
+from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
 from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
 from capitalguard.application.services.historical_message_foundation_service import HistoricalMessageFoundationService
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
@@ -598,6 +599,20 @@ class HistoricalWebIntakeService:
             normalized_targets.append(row)
         canonical["targets"] = normalized_targets
 
+        # An inconsistent correction (stop on the wrong side, targets on the wrong side, bad shares) must never be
+        # persisted, so it can never become ACCEPTED. Checked before any write.
+        consistency_targets = [
+            {"price": row["price"], "close_percent": row.get("percentage")} for row in normalized_targets
+        ]
+        if canonical.get("side") and canonical.get("entry") is not None and canonical.get("stop_loss") is not None and normalized_targets:
+            report = FinancialConsistencyService().check(
+                side=canonical.get("side"),
+                entry=canonical.get("entry"),
+                stop_loss=canonical.get("stop_loss"),
+                targets=consistency_targets,
+            )
+            if not report.is_consistent:
+                raise HistoricalWebIntakeError("Inconsistent correction: " + ", ".join(report.errors))
         required = ("asset", "side", "entry", "stop_loss", "targets", "market")
         missing = [name for name in required if canonical.get(name) in (None, "", [])]
         projection = {

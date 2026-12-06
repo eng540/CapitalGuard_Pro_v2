@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from sqlalchemy import select
@@ -41,11 +42,15 @@ class HistoricalAdjudicationService:
         fields = {item.field_type for item in candidates if item.review_status == "ACCEPTED" and item.status == "CANDIDATE"}
         relation = session.execute(select(HistoricalMessageRelationship).where(HistoricalMessageRelationship.source_message_id == revision.message_id, HistoricalMessageRelationship.target_message_id == related_revision.message_id, HistoricalMessageRelationship.review_status == "ACCEPTED")).scalar_one_or_none()
         text = (revision.raw_text or "").upper()
+        def _has(*words: str) -> bool:
+            # Whole-word match: "DISCLOSE" must not read as CLOSE. A letter on either side blocks the match; the Arabic definite article (ال, وال, بال) is allowed before a label.
+            return any(re.search(r"(?<![^\W\d_])(?:ال|وال|بال)?" + re.escape(w) + r"(?![^\W\d_])", text) for w in words)
+
         kind = (
-            "CANCEL" if "CANCEL" in text or "إلغاء" in text else
-            "CLOSE" if "CLOSE" in text or "CLOSED" in text or "إغلاق" in text else
-            "TARGET_REACHED" if "TARGET REACHED" in text or "TP HIT" in text else
-            "PARTIAL_EXIT" if "PARTIAL" in text or "جزئي" in text else
+            "CANCEL" if _has("CANCEL", "إلغاء") else
+            "CLOSE" if _has("CLOSE", "CLOSED", "إغلاق") else
+            "TARGET_REACHED" if _has("TARGET REACHED", "TP HIT") else
+            "PARTIAL_EXIT" if _has("PARTIAL", "جزئي") else
             "SL_UPDATE" if "STOP_LOSS" in fields else
             "TP_UPDATE" if "TARGET" in fields else
             "ENTRY_UPDATE" if "ENTRY" in fields else "UNKNOWN"
