@@ -38,8 +38,8 @@ def _utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 def due_pending_by_analyst(session: Session, now: datetime, interval: timedelta) -> Dict[int, List[Recommendation]]:
     """All PENDING recommendations grouped by analyst, for analysts with at least one rec whose
-    last notice (or creation) is at least `interval` old. The listing always includes every
-    PENDING rec the analyst has; due-ness only gates whether the weekly notice fires."""
+    last notice (or creation) is at least `interval` old. The listing includes every PENDING
+    rec the analyst has that was not already noticed within this interval; due-ness only gates whether the weekly notice fires."""
     last_notice = (
         session.query(
             RecommendationEvent.recommendation_id.label("rid"),
@@ -59,11 +59,15 @@ def due_pending_by_analyst(session: Session, now: datetime, interval: timedelta)
     grouped: Dict[int, List[Recommendation]] = {}
     due_analysts = set()
     for rec, last in rows:
-        grouped.setdefault(rec.analyst_id, []).append(rec)
         anchor = _utc(last) or _utc(rec.created_at) or now
         if now - anchor >= interval:
             due_analysts.add(rec.analyst_id)
-    return {analyst_id: grouped[analyst_id] for analyst_id in due_analysts}
+        if last is not None and now - _utc(last) < interval:
+            # Already noticed within this interval (e.g. an earlier chunk of a partly delivered
+            # sweep): a retry must not send it again. Never-noticed recs are always listed.
+            continue
+        grouped.setdefault(rec.analyst_id, []).append(rec)
+    return {analyst_id: grouped[analyst_id] for analyst_id in due_analysts if analyst_id in grouped}
 
 
 # Telegram limits: 4096 chars per message, 100 inline buttons. Each rec takes one row of two

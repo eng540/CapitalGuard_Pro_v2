@@ -316,3 +316,60 @@ def test_forbidden_send_is_info_not_error(caplog):
     assert result is None
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert errors == []
+
+
+def test_text_cap_splits_before_the_rec_count_cap(registry):
+    """Waffar #495 follow-up: 20 recs with long asset names exceed 3900 chars well under the
+    45-rec cap, so only MAX_TEXT_CHARS can split them. Removing the char cap fails this."""
+    s = registry()
+    user = UserRepository(s).find_or_create(telegram_id=993042, first_name="A6")
+    made = []
+    for i in range(20):
+        rec = Recommendation(analyst_id=user.id, asset="X" * 220, side="LONG", entry=D("60165"),
+                             stop_loss=D("59565"), targets=[{"price": "60950", "close_percent": 100}],
+                             status=RecommendationStatusEnum.PENDING, market="Futures")
+        s.add(rec)
+        made.append(rec)
+    s.commit()
+    for rec in made:
+        rec.created_at = NOW - timedelta(days=10)
+    s.commit()
+    assert len(made) < prs.MAX_RECS_PER_MESSAGE
+    chunks = prs.chunk_recs(made)
+    assert len(chunks) >= 2
+    for chunk in chunks:
+        assert len(prs.reminder_text(chunk, 1, len(chunks))) <= 4096
+
+
+def test_retry_after_partial_delivery_lists_only_unstamped(registry):
+    """Waffar #495 follow-up: after chunk 1 was delivered and stamped and chunk 2 failed, the
+    next sweep must send ONLY the undelivered rec, never repeat the delivered 45."""
+    s = registry()
+    user = UserRepository(s).find_or_create(telegram_id=993043, first_name="A6")
+    made = []
+    for i in range(46):
+        rec = Recommendation(analyst_id=user.id, asset="BTCUSDT", side="LONG", entry=D("60165"),
+                             stop_loss=D("59565"), targets=[{"price": "60950", "close_percent": 100}],
+                             status=RecommendationStatusEnum.PENDING, market="Futures")
+        s.add(rec)
+        made.append(rec)
+    s.commit()
+    for rec in made:
+        rec.created_at = NOW - timedelta(days=10)
+    s.commit()
+    first = SimpleNamespace(send_private_text=AsyncMock(side_effect=[(1, 1), None]))
+    asyncio.run(prs.run_pending_reminders(first, session=s, now=NOW))
+    second = _notifier()
+    assert asyncio.run(prs.run_pending_reminders(second, session=s, now=NOW)) == 1
+    assert second.send_private_text.await_count == 1
+    text = second.send_private_text.await_args.args[1]
+    assert f"#{made[45].id} " in text
+    assert sum(1 for r in made[:45] if f"#{r.id} " in text) == 0
+
+
+def test_notice_line_format_is_pinned_for_callback_marker_binding():
+    """The callback marks an acted line by its '#<id> ' prefix (management_handlers). Pin the
+    producer so a format change cannot silently break the binding."""
+    rec = SimpleNamespace(id=777, asset="BTCUSDT", side="LONG", entry=D("1"), created_at=NOW)
+    assert prs._rec_line(rec).startswith("#777 ")
+    assert any(line.startswith("#777 ") for line in prs.reminder_text([rec]).split("\n"))
