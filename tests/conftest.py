@@ -73,3 +73,80 @@ def services(db_session):
     # (This is a simplified approach for demonstration)
     
     return app_services
+
+# ---------------------------------------------------------------------------
+# Flake-class guard: leaked pending asyncio tasks.
+# A task still pending when it is garbage collected makes asyncio log
+# "Task was destroyed but it is pending!". Because GC timing is arbitrary, the
+# message used to surface inside an unrelated later test (the webapp validation
+# boundary flake). This guard collects garbage at the end of every test, so the
+# message is raised in the test that leaked the task, and fails that test.
+# ---------------------------------------------------------------------------
+import gc
+import logging
+
+
+class _TaskDestroyedCatcher(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self.messages = []
+
+    def emit(self, record):
+        try:
+            text = record.getMessage()
+        except Exception:  # pragma: no cover - defensive
+            text = str(record.msg)
+        if "Task was destroyed but it is pending" in text:
+            self.messages.append(text)
+
+
+import weakref
+
+_LIVE_TASKS = weakref.WeakSet()
+
+
+def _install_task_counter():
+    """Track created tasks so the (slow) full GC runs only after tests that left a task pending."""
+    import asyncio.base_events as _be
+
+    if getattr(_be.BaseEventLoop.create_task, "_cg_counted", False):
+        return
+    _orig = _be.BaseEventLoop.create_task
+
+    def create_task(self, *args, **kwargs):
+        task = _orig(self, *args, **kwargs)
+        try:
+            _LIVE_TASKS.add(task)
+        except TypeError:  # pragma: no cover - non weak-referenceable task type
+            pass
+        return task
+
+    create_task._cg_counted = True
+    _be.BaseEventLoop.create_task = create_task
+
+
+_install_task_counter()
+
+
+@pytest.fixture(autouse=True)
+def _fail_on_leaked_asyncio_task():
+    """Fail the test that leaks a pending asyncio task (cancel and await it, or close its loop)."""
+    _LIVE_TASKS.clear()
+    catcher = _TaskDestroyedCatcher()
+    aio_logger = logging.getLogger("asyncio")
+    aio_logger.addHandler(catcher)
+    try:
+        yield
+        pending = any(not t.done() for t in list(_LIVE_TASKS))
+        _LIVE_TASKS.clear()  # each task is examined once, in the test that created it
+        if pending:
+            gc.collect()
+    finally:
+        aio_logger.removeHandler(catcher)
+    if catcher.messages:
+        pytest.fail(
+            "asyncio 'Task was destroyed but it is pending!' during this test: a task was leaked. "
+            "Cancel and await every task you create, and close every event loop you open. "
+            + " | ".join(catcher.messages[:3]),
+            pytrace=False,
+        )
