@@ -28,6 +28,13 @@ def test_single_target_none_percent_gets_full_close_convention():
     assert targets == [{"price": Decimal("61000"), "close_percent": 100.0}]
 
 
+def test_all_zero_percents_close_at_last_target():
+    """Pins the all-zero -> last-target-100% convention for multi-target restores
+    (same convention parse_targets_list applies to token input)."""
+    targets = targets_from_structured([{"price": "100", "close_percent": 0}, {"price": "110", "close_percent": 0.0}])
+    assert [t["close_percent"] for t in targets] == [0.0, 100.0]
+
+
 def test_explicit_shares_survive_verbatim():
     raw = [{"price": "100", "close_percent": 30}, {"price": "110", "close_percent": 70}]
     targets = targets_from_structured(raw)

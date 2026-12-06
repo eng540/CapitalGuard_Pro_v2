@@ -70,6 +70,17 @@ def test_non_asset_words_never_become_the_asset(parser):
     assert asset is None
 
 
+def test_order_verb_hashtag_is_not_the_asset(parser):
+    """The BUY/SELL blacklist entries (not the fallback loop skip) are what stop
+    the hashtag path from adopting #BUY/#SELL as the asset: removing the entries
+    makes '#BUY BTC ...' return asset 'BUY'."""
+    asset, side = parser._find_asset_and_side(parser._normalize_text("#BUY BTC entry 60000 sl 59000 tp 61000"))
+    assert asset == "BTCUSDT"
+    asset, side = parser._find_asset_and_side(parser._normalize_text("#SELL BTCUSDT entry 60000 sl 61000 tp 59000"))
+    assert asset == "BTCUSDT"
+    assert side == "SHORT"
+
+
 def test_valid_signal_unchanged(parser):
     parsed = _fallback(parser, "Buy BTCUSDT entry 60000 sl 59000 tp 61000")
     assert parsed is not None
