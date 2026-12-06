@@ -318,3 +318,23 @@ async def test_f44_notice_failure_never_changes_the_failed_record(db_session, mo
     await svc._deliver_one(d.id, repo._to_entity(rec))
     row = _status(db_session, d)
     assert row.status == St.FAILED.value and row.last_error == "SHADOW_NOT_ACTIVATED"
+
+
+@pytest.mark.asyncio
+async def test_f44_dedupe_is_per_recommendation_an_earlier_failure_of_another_rec_does_not_silence_this_one(db_session, monkeypatch):
+    from capitalguard.infrastructure.db.models import User
+    n = MagicMock(); n.bot_username = "B"; n.send_private_text = AsyncMock(return_value=True)
+    recA, repo, svc, dA = _setup(db_session, monkeypatch, "CREATE", n, shadow=True)
+    db_session.add(User(id=recA.analyst_id, telegram_user_id=424242)); db_session.flush()
+    _grace_expired(db_session, recA.id)
+    await svc._deliver_one(dA.id, repo._to_entity(recA))
+    assert n.send_private_text.await_count == 1 and _status(db_session, dA).last_error == "SHADOW_NOT_ACTIVATED"
+    # rec B (same analyst) fails later: A's earlier SHADOW_NOT_ACTIVATED row must not suppress B's single notice
+    recB = _rec(db_session, shadow=True)
+    dB = svc.enqueue_create_deliveries(db_session, recB.id, [-1001])[0]
+    db_session.flush()
+    _grace_expired(db_session, recB.id)
+    await svc._deliver_one(dB.id, repo._to_entity(recB))
+    assert _status(db_session, dB).last_error == "SHADOW_NOT_ACTIVATED"
+    assert n.send_private_text.await_count == 2
+    assert f"#{recB.id}" in n.send_private_text.await_args.args[1]
