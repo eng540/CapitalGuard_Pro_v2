@@ -82,3 +82,20 @@ def test_normally_closed_recommendation_keeps_closed_icon():
     item = SimpleNamespace(is_user_trade=False, status=SimpleNamespace(value="CLOSED"),
                            events=[SimpleNamespace(event_type="TP1_HIT")])
     assert StatusDeterminer.determine_icon(item) == StatusIcons.CLOSED
+
+
+def test_header_line_risk_multiple_is_not_leverage():
+    result = _parse(_pnl_text("BTCUSDT LONG risk 2x reward"))
+    assert result.data["financial_outcome"]["status"] == "MISMATCH"
+
+
+def test_header_leverage_next_to_side_counts_both_orders():
+    for head in ("BTCUSDT LONG 2x", "BTCUSDT 2x LONG"):
+        fo = _parse(_pnl_text(head)).data["financial_outcome"]
+        assert fo["status"] == "MATCH" and fo["derived_pnl_pct"] == "20.0", head
+
+
+def test_invalidated_before_activation_shows_cancelled_icon():
+    item = SimpleNamespace(is_user_trade=False, status=SimpleNamespace(value="CLOSED"),
+                           events=[SimpleNamespace(event_type="INVALIDATED")])
+    assert StatusDeterminer.determine_icon(item) == StatusIcons.CANCELLED
