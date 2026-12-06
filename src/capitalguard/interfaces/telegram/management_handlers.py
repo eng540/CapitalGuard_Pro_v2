@@ -53,7 +53,7 @@ from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.lifecycle_service import LifecycleService, CARD_UPDATE_FAILED_KEY
 # ✅ CENTRAL PARSERS INTEGRATION
-from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list, normalize_edit_targets_text
+from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list, normalize_edit_targets_text, parse_trailing_distance
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -364,7 +364,7 @@ class PortfolioController:
         prompt = {
             ManagementAction.EDIT_SL.value: "🔢 Enter new <b>Stop Loss</b>:",
             ManagementAction.SET_FIXED.value: "🎯 Enter <b>Profit Stop</b> price:",
-            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Distance</b>: up to 10 is a percent (0.5 = 0.5%) of the best price reached, above 10 is a price distance.",
+            ManagementAction.SET_TRAILING.value: "📉 Enter <b>Trailing Distance</b>: up to 10 is a percent (0.5 = 0.5%) of the best price reached, above 10 is a price distance. End with % to force a percent at any size (e.g. 12%).",
             ManagementAction.EDIT_TP.value: "🎯 Enter Targets as price and share to close, e.g. <code>91k@50 93k@50</code> (50 = 50% of the position). Shares must total at most 100.",
             ManagementAction.EDIT_NOTES.value: "📝 Enter <b>Notes</b>:",
             ManagementAction.CLOSE_MANUAL.value: "💸 Enter <b>Exit Price</b>:",
@@ -392,13 +392,22 @@ class PortfolioController:
         try:
             reply = "✅ Done"
             if action in [ManagementAction.EDIT_SL.value, ManagementAction.SET_FIXED.value, ManagementAction.SET_TRAILING.value, ManagementAction.CLOSE_MANUAL.value, ManagementAction.EDIT_ENTRY.value]:
-                val = parse_number(text_val)
+                trailing_unit = None
+                if action == ManagementAction.SET_TRAILING.value and text_val.endswith("%"):
+                    # F-50: an explicit % suffix stores the percentage unit at any size (parse_number rejects it).
+                    parsed_trailing = parse_trailing_distance(text_val)
+                    val = parsed_trailing["value"] if parsed_trailing else None
+                    trailing_unit = "percentage"
+                else:
+                    val = parse_number(text_val)
                 if not val or val <= 0: 
                     await update.message.reply_text("❌ Invalid number.")
                     return
                 if action == ManagementAction.EDIT_SL.value: await lifecycle.update_sl_for_user_async(rec_id, uid, val, db_session)
                 elif action == ManagementAction.SET_FIXED.value: await lifecycle.set_exit_strategy_async(rec_id, uid, "FIXED", price=val, active=True, session=db_session)
-                elif action == ManagementAction.SET_TRAILING.value: await lifecycle.set_exit_strategy_async(rec_id, uid, "TRAILING", trailing_value=val, active=True, session=db_session)
+                elif action == ManagementAction.SET_TRAILING.value:
+                    # A bare number stores the legacy unit marker, so the <=10 heuristic still applies to it.
+                    await lifecycle.set_exit_strategy_async(rec_id, uid, "TRAILING", trailing_value=val, trailing_unit=trailing_unit, active=True, session=db_session)
                 elif action == ManagementAction.CLOSE_MANUAL.value: await lifecycle.close_recommendation_async(rec_id, uid, exit_price=val, db_session=db_session, reason="MANUAL_PRICE")
                 elif action == ManagementAction.EDIT_ENTRY.value: await lifecycle.update_entry_and_notes_async(rec_id, uid, new_entry=val, new_notes=None, db_session=db_session)
             elif action == ManagementAction.EDIT_TP.value:

@@ -766,11 +766,12 @@ class LifecycleService:
     async def set_exit_strategy_async(self, rec_id: int, user_id: str, mode: str, 
                                       price: Optional[Decimal] = None, 
                                       trailing_value: Optional[Decimal] = None, 
-                                      active: bool = True, session: Optional[Session] = None):
+                                      active: bool = True, session: Optional[Session] = None,
+                                      trailing_unit: Optional[str] = None):
         if session is None: 
             with session_scope() as s: 
                 return await self.set_exit_strategy_async(
-                    rec_id, user_id, mode, price, trailing_value, active, s
+                    rec_id, user_id, mode, price, trailing_value, active, s, trailing_unit=trailing_unit
                 )
         
         rec = self.repo.get_for_update(session, rec_id)
@@ -796,11 +797,12 @@ class LifecycleService:
             rec.profit_stop_price = price
         if trailing_value is not None:
             rec.profit_stop_trailing_value = trailing_value
+            rec.profit_stop_trailing_unit = trailing_unit if trailing_unit in ("percentage", "price_distance") else "legacy_guess"
 
         if not active:
             msg = "❌ Strategy Cancelled"
         elif rec.profit_stop_mode == "TRAILING":
-            msg = f"📈 Strategy: TRAILING. {describe_trailing(_to_decimal(rec.profit_stop_trailing_value), rec.side)}"
+            msg = f"📈 Strategy: TRAILING. {describe_trailing(_to_decimal(rec.profit_stop_trailing_value), rec.side, unit=rec.profit_stop_trailing_unit)}"
         else:
             msg = f"📈 Strategy: {rec.profit_stop_mode}"
         
