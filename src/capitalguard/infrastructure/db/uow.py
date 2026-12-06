@@ -103,7 +103,8 @@ def session_scope() -> Generator[Session, None, None]:
     unit of work keeps sole ownership of the transaction. For a separate
     short read, use independent_read_session().
     """
-    if SessionScoped.registry.has():
+    _registry = getattr(SessionScoped, "registry", None)  # absent on test doubles of SessionScoped
+    if _registry is not None and _registry.has():
         yield SessionScoped()
         return
     session = SessionScoped()
