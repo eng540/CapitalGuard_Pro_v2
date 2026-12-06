@@ -480,6 +480,20 @@ class LifecycleService:
                 detail = "Cancelled before activation. No market entry or PnL was recorded."
                 if self.alert_service:
                     await self.alert_service.remove_single_trigger("user_trade", trade.id)
+            elif event_type == "SOURCE_CLOSED" and trade.status in (UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST):
+                # F-36: a follower that never activated has no position, so the source closing gives it no exit price
+                # and no PnL. Same rule as SOURCE_CANCELLED (E-M2): it is cancelled, not rewritten as a closed trade.
+                trade.status = UserTradeStatusEnum.CANCELLED
+                trade.close_price = None
+                trade.pnl_percentage = None
+                trade.open_size_percent = Decimal("0")
+                trade.closed_at = datetime.now(timezone.utc)
+                notification_title = "🚫 Source Recommendation Closed"
+                detail = "Source closed before your entry. No market entry or PnL was recorded."
+                if self.alert_service:
+                    await self.alert_service.remove_single_trigger("user_trade", trade.id)
+            elif event_type == "SOURCE_CLOSED" and trade.status == UserTradeStatusEnum.CANCELLED:
+                continue  # F-36: already terminal and never entered; closing the source must not rewrite it
             elif event_type == "SOURCE_CLOSED":
                 pnl = float(price_return_pct(trade.entry, event_data.get("price"), trade.side)) if trade.activated_at else 0.0
                 trade.status = UserTradeStatusEnum.CLOSED
