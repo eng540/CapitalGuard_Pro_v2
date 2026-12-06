@@ -297,7 +297,8 @@ class HistoricalWebIntakeService:
                 "media": media,
                 "related_item_key": str(item.get("related_item_key") or "")[:120] or None,
                 "partial_input": bool(is_partial),
-                "source_verification": "VERIFIED_PROVENANCE" if source_chat_id and source_message_id else "UNVERIFIED",
+                # F-61: ids in a web payload are typed by the user, so they prove nothing.
+                "source_verification": "UNVERIFIED",
             }
             status = "STAGED"
             rejection_reason = None

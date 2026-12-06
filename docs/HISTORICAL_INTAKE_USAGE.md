@@ -10,7 +10,7 @@ The existing Historical workspace accepts one message, multiple messages, or a b
 |---|---|---|---|
 | `PASTE` | One or more text messages | `UNVERIFIED` | Separate multiple messages with a line containing `---`. |
 | `UPLOAD` | `.txt`, `.json`, or `.csv` content | `UNVERIFIED` unless source IDs are present | JSON arrays are treated as multiple items. |
-| `TELEGRAM_EXPORT` | Telegram export JSON with `messages` or `records` | `VERIFIED_PROVENANCE` when channel/message IDs are present | Existing Telegram source identity is preserved. |
+| `TELEGRAM_EXPORT` | Telegram export JSON with `messages` or `records` | `UNVERIFIED` (the channel and message IDs are typed by the user in the web payload, so they are stored but not trusted) | Channel and message IDs are kept for traceability. |
 | Telegram Forward | Existing Telegram bot flow | Existing Telegram provenance | Uses the existing frictionless ingestion and auto-batch services. |
 
 ## Processing lifecycle

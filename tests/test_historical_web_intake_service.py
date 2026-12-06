@@ -82,7 +82,7 @@ def test_web_historical_intake_preserves_telegram_export_provenance(db_session):
 
     item = result["batch"]["items"][0]
     assert result["batch"]["status"] == "REVIEW_REQUIRED"
-    assert item["source_verification"] == "VERIFIED_PROVENANCE"
+    assert item["source_verification"] == "UNVERIFIED"  # F-61: user-supplied ids are self-declared
     assert item["source_chat_id"] == -1001234567890
     assert item["source_message_id"] == 42
     assert item["semantic_status"] in {"SUCCESS", "INCOMPLETE", "CONFLICT"}
@@ -131,7 +131,7 @@ def test_web_intake_inspector_recovers_materialization_from_historical_draft(db_
     assert item["semantic_status"] in {"SUCCESS", "INCOMPLETE", "CONFLICT"}
     assert item["semantic_status"] != "NOT_PROCESSED"
     assert item["canonical"].get("asset") == "BTCUSDT"
-    assert item["source_verification"] == "VERIFIED_PROVENANCE"
+    assert item["source_verification"] == "UNVERIFIED"  # F-61: user-supplied ids are self-declared
 
 
 def test_web_historical_intake_returns_explicit_partial_change_contract(db_session):
