@@ -37,3 +37,28 @@ def test_text_at_the_limit_is_still_accepted(db_session):
     result = svc.create_batch(db_session, requested_by_user_id=user.id, source_kind="MANUAL_ADMIN_IMPORT",
                               input_mode="PASTE", items=[{"item_key": "edge", "raw_text": text}])
     assert result["batch"]["rejected_records"] == 0
+
+
+def test_limit_value_is_fifty_thousand():
+    assert HistoricalWebIntakeService.MAX_TEXT_LENGTH == 50_000
+
+
+def test_rejected_item_creates_no_revision_or_projection_and_keeps_bounded_text(db_session):
+    """Waffar #503 notes: the rejected item must never reach the foundation/semantic stages, and its
+    receipt keeps only the first MAX_TEXT_LENGTH characters (bounded audit copy, not the full text)."""
+    from unittest.mock import MagicMock
+    user = UserRepository(db_session).find_or_create(telegram_id=940063, user_type=UserType.ANALYST, first_name="F61c")
+    svc = HistoricalWebIntakeService()
+    svc.message_foundation = MagicMock()
+    svc.semantic_service = MagicMock()
+    svc.message_foundation.record_receipt.return_value = MagicMock(id=1)
+    big = "z" * (svc.MAX_TEXT_LENGTH + 500)
+    result = svc.create_batch(db_session, requested_by_user_id=user.id, source_kind="MANUAL_ADMIN_IMPORT",
+                              input_mode="PASTE", items=[{"item_key": "big", "raw_text": big}])
+    assert result["batch"]["rejected_records"] == 1
+    svc.message_foundation.record_receipt.assert_not_called()
+    svc.semantic_service.materialize_revision.assert_not_called()
+    receipt = db_session.execute(select(HistoricalForwardReceipt).where(
+        HistoricalForwardReceipt.batch_id == result["batch"]["id"])).scalar_one()
+    assert receipt.validation_status == "REJECTED"
+    assert len(receipt.raw_text) == svc.MAX_TEXT_LENGTH
