@@ -993,16 +993,21 @@ class LifecycleService:
                      rec.id, None, price, s, "SL_HIT", rebuild_alerts=False
                  )
 
-    async def process_activation_event(self, item_id: int):
+    async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False):
         with session_scope() as s:
              rec = self.repo.get_for_update(s, item_id)
              if rec and rec.status == RecommendationStatusEnum.PENDING:
                  rec.status = RecommendationStatusEnum.ACTIVE
                  rec.activated_at = datetime.now(timezone.utc)
+                 event_data = {"mode": "AUTO"}
+                 if activation_price is not None:
+                     rec.entry_activation_price = _to_decimal(activation_price)
+                     rec.entry_activation_late = bool(late)
+                     event_data.update({"activation_price": str(activation_price), "late": bool(late)})
                  s.add(RecommendationEvent(
                      recommendation_id=rec.id, 
                          event_type="ACTIVATED",
-                         event_data={"mode": "AUTO"},
+                         event_data=event_data,
                      ))
 
                  # ✅ FIXED: Added await (from v106)

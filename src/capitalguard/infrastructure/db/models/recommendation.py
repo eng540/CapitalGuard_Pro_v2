@@ -76,6 +76,10 @@ class Recommendation(Base):
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     activated_at = Column(DateTime(timezone=True), nullable=True)
+    # H2: STOP_MARKET records the first observed price that met the activation condition (results are evaluated on
+    # it) and whether the activation was late (gap, or first evaluation after a restart). NULL for LIMIT/MARKET.
+    entry_activation_price = Column(Numeric(20, 8), nullable=True)
+    entry_activation_late = Column(Boolean, nullable=True)
     closed_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 

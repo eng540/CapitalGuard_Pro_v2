@@ -1580,6 +1580,32 @@ class AlertService:
         return False
 
     @staticmethod
+    def _is_stop_order(order_type: Any) -> bool:
+        return str(getattr(order_type, "value", order_type) or "").upper() == "STOP_MARKET"
+
+    @staticmethod
+    def _stop_activation(side: Optional[str], entry: Any, low_price: Decimal, high_price: Decimal) -> Optional[Decimal]:
+        """STOP_MARKET entry (owner-approved H2): LONG activates when price >= entry, SHORT when price <= entry.
+        Returns the first observed price meeting the condition, or None when the tick range does not reach entry:
+        entry itself when the tick range crosses/touches it, else the nearest observed bound (a gap)."""
+        s = (side or "").upper()
+        entry_d = Decimal(str(entry))
+        if s == "LONG" and high_price >= entry_d:
+            return entry_d if low_price <= entry_d else low_price
+        if s == "SHORT" and low_price <= entry_d:
+            return entry_d if high_price >= entry_d else high_price
+        return None
+
+    def _first_evaluation(self, item_type: str, item_id: Any) -> bool:
+        """True the first time this process evaluates a trigger (after a restart a late activation is flagged)."""
+        done = self.__dict__.setdefault("_first_eval_done", set())
+        key = (item_type, item_id)
+        if key in done:
+            return False
+        done.add(key)
+        return True
+
+    @staticmethod
     def _paper_stop_fill(side: Optional[str], stop: Any, observed: Optional[Decimal]) -> Any:
         """Prospective paper stop fill: never better than the stop.
         LONG sells: min(stop, observed). SHORT buys: max(stop, observed).
@@ -1614,10 +1640,30 @@ class AlertService:
         side            = trigger.get("side")
         item_type       = trigger.get("item_type", "recommendation")
         processed_events = trigger.get("processed_events", set())
+        first_eval = self._first_evaluation(item_type, item_id)
 
         try:
             if item_type == "recommendation":
-                if status == RecommendationStatusEnum.PENDING:
+                if status == RecommendationStatusEnum.PENDING and self._is_stop_order(trigger.get("order_type")):
+                    # H2: STOP activates first; an SL/TP reached in the same tick is then processed in the same pass.
+                    entry_price = trigger.get("entry")
+                    sl_price    = trigger.get("stop_loss")
+                    act_price = None
+                    if "ACTIVATED" not in processed_events:
+                        act_price = self._stop_activation(side, entry_price, low_price, high_price)
+                    if act_price is not None:
+                        late = first_eval or act_price != Decimal(str(entry_price))
+                        await self.lifecycle_service.process_activation_event(
+                            item_id, activation_price=act_price, late=late)
+                        self._mark_mutated(trigger)
+                        status = RecommendationStatusEnum.ACTIVE
+                    elif "INVALIDATED" not in processed_events and self._is_price_condition_met(
+                        side, low_price, high_price, sl_price, "SL"
+                    ):
+                        await self.lifecycle_service.process_invalidation_event(item_id)
+                        self._mark_mutated(trigger)
+
+                elif status == RecommendationStatusEnum.PENDING:
                     entry_price = trigger.get("entry")
                     sl_price    = trigger.get("stop_loss")
                     if "INVALIDATED" not in processed_events and self._is_price_condition_met(
@@ -1631,7 +1677,7 @@ class AlertService:
                         await self.lifecycle_service.process_activation_event(item_id)
                         self._mark_mutated(trigger)
 
-                elif status == RecommendationStatusEnum.ACTIVE:
+                if status == RecommendationStatusEnum.ACTIVE:
                     sl_price = trigger.get("stop_loss")
                     if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                         if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
