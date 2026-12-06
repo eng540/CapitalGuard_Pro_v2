@@ -20,6 +20,7 @@ import inspect
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from sqlalchemy import event as _sa_event
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
 
@@ -149,6 +150,18 @@ def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal,
 # session.info flag set when a stop edit COMMITTED but the channel card update failed (read by the handlers).
 CARD_UPDATE_FAILED_KEY = "cg_card_update_failed"
 FOLLOWER_NOTICES_KEY = "cg_follower_notices"
+
+
+@_sa_event.listens_for(Session, "after_soft_rollback")
+def _drop_follower_notices_on_rollback(session, previous_transaction) -> None:
+    """A rollback of the OUTERMOST transaction (any path, not only _commit_and_dispatch) means the change the queued
+    follower notices describe never happened: drop them so a later commit on a reused session cannot send them. A
+    savepoint rollback keeps them (the outer work is still pending)."""
+    if getattr(previous_transaction, "nested", False) or getattr(previous_transaction, "parent", None) is not None:
+        return
+    info = getattr(session, "info", None)
+    if isinstance(info, dict):
+        info.pop(FOLLOWER_NOTICES_KEY, None)
 
 
 # --- Main Service Class ---
