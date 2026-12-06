@@ -33,7 +33,7 @@ def test_gapped_unactivated_run_persists_gaps_and_flags_activation_risk(db_sessi
     assert rj["coverage"]["status"] == "GAPPED" and rj["coverage"]["gaps"] == [["2025-01-05T00:00:00+00:00", "2025-01-08T00:00:00+00:00"]]
     assert rj["activation_risk"] is True and rj["entry_ambiguity"] is True
     # fields written earlier in the same function must survive the extra write (**(run.result_json or {}))
-    assert rj["lifecycle_status"] and rj["event_count"] == len(rj["event_ids"]) and rj["termination_reason"] == run.termination_reason
+    assert rj["lifecycle_status"] and rj["event_count"] == len(rj["event_ids"]) and rj["termination_reason"] == run.termination_reason == "ENTRY_EXPIRED"
     cov = rj["coverage"]
     assert (cov["requested_start"], cov["requested_end"]) == ("2025-01-02T00:00:00+00:00", "2025-01-10T00:00:00+00:00")
     assert (cov["actual_start"], cov["actual_end"]) == ("2025-01-02T00:00:00+00:00", "2025-01-09T00:00:00+00:00")
