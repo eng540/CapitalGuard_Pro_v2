@@ -463,7 +463,24 @@ class LifecycleService:
             UserTrade.status != UserTradeStatusEnum.CLOSED,
         ).with_for_update().all()
         for trade in followers:
-            if event_type == "SOURCE_CLOSED":
+            if event_type == "SOURCE_CANCELLED":
+                # E-M2: cancel only followers that never activated. An ACTIVATED follower is a live
+                # position owned by the follower; cancelling the source must not liquidate or rewrite
+                # it (mirror-trading practice: cancellation covers pending copy instructions; filled
+                # positions are managed separately). An already CANCELLED follower is skipped so no
+                # duplicate event or notification is written.
+                if trade.status not in (UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST):
+                    continue
+                trade.status = UserTradeStatusEnum.CANCELLED
+                trade.close_price = None
+                trade.pnl_percentage = None
+                trade.open_size_percent = Decimal("0")
+                trade.closed_at = datetime.now(timezone.utc)
+                notification_title = "🚫 Source Recommendation Cancelled"
+                detail = "Cancelled before activation. No market entry or PnL was recorded."
+                if self.alert_service:
+                    await self.alert_service.remove_single_trigger("user_trade", trade.id)
+            elif event_type == "SOURCE_CLOSED":
                 pnl = float(price_return_pct(trade.entry, event_data.get("price"), trade.side)) if trade.activated_at else 0.0
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = _to_decimal(event_data.get("price"))
@@ -520,15 +537,51 @@ class LifecycleService:
         if rec.status == RecommendationStatusEnum.CLOSED: 
             return self.repo._to_entity(rec)
 
+        is_system = reason in ["SL_HIT", "TP_HIT", "PARTIAL_FINAL", "AUTO_CLOSE_FINAL_TP"]
+        # E-M2 (owner approved): a manual close of a PENDING recommendation that never activated is a
+        # cancellation, not a market result: no exit price, no FINAL_CLOSE, no PnL. It mirrors
+        # process_invalidation_event, and tracked followers are cancelled with it (F-76 semantics).
+        # A system close reason keeps the existing path.
+        manual_pending_cancel = rec.status == RecommendationStatusEnum.PENDING and not is_system
+
         # ✅ RESTORED: Exit price validation from v106
-        if not exit_price.is_finite() or exit_price <= 0:
+        if not manual_pending_cancel and (not exit_price.is_finite() or exit_price <= 0):
             raise ValueError("Exit price invalid.")
 
-        is_system = reason in ["SL_HIT", "TP_HIT", "PARTIAL_FINAL", "AUTO_CLOSE_FINAL_TP"]
         if user_id and not is_system:
              user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
              if not user or rec.analyst_id != user.id: 
                  raise ValueError("Access Denied")
+
+        if manual_pending_cancel:
+            rec.status = RecommendationStatusEnum.CLOSED
+            rec.closed_at = datetime.now(timezone.utc)
+            rec.open_size_percent = Decimal(0)
+            rec.profit_stop_active = False
+            cancel_data = {"mode": "MANUAL", "reason": reason}
+            db_session.add(RecommendationEvent(
+                recommendation_id=rec.id,
+                event_type="PENDING_CANCELLED",
+                event_data=cancel_data,
+            ))
+            await self._sync_tracked_trades_from_recommendation(
+                db_session,
+                rec,
+                "SOURCE_CANCELLED",
+                cancel_data,
+                mode="MANUAL",
+                title="🚫 Source Recommendation Cancelled",
+            )
+            if self.alert_service:
+                await self.alert_service.remove_single_trigger("recommendation", rec.id)
+            await self.notify_reply(
+                rec.id,
+                "🚫 Signal cancelled before activation. No entry or result was recorded.",
+                db_session,
+                operation="CLOSE",
+            )
+            await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
+            return self.repo._to_entity(rec)
 
         rec.status = RecommendationStatusEnum.CLOSED
         rec.exit_price = exit_price
