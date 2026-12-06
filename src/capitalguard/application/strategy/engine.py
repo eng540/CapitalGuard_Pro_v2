@@ -28,6 +28,7 @@ from dataclasses import dataclass, asdict, field
 from typing import Dict, Any, List, Optional, Callable, Iterable, Tuple
 
 from capitalguard.domain.protection_policy import ProtectionPolicy, ProtectionPolicyError, TRAILING_PERCENT_MAX
+from capitalguard.domain.financial_metrics import effective_entry
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 # Types for lifecycle_service and storage are loosely typed to avoid circular imports.
@@ -203,7 +204,9 @@ class StrategyEngine:
     # --- Public state operations ---
     def initialize_state_for_recommendation(self, rec_dict: Dict[str, Any]) -> None:
         rec_id = int(rec_dict["id"])
-        entry = rec_dict.get("entry", "0")
+        # H2: seed from the recorded activation price when present (STOP activated away from entry).
+        eff = effective_entry(rec_dict)
+        entry = eff if eff is not None else rec_dict.get("entry", "0")
         ts = rec_dict.get("created_at") or int(time.time())
         self._state[rec_id] = _EngineStateItem(rec_id, Decimal(str(entry)), ts=ts)
         logger.debug("Initialized state for rec #%d", rec_id)
@@ -440,7 +443,8 @@ class StrategyEngine:
          - break_even_after_ticks: integer (number of ticks since entry)
         """
         rec_id = int(rec["id"])
-        entry_raw = rec.get("entry")
+        # H2: break-even anchors to the recorded activation price when present.
+        entry_raw = effective_entry(rec)
         if entry_raw is None:
             return None
         entry = Decimal(str(entry_raw))

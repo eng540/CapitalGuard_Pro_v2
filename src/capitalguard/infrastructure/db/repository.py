@@ -475,6 +475,7 @@ class RecommendationRepository:
                     "profit_stop_trailing_value": self._to_decimal(getattr(rec, 'profit_stop_trailing_value', None)),
                     "profit_stop_trailing_unit": getattr(rec, 'profit_stop_trailing_unit', None),
                     "profit_stop_active": getattr(rec, 'profit_stop_active', False),
+                    "entry_activation_price": self._to_decimal(getattr(rec, "entry_activation_price", None)) if getattr(rec, "entry_activation_price", None) is not None else None,
                     "original_published_at": None,
                 }
                 trigger_data.append(data)
