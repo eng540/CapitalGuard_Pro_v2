@@ -66,14 +66,42 @@ def due_pending_by_analyst(session: Session, now: datetime, interval: timedelta)
     return {analyst_id: grouped[analyst_id] for analyst_id in due_analysts}
 
 
-def reminder_text(recs: List[Recommendation]) -> str:
-    lines = [
-        f"⏰ Awareness notice: you have {len(recs)} pending recommendation(s) that never activated:",
-    ]
+# Telegram limits: 4096 chars per message, 100 inline buttons. Each rec takes one row of two
+# buttons, so cap a message at 45 recs (90 buttons) and split the text with headroom.
+MAX_RECS_PER_MESSAGE = 45
+MAX_TEXT_CHARS = 3900
+
+
+def _rec_line(rec) -> str:
+    since = _utc(rec.created_at)
+    since_txt = since.strftime("%Y-%m-%d") if since else "unknown"
+    return f"#{rec.id} {rec.asset} {rec.side} · entry {rec.entry} · pending since {since_txt}"
+
+
+def chunk_recs(recs: List[Recommendation]) -> List[List[Recommendation]]:
+    """Split a long pending list so every message stays inside Telegram's text/button limits."""
+    chunks: List[List[Recommendation]] = []
+    current: List[Recommendation] = []
+    current_len = 0
     for rec in recs:
-        since = _utc(rec.created_at)
-        since_txt = since.strftime("%Y-%m-%d") if since else "unknown"
-        lines.append(f"#{rec.id} {rec.asset} {rec.side} · entry {rec.entry} · pending since {since_txt}")
+        line_len = len(_rec_line(rec)) + 1
+        if current and (len(current) >= MAX_RECS_PER_MESSAGE or current_len + line_len > MAX_TEXT_CHARS):
+            chunks.append(current)
+            current, current_len = [], 0
+        current.append(rec)
+        current_len += line_len
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def reminder_text(recs: List[Recommendation], part: int = 1, parts: int = 1) -> str:
+    header = f"⏰ Awareness notice: you have {len(recs)} pending recommendation(s) that never activated:"
+    if parts > 1:
+        header = f"⏰ Awareness notice (part {part}/{parts}): pending recommendations that never activated:"
+    lines = [header]
+    for rec in recs:
+        lines.append(_rec_line(rec))
     lines.append(
         "For each: Cancel records no entry and no result; Continue monitoring keeps tracking. "
         "This notice repeats while any remain."
@@ -101,19 +129,31 @@ async def run_pending_reminders(notifier, session: Optional[Session] = None, now
             if not chat_id:
                 log.warning("pending reminder: no analyst chat for analyst_id=%s", analyst_id)
                 continue
-            result = await notifier.send_private_text(
-                chat_id, reminder_text(recs), keyboard=pending_reminder_keyboard([rec.id for rec in recs])
-            )
-            if result is None:
-                log.warning("pending reminder send failed analyst=%s; will retry next sweep", analyst_id)
+            chunks = chunk_recs(recs)
+            delivered: List[Recommendation] = []
+            for part, chunk in enumerate(chunks, start=1):
+                result = await notifier.send_private_text(
+                    chat_id,
+                    reminder_text(chunk, part=part, parts=len(chunks)),
+                    keyboard=pending_reminder_keyboard([rec.id for rec in chunk]),
+                )
+                if result is None:
+                    # Nothing recorded for undelivered chunks, so the next sweep retries them.
+                    log.warning("pending reminder send failed analyst=%s part=%s/%s; will retry next sweep", analyst_id, part, len(chunks))
+                    break
+                delivered.extend(chunk)
+                # Stagger sends so the boot sweep does not burst every overdue analyst at once.
+                await asyncio.sleep(0.5)
+            if not delivered:
                 continue
-            for rec in recs:
+            for rec in delivered:
                 session.add(RecommendationEvent(
                     recommendation_id=rec.id, event_type=EVENT_TYPE,
                     event_data={"asset": rec.asset, "side": rec.side},
                 ))
             session.commit()
             sent += 1
+            await asyncio.sleep(0.5)
         return sent
     finally:
         if own_session:

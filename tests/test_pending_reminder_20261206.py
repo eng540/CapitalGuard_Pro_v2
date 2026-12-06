@@ -160,21 +160,6 @@ def test_callback_continue_changes_nothing(registry):
     assert s.query(RecommendationEvent).filter_by(recommendation_id=rec.id).count() == 0
 
 
-def test_batch_view_lists_only_own_pending_oldest_first(registry):
-    """Owner 68733478: batch review entry — display only, no state change."""
-    from capitalguard.interfaces.telegram.management_handlers import list_pending_for_review
-    s = registry()
-    user, rec_new = _rec(s, 993020, age=timedelta(days=5))
-    _, rec_old = _rec(s, 993020, age=timedelta(days=12))
-    _, rec_active = _rec(s, 993020, status=RecommendationStatusEnum.ACTIVE, age=timedelta(days=20))
-    _, rec_other = _rec(s, 993021, age=timedelta(days=30))
-    recs = list_pending_for_review(s, user.id)
-    assert [r.id for r in recs] == [rec_old.id, rec_new.id]
-    assert s.query(RecommendationEvent).filter(
-        RecommendationEvent.recommendation_id.in_([rec_old.id, rec_new.id, rec_active.id, rec_other.id])
-    ).count() == 0
-
-
 def test_one_aggregated_notice_per_analyst_lists_all_pending(registry):
     """Owner 68768466: ONE aggregated weekly notice per analyst, no per-rec clock — a fresh
     pending of the same analyst is listed too, and all listed recs get the cadence event."""
@@ -201,3 +186,133 @@ def test_other_analyst_not_included(registry):
     notifier = _notifier()
     assert asyncio.run(prs.run_pending_reminders(notifier, session=s, now=NOW)) == 1
     assert notifier.send_private_text.await_args.args[0] == 993031
+
+
+def test_chunking_splits_long_lists_within_telegram_limits(registry):
+    """An analyst with more pending recs than one message can hold gets several messages,
+    each inside the 100-button / 4096-char limits, and only delivered chunks are recorded."""
+    s = registry()
+    user = UserRepository(s).find_or_create(telegram_id=993040, first_name="A6")
+    made = []
+    for i in range(50):
+        rec = Recommendation(analyst_id=user.id, asset="BTCUSDT", side="LONG", entry=D("60165"),
+                             stop_loss=D("59565"), targets=[{"price": "60950", "close_percent": 100}],
+                             status=RecommendationStatusEnum.PENDING, market="Futures")
+        s.add(rec)
+        made.append(rec)
+    s.commit()
+    for rec in made:
+        rec.created_at = NOW - timedelta(days=10)
+    s.commit()
+    notifier = _notifier()
+    sent = asyncio.run(prs.run_pending_reminders(notifier, session=s, now=NOW))
+    assert sent == 1
+    calls = notifier.send_private_text.await_args_list
+    assert len(calls) == 2  # 45 + 5
+    total_buttons = 0
+    for call in calls:
+        text = call.args[1]
+        kb = call.kwargs["keyboard"]
+        assert len(text) <= prs.MAX_TEXT_CHARS + 300  # header/footer headroom
+        buttons = sum(len(row) for row in kb.inline_keyboard)
+        total_buttons += buttons
+        assert buttons <= 100
+    assert total_buttons == 100  # 50 recs x 2 actions
+    for rec in made:
+        assert _notices(s, rec.id) == 1
+
+
+def test_partial_chunk_failure_records_only_delivered(registry):
+    """If the second chunk fails to send, only the delivered chunk's recs get the cadence event;
+    the rest are retried next sweep."""
+    s = registry()
+    user = UserRepository(s).find_or_create(telegram_id=993041, first_name="A6")
+    made = []
+    for i in range(46):
+        rec = Recommendation(analyst_id=user.id, asset="BTCUSDT", side="LONG", entry=D("60165"),
+                             stop_loss=D("59565"), targets=[{"price": "60950", "close_percent": 100}],
+                             status=RecommendationStatusEnum.PENDING, market="Futures")
+        s.add(rec)
+        made.append(rec)
+    s.commit()
+    for rec in made:
+        rec.created_at = NOW - timedelta(days=10)
+    s.commit()
+    notifier = SimpleNamespace(send_private_text=AsyncMock(side_effect=[(1, 1), None]))
+    sent = asyncio.run(prs.run_pending_reminders(notifier, session=s, now=NOW))
+    assert sent == 1
+    recorded = {r.recommendation_id for r in s.query(RecommendationEvent).filter_by(event_type=prs.EVENT_TYPE).all()}
+    assert len(recorded) == 45
+    assert made[45].id not in recorded
+
+
+def test_callback_edit_keeps_keyboard_without_acted_row(registry, monkeypatch):
+    """Waffar #495 review: the callback must not replace the whole text (which dropped the
+    keyboard). It marks the acted line and rebuilds the keyboard minus that row."""
+    from capitalguard.interfaces.telegram.keyboards import pending_reminder_keyboard
+    import capitalguard.interfaces.telegram.management_handlers as mh
+    monkeypatch.setattr(mh, "get_service", lambda *a, **k: None)
+    s = registry()
+    user, rec1 = _rec(s, 993042, age=timedelta(days=10))
+    _, rec2 = _rec(s, 993042, age=timedelta(days=9))
+    db_user = SimpleNamespace(id=user.id, telegram_user_id=993042)
+    text = ("⏰ Awareness notice: you have 2 pending recommendation(s) that never activated:\n"
+            f"#{rec1.id} BTCUSDT LONG · entry 60165 · pending since 2026-11-26\n"
+            f"#{rec2.id} BTCUSDT LONG · entry 60165 · pending since 2026-11-27")
+    query = SimpleNamespace(
+        data=f"pending_reminder:continue:{rec1.id}",
+        answer=AsyncMock(),
+        message=SimpleNamespace(
+            text=text,
+            reply_markup=pending_reminder_keyboard([rec1.id, rec2.id]),
+        ),
+        edit_message_text=AsyncMock(),
+    )
+    update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=993042))
+    context = SimpleNamespace()
+    asyncio.run(mh.on_pending_reminder_callback(update, context))
+    query.answer.assert_awaited_once()
+    query.edit_message_text.assert_awaited_once()
+    new_text = query.edit_message_text.await_args.args[0]
+    new_kb = query.edit_message_text.await_args.kwargs["reply_markup"]
+    assert f"👁 #{rec1.id} " in new_text and f"#{rec2.id} " in new_text
+    callbacks = {b.callback_data for row in new_kb.inline_keyboard for b in row}
+    assert callbacks == {f"pending_reminder:{a}:{rec2.id}" for a in ("cancel", "continue")}
+    # Continue monitoring never touches state.
+    assert s.query(RecommendationEvent).filter_by(recommendation_id=rec1.id).count() == 0
+
+
+def test_callback_edit_last_row_drops_keyboard(registry, monkeypatch):
+    """Acting on the only rec on a notice leaves the marked text with no keyboard."""
+    from capitalguard.interfaces.telegram.keyboards import pending_reminder_keyboard
+    import capitalguard.interfaces.telegram.management_handlers as mh
+    monkeypatch.setattr(mh, "get_service", lambda *a, **k: None)
+    s = registry()
+    user, rec1 = _rec(s, 993043, age=timedelta(days=10))
+    db_user = SimpleNamespace(id=user.id, telegram_user_id=993043)
+    query = SimpleNamespace(
+        data=f"pending_reminder:continue:{rec1.id}",
+        answer=AsyncMock(),
+        message=SimpleNamespace(
+            text=f"⏰ notice\n#{rec1.id} BTCUSDT LONG · entry 60165 · pending since 2026-11-26",
+            reply_markup=pending_reminder_keyboard([rec1.id]),
+        ),
+        edit_message_text=AsyncMock(),
+    )
+    asyncio.run(mh.on_pending_reminder_callback(SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=993043)), SimpleNamespace()))
+    assert query.edit_message_text.await_args.kwargs["reply_markup"] is None
+    assert f"👁 #{rec1.id} " in query.edit_message_text.await_args.args[0]
+
+
+def test_forbidden_send_is_info_not_error(caplog):
+    """A blocked bot (Forbidden) must not log an error per sweep forever."""
+    import logging
+    from telegram.error import Forbidden
+    from capitalguard.infrastructure.notify.telegram import TelegramNotifier
+    notifier = TelegramNotifier.__new__(TelegramNotifier)
+    notifier.bot = SimpleNamespace(send_message=AsyncMock(side_effect=Forbidden("bot was blocked by the user")))
+    with caplog.at_level(logging.DEBUG):
+        result = asyncio.run(notifier._send_text(123, "hi"))
+    assert result is None
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors == []

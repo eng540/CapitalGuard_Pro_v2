@@ -45,7 +45,7 @@ from capitalguard.interfaces.telegram.keyboards import (
 )
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text, PortfolioViews
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
-from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum, User
+from capitalguard.infrastructure.db.models import User
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.application.services.trade_service import TradeService
@@ -676,42 +676,6 @@ async def resolve_pending_reminder_callback(
     return f"🚫 Recommendation #{rec_id} cancelled before activation. No entry or result was recorded."
 
 
-def list_pending_for_review(db_session, analyst_user_id: int) -> list:
-    """A6 batch view: the analyst PENDING (never-activated) recommendations, oldest first.
-    Display only - no state change, no interference with tracking."""
-    return (
-        db_session.query(Recommendation)
-        .filter(
-            Recommendation.analyst_id == analyst_user_id,
-            Recommendation.status == RecommendationStatusEnum.PENDING,
-        )
-        .order_by(Recommendation.created_at.asc())
-        .all()
-    )
-
-
-@uow_transaction
-async def pending_review_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
-    """A6 batch review: one view listing every pending recommendation, each with the same two
-    actions as the weekly notice (Cancel with #490 semantics / Continue monitoring)."""
-    if db_user is None or update.message is None:
-        return
-    from capitalguard.interfaces.telegram.keyboards import pending_reminder_keyboard
-    recs = list_pending_for_review(db_session, db_user.id)
-    if not recs:
-        await update.message.reply_text("No pending recommendations that never activated.")
-        return
-    await update.message.reply_text(
-        f"📋 You have {len(recs)} pending recommendation(s) that never activated. Review each one:"
-    )
-    for rec in recs:
-        since = rec.created_at.strftime("%Y-%m-%d") if rec.created_at else "unknown"
-        await update.message.reply_text(
-            f"#{rec.id} {rec.asset} {rec.side} · entry {rec.entry} · pending since {since}",
-            reply_markup=pending_reminder_keyboard(rec.id),
-        )
-
-
 @uow_transaction
 async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
     query = update.callback_query
@@ -734,7 +698,25 @@ async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEF
         return
     await query.answer(outcome)
     try:
-        await query.edit_message_text(outcome)
+        from capitalguard.interfaces.telegram.keyboards import pending_reminder_keyboard
+        # Keep every other rec on the notice actionable: rebuild the keyboard without the acted
+        # row instead of replacing the whole text (which would drop the keyboard entirely).
+        remaining: list[int] = []
+        markup = getattr(query.message, "reply_markup", None)
+        for row in (getattr(markup, "inline_keyboard", None) or []):
+            for btn in row:
+                parts = (getattr(btn, "callback_data", "") or "").split(":")
+                if len(parts) == 3 and parts[0] == "pending_reminder" and parts[2].isdigit() and int(parts[2]) != rec_id:
+                    remaining.append(int(parts[2]))
+        marker = "🚫" if action == "cancel" else "👁"
+        lines = (getattr(query.message, "text", "") or "").split("\n")
+        new_lines = [f"{marker} {line}" if line.startswith(f"#{rec_id} ") else line for line in lines]
+        if not any(line.startswith(f"{marker} #{rec_id} ") for line in new_lines):
+            new_lines.append(f"{marker} #{rec_id}: {outcome}")
+        await query.edit_message_text(
+            "\n".join(new_lines),
+            reply_markup=pending_reminder_keyboard(remaining) if remaining else None,
+        )
     except Exception as _e:
         # The answer already reached the analyst; a stale notice message that cannot be edited is
         # cosmetic and must not fail the handler, but it is always logged.
@@ -743,8 +725,6 @@ async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEF
 
 def register_management_handlers(app: Application):
     app.add_handler(CommandHandler(["myportfolio", "open"], portfolio_command_entry))
-    # A6: batch review of pending (never-activated) recommendations - display only.
-    app.add_handler(CommandHandler("pending", pending_review_command))
     
     # ✅ REGISTER PUBLIC REFRESH FIRST (Bypass global auth)
     # Matches "rec:refresh:..."
