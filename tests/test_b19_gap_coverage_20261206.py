@@ -204,3 +204,20 @@ def test_resumed_pending_state_with_a_late_first_candle_is_not_a_gap(db_session)
         db_session, signal_id=sig.id, replay_end=T(15), interval="1h", candles=late, refresh_ranking=True,
         initial_state=LifecycleState(activated=False, reference_price=D("101")))
     assert out and all(e.replay_status == "VERIFIED" for e in out), [(e.event_type, e.replay_status) for e in out]
+
+
+def test_resumed_state_without_reference_price_with_a_late_first_candle_is_not_a_gap(db_session):
+    # Third saved-state shape: activated=False and reference_price=None. Still a resumed replay: the gap rule
+    # for a late first candle does not apply, and the first in-window candle supplies the reference price.
+    from capitalguard.application.services.adaptive_historical_replay import LifecycleState
+    sig = _signal(db_session)
+    late = [C(12, "101", "102", "99", "100"), C(13, "100", "112", "99", "111")]
+    out = HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=sig.id, replay_end=T(15), interval="1h", candles=late, refresh_ranking=True,
+        initial_state=LifecycleState(activated=False, reference_price=None))
+    assert all(e.replay_status == "VERIFIED" for e in out), [(e.event_type, e.replay_status) for e in out]
+    # control: the same late candles with no saved state are a gap
+    sig2 = _signal(db_session)
+    fresh = HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=sig2.id, replay_end=T(15), interval="1h", candles=late, refresh_ranking=True)
+    assert all(e.replay_status == "UNVERIFIED" for e in fresh), [(e.event_type, e.replay_status) for e in fresh]
