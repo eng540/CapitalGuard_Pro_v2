@@ -147,7 +147,7 @@ jobs:
       # run, the second group sees stale tables. Locks/concurrency/scenarios first, migrations after.
       - name: Run PostgreSQL tests (locks, concurrency, trade scenarios)
         run: |
-          pytest -q -rsx -p no:cacheprovider tests/test_pg_locking.py tests/test_pg_lifecycle_webcommand_locks.py tests/test_pg_trade_scenarios.py tests/test_publication_outbox_pg_concurrency.py tests/test_historical_awaiting_claim_pg_concurrency.py tests/test_shadow_lock_wait_pg_20261203.py
+          pytest -q -rsx -p no:cacheprovider tests/test_pg_locking.py tests/test_pg_lifecycle_webcommand_locks.py tests/test_pg_trade_scenarios.py tests/test_publication_outbox_pg_concurrency.py tests/test_historical_awaiting_claim_pg_concurrency.py tests/test_shadow_lock_wait_pg_20261203.py tests/test_pg_notify_poison_20261207.py
       - name: Run PostgreSQL tests (migrations, dump/restore)
         run: |
           pytest -q -rsx -p no:cacheprovider tests/test_pg_alembic_env_url.py tests/test_pg_migrations_roundtrip.py tests/test_pg_migrations_reconcile.py tests/test_pg_migrations_legacy_review_column.py tests/test_pg_dump_restore_historical.py
