@@ -252,13 +252,21 @@ async def test_source_manual_close_mirrors_to_open_tracked_trade(db_session, tra
     )
     db_session.commit()
 
-    from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatusEnum
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum, UserTrade, UserTradeEvent, UserTradeStatusEnum
+    # E-M2: this LIMIT recommendation never activated (no entry fill), so a manual close is a
+    # cancellation, not a market result: the source closes without an exit price and the tracked
+    # trade is CANCELLED with no close price or PnL.
     trade = db_session.query(UserTrade).filter(UserTrade.id == tracked["trade_id"]).one()
     event = db_session.query(UserTradeEvent).filter(
         UserTradeEvent.user_trade_id == trade.id,
-        UserTradeEvent.event_type == "SOURCE_CLOSED",
+        UserTradeEvent.event_type == "SOURCE_CANCELLED",
     ).one()
 
-    assert trade.status == UserTradeStatusEnum.CLOSED
-    assert trade.close_price == Decimal("3150")
+    assert trade.status == UserTradeStatusEnum.CANCELLED
+    assert trade.close_price is None
+    assert trade.pnl_percentage is None
     assert event.event_data["mode"] == "MANUAL"
+
+    source = db_session.query(Recommendation).filter(Recommendation.id == source_rec.id).one()
+    assert source.status == RecommendationStatusEnum.CLOSED
+    assert source.exit_price is None
