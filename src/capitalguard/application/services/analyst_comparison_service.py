@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from capitalguard.domain.entities import RecommendationStatus
-from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
     Recommendation,
@@ -26,9 +26,10 @@ class AnalystComparisonService:
 
     @staticmethod
     def _pnl_pct(recommendation: Recommendation) -> Decimal | None:
-        if recommendation.exit_price is None or recommendation.entry is None:
+        base = effective_entry(recommendation)
+        if recommendation.exit_price is None or base is None:
             return None
-        return price_return_pct(recommendation.entry, recommendation.exit_price, recommendation.side)
+        return price_return_pct(base, recommendation.exit_price, recommendation.side)
 
     def compare_channels(
         self,

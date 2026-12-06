@@ -1152,6 +1152,7 @@ class AlertService:
                     ) if getattr(rec, "profit_stop_trailing_value", None) is not None else None,
                     "profit_stop_trailing_unit": getattr(rec, "profit_stop_trailing_unit", None),
                     "profit_stop_active": getattr(rec, "profit_stop_active", False),
+                    "entry_activation_price": _to_decimal(getattr(rec, "entry_activation_price", None)) if getattr(rec, "entry_activation_price", None) is not None else None,
                     "original_published_at": None,
                     "created_at": getattr(rec, "created_at", None),
                 }

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from capitalguard.domain.entities import RecommendationStatus, UserType
-from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
 from capitalguard.infrastructure.db.models import AnalystProfile, Recommendation, User
 
 
@@ -21,9 +21,10 @@ class AnalystDiscoveryService:
 
     @staticmethod
     def _pnl_pct(recommendation: Recommendation) -> Decimal | None:
-        if recommendation.exit_price is None or recommendation.entry is None:
+        base = effective_entry(recommendation)
+        if recommendation.exit_price is None or base is None:
             return None
-        return price_return_pct(recommendation.entry, recommendation.exit_price, recommendation.side)
+        return price_return_pct(base, recommendation.exit_price, recommendation.side)
 
     def _stats(
         self,
@@ -67,7 +68,7 @@ class AnalystDiscoveryService:
         ]
         risk_exposure_pct = Decimal("0")
         for recommendation in activated:
-            entry = Decimal(str(recommendation.entry or 0))
+            entry = Decimal(str(effective_entry(recommendation) or 0))
             stop_loss = Decimal(str(recommendation.stop_loss or 0))
             if entry > 0:
                 risk_exposure_pct += abs(entry - stop_loss) / entry * Decimal("100")
