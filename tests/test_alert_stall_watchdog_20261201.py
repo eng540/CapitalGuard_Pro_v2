@@ -50,9 +50,17 @@ def test_health_line_logged_without_stall(monkeypatch, caplog):
     import logging
     monkeypatch.setattr(w, "CHECK_SECONDS", 0.05)
     monkeypatch.setattr(w, "HEALTH_SECONDS", 0.0)
+    expected = "AlertHealth: price_queue=3/5000"
     with caplog.at_level(logging.WARNING):
-        w.start_watchdog(lambda: 0.1, lambda: None, lambda: None, health=lambda: "AlertHealth: price_queue=3/5000 router_lag_s=0.2")
+        # A watchdog thread leaked by another test shares these module-level intervals and logs its own AlertHealth line
+        # first (seen in CI: price_queue=0/5000). The wait must be for this test's own line, not any AlertHealth line.
+        w.start_watchdog(lambda: 0.1, lambda: None, lambda: None, health=lambda: "AlertHealth: price_queue=0/5000 decoy")
         deadline = time.time() + 3
-        while "AlertHealth" not in caplog.text and time.time() < deadline:
+        while "decoy" not in caplog.text and time.time() < deadline:
             time.sleep(0.02)
-    assert "AlertHealth: price_queue=3/5000" in caplog.text
+        assert "decoy" in caplog.text
+        w.start_watchdog(lambda: 0.1, lambda: None, lambda: None, health=lambda: expected + " router_lag_s=0.2")
+        deadline = time.time() + 3
+        while expected not in caplog.text and time.time() < deadline:
+            time.sleep(0.02)
+    assert expected in caplog.text
