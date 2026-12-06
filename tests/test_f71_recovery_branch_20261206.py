@@ -74,6 +74,9 @@ async def test_recovery_reshows_card_and_waits_for_explicit_confirmation(monkeyp
     assert [t["close_percent"] for t in restored["targets"]] == [0.0, 100.0]
     assert context.user_data[fh.ORIGINAL_PARSED_DATA_KEY] == restored
     assert context.user_data[fh.FORWARD_AUDIT_DATA_KEY] == {"channel_info": {"title": "Unknown (Recovered)"}}
+    # F-71 follow-up (R5): the recovery branch must restore the attempt's raw
+    # content so the re-shown card operates on the recovered text.
+    assert context.user_data[fh.RAW_FORWARDED_TEXT_KEY] == "BTCUSDT LONG ..."
 
 
 async def test_recovery_without_attempt_data_ends_conversation(monkeypatch):
