@@ -134,9 +134,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install psycopg2-binary
-      - name: Use the PostgreSQL 16 client tools (pg_dump/pg_restore must match the server)
+      - name: Install the PostgreSQL 16 client tools (pg_dump/pg_restore must match the server; the runner ships 18)
         run: |
-          ls /usr/lib/postgresql
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-16
           test -x /usr/lib/postgresql/16/bin/pg_dump
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
       - name: Resolve disposable cluster id
