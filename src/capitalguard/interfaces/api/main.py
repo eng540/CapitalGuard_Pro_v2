@@ -351,6 +351,15 @@ async def on_startup():
     backup_task = asyncio.create_task(auto_backup_loop(), name="auto-backup")
     _register_background_task(backup_task)
 
+    # A6: weekly awareness notice for PENDING recommendations that never activated (notice only,
+    # never changes state on its own). Runs after all critical dependencies are ready.
+    from capitalguard.application.services.pending_reminder_service import pending_reminder_loop
+    reminder_task = asyncio.create_task(
+        pending_reminder_loop(app.state.services.get("notifier")),
+        name="pending-reminder",
+    )
+    _register_background_task(reminder_task)
+
     private_commands = [
         BotCommand("newrec", "📊 New Recommendation"),
         BotCommand("myportfolio", "📂 View My Trades"),

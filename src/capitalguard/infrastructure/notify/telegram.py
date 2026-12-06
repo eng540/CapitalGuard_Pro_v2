@@ -113,8 +113,9 @@ class TelegramNotifier:
         if settings.TELEGRAM_ADMIN_CHAT_ID:
             asyncio.create_task(self._send_text(settings.TELEGRAM_ADMIN_CHAT_ID, f"🚨 <b>SYSTEM ALERT</b>\n{text}"))
 
-    async def send_private_text(self, chat_id: int, text: str):
-        await self._send_text(chat_id, text)
+    async def send_private_text(self, chat_id: int, text: str,
+                                keyboard: Optional[InlineKeyboardMarkup] = None):
+        return await self._send_text(chat_id, text, keyboard)
 
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 
                             keyboard: Optional[InlineKeyboardMarkup] = None) -> Optional[Tuple[int, int]]:

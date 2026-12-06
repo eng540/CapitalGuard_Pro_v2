@@ -735,3 +735,10 @@ def build_partial_close_keyboard(rec_id: int) -> InlineKeyboardMarkup:
         # (Back button added by caller)
     ])
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/keyboards.py ---
+
+def pending_reminder_keyboard(rec_id: int) -> InlineKeyboardMarkup:
+    """A6: exactly two actions on a PENDING awareness notice — Cancel or Continue monitoring."""
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🚫 Cancel", callback_data=f"pending_reminder:cancel:{rec_id}"),
+        InlineKeyboardButton("👁 Continue monitoring", callback_data=f"pending_reminder:continue:{rec_id}"),
+    ]])
