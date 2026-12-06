@@ -73,3 +73,15 @@ def test_hydrate_review_data_from_stored_attempt_shape():
     assert len(data["targets"]) == 2
     assert data["targets"][0]["close_percent"] == 0.0
     assert data["targets"][1]["close_percent"] == 100.0
+
+
+def test_targets_from_structured_drops_nonpositive_prices():
+    """F-71 follow-up (F71d): a target with price 0 or negative is dropped, not
+    rebuilt."""
+    from capitalguard.interfaces.telegram.parsers import targets_from_structured
+    targets = targets_from_structured([
+        {"price": "0", "close_percent": 50},
+        {"price": "-5", "close_percent": 50},
+        {"price": "61000", "close_percent": 50},
+    ])
+    assert [str(t["price"]) for t in targets] == ["61000"]

@@ -36,22 +36,28 @@ class HistoricalParserService:
         r"(?:@[0-9٠-٩]+%?(?![\w.:])"
         r"|@[0-9٠-٩]+\.[0-9٠-٩]+%(?![\w.:])"
         r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?%(?![\w.:])"
-        r"|@\S+)"
+        rf"|@(?![0-9٠-٩]+\.[0-9٠-٩]+(?!%)(?![\w.:]))\S+)"
     )
+
+    # A glued decimal WITHOUT '%' is never a share: it is consumed but not
+    # captured, so `120@49.5` leaves a bare 120 (declared follow-up change;
+    # previously the catch-all bound it and it was read as 49.5).
+    _TRAIL_NO_PCT_DECIMAL = r"(?:@[0-9٠-٩]+\.[0-9٠-٩]+(?!%)(?![\w.:]))?"
 
     # Labeled markers (`TP1: 110 @ 40`) keep the established looser convention:
     # a spaced bare number binds (pinned live-compatibility behavior, incl.
     # `@ 0.0` and pct_observed provenance), and spaced non-numeric garbage
     # stays bound as a typed-invalid marker (`@ abc` -> observed 0.0). A spaced
     # clock time or time-of-day never binds: the number guard rejects `:` and a
-    # following am/pm (`@ 5 pm`, `@ 12 a.m.`).
+    # following time word (`@ 5 pm`, `@ 12 a.m.`, `@ 5 UTC`, `@ 5 o'clock`,
+    # `@ 5 hrs`, `@ 5 hours`).
     _SHARE_LABELED = (
         r"(?:@[0-9٠-٩]+%?(?![\w.:])"
         r"|@[0-9٠-٩]+\.[0-9٠-٩]+%(?![\w.:])"
         r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?%(?![\w.:])"
-        r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?(?![\w.:٠-٩])(?!\s*[aApP]\.?\s?[mM]\.?\b)"
+        r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?(?![\w.:٠-٩])(?!\s*(?:[aApP]\.?\s?[mM]\.?|utc|o[\s'’]?clock|hrs?|hours?)\b)"
         r"|\s+@\s*(?![0-9٠-٩])\S+"
-        r"|@\S+)"
+        rf"|@(?![0-9٠-٩]+\.[0-9٠-٩]+(?!%)(?![\w.:]))\S+)"
     )
 
     def __init__(
@@ -105,7 +111,7 @@ class HistoricalParserService:
         matches = []
         shares: list = []   # per matched target: the 📦 share written on its line, or None
         follow = re.compile(
-            rf"[ \t,;/|]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?{self._SHARE}?)"
+            rf"[ \t,;/|]+(?:(?:and|و|ثم)[ \t]+)?([0-9٠-٩][0-9٠-٩,]*(?:\.[0-9٠-٩]+)?[Kk]?{self._SHARE}?){self._TRAIL_NO_PCT_DECIMAL}"
             r"(?![\w:%@])(?!\.\d)(?![ \t]*[-\u2013]\s*\$?\d)(?![ \t]*(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|pips?|pts?|points?|min\w*|hours?|hrs?|days?|lots?|usdt|usd|dollars?|contracts?|\$|x\b|ساعة|دقيقة|يوم|نقطة|نقاط))",
             re.IGNORECASE,
         )

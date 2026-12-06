@@ -161,15 +161,68 @@ def test_targets_keyword_with_spaced_clock_and_utc_widening_kept(parser):
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("TP1: 120@5.5", ["120@5.5"]),
     ("TP1: 120@12:30", ["120@12:30"]),
     ("TP1: 120@50abc", ["120@50abc"]),
 ])
 def test_glued_marker_is_kept_whole_not_truncated(parser, text, expected):
-    """F-59 round 2: a glued marker is never cut at a digit prefix ('@5.5' ->
-    '@5'); the whole glued text stays one typed marker (invalid ones are later
-    observed 0.0 / rejected, never silently half-read)."""
+    """F-59 round 2: a glued marker is never cut at a digit prefix; the whole
+    glued text stays one typed marker (invalid ones are later observed 0.0 /
+    rejected, never silently half-read)."""
     assert parser._target_tokens_historical(text) == expected
+
+
+def test_glued_decimal_without_percent_is_not_a_share(parser):
+    """F-59 follow-up (S2/S3): a glued decimal WITHOUT '%' is not a share:
+    '120@49.5' is consumed but left out of the token (bare 120), never read as
+    49.5 and never truncated to '@5'. '120@50.5%' keeps binding."""
+    assert parser._target_tokens_historical("TP1: 120@5.5") == ["120"]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120@49.5")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120@50.5%")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.5)]
+
+
+def test_labeled_time_unit_words_are_not_shares(parser):
+    """F-59 follow-up fix 1: a spaced time/unit word after a LABELED target never
+    binds as a percent ('@ 5 UTC', '@ 5 o'clock', '@ 5 hrs', '@ 5 hours')."""
+    for tail in ("@ 5 UTC", "@ 5 o'clock", "@ 5 hrs"):
+        parsed = _fallback(parser, f"ETHUSDT LONG entry 100 sl 90 TP1: 110 {tail}")
+        assert _prices_pct(parsed) == [(110, 100.0)], tail
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP1 110 TP2 120 @ 5 hours")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+
+
+def test_dotted_am_pm_is_not_a_share(parser):
+    """F-59 follow-up (A2): dotted am/pm forms stay unbound."""
+    for tail in ("@ 5 P.M.", "@ 12 a.m."):
+        parsed = _fallback(parser, f"ETHUSDT LONG entry 100 sl 90 TP1: 110 {tail}")
+        assert _prices_pct(parsed) == [(110, 100.0)], tail
+
+
+def test_labeled_spaced_garbage_is_a_typed_invalid_marker(parser):
+    """F-59 follow-up (S5): 'TP1: 110 @ abc' keeps the established typed-invalid
+    convention: target kept, share observed but unsanitizable -> 0.0."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP1: 110 @ abc")
+    assert _prices_pct(parsed) == [(110, 0.0)]
+
+
+def test_dollar_and_pips_between_targets(parser):
+    """F-59 follow-up fix 2 (U2): a standalone '$' or 'pips' between numbers is
+    scrubbed so the following target is never dropped."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 Targets: 110 $ 120")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 Targets: 110 120 pips")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 Targets: 110 dollars 120")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+
+
+def test_legacy_preference_when_it_finds_more_targets(parser):
+    """F-59 follow-up (L1): when the legacy tokenizer finds MORE targets than the
+    historical one (here: historical ratio-drops the 20), the legacy set wins -
+    main's pre-fix behavior for this input."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 20 pips 130")
+    assert _prices_pct(parsed) == [(110, 0.0), (20, 0.0), (130, 100.0)]
 
 
 def test_labeled_time_of_day_is_not_a_share(parser):
