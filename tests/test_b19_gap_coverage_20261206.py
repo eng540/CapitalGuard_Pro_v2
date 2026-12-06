@@ -78,3 +78,101 @@ def test_complete_window_still_reports_full_ratio():
     cov = calculate_historical_coverage(requested_start=T(10), requested_end=T(13),
                                         candle_times=[T(10), T(11), T(12), T(13)], interval=timedelta(hours=1))
     assert cov.status is CoverageStatus.FULL and cov.coverage_ratio == 1.0
+
+
+# ---- review round: expected-step gap test, missing first candle, and every event path ----
+import pytest
+from types import SimpleNamespace
+
+from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
+
+
+def _replay(db_session, sig, candles, **kw):
+    svc = kw.pop("svc", None) or HistoricalMarketReplayService()
+    return svc.replay_candles(db_session, signal_id=sig.id, replay_end=T(15), interval="1h", candles=candles,
+                              refresh_ranking=True, **kw)
+
+
+def test_series_with_no_consecutive_pair_is_still_a_gap(db_session):
+    # candles at 10 and 13 only: the smallest OBSERVED gap is 3h, but the interval is 1h.
+    sig = _signal(db_session)
+    out = dict((e.event_type, e.replay_status) for e in _replay(
+        db_session, sig, [C(10, "100", "100.5", "99", "100"), C(13, "104", "112", "100", "111")]))
+    assert out["ACTIVATED"] == "VERIFIED" and out["TP1"] == "UNVERIFIED"
+
+
+def test_series_stepping_by_two_hours_is_a_gap(db_session):
+    sig = _signal(db_session)
+    out = dict((e.event_type, e.replay_status) for e in _replay(
+        db_session, sig, [C(10, "100", "100.5", "99", "100"), C(12, "100", "101", "99", "100"), C(14, "104", "112", "100", "111")]))
+    assert out["TP1"] == "UNVERIFIED"
+
+
+def test_missing_first_candle_after_the_decision_is_a_gap(db_session):
+    # decision 09:00; the first candle is 12:00, so 10:00 and 11:00 are unseen.
+    sig = _signal(db_session)
+    out = dict((e.event_type, e.replay_status) for e in _replay(
+        db_session, sig, [C(12, "100", "112", "99", "111"), C(13, "111", "112", "100", "111")]))
+    assert out["ACTIVATED"] == "UNVERIFIED"
+
+
+def test_first_candle_one_step_after_the_decision_is_not_a_gap(db_session):
+    sig = _signal(db_session)
+    out = dict((e.event_type, e.replay_status) for e in _replay(
+        db_session, sig, [C(10, "100", "112", "99", "111")]))
+    assert out["ACTIVATED"] == "VERIFIED"
+
+
+class _Res:
+    def resolve(self, **kw):
+        return SimpleNamespace(event="TP1", resolution="VERIFIED_EVENT", confidence=D("1"), reason="t", details={})
+
+
+# (name, candle at 13 after the hole, extra replay kwargs, expected event type)
+def _path_cases():
+    base = [C(10, "100", "100.5", "99", "100"), C(11, "100", "105", "95", "104")]
+    return {
+        "activated": ([C(10, "101", "102", "101", "101"), C(11, "101", "102", "101", "101"), C(13, "101", "102", "99", "101")], {}, "ACTIVATED"),
+        "plain_sl": (base + [C(13, "100", "101", "85", "86")], {}, "SL"),
+        "plain_tp": (base + [C(13, "104", "112", "100", "111")], {}, "TP1"),
+        "pessimistic_sl_first": (base + [C(13, "100", "112", "85", "100")], {}, "SL"),
+        "close_conditioned_tp": (base + [C(13, "104", "112", "100", "111")], {"stop_close_tf": timedelta(hours=1)}, "TP1"),
+        "close_conditioned_sl": (base + [C(13, "100", "101", "85", "86")], {"stop_close_tf": timedelta(hours=1)}, "SL"),
+        "verified_event_in_candle": (base + [C(13, "100", "112", "85", "100")], {"resolver": True}, "TP1"),
+    }
+
+
+@pytest.mark.parametrize("name", list(_path_cases()))
+def test_every_event_path_is_unverified_after_a_hole_and_verified_without_one(db_session, name):
+    candles, kw, expected = _path_cases()[name]
+    kw = dict(kw)
+    def run(cs):
+        sig = _signal(db_session)
+        svc = HistoricalMarketReplayService()
+        k = {a: b for a, b in kw.items() if a != "resolver"}
+        if kw.get("resolver"):
+            svc.intra_candle_resolver = _Res()
+            from uuid import uuid4
+            from capitalguard.infrastructure.db.models import HistoricalReplayRun
+            run_row = HistoricalReplayRun(run_ref=f"HREP-{uuid4().hex[:24].upper()}", signal_id=sig.id, materialization_id=1,
+                                          request_fingerprint=uuid4().hex, replay_version="t", policy_version="t",
+                                          status="RUNNING", window_start=T(9), window_end=T(15))
+            db_session.add(run_row)
+            db_session.flush()
+            k["replay_run_id"] = run_row.id
+        events = _replay(db_session, sig, cs, svc=svc, **k)
+        return {e.event_type: e.replay_status for e in events}
+    gapped = run(candles)
+    assert gapped[expected] == "UNVERIFIED", (name, gapped)
+    # same series with the 12:00 candle filled in: the same event is VERIFIED
+    filled = sorted(candles + [C(12, "101", "101.5", "100.5", "101")], key=lambda c: c.open_time) if name != "activated" else \
+        sorted(candles + [C(12, "101", "102", "101", "101")], key=lambda c: c.open_time)
+    assert run(filled)[expected] == "VERIFIED", name
+
+
+def test_unverified_fill_is_not_counted_as_unfilled(db_session):
+    sig = _signal(db_session)
+    _replay(db_session, sig, [C(12, "100", "101", "99", "100"), C(13, "100", "101", "99", "100")])
+    summary = HistoricalReputationService.summarize(db_session, analyst_id=1)
+    assert summary.unfilled_signals == 0
+    assert summary.winning_signals == 0 and summary.losing_signals == 0

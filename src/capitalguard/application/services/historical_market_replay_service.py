@@ -1361,8 +1361,14 @@ class HistoricalMarketReplayService:
         # F-02b: a missing candle hides what price did there (a stop or target may have been hit). Once the series has a
         # hole after the decision, no later event can be VERIFIED: the outcome depends on unseen prices. Such events are
         # kept (the lifecycle still closes) but marked UNVERIFIED so they never enter analyst reputation.
+        # The gap test uses the interval's expected step: candle_step is the smallest OBSERVED gap, so a series with no
+        # consecutive pair on the base step (10:00, 13:00 or 10:00, 12:00, 14:00) would otherwise look gap-free.
+        _gap_step = min(candle_step, interval_delta(interval))
         _src_times = sorted({self._utc(c.open_time) for c in eligible_source})
-        _first_gap_time = next((b for a, b in zip(_src_times, _src_times[1:]) if b - a > candle_step), None)
+        _first_gap_time = next((b for a, b in zip(_src_times, _src_times[1:]) if b - a > _gap_step), None)
+        # The first post-decision candle must also be on time: a missing opening candle hides the first move.
+        if _first_gap_time is None and initial_state is None and _src_times and _src_times[0] - decision_time > _gap_step:
+            _first_gap_time = _src_times[0]
         def _event_status(event_time):
             return "UNVERIFIED" if _first_gap_time is not None and event_time >= _first_gap_time else "VERIFIED"
         for candle in eligible_candles:
