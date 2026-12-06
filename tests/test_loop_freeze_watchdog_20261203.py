@@ -32,3 +32,21 @@ def test_quiet_when_loop_healthy(monkeypatch):
 
     asyncio.run(main())
     assert dumps == []
+
+
+def test_thread_exits_quietly_when_its_loop_is_closed(monkeypatch, caplog):
+    """Flake root cause: the daemon thread outlived its loop and logged 'LoopFreezeWatchdog error' warnings every
+    tick, landing inside unrelated tests that assert 'no WARNING records' (caplog sees every thread)."""
+    import logging
+    monkeypatch.setattr(w, "CHECK_SECONDS", 0.05)
+    holder = {}
+
+    async def main():
+        holder["th"] = w.start_loop_freeze_watchdog(asyncio.get_running_loop())
+        await asyncio.sleep(0.1)
+
+    caplog.set_level(logging.DEBUG)
+    asyncio.run(main())  # closes the loop
+    holder["th"].join(timeout=2.0)
+    assert not holder["th"].is_alive()
+    assert not [r for r in caplog.records if "LoopFreezeWatchdog error" in r.getMessage()]
