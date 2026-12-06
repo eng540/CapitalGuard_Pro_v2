@@ -118,6 +118,14 @@ async def tradingview_webhook(
             if rec_data["targets"] and all(t["close_percent"] == 0.0 for t in rec_data["targets"]):
                 rec_data["targets"][-1]["close_percent"] = 100.0
 
+            # P1: publication goes through the outbox like every other entry point, so the TV analyst's active
+            # channels are named at creation. Without channels the signal is saved and activated, not published.
+            from capitalguard.infrastructure.db.repository import ChannelRepository
+            rec_data["target_channel_ids"] = {
+                ch.telegram_channel_id
+                for ch in ChannelRepository(db_session).list_by_analyst(tv_user.id, only_active=True)
+            }
+
             # 3. Call the *lightweight* save function (ADR-001)
             # This saves as is_shadow=True and returns instantly
             created_rec, _ = await trade_service.create_and_publish_recommendation_async(
@@ -128,16 +136,9 @@ async def tradingview_webhook(
             
             rec_id = created_rec.id
             log.info(f"TradingView signal saved as shadow Rec ID #{rec_id}.")
+            # Activation (flip, trigger index, symbol feed) runs once this transaction commits.
+            trade_service.creation_service.schedule_activation_after_commit(db_session, rec_id, user_db_id)
 
-        # 4. Add the *heavy* work to background tasks
-        # This will run *after* the HTTP 200 response is sent
-        background_tasks.add_task(
-            _run_tv_background_tasks,
-            trade_service=trade_service,
-            rec_id=rec_id,
-            user_db_id=user_db_id
-        )
-        
         # 5. Return HTTP 200 OK *immediately* to TradingView
         return {"ok": True, "id": rec_id, "message": "Recommendation accepted and processing in background."}
         
