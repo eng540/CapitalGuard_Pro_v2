@@ -467,6 +467,53 @@ async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_
     await update.message.reply_text("Running the read-only golden audit in the background. The bot stays available; the summary will arrive here.", do_quote=True)
 
 
+_MAE_TASKS: set = set()
+
+
+async def _run_mae_and_reply(message, cards) -> None:
+    """Runs off the update loop: the measurement takes minutes and must not hold every other command and callback."""
+    import asyncio
+    from capitalguard.application.services import golden_replay_mae as gmae
+    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+    summary = None
+    try:
+        result = await asyncio.to_thread(gmae.run_mae, cards, BinanceHistoricalOhlcvProvider())
+        summary = gmae.format_mae_summary(result)
+    except Exception as exc:
+        log.warning("golden replay mae failed: %s", type(exc).__name__)
+        try:
+            await message.reply_text("The golden MAE/MFE measurement failed (see the server log). Nothing was changed.", do_quote=True)
+        except Exception as send_exc:
+            log.warning("golden replay mae: failure notice not delivered: %s", type(send_exc).__name__)
+        return
+    try:
+        await message.reply_text(summary, do_quote=True)
+    except Exception as send_exc:   # the measurement itself succeeded; only the delivery failed
+        log.warning("golden replay mae: summary not delivered: %s", type(send_exc).__name__)
+
+
+async def golden_replay_mae_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only: per-card MAE/MFE for the golden cards from real candles. Replies to the admin only.
+    The work runs as a background task so the bot keeps answering other updates meanwhile; one run at a time."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services import golden_replay_audit as audit
+
+    if _MAE_TASKS:
+        await update.message.reply_text("A golden MAE/MFE measurement is already running. The summary will arrive here when it finishes.", do_quote=True)
+        return
+    cards = audit.load_cards()
+    if not cards:
+        await update.message.reply_text("no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)", do_quote=True)
+        return
+    # Claim the slot before any await: two simultaneous commands cannot both pass the check above.
+    task = asyncio.get_running_loop().create_task(_run_mae_and_reply(update.message, cards))
+    _MAE_TASKS.add(task)
+    task.add_done_callback(_MAE_TASKS.discard)
+    await update.message.reply_text("Running the read-only golden MAE/MFE measurement in the background. The bot stays available; the summary will arrive here.", do_quote=True)
+
+
 _EVAL_TASKS: set = set()
 
 
@@ -784,6 +831,7 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_sample", verify_sample_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("golden_replay_mae", golden_replay_mae_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("extracteval", extract_eval_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("charteval", chart_eval_cmd, filters=admin_filter))
     app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"^/charteval\b") & admin_filter, chart_eval_cmd))
