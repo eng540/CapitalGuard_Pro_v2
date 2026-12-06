@@ -176,3 +176,19 @@ def test_unverified_fill_is_not_counted_as_unfilled(db_session):
     summary = HistoricalReputationService.summarize(db_session, analyst_id=1)
     assert summary.unfilled_signals == 0
     assert summary.winning_signals == 0 and summary.losing_signals == 0
+
+
+def test_resumed_replay_with_a_late_first_candle_is_not_marked_as_a_gap(db_session):
+    # A resumed replay starts from a saved state: its first candle is legitimately later than the decision.
+    from capitalguard.application.services.adaptive_historical_replay import LifecycleState
+    late = [C(12, "104", "105", "100", "104"), C(13, "104", "112", "100", "111")]
+    sig = _signal(db_session)
+    resumed = HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=sig.id, replay_end=T(15), interval="1h", candles=late, refresh_ranking=True,
+        initial_state=LifecycleState(activated=True, reference_price=D("100")))
+    assert [(e.event_type, e.replay_status) for e in resumed] == [("TP1", "VERIFIED")]
+    # same candles without a saved state: the first post-decision candle is 3 steps late, so it is a gap
+    sig2 = _signal(db_session)
+    fresh = HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=sig2.id, replay_end=T(15), interval="1h", candles=late, refresh_ranking=True)
+    assert fresh and all(e.replay_status == "UNVERIFIED" for e in fresh)
