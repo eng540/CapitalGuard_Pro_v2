@@ -30,6 +30,8 @@ class Engine:
     entry_offset_min: int | None = field(default=None, compare=False)   # minutes from the first candle to the entry touch
     stop_offset_min: int | None = field(default=None, compare=False)    # minutes from the first candle to the engine's stop candle
     entry_gap_pct: Decimal | None = field(default=None, compare=False)  # NO_ENTRY only: closest approach of the candle range to the entry, in percent of entry
+    stop_gap_pct: Decimal | None = field(default=None, compare=False)   # diagnostic: closest approach to the stop after the entry candle, percent of entry, 2 decimals (0 = touched)
+    tp_gap_pct: Decimal | None = field(default=None, compare=False)     # diagnostic: closest approach to the first target not hit, percent of entry, 2 decimals
 
 
 def load_cards(path: str | Path | None = None, raw_json: str | None = None) -> list[dict]:
@@ -69,6 +71,8 @@ class Scan:
     events: list            # dicts: {"type": ENTRY | AMBIGUOUS | SL | TPn, "candle": candle, "price": Decimal | None}
     entered: bool
     closest: Decimal | None  # closest approach of the candle range to the entry, before the entry touch
+    stop_gap: Decimal | None = None   # diagnostic only, never used in a verdict: closest approach to the stop after the entry candle (0 = touched)
+    tp_gap: Decimal | None = None     # diagnostic only: closest approach to the first target not hit
 
 
 def scan_card(card: dict, candles) -> Scan:
@@ -82,6 +86,15 @@ def scan_card(card: dict, candles) -> Scan:
     hit: set[int] = set()
     entered = False
     closest: Decimal | None = None
+    long = str(side).upper() == "LONG"
+    stop_gap: Decimal | None = None
+    tp_gaps: dict[int, Decimal] = {}
+
+    def finish() -> Scan:
+        unhit = [i for i in range(len(tps)) if i not in hit]
+        tp_gap = max(tp_gaps[unhit[0]], Decimal(0)) if unhit and unhit[0] in tp_gaps else None
+        return Scan(events, entered, closest, None if stop_gap is None else max(stop_gap, Decimal(0)), tp_gap)
+
     for candle in sorted(candles, key=lambda c: c.open_time):
         if not entered:
             gap = Decimal(0) if candle.low <= entry <= candle.high else min(abs(candle.low - entry), abs(candle.high - entry))
@@ -94,15 +107,20 @@ def scan_card(card: dict, candles) -> Scan:
             continue
         touched = {i for i, level in enumerate(tps) if _R._candle_target_hit(side, candle, level)}
         stopped = _R._candle_stop_hit(side, candle, stop)
+        gap_stop = (candle.low - stop) if long else (stop - candle.high)
+        stop_gap = gap_stop if stop_gap is None else min(stop_gap, gap_stop)
+        for i, level in enumerate(tps):
+            g = (level - candle.high) if long else (candle.low - level)
+            tp_gaps[i] = g if i not in tp_gaps else min(tp_gaps[i], g)
         if stopped and touched - hit:
             events.append({"type": "AMBIGUOUS", "candle": candle, "price": None})
         if stopped:
             events.append({"type": "SL", "candle": candle, "price": stop})
-            return Scan(events, entered, closest)
+            return finish()
         for i in sorted(touched - hit):
             events.append({"type": f"TP{i + 1}", "candle": candle, "price": tps[i]})
         hit |= touched
-    return Scan(events, entered, closest)
+    return finish()
 
 
 def engine_outcome(card: dict, candles) -> Engine:
@@ -120,10 +138,13 @@ def engine_outcome(card: dict, candles) -> Engine:
     ambiguous = any(e["type"] == "AMBIGUOUS" for e in scan.events)
     entry_offset = minutes(next(e["candle"] for e in scan.events if e["type"] == "ENTRY"))
     tp_hits = sum(1 for e in scan.events if e["type"].startswith("TP"))
+    two = Decimal("0.01")
+    stop_gap = (scan.stop_gap / entry * 100).quantize(two) if scan.stop_gap is not None and entry else None
+    tp_gap = (scan.tp_gap / entry * 100).quantize(two) if scan.tp_gap is not None and entry else None
     stop_ev = next((e for e in scan.events if e["type"] == "SL"), None)
     if stop_ev is not None:
-        return Engine("STOP", tp_hits, ambiguous, entry_offset, minutes(stop_ev["candle"]))
-    return Engine("NONE", tp_hits, ambiguous, entry_offset)
+        return Engine("STOP", tp_hits, ambiguous, entry_offset, minutes(stop_ev["candle"]), None, stop_gap, tp_gap)
+    return Engine("NONE", tp_hits, ambiguous, entry_offset, None, None, stop_gap, tp_gap)
 
 
 def compare(stated: Stated, engine: Engine) -> str:
@@ -181,6 +202,8 @@ def run_audit(cards: list[dict], provider, *, market: str = "FUTURES") -> dict:
                     row["stated_tps"], row["engine_tps"] = stated.tps_hit, engine.tps_hit
                     row["entry_offset_min"], row["stop_offset_min"] = engine.entry_offset_min, engine.stop_offset_min
                     row["entry_gap_pct"] = str(engine.entry_gap_pct) if engine.entry_gap_pct is not None else None
+                    row["stop_gap_pct"] = str(engine.stop_gap_pct) if engine.stop_gap_pct is not None else None
+                    row["tp_gap_pct"] = str(engine.tp_gap_pct) if engine.tp_gap_pct is not None else None
                 else:
                     row["verdict"] = "NO_DATA"
             except Exception as exc:  # noqa: BLE001 - one bad card must not stop the audit; the reason class is kept
@@ -215,6 +238,10 @@ def format_summary(result: dict) -> str:
             parts.append(f"win={r['window_min']}m iv={r['interval']} t0+{r['first_candle_offset_min']}m tp={r['stated_tps']}/{r['engine_tps']}")
         if r.get("entry_gap_pct") is not None:
             parts.append(f"gap={r['entry_gap_pct']}%")
+        if r.get("stop_gap_pct") is not None:
+            parts.append(f"sgap={r['stop_gap_pct']}%")
+        if r.get("tp_gap_pct") is not None:
+            parts.append(f"tgap={r['tp_gap_pct']}%")
         if r.get("stop_offset_min") is not None:
             parts.append(f"stop@+{r['stop_offset_min']}m")
         lines.append(" ".join(parts))

@@ -412,3 +412,62 @@ def test_shared_scan_events_drive_both_the_audit_and_the_mae_events():
     c = [_ec(0, 105, 99), _ec(1, 111, 100), _ec(2, 105, 89)]
     kinds = [e["type"] for e in A.scan_card(LONG, c).events]
     assert kinds == [e["type"] for e in M.card_events(LONG, c)] == ["ENTRY", "TP1", "SL"]
+
+
+# ---- diagnostic gap flags: closest approach to the stop and to the first target not hit; never part of a verdict ----
+
+def test_gap_flags_long_stop_vs_none_and_summary_line():
+    r = _row(LONG, [candle(0, 105, 99), candle(1, 105, 95)])
+    assert r["reason"] == "STOP_VS_NONE" and r["stop_gap_pct"] == "5.00" and r["tp_gap_pct"] == "5.00"
+    line = next(x for x in A.format_summary(A.run_audit([LONG], P([candle(0, 105, 99), candle(1, 105, 95)]))).splitlines()
+                if x.startswith("1 MISMATCH"))
+    assert "sgap=5.00%" in line and "tgap=5.00%" in line
+
+
+def test_gap_flags_short_mirror():
+    r = _row(SHORT, [candle(0, 101, 95), candle(1, 105, 97)])
+    assert r["stop_gap_pct"] == "5.00" and r["tp_gap_pct"] == "7.00"   # stop 110 - high 105; low 97 - first target 90
+
+
+def test_gap_flags_boundaries():
+    touched = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 105, 90)])      # low == stop: touched, gap 0
+    assert touched.final == "STOP" and touched.stop_gap_pct == Decimal("0.00")
+    through = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 105, 80)])      # wicked well past the stop: never negative
+    assert through.final == "STOP" and through.stop_gap_pct == Decimal("0.00")
+    near = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 105, "90.01")])    # one tick above the stop
+    assert near.final == "NONE" and near.stop_gap_pct == Decimal("0.01")
+    just_short = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, "109.99", 100)])  # high one tick under target 1
+    assert just_short.tps_hit == 0 and just_short.tp_gap_pct == Decimal("0.01")
+    exact = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 110, 100)])       # high == target 1: hit, gap moves to target 2
+    assert exact.tps_hit == 1 and exact.tp_gap_pct == Decimal("10.00")
+
+
+def test_gap_flag_tp_is_about_the_first_target_not_hit_and_none_when_all_hit_or_no_post_entry_candle():
+    two = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 111, 100), candle(2, 115, 100)])
+    assert two.tps_hit == 1 and two.tp_gap_pct == Decimal("5.00")                   # target 2 (120) vs high 115
+    allhit = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 121, 100)])
+    assert allhit.tps_hit == 2 and allhit.tp_gap_pct is None
+    entry_only = A.engine_outcome(LONG, [candle(0, 105, 99)])
+    assert entry_only.stop_gap_pct is None and entry_only.tp_gap_pct is None
+
+
+def test_gap_flags_never_change_a_verdict_and_print_only_on_mismatch():
+    match_card = {**LONG, "tp_hit_flags": [True, False]}
+    candles = [candle(0, 105, 99), candle(1, 111, 100), candle(2, 105, 89)]
+    res = A.run_audit([match_card], P(candles))
+    assert res["rows"][0]["verdict"] == "MATCH"
+    assert "sgap" not in A.format_summary(res) and "tgap" not in A.format_summary(res)
+    assert A.Engine("STOP", 1, False) == A.engine_outcome(match_card, candles)     # flags are compare=False
+
+
+def test_gap_flags_take_the_closest_approach_over_all_post_entry_candles():
+    out = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 104, 96), candle(2, 108, 94), candle(3, 106, 97)])
+    assert out.final == "NONE"
+    assert out.stop_gap_pct == Decimal("4.00")     # lows 96, 94, 97 against stop 90: the closest is 94
+    assert out.tp_gap_pct == Decimal("2.00")       # highs 104, 108, 106 against target 110: the closest is 108
+
+
+def test_gap_flag_tp_is_zero_not_negative_when_the_stop_candle_wicks_through_an_unhit_target():
+    out = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 112, 85)])   # same candle: target 1 and the stop (ambiguous)
+    assert out.final == "STOP" and out.ambiguous and out.tps_hit == 0
+    assert out.tp_gap_pct == Decimal("0.00") and out.stop_gap_pct == Decimal("0.00")
