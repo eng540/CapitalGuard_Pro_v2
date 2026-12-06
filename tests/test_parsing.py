@@ -200,49 +200,7 @@ corrected_data_dict = {
     'stop_loss': Decimal('59000'), 'targets': [{'price': Decimal('61500'), 'close_percent': 100.0}] # Corrected target
 }
 
-@pytest.fixture
-def fake_session_scope(monkeypatch):
-    """record_correction opens session_scope(); give it a no-DB context manager (the repo is already mocked)."""
-    import contextlib
-    import capitalguard.application.services.parsing_service as ps
-
-    @contextlib.contextmanager
-    def _scope():
-        yield MagicMock()
-    monkeypatch.setattr(ps, "session_scope", _scope)
-
-
-@pytest.mark.asyncio
-async def test_record_correction_saves_diff(parsing_service: ParsingService, mock_parsing_repo: MagicMock, fake_session_scope):
-    """Tests that corrections are recorded with the correct diff."""
-    await parsing_service.record_correction(mock_attempt_id, corrected_data_dict, original_parsed_data_dict)
-
-    mock_parsing_repo.update_attempt.assert_called_once()
-    update_args = mock_parsing_repo.update_attempt.call_args[1]
-    assert update_args['attempt_id'] == mock_attempt_id
-    assert update_args['was_corrected'] is True
-    assert 'corrections_diff' in update_args
-    diff = update_args['corrections_diff']
-    # Check specific diffs (converting Decimals to float/str for comparison if needed)
-    assert 'entry' in diff
-    assert diff['entry']['old'] == '60000' # Stored as string from Decimal
-    assert diff['entry']['new'] == '60100'
-    assert 'targets' in diff
-    # Diff format for lists might vary, check presence and basic structure
-    assert isinstance(diff['targets']['old'], list)
-    assert isinstance(diff['targets']['new'], list)
-    assert diff['targets']['new'] == [['61500', 100.0]] and diff['targets']['old'] == [['61000', 100.0]]
-    assert set(diff) == {'entry', 'targets'}  # unchanged keys are not recorded
-
 # --- END of test_parsing.py ---
-
-
-@pytest.mark.asyncio
-async def test_record_correction_ignores_identical_data_and_missing_original(parsing_service, mock_parsing_repo, fake_session_scope):
-    await parsing_service.record_correction(mock_attempt_id, dict(original_parsed_data_dict), original_parsed_data_dict)
-    await parsing_service.record_correction(mock_attempt_id, corrected_data_dict, None)
-    await parsing_service.record_correction(0, corrected_data_dict, original_parsed_data_dict)
-    mock_parsing_repo.update_attempt.assert_not_called()
 
 
 # The correction path the Telegram review flow actually calls (forward_parsing_handler._record_correction_local).

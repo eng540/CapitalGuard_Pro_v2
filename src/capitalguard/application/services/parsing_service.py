@@ -6,7 +6,7 @@ ParsingService v4.2.1-R2
 - Returns ParsingResult.data with Decimal objects (caller-ready).
 - Idempotency via time-windowed raw_content matching.
 - Safe DB interactions via session_scope and defensive repo fallbacks.
-- Includes record_correction and suggest_template_save utilities.
+- Includes the suggest_template_save utility.
 """
 from __future__ import annotations
 
@@ -589,57 +589,6 @@ class ParsingService:
             return ParsingResult(success=False, error_message=type(e).__name__, latency_ms=latency_ms, attempt_id=attempt_id, idempotency_hint=hint_hash)
 
     # ---------------- Corrections / Template suggestion ----------------
-    async def record_correction(self, attempt_id: int, corrected_data: Dict[str, Any], original_data: Optional[Dict[str, Any]]):
-        if not attempt_id or original_data is None:
-            log.warning("record_correction skipped: missing data.")
-            return
-        diff = {}
-        keys = set(original_data.keys()) | set(corrected_data.keys())
-
-        def norm(v):
-            if isinstance(v, Decimal): return float(v)
-            if isinstance(v, list):
-                try:
-                    return sorted([(float(t['price']), t.get('close_percent', 0.0)) for t in v])
-                except Exception:
-                    return v
-            return v
-
-        def ser(v):
-            if isinstance(v, Decimal): return str(v)
-            if isinstance(v, list):
-                try:
-                    return [[str(t['price']), t.get('close_percent', 0.0)] for t in v]
-                except Exception:
-                    return v
-            return v
-
-        for k in keys:
-            norm_old = norm(original_data.get(k))
-            norm_new = norm(corrected_data.get(k))
-            if norm_old != norm_new:
-                diff[k] = {"old": ser(original_data.get(k)), "new": ser(corrected_data.get(k))}
-
-        if not diff:
-            log.info("No differences to record for correction on attempt %s.", attempt_id)
-            return
-
-        try:
-            with session_scope() as session:
-                repo = self._repo_instance(session)
-                if hasattr(repo, "update_attempt"):
-                    repo.update_attempt(attempt_id=attempt_id, was_corrected=True, corrections_diff=diff)
-                else:
-                    stmt = select(ParsingAttempt).where(ParsingAttempt.id == attempt_id)
-                    pa = session.execute(stmt).scalar_one_or_none()
-                    if pa:
-                        pa.was_corrected = True
-                        pa.corrections_diff = diff
-                        session.flush()
-            log.info("Recorded correction for attempt %s", attempt_id)
-        except Exception as e:
-            log.error("Failed to record correction (%s)", type(e).__name__)
-
     async def suggest_template_save(self, attempt_id: int) -> Optional[Dict[str, Any]]:
         if not attempt_id:
             return None
