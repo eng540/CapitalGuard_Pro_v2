@@ -117,4 +117,5 @@ def test_generic_exception_in_loop_still_warns_once_per_tick_and_keeps_running(m
     loop.closed = True
     th.join(timeout=2.0)
     assert alive_while_open and not th.is_alive()
-    assert len([r for r in caplog.records if "LoopFreezeWatchdog error (ValueError)" in r.getMessage()]) >= 2
+    warns = [r for r in caplog.records if "LoopFreezeWatchdog error (ValueError)" in r.getMessage()]
+    assert len(warns) >= 2 and all(r.levelno == logging.WARNING for r in warns)
