@@ -332,6 +332,18 @@ class ParsingService:
             log.debug("Historical target tokenizer unavailable in NER fallback (%s)", type(e).__name__)
             return []
 
+    def _target_tokens_legacy(self, text: str) -> List[str]:
+        """F-59: the pre-fix single-regex target tokenizer. "TP<n>" glues its
+        index to the keyword (atomic, so "Tp2 11:54" never reads 2 as a target);
+        a number followed by ":<digit>" is a clock time, never a target. Kept
+        for comparison: it is looser about unit-suffixed numbers ("120 usdt")
+        than the historical tokenizer."""
+        tpat = r'(?:TARGETS?|TPS?(?:(?=(\d{1,2}(?![\d.,])))\1(?:\s*[:=>])?|(?!\d)|(?=\d{3}))|هدف|اهداف)\s*(?!\d{1,2}:\d{2}(?!\d))(?:(?:\d+)\s*[:=>]\s*)?(?P<t>(?:(?![\d.,]*:\d)[\d.,]+[KMB]?\s*(?:@\d+%?)?\s*[\s,\n]*)+)'
+        tm = re.search(tpat, text, re.IGNORECASE)
+        if not tm:
+            return []
+        return [t for t in re.split(r'[\s,\n,]+', tm.group('t')) if t]
+
     def _apply_ner_fallback(self, text: str) -> Optional[Dict[str, Any]]:
         # The fallback is intentionally deterministic and regex-based. The
         # optional spaCy model can enrich parsing when present, but must not be
@@ -346,16 +358,16 @@ class ParsingService:
             sm = re.search(r'(?:STOP|SL|STOPLOSS|وقف)\s*[:=>]?\s*([\d.,]+[KMB]?)', text, re.IGNORECASE)
             if sm: parsed['stop_loss'] = self._parse_one_number(sm.group(1))
             # F-59: reuse the historical target tokenizer first so indexed
-            # markers (`tp1: x tp2: y`) all survive; the legacy single-regex
-            # path below is kept as a fallback when it finds nothing.
+            # markers (`tp1: x tp2: y`) all survive. The historical tokenizer is
+            # deliberately stricter about unit-suffixed follow-on numbers
+            # ("120 usdt", "20 pips"), where the old NER fallback kept the
+            # number as a target; when the legacy tokenizer finds MORE targets,
+            # prefer it so that established main behavior is preserved. Ties
+            # prefer the historical set, whose share-marker handling is richer.
             tokens = self._target_tokens_historical(text)
-            if not tokens:
-                # "TP<n>" glues its index to the keyword (atomic, so "Tp2 11:54" never reads 2 as a target);
-                # a number followed by ":<digit>" is a clock time, never a target.
-                tpat = r'(?:TARGETS?|TPS?(?:(?=(\d{1,2}(?![\d.,])))\1(?:\s*[:=>])?|(?!\d)|(?=\d{3}))|هدف|اهداف)\s*(?!\d{1,2}:\d{2}(?!\d))(?:(?:\d+)\s*[:=>]\s*)?(?P<t>(?:(?![\d.,]*:\d)[\d.,]+[KMB]?\s*(?:@\d+%?)?\s*[\s,\n]*)+)'
-                tm = re.search(tpat, text, re.IGNORECASE)
-                if tm:
-                    tokens = [t for t in re.split(r'[\s,\n,]+', tm.group('t')) if t]
+            legacy_tokens = self._target_tokens_legacy(text)
+            if len(legacy_tokens) > len(tokens):
+                tokens = legacy_tokens
             if tokens:
                 if self._has_out_of_range_pct_marker(tokens):
                     log.info("NER fallback rejected: a target carries a percent outside 0-100.")

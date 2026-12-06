@@ -104,3 +104,69 @@ def test_valid_signal_unchanged(parser):
     assert parsed is not None
     assert parsed["asset"] == "BTCUSDT"
     assert parsed["targets"][-1]["close_percent"] == 100.0
+
+
+def _prices_pct(parsed):
+    return [(t["price"], t["close_percent"]) for t in parsed["targets"]]
+
+
+def test_spaced_clock_time_after_indexed_target_is_not_a_share(parser):
+    """F-59 round 2: 'TP2 120 @ 12:30' — the spaced clock time must not bind as
+    a share marker on the indexed-label branch (main ignores it)."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP1 110 TP2 120 @ 12:30")
+    assert parsed is not None
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+
+
+def test_number_followed_by_currency_unit_is_still_a_target(parser):
+    """F-59 round 2: restores pre-fix NER behavior — a number followed by a
+    currency unit ('120 usdt') is a target, not dropped text."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 usdt")
+    assert parsed is not None
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+
+
+@pytest.mark.parametrize("tail", ["@ 5 pm", "@ 12", "@ 12.30", "@ 1230"])
+def test_spaced_non_percent_marker_is_never_a_share(parser, tail):
+    """F-59 round 2: the spaced form binds ONLY with '%'. Spaced bare numbers
+    ('@ 5 pm', '@ 12', '@ 12.30', '@ 1230') are times/noise: main ignores them,
+    the parse is NOT rejected, and no share is attached."""
+    parsed = _fallback(parser, f"ETHUSDT LONG entry 100 sl 90 TP 110 120 {tail}")
+    assert parsed is not None
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+
+
+def test_spaced_percent_marker_still_binds(parser):
+    """F-59 round 2: the spaced form keeps binding when '%' is present."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 50%")
+    assert parsed is not None
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.0)]
+
+
+def test_glued_share_forms_unchanged(parser):
+    """F-59 round 2: glued bare-integer share ('120@50') and glued decimal
+    share with '%' ('120@50.5%') keep binding as before."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120@50")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.0)]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120@50.5%")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.5)]
+
+
+def test_targets_keyword_with_spaced_clock_and_utc_widening_kept(parser):
+    """F-59 accepted widening, named in the PR body: 'Targets: 110 120 @ 12:30 UTC'
+    parses to [0, 100] (pre-fix NER returned None for this input)."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 Targets: 110 120 @ 12:30 UTC")
+    assert parsed is not None
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("TP1: 120@5.5", ["120@5.5"]),
+    ("TP1: 120@12:30", ["120@12:30"]),
+    ("TP1: 120@50abc", ["120@50abc"]),
+])
+def test_glued_marker_is_kept_whole_not_truncated(parser, text, expected):
+    """F-59 round 2: a glued marker is never cut at a digit prefix ('@5.5' ->
+    '@5'); the whole glued text stays one typed marker (invalid ones are later
+    observed 0.0 / rejected, never silently half-read)."""
+    assert parser._target_tokens_historical(text) == expected
