@@ -51,12 +51,19 @@ def _utc(value: Optional[datetime]) -> Optional[datetime]:
 class PublicationOutboxService:
     """Durable Telegram publication ledger and retry processor."""
 
+    # Pinned lease: a PROCESSING row untouched for this long belongs to a crashed worker and is re-queued.
+    PROCESSING_LEASE_SECONDS = 600.0
+    # Seconds to wait before each re-attempt of a failed SENT ledger write (the first write runs at once).
+    # Telegram already accepted the message at that point, so a failed write is retried in place rather than
+    # falling into the send-failure path (which would re-send). The pause gives a transient DB blip time to pass.
+    SENT_WRITE_RETRY_DELAYS = (0.5, 1.0)
+
     def __init__(
         self,
         repo: Any,
         notifier: Any,
         max_attempts: int = 5,
-        processing_lease_seconds: float = 600.0,
+        processing_lease_seconds: float = PROCESSING_LEASE_SECONDS,
         shadow_grace_seconds: float = 3600.0,
     ):
         self.repo = repo
@@ -310,7 +317,10 @@ class PublicationOutboxService:
             # path below (RETRY would send a duplicate). Retry the write only; if it still fails the row stays
             # PROCESSING and the stale-lease recovery in process_due_once takes it, visibly.
             recorded = False
-            for _write_try in range(3):
+            write_attempts = 1 + len(self.SENT_WRITE_RETRY_DELAYS)
+            for _write_try in range(write_attempts):
+                if _write_try:
+                    await asyncio.sleep(self.SENT_WRITE_RETRY_DELAYS[_write_try - 1])
                 try:
                     with session_scope() as session:
                         delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one()
