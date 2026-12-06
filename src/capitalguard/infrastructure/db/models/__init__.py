@@ -34,6 +34,7 @@ from .identity import ScopedIdentityCounter
 from .channel_catalog import ChannelCatalog
 from .recommendation_channel_ref import RecommendationChannelRef
 from .entitlement import EntitlementGrant, SubscriptionLedgerEntry
+from .plan import PlanDefinition, PlanLimit, UsageEvent, UserPlanAssignment
 from .historical_signal import (
     HistoricalImportBatch,
     HistoricalMarketEvidence,
@@ -90,6 +91,10 @@ __all__ = [
     "RecommendationChannelRef",
     "EntitlementGrant",
     "SubscriptionLedgerEntry",
+    "PlanDefinition",
+    "PlanLimit",
+    "UserPlanAssignment",
+    "UsageEvent",
     "HistoricalImportBatch",
     "HistoricalMarketEvidence",
     "HistoricalSignalEvidence",

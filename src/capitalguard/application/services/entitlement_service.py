@@ -196,3 +196,32 @@ class EntitlementService:
                 and (row.ends_at is None or row.ends_at >= moment)
             )
         return sorted(feature for feature, is_active in active.items() if is_active)
+
+    # --- Plans and caps (PR 1 of the plans design note): read-only resolution, wired to no handler, no enforcement ---
+    DEFAULT_PLAN = "FREE"
+
+    def plan_for(self, session: Session, user_id: int, *, at: datetime | None = None) -> str:
+        """Plan code in force at `at` (latest assignment whose window covers it); FREE when none."""
+        from capitalguard.infrastructure.db.models import UserPlanAssignment
+
+        moment = self._utc(at) or datetime.now(timezone.utc)
+        rows = session.execute(
+            select(UserPlanAssignment)
+            .where(UserPlanAssignment.user_id == user_id, UserPlanAssignment.starts_at <= moment)
+            .order_by(desc(UserPlanAssignment.starts_at), desc(UserPlanAssignment.id))
+        ).scalars().all()
+        for row in rows:
+            ends = self._utc(row.ends_at)
+            if ends is None or ends >= moment:
+                return row.plan_code
+        return self.DEFAULT_PLAN
+
+    def limit_for(self, session: Session, user_id: int, limit_key: str, *, at: datetime | None = None) -> int | None:
+        """Configured limit for the user's plan; None means unlimited (or no row configured for that key)."""
+        from capitalguard.infrastructure.db.models import PlanLimit
+
+        plan = self.plan_for(session, user_id, at=at)
+        row = session.execute(
+            select(PlanLimit).where(PlanLimit.plan_code == plan, PlanLimit.limit_key == str(limit_key).strip().upper())
+        ).scalar_one_or_none()
+        return None if row is None else row.limit_value
