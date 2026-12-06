@@ -43,8 +43,8 @@ class HistoricalAdjudicationService:
         relation = session.execute(select(HistoricalMessageRelationship).where(HistoricalMessageRelationship.source_message_id == revision.message_id, HistoricalMessageRelationship.target_message_id == related_revision.message_id, HistoricalMessageRelationship.review_status == "ACCEPTED")).scalar_one_or_none()
         text = (revision.raw_text or "").upper()
         def _has(*words: str) -> bool:
-            # Whole-word match: "DISCLOSE" must not read as CLOSE. A letter on either side blocks the match.
-            return any(re.search(r"(?<![^\W\d_])" + re.escape(w) + r"(?![^\W\d_])", text) for w in words)
+            # Whole-word match: "DISCLOSE" must not read as CLOSE. A letter on either side blocks the match; the Arabic definite article (ال, وال, بال) is allowed before a label.
+            return any(re.search(r"(?<![^\W\d_])(?:ال|وال|بال)?" + re.escape(w) + r"(?![^\W\d_])", text) for w in words)
 
         kind = (
             "CANCEL" if _has("CANCEL", "إلغاء") else

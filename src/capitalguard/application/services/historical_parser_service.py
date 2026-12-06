@@ -35,16 +35,16 @@ class HistoricalParserService:
         self.outcome_service = HistoricalOutcomeReconciliationService()
 
     def _number_after(self, text: str, labels: str) -> Decimal | None:
-        match = re.search(rf"(?<![^\W\d_])(?:{labels})\s*[:=\-]?\s*({self._NUMBER})", text, re.IGNORECASE)
+        match = re.search(rf"(?:(?<![^\W\d_])|(?<=\bال)|(?<=\bوال)|(?<=\bبال))(?:{labels})\s*[:=\-]?\s*({self._NUMBER})", text, re.IGNORECASE)
         return self.parsing_service._parse_one_number(match.group(1)) if match else None
 
     def _signed_number_after(self, text: str, labels: str) -> Decimal | None:
-        match = re.search(rf"(?<![^\W\d_])(?:{labels})\s*[:=\-]?\s*([+-]?{self._NUMBER})", text, re.IGNORECASE)
+        match = re.search(rf"(?:(?<![^\W\d_])|(?<=\bال)|(?<=\bوال)|(?<=\bبال))(?:{labels})\s*[:=\-]?\s*([+-]?{self._NUMBER})", text, re.IGNORECASE)
         return self.parsing_service._parse_one_number(match.group(1)) if match else None
 
     def _reported_pnl(self, text: str) -> Decimal | None:
         match = re.search(
-            r"(?<![^\W\d_])(?:RESULT|PNL|PROFIT|LOSS|النتيجة|الربح|الخسارة)[^%\n]*?([+-]?" + self._NUMBER + r")\s*%",
+            r"(?:(?<![^\W\d_])|(?<=\bال)|(?<=\bوال)|(?<=\bبال))(?:RESULT|PNL|PROFIT|LOSS|النتيجة|الربح|الخسارة)[^%\n]*?([+-]?" + self._NUMBER + r")\s*%",
             text,
             re.IGNORECASE,
         )
@@ -57,7 +57,7 @@ class HistoricalParserService:
         by the target parser) and reported-result percentages (PNL/RESULT/PROFIT/LOSS labels)."""
         scrubbed = re.sub(r"@\s*\S+", " ", text)
         scrubbed = re.sub(
-            r"(?<![^\W\d_])(?:RESULT|PNL|PROFIT|LOSS|النتيجة|الربح|الخسارة)[^%\n]*?[+-]?" + self._NUMBER + r"\s*%",
+            r"(?:(?<![^\W\d_])|(?<=\bال)|(?<=\bوال)|(?<=\bبال))(?:RESULT|PNL|PROFIT|LOSS|النتيجة|الربح|الخسارة)[^%\n]*?[+-]?" + self._NUMBER + r"\s*%",
             " ", scrubbed, flags=re.IGNORECASE,
         )
         out: list[float] = []

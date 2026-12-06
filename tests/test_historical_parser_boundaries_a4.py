@@ -107,3 +107,29 @@ def test_consistent_correction_still_accepted(db_session):
 def test_non_numeric_close_percent_is_typed_error():
     rep = FinancialConsistencyService().check(side="LONG", entry=100, stop_loss=90, targets=[{"price": 110, "close_percent": "abc"}])
     assert not rep.is_consistent and "TARGET_CLOSE_PERCENT_INVALID" in rep.errors
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("إلغاء الصفقة", "CANCEL"),
+    ("تم الإلغاء", "CANCEL"),
+    ("إغلاق الصفقة", "CLOSE"),
+    ("تم الإغلاق", "CLOSE"),
+    ("تم وال" + "إغلاق", "CLOSE"),
+    ("Close the trade now", "CLOSE"),
+    ("trade CLOSED at target", "CLOSE"),
+    ("Move SL to 61000, not to be disclosed", "SL_UPDATE"),
+    ("Move SL to 61000 uncancelled impartial", "SL_UPDATE"),
+])
+def test_event_kind_bare_and_definite_arabic_forms(db_session, text, kind):
+    assert _lifecycle_kind(db_session, text) == kind
+
+
+@pytest.mark.parametrize("label_text", ["الدخول 65000", "دخول 65000"])
+def test_arabic_entry_label_bare_and_definite(label_text):
+    r = PARSER.parse("#BTCUSDT LONG " + label_text + " SL 60000 TP1 70000")
+    assert "ENTRY_NOT_FOUND" not in r.errors
+
+
+def test_arabic_label_inside_longer_word_is_excluded():
+    r = PARSER.parse("#BTCUSDT LONG مدخول 65000 SL 60000 TP1 70000")
+    assert "ENTRY_NOT_FOUND" in r.errors
