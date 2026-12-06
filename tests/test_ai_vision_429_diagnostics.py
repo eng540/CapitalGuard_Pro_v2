@@ -62,3 +62,47 @@ def test_vision_429_warning_carries_diagnostics_and_never_secrets(monkeypatch, c
                        "fake-secret-vbody-998877", caption):
             assert secret not in m
         assert r.exc_info is None
+
+
+def _patch_single_route_router(monkeypatch, route, router):
+    monkeypatch.setattr(image_parser, "get_provider_router", lambda: router)
+    monkeypatch.setattr(image_parser, "router_enabled", lambda: True)
+    monkeypatch.setattr(image_parser.httpx, "AsyncClient", lambda *a, **k: v._Client())
+
+
+def test_vision_429_retry_hint_reaches_record_failure_and_rests_route(monkeypatch):
+    """A vision 429 passes the provider's own retry hint to router.record_failure, same as the text
+    path: with a 600s hint the route rests per the hint, not merely the fixed client cooldown (45s).
+    Resting demotes the route to last place; it never excludes it."""
+    import time
+
+    route = ProviderRoute("nvidia", "m0", URL, "k-test", "openai", frozenset({"vision"}), 10, "r0")
+    router = ProviderRouter((route,))
+    _patch_single_route_router(monkeypatch, route, router)
+
+    async def post(url, hdrs, payload):
+        return False, {"error": {"details": []}}, 429, "raw", 600.0, {}
+
+    monkeypatch.setattr(image_parser, "_post_with_retries", post)
+    out = asyncio.run(image_parser.parse_with_vision("https://example.invalid/synthetic.png", caption="c"))
+    assert out == {"__error_code__": "provider_rate_limited"}
+    remaining = router._resting[route.route_name] - time.monotonic()
+    assert remaining > 500  # the 600s hint won over the 45s default cooldown
+
+
+def test_vision_429_without_hint_rests_only_the_default_cooldown(monkeypatch):
+    """Control: the same vision 429 with no hint rests the route for the fixed client cooldown only."""
+    import time
+
+    route = ProviderRoute("nvidia", "m0", URL, "k-test", "openai", frozenset({"vision"}), 10, "r0")
+    router = ProviderRouter((route,))
+    _patch_single_route_router(monkeypatch, route, router)
+
+    async def post(url, hdrs, payload):
+        return False, {"error": {"details": []}}, 429, "raw", None, {}
+
+    monkeypatch.setattr(image_parser, "_post_with_retries", post)
+    out = asyncio.run(image_parser.parse_with_vision("https://example.invalid/synthetic.png", caption="c"))
+    assert out == {"__error_code__": "provider_rate_limited"}
+    remaining = router._resting[route.route_name] - time.monotonic()
+    assert 0 < remaining <= router.rate_limit_cooldown_seconds + 1

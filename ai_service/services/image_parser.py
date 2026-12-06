@@ -488,7 +488,7 @@ async def parse_with_vision(image_url: str, caption: str = "") -> Optional[Dict[
         
         else: # Primary call failed
             if router is not None and active_route is not None:
-                router.record_failure(active_route, status)
+                router.record_failure(active_route, status, _retry_hint)
             if status == 429:
                 # Rate-limit diagnostics: route, quota id and the provider's own wait hint plus the response diag
                 # (numbers and tokens only, same bounds as the text path). Never keys, never user text, never bodies.
