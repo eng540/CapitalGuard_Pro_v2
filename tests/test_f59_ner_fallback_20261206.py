@@ -289,3 +289,17 @@ def test_historical_tokenizer_share_tokens_before_after(parser):
     assert tokens == ["3100@50%", "3200@50%"]
     tokens = parser._target_tokens_historical("TP 110 120@abc")
     assert tokens == ["110", "120@abc"]
+
+
+def test_first_target_glued_decimal_without_percent_keeps_the_chain(parser):
+    """F-59 follow-up regression (their probes): a FIRST target carrying a glued
+    decimal without % must be consumed but not bound, so follow-on targets are
+    not dropped ('TP 110@49.5 120 130' kept only 110 before this fix)."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110@49.5 120 130")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 0.0), (130, 100.0)]
+    assert parser._target_tokens_historical("TP 110@49.5 120 130") == ["110", "120", "130"]
+    assert parser._target_tokens_historical("Targets: 110@12.5, 120@12.5, 130@12.5") == ["110", "120", "130"]
+    assert parser._target_tokens_historical("TP 110@49.5 120@50%") == ["110", "120@50%"]
+    assert parser._target_tokens_historical("TP 120@12.5 130@12.5%") == ["120", "130@12.5%"]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 Targets: 110@12.5, 120@12.5, 130@12.5")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 0.0), (130, 100.0)]

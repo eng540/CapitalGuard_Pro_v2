@@ -116,7 +116,7 @@ class HistoricalParserService:
             re.IGNORECASE,
         )
         for found in re.finditer(
-            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}{self._SHARE_LABELED}?)",
+            rf"{target_marker}\s*[:=\-]?\s*({self._NUMBER}{self._SHARE_LABELED}?){self._TRAIL_NO_PCT_DECIMAL}",
             text,
             re.IGNORECASE,
         ):
