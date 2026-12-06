@@ -191,3 +191,48 @@ async def test_failed_commit_sends_no_notification(db_session):
         )
 
     assert "SEND" not in events, f"notification escaped a rolled-back transaction: {events}"
+
+
+# --- Post-commit session validity (Waffar review question on PR #473) ---
+
+from capitalguard.infrastructure.db import uow  # noqa: E402
+from sqlalchemy import inspect as sa_inspect  # noqa: E402
+
+from tests.test_reconcile_independent_session import registry  # noqa: E402,F401
+
+
+def test_session_factory_does_not_expire_on_commit():
+    # uow.py builds the scoped factory with expire_on_commit=False, so a commit
+    # never expires loaded attributes; _commit_and_dispatch then re-reads the row
+    # with session.refresh() while the session is still open.
+    assert uow._session_factory.kw.get("expire_on_commit") is False
+
+
+def test_trade_attributes_readable_after_commit_within_scope(registry):  # noqa: F811
+    """The exact state _notify_trade_event runs in: after commit, inside the scope.
+
+    The session must be open and the ORM object bound; attribute reads (what the
+    notification text builder does) must work, including a forced lazy reload,
+    which would raise DetachedInstanceError on a closed session.
+    """
+    with uow.session_scope() as s:
+        user = UserRepository(s).find_or_create(telegram_id=4212, first_name="F20X")
+        s.flush()
+        trade = UserTrade(
+            user_id=user.id,
+            asset="BTCUSDT",
+            side="LONG",
+            entry=Decimal("100"),
+            stop_loss=Decimal("95"),
+            targets=[{"price": "110", "close_percent": 100.0}],
+            status=UserTradeStatus.ACTIVATED,
+        )
+        s.add(trade)
+        s.commit()
+        state = sa_inspect(trade)
+        assert trade in s and s.is_active
+        assert not state.detached and not state.expired
+        assert trade.asset == "BTCUSDT" and float(trade.entry) == 100.0
+        s.expire(trade)  # force the lazy path
+        assert trade.asset == "BTCUSDT"
+        assert float(trade.stop_loss) == 95.0
