@@ -19,6 +19,9 @@ class RecommendationStatus(Enum):
     PENDING = "PENDING"
     ACTIVE = "ACTIVE"
     CLOSED = "CLOSED"
+    # Display-only for user-trade projections (F-76): a user trade cancelled before activation
+    # must not show as PENDING. A source recommendation itself is never CANCELLED.
+    CANCELLED = "CANCELLED"
 
 class OrderType(Enum):
     """Defines the supported entry order types for a recommendation."""
