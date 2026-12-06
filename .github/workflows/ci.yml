@@ -142,9 +142,15 @@ jobs:
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
       - name: Resolve disposable cluster id
         run: echo "CG_TEST_PG_CLUSTER_ID=$(psql -h 127.0.0.1 -U postgres -d cg_test_ci -Atc 'select system_identifier from pg_control_system()')" >> "$GITHUB_ENV"
-      - name: Run PostgreSQL tests
+      # Two steps on purpose: the migration tests drop and rebuild the schema (and leave it at an older revision),
+      # while the other files build their tables with create_all on a clean database. Mixed in one randomised
+      # run, the second group sees stale tables. Locks/concurrency/scenarios first, migrations after.
+      - name: Run PostgreSQL tests (locks, concurrency, trade scenarios)
         run: |
-          pytest -q -rs -p no:cacheprovider tests/test_pg_*.py tests/test_publication_outbox_pg_concurrency.py tests/test_shadow_lock_wait_pg_20261203.py tests/test_historical_awaiting_claim_pg_concurrency.py
+          pytest -q -rsx -p no:cacheprovider tests/test_pg_locking.py tests/test_pg_lifecycle_webcommand_locks.py tests/test_pg_trade_scenarios.py tests/test_publication_outbox_pg_concurrency.py tests/test_historical_awaiting_claim_pg_concurrency.py tests/test_shadow_lock_wait_pg_20261203.py
+      - name: Run PostgreSQL tests (migrations, dump/restore)
+        run: |
+          pytest -q -rsx -p no:cacheprovider tests/test_pg_alembic_env_url.py tests/test_pg_migrations_roundtrip.py tests/test_pg_migrations_reconcile.py tests/test_pg_migrations_legacy_review_column.py tests/test_pg_dump_restore_historical.py
 
   frontend:
     runs-on: ubuntu-latest
