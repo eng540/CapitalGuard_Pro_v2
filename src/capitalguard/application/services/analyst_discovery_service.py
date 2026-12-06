@@ -101,11 +101,11 @@ class AnalystDiscoveryService:
             first_target = next((event.event_timestamp for event in events if (lambda name: name.startswith("TP") and (name.endswith("HIT") or name[2:].isdigit()))(str(event.event_type).upper())), None)
             if activation is not None and first_target is not None:
                 activation_to_target_minutes.append(Decimal(str((first_target - activation).total_seconds())) / Decimal("60"))
-        # Terminations before activation (INVALIDATED, REVERSED_BEFORE_ENTRY, PENDING_CANCELLED)
-        # usually carry no PnL, so `valid` never sees them; count them over every closed rec.
+        # Terminations before activation (INVALIDATED, REVERSED_BEFORE_ENTRY). PENDING_CANCELLED is a
+        # voluntary withdrawal, not a market reversal, so it is deliberately excluded here.
         for recommendation, _pnl in closed:
             if any(
-                str(event.event_type).upper() in {"INVALIDATED", "REVERSED_BEFORE_ENTRY", "PENDING_CANCELLED"}
+                str(event.event_type).upper() in {"INVALIDATED", "REVERSED_BEFORE_ENTRY"}
                 for event in (getattr(recommendation, "events", []) or [])
             ):
                 reversed_before_entry += 1

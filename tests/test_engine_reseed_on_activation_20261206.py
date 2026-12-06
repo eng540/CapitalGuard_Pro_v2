@@ -75,9 +75,10 @@ def test_pending_seed_moves_to_activation_price_only_via_reseed(registry):
     assert svc.strategy_engine._state[rec.id].highest == D("105")
 
 
-def test_pending_cancel_counts_in_reversed_before_entry():
-    """Waffar backlog: PENDING_CANCELLED (and INVALIDATED) carry no PnL, so the health stat must
-    count them over every closed recommendation, not only the ones with a PnL."""
+def test_reversed_before_entry_counts_market_reversals_not_voluntary_cancel():
+    """Waffar backlog: INVALIDATED/REVERSED_BEFORE_ENTRY carry no PnL, so the health stat must
+    count them over every closed recommendation, not only the ones with a PnL. PENDING_CANCELLED
+    is a voluntary withdrawal, not a market reversal, and is deliberately excluded."""
     from types import SimpleNamespace as SN
     from datetime import datetime, timezone
     from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
@@ -92,4 +93,27 @@ def test_pending_cancel_counts_in_reversed_before_entry():
     invalidated = SN(**base, id=2, activated_at=None, exit_price=None, events=[ev("INVALIDATED")])
     normal = SN(**base, id=3, exit_price=D("110"), activated_at=ts, events=[ev("ACTIVATED")])
     stats = AnalystDiscoveryService()._stats([cancelled, invalidated, normal])
-    assert stats["signal_health"]["reversed_before_entry_count"] == 2
+    assert stats["signal_health"]["reversed_before_entry_count"] == 1
+
+
+def test_reseed_failure_is_swallowed_but_logged_and_activation_completes(registry, caplog):
+    """If the re-seed raises, activation must still complete (status ACTIVE, ACTIVATED event)
+    and the failure must be logged, never silent."""
+    import logging
+    s = registry()
+    rec = _pending_rec(s, tg=992004)
+    svc, life = _wire()
+
+    def _boom(_rec):
+        raise RuntimeError("reseed boom")
+
+    svc.build_trigger_data_from_orm = _boom
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(life.process_activation_event(rec.id, activation_price=D("103")))
+    s.expire_all()
+    from capitalguard.infrastructure.db.models import Recommendation as _R
+    refreshed = s.get(_R, rec.id)
+    assert refreshed.status == RecommendationStatusEnum.ACTIVE
+    assert refreshed.entry_activation_price == D("103")
+    assert any(e.event_type == "ACTIVATED" for e in refreshed.events)
+    assert any("reseed_engine_state_for_recommendation failed" in r.getMessage() for r in caplog.records)
