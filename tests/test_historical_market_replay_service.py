@@ -162,6 +162,7 @@ def test_replay_records_activation_targets_and_eligibility(db_session):
         db_session,
         signal_id=signal.id,
         replay_end=_time(1, 15),
+        interval="1h",  # the candles are 1h apart; the default "1m" label made them a 59-candle hole each (B19)
         refresh_ranking=True,
         candles=[
             MarketCandle("BTCUSDT", "Futures", _time(1, 10), Decimal("100"), Decimal("100"), Decimal("99"), Decimal("100"), Decimal("1"), "historical-test"),
@@ -175,7 +176,7 @@ def test_replay_records_activation_targets_and_eligibility(db_session):
     assert signal.eligible_for_ranking is True
     artifact = db_session.execute(select(HistoricalMarketEvidence).where(HistoricalMarketEvidence.signal_id == signal.id)).scalar_one()
     assert artifact.provider == "historical-test"
-    assert artifact.interval == "1m"
+    assert artifact.interval == "1h"
     assert artifact.candle_count == 3
     assert artifact.artifact_hash
     assert events[0].event_data["market_evidence_ref"] == artifact.replay_run_ref
@@ -221,6 +222,7 @@ def test_zero_volume_minutes_are_valid_candles_not_a_validation_failure(db_sessi
         db_session,
         signal_id=signal.id,
         replay_end=_time(1, 15),
+        interval="1h",  # the candles are 1h apart; the default "1m" label made them a 59-candle hole each (B19)
         refresh_ranking=True,
         candles=[
             MarketCandle("BTCUSDT", "Futures", _time(1, 10), Decimal("100"), Decimal("100"), Decimal("99"), Decimal("100"), Decimal("0"), "historical-test"),
