@@ -653,6 +653,76 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
 async def portfolio_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     await PortfolioController.show_hub(update, context, db_session, db_user)
 
+async def resolve_pending_reminder_callback(
+    action: str, rec_id: int, db_user, db_session, lifecycle: LifecycleService,
+) -> str:
+    """A6: answer a weekly PENDING awareness notice. Returns the outcome message.
+
+    "cancel" uses the #490 cancellation semantics through close_recommendation_async — for a
+    PENDING recommendation that never activated this records a cancellation, never a market
+    result. "continue" changes nothing; the notice repeats next interval.
+    """
+    if action == "continue":
+        return "👁 Monitoring continues. The notice repeats while the recommendation stays pending."
+    from capitalguard.infrastructure.db.models import Recommendation as _Rec
+    rec = db_session.get(_Rec, rec_id)
+    if rec is None:
+        return "Recommendation not found."
+    if db_user is None or rec.analyst_id != db_user.id:
+        raise PermissionError("Only the analyst who owns this recommendation can cancel it.")
+    await lifecycle.close_recommendation_async(
+        rec_id, str(db_user.telegram_user_id), Decimal("0"), db_session, reason="MANUAL_CLOSE"
+    )
+    return f"🚫 Recommendation #{rec_id} cancelled before activation. No entry or result was recorded."
+
+
+@uow_transaction
+async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
+    query = update.callback_query
+    try:
+        _, action, rec_id_txt = (query.data or "").split(":")
+        rec_id = int(rec_id_txt)
+    except (ValueError, AttributeError):
+        await query.answer()
+        return
+    lifecycle = get_service(context, "lifecycle_service", LifecycleService)
+    try:
+        outcome = await resolve_pending_reminder_callback(action, rec_id, db_user, db_session, lifecycle)
+    except PermissionError as e:
+        await query.answer(str(e), show_alert=True)
+        return
+    except ValueError as e:
+        # e.g. the recommendation activated since the notice; cancelling needs a real exit price
+        # and belongs in the control panel.
+        await query.answer(f"Cannot cancel here: {e}", show_alert=True)
+        return
+    await query.answer(outcome)
+    try:
+        from capitalguard.interfaces.telegram.keyboards import pending_reminder_keyboard
+        # Keep every other rec on the notice actionable: rebuild the keyboard without the acted
+        # row instead of replacing the whole text (which would drop the keyboard entirely).
+        remaining: list[int] = []
+        markup = getattr(query.message, "reply_markup", None)
+        for row in (getattr(markup, "inline_keyboard", None) or []):
+            for btn in row:
+                parts = (getattr(btn, "callback_data", "") or "").split(":")
+                if len(parts) == 3 and parts[0] == "pending_reminder" and parts[2].isdigit() and int(parts[2]) != rec_id:
+                    remaining.append(int(parts[2]))
+        marker = "🚫" if action == "cancel" else "👁"
+        lines = (getattr(query.message, "text", "") or "").split("\n")
+        new_lines = [f"{marker} {line}" if line.startswith(f"#{rec_id} ") else line for line in lines]
+        if not any(line.startswith(f"{marker} #{rec_id} ") for line in new_lines):
+            new_lines.append(f"{marker} #{rec_id}: {outcome}")
+        await query.edit_message_text(
+            "\n".join(new_lines),
+            reply_markup=pending_reminder_keyboard(remaining) if remaining else None,
+        )
+    except Exception as _e:
+        # The answer already reached the analyst; a stale notice message that cannot be edited is
+        # cosmetic and must not fail the handler, but it is always logged.
+        log.warning("pending reminder: could not edit notice message rec_id=%s error_type=%s", rec_id, type(_e).__name__)
+
+
 def register_management_handlers(app: Application):
     app.add_handler(CommandHandler(["myportfolio", "open"], portfolio_command_entry))
     
@@ -662,6 +732,9 @@ def register_management_handlers(app: Application):
         on_public_refresh_callback, 
         pattern=rf"^{CallbackNamespace.RECOMMENDATION.value}:{ManagementAction.REFRESH.value}"
     ), group=1)
+
+    # A6: answers to the weekly PENDING awareness notice (Cancel / Continue monitoring).
+    app.add_handler(CallbackQueryHandler(on_pending_reminder_callback, pattern=r"^pending_reminder:(cancel|continue):\d+$"), group=1)
 
     # Standard Protected Handlers
     app.add_handler(CallbackQueryHandler(on_callback, pattern=rf"^(?:{CallbackNamespace.MGMT.value}|{CallbackNamespace.RECOMMENDATION.value}|{CallbackNamespace.POSITION.value}|{CallbackNamespace.EXIT_STRATEGY.value}|{CallbackNamespace.PUBLICATION.value}):"), group=1)

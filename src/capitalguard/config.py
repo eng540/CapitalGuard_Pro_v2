@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     SENTRY_DSN: str | None = None
     METRICS_ENABLED: bool = True
 
+    # A6: weekly awareness notice for PENDING recommendations that never activated (owner 2026-12-06).
+    PENDING_REMINDER_INTERVAL_HOURS: int = 168
+
     # R3 commercial gate: keep billing/charging disabled until Alpha retention approval.
     BILLING_ENABLED: bool = False
 

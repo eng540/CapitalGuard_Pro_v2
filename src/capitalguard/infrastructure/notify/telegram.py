@@ -8,7 +8,7 @@ import asyncio
 from typing import Optional, Union, Tuple, Dict, Any
 from telegram import Bot, InlineKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter, TimedOut, NetworkError
+from telegram.error import Forbidden, RetryAfter, TimedOut, NetworkError
 from telegram.request import HTTPXRequest
 
 from capitalguard.config import settings
@@ -86,6 +86,11 @@ class TelegramNotifier:
                 return await self._send_text(chat_id, text, keyboard, retries - 1)
             log.error("Network failed for %s (%s)", chat_id, type(e).__name__)
             return None
+        except Forbidden:
+            # The analyst blocked the bot. Info, not error: there is nothing to fix and the
+            # hourly sweep must not log an error per sweep forever.
+            log.info("Send skipped for %s: bot blocked (Forbidden)", chat_id)
+            return None
         except Exception as e:
             log.error("Send failed for %s (%s)", chat_id, type(e).__name__)
             return None
@@ -113,8 +118,9 @@ class TelegramNotifier:
         if settings.TELEGRAM_ADMIN_CHAT_ID:
             asyncio.create_task(self._send_text(settings.TELEGRAM_ADMIN_CHAT_ID, f"🚨 <b>SYSTEM ALERT</b>\n{text}"))
 
-    async def send_private_text(self, chat_id: int, text: str):
-        await self._send_text(chat_id, text)
+    async def send_private_text(self, chat_id: int, text: str,
+                                keyboard: Optional[InlineKeyboardMarkup] = None):
+        return await self._send_text(chat_id, text, keyboard)
 
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 
                             keyboard: Optional[InlineKeyboardMarkup] = None) -> Optional[Tuple[int, int]]:
