@@ -170,3 +170,69 @@ def test_glued_marker_is_kept_whole_not_truncated(parser, text, expected):
     '@5'); the whole glued text stays one typed marker (invalid ones are later
     observed 0.0 / rejected, never silently half-read)."""
     assert parser._target_tokens_historical(text) == expected
+
+
+def test_labeled_time_of_day_is_not_a_share(parser):
+    """F-59 round 3: a spaced time-of-day after a LABELED target ('TP2 120 @ 5 pm',
+    'TP1: 110 @ 5 pm') must not bind as a percent; the labeled spaced-bare-number
+    convention ('TP1: 110 @ 40') still binds."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP1 110 TP2 120 @ 5 pm")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP1: 110 @ 5 pm")
+    assert _prices_pct(parsed) == [(110, 100.0)]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP1: 110 @ 40")
+    assert _prices_pct(parsed) == [(110, 40.0)]
+
+
+def test_currency_unit_between_targets_does_not_drop_the_second(parser):
+    """F-59 round 3: 'Targets: 110 usd 120' must keep both targets ([0,100]),
+    never silently keep only 110."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 Targets: 110 usd 120")
+    assert parsed is not None
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+
+
+def test_explicit_percents_under_100_are_kept_as_typed(parser):
+    """F-59 declared behavior: explicit percents are honored even when they sum
+    under 100; the last-target-100% convention applies only to untyped targets."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 0%")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 0.0)]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 50%")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 50.0)]
+
+
+def test_slash_separated_targets_parse(parser):
+    """F-59 declared widening: '/' is a target separator on the historical
+    tokenizer now used by the fallback (legacy regex returned None here)."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 Targets: 110/120/130")
+    assert parsed is not None
+    assert [t["price"] for t in parsed["targets"]] == [110, 120, 130]
+
+
+def test_spaced_bare_share_no_longer_binds(parser):
+    """F-59 declared change vs 9f739433: '120 @ 50' (spaced, no %) is NOT a
+    share; matches main. The legacy-preference rule counts tokens, so this case
+    resolves through the historical set."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 50")
+    assert _prices_pct(parsed) == [(110, 0.0), (120, 100.0)]
+
+
+@pytest.mark.parametrize("text", [
+    "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 150%",
+    "ETHUSDT LONG entry 100 sl 90 TP 110@-5% 120",
+])
+def test_out_of_range_percents_reject(parser, text):
+    """F-59 declared rejection: a typed percent outside 0-100 rejects the whole
+    parse (main parsed these)."""
+    assert _fallback(parser, text) is None
+
+
+def test_historical_tokenizer_share_tokens_before_after(parser):
+    """F-59 declared historical-path change (also affects historical import of
+    NEW signals): before this PR the follow-on target in 'Targets: 3100@50%
+    3200@50%' was dropped entirely; now the share token survives. A typed
+    invalid marker stays bound ('120@abc'), never silently fillable."""
+    tokens = parser._target_tokens_historical("Targets: 3100@50% 3200@50%")
+    assert tokens == ["3100@50%", "3200@50%"]
+    tokens = parser._target_tokens_historical("TP 110 120@abc")
+    assert tokens == ["110", "120@abc"]

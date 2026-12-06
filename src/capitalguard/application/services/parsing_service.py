@@ -357,6 +357,11 @@ class ParsingService:
             if em: parsed['entry'] = self._parse_one_number(em.group(1))
             sm = re.search(r'(?:STOP|SL|STOPLOSS|وقف)\s*[:=>]?\s*([\d.,]+[KMB]?)', text, re.IGNORECASE)
             if sm: parsed['stop_loss'] = self._parse_one_number(sm.group(1))
+            # F-59 round 3: scrub currency units that directly follow a number
+            # ("110 usd 120") before tokenizing, so a valid target after the
+            # unit is never silently lost; matches the pre-fix fallback, which
+            # ignored non-numeric text between numbers.
+            text = re.sub(r'(?<=\d)\s+(?:usdt|usd|dollars?)\b', ' ', text, flags=re.IGNORECASE)
             # F-59: reuse the historical target tokenizer first so indexed
             # markers (`tp1: x tp2: y`) all survive. The historical tokenizer is
             # deliberately stricter about unit-suffixed follow-on numbers

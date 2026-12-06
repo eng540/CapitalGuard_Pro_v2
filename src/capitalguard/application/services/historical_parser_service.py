@@ -43,12 +43,13 @@ class HistoricalParserService:
     # a spaced bare number binds (pinned live-compatibility behavior, incl.
     # `@ 0.0` and pct_observed provenance), and spaced non-numeric garbage
     # stays bound as a typed-invalid marker (`@ abc` -> observed 0.0). A spaced
-    # clock time (`@ 12:30`) still never binds: the number guard rejects `:`.
+    # clock time or time-of-day never binds: the number guard rejects `:` and a
+    # following am/pm (`@ 5 pm`, `@ 12 a.m.`).
     _SHARE_LABELED = (
         r"(?:@[0-9٠-٩]+%?(?![\w.:])"
         r"|@[0-9٠-٩]+\.[0-9٠-٩]+%(?![\w.:])"
         r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?%(?![\w.:])"
-        r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?(?![\w.:٠-٩])"
+        r"|\s+@\s*[0-9٠-٩]+(?:\.[0-9٠-٩]+)?(?![\w.:٠-٩])(?!\s*[aApP]\.?\s?[mM]\.?\b)"
         r"|\s+@\s*(?![0-9٠-٩])\S+"
         r"|@\S+)"
     )
