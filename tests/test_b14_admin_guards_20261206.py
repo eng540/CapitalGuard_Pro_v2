@@ -170,3 +170,24 @@ def test_restore_confirmation_escapes_the_shown_file_name(admin_id, monkeypatch)
     asyncio.run(ac.handle_restore_confirmation(SimpleNamespace(callback_query=query), ctx))
     shown = query.message.reply_text.await_args.args[0]
     assert "&lt;i&gt;n&lt;/i&gt;.sql" in shown and "<i>n</i>" not in shown
+
+
+# ---- F-47 review notes: refusals leave no trace
+def test_restore_upload_from_non_admin_is_refused_before_any_download(admin_id, tmp_path, monkeypatch):
+    ctx, saved = _ctx(tmp_path, monkeypatch)
+    update = _doc_update(chat_id=777000, user_id=777000, name="x.sql")  # not the admin id
+    asyncio.run(ac.handle_restore_document(update, ctx))
+    ctx.bot.get_file.assert_not_called()
+    assert "path" not in saved and ctx.user_data == {}
+    update.message.reply_text.assert_not_called()
+    assert not (tmp_path / "backups").exists()
+
+
+@pytest.mark.parametrize("name", ["backup.txt", "backup.sql.exe", "backup", "backup.SQL", None])
+def test_restore_upload_that_is_not_a_dot_sql_file_is_ignored(admin_id, tmp_path, monkeypatch, name):
+    ctx, saved = _ctx(tmp_path, monkeypatch)
+    update = _doc_update(555000, 555000, name)
+    asyncio.run(ac.handle_restore_document(update, ctx))
+    ctx.bot.get_file.assert_not_called()
+    assert "path" not in saved and ctx.user_data == {}
+    assert not (tmp_path / "backups").exists()
