@@ -49,3 +49,36 @@ def test_cancelled_trade_has_its_own_icon():
 def test_closed_icon_unchanged():
     item = SimpleNamespace(is_user_trade=True, orm_status_value="CLOSED")
     assert StatusDeterminer.determine_icon(item) == StatusIcons.CLOSED
+
+
+def _pnl_text(headline, extra=""):
+    return (headline + "\nENTRY: 100\nSTOP: 95\nTP1: 110\nEXIT: 110\nPNL: +20%\n" + extra)
+
+
+def test_unrelated_nx_elsewhere_is_not_leverage():
+    # "2x" on a later volume line must not be read as leverage: +10% move vs +20% reported.
+    result = _parse(_pnl_text("BTCUSDT LONG", "volume up 2x today"))
+    assert result.data["financial_outcome"]["status"] == "MISMATCH"
+
+
+def test_zero_leverage_means_unleveraged():
+    result = _parse(_pnl_text("BTCUSDT LONG 0x"))
+    assert result.data["financial_outcome"]["status"] == "MISMATCH"
+
+
+def test_keyword_anchored_leverage_anywhere_counts():
+    result = _parse(_pnl_text("BTCUSDT LONG", "leverage: 2x"))
+    fo = result.data["financial_outcome"]
+    assert fo["status"] == "MATCH" and fo["derived_pnl_pct"] == "20.0"
+
+
+def test_cancelled_recommendation_shows_cancelled_icon():
+    item = SimpleNamespace(is_user_trade=False, status=SimpleNamespace(value="CLOSED"),
+                           events=[SimpleNamespace(event_type="PENDING_CANCELLED")])
+    assert StatusDeterminer.determine_icon(item) == StatusIcons.CANCELLED
+
+
+def test_normally_closed_recommendation_keeps_closed_icon():
+    item = SimpleNamespace(is_user_trade=False, status=SimpleNamespace(value="CLOSED"),
+                           events=[SimpleNamespace(event_type="TP1_HIT")])
+    assert StatusDeterminer.determine_icon(item) == StatusIcons.CLOSED
