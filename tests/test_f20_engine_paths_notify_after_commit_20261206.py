@@ -146,3 +146,44 @@ async def test_tp_hit_final_both_notices_after_commit(registry, monkeypatch):
     with uow.session_scope() as s:
         assert s.get(UserTrade, trade_id).status == UserTradeStatus.CLOSED
     _assert_commit_before_any_send(events, min_sends=2)
+
+
+from sqlalchemy import inspect as sa_inspect  # noqa: E402
+
+
+def test_session_factory_does_not_expire_on_commit():
+    # uow.py builds the scoped factory with expire_on_commit=False, so a commit
+    # never expires loaded attributes; _commit_and_dispatch then re-reads the row
+    # via session.refresh() while the session is still open.
+    assert uow._session_factory.kw.get("expire_on_commit") is False
+
+
+def test_trade_attributes_readable_after_commit_within_scope(registry):  # noqa: F811
+    """The exact state _notify_trade_event runs in: after commit, inside the scope.
+
+    The session must be open and the ORM object bound; attribute reads (what the
+    notification text builder does) must work, including a forced lazy reload,
+    which would raise DetachedInstanceError on a closed session.
+    """
+    with uow.session_scope() as s:
+        user = UserRepository(s).find_or_create(telegram_id=4213, first_name="F20Y")
+        s.flush()
+        trade = UserTrade(
+            user_id=user.id,
+            asset="BTCUSDT",
+            side="LONG",
+            entry=D("100"),
+            stop_loss=D("90"),
+            targets=[{"price": "110", "close_percent": 50.0}, {"price": "120", "close_percent": 50.0}],
+            status=UserTradeStatus.ACTIVATED,
+            open_size_percent=D("100"),
+        )
+        s.add(trade)
+        s.commit()
+        state = sa_inspect(trade)
+        assert trade in s and s.is_active
+        assert not state.detached and not state.expired
+        assert trade.asset == "BTCUSDT" and float(trade.entry) == 100.0
+        s.expire(trade)  # force the lazy path
+        assert trade.asset == "BTCUSDT"
+        assert float(trade.stop_loss) == 90.0
