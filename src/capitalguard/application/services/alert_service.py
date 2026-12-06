@@ -1210,6 +1210,19 @@ class AlertService:
             log.error("Failed to build trigger data from ORM. (%s)", type(_e).__name__)
         return None
 
+    def reseed_engine_state_for_recommendation(self, rec) -> None:
+        """Re-seed engine state on the PENDING -> ACTIVATED transition.
+
+        The state may have been seeded while the recommendation was PENDING, before the
+        activation price was known. H2: the basis for highest/lowest after activation is the
+        recorded activation price, not the raw entry."""
+        try:
+            data = self.build_trigger_data_from_orm(rec)
+            if data:
+                self.strategy_engine.initialize_state_for_recommendation(data)
+        except Exception as _e:
+            log.error("reseed_engine_state_for_recommendation failed for rec %s (%s)", getattr(rec, "id", None), type(_e).__name__)
+
     async def add_trigger_data(self, item_data: Dict[str, Any]) -> None:
         if not item_data:
             return

@@ -1065,6 +1065,12 @@ class LifecycleService:
                          event_data=event_data,
                      ))
 
+                 # H2: the engine state was seeded while PENDING (raw entry basis); re-seed it
+                 # from the recorded activation price so highest/lowest start from the real basis.
+                 _alerts = getattr(self, "alert_service", None)
+                 if _alerts:
+                     _alerts.reseed_engine_state_for_recommendation(rec)
+
                  # ✅ FIXED: Added await (from v106)
                  await self.notify_reply(rec.id, f"▶️ ACTIVE!", db_session=s)
                  await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
