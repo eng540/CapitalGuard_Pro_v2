@@ -173,3 +173,31 @@ def test_batch_view_lists_only_own_pending_oldest_first(registry):
     assert s.query(RecommendationEvent).filter(
         RecommendationEvent.recommendation_id.in_([rec_old.id, rec_new.id, rec_active.id, rec_other.id])
     ).count() == 0
+
+
+def test_one_aggregated_notice_per_analyst_lists_all_pending(registry):
+    """Owner 68768466: ONE aggregated weekly notice per analyst, no per-rec clock — a fresh
+    pending of the same analyst is listed too, and all listed recs get the cadence event."""
+    s = registry()
+    user, rec_due = _rec(s, 993030, age=timedelta(days=10))
+    _, rec_due2 = _rec(s, 993030, age=timedelta(days=9))
+    _, rec_fresh = _rec(s, 993030, age=timedelta(days=1))
+    notifier = _notifier()
+    sent = asyncio.run(prs.run_pending_reminders(notifier, session=s, now=NOW))
+    assert sent == 1
+    _, text = notifier.send_private_text.await_args.args[:2]
+    for r in (rec_due, rec_due2, rec_fresh):
+        assert f"#{r.id}" in text
+    callbacks = {b.callback_data for row in notifier.send_private_text.await_args.kwargs["keyboard"].inline_keyboard for b in row}
+    assert callbacks == {f"pending_reminder:{a}:{r.id}" for r in (rec_due, rec_due2, rec_fresh) for a in ("cancel", "continue")}
+    for r in (rec_due, rec_due2, rec_fresh):
+        assert _notices(s, r.id) == 1
+
+
+def test_other_analyst_not_included(registry):
+    s = registry()
+    _rec(s, 993031, age=timedelta(days=10))
+    _rec(s, 993032, age=timedelta(days=1))
+    notifier = _notifier()
+    assert asyncio.run(prs.run_pending_reminders(notifier, session=s, now=NOW)) == 1
+    assert notifier.send_private_text.await_args.args[0] == 993031
