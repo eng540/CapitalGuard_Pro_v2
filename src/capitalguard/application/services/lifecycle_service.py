@@ -1048,6 +1048,7 @@ class LifecycleService:
                     event_type="ACTIVATED",
                     event_data={"mode": "AUTO"},
                 ))
+                await self._commit_and_dispatch(s, trade, rebuild_alerts=True)
                 await self._notify_trade_event(
                     s,
                     trade,
@@ -1055,7 +1056,6 @@ class LifecycleService:
                     f"Asset: <b>#{trade.asset}</b>",
                     mode="AUTO",
                 )
-                await self._commit_and_dispatch(s, trade, rebuild_alerts=True)
 
     async def activate_pending_user_trade_async(
         self,
@@ -1123,6 +1123,7 @@ class LifecycleService:
                 if self.alert_service: 
                     await self.alert_service.remove_single_trigger("user_trade", item_id)
                 
+                await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
                 await self._notify_trade_event(
                     s,
                     trade,
@@ -1130,7 +1131,6 @@ class LifecycleService:
                     f"Price: <code>{_format_price(price)}</code>",
                     mode="AUTO",
                 )
-                await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 
     async def process_user_trade_sl_hit_event(self, item_id: int, price: Decimal):
          with session_scope() as s:
@@ -1154,6 +1154,7 @@ class LifecycleService:
                 if self.alert_service: 
                     await self.alert_service.remove_single_trigger("user_trade", item_id)
                 
+                await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
                 await self._notify_trade_event(
                     s,
                     trade,
@@ -1161,7 +1162,6 @@ class LifecycleService:
                     f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · PnL: <b>{pnl:.2f}%</b>",
                     mode="AUTO",
                 )
-                await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 
     async def process_user_trade_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
         # Same contract as process_tp_hit_event / close guard: refuse a missing,
@@ -1200,14 +1200,6 @@ class LifecycleService:
                 },
             ))
             
-            await self._notify_trade_event(
-                s,
-                trade,
-                f"🎯 TP{target_index} Hit",
-                f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Simulated close (price touched, not an exchange order): <b>{close_percent:g}%</b>",
-                mode="AUTO",
-            )
-            
             if target_index == len(trade.targets or []) or trade.open_size_percent < Decimal("0.1"):
                 pnl = float(price_return_pct(trade.entry, price, trade.side))
                 trade.status = UserTradeStatusEnum.CLOSED
@@ -1222,6 +1214,14 @@ class LifecycleService:
                 if self.alert_service:
                     await self.alert_service.remove_single_trigger("user_trade", item_id)
                 
+                await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
+                await self._notify_trade_event(
+                    s,
+                    trade,
+                    f"🎯 TP{target_index} Hit",
+                    f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Simulated close (price touched, not an exchange order): <b>{close_percent:g}%</b>",
+                    mode="AUTO",
+                )
                 await self._notify_trade_event(
                     s,
                     trade,
@@ -1229,9 +1229,15 @@ class LifecycleService:
                     f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · PnL: <b>{pnl:.2f}%</b>",
                     mode="AUTO",
                 )
-                await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
             else:
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
+                await self._notify_trade_event(
+                    s,
+                    trade,
+                    f"🎯 TP{target_index} Hit",
+                    f"Asset: <b>#{trade.asset}</b> · Price: <code>{_format_price(price)}</code> · Simulated close (price touched, not an exchange order): <b>{close_percent:g}%</b>",
+                    mode="AUTO",
+                )
 
     async def close_user_trade_async(self, user_id: str, trade_id: int, exit_price: Decimal, 
                                      db_session: Session) -> Optional[UserTrade]:
