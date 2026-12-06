@@ -278,6 +278,10 @@ class RecommendationRepository:
     # ---------------------------------------------
 
     @staticmethod
+    def _opt_decimal(value: Any) -> Optional[Decimal]:
+        return None if value is None else RecommendationRepository._to_decimal(value)
+
+    @staticmethod
     def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
         if isinstance(value, Decimal): return value if value.is_finite() else default
         if value is None: return default
@@ -469,8 +473,9 @@ class RecommendationRepository:
                     "status": rec.status, "order_type": rec.order_type, "market": rec.market,
                     "processed_events": {e.event_type for e in rec.events},
                     "profit_stop_mode": getattr(rec, 'profit_stop_mode', 'NONE'),
-                    "profit_stop_price": self._to_decimal(getattr(rec, 'profit_stop_price', None)),
-                    "profit_stop_trailing_value": self._to_decimal(getattr(rec, 'profit_stop_trailing_value', None)),
+                    # F-75: an unset value is None (as in the incremental path), never Decimal(0).
+                    "profit_stop_price": self._opt_decimal(getattr(rec, 'profit_stop_price', None)),
+                    "profit_stop_trailing_value": self._opt_decimal(getattr(rec, 'profit_stop_trailing_value', None)),
                     "profit_stop_trailing_unit": getattr(rec, 'profit_stop_trailing_unit', None),
                     "profit_stop_active": getattr(rec, 'profit_stop_active', False),
                     "original_published_at": None,
@@ -479,7 +484,7 @@ class RecommendationRepository:
             except Exception as e: logger.error("Trigger data error Rec %s: error_type=%s", rec.id, type(e).__name__)
 
         # 2. UserTrades
-        active_trades = session.query(UserTrade).options(joinedload(UserTrade.user), selectinload(UserTrade.events)).filter(
+        active_trades = session.query(UserTrade).options(joinedload(UserTrade.user), joinedload(UserTrade.source_recommendation), selectinload(UserTrade.events)).filter(
             UserTrade.status.in_([UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.ACTIVATED])
         ).all()
 
@@ -491,13 +496,22 @@ class RecommendationRepository:
                 if not targets_list: continue
                 user_id_str = str(trade.user.telegram_user_id) if trade.user else None
                 if not user_id_str: continue
+                src = getattr(trade, "source_recommendation", None)
 
                 data = {
                     "id": trade.id, "item_type": "user_trade", "user_id": user_id_str, "user_db_id": trade.user_id,
                     "asset": trade.asset, "side": trade.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
                     "status": trade.status, "order_type": OrderTypeEnum.LIMIT, "market": "Futures",
                     "processed_events": {e.event_type for e in trade.events},
-                    "profit_stop_mode": "NONE", "profit_stop_price": None, "profit_stop_trailing_value": None, "profit_stop_trailing_unit": None, "profit_stop_active": False,
+                    # F-75 (owner decision D7): a tracked trade inherits its source recommendation's
+                    # protection exactly as the incremental path does; direct inputs keep NONE.
+                    "profit_stop_mode": getattr(src, "profit_stop_mode", None) or "NONE",
+                    "profit_stop_price": self._opt_decimal(getattr(src, "profit_stop_price", None)),
+                    "profit_stop_trailing_value": self._opt_decimal(getattr(src, "profit_stop_trailing_value", None)),
+                    "profit_stop_trailing_unit": getattr(trade, "profit_stop_trailing_unit", None) or getattr(src, "profit_stop_trailing_unit", None),
+                    "profit_stop_active": bool(getattr(src, "profit_stop_active", False)),
+                    "break_even_after_profit_pct": getattr(src, "break_even_after_profit_pct", None),
+                    "break_even_buffer": getattr(src, "break_even_buffer", "0"),
                     "original_published_at": trade.original_published_at,
                     "close_fill_ok": user_trade_close_fill_ok(trade),
                 }
