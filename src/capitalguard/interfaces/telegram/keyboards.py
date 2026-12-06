@@ -150,6 +150,7 @@ class StatusIcons:
     BREAK_EVEN = "🔵"
     SHADOW = "👻"
     WATCHLIST = "👁️"
+    CANCELLED = "🚫"
 
 class ButtonTexts:
     BACK_TO_LIST = "⬅️ العودة للقائمة"
@@ -180,6 +181,9 @@ class StatusDeterminer:
             if status_value == RecommendationStatus.PENDING.value: 
                 return StatusIcons.PENDING
             
+            if status_value == UserTradeStatus.CANCELLED.value:
+                return StatusIcons.CANCELLED
+
             if status_value == RecommendationStatus.CLOSED.value: 
                 return StatusIcons.CLOSED
                 

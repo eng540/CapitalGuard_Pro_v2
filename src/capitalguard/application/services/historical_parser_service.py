@@ -130,6 +130,13 @@ class HistoricalParserService:
         value = Decimal(m.group(1))
         return value if Decimal("0") < value <= Decimal("100") else None
 
+    _LEVERAGE = re.compile(r"(?<![\w.])([0-9]{1,3})\s*[xX\u00d7](?![\w])")
+
+    def _stated_leverage(self, raw_text: str) -> Decimal | None:
+        """A stated leverage like "20x" / "20X" / "20×" in the raw text, else None."""
+        m = self._LEVERAGE.search(raw_text or "")
+        return Decimal(m.group(1)) if m else None
+
     def _brackets_are_gains(self, raw_text: str, matches: list) -> bool:
         """True when the bracketed percentages on the target lines are each the target's own gain
         (|price-entry|/entry*100, or that times a stated leverage) and so are not shares."""
@@ -138,7 +145,7 @@ class HistoricalParserService:
             entry = self._number_after(norm, r"ENTRY|IN|دخول")
             if not entry:
                 return False
-            lev = re.search(r"(?<![\w.])([0-9]{1,3})\s*[xX\u00d7](?![\w])", raw_text)
+            lev = self._LEVERAGE.search(raw_text)
             factors = [Decimal(1)] + ([Decimal(lev.group(1))] if lev else [])
             for factor in factors:
                 ok = True
@@ -203,6 +210,7 @@ class HistoricalParserService:
                 entry=entry,
                 exit_price=exit_price,
                 reported_pnl_pct=reported_pnl_pct,
+                leverage=self._stated_leverage(original_text),
             )
 
         consistency = self.consistency_service.check(
