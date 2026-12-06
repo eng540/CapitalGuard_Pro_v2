@@ -102,3 +102,28 @@ def test_unusable_list_hint_keeps_normal_spacing(rr_db):
     rr_db.expire_all()
     st = rr_db.get(HistoricalForwardReceipt, rec.id).metadata_json["ai_retry"]
     assert hint is None and "rate_limited_until" not in st
+
+
+def test_unreadable_header_hint_does_not_hide_a_valid_body_hint():
+    body = [{"error": {"details": [{"retryDelay": "7s"}]}}]
+    assert pu._retry_hint_seconds({"retry-after": "soon"}, body) == 7.0   # garbage header, valid body
+    assert pu._retry_hint_seconds({"retry-after": "nan"}, body) == 7.0    # NaN header, valid body
+    assert pu._retry_hint_seconds({"retry-after": ""}, body) == 7.0       # empty header, valid body
+    assert pu._retry_hint_seconds({"retry-after": "30"}, body) == 30.0    # a valid header still comes first
+
+
+def test_unreadable_body_delay_does_not_hide_a_later_valid_one():
+    body = [{"error": {"details": [{"retryDelay": "soon"}, {"retryDelay": "nan"}, {"retryDelay": "9s"}]}}]
+    assert pu._retry_hint_seconds({}, body) == 9.0
+
+
+def test_list_with_two_error_objects_reads_the_first_only():
+    first = {"error": {"message": "no word", "details": [{"@type": "x/First", "retryDelay": "5s",
+                                                           "violations": [{"quotaId": "Q-first"}]}]}}
+    second = {"error": {"message": "please retry", "details": [{"@type": "x/Second", "retryDelay": "99s",
+                                                                 "violations": [{"quotaId": "Q-second"}]}]}}
+    body = [{"note": "no error object here"}, first, second]
+    assert pu._quota_id(body) == "Q-first"
+    assert pu._error_detail_types(body) == "First"
+    assert pu._mentions_retry(body) is False
+    assert pu._retry_hint_seconds({}, body) == 5.0
