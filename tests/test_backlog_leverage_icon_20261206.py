@@ -99,3 +99,23 @@ def test_invalidated_before_activation_shows_cancelled_icon():
     item = SimpleNamespace(is_user_trade=False, status=SimpleNamespace(value="CLOSED"),
                            events=[SimpleNamespace(event_type="INVALIDATED")])
     assert StatusDeterminer.determine_icon(item) == StatusIcons.CANCELLED
+
+
+def _lev(text):
+    from capitalguard.application.services.historical_parser_service import HistoricalParserService as H
+    return H._stated_leverage(H, text)
+
+
+def test_bare_nx_only_counts_on_the_headline_line():
+    """Waffar #500 mutation (1): without the headline restriction a bare "2x" on a later line
+    would be read as leverage. Headline has no Nx here, a later line does."""
+    from decimal import Decimal
+    assert _lev("BTCUSDT LONG\nEntry 100\nvolume up 2x today") is None
+    assert _lev("volume up 2x today\nBTCUSDT LONG 5x") == Decimal("5")
+
+
+def test_zero_leverage_is_none_in_every_form():
+    """Waffar #500 mutation (2): 0 must read as unleveraged (None), keyword and headline forms."""
+    assert _lev("BTCUSDT LONG 0x") is None
+    assert _lev("BTCUSDT LONG\nleverage: 0x") is None
+    assert _lev("BTCUSDT LONG\nleverage 0") is None
