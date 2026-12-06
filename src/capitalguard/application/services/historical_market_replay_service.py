@@ -373,12 +373,20 @@ class HistoricalMarketReplayService:
         return price <= stop if str(side or "").upper() == "LONG" else price >= stop
 
     @staticmethod
+    def _range_target_hit(side: str | None, high: Decimal, low: Decimal, level: Decimal) -> bool:
+        return high >= level if str(side or "").upper() == "LONG" else low <= level
+
+    @staticmethod
+    def _range_stop_hit(side: str | None, high: Decimal, low: Decimal, stop: Decimal) -> bool:
+        return low <= stop if str(side or "").upper() == "LONG" else high >= stop
+
+    @staticmethod
     def _candle_target_hit(side: str | None, candle: MarketCandle, level: Decimal) -> bool:
-        return candle.high >= level if str(side or "").upper() == "LONG" else candle.low <= level
+        return HistoricalMarketReplayService._range_target_hit(side, candle.high, candle.low, level)
 
     @staticmethod
     def _candle_stop_hit(side: str | None, candle: MarketCandle, stop: Decimal) -> bool:
-        return candle.low <= stop if str(side or "").upper() == "LONG" else candle.high >= stop
+        return HistoricalMarketReplayService._range_stop_hit(side, candle.high, candle.low, stop)
 
     def _signal_levels(self, session: Session, signal_id: int):
         signal = session.get(HistoricalSignal, signal_id)
@@ -701,10 +709,10 @@ class HistoricalMarketReplayService:
         fetched_at = datetime.now(timezone.utc)
 
         def range_touches(candle, level: Decimal, *, is_stop: bool = False) -> bool:
-            side = str(signal.side or "").upper()
-            if side == "LONG":
-                return candle.low <= level if is_stop else candle.high >= level
-            return candle.high >= level if is_stop else candle.low <= level
+            # The shared touch rule (ج): one implementation for candle and high/low shapes.
+            if is_stop:
+                return self._candle_stop_hit(signal.side, candle, level)
+            return self._candle_target_hit(signal.side, candle, level)
 
         def daily_stop_touch(candle, level: Decimal) -> bool:
             # A stop that works on the DAILY close is touched by a daily candle only when that candle closes beyond it.
@@ -1246,9 +1254,10 @@ class HistoricalMarketReplayService:
             days.setdefault(timestamp.date(), []).append(candle)
 
         def range_touches(high: Decimal, low: Decimal, level: Decimal, *, is_stop: bool = False) -> bool:
-            if direction == "LONG":
-                return low <= level if is_stop else high >= level
-            return high >= level if is_stop else low <= level
+            # The shared touch rule (ج): one implementation for candle and high/low shapes.
+            if is_stop:
+                return HistoricalMarketReplayService._range_stop_hit(direction, high, low, level)
+            return HistoricalMarketReplayService._range_target_hit(direction, high, low, level)
 
         first_open = sorted(candles, key=lambda item: item.open_time)[0].open
         ref = reference_price  # None = reference unknown: containment only, no immediate/limit split
