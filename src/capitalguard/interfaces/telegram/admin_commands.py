@@ -467,49 +467,6 @@ async def golden_replay_audit_cmd(update: Update, context: ContextTypes.DEFAULT_
     await update.message.reply_text("Running the read-only golden audit in the background. The bot stays available; the summary will arrive here.", do_quote=True)
 
 
-async def golden_replay_shift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin only, read-only: the window-shift probe (H1). Same cards, same provider, same background-task
-    pattern as the golden audit; one shared slot so an audit and a probe never run at the same time."""
-    if not _is_admin(update.effective_chat.id):
-        return
-    import asyncio
-    from capitalguard.application.services import golden_replay_audit as audit
-
-    if _AUDIT_TASKS:
-        await update.message.reply_text("A golden audit is already running. The summary will arrive here when it finishes.", do_quote=True)
-        return
-    cards = audit.load_cards()
-    if not cards:
-        await update.message.reply_text("no data configured (GOLDEN_AUDIT_DATA_PATH / _JSON)", do_quote=True)
-        return
-    task = asyncio.get_running_loop().create_task(_run_shift_and_reply(update.message, cards))
-    _AUDIT_TASKS.add(task)
-    task.add_done_callback(_AUDIT_TASKS.discard)
-    await update.message.reply_text("Running the read-only window-shift probe in the background. The bot stays available; the summary will arrive here.", do_quote=True)
-
-
-async def _run_shift_and_reply(message, cards) -> None:
-    """Off the update loop, like the audit: the probe refetches candles per shift and takes longer."""
-    import asyncio
-    from capitalguard.application.services import golden_replay_audit as audit
-    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
-    summary = None
-    try:
-        result = await asyncio.to_thread(audit.run_shift_probe, cards, BinanceHistoricalOhlcvProvider())
-        summary = audit.format_shift_summary(result)
-    except Exception as exc:
-        log.warning("golden shift probe failed: %s", type(exc).__name__)
-        try:
-            await message.reply_text("The window-shift probe failed (see the server log). Nothing was changed.", do_quote=True)
-        except Exception as send_exc:
-            log.warning("golden shift probe: failure notice not delivered: %s", type(send_exc).__name__)
-        return
-    try:
-        await message.reply_text(summary, do_quote=True)
-    except Exception as send_exc:   # the probe itself succeeded; only the delivery failed
-        log.warning("golden shift probe: summary not delivered: %s", type(send_exc).__name__)
-
-
 _MAE_TASKS: set = set()
 
 
@@ -874,7 +831,6 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_sample", verify_sample_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
-    app.add_handler(CommandHandler("golden_replay_shift", golden_replay_shift_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_mae", golden_replay_mae_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("extracteval", extract_eval_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("charteval", chart_eval_cmd, filters=admin_filter))
