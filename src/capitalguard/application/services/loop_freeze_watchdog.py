@@ -25,6 +25,8 @@ def start_loop_freeze_watchdog(loop: asyncio.AbstractEventLoop) -> threading.Thr
         last_dump = -REPEAT_SECONDS  # monotonic() can be < REPEAT_SECONDS on a fresh host
         while True:
             time.sleep(CHECK_SECONDS)
+            if loop.is_closed():
+                return  # the loop it watches is gone (shutdown, or a test's asyncio.run): stop instead of logging every tick forever
             try:
                 loop.call_soon_threadsafe(_beat)
                 age = time.monotonic() - state["beat"]
