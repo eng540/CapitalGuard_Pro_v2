@@ -180,10 +180,39 @@ def reason_code(stated: Stated, engine: Engine, verdict: str) -> str | None:
     return "OTHER"
 
 
+# ── Audit marks (additive golden-record annotations) ──────────────────────────
+# A card may carry "audit_mark": {"verdict": ..., "reason": ..., "evidence": ...} — an additive
+# annotation that never alters stored values and reverts fully by removing the field. Known verdicts
+# close an error class with the evidence kept on the card:
+#   MISREPORTED       the stored fields contradict themselves / the candles (a reporting error)
+#   WINDOW_CONFIRMED  the shift probe reproduced the stated outcome; the baseline window start was
+#                     misestimated and the card is accurate
+# A marked card takes the mark's verdict and reason and is not scanned (no fetch). An unknown mark
+# verdict is ignored and the card audits normally.
+
+MARK_VERDICTS = ("MISREPORTED", "WINDOW_CONFIRMED")
+
+
+def audit_mark(card: dict) -> dict | None:
+    """The card's audit mark when it names a known verdict; None otherwise."""
+    mark = card.get("audit_mark")
+    if isinstance(mark, dict) and mark.get("verdict") in MARK_VERDICTS:
+        return mark
+    return None
+
+
 def run_audit(cards: list[dict], provider, *, market: str = "FUTURES") -> dict:
     rows, counts = [], {}
     for card in cards:
         row = {"post_id": card["post_id"]}
+        mark = audit_mark(card)
+        if mark is not None:
+            row["verdict"] = mark["verdict"]
+            reason = mark.get("reason")
+            row["reason"] = reason if isinstance(reason, str) else None   # a non-text reason must not break format_summary
+            counts[row["verdict"]] = counts.get(row["verdict"], 0) + 1
+            rows.append(row)
+            continue
         stated, win = stated_outcome(card), window(card)
         if stated is None or win is None:
             row["verdict"] = "NOT_COMPARABLE"

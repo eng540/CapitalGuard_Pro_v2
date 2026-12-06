@@ -472,3 +472,53 @@ def test_gap_flag_tp_is_zero_not_negative_when_the_stop_candle_wicks_through_an_
     out = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 112, 85)])   # same candle: target 1 and the stop (ambiguous)
     assert out.final == "STOP" and out.ambiguous and out.tps_hit == 0
     assert out.tp_gap_pct == Decimal("0.00") and out.stop_gap_pct == Decimal("0.00")
+
+
+# ── audit marks (additive golden-record annotations) ─────────────────────────
+MISREPORT_CANDLES = [candle(0, 105, 99), candle(1, 111, 100)]   # engine NONE/1tp -> MISMATCH vs stated STOP/1tp
+MARKED_MISREPORT = {**LONG, "audit_mark": {"verdict": "MISREPORTED", "reason": "RESULT_ZERO_VS_STOP_EXIT",
+                                           "evidence": "exit==stop, result 0.00% != -0.34%"}}
+MARKED_WINDOW = {**LONG, "post_id": 3, "audit_mark": {"verdict": "WINDOW_CONFIRMED",
+                                                      "reason": "ENTRY_AND_STOP_BEFORE_ESTIMATED_START",
+                                                      "evidence": "flip to MATCH at shift -48 only"}}
+
+
+def test_audit_mark_routes_misreported_and_window_confirmed_to_their_own_buckets_without_a_fetch():
+    p = P(MISREPORT_CANDLES)
+    res = A.run_audit([MARKED_MISREPORT, MARKED_WINDOW], p)
+    assert res["counts"] == {"MISREPORTED": 1, "WINDOW_CONFIRMED": 1}
+    rows = {r["post_id"]: r for r in res["rows"]}
+    assert rows[1]["reason"] == "RESULT_ZERO_VS_STOP_EXIT"
+    assert rows[3]["reason"] == "ENTRY_AND_STOP_BEFORE_ESTIMATED_START"
+    assert p.calls == []                                                     # marked cards are never scanned
+    summary = A.format_summary(res)
+    assert "Per card MISREPORTED: 1" in summary and "Per card WINDOW_CONFIRMED: 3" in summary
+
+
+def test_audit_mark_mutation_guard_the_same_card_without_the_mark_is_a_mismatch():
+    # mutation coverage for both buckets: ignoring the mark returns these same inputs to MISMATCH,
+    # which fails the routing test above
+    res = A.run_audit([LONG], P(MISREPORT_CANDLES))
+    assert res["rows"][0]["verdict"] == "MISMATCH" and res["rows"][0]["reason"] == "STOP_VS_NONE"
+
+
+def test_audit_mark_with_an_unknown_verdict_or_a_non_dict_is_ignored():
+    p = P(MISREPORT_CANDLES)
+    res = A.run_audit([{**LONG, "audit_mark": {"verdict": "FUTURE_CLASS", "reason": "x"}},
+                       {**LONG, "post_id": 4, "audit_mark": "MISREPORTED"}], p)
+    assert res["counts"] == {"MISMATCH": 2} and len(p.calls) == 2            # both audit normally
+
+
+def test_audit_mark_takes_precedence_over_a_not_comparable_card():
+    card = {**MARKED_MISREPORT, "format": "last_price", "exit": None}
+    res = A.run_audit([card], provider=None)
+    assert res["counts"] == {"MISREPORTED": 1}
+
+
+def test_audit_mark_with_a_non_text_reason_still_routes_and_the_summary_renders():
+    # an unhashable or non-text reason must not turn the whole audit into "audit failed"
+    card = {**LONG, "audit_mark": {"verdict": "MISREPORTED", "reason": ["not", "text"]}}
+    res = A.run_audit([card], provider=None)
+    assert res["rows"][0]["verdict"] == "MISREPORTED" and res["rows"][0]["reason"] is None
+    assert "Per card MISREPORTED: 1" in A.format_summary(res)
+
