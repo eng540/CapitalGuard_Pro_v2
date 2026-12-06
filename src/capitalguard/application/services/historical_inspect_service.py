@@ -337,8 +337,10 @@ def _receipt_flags(raw_text, md, *, _dec, re, ste, RECORD_KEY, NON_SIGNAL, EXTRA
             token = m.group(1)
             if "," in token or m.group(2) or m.group(0).endswith("x"):
                 continue
+            if re.match(r"\s[kmx](?!\w)", plain[m.end():m.end() + 3], re.I):   # "65 k", "20 x" with a space
+                continue
             n = ste._to_decimal(token)
-            if n is None or n <= 0 or n in prices:
+            if n is None or n in prices:
                 continue
             if any(n == p * 1000 or p == n * 1000 for p in prices):
                 out.add("15")
