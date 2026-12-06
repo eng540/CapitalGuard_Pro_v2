@@ -543,7 +543,7 @@ def _ingest_cmd_reply(monkeypatch, error):
         def ingest_reviewed_batch(s, *a, **k):
             raise error
 
-    monkeypatch.setattr(hist, "_is_admin", lambda chat_id: True)
+    monkeypatch.setattr(hist, "_is_admin_private_user", lambda update: True)
     monkeypatch.setattr(hist, "HistoricalEvidenceIngestionService", Svc)
     update = SimpleNamespace(message=Msg(), effective_chat=SimpleNamespace(id=1))
     asyncio.run(raw(update, SimpleNamespace(args=["5"]), db_session=object(), db_user=SimpleNamespace(id=1)))
