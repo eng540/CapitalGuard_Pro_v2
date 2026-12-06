@@ -12,6 +12,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.orm import Session, scoped_session, sessionmaker
 
 from capitalguard.application.services.alert_service import AlertService
@@ -40,11 +41,19 @@ def registry(db_engine, monkeypatch):
     monkeypatch.setattr(uow, "SessionScoped", reg)
     monkeypatch.setattr(uow, "_session_factory", factory)
     yield reg
+    _close_all_scopes(reg)
     reg.remove()
     # These tests COMMIT on the session-scoped test DB; leave it empty for tests that assume a clean database.
     with db_engine.begin() as conn:
         for table in reversed(Base.metadata.sorted_tables):
             conn.execute(table.delete())
+
+
+def _close_all_scopes(reg):
+    """Teardown hardening (the pool-timeout teardown class): sessions leaked into OTHER task scopes keep their
+    pool connections checked out past the test; reg.remove() only clears THIS scope, so the row cleanup could
+    wait out the 30s QueuePool checkout. close_all() closes every scope's session and returns its connection."""
+    reg.close_all()
 
 
 def _make_rec(session, telegram_id):
@@ -218,3 +227,24 @@ async def test_reconcile_read_uses_one_owned_session_closed_without_commit_and_t
     assert _SpySession.calls.count("close") >= 1 and "commit" not in _SpySession.calls
     assert spy_factory.pool.checkedout() == before
     assert registry.registry.has() and registry() is s and rec in s
+
+
+async def test_registry_close_all_returns_connections_leaked_into_other_task_scopes(registry, db_engine):
+    """A session opened in another asyncio task's scope holds its pool connection past the test unless the
+    teardown closes every scope (the hardening call above; deleting it makes this test fail)."""
+    entered, hold = asyncio.Event(), asyncio.Event()
+
+    async def leak():
+        leaked = registry()                  # this task's own scope: its own session
+        leaked.execute(text("SELECT 1"))     # begins a transaction: the connection stays checked out
+        entered.set()
+        await hold.wait()
+
+    task = asyncio.create_task(leak())
+    await entered.wait()
+    assert db_engine.pool.checkedout() == 1  # the leaked scope holds exactly one pool connection
+    _close_all_scopes(registry)              # the fixture teardown's hardening call, pinned
+    assert db_engine.pool.checkedout() == 0  # every leaked connection is back in the pool
+    hold.set()
+    await task
+
