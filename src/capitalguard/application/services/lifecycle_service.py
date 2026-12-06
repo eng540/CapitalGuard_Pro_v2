@@ -391,6 +391,11 @@ class LifecycleService:
                 await self._send_private_to_user(user, text)
         except Exception as e:
             logger.error("Failed to notify user %s (%s)", user_id, type(e).__name__)
+            if session is not None:
+                try:
+                    session.rollback()  # same reason as _notify_trade_event: do not leave a PG-aborted transaction behind
+                except Exception:
+                    logger.error("Session rollback after notification failure also failed")
 
     async def _send_private_to_user(self, user: Optional[User], text: str):
         if not user:
@@ -459,6 +464,12 @@ class LifecycleService:
             await self._notify_user_trade_update(trade.user_id, text, session=session)
         except Exception as e:
             logger.error("Trade event notification failed (non-fatal): error_type=%s", type(e).__name__)
+            # PostgreSQL leaves the session's transaction aborted after a DB error; without this the next follower's
+            # notice on the same session fails too. This runs after the commit, so nothing uncommitted is lost.
+            try:
+                session.rollback()
+            except Exception:
+                logger.error("Session rollback after notification failure also failed")
 
     async def _sync_tracked_trades_from_recommendation(
         self,
