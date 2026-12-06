@@ -148,6 +148,7 @@ def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal,
 
 # session.info flag set when a stop edit COMMITTED but the channel card update failed (read by the handlers).
 CARD_UPDATE_FAILED_KEY = "cg_card_update_failed"
+FOLLOWER_NOTICES_KEY = "cg_follower_notices"
 
 
 # --- Main Service Class ---
@@ -249,8 +250,11 @@ class LifecycleService:
                 entity = self.repo._to_entity(obj)
                 if entity: 
                     await self.notify_card_update(entity, session)
+            await self._flush_follower_notices(session)
             return True
         except Exception as e:
+            if committed:
+                await self._flush_follower_notices(session)  # the commit happened: followers must still hear about it
             if committed and post_commit_notify_nonfatal:
                 logger.warning(
                     "Stop edit COMMITTED; channel card update failed (%s). The database and alert index are updated.",
@@ -263,6 +267,7 @@ class LifecycleService:
             session.rollback()
             if isinstance(getattr(session, "info", None), dict):
                 session.info.pop("cg_follower_stops", None)
+                session.info.pop(FOLLOWER_NOTICES_KEY, None)  # rolled back: nobody is told about an event that did not happen
             # ✅ CRITICAL FIX: Re-raise to notify caller of failure
             raise
 
@@ -453,6 +458,11 @@ class LifecycleService:
     ):
         """Mirror source lifecycle changes into open tracked UserTrade rows."""
         event_data = event_data or {}
+        _info0 = getattr(session, "info", None)
+        if isinstance(_info0, dict):
+            # Notices left by an earlier attempt that failed before reaching the commit are stale: that change
+            # never committed, so nobody may be told about it.
+            _info0.pop(FOLLOWER_NOTICES_KEY, None)
         followers = session.query(UserTrade).options(
             selectinload(UserTrade.events),
             selectinload(UserTrade.user),
@@ -533,7 +543,22 @@ class LifecycleService:
                 event_type=event_type,
                 event_data={"source_recommendation_id": recommendation.id, "mode": mode, **event_data},
             ))
-            await self._notify_trade_event(session, trade, notification_title, detail, mode=mode)
+            _info = getattr(session, "info", None)
+            if isinstance(_info, dict):
+                # Delivery-order fix: the follower's private notice goes out AFTER the commit (see
+                # _commit_and_dispatch), never from inside this loop while the follower rows are locked and the
+                # change is still uncommitted.
+                _info.setdefault(FOLLOWER_NOTICES_KEY, []).append((trade, notification_title, detail, mode))
+            else:
+                await self._notify_trade_event(session, trade, notification_title, detail, mode=mode)
+
+    async def _flush_follower_notices(self, session: Session) -> None:
+        """Send the follower notices queued by _sync_tracked_trades_from_recommendation. Runs after the commit;
+        _notify_trade_event is non-fatal by contract, so a failing notice never changes the committed result."""
+        _info = getattr(session, "info", None)
+        notices = _info.pop(FOLLOWER_NOTICES_KEY, []) if isinstance(_info, dict) else []
+        for trade, title, detail, mode in notices:
+            await self._notify_trade_event(session, trade, title, detail, mode=mode)
 
     # --- Recommendation Lifecycle Actions ---
 
