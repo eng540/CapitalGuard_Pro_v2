@@ -275,6 +275,25 @@ class CreationService:
                     await self._call_notifier_maybe_async(self.notifier.send_private_text, chat_id=user.telegram_user_id, text=text)
         except Exception as _exc: _log_swallowed(logger, "creation_service:254", _exc, level=logging.WARNING)
 
+    async def _require_valid_stop_entry(self, order_type: Any, side: str, asset: str, market: str, entry: Decimal) -> None:
+        """H2 (owner approved): a STOP_MARKET entry must still be ahead of the current price (LONG: entry above it,
+        SHORT: entry below it), otherwise it would trigger at once. Without a current price it cannot be verified, so
+        it is rejected (fail closed). LIMIT and MARKET are not checked."""
+        if order_type != OrderTypeEnum.STOP_MARKET:
+            return
+        live = await self.price_service.get_cached_price(asset, market, True, allow_coingecko=False)
+        try:
+            live_d = _to_decimal(live) if live else None
+        except Exception:
+            live_d = None
+        if not live_d or live_d <= 0:
+            raise RecommendationValidationError("تعذر التحقق من السعر")
+        wrong = entry <= live_d if str(side).upper() == "LONG" else entry >= live_d
+        if wrong:
+            raise RecommendationValidationError(
+                "سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET."
+            )
+
     async def preview_recommendation_async(self, user_id: str, db_session: Session, **kwargs) -> Dict[str, Any]:
         """Read-only Core preview contract for an analyst recommendation."""
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
@@ -300,6 +319,7 @@ class CreationService:
                 raise RuntimeError("Invalid live price and no manual entry provided.")
 
         self.validate_recommendation_data(side, effective_entry, stop_loss, targets)
+        await self._require_valid_stop_entry(order_type, side, asset, market, effective_entry)
         selected_channels = set(kwargs.get("target_channel_ids") or set())
         active_channels = ChannelRepository(db_session).list_by_analyst(user.id, only_active=True)
         eligible_channels = [
@@ -366,6 +386,7 @@ class CreationService:
         
         # التحقق النهائي
         self.validate_recommendation_data(side, final_entry, sl, targets)
+        await self._require_valid_stop_entry(order_type, side, asset, market, final_entry)
         
         # تحويل الأهداف لـ JSON
         targets_db = [{'price': str(t['price']), 'close_percent': t['close_percent']} for t in targets]

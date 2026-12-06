@@ -164,3 +164,56 @@ def test_activation_event_persists_price_and_late_flag(db_session):
     assert row.status == R.ACTIVE and row.entry_activation_price == Decimal("2003") and row.entry_activation_late is True
     ev = db_session.query(RecommendationEvent).filter_by(recommendation_id=rec.id, event_type="ACTIVATED").one()
     assert ev.event_data["late"] is True and ev.event_data["activation_price"] == "2003"
+
+
+# ---- creation: STOP with entry on the wrong side of the current price is rejected (fail closed without a price)
+from unittest.mock import AsyncMock as _AM
+from tests.test_p1_unified_activation_20261206 import _service, _analyst, PAYLOAD  # noqa: E402
+from tests.test_reconcile_independent_session import registry  # noqa: E402,F401
+from capitalguard.application.services.creation_service import RecommendationValidationError  # noqa: E402
+from capitalguard.infrastructure.db.models import Recommendation as _Rec  # noqa: E402
+
+
+def _stop(side, entry, sl, tp):
+    return dict(PAYLOAD, order_type="STOP_MARKET", side=side, entry=D(entry), stop_loss=D(sl),
+                targets=[{"price": D(tp), "close_percent": 100}])
+
+
+@pytest.mark.parametrize("which", ["create", "preview"])
+@pytest.mark.parametrize("payload,live,ok", [
+    (_stop("LONG", "106", "100", "115"), 105.0, True),     # entry above price: a real stop entry
+    (_stop("LONG", "100", "95", "110"), 105.0, False),     # entry below price: would trigger at once
+    (_stop("LONG", "105", "100", "115"), 105.0, False),    # equal: wrong side
+    (_stop("SHORT", "104", "110", "95"), 105.0, True),
+    (_stop("SHORT", "106", "112", "95"), 105.0, False),
+    (_stop("LONG", "106", "100", "115"), None, False),     # no price: fail closed
+])
+def test_stop_creation_side_check(registry, monkeypatch, which, payload, live, ok):
+    s = registry()
+    svc, _ann = _service(monkeypatch)
+    svc.price_service.get_cached_price = _AM(return_value=live)
+    analyst, _ch = _analyst(s, 880100 + (0 if which == "create" else 1))
+
+    async def go():
+        if which == "create":
+            return await svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **payload)
+        return await svc.preview_recommendation_async(user_id=str(analyst.telegram_user_id), db_session=s, **payload)
+    if ok:
+        asyncio.run(go())
+        if which == "create":
+            assert s.query(_Rec).one().order_type == O.STOP_MARKET
+    else:
+        with pytest.raises(RecommendationValidationError) as ei:
+            asyncio.run(go())
+        if live is None:
+            assert "تعذر التحقق من السعر" in str(ei.value)
+        else:
+            assert "MARKET" in str(ei.value)
+
+
+def test_limit_creation_is_not_price_checked(registry, monkeypatch):
+    s = registry()
+    svc, _ann = _service(monkeypatch)
+    svc.price_service.get_cached_price = _AM(side_effect=AssertionError("LIMIT must not fetch a price"))
+    analyst, _ch = _analyst(s, 880102)
+    asyncio.run(svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **PAYLOAD))
