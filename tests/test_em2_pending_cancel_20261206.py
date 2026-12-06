@@ -157,3 +157,16 @@ def test_cancel_removes_source_trigger_and_notifies_analyst(registry):
     life.alert_service.remove_single_trigger.assert_any_await("recommendation", rec.id)
     texts = [c.args[1] for c in life.notify_reply.await_args_list]
     assert any("cancelled before activation" in t for t in texts)
+
+
+def test_cancel_covers_watchlist_follower_and_removes_its_trigger(registry):
+    """Waffar backlog: a WATCHLIST follower cancels with the source, and its trigger is removed."""
+    s = registry()
+    user, rec = _pending_rec(s, 991020)
+    trade = _trade(s, user.id, rec.id, UserTradeStatusEnum.WATCHLIST)
+    life = _lifecycle(RecommendationRepository())
+    asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
+    s.expire_all()
+    t = s.get(UserTrade, trade.id)
+    assert t.status == UserTradeStatusEnum.CANCELLED and t.pnl_percentage is None
+    life.alert_service.remove_single_trigger.assert_any_await("user_trade", trade.id)
