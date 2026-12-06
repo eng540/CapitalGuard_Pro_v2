@@ -2,17 +2,13 @@
 # src/capitalguard/interfaces/webhook/tradingview.py (v2.0 - ADR-001 Async Fix)
 """
 Webhook handler for TradingView alerts.
-✅ THE FIX (ADR-001): This handler is now asynchronous and decoupled.
-    - It no longer calls the old, non-existent `create_recommendation` function.
-    - It now calls the lightweight `create_and_publish_recommendation_async`
-      to save the signal instantly (as shadow=True).
-    - It returns HTTP 200 to TradingView *immediately*.
-    - It launches `asyncio.create_task` to run the heavy
-      `background_publish_and_index` task without blocking.
-    - This fixes the fatal error and makes TV signal ingestion instantaneous.
+Saves the signal as a shadow recommendation through `create_and_publish_recommendation_async`, names the TV
+analyst's active channels (publication goes through the outbox) and returns HTTP 200 immediately. Activation
+(is_shadow flip, trigger index, symbol feed) is scheduled by `schedule_activation_after_commit` and runs once the
+request's transaction commits.
 """
 
-from fastapi import APIRouter, Request, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Request, Depends, HTTPException
 from pydantic import BaseModel, Field
 from typing import List, Optional
 import logging
@@ -48,30 +44,10 @@ class TVSignal(BaseModel):
     order_type: str = "LIMIT" # Assume TV signals are limit orders
 
 
-async def _run_tv_background_tasks(
-    trade_service: TradeService,
-    rec_id: int,
-    user_db_id: int
-):
-    """Helper function to run the background tasks for TV webhook."""
-    try:
-        # We don't have target_channel_ids from TV,
-        # so background_publish_and_index will publish to all
-        # active channels for the TV user.
-        await trade_service.background_publish_and_index(
-            rec_id=rec_id,
-            user_db_id=user_db_id,
-            target_channel_ids=None # Publish to all linked channels
-        )
-    except Exception as e:
-        log.error("[BG Task TV Rec %s]: CRITICAL FAILURE (%s)", rec_id, type(e).__name__)
-
-
 @router.post("/tradingview")
 async def tradingview_webhook(
     payload: TVSignal,
     request: Request,
-    background_tasks: BackgroundTasks, # Use FastAPI's background tasks
     trade_service: TradeService = Depends(get_trade_service)
 ):
     # Fail closed: a webhook without a configured secret must never be accepted.

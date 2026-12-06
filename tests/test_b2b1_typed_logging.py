@@ -294,7 +294,7 @@ def test_tradingview_validation_failure_never_logs_exception_text(capsys, caplog
         ):
             with pytest.raises(Exception):
                 asyncio.run(
-                    tradingview.tradingview_webhook(payload, request, MagicMock(), trade_service)
+                    tradingview.tradingview_webhook(payload, request, trade_service)
                 )
 
     out, err = capsys.readouterr()

@@ -171,7 +171,7 @@ async def test_tradingview_activates_after_commit_through_the_outbox(registry, m
     payload = tv.TVSignal(symbol="BTCUSDT", side="LONG", entry=Decimal("100"), sl=Decimal("95"),
                           targets=[Decimal("110")])
     request = types.SimpleNamespace(headers={"X-TV-Secret": "s3cret"})
-    out = await tv.tradingview_webhook(payload, request, MagicMock(), trade_service=ts)
+    out = await tv.tradingview_webhook(payload, request, trade_service=ts)
     rec_id = out["id"]
     # session_scope exited: the webhook transaction committed, so activation ran
     assert await _drain(svc) == 1
@@ -233,6 +233,25 @@ async def test_bot_channel_picker_confirm_activates_after_handler_commit(registr
         fn = fn.__wrapped__
     await fn(types.SimpleNamespace(callback_query=query), ctx, db_session=s, db_user=analyst)
     rec_id = s.query(Recommendation).one().id
+    assert await _drain(svc) == 0
+    s.commit()
+    assert await _drain(svc) == 1
+    _assert_live(svc, announced, s, rec_id)
+
+
+async def test_savepoint_rollback_does_not_cancel_the_activation(registry, monkeypatch):
+    """after_rollback also fires for a SAVEPOINT rollback. A nested rollback after scheduling must not leave the
+    recommendation a silent shadow: only an outermost rollback cancels the activation."""
+    s = registry()
+    svc, announced = _service(monkeypatch)
+    analyst, channel = _analyst(s, 880007)
+    await svc.create_and_publish_recommendation_async(
+        str(analyst.telegram_user_id), s, **dict(PAYLOAD, target_channel_ids={channel.telegram_channel_id})
+    )
+    rec_id = s.query(Recommendation).one().id
+    svc.schedule_activation_after_commit(s, rec_id, analyst.id)
+    sp = s.begin_nested()
+    sp.rollback()  # an unrelated nested unit fails and rolls back
     assert await _drain(svc) == 0
     s.commit()
     assert await _drain(svc) == 1

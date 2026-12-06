@@ -437,11 +437,14 @@ class CreationService:
             tasks.add(task)  # strong reference: a pending task must not be garbage-collected
             task.add_done_callback(tasks.discard)
 
-        def _on_rollback(_sess) -> None:
-            state["done"] = True
+        def _on_rollback(_sess, previous_transaction) -> None:
+            # after_soft_rollback fires for SAVEPOINT rollbacks too. Only the outermost transaction going back
+            # cancels the activation; a failed nested unit leaves the creation intact and still due.
+            if previous_transaction.parent is None:
+                state["done"] = True
 
         event.listen(session, "after_commit", _on_commit)
-        event.listen(session, "after_rollback", _on_rollback)
+        event.listen(session, "after_soft_rollback", _on_rollback)
 
     # --- ROBUST BACKGROUND TASK (The Fix) ---
     async def background_publish_and_index(self, rec_id: int, user_db_id: int, target_channel_ids: Optional[Set[int]] = None):
