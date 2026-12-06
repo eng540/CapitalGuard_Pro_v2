@@ -127,6 +127,9 @@ def calculate_historical_coverage(*, requested_start: datetime, requested_end: d
     )
     if boundaries_complete and missing:
         status = CoverageStatus.GAPPED
+        # F-26: with a hole, a candle outside the expected grid (the start instant) must not fill it in the
+        # count: a gapped window never reports 1.0. Windows without holes keep the established count.
+        actual = len(normalized_times & expected_set)
     elif boundaries_complete:
         status = CoverageStatus.FULL
     else:

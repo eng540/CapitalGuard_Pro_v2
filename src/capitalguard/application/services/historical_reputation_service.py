@@ -110,6 +110,16 @@ class HistoricalReputationService:
                 HistoricalSignalEvent.replay_status == "VERIFIED",
             )
         ).scalars().all() if signals else []
+        # B19: a fill whose replay is UNVERIFIED (a candle gap came first) is still a fill. Such a signal is not
+        # "unfilled", and it contributes to no win/loss/PnL count (those use VERIFIED events only).
+        activated_any = {
+            row for row in session.execute(
+                select(HistoricalSignalEvent.signal_id).where(
+                    HistoricalSignalEvent.signal_id.in_([signal.id for signal in signals]),
+                    HistoricalSignalEvent.event_type == "ACTIVATED",
+                )
+            ).scalars().all()
+        } if signals else set()
         events_by_signal: dict[int, list[HistoricalSignalEvent]] = {signal.id: [] for signal in signals}
         for event in verified_events:
             events_by_signal.setdefault(event.signal_id, []).append(event)
@@ -122,7 +132,8 @@ class HistoricalReputationService:
             events = events_by_signal.get(signal.id, [])
             event_types = {event.event_type for event in events}
             if "ACTIVATED" not in event_types:
-                unfilled += 1
+                if signal.id not in activated_any:
+                    unfilled += 1
                 continue
             if "SL" in event_types:
                 losing += 1
