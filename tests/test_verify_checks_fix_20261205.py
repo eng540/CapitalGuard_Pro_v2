@@ -198,3 +198,54 @@ def test_new_checks_sampleable_and_no_text_leak():
     out = verify_gap(s, days=7, limit=200)
     for code in ("12c", "13a", "13b", "14"):
         _count(out, code)  # every new check has its own output line
+
+
+def test_11z_zero_pct_is_informational_and_counted_apart_from_11():
+    """A placeholder-zero pct (shares never set) is not an unobserved-pct alarm: 11z, never 11."""
+    s = _session()
+    contract = [{"price": {"value": "110"}, "close_percent": {"value": "0", "status": "INFERRED"}},
+                {"price": {"value": "120"}, "close_percent": {"value": "0", "status": "INFERRED"}}]
+    _receipt(s, 1, "eth long 100 90 110 120", _md(_plan(pcts=(0, 0)), contract))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11z") == 1
+    assert _count(out, "11") == 0
+
+
+def test_11_and_11z_per_class_on_mixed_receipts():
+    """A genuine unstated non-zero pct still flags 11; zeros on the same receipt add only 11z."""
+    s = _session()
+    zero_only = [{"price": {"value": "110"}, "close_percent": {"value": "0", "status": "INFERRED"}}]
+    _receipt(s, 1, "eth long 100 90 110", _md(_plan(pcts=(0,)), zero_only))
+    mixed = [{"price": {"value": "110"}, "close_percent": {"value": "0", "status": "INFERRED"}},
+             {"price": {"value": "120"}, "close_percent": {"value": "30", "status": "INFERRED"}}]
+    _receipt(s, 2, "eth long 100 90 110 120", _md(_plan(pcts=(0, 30)), mixed))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11") == 1   # only receipt 2's unstated 30
+    assert _count(out, "11z") == 2  # the zeros on both receipts
+
+
+def test_11z_zero_next_to_bare_zero_token_still_counts_apart():
+    """Even when a bare 0 sits near the target, a placeholder zero stays in the informational class, not 11."""
+    s = _session()
+    contract = [{"price": {"value": "110"}, "close_percent": {"value": "0", "status": "INFERRED"}}]
+    _receipt(s, 1, "eth long 100 90 110 0", _md(_plan(pcts=(0,)), contract))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11") == 0
+    assert _count(out, "11z") == 1
+
+
+def test_zero_stored_with_real_pct_in_text_is_11z_and_12c_still_catches_it():
+    """Trade-off: a stored 0 with a real share number beside its target is informational (11z) and never 11,
+    and 12c (unspecified pcts with share numbers near the targets) must still catch exactly this shape."""
+    s = _session()
+    contract = [{"price": {"value": "110"}, "close_percent": {"value": "0", "status": "INFERRED"}},
+                {"price": {"value": "120"}, "close_percent": {"value": "0", "status": "INFERRED"}}]
+    _receipt(s, 1, "eth long 100 90 110 30 120 40", _md(_plan(pcts=(0, 0)), contract))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "11z") == 1
+    assert _count(out, "11") == 0
+    assert _count(out, "12c") == 1
