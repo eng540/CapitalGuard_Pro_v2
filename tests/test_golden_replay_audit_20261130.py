@@ -507,7 +507,8 @@ def test_shift_probe_flips_a_mismatch_to_match_only_when_the_start_moves_early_e
     res = A.run_shift_probe([LONG], FP(SHIFT_CANDLES))
     row = res["rows"][0]
     assert row["base"] == "MISMATCH"
-    assert row["shifts"] == {-3: "MATCH", -2: "AMBIGUOUS", -1: "AMBIGUOUS",
+    assert row["shifts"] == {-48: "MATCH", -24: "MATCH", -12: "MATCH", -6: "MATCH",   # no candles before -3: same set as -3
+                             -3: "MATCH", -2: "AMBIGUOUS", -1: "AMBIGUOUS",
                              1: "AMBIGUOUS", 2: "MISMATCH", 3: "NO_DATA"}
     summary = A.format_shift_summary(res)
     assert "shift -3: MISMATCH->MATCH 1 [1] | MATCH->away 0" in summary
@@ -519,6 +520,7 @@ def test_shift_probe_counts_control_cards_flipping_away_from_match_with_their_id
     row = res["rows"][0]
     assert row["base"] == "MATCH"
     assert row["shifts"][-1] == row["shifts"][-3] == "MATCH"      # no earlier candles: stable
+    assert all(row["shifts"][s] == "MATCH" for s in (-48, -24, -12, -6))   # wider negative sweep: same set, stable
     assert row["shifts"][1] == "AMBIGUOUS" and row["shifts"][2] == "MISMATCH" and row["shifts"][3] == "NO_DATA"
     summary = A.format_shift_summary(res)
     assert "shift +1: MISMATCH->MATCH 0 [-] | MATCH->away 1 [2]" in summary
@@ -544,6 +546,17 @@ def test_shift_probe_shifts_the_start_by_interval_candles_and_keeps_the_end():
     assert p2.calls[0]["interval"] == "15m" and p2.calls[1]["start"] == p2.calls[0]["start"] + timedelta(minutes=30)
 
 
+def test_shift_probe_widens_the_negative_sweep_by_interval_candles_and_keeps_the_end():
+    p = FP(CTRL_CANDLES)
+    A.run_shift_probe([CTRL], p, shifts=(-48,))
+    assert p.calls[1]["start"] == T0 - timedelta(minutes=48) and p.calls[1]["end"] == p.calls[0]["end"]
+    long_card = {**CTRL, "duration_min": 3000}                       # 15m interval window
+    p2 = FP(CTRL_CANDLES)
+    A.run_shift_probe([long_card], p2, shifts=(-48,))
+    assert p2.calls[1]["start"] == p2.calls[0]["start"] - timedelta(minutes=720)   # 48 x 15m, same end
+    assert A.SHIFT_PROBE_SHIFTS == (-48, -24, -12, -6, -3, -2, -1, 1, 2, 3)        # the deployed default
+
+
 def test_shift_command_replies_with_the_probe_summary_and_stays_admin_only(monkeypatch):
     monkeypatch.setattr(admin_commands.settings, "TELEGRAM_ADMIN_CHAT_ID", "111", raising=False)
     monkeypatch.setenv("GOLDEN_AUDIT_DATA_JSON", __import__("json").dumps([CTRL]))
@@ -563,14 +576,14 @@ def test_shift_probe_records_a_failed_fetch_per_card_and_continues(monkeypatch, 
     import logging
 
     class BoomThenFine:
-        """Raises for the first card's seven calls (base + 6 shifts), serves the second card."""
+        """Raises for the first card's eleven calls (base + 10 shifts), serves the second card."""
 
         def __init__(self):
             self.n = 0
 
         def fetch(self, **kw):
             self.n += 1
-            if self.n <= 7:
+            if self.n <= 11:
                 raise RuntimeError("secret detail")
             return [c for c in CTRL_CANDLES if kw["start"] <= c.open_time <= kw["end"]], "fake"
 
