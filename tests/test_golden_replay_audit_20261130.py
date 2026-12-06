@@ -124,6 +124,14 @@ def _update(chat_id):
     return SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=m), m
 
 
+def _invoke_shift(upd):
+    async def go():
+        await admin_commands.golden_replay_shift_cmd(upd, None)
+        if admin_commands._AUDIT_TASKS:
+            await asyncio.gather(*list(admin_commands._AUDIT_TASKS))
+    asyncio.run(go())
+
+
 def test_command_is_admin_only(monkeypatch):
     monkeypatch.setattr(admin_commands.settings, "TELEGRAM_ADMIN_CHAT_ID", "111", raising=False)
     upd, m = _update(222)
@@ -471,3 +479,107 @@ def test_gap_flag_tp_is_zero_not_negative_when_the_stop_candle_wicks_through_an_
     out = A.engine_outcome(LONG, [candle(0, 105, 99), candle(1, 112, 85)])   # same candle: target 1 and the stop (ambiguous)
     assert out.final == "STOP" and out.ambiguous and out.tps_hit == 0
     assert out.tp_gap_pct == Decimal("0.00") and out.stop_gap_pct == Decimal("0.00")
+
+
+# ── window-shift probe (read-only diagnostic) ────────────────────────────────
+
+class FP:
+    """Filtering fake provider: serves only candles inside [start, end] and records every call."""
+
+    def __init__(self, candles):
+        self.candles, self.calls = candles, []
+
+    def fetch(self, **kw):
+        self.calls.append(kw)
+        return [c for c in self.candles if kw["start"] <= c.open_time <= kw["end"]], "fake"
+
+
+# Base window for LONG starts at T0 (posted 13:30, duration 30m). At base: entry at 0, TP1 at 1, no stop
+# -> NONE/1tp -> MISMATCH vs stated STOP/1tp. With the start 3 candles earlier the engine sees entry at -3,
+# TP1 at -2 and the stop at -1 -> STOP/1tp -> MATCH. Intermediate shifts land on a same-candle ambiguity.
+SHIFT_CANDLES = [candle(-3, 105, 99), candle(-2, 111, 100), candle(-1, 105, 89),
+                 candle(0, 105, 99), candle(1, 111, 100), candle(2, 105, 95)]
+CTRL_CANDLES = [candle(0, 105, 99), candle(1, 111, 100), candle(2, 105, 99.5)]
+CTRL = {**LONG, "post_id": 2, "tps": ["110"], "tp_hit_flags": [True], "exit": "110"}   # OTHER/1tp -> MATCH
+
+
+def test_shift_probe_flips_a_mismatch_to_match_only_when_the_start_moves_early_enough():
+    res = A.run_shift_probe([LONG], FP(SHIFT_CANDLES))
+    row = res["rows"][0]
+    assert row["base"] == "MISMATCH"
+    assert row["shifts"] == {-3: "MATCH", -2: "AMBIGUOUS", -1: "AMBIGUOUS",
+                             1: "AMBIGUOUS", 2: "MISMATCH", 3: "NO_DATA"}
+    summary = A.format_shift_summary(res)
+    assert "shift -3: MISMATCH->MATCH 1 [1] | MATCH->away 0" in summary
+    assert "shift -2: MISMATCH->MATCH 0 [-]" in summary
+
+
+def test_shift_probe_counts_control_cards_flipping_away_from_match_with_their_ids():
+    res = A.run_shift_probe([CTRL], FP(CTRL_CANDLES))
+    row = res["rows"][0]
+    assert row["base"] == "MATCH"
+    assert row["shifts"][-1] == row["shifts"][-3] == "MATCH"      # no earlier candles: stable
+    assert row["shifts"][1] == "AMBIGUOUS" and row["shifts"][2] == "MISMATCH" and row["shifts"][3] == "NO_DATA"
+    summary = A.format_shift_summary(res)
+    assert "shift +1: MISMATCH->MATCH 0 [-] | MATCH->away 1 [2]" in summary
+    assert "shift +2: MISMATCH->MATCH 0 [-] | MATCH->away 1 [2]" in summary
+
+
+def test_shift_probe_skips_not_comparable_cards_and_reports_the_baseline_counts():
+    res = A.run_shift_probe([{**LONG, "format": "last_price", "exit": None}, CTRL], FP(CTRL_CANDLES))
+    assert res["total"] == 1 and [r["post_id"] for r in res["rows"]] == [2]
+    summary = A.format_shift_summary(res)
+    assert "Baseline: MATCH=1" in summary and "Baseline MATCH: 2" in summary
+
+
+def test_shift_probe_shifts_the_start_by_interval_candles_and_keeps_the_end():
+    p = FP(CTRL_CANDLES)
+    A.run_shift_probe([CTRL], p, shifts=(1,))
+    base_call, shifted = p.calls
+    assert base_call["start"] == T0 and shifted["start"] == T0 + timedelta(minutes=1)
+    assert shifted["end"] == base_call["end"] and shifted["interval"] == base_call["interval"] == "1m"
+    long_card = {**CTRL, "duration_min": 3000}                       # 15m interval window
+    p2 = FP(CTRL_CANDLES)
+    A.run_shift_probe([long_card], p2, shifts=(2,))
+    assert p2.calls[0]["interval"] == "15m" and p2.calls[1]["start"] == p2.calls[0]["start"] + timedelta(minutes=30)
+
+
+def test_shift_command_replies_with_the_probe_summary_and_stays_admin_only(monkeypatch):
+    monkeypatch.setattr(admin_commands.settings, "TELEGRAM_ADMIN_CHAT_ID", "111", raising=False)
+    monkeypatch.setenv("GOLDEN_AUDIT_DATA_JSON", __import__("json").dumps([CTRL]))
+    admin_commands._AUDIT_TASKS.clear()
+    import capitalguard.infrastructure.market.historical_ohlcv_provider as mod
+    monkeypatch.setattr(mod, "BinanceHistoricalOhlcvProvider", lambda: FP(CTRL_CANDLES))
+    upd, m = _update(111)
+    _invoke_shift(upd)
+    expected = A.format_shift_summary(A.run_shift_probe([CTRL], FP(CTRL_CANDLES)))
+    assert m.sent[-1] == expected and "MISMATCH->MATCH" in expected
+    upd2, m2 = _update(222)
+    asyncio.run(admin_commands.golden_replay_shift_cmd(upd2, None))  # not an admin: silence
+    assert not m2.sent
+
+
+def test_shift_probe_records_a_failed_fetch_per_card_and_continues(monkeypatch, caplog):
+    import logging
+
+    class BoomThenFine:
+        """Raises for the first card's seven calls (base + 6 shifts), serves the second card."""
+
+        def __init__(self):
+            self.n = 0
+
+        def fetch(self, **kw):
+            self.n += 1
+            if self.n <= 7:
+                raise RuntimeError("secret detail")
+            return [c for c in CTRL_CANDLES if kw["start"] <= c.open_time <= kw["end"]], "fake"
+
+    with caplog.at_level(logging.WARNING):
+        res = A.run_shift_probe([LONG, CTRL], BoomThenFine())
+    failed, fine = res["rows"]
+    assert failed["base"] == "FETCH_FAILED" and set(failed["shifts"].values()) == {"FETCH_FAILED"}
+    assert fine["base"] == "MATCH" and fine["shifts"][1] == "AMBIGUOUS"     # the probe went on unaffected
+    summary = A.format_shift_summary(res)
+    assert "Baseline FETCH_FAILED: 1" in summary and "secret" not in summary
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "RuntimeError" in logged and "secret detail" not in logged       # the type only, never the detail
