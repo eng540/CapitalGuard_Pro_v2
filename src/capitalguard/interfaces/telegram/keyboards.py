@@ -16,7 +16,7 @@ from capitalguard.config import settings
 
 from capitalguard.domain.entities import Recommendation as RecommendationEntity, RecommendationStatus
 from capitalguard.domain.entities import UserTradeStatus
-from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 
 # ✅ R2: Import PriceService for type hinting
 if False:
@@ -184,7 +184,7 @@ class StatusDeterminer:
                 return StatusIcons.CLOSED
                 
             if status_value in [RecommendationStatus.ACTIVE.value, UserTradeStatus.ACTIVATED.value]:
-                entry_dec = _to_decimal(_get_attr(item, 'entry'))
+                entry_dec = _to_decimal(effective_entry(item))
                 sl_dec = _to_decimal(_get_attr(item, 'stop_loss'))
                 
                 if live_price is not None:
@@ -263,7 +263,7 @@ async def build_open_recs_keyboard(
         keyboard_rows = []
         for item in paginated_items:
             rec_id, asset, side = _get_attr(item, 'id'), _get_attr(item, 'asset'), _get_attr(item, 'side')
-            entry = _get_attr(item, 'entry')
+            entry = effective_entry(item)
             live_price = prices_map.get(asset)
             
             status_icon = StatusDeterminer.determine_icon(item, live_price)

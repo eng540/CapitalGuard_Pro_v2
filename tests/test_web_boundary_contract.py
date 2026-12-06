@@ -364,3 +364,39 @@ def test_materialization_conflict_lists_only_internal_unique_fields(db_session):
     assert "ENTRY" in msg
     assert "CALLERFIELD" not in msg
     assert SECRET not in msg
+
+
+@pytest.mark.asyncio
+async def test_tradingview_h2_stop_rejection_is_400(monkeypatch, caplog):
+    """H2: a wrong-side STOP_MARKET signal raises RecommendationValidationError in the
+    create path; the webhook must answer HTTP 400 (not 500) with the static detail."""
+    import contextlib
+    from decimal import Decimal as _D
+    from capitalguard.application.services.creation_service import RecommendationValidationError
+    from capitalguard.interfaces.webhook import tradingview as tv
+
+    monkeypatch.setattr(tv.settings, "TV_WEBHOOK_SECRET", "x-secret")
+    monkeypatch.setattr(tv, "session_scope", lambda: contextlib.nullcontext(object()))
+
+    analyst = types.SimpleNamespace(id=7, telegram_user_id=123, user_type=tv.UserType.ANALYST)
+    monkeypatch.setattr(tv.UserRepository, "find_by_telegram_id", lambda self, tid: analyst)
+
+    from capitalguard.infrastructure.db import repository as repo_mod
+    monkeypatch.setattr(repo_mod.ChannelRepository, "list_by_analyst", lambda self, uid, only_active=True: [])
+
+    class RejectingTradeService:
+        async def create_and_publish_recommendation_async(self, **k):
+            assert k["order_type"] == "STOP_MARKET"
+            raise RecommendationValidationError(
+                "سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET.")
+
+    payload = types.SimpleNamespace(symbol="BTCUSDT", side="long", market="Futures",
+                                    entry=_D("100"), stop_loss=_D("95"), targets=[_D("110")],
+                                    notes=None, order_type="STOP_MARKET")
+    request = types.SimpleNamespace(headers={"X-TV-Secret": "x-secret"})
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HTTPException) as ei:
+            await tv.tradingview_webhook(payload, request, RejectingTradeService())
+    assert ei.value.status_code == 400
+    assert ei.value.detail == "Invalid TradingView signal payload."
+    _assert_logs_clean(caplog)

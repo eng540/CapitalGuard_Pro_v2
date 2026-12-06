@@ -39,7 +39,7 @@ from capitalguard.domain.entities import (
 )
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing
-from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 # Type-only imports
@@ -593,7 +593,7 @@ class LifecycleService:
         actual_close = min(_to_decimal(close_percent), curr_pct)
         
         rec.open_size_percent = curr_pct - actual_close
-        pnl = float(price_return_pct(rec.entry, price, rec.side))
+        pnl = float(price_return_pct(effective_entry(rec), price, rec.side))
         
         partial_event_data = {
             "price": float(price),
@@ -995,16 +995,21 @@ class LifecycleService:
                      rec.id, None, price, s, "SL_HIT", rebuild_alerts=False
                  )
 
-    async def process_activation_event(self, item_id: int):
+    async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False):
         with session_scope() as s:
              rec = self.repo.get_for_update(s, item_id)
              if rec and rec.status == RecommendationStatusEnum.PENDING:
                  rec.status = RecommendationStatusEnum.ACTIVE
                  rec.activated_at = datetime.now(timezone.utc)
+                 event_data = {"mode": "AUTO"}
+                 if activation_price is not None:
+                     rec.entry_activation_price = _to_decimal(activation_price)
+                     rec.entry_activation_late = bool(late)
+                     event_data.update({"activation_price": str(activation_price), "late": bool(late)})
                  s.add(RecommendationEvent(
                      recommendation_id=rec.id, 
                          event_type="ACTIVATED",
-                         event_data={"mode": "AUTO"},
+                         event_data=event_data,
                      ))
 
                  # ✅ FIXED: Added await (from v106)

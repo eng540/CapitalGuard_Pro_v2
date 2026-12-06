@@ -209,3 +209,20 @@ async def test_service_inactive_channel_raises_domain_class(monkeypatch, fn):
     with pytest.raises(RecommendationValidationError) as ei:
         await getattr(_svc(), fn)("1", object(), **_KW)
     assert "channels are not active" in str(ei.value)
+
+
+@pytest.mark.asyncio
+async def test_preview_endpoint_h2_stop_rejection_text_displayed(monkeypatch):
+    """H2: the wrong-side STOP_MARKET rejection text must reach the web client unchanged."""
+    H2_TEXT = "سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET."
+
+    class Svc:
+        async def preview_recommendation_async(self, **k):
+            raise RecommendationValidationError(H2_TEXT)
+
+    monkeypatch.setattr(webapp, "resolve_webapp_actor", lambda p, r: 1)
+    monkeypatch.setattr(webapp, "session_scope", lambda: __import__("contextlib").nullcontext(object()))
+    req = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(services={"creation_service": Svc()})))
+    res = await _endpoint("/recommendations/preview")(_payload(), req)
+    assert res["error"]["code"] == "VALIDATION_ERROR"
+    assert res["error"]["message"] == H2_TEXT

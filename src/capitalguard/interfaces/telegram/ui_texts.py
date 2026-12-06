@@ -22,7 +22,7 @@ from telegram.error import BadRequest
 # --- Internal Imports ---
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
-from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -139,7 +139,7 @@ async def get_live_price(symbol: str, market: str = "Futures") -> Optional[float
 # --- CORE: Real PnL Calculator ---
 def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
     try:
-        entry = _to_decimal(_get_attr(rec, 'entry', 0))
+        entry = _to_decimal(effective_entry(rec) or 0)
         side = _get_attr(rec.side, 'value', 'LONG')
         status = _get_attr(rec, 'status')
         status_value = getattr(status, 'value', status)
@@ -263,7 +263,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             # no live price: the entry is not a current price, so no result is shown (never a 0.00% that looks real)
             return "🚀 <b>LIVE</b>\nPrice: ⚪ غير متاح"
         current_price = live_price
-        pnl_dec = price_return_pct(entry, current_price, _get_attr(rec, 'side', 'LONG'), strict=True)
+        pnl_dec = price_return_pct(_to_decimal(effective_entry(rec) or 0), current_price, _get_attr(rec, 'side', 'LONG'), strict=True)
         pnl = None if pnl_dec is None else float(pnl_dec)
         
         # ✅ FIX: Simplified Live View
