@@ -513,3 +513,12 @@ def test_audit_mark_takes_precedence_over_a_not_comparable_card():
     card = {**MARKED_MISREPORT, "format": "last_price", "exit": None}
     res = A.run_audit([card], provider=None)
     assert res["counts"] == {"MISREPORTED": 1}
+
+
+def test_audit_mark_with_a_non_text_reason_still_routes_and_the_summary_renders():
+    # an unhashable or non-text reason must not turn the whole audit into "audit failed"
+    card = {**LONG, "audit_mark": {"verdict": "MISREPORTED", "reason": ["not", "text"]}}
+    res = A.run_audit([card], provider=None)
+    assert res["rows"][0]["verdict"] == "MISREPORTED" and res["rows"][0]["reason"] is None
+    assert "Per card MISREPORTED: 1" in A.format_summary(res)
+
