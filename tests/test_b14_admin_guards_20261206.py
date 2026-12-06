@@ -208,3 +208,33 @@ def test_restore_upload_from_other_user_in_private_chat_is_refused(admin_id, tmp
     asyncio.run(ac.handle_restore_document(update, ctx))
     ctx.bot.get_file.assert_not_called()
     assert "path" not in saved
+
+
+def test_restore_upload_group_chat_with_admin_user_id_is_refused(admin_id, tmp_path, monkeypatch):
+    # Waffar #533 note 1: a user-id-only guard would let this through (user is the admin, chat is a group).
+    ctx, saved = _ctx(tmp_path, monkeypatch)
+    update = _doc_update(chat_id=-100123, user_id=555000, name="x.sql", chat_type="group")
+    asyncio.run(ac.handle_restore_document(update, ctx))
+    ctx.bot.get_file.assert_not_called()
+    assert "path" not in saved and ctx.user_data == {}
+
+
+def test_every_admin_message_and_command_handler_is_registered_with_the_private_admin_filter(monkeypatch):
+    # Waffar #533 note 2: handlers that still compare chat id are reachable only through admin_filter
+    # (username AND private chat). Pin that wiring so a new registration cannot skip it.
+    from telegram.ext import CallbackQueryHandler
+    monkeypatch.setattr(ac, "ADMIN_USERNAMES", ["adm"])
+    handlers = []
+    app = SimpleNamespace(add_handler=lambda h, *a, **k: handlers.append(h))
+    ac.register_admin_commands(app)
+    plain = [h for h in handlers if not isinstance(h, CallbackQueryHandler)]
+    assert len(plain) >= 15
+    for h in plain:
+        assert ac.admin_filter is h.filters or _contains(h.filters, ac.admin_filter), h.callback.__name__
+    assert [h for h in handlers if isinstance(h, CallbackQueryHandler)][0].callback is ac.handle_restore_confirmation
+
+
+def _contains(f, target):
+    if f is target:
+        return True
+    return any(_contains(x, target) for x in (getattr(f, a, None) for a in ("base_filter", "and_filter")) if x is not None)
