@@ -1,0 +1,273 @@
+"""P2 delivery integrity: no SENT unless Telegram succeeded (E-H1), stuck PROCESSING recovery and no
+duplicate send from a failed SENT write (E-H4), no delivery of a shadow recommendation (E-M1)."""
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+from capitalguard.infrastructure.db.models import (
+    OrderTypeEnum, PublicationDelivery, PublicationDeliveryStatus as St, PublishedMessage,
+    Recommendation, RecommendationStatusEnum,
+)
+from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+MOD = "capitalguard.application.services.publication_outbox_service.session_scope"
+
+
+def _rec(session, shadow=False):
+    r = Recommendation(
+        analyst_id=1, asset="ETHUSDT", side="SHORT", entry=Decimal("2000"), stop_loss=Decimal("2050"),
+        targets=[{"price": "1950", "close_percent": 100.0}], status=RecommendationStatusEnum.PENDING,
+        order_type=OrderTypeEnum.LIMIT, market="Futures", is_shadow=shadow,
+    )
+    session.add(r)
+    session.flush()
+    return r
+
+
+def _bind(monkeypatch, session):
+    @contextmanager
+    def scope():
+        yield session
+    monkeypatch.setattr(MOD, scope)
+
+
+def _setup(db_session, monkeypatch, op, notifier, max_attempts=3, shadow=False, payload=None):
+    rec = _rec(db_session, shadow)
+    repo = RecommendationRepository()
+    svc = PublicationOutboxService(repo, notifier, max_attempts=max_attempts)
+    if op != "CREATE":
+        db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=-1001, telegram_message_id=501))
+        d = svc.enqueue_operation(db_session, rec.id, [-1001], op, "e:1", payload=payload)[0]
+    else:
+        d = svc.enqueue_create_deliveries(db_session, rec.id, [-1001])[0]
+    db_session.flush()
+    _bind(monkeypatch, db_session)
+    return rec, repo, svc, d
+
+
+def _status(db_session, d):
+    db_session.expire_all()
+    return db_session.query(PublicationDelivery).filter_by(id=d.id).one()
+
+
+# ---- E-H1
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op,attr,payload", [
+    ("UPDATE", "edit_recommendation_card_by_ids", None),
+    ("REPLY", "post_notification_reply", {"text": "t"}),
+    ("CLOSE", "post_notification_reply", {"text": "t"}),
+])
+async def test_failed_telegram_edit_or_reply_is_never_marked_sent(db_session, monkeypatch, op, attr, payload):
+    n = MagicMock(); n.bot_username = "B"
+    setattr(n, attr, AsyncMock(return_value=False))
+    rec, repo, svc, d = _setup(db_session, monkeypatch, op, n, max_attempts=2, payload=payload)
+    r1 = await svc._deliver_one(d.id, repo._to_entity(rec))
+    assert r1["bucket"] == "retry"
+    row = _status(db_session, d)
+    assert row.status == St.RETRY.value and row.sent_at is None and row.last_error
+    r2 = await svc._deliver_one(d.id, repo._to_entity(rec))
+    assert r2["bucket"] == "failed" and _status(db_session, d).status == St.FAILED.value
+
+
+@pytest.mark.asyncio
+async def test_edit_without_a_true_result_is_not_success(db_session, monkeypatch):
+    n = MagicMock(); n.bot_username = "B"; n.edit_recommendation_card_by_ids = AsyncMock(return_value=None)
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "UPDATE", n)
+    assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "retry"
+
+
+@pytest.mark.asyncio
+async def test_notifier_without_a_true_result_is_not_success(db_session, monkeypatch):
+    n = MagicMock(); n.bot_username = "B"; n.post_notification_reply = AsyncMock(return_value=None)
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "REPLY", n, payload={"text": "t"})
+    assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "retry"
+
+
+@pytest.mark.asyncio
+async def test_real_notifier_reply_reports_success_and_failure():
+    from capitalguard.infrastructure.notify.telegram import TelegramNotifier
+    notifier = TelegramNotifier.__new__(TelegramNotifier)
+    ok = MagicMock(); ok.send_message = AsyncMock()
+    notifier.bot = ok
+    assert await notifier.post_notification_reply(-1, 5, "x") is True
+    bad = MagicMock(); bad.send_message = AsyncMock(side_effect=RuntimeError("blocked"))
+    notifier.bot = bad
+    assert await notifier.post_notification_reply(-1, 5, "x") is False
+
+
+# ---- E-H4
+@pytest.mark.asyncio
+async def test_failed_sent_write_after_telegram_success_does_not_resend(db_session, monkeypatch):
+    n = MagicMock(); n.bot_username = "B"
+    state = {"armed": False, "failed": 0}
+    async def post(*a, **k):
+        state["armed"] = True
+        return (-1001, 777)
+    n.post_to_channel = post
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "CREATE", n)
+
+    @contextmanager
+    def flaky():
+        if state["armed"] and not state["failed"]:
+            state["failed"] = 1
+            raise RuntimeError("db blip")
+        yield db_session
+    monkeypatch.setattr(MOD, flaky)
+    sent = []
+    orig = post
+    async def counting(*a, **k):
+        sent.append(1)
+        return await orig(*a, **k)
+    n.post_to_channel = counting
+    r = await svc._deliver_one(d.id, repo._to_entity(rec))
+    assert len(sent) == 1, "Telegram message must be sent once"
+    assert r["bucket"] == "success" and _status(db_session, d).status == St.SENT.value
+    assert _status(db_session, d).telegram_message_id == 777
+
+
+@pytest.mark.asyncio
+async def test_stale_processing_row_is_recovered_and_fresh_one_is_left(db_session, monkeypatch):
+    n = MagicMock(); n.bot_username = "B"; n.post_to_channel = AsyncMock(return_value=(-1001, 900))
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "CREATE", n)
+    now = datetime.now(timezone.utc)
+    db_session.query(PublicationDelivery).filter_by(id=d.id).update(
+        {"status": St.PROCESSING.value, "attempts": 1, "updated_at": now - timedelta(hours=1)})
+    db_session.flush()
+    monkeypatch.setattr(svc.repo, "get", lambda s, i: db_session.query(Recommendation).get(i))
+    assert await svc.process_due_once() == 1
+    assert _status(db_session, d).status == St.SENT.value
+    # a fresh PROCESSING row (worker still busy) must not be touched or re-sent
+    rec2 = _rec(db_session)
+    d2 = svc.enqueue_create_deliveries(db_session, rec2.id, [-1002])[0]
+    db_session.flush()
+    db_session.query(PublicationDelivery).filter_by(id=d2.id).update(
+        {"status": St.PROCESSING.value, "attempts": 1, "updated_at": now})
+    db_session.flush()
+    n.post_to_channel.reset_mock()
+    await svc.process_due_once()
+    assert _status(db_session, d2).status == St.PROCESSING.value
+    n.post_to_channel.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stale_processing_row_out_of_attempts_goes_to_failed_visibly(db_session, monkeypatch):
+    n = MagicMock(); n.bot_username = "B"; n.post_to_channel = AsyncMock(return_value=(-1001, 900))
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "CREATE", n, max_attempts=2)
+    db_session.query(PublicationDelivery).filter_by(id=d.id).update(
+        {"status": St.PROCESSING.value, "attempts": 2, "updated_at": datetime.now(timezone.utc) - timedelta(hours=1)})
+    db_session.flush()
+    await svc.process_due_once()
+    row = _status(db_session, d)
+    assert row.status == St.FAILED.value and row.last_error == "STALE_PROCESSING"
+    n.post_to_channel.assert_not_called()
+
+
+# ---- E-M1
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op,payload", [("CREATE", None), ("UPDATE", None), ("REPLY", {"text": "t"})])
+async def test_shadow_recommendation_is_not_delivered_and_attempt_not_consumed(db_session, monkeypatch, op, payload):
+    n = MagicMock(); n.bot_username = "B"
+    n.post_to_channel = AsyncMock(return_value=(-1001, 1)); n.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
+    n.post_notification_reply = AsyncMock(return_value=True)
+    rec, repo, svc, d = _setup(db_session, monkeypatch, op, n, shadow=True, payload=payload)
+    r = await svc._deliver_one(d.id, repo._to_entity(rec))
+    assert r["bucket"] == "skipped"
+    for f in (n.post_to_channel, n.edit_recommendation_card_by_ids, n.post_notification_reply):
+        f.assert_not_called()
+    row = _status(db_session, d)
+    assert row.status == St.PENDING.value and (row.attempts or 0) == 0
+    rec.is_shadow = False
+    db_session.flush()
+    r = await svc._deliver_one(d.id, repo._to_entity(rec))
+    assert r["bucket"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_shadow_that_never_activates_fails_visibly_after_grace(db_session, monkeypatch):
+    n = MagicMock(); n.bot_username = "B"; n.post_to_channel = AsyncMock(return_value=(-1001, 1))
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "CREATE", n, shadow=True)
+    db_session.query(PublicationDelivery).filter_by(id=d.id).update(
+        {"created_at": datetime.now(timezone.utc) - timedelta(hours=3)})
+    db_session.flush()
+    await svc._deliver_one(d.id, repo._to_entity(rec))
+    row = _status(db_session, d)
+    assert row.status == St.FAILED.value and row.last_error == "SHADOW_NOT_ACTIVATED"
+    n.post_to_channel.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_persistent_sent_write_failure_keeps_processing_not_retry(db_session, monkeypatch):
+    n = MagicMock(); n.bot_username = "B"
+    state = {"armed": False}
+    async def post(*a, **k):
+        state["armed"] = True
+        return (-1001, 5)
+    n.post_to_channel = post
+    rec, repo, svc, d = _setup(db_session, monkeypatch, "CREATE", n)
+
+    @contextmanager
+    def always_fail():
+        if state["armed"]:
+            raise RuntimeError("db down")
+        yield db_session
+    monkeypatch.setattr(MOD, always_fail)
+    r = await svc._deliver_one(d.id, repo._to_entity(rec))
+    monkeypatch.setattr(MOD, lambda: __import__("contextlib").nullcontext(db_session))
+    assert r["bucket"] == "failed" and r["item"]["error"] == "SENT_RECORD_FAILED"
+    assert _status(db_session, d).status == St.PROCESSING.value
+
+
+# ---- activation failure: retry plus a user notice (no silent shadow)
+def _act_svc(monkeypatch, trigger_results, flip_results=None):
+    import types
+    import capitalguard.application.services.creation_service as cs
+    from tests.test_creation_error_typing import _bg_svc, _FakeSessionCtx
+    svc = _bg_svc(monkeypatch)
+    calls = {"flip": 0, "index": 0, "notes": []}
+    flips = list(flip_results or [])
+
+    def execute(*a, **k):
+        calls["flip"] += 1
+        if flips and not flips.pop(0):
+            raise RuntimeError("db blip")
+    session = types.SimpleNamespace(execute=execute, commit=lambda: None)
+    monkeypatch.setattr(cs, "session_scope", lambda: _FakeSessionCtx(session))
+    results = list(trigger_results)
+    svc.alert_service = types.SimpleNamespace(
+        build_trigger_data_from_orm=lambda orm: results.pop(0) if results else {"asset": "X", "market": "Futures", "id": 7})
+
+    async def add(data):
+        calls["index"] += 1
+    svc.alert_service.add_trigger_data = add
+
+    async def notify(user_id, text, **k):
+        calls["notes"].append(text)
+    svc._notify_user_trade_update = notify
+    return svc, calls
+
+
+@pytest.mark.asyncio
+async def test_activation_retries_a_failed_flip_and_succeeds(monkeypatch):
+    svc, calls = _act_svc(monkeypatch, [], flip_results=[False, True])
+    assert await svc.background_publish_and_index(rec_id=7, user_db_id=1) is True
+    assert calls["flip"] == 2 and calls["index"] == 1
+    assert len(calls["notes"]) == 1 and "تعذّر" not in calls["notes"][0]
+
+
+@pytest.mark.asyncio
+async def test_activation_retries_when_trigger_data_is_missing(monkeypatch):
+    svc, calls = _act_svc(monkeypatch, [None])
+    assert await svc.background_publish_and_index(rec_id=7, user_db_id=1) is True
+    assert calls["index"] == 1 and len(calls["notes"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_activation_that_always_fails_tells_the_user_once(monkeypatch):
+    svc, calls = _act_svc(monkeypatch, [None, None, None, None])
+    assert await svc.background_publish_and_index(rec_id=7, user_db_id=1) is False
+    assert calls["flip"] == 4 and calls["index"] == 0
+    assert len(calls["notes"]) == 1 and "#7" in calls["notes"][0] and "تعذّر" in calls["notes"][0]

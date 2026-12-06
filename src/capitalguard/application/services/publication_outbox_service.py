@@ -12,6 +12,7 @@ from capitalguard.infrastructure.db.models import (
     PublicationDeliveryOperation,
     PublicationDeliveryStatus,
     PublishedMessage,
+    Recommendation,
     RecommendationChannelRef,
 )
 from capitalguard.application.services.identity_service import IdentityService
@@ -37,15 +38,34 @@ def _safe_error_code(exc: BaseException) -> str:
     return code
 
 
+class TelegramNotConfirmed(RuntimeError):
+    """Telegram did not confirm an edit or reply. Raised so the row retries instead of being marked SENT."""
+
+
+def _utc(value: Optional[datetime]) -> Optional[datetime]:
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
 
 class PublicationOutboxService:
     """Durable Telegram publication ledger and retry processor."""
 
-    def __init__(self, repo: Any, notifier: Any, max_attempts: int = 5):
+    def __init__(
+        self,
+        repo: Any,
+        notifier: Any,
+        max_attempts: int = 5,
+        processing_lease_seconds: float = 600.0,
+        shadow_grace_seconds: float = 3600.0,
+    ):
         self.repo = repo
         self.notifier = notifier
         self.max_attempts = max_attempts
+        # A PROCESSING row untouched for this long belongs to a crashed worker and is re-queued.
+        self.processing_lease_seconds = processing_lease_seconds
+        # A delivery for a shadow (not yet activated) recommendation waits at most this long.
+        self.shadow_grace_seconds = shadow_grace_seconds
         self._stop_event = asyncio.Event()
         self._worker_task: Optional[asyncio.Task] = None
 
@@ -158,6 +178,24 @@ class PublicationOutboxService:
             if delivery.status == PublicationDeliveryStatus.SENT.value:
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="SKIPPED").inc()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Already sent"}}
+            # E-M1: never deliver a recommendation that is still a shadow (not activated). Wait for activation
+            # without consuming an attempt; if it never activates, fail visibly.
+            if delivery.status in (
+                PublicationDeliveryStatus.PENDING.value, PublicationDeliveryStatus.RETRY.value
+            ):
+                is_shadow = session.query(Recommendation.is_shadow).filter(
+                    Recommendation.id == delivery.recommendation_id
+                ).scalar()
+                if is_shadow:
+                    age = (datetime.now(timezone.utc) - (_utc(delivery.created_at) or datetime.now(timezone.utc))).total_seconds()
+                    if age > self.shadow_grace_seconds:
+                        delivery.status = PublicationDeliveryStatus.FAILED.value
+                        delivery.last_error = "SHADOW_NOT_ACTIVATED"
+                        OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
+                    else:
+                        delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=10)
+                    session.commit()
+                    return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Recommendation not activated"}}
             # Atomic compare-and-set claim: only one worker can move the row from
             # PENDING/RETRY to PROCESSING. A loser (rowcount != 1) must not send.
             claimable = [
@@ -243,9 +281,11 @@ class PublicationOutboxService:
                     getattr(self.notifier, "bot_username", "CapitalGuardBot"),
                 )
                 if inspect.iscoroutinefunction(fn):
-                    await fn(*args)
+                    confirmed = await fn(*args)
                 else:
-                    await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
+                    confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
+                if confirmed is not True:
+                    raise TelegramNotConfirmed("edit not confirmed")
             elif operation in {
                 PublicationDeliveryOperation.REPLY.value,
                 PublicationDeliveryOperation.CLOSE.value,
@@ -258,29 +298,47 @@ class PublicationOutboxService:
                 fn = self.notifier.post_notification_reply
                 args = (channel_id, target_message_id, text)
                 if inspect.iscoroutinefunction(fn):
-                    await fn(*args)
+                    confirmed = await fn(*args)
                 else:
-                    await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
+                    confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
+                if confirmed is not True:
+                    raise TelegramNotConfirmed("reply not confirmed")
             else:
                 raise RuntimeError(f"Unsupported publication operation: {operation}")
 
-            with session_scope() as session:
-                delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one()
-                existing = session.query(PublishedMessage).filter_by(
-                    recommendation_id=recommendation_id,
-                    telegram_channel_id=channel_id,
-                ).one_or_none()
-                if operation == PublicationDeliveryOperation.CREATE.value and existing is None:
-                    session.add(PublishedMessage(
-                        recommendation_id=recommendation_id,
-                        telegram_channel_id=channel_id,
-                        telegram_message_id=target_message_id,
-                    ))
-                delivery.status = PublicationDeliveryStatus.SENT.value
-                delivery.telegram_message_id = target_message_id
-                delivery.sent_at = datetime.now(timezone.utc)
-                delivery.last_error = None
-                session.commit()
+            # E-H4: Telegram already accepted the message. A failed ledger write must not fall into the send-failure
+            # path below (RETRY would send a duplicate). Retry the write only; if it still fails the row stays
+            # PROCESSING and the stale-lease recovery in process_due_once takes it, visibly.
+            recorded = False
+            for _write_try in range(3):
+                try:
+                    with session_scope() as session:
+                        delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).with_for_update().one()
+                        existing = session.query(PublishedMessage).filter_by(
+                            recommendation_id=recommendation_id,
+                            telegram_channel_id=channel_id,
+                        ).one_or_none()
+                        if operation == PublicationDeliveryOperation.CREATE.value and existing is None:
+                            session.add(PublishedMessage(
+                                recommendation_id=recommendation_id,
+                                telegram_channel_id=channel_id,
+                                telegram_message_id=target_message_id,
+                            ))
+                        delivery.status = PublicationDeliveryStatus.SENT.value
+                        delivery.telegram_message_id = target_message_id
+                        delivery.sent_at = datetime.now(timezone.utc)
+                        delivery.last_error = None
+                        session.commit()
+                    recorded = True
+                    break
+                except Exception as write_exc:
+                    logger.error(
+                        "PublicationOutbox SENT record failed after Telegram accepted delivery_id=%s try=%s error=%s",
+                        delivery_id, _write_try + 1, _safe_error_code(write_exc),
+                    )
+            if not recorded:
+                OUTBOX_DELIVERIES_TOTAL.labels(operation=operation, status="SENT_RECORD_FAILED").inc()
+                return {"bucket": "failed", "item": {"channel_id": channel_id, "attempt": attempt, "error": "SENT_RECORD_FAILED"}}
             OUTBOX_DELIVERIES_TOTAL.labels(operation=operation, status="SENT").inc()
             logger.info(
                 "PublicationOutbox delivery sent delivery_id=%s recommendation_id=%s "
@@ -353,7 +411,33 @@ class PublicationOutboxService:
             ).scalar() or 0
         return snapshot
 
+    def recover_stale_processing(self) -> int:
+        """E-H4: re-queue rows a crashed worker left PROCESSING; out of attempts they become FAILED (visible)."""
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=float(self.processing_lease_seconds))
+        recovered = 0
+        with session_scope() as session:
+            rows = session.query(PublicationDelivery).filter(
+                PublicationDelivery.status == PublicationDeliveryStatus.PROCESSING.value,
+                PublicationDelivery.updated_at < cutoff,
+            ).with_for_update(skip_locked=True).all()
+            for row in rows:
+                exhausted = (row.attempts or 0) >= self.max_attempts
+                row.status = (
+                    PublicationDeliveryStatus.FAILED.value if exhausted else PublicationDeliveryStatus.RETRY.value
+                )
+                row.last_error = "STALE_PROCESSING"
+                row.next_attempt_at = datetime.now(timezone.utc)
+                OUTBOX_DELIVERIES_TOTAL.labels(operation=row.operation, status=row.status).inc()
+                logger.warning(
+                    "PublicationOutbox stale PROCESSING delivery_id=%s operation=%s attempts=%s -> %s",
+                    row.id, row.operation, row.attempts, row.status,
+                )
+                recovered += 1
+            session.commit()
+        return recovered
+
     async def process_due_once(self, limit: int = 25) -> int:
+        self.recover_stale_processing()
         with session_scope() as session:
             now = datetime.now(timezone.utc)
             deliveries = session.query(PublicationDelivery).filter(

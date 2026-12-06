@@ -41,6 +41,7 @@ def _service(monkeypatch):
     )
     svc.alert_service.add_trigger_data = AsyncMock()
     svc._notify_user_trade_update = AsyncMock()
+    svc.ACTIVATION_RETRY_DELAYS = (0, 0, 0)
     announced = AsyncMock()
     monkeypatch.setattr(cs, "_publish_symbol_event", announced)
     return svc, announced

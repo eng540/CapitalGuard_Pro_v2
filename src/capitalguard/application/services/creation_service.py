@@ -444,11 +444,33 @@ class CreationService:
         event.listen(session, "after_rollback", _on_rollback)
 
     # --- ROBUST BACKGROUND TASK (The Fix) ---
-    async def background_publish_and_index(self, rec_id: int, user_db_id: int, target_channel_ids: Optional[Set[int]] = None):
-        """
-        [Background Task - FINAL ATOMIC VERSION]
-        الهدف: ضمان التثبيت الحقيقي في قاعدة البيانات وعزل أخطاء تليجرام.
-        """
+    # Seconds to wait before each re-attempt of a failed activation (the first attempt runs at once).
+    ACTIVATION_RETRY_DELAYS = (2.0, 10.0, 30.0)
+
+    async def background_publish_and_index(self, rec_id: int, user_db_id: int, target_channel_ids: Optional[Set[int]] = None) -> bool:
+        """Activate a saved shadow recommendation, retrying a failed activation.
+
+        A failed activation used to be only logged, leaving the recommendation a silent shadow (or live but missing
+        from the trigger index). Every step is idempotent (flip, index insert, symbol announce), so a failed attempt is
+        simply repeated. If every attempt fails the analyst is told, so the failure is never silent."""
+        attempts = 1 + len(self.ACTIVATION_RETRY_DELAYS)
+        for n in range(attempts):
+            if n:
+                await asyncio.sleep(self.ACTIVATION_RETRY_DELAYS[n - 1])
+            if await self._activate_once(rec_id, user_db_id, target_channel_ids):
+                return True
+            logger.error("[BG Rec %s]: activation attempt %s/%s failed", rec_id, n + 1, attempts)
+        try:
+            await self._notify_user_trade_update(
+                user_id=user_db_id,
+                text=f"⚠️ تعذّر تفعيل التوصية #{rec_id} بعد {attempts} محاولات. التوصية محفوظة لكنها غير مفعّلة بعد. تواصل مع الدعم.",
+            )
+        except Exception as _exc:
+            _log_swallowed(logger, "creation_service:activation_failed_notice", _exc, level=logging.WARNING)
+        return False
+
+    async def _activate_once(self, rec_id: int, user_db_id: int, target_channel_ids: Optional[Set[int]] = None) -> bool:
+        """One activation attempt. True only when the flip and the trigger indexing both succeeded."""
         logger.info(f"[BG Rec {rec_id}]: Starting background process...")
         
         # تجهيز الخدمات (Fail-safe)
@@ -461,7 +483,7 @@ class CreationService:
                 rec_orm = self.repo.get(session, rec_id)
                 if not rec_orm:
                     logger.error(f"[BG Rec {rec_id}]: ORM object not found.")
-                    return
+                    return False
 
                 # 2. Publication delivery belongs exclusively to PublicationOutboxService.
                 # This compatibility task only finalizes the Core record and monitoring index.
@@ -490,16 +512,20 @@ class CreationService:
                 
                 except Exception as e:
                     logger.critical(f"[BG Rec {rec_id}]: FATAL DB ERROR during commit ({type(e).__name__})")
-                    return # لا نرسل رسالة نجاح إذا فشل التثبيت
+                    return False # لا نرسل رسالة نجاح إذا فشل التثبيت
 
                 # 4. الفهرسة (Indexing) - بعد التأكد من التثبيت
                 # هذه الخطوة تعيد قراءة البيانات النظيفة من قاعدة البيانات
+                indexed = True
                 if self.alert_service:
                     try:
                         # إعادة جلب الكائن لضمان البيانات الطازجة في جلسة جديدة (أو نفس الجلسة المجددة)
                         rec_orm_fresh = self.repo.get(session, rec_id) 
                         trigger_data = self.alert_service.build_trigger_data_from_orm(rec_orm_fresh)
-                        if trigger_data:
+                        if not trigger_data:
+                            indexed = False
+                            logger.error(f"[BG Rec {rec_id}]: No trigger data built; the trade would not be tracked.")
+                        else:
                             await self.alert_service.add_trigger_data(trigger_data)
                             logger.info(f"[BG Rec {rec_id}]: Added to Monitoring Index.")
                             # ✅ P1-FIX: إخبار PriceStreamer بالرمز الجديد فوراً
@@ -508,7 +534,11 @@ class CreationService:
                                 trigger_data.get("market", "Futures"),
                             )
                     except Exception as e:
+                        indexed = False
                         logger.error(f"[BG Rec {rec_id}]: Indexing failed (Non-fatal) ({type(e).__name__})")
+
+                if not indexed:
+                    return False  # live row without a trigger index must be retried, not announced as success
 
                 # 5. إشعار المحلل (فقط إذا نجح التثبيت)
                 try:
@@ -518,9 +548,11 @@ class CreationService:
                     
                     await self._notify_user_trade_update(user_id=user_db_id, text=msg)
                 except Exception as _exc: _log_swallowed(logger, "creation_service:467", _exc, level=logging.WARNING)
+                return True
 
         except Exception as e:
             logger.error(f"[BG Rec {rec_id}]: UNHANDLED CRASH ({type(e).__name__})")
+            return False
 
     # --- Public API - Create Trade (Trader) ---
     async def create_trade_from_forwarding_async(
