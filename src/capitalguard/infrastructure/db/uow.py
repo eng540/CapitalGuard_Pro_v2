@@ -94,7 +94,19 @@ def session_scope() -> Generator[Session, None, None]:
     """
     Provide a transactional scope around a series of operations.
     This handles session creation, commit, rollback, and closing.
+
+    F-63: a session_scope opened while a session already exists in this task
+    scope used to reuse that session and its exit committed and removed
+    (closed) the OUTER session, so the outer unit of work lost rollback and
+    its uncommitted changes leaked. A nested scope now yields the existing
+    session as-is and exits without commit, rollback or remove: the outer
+    unit of work keeps sole ownership of the transaction. For a separate
+    short read, use independent_read_session().
     """
+    _registry = getattr(SessionScoped, "registry", None)  # absent on test doubles of SessionScoped
+    if _registry is not None and _registry.has():
+        yield SessionScoped()
+        return
     session = SessionScoped()
     log.debug(f"Session {id(session)} opened.")
     try:

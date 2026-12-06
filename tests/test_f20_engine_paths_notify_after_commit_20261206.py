@@ -35,7 +35,13 @@ D = Decimal
 
 def _service(events):
     notifier = MagicMock()
-    notifier.send_private_text = AsyncMock(side_effect=lambda *a, **k: events.append("SEND"))
+
+    def _record(*a, **k):
+        text = a[1] if len(a) > 1 else k.get("text", "")
+        title = str(text).splitlines()[0] if text else ""
+        events.append(f"SEND|{title}")
+
+    notifier.send_private_text = AsyncMock(side_effect=_record)
     return LifecycleService(repo=RecommendationRepository(), notifier=notifier)
 
 
@@ -86,10 +92,11 @@ def _setup(registry, monkeypatch, status, **overrides):
 
 
 def _assert_commit_before_any_send(events, min_sends=1):
-    sends = events.count("SEND")
+    sends = sum(1 for e in events if str(e).startswith("SEND"))
     assert sends >= min_sends, f"expected at least {min_sends} send(s), got {events}"
     assert "COMMIT" in events, f"expected a commit, got {events}"
-    assert events.index("COMMIT") < events.index("SEND"), (
+    first_send = next(i for i, e in enumerate(events) if str(e).startswith("SEND"))
+    assert events.index("COMMIT") < first_send, (
         f"notification sent before the transaction committed: {events}"
     )
 
@@ -145,6 +152,12 @@ async def test_tp_hit_final_both_notices_after_commit(registry, monkeypatch):
 
     with uow.session_scope() as s:
         assert s.get(UserTrade, trade_id).status == UserTradeStatus.CLOSED
+    # Exact pin (Waffar): the commit precedes the first send, and the sends are
+    # exactly the TP notice followed by the Final notice, in that order, no
+    # duplicates. A swapped order, a third notice or a send before the commit
+    # all fail this. (A trailing COMMIT is the scope's own exit commit.)
+    sends = [e.split("|", 1)[1] for e in events if str(e).startswith("SEND|")]
+    assert sends == ["🎯 TP2 Hit", "🏆 Final Target Hit"], events
     _assert_commit_before_any_send(events, min_sends=2)
 
 
