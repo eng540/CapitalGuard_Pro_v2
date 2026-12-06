@@ -11,7 +11,7 @@ import pytest
 from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.infrastructure.db.models import (
-    Recommendation, RecommendationEvent, RecommendationStatusEnum, UserTrade, UserTradeStatusEnum,
+    Recommendation, RecommendationEvent, RecommendationStatusEnum, UserTrade, UserTradeEvent, UserTradeStatusEnum,
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 from tests.test_reconcile_independent_session import registry  # noqa: F401
@@ -106,3 +106,54 @@ def test_system_reason_on_pending_keeps_final_close_path(registry):
     row = s.get(Recommendation, rec.id)
     assert row.status == RecommendationStatusEnum.CLOSED and row.exit_price == D("59565")
     assert "FINAL_CLOSE" in _events(s, rec.id)
+
+
+def _trade(s, user_id, rec_id, status):
+    t = UserTrade(user_id=user_id, source_recommendation_id=rec_id, source_type="TRACKED_RECOMMENDATION",
+                  asset="BTCUSDT", side="LONG", entry=D("60165"), stop_loss=D("59565"),
+                  targets=[{"price": "60950", "close_percent": 100.0}],
+                  status=status, open_size_percent=D("100"))
+    s.add(t)
+    s.commit()
+    return t
+
+
+def _cancelled_events(s, trade_id):
+    s.expire_all()
+    return s.query(UserTradeEvent).filter_by(user_trade_id=trade_id, event_type="SOURCE_CANCELLED").count()
+
+
+def test_cancel_skips_activated_follower(registry):
+    """A live (ACTIVATED) follower position is the follower's own: a source cancel must not
+    liquidate or rewrite it (mirror-trading practice: cancellation covers pending copy
+    instructions only)."""
+    s = registry()
+    user, rec = _pending_rec(s, 991010)
+    trade = _trade(s, user.id, rec.id, UserTradeStatusEnum.ACTIVATED)
+    life = _lifecycle(RecommendationRepository())
+    asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
+    s.expire_all()
+    t = s.get(UserTrade, trade.id)
+    assert t.status == UserTradeStatusEnum.ACTIVATED and t.open_size_percent == D("100")
+    assert _cancelled_events(s, trade.id) == 0
+
+
+def test_cancel_skips_already_cancelled_follower(registry):
+    """An already CANCELLED follower gets no duplicate event or notification."""
+    s = registry()
+    user, rec = _pending_rec(s, 991011)
+    trade = _trade(s, user.id, rec.id, UserTradeStatusEnum.CANCELLED)
+    life = _lifecycle(RecommendationRepository())
+    asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
+    assert _cancelled_events(s, trade.id) == 0
+
+
+def test_cancel_removes_source_trigger_and_notifies_analyst(registry):
+    s = registry()
+    user, rec = _pending_rec(s, 991012)
+    life = _lifecycle(RecommendationRepository())
+    life.notify_reply = AsyncMock()
+    asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
+    life.alert_service.remove_single_trigger.assert_any_await("recommendation", rec.id)
+    texts = [c.args[1] for c in life.notify_reply.await_args_list]
+    assert any("cancelled before activation" in t for t in texts)

@@ -464,8 +464,13 @@ class LifecycleService:
         ).with_for_update().all()
         for trade in followers:
             if event_type == "SOURCE_CANCELLED":
-                # E-M2: the source was cancelled before activation; the follower cancels too and
-                # never records a market result (same shape as cancel_pending_user_trade_async).
+                # E-M2: cancel only followers that never activated. An ACTIVATED follower is a live
+                # position owned by the follower; cancelling the source must not liquidate or rewrite
+                # it (mirror-trading practice: cancellation covers pending copy instructions; filled
+                # positions are managed separately). An already CANCELLED follower is skipped so no
+                # duplicate event or notification is written.
+                if trade.status not in (UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST):
+                    continue
                 trade.status = UserTradeStatusEnum.CANCELLED
                 trade.close_price = None
                 trade.pnl_percentage = None
