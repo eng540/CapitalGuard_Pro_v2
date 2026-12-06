@@ -747,6 +747,15 @@ class LifecycleService:
             if new_entry <= 0: 
                 raise ValueError("Entry must be positive")
             if rec.entry != new_entry:
+                # Same geometry rules as creation, checked BEFORE any assignment so a rejection saves nothing.
+                from capitalguard.application.services.creation_service import CreationService
+                CreationService.__new__(CreationService)._validate_recommendation_data(
+                    rec.side,
+                    new_entry,
+                    _to_decimal(rec.stop_loss),
+                    [{'price': _to_decimal(t.get('price')), 'close_percent': t.get('close_percent', 0.0)}
+                     for t in (rec.targets or [])],
+                )
                 rec.entry = new_entry
                 updated = True
         if new_notes is not None:
