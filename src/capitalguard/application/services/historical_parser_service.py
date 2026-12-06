@@ -132,10 +132,33 @@ class HistoricalParserService:
 
     _LEVERAGE = re.compile(r"(?<![\w.])([0-9]{1,3})\s*[xX\u00d7](?![\w])")
 
+    _KEYWORD_LEVERAGE = re.compile(
+        r"(?:leverage|lev|\u0631\u0627\u0641\u0639\u0629|\u0631\u0627\u0641\u0639\u0647)"
+        r"\s*[:=]?\s*([0-9]{1,3})\s*[xX\u00d7]?(?![\w])"
+        r"|(?<![\w.])([0-9]{1,3})\s*[xX\u00d7]\s*(?:leverage|lev)",
+        re.IGNORECASE)
+
     def _stated_leverage(self, raw_text: str) -> Decimal | None:
-        """A stated leverage like "20x" / "20X" / "20×" in the raw text, else None."""
-        m = self._LEVERAGE.search(raw_text or "")
-        return Decimal(m.group(1)) if m else None
+        """A stated leverage like "20x" / "20X" / "20×", else None.
+
+        Anchored so an unrelated "Nx" elsewhere in the card ("volume up 2x") is never read as
+        leverage: an explicit leverage/lev/رافعة keyword wins first, otherwise only a bare "Nx"
+        on the headline line (the one carrying LONG/SHORT) counts. "0x" means unleveraged."""
+        text = raw_text or ""
+        m = self._KEYWORD_LEVERAGE.search(text)
+        value: Decimal | None = None
+        if m:
+            value = Decimal(next(g for g in m.groups() if g))
+        else:
+            for line in text.split("\n"):
+                if re.search(r"(?i)(?<![\w])(LONG|SHORT)(?![\w])", line):
+                    lm = self._LEVERAGE.search(line)
+                    if lm:
+                        value = Decimal(lm.group(1))
+                    break
+        if value is None or value <= 0:
+            return None
+        return value
 
     def _brackets_are_gains(self, raw_text: str, matches: list) -> bool:
         """True when the bracketed percentages on the target lines are each the target's own gain

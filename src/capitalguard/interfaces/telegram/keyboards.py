@@ -184,7 +184,13 @@ class StatusDeterminer:
             if status_value == UserTradeStatus.CANCELLED.value:
                 return StatusIcons.CANCELLED
 
-            if status_value == RecommendationStatus.CLOSED.value: 
+            if status_value == RecommendationStatus.CLOSED.value:
+                # A recommendation cancelled before activation is CLOSED with a PENDING_CANCELLED
+                # event (no entry, no result). Show the same cancelled icon a cancelled user
+                # trade gets, not the closed-with-result check.
+                for _ev in (_get_attr(item, 'events') or []):
+                    if 'PENDING_CANCELLED' in str(_get_attr(_ev, 'event_type') or '').upper():
+                        return StatusIcons.CANCELLED
                 return StatusIcons.CLOSED
                 
             if status_value in [RecommendationStatus.ACTIVE.value, UserTradeStatus.ACTIVATED.value]:

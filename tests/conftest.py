@@ -81,6 +81,9 @@ def services(db_session):
 # message used to surface inside an unrelated later test (the webapp validation
 # boundary flake). This guard collects garbage at the end of every test, so the
 # message is raised in the test that leaked the task, and fails that test.
+# Known limit: a task leaked on a loop kept alive by asyncio.set_event_loop() is
+# never destroyed (the policy thread-local holds the loop), so this guard cannot
+# see that shape. Create loops without set_event_loop() and close them.
 # ---------------------------------------------------------------------------
 import gc
 import logging
