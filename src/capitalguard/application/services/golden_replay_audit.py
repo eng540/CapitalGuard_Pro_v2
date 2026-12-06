@@ -267,11 +267,16 @@ def shifted_verdict(card: dict, provider, shift: int, *, market: str = "FUTURES"
     start, end = win
     iv = interval_for(start, end)
     step = timedelta(minutes=1 if iv == "1m" else 15)
-    candles, _endpoint = provider.fetch(asset=card.get("asset", "BTCUSDT"), market=market, interval=iv,
-                                        start=start + shift * step, end=end, limit=1500)
-    if not candles:
-        return "NO_DATA"
-    return compare(stated, engine_outcome(card, candles))
+    try:
+        candles, _endpoint = provider.fetch(asset=card.get("asset", "BTCUSDT"), market=market, interval=iv,
+                                            start=start + shift * step, end=end, limit=1500)
+        if not candles:
+            return "NO_DATA"
+        return compare(stated, engine_outcome(card, candles))
+    except Exception as exc:  # noqa: BLE001 - one failed fetch records FETCH_FAILED for the card; the probe continues
+        logger.warning("golden shift probe fetch failed: post_id=%s shift=%s error_type=%s",
+                       card.get("post_id"), shift, type(exc).__name__)
+        return "FETCH_FAILED"
 
 
 def run_shift_probe(cards: list[dict], provider, *, shifts=SHIFT_PROBE_SHIFTS, market: str = "FUTURES") -> dict:

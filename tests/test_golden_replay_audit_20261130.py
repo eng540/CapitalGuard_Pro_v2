@@ -557,3 +557,29 @@ def test_shift_command_replies_with_the_probe_summary_and_stays_admin_only(monke
     upd2, m2 = _update(222)
     asyncio.run(admin_commands.golden_replay_shift_cmd(upd2, None))  # not an admin: silence
     assert not m2.sent
+
+
+def test_shift_probe_records_a_failed_fetch_per_card_and_continues(monkeypatch, caplog):
+    import logging
+
+    class BoomThenFine:
+        """Raises for the first card's seven calls (base + 6 shifts), serves the second card."""
+
+        def __init__(self):
+            self.n = 0
+
+        def fetch(self, **kw):
+            self.n += 1
+            if self.n <= 7:
+                raise RuntimeError("secret detail")
+            return [c for c in CTRL_CANDLES if kw["start"] <= c.open_time <= kw["end"]], "fake"
+
+    with caplog.at_level(logging.WARNING):
+        res = A.run_shift_probe([LONG, CTRL], BoomThenFine())
+    failed, fine = res["rows"]
+    assert failed["base"] == "FETCH_FAILED" and set(failed["shifts"].values()) == {"FETCH_FAILED"}
+    assert fine["base"] == "MATCH" and fine["shifts"][1] == "AMBIGUOUS"     # the probe went on unaffected
+    summary = A.format_shift_summary(res)
+    assert "Baseline FETCH_FAILED: 1" in summary and "secret" not in summary
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "RuntimeError" in logged and "secret detail" not in logged       # the type only, never the detail
