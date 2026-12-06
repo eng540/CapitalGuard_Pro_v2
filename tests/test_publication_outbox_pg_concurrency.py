@@ -14,11 +14,9 @@ Server selection (self-contained, no shared conftest changes):
     throw-away local PostgreSQL in a temp dir.
 Otherwise every test is skipped (never silently passes).
 
-Status: atomic-claim invariants are enforced as normal tests. Tests marked
-`B5_BASELINE` (stale PROCESSING recovery, owner decision O1 pending) encode invariants the
-current implementation does NOT satisfy. They are strict-xfail by default so the
-suite stays green and flips loudly once the implementation is fixed. Run with
-CG_B5_ENFORCE=1 to execute them as ordinary failing/passing tests.
+Status: atomic-claim and stale PROCESSING recovery invariants are enforced as normal tests
+(the stale-PROCESSING test was a strict-xfail baseline until the sweep recovered such rows; the first
+real-PostgreSQL CI run found it passing, so the marker was removed).
 
 NOT covered (owner decision O1, ambiguous outcome after a crash between the
 Telegram send and the SENT commit): whether a stale PROCESSING row is re-sent,
@@ -50,10 +48,6 @@ from capitalguard.infrastructure.db.models import (
 from capitalguard.infrastructure.db.models.base import Base
 
 SVC = "capitalguard.application.services.publication_outbox_service"
-ENFORCE = bool(os.environ.get("CG_B5_ENFORCE"))
-B5_BASELINE = pytest.mark.xfail(
-    not ENFORCE, strict=True, reason="B5 baseline: invariant not implemented yet"
-)
 CHANNEL = -100123
 
 
@@ -290,7 +284,6 @@ def test_two_process_due_once_workers_same_pending_row_only_one_send(pg):
     assert _row(pg, delivery_id).status == PublicationDeliveryStatus.SENT.value
 
 
-@B5_BASELINE
 def test_stale_processing_row_is_not_stranded_forever(pg):
     """Lease recovery: a worker died after claiming (row PROCESSING, untouched
     for a day). The row must be re-examined by the next sweep and leave
