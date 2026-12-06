@@ -275,10 +275,12 @@ class HistoricalWebIntakeService:
                 continue
             raw_text = item.get("raw_text")
             raw_text = str(raw_text) if raw_text is not None else None
-            if raw_text is not None and len(raw_text) > self.MAX_TEXT_LENGTH:
-                raw_text = raw_text[: self.MAX_TEXT_LENGTH]
             media = item.get("media") if isinstance(item.get("media"), dict) else None
             content_hash = self._content_hash(raw_text, media)
+            # F-61: an oversized text is rejected visibly, never cut and then read as if complete.
+            text_too_long = raw_text is not None and len(raw_text) > self.MAX_TEXT_LENGTH
+            if text_too_long:
+                raw_text = raw_text[: self.MAX_TEXT_LENGTH]
             source_chat_id = self._safe_int(item.get("source_chat_id"))
             source_message_id = self._safe_int(item.get("source_message_id"))
             revision = max(0, self._safe_int(item.get("source_message_revision")) or 0)
@@ -303,7 +305,10 @@ class HistoricalWebIntakeService:
             }
             status = "STAGED"
             rejection_reason = None
-            if content_hash in seen_hashes:
+            if text_too_long:
+                status = "REJECTED"
+                rejection_reason = f"raw_text exceeds {self.MAX_TEXT_LENGTH} characters; item not read"
+            elif content_hash in seen_hashes:
                 status = "DUPLICATE"
                 rejection_reason = "Duplicate content within intake batch"
             seen_hashes.add(content_hash)
@@ -328,7 +333,7 @@ class HistoricalWebIntakeService:
             )
             session.add(receipt)
             session.flush()
-            if status == "DUPLICATE":
+            if status in ("DUPLICATE", "REJECTED"):
                 rejected += 1
                 continue
 
