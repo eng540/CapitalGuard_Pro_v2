@@ -471,6 +471,7 @@ class RecommendationRepository:
                     "profit_stop_mode": getattr(rec, 'profit_stop_mode', 'NONE'),
                     "profit_stop_price": self._to_decimal(getattr(rec, 'profit_stop_price', None)),
                     "profit_stop_trailing_value": self._to_decimal(getattr(rec, 'profit_stop_trailing_value', None)),
+                    "profit_stop_trailing_unit": getattr(rec, 'profit_stop_trailing_unit', None),
                     "profit_stop_active": getattr(rec, 'profit_stop_active', False),
                     "original_published_at": None,
                 }
@@ -496,7 +497,7 @@ class RecommendationRepository:
                     "asset": trade.asset, "side": trade.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
                     "status": trade.status, "order_type": OrderTypeEnum.LIMIT, "market": "Futures",
                     "processed_events": {e.event_type for e in trade.events},
-                    "profit_stop_mode": "NONE", "profit_stop_price": None, "profit_stop_trailing_value": None, "profit_stop_active": False,
+                    "profit_stop_mode": "NONE", "profit_stop_price": None, "profit_stop_trailing_value": None, "profit_stop_trailing_unit": None, "profit_stop_active": False,
                     "original_published_at": trade.original_published_at,
                     "close_fill_ok": user_trade_close_fill_ok(trade),
                 }
