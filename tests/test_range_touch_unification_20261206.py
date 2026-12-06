@@ -51,8 +51,12 @@ def test_shared_statics_equal_both_pre_unification_implementations_on_every_plac
 
 def test_shared_statics_normalize_the_side_like_the_old_macro_implementation():
     c = candle(110, 90)
+    # Levels 85/115 sit OUTSIDE the range, where the LONG and SHORT branches disagree (e.g. target 115:
+    # LONG high>=115 is False, SHORT low<=115 is True) — so a dropped str().upper() flips the answer.
     for side in ("long", "Long", None, ""):                    # the old ~L703 normalized with str().upper()
         for is_stop in (True, False):
-            expected = old_macro_range_touches(side, c, Decimal(100), is_stop=is_stop)
-            got = S._candle_stop_hit(side, c, Decimal(100)) if is_stop else S._candle_target_hit(side, c, Decimal(100))
-            assert got == expected
+            for level in (85, 115):
+                expected = old_macro_range_touches(side, c, Decimal(level), is_stop=is_stop)
+                got = (S._candle_stop_hit(side, c, Decimal(level)) if is_stop
+                       else S._candle_target_hit(side, c, Decimal(level)))
+                assert got == expected
