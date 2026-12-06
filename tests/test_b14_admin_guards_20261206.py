@@ -66,3 +66,47 @@ def test_historical_review_rejects_group_admin_chat(admin_id):
     raw = hfh.historical_forward_review_cmd.__wrapped__.__wrapped__
     asyncio.run(raw(update, context, MagicMock(), SimpleNamespace(id=1)))
     assert "restricted to administration" in update.message.reply_text.await_args.args[0]
+
+
+def test_historical_ingest_rejects_group_admin_chat(admin_id):
+    update = _update(chat_id=555000, user_id=555000, chat_type="group")
+    raw = hfh.historical_forward_ingest_cmd.__wrapped__.__wrapped__
+    asyncio.run(raw(update, SimpleNamespace(args=["1"]), MagicMock(), SimpleNamespace(id=1)))
+    assert "restricted to administration" in update.message.reply_text.await_args.args[0]
+
+
+def test_allowed_admin_only_in_private_chat(admin_id):
+    analyst = SimpleNamespace(user_type=hfh.UserType.ANALYST)
+    plain = SimpleNamespace(user_type=hfh.UserType.TRADER)
+    assert hfh._allowed(None, _update(555000, 555000)) is True
+    assert hfh._allowed(None, _update(555000, 555000, chat_type="group")) is False
+    assert hfh._allowed(None, _update(555000, 999)) is False
+    assert hfh._allowed(analyst, _update(1, 1, chat_type="group")) is True
+    assert hfh._allowed(plain, _update(1, 1)) is False
+
+
+def test_admin_filter_is_private_only():
+    """The admin handler filter must include ChatType.PRIVATE and it must reject a group message."""
+    import datetime
+    from telegram import Chat, Message, Update, User
+    from telegram.ext import filters
+
+    parts = []
+    stack = [ac.admin_filter]
+    while stack:
+        f = stack.pop()
+        sub = [getattr(f, a, None) for a in ("base_filter", "and_filter")]
+        sub = [x for x in sub if x is not None]
+        if sub:
+            stack.extend(sub)
+        else:
+            parts.append(f)
+    assert any(p is filters.ChatType.PRIVATE for p in parts)
+
+    def upd(chat_type):
+        chat = Chat(id=1, type=chat_type)
+        msg = Message(1, datetime.datetime.now(datetime.timezone.utc), chat, from_user=User(1, "a", False))
+        return Update(1, message=msg)
+
+    assert filters.ChatType.PRIVATE.check_update(upd("private"))
+    assert not filters.ChatType.PRIVATE.check_update(upd("group"))
