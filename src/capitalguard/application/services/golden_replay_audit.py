@@ -250,11 +250,12 @@ def format_summary(result: dict) -> str:
 
 # ── Window-shift probe (read-only diagnostic) ─────────────────────────────────
 # Tests hypothesis H1 (the window start is estimated from the card duration): shift the window START by
-# +/-1..3 candles of the card's own audit interval (the end is unchanged) and count verdict flips.
+# +/-1..3 candles of the card's own audit interval (the end is unchanged) and count verdict flips, plus
+# a wider negative sweep (-6/-12/-24/-48) for stops touched minutes before the estimated window start.
 # A MISMATCH->MATCH flip under a small shift supports H1 for that card; MATCH control cards flipping
 # away under the same shifts measure window sensitivity instead. Never used in any verdict.
 
-SHIFT_PROBE_SHIFTS = (-3, -2, -1, 1, 2, 3)
+SHIFT_PROBE_SHIFTS = (-48, -24, -12, -6, -3, -2, -1, 1, 2, 3)
 MATCH_FAMILY = {"MATCH", "MATCH_ENGINE_ONLY_MORE_TPS"}
 
 
