@@ -259,6 +259,23 @@ def routed_call(timeout=None):
 
 
 
+MAX_RETRY_HINT_SECONDS = 86400.0  # a provider retry hint is honored at most 24h out
+
+
+def _error_obj(body) -> dict:
+    """The provider's `error` object, whether the body is a dict ({"error": {...}}) or a list wrapping one
+    ([{"error": {...}}], which Google uses on some endpoints). Anything else gives {}. Never raises."""
+    try:
+        if isinstance(body, list):
+            body = next((x for x in body if isinstance(x, dict) and isinstance(x.get("error"), dict)), None)
+        if isinstance(body, dict):
+            err = body.get("error")
+            return err if isinstance(err, dict) else {}
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+        log.warning("AI error object unreadable: error_type=%s", type(exc).__name__)
+    return {}
+
+
 def _retry_hint_seconds(headers, body) -> Optional[float]:
     """The provider's own retry hint for a 429: the Retry-After header (seconds) or a Google-style RetryInfo
     retryDelay ("12.5s") in the error body. Unparsable means no hint. Never raises."""
@@ -268,7 +285,7 @@ def _retry_hint_seconds(headers, body) -> Optional[float]:
     except AttributeError:
         candidates.append(None)
     try:
-        for item in (((body or {}).get("error") or {}).get("details") or []):
+        for item in (_error_obj(body).get("details") or []):
             if isinstance(item, dict):
                 candidates.append(item.get("retryDelay"))
     except (TypeError, AttributeError):
@@ -277,9 +294,14 @@ def _retry_hint_seconds(headers, body) -> Optional[float]:
         if raw is None or not str(raw).strip():
             continue
         try:
-            return max(0.0, float(str(raw).strip().rstrip("s")))
+            val = float(str(raw).strip().rstrip("s"))
         except ValueError:
             log.warning("AI provider retry hint unreadable")
+            continue
+        if val != val:   # NaN: not a usable hint, the normal spacing stays
+            log.warning("AI provider retry hint unreadable")
+            continue
+        return min(max(0.0, val), MAX_RETRY_HINT_SECONDS)   # never negative, never beyond 24h
     return None
 
 
@@ -287,7 +309,7 @@ def _quota_id(body) -> Optional[str]:
     """The quota id from a Google-style QuotaFailure detail, for rate-limit logs only (never keys or user text)."""
     found = None
     try:
-        for item in (((body or {}).get("error") or {}).get("details") or []):
+        for item in (_error_obj(body).get("details") or []):
             if not isinstance(item, dict):
                 continue
             for violation in (item.get("violations") or []):
@@ -303,7 +325,7 @@ def _error_detail_types(body) -> str:
     These are fixed protocol identifiers, never content. Never raises."""
     names = set()
     try:
-        for item in (((body or {}).get("error") or {}).get("details") or []):
+        for item in (_error_obj(body).get("details") or []):
             if isinstance(item, dict) and item.get("@type"):
                 names.add(str(item["@type"]).rsplit("/", 1)[-1][:80])
     except (TypeError, AttributeError):
@@ -315,7 +337,7 @@ def _mentions_retry(body) -> bool:
     """True when error.message contains the word "retry" (case-insensitive). A boolean only, never the text.
     Never raises."""
     try:
-        msg = ((body or {}).get("error") or {}).get("message")
+        msg = _error_obj(body).get("message")
         return isinstance(msg, str) and "retry" in msg.lower()
     except (TypeError, AttributeError):
         return False
@@ -469,7 +491,7 @@ async def _post_with_retries(url, headers, payload):
                 # The provider's own wait hint travels with the failure so the router and the caller can rest for
                 # the provider's real window instead of the fixed cooldown. Diagnostics are numbers and tokens
                 # only; never the body or a sensitive header.
-                last_hint = _retry_hint_seconds(getattr(resp, "headers", None), body if isinstance(body, dict) else None)
+                last_hint = _retry_hint_seconds(getattr(resp, "headers", None), body)
                 last_diag = _rate_limit_diag(getattr(resp, "headers", None), body, resp.text)
             if 200 <= resp.status_code < 300 and body is not None:
                 return True, body, resp.status_code, last_text, None, None
