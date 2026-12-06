@@ -94,7 +94,19 @@ def session_scope() -> Generator[Session, None, None]:
     """
     Provide a transactional scope around a series of operations.
     This handles session creation, commit, rollback, and closing.
+
+    F-63: a session_scope opened while a session already exists in this task
+    scope reuses that session and its exit commits and removes (closes) the
+    OUTER session, so the outer unit of work loses rollback and its
+    uncommitted changes leak. Nested scopes are refused instead. Inside an
+    active unit of work, pass the active session along; for a separate short
+    read, use independent_read_session().
     """
+    if SessionScoped.registry.has():
+        raise RuntimeError(
+            "nested session_scope in the same task scope is forbidden: its exit would commit and close "
+            "the outer session; pass the active session instead or use independent_read_session for reads"
+        )
     session = SessionScoped()
     log.debug(f"Session {id(session)} opened.")
     try:

@@ -1,0 +1,52 @@
+# tests/test_f63_nested_session_scope_guard_20261206.py
+"""F-63: a session_scope nested in the same task scope must be refused.
+
+The repro (docs/engineering-takeover/repro/repro_f63_nested_session_scope.py)
+shows the nested scope reuses the outer scoped Session and its exit commits
+and removes it: the outer unit of work loses rollback and its uncommitted
+changes leak to other connections. The guard raises instead, and the outer
+session keeps working afterwards. Removing the guard fails tests 1 and 4.
+"""
+import pytest
+from sqlalchemy import text
+
+from capitalguard.infrastructure.db import uow
+
+from tests.test_reconcile_independent_session import registry  # noqa: F401  (real registry fixture + DB cleanup)
+
+
+def test_nested_session_scope_raises_and_outer_survives(registry):  # noqa: F811
+    with uow.session_scope() as outer:
+        with pytest.raises(RuntimeError, match="nested session_scope"):
+            with uow.session_scope():
+                pass
+        # the outer session is untouched by the refused attempt
+        outer.execute(text("SELECT 1"))
+        assert uow.SessionScoped.registry.has()
+
+
+def test_sequential_scopes_are_fine(registry):  # noqa: F811
+    with uow.session_scope():
+        pass
+    with uow.session_scope():
+        pass
+
+
+def test_independent_read_session_allowed_inside_scope(registry):  # noqa: F811
+    with uow.session_scope():
+        with uow.independent_read_session() as reader:
+            reader.execute(text("SELECT 1"))
+
+
+def test_guard_covers_uow_transaction_pattern(registry):  # noqa: F811
+    # What uow_transaction does: a session is registered in the task scope
+    # before any service runs. A service opening session_scope() in that state
+    # must be refused too (this is the exact shape of the F-63 repro).
+    handler_session = uow.SessionScoped()
+    try:
+        with pytest.raises(RuntimeError, match="nested session_scope"):
+            with uow.session_scope():
+                pass
+        handler_session.execute(text("SELECT 1"))
+    finally:
+        uow.SessionScoped.remove()
