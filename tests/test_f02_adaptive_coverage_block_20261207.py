@@ -32,6 +32,8 @@ def test_gapped_unactivated_run_persists_gaps_and_flags_activation_risk(db_sessi
     assert run.coverage_status == "GAPPED"
     assert rj["coverage"]["status"] == "GAPPED" and rj["coverage"]["gaps"] == [["2025-01-05T00:00:00+00:00", "2025-01-08T00:00:00+00:00"]]
     assert rj["activation_risk"] is True and rj["entry_ambiguity"] is True
+    # fields written earlier in the same function must survive the extra write (**(run.result_json or {}))
+    assert rj["lifecycle_status"] and rj["event_count"] == len(rj["event_ids"]) and rj["termination_reason"] == run.termination_reason
     cov = rj["coverage"]
     assert (cov["requested_start"], cov["requested_end"]) == ("2025-01-02T00:00:00+00:00", "2025-01-10T00:00:00+00:00")
     assert (cov["actual_start"], cov["actual_end"]) == ("2025-01-02T00:00:00+00:00", "2025-01-09T00:00:00+00:00")
@@ -61,3 +63,9 @@ def test_reuse_decision_is_the_same_valid_flag_as_before(db_session):
     """Both before and after, a non-FULL status is invalid: only the reason/evidence differ."""
     run = _run(db_session, (2, 3, 4, 8, 9))
     assert run.coverage_status != "FULL" and _validity(run).valid is False
+
+
+def test_the_stored_block_is_flushed_to_the_database(db_session):
+    run = _run(db_session, (2, 3, 4, 8, 9))
+    db_session.expire(run)  # force a reload from the database
+    assert run.result_json["coverage"]["gaps"] and run.result_json["activation_risk"] is True
