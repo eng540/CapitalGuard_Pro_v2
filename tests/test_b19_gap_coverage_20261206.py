@@ -192,3 +192,15 @@ def test_resumed_replay_with_a_late_first_candle_is_not_marked_as_a_gap(db_sessi
     fresh = HistoricalMarketReplayService().replay_candles(
         db_session, signal_id=sig2.id, replay_end=T(15), interval="1h", candles=late, refresh_ranking=True)
     assert fresh and all(e.replay_status == "UNVERIFIED" for e in fresh)
+
+
+def test_resumed_pending_state_with_a_late_first_candle_is_not_a_gap(db_session):
+    # Intent: ANY saved state (not only activated ones) means a resumed replay, whose first candle is legitimately
+    # later than the decision. A pending (not yet activated) resumed order still fills VERIFIED.
+    from capitalguard.application.services.adaptive_historical_replay import LifecycleState
+    sig = _signal(db_session)
+    late = [C(12, "101", "102", "99", "100"), C(13, "100", "112", "99", "111")]
+    out = HistoricalMarketReplayService().replay_candles(
+        db_session, signal_id=sig.id, replay_end=T(15), interval="1h", candles=late, refresh_ranking=True,
+        initial_state=LifecycleState(activated=False, reference_price=D("101")))
+    assert out and all(e.replay_status == "VERIFIED" for e in out), [(e.event_type, e.replay_status) for e in out]
