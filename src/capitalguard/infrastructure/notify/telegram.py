@@ -140,7 +140,8 @@ class TelegramNotifier:
             
         return await self._edit_text(channel_id, message_id, text, keyboard)
 
-    async def post_notification_reply(self, chat_id: int, message_id: int, text: str):
+    async def post_notification_reply(self, chat_id: int, message_id: int, text: str) -> bool:
+        """True only when Telegram accepted the reply, so the outbox never records a failed reply as SENT."""
         try:
             await self.bot.send_message(
                 chat_id=chat_id,
@@ -149,6 +150,8 @@ class TelegramNotifier:
                 parse_mode=ParseMode.HTML,
                 allow_sending_without_reply=True
             )
+            return True
         except Exception as e:
             log.error("Reply failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
+            return False
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---
