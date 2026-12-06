@@ -14,7 +14,9 @@ branch_labels = None
 depends_on = None
 
 SEED_PLANS = [("FREE", "Free"), ("PRO", "Pro"), ("ANALYST", "Analyst")]
-# Study defaults, negotiable config. NULL = unlimited. ANALYST has no numeric caps in phase 1.
+# PLACEHOLDER study defaults. These are constants of this migration, NOT application settings, and NOT an owner
+# approval of any number: the owner decides the values; nothing here is enforced. NULL = unlimited. ANALYST has no
+# numeric caps in phase 1.
 SEED_LIMITS = [
     ("FREE", "ACTIVE_TRACKED_RECS", 5), ("FREE", "CHANNELS", 1), ("FREE", "HISTORICAL_FORWARDS_PER_DAY", 5),
     ("PRO", "ACTIVE_TRACKED_RECS", 50), ("PRO", "CHANNELS", 5), ("PRO", "HISTORICAL_FORWARDS_PER_DAY", 30),

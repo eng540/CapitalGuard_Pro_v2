@@ -108,3 +108,11 @@ def test_migration_is_additive_and_chains_to_current_head():
     src = MIG.read_text()
     for forbidden in ("drop_column", "alter_column", "DELETE FROM", "UPDATE "):
         assert forbidden not in src.split("def downgrade")[0]
+
+
+def test_downgrade_drops_exactly_the_four_new_tables_in_fk_safe_order(monkeypatch):
+    m = _mig()
+    dropped = []
+    monkeypatch.setattr(m.op, "drop_table", lambda name: dropped.append(name))
+    m.downgrade()
+    assert dropped == ["usage_events", "user_plan_assignments", "plan_limits", "plan_definitions"]

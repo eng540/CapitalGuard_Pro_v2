@@ -1,7 +1,8 @@
 """Plans and caps schema (design note CG-plans-and-caps, PR 1): additive, no enforcement, no payment.
 
 Extends the existing entitlement area (EntitlementGrant / SubscriptionLedgerEntry); it does not replace it.
-A user with no assignment row is on FREE. Source PAYMENT is deliberately not defined in this phase.
+Seeded limit values (see the migration) are placeholders, not an owner approval, and nothing enforces them.
+A user with no assignment row is on FREE (there is no backfill; existing analysts too until assigned explicitly). Source PAYMENT is deliberately not defined in this phase.
 """
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
 
