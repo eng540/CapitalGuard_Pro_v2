@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.orm import Session
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 # Infrastructure & Domain Imports
 from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
@@ -411,6 +411,37 @@ class CreationService:
             "success": [],
             "failed": [],
         }
+
+    # --- P1: the single activation path for every entry point (bot, web, TradingView) ---
+    def schedule_activation_after_commit(self, session: Session, rec_id: int, user_db_id: int,
+                                         target_channel_ids: Optional[Set[int]] = None) -> None:
+        """Run background_publish_and_index once, AFTER the caller's transaction really commits.
+
+        Creation only flushes a shadow row; the caller's unit of work commits it later. Scheduling the activation
+        before that commit raced the commit (the task could look for a row that was not visible yet), and the web entry
+        point never scheduled it at all, so web recommendations stayed shadow and never reached the trigger index.
+        The one-shot hook fires only on a real commit and goes inert on rollback, so a rolled-back creation is never
+        activated."""
+        loop = asyncio.get_running_loop()
+        state = {"done": False}  # listeners cannot be removed while the commit event is dispatching; they just go inert
+
+        def _on_commit(_sess) -> None:
+            if state["done"]:
+                return
+            state["done"] = True
+            task = loop.create_task(
+                self.background_publish_and_index(rec_id=rec_id, user_db_id=user_db_id, target_channel_ids=target_channel_ids),
+                name=f"activate-rec-{rec_id}",
+            )
+            tasks = self.__dict__.setdefault("_activation_tasks", set())
+            tasks.add(task)  # strong reference: a pending task must not be garbage-collected
+            task.add_done_callback(tasks.discard)
+
+        def _on_rollback(_sess) -> None:
+            state["done"] = True
+
+        event.listen(session, "after_commit", _on_commit)
+        event.listen(session, "after_rollback", _on_rollback)
 
     # --- ROBUST BACKGROUND TASK (The Fix) ---
     async def background_publish_and_index(self, rec_id: int, user_db_id: int, target_channel_ids: Optional[Set[int]] = None):

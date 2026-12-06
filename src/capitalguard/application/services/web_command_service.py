@@ -1170,6 +1170,10 @@ class WebCommandService:
         )
         if rec is None:
             raise WebCommandError("Recommendation was not created")
+        # P1: the row is saved as a shadow; activate it (flip, trigger index, symbol feed) once this unit of work commits.
+        creation_service.schedule_activation_after_commit(
+            session, rec.id, actor.id, set(recommendation.get("target_channel_ids") or ()) or None
+        )
         response = {
             "ok": True,
             "entity_type": "RECOMMENDATION",

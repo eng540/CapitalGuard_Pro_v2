@@ -132,17 +132,12 @@ def test_private_notification_failure_logs_type_only(caplog, monkeypatch):
     _clean(caplog, "TimeoutError")
 
 
-def test_background_publish_critical_failure_logs_type_only(caplog, monkeypatch):
+def test_background_publish_is_a_delegate_to_the_single_activation_path():
+    """P1: the TradeService copy (direct publish, no symbol announce) is gone. Its crash logging now lives in
+    CreationService.background_publish_and_index; see tests/test_p1_unified_activation_20261206.py."""
     s = _svc()
-    s._notify_user_trade_update = AsyncMock()
-
-    @contextlib.contextmanager
-    def boom():
-        raise PermissionError(SECRET)
-        yield
-
-    monkeypatch.setattr(ts, "session_scope", boom)
-    with caplog.at_level(logging.DEBUG):
-        asyncio.run(s.background_publish_and_index(1, 2))
-    _clean(caplog, "PermissionError")
-    s._notify_user_trade_update.assert_awaited()
+    s.creation_service = MagicMock()
+    s.creation_service.background_publish_and_index = AsyncMock(return_value="done")
+    out = asyncio.run(s.background_publish_and_index(1, 2, {5}))
+    assert out == "done"
+    s.creation_service.background_publish_and_index.assert_awaited_once_with(rec_id=1, user_db_id=2, target_channel_ids={5})

@@ -238,60 +238,16 @@ class TradeService:
 
     # --- Background Publishing Task (ADR-001) ---
     async def background_publish_and_index(
-        self, 
-        rec_id: int, 
-        user_db_id: int, 
+        self,
+        rec_id: int,
+        user_db_id: int,
         target_channel_ids: Optional[Set[int]] = None
     ):
-        logger.info(f"[BG Task Rec {rec_id}]: Starting background publish and index...")
-        try:
-            with session_scope() as session:
-                rec_orm = self.repo.get(session, rec_id)
-                if not rec_orm:
-                    logger.error(f"[BG Task Rec {rec_id}]: ORM object not found in DB.")
-                    return
-
-                rec_entity = self.repo._to_entity(rec_orm)
-                if not rec_entity:
-                     logger.error(f"[BG Task Rec {rec_id}]: Failed to convert ORM to entity.")
-                     return
-                
-                _, report = await self._publish_recommendation(
-                    session, rec_entity, user_db_id, target_channel_ids
-                )
-                
-                success_count = len(report.get("success", []))
-                if success_count == 0:
-                    logger.warning(f"[BG Task Rec {rec_id}]: Failed to publish to any channel. Report: {report.get('failed')}")
-                else:
-                    logger.info(f"[BG Task Rec {rec_id}]: Published to {success_count} channels.")
-
-                rec_orm_for_trigger = self.repo.get(session, rec_id) 
-                trigger_data = self.alert_service.build_trigger_data_from_orm(rec_orm_for_trigger)
-
-                if trigger_data:
-                    self.alert_service.schedule_add_trigger_data(trigger_data)
-                else:
-                    logger.error(f"[BG Task Rec {rec_id}]: Failed to build trigger data. AlertService will not track this trade!")
-
-                rec_orm.is_shadow = False
-                session.commit()
-                logger.info(f"[BG Task Rec {rec_id}]: Task complete. Recommendation is now live and indexed.")
-                
-                await self._notify_user_trade_update(
-                    user_id=user_db_id,
-                    text=f"✅ **Published!**\nSignal #{rec_orm.asset} is now live in {success_count} channel(s)."
-                )
-
-        except Exception as e:
-            logger.error("[BG Task Rec %s]: CRITICAL FAILURE in background task (%s)", rec_id, type(e).__name__)
-            try:
-                 await self._notify_user_trade_update(
-                    user_id=user_db_id,
-                    text=f"❌ **Publishing Failed!**\nSignal #{rec_id} failed during background processing. Please check admin logs."
-                )
-            except Exception as _exc:
-                _log_swallowed(logger, "trade_service:291", _exc, level=logging.WARNING)
+        """P1: kept as a delegate. There is one activation path (CreationService); the former direct-publish copy
+        here bypassed the outbox and skipped the symbol feed announcement."""
+        return await self.creation_service.background_publish_and_index(
+            rec_id=rec_id, user_db_id=user_db_id, target_channel_ids=target_channel_ids
+        )
 
     # --- Read Utilities (FIXED for Postgres) ---
     def get_recent_assets_for_user(self, db_session: Session, user_telegram_id: str, limit: int = 5) -> List[str]:
