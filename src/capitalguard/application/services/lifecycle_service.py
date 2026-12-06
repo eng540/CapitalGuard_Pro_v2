@@ -1090,6 +1090,7 @@ class LifecycleService:
                 "entry": str(entry),
             },
         ))
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         await self._notify_trade_event(
             db_session,
             trade,
@@ -1097,7 +1098,6 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · Entry: <code>{_format_price(activation_price)}</code>",
             mode="EXPLICIT_CONTINUUM",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         return trade
 
     async def process_user_trade_invalidation_event(self, item_id: int, price: Decimal):
@@ -1275,6 +1275,7 @@ class LifecycleService:
         if self.alert_service:
             await self.alert_service.remove_single_trigger("user_trade", trade.id)
             
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
         await self._notify_trade_event(
             db_session,
             trade,
@@ -1282,7 +1283,6 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · Exit: <code>{_format_price(exit_price)}</code> · PnL: <b>{pnl:.2f}%</b>",
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
         return trade
 
     async def partial_close_user_trade_async(
@@ -1335,6 +1335,7 @@ class LifecycleService:
                 "mode": "MANUAL",
             },
         ))
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
         await self._notify_trade_event(
             db_session,
             trade,
@@ -1346,7 +1347,6 @@ class LifecycleService:
             ),
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
         return trade
 
     async def move_user_trade_stop_to_breakeven_async(
@@ -1410,6 +1410,7 @@ class LifecycleService:
                 "mode": "MANUAL",
             },
         ))
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         await self._notify_trade_event(
             db_session,
             trade,
@@ -1417,7 +1418,6 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · Stop: <code>{_format_price(entry)}</code> · Entry protected.",
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         return trade
 
     async def update_pending_user_trade_entry_async(
@@ -1470,6 +1470,7 @@ class LifecycleService:
                 "mode": "MANUAL",
             },
         ))
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         await self._notify_trade_event(
             db_session,
             trade,
@@ -1477,7 +1478,6 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · Entry: <code>{_format_price(entry)}</code> · Awaiting activation.",
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
         return trade
 
     async def cancel_pending_user_trade_async(self, user_id: str, trade_id: int, db_session: Session) -> Optional[UserTrade]:
@@ -1509,6 +1509,7 @@ class LifecycleService:
         ))
         if self.alert_service:
             await self.alert_service.remove_single_trigger("user_trade", trade.id)
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
         await self._notify_trade_event(
             db_session,
             trade,
@@ -1516,7 +1517,6 @@ class LifecycleService:
             f"Asset: <b>#{trade.asset}</b> · No market entry or PnL was recorded.",
             mode="MANUAL",
         )
-        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=False)
         return trade
 
 # --- END OF PRODUCTION READY FILE ---
