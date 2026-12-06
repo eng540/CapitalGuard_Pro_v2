@@ -333,7 +333,7 @@ async def handle_restore_document(
 
     الخطوة 1: تنزيل الملف وحفظ مساره في user_data، ثم طلب التأكيد.
     """
-    if not _is_admin(update.effective_chat.id):
+    if not _is_admin_private_user(update):
         return
 
     doc = update.message.document

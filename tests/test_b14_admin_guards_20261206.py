@@ -191,3 +191,20 @@ def test_restore_upload_that_is_not_a_dot_sql_file_is_ignored(admin_id, tmp_path
     ctx.bot.get_file.assert_not_called()
     assert "path" not in saved and ctx.user_data == {}
     assert not (tmp_path / "backups").exists()
+
+
+def test_restore_upload_from_group_chat_with_admin_id_is_refused(admin_id, tmp_path, monkeypatch):
+    # F-47 follow-up: admin by user id in a private chat only (as #502 did for the other admin commands).
+    ctx, saved = _ctx(tmp_path, monkeypatch)
+    update = _doc_update(chat_id=555000, user_id=999, name="x.sql", chat_type="group")  # chat id == admin id, group
+    asyncio.run(ac.handle_restore_document(update, ctx))
+    ctx.bot.get_file.assert_not_called()
+    assert "path" not in saved and ctx.user_data == {}
+
+
+def test_restore_upload_from_other_user_in_private_chat_is_refused(admin_id, tmp_path, monkeypatch):
+    ctx, saved = _ctx(tmp_path, monkeypatch)
+    update = _doc_update(chat_id=555000, user_id=999, name="x.sql")  # chat id matches, user does not
+    asyncio.run(ac.handle_restore_document(update, ctx))
+    ctx.bot.get_file.assert_not_called()
+    assert "path" not in saved
