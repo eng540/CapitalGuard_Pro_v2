@@ -25,6 +25,27 @@ def test_dump_names_the_await_and_has_no_payload(caplog):
     loop.call_soon_threadsafe(loop.stop)
     text = caplog.text
     assert "no tick routed for 200s" in text and "router pending" in text and "stuck" in text and "price_queue=3" in text
+    # Cleanup: cancel the pending task and close the loop. A dropped pending task is
+    # destroyed by the cyclic GC at an arbitrary later point, logging
+    # "Task was destroyed but it is pending!" (with exc_info=False) inside whatever
+    # unrelated test happens to be running then.
+    th.join(2)
+    loop.call_soon_threadsafe(ev["task"].cancel)
+    try:
+        loop.run_until_complete(ev["task"])
+    except asyncio.CancelledError:
+        pass
+    loop.close()
+
+
+def test_the_dump_test_leaves_no_pending_task(caplog):
+    """Regression: after the dump test, a GC must not emit "Task was destroyed"
+    into an unrelated test (the flake root cause: a leaked pending task)."""
+    import gc
+    test_dump_names_the_await_and_has_no_payload(caplog)
+    before = len(caplog.records)
+    gc.collect()
+    assert all("Task was destroyed" not in r.getMessage() for r in caplog.records[before:])
 
 
 def test_start_watchdog_fires_only_when_stalled(monkeypatch, caplog):
