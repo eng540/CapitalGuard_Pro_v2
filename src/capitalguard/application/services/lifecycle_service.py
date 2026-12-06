@@ -422,19 +422,25 @@ class LifecycleService:
         detail: str,
         mode: str = "AUTO",
     ):
-        identity = self._trade_identity_context(session, trade)
-        source_line = "📝 Trader Log"
-        if identity["source_type"] == "TRACKED_RECOMMENDATION":
-            source_line = f"📡 Tracked Signal · {identity['analyst_code'] or 'Analyst'} · {identity['channel_code'] or 'Channel'}"
-        text = (
-            f"{title}\n"
-            f"🆔 UserTrade: <code>{identity['trade_ref']}</code> · {identity['trade_public_ref']}\n"
-            f"{source_line}\n"
-            + (f"🔗 Recommendation: <code>{identity['source_ref']}</code>\n" if identity["source_ref"] else "")
-            + f"⚙️ Source: <b>{mode}</b>\n"
-            f"{detail}"
-        )
-        await self._notify_user_trade_update(trade.user_id, text, session=session)
+        # Non-fatal by contract (same as _notify_user_trade_update): after the F-20 reorder this runs
+        # after the commit, so a failure here (identity lookup, text build, send) must not surface as
+        # an operation failure to a user whose change already committed - and must not make him retry.
+        try:
+            identity = self._trade_identity_context(session, trade)
+            source_line = "📝 Trader Log"
+            if identity["source_type"] == "TRACKED_RECOMMENDATION":
+                source_line = f"📡 Tracked Signal · {identity['analyst_code'] or 'Analyst'} · {identity['channel_code'] or 'Channel'}"
+            text = (
+                f"{title}\n"
+                f"🆔 UserTrade: <code>{identity['trade_ref']}</code> · {identity['trade_public_ref']}\n"
+                f"{source_line}\n"
+                + (f"🔗 Recommendation: <code>{identity['source_ref']}</code>\n" if identity["source_ref"] else "")
+                + f"⚙️ Source: <b>{mode}</b>\n"
+                f"{detail}"
+            )
+            await self._notify_user_trade_update(trade.user_id, text, session=session)
+        except Exception as e:
+            logger.error("Trade event notification failed (non-fatal): error_type=%s", type(e).__name__)
 
     async def _sync_tracked_trades_from_recommendation(
         self,
