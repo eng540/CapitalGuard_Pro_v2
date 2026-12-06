@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.orm import Session, scoped_session, sessionmaker
+from sqlalchemy.orm import Session, close_all_sessions, scoped_session, sessionmaker
 
 from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -52,8 +52,11 @@ def registry(db_engine, monkeypatch):
 def _close_all_scopes(reg):
     """Teardown hardening (the pool-timeout teardown class): sessions leaked into OTHER task scopes keep their
     pool connections checked out past the test; reg.remove() only clears THIS scope, so the row cleanup could
-    wait out the 30s QueuePool checkout. close_all() closes every scope's session and returns its connection."""
-    reg.close_all()
+    wait out the 30s QueuePool checkout. close_all_sessions() is the SQLAlchemy 2.0 successor of the deprecated
+    scoped_session.close_all(): it closes every session this process's factories still hold (leaked scoped
+    sessions and independent reads alike), returning their connections. Process-wide rather than per-registry:
+    fine in test teardown, never to be called mid-test."""
+    close_all_sessions()
 
 
 def _make_rec(session, telegram_id):
@@ -240,11 +243,14 @@ async def test_registry_close_all_returns_connections_leaked_into_other_task_sco
         entered.set()
         await hold.wait()
 
+    baseline = db_engine.pool.checkedout()
     task = asyncio.create_task(leak())
-    await entered.wait()
-    assert db_engine.pool.checkedout() == 1  # the leaked scope holds exactly one pool connection
-    _close_all_scopes(registry)              # the fixture teardown's hardening call, pinned
-    assert db_engine.pool.checkedout() == 0  # every leaked connection is back in the pool
+    await asyncio.wait_for(entered.wait(), timeout=5)      # an exception in leak() must not hang the test
+    await asyncio.sleep(0)                                 # a leak() that lost its hold.wait() runs out here
+    assert not task.done()                                 # the leak is still parked: the live-other-task scenario
+    assert db_engine.pool.checkedout() == baseline + 1     # its connection is checked out on top of the baseline
+    _close_all_scopes(registry)                            # the fixture teardown's hardening call, pinned
+    assert db_engine.pool.checkedout() == baseline         # every leaked connection is back in the pool
     hold.set()
     await task
 
