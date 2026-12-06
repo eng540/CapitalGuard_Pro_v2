@@ -150,7 +150,9 @@ def test_activation_event_persists_price_and_late_flag(db_session):
     async def noop(*a, **k):
         return None
     svc.notify_reply = noop
-    svc._commit_and_dispatch = noop
+    async def flush(session, *a, **k):
+        session.flush()
+    svc._commit_and_dispatch = flush
     import pytest as _p
     mp = _p.MonkeyPatch(); mp.setattr(ls, "session_scope", scope)
     try:
