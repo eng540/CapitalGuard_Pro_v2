@@ -134,6 +134,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install psycopg2-binary
+      - name: Use the PostgreSQL 16 client tools (pg_dump/pg_restore must match the server)
+        run: |
+          ls /usr/lib/postgresql
+          test -x /usr/lib/postgresql/16/bin/pg_dump
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
       - name: Resolve disposable cluster id
         run: echo "CG_TEST_PG_CLUSTER_ID=$(psql -h 127.0.0.1 -U postgres -d cg_test_ci -Atc 'select system_identifier from pg_control_system()')" >> "$GITHUB_ENV"
       - name: Run PostgreSQL tests
