@@ -81,8 +81,8 @@ class PriceService:
         if symbol_upper in ("BTC", "ETH"):
             return f"{symbol_upper}USDT"
         # F-52: a quote asset only counts as a pair when it is the suffix.
-        # The old substring test left symbols that merely contain a quote token
-        # (e.g. leveraged tokens like BTCUP/ETHDOWN) unchanged, so the lookup
+        # The old substring test left short symbols that merely contain a quote
+        # token (e.g. leveraged tokens like BTCUP) unchanged, so the lookup
         # queried an invalid pair.
         if any(symbol_upper.endswith(pair) for pair in
                ("USDT", "PERP", "BTC", "ETH", "BUSD", "USDC")):

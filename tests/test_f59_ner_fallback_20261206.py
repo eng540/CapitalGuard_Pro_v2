@@ -58,6 +58,24 @@ def test_same_line_targets_with_shares_all_survive(parser):
     assert [t["close_percent"] for t in parsed["targets"]] == [50.0, 50.0]
 
 
+def test_clock_time_after_targets_is_not_a_share(parser):
+    """A trailing clock time must not bind to the last target as its share
+    (pre-fix regression: '120 @ 12:30' became token '120@12:30', which zeroed
+    both percents and lost the last-target-100% convention)."""
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 TP 110 120 @ 12:30")
+    assert parsed is not None
+    assert [t["close_percent"] for t in parsed["targets"]] == [0.0, 100.0]
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 Targets: 110 120 @ 12:30 UTC")
+    assert parsed is not None
+    assert [t["close_percent"] for t in parsed["targets"]] == [0.0, 100.0]
+
+
+def test_follow_on_share_without_percent_sign_binds(parser):
+    parsed = _fallback(parser, "ETHUSDT LONG entry 100 sl 90 tp 110 120@50")
+    assert parsed is not None
+    assert [t["close_percent"] for t in parsed["targets"]] == [0.0, 50.0]
+
+
 def test_side_first_without_pair_still_rejected(parser):
     """Preserved pre-fix behavior: a bare base after the side word (LONG ETH ...)
     is a rejection, not wrong data (F-59 item 4)."""
