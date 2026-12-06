@@ -249,3 +249,50 @@ def test_zero_stored_with_real_pct_in_text_is_11z_and_12c_still_catches_it():
     assert _count(out, "11z") == 1
     assert _count(out, "11") == 0
     assert _count(out, "12c") == 1
+
+
+def test_15_plain_text_number_scaled_1000_from_stored_price():
+    """Check 15 (flag-only): stored price is x1000 or /1000 of a plain no-comma text number."""
+    s = _session()
+    _receipt(s, 1, "eth long 65000 64000 66000", _md(_plan(entry=65, sl=64, pcts=(100,), tps=[66])))            # stored /1000
+    _receipt(s, 2, "eth long 65 64 66", _md(_plan(entry=65000, sl=64000, pcts=(100,), tps=[66000])))            # stored x1000
+    _receipt(s, 3, "eth long 65000 64000 66000", _md(_plan(entry=65000, sl=64000, pcts=(100,), tps=[66000])))   # correct
+    _receipt(s, 4, "eth long 100 90 110 20x 5%", _md(_plan(entry=100, sl=90, pcts=(100,), tps=[110])))          # leverage / pct, nothing scaled
+    _receipt(s, 5, "eth long tp1 100 sl 90 tp2 110 1100%", _md(_plan(entry=100, sl=90, pcts=(100,), tps=[110])))  # pct figure skipped
+    _receipt(s, 6, "eth long 65k 64k 66k", _md(_plan(entry=65000, sl=64000, pcts=(100,), tps=[66000])))         # k figures skipped, match anyway
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "15") == 2
+    assert "15 PRICE_SCALE_PLAIN" in out
+    sample = verify_sample(s, "15", n=5, days=7)
+    assert "عينة فحص 15" in sample and "إيصال 1 |" in sample
+
+
+def _flag15(text, **plan):
+    """Check 15 count for one receipt: every guard test uses a stored price the skipped token WOULD match."""
+    s = _session()
+    _receipt(s, 1, text, _md(_plan(**plan)))
+    s.commit()
+    return _count(verify_gap(s, days=7, limit=200), "15")
+
+
+def test_15_each_guard_is_proven_by_a_token_that_would_match():
+    base = dict(entry=20000, sl=19000, pcts=(100,), tps=[21000])
+    assert _flag15("eth long 20000 19000 21000 20 foo", **base) == 1               # control: bare 20 matches 20000/1000
+    assert _flag15("eth long 20000 19000 21000 20x", **base) == 0                  # leverage guard
+    assert _flag15("eth long 20000 19000 21000 20 x", **base) == 0                 # leverage with a space
+    assert _flag15("eth long 20000 19000 21000 20%", **base) == 0                  # percent guard
+    assert _flag15("eth long 20000 19000 21000 20k", **base) == 0                  # k guard
+    assert _flag15("eth long 20000 19000 21000 20 k", **base) == 0                 # k with a space
+    assert _flag15("eth long 20000 19000 21000 20m", **base) == 0                  # m guard
+    assert _flag15("eth long 20000 19000 21000 tp 20", **base) == 0                # label guard (tp 20)
+    assert _flag15("eth long 20000 19000 21000 entry 20", **base) == 0             # label guard (entry 20)
+    # comma guard: "65,000" with stored 65 is check 14, not check 15
+    s = _session()
+    _receipt(s, 1, "eth long 65,000 64,000 66,000", _md(_plan(entry=65, sl=64, pcts=(100,), tps=[66])))
+    s.commit()
+    out = verify_gap(s, days=7, limit=200)
+    assert _count(out, "14") == 1 and _count(out, "15") == 0
+    # self-price guard: 65000 and 65 are both stored, so neither text number is a scale error
+    assert _flag15("eth long 65000 65 66000", entry=65000, sl=65, pcts=(100,), tps=[66000]) == 0
+    assert _flag15("eth long 65000 64000", entry=65, sl=64, pcts=(100,), tps=[66]) == 1   # control for the same shape
