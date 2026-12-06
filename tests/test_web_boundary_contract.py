@@ -94,8 +94,7 @@ async def test_tradingview_valueerror_static_400_detail(monkeypatch, caplog):
     request = types.SimpleNamespace(headers={"X-TV-Secret": "x-secret"})
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(HTTPException) as ei:
-            await tv.tradingview_webhook(payload, request, types.SimpleNamespace(add_task=lambda *a, **k: None),
-                                         BoomTradeService())
+            await tv.tradingview_webhook(payload, request, BoomTradeService())
     assert ei.value.status_code == 400
     assert ei.value.detail == "Invalid TradingView signal payload."
     assert SECRET not in str(ei.value.detail)

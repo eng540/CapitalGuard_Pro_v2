@@ -202,40 +202,6 @@ class TradeService:
         if side_upper == "SHORT" and any(p >= entry for p in target_prices): raise ValueError("SHORT targets must be < Entry.")
 
     # --- Publishing (Internal) ---
-    async def _publish_recommendation(self, session: Session, rec_entity: RecommendationEntity, user_db_id: int, target_channel_ids: Optional[Set[int]] = None) -> Tuple[RecommendationEntity, Dict]:
-        # This logic is now primarily in CreationService, but kept here if needed by legacy flows or background tasks
-        # Actually, background_publish_and_index uses this.
-        report: Dict[str, List[Dict[str, Any]]] = {"success": [], "failed": []}
-        channels_to_publish = ChannelRepository(session).list_by_analyst(user_db_id, only_active=True)
-        if target_channel_ids is not None: channels_to_publish = [ch for ch in channels_to_publish if ch.telegram_channel_id in target_channel_ids]
-        if not channels_to_publish:
-            report["failed"].append({"reason": "No active channels linked/selected."})
-            return rec_entity, report
-        try:
-            from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
-        except ImportError:
-            public_channel_keyboard = lambda *_: None
-            logger.warning("public_channel_keyboard not found.")
-        keyboard = public_channel_keyboard(rec_entity.id, getattr(self.notifier, "bot_username", None))
-        tasks = []
-        channel_map = {ch.telegram_channel_id: ch for ch in channels_to_publish}
-        for channel_id in channel_map.keys(): tasks.append(self._call_notifier_maybe_async( self.notifier.post_to_channel, channel_id, rec_entity, keyboard ))
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for i, channel_id in enumerate(channel_map.keys()):
-            result = results[i]
-            if isinstance(result, Exception):
-                logger.error(f"Failed publish Rec {rec_entity.id} channel {channel_id} ({type(result).__name__})")
-                report["failed"].append({"channel_id": channel_id, "reason": type(result).__name__})
-            elif isinstance(result, tuple) and len(result) == 2:
-                session.add(PublishedMessage(recommendation_id=rec_entity.id, telegram_channel_id=result[0], telegram_message_id=result[1]))
-                report["success"].append({"channel_id": channel_id, "message_id": result[1]})
-            else:
-                reason = f"Notifier unexpected result: {type(result)}"
-                logger.error(f"Failed publish Rec {rec_entity.id} channel {channel_id}: {reason}")
-                report["failed"].append({"channel_id": channel_id, "reason": reason})
-        session.flush()
-        return rec_entity, report
-
     # --- Background Publishing Task (ADR-001) ---
     async def background_publish_and_index(
         self,
