@@ -109,3 +109,49 @@ def test_stale_notice_from_an_attempt_that_never_reached_the_commit_is_not_sent_
     life.notify_reply = AsyncMock(return_value=None)
     asyncio.run(life.close_recommendation_async(rec2.id, str(user2.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
     assert not [e for e in log if isinstance(e, tuple)], log  # rec2 has no follower and rec's notice was dropped
+
+
+def test_any_rollback_drops_queued_follower_notices(registry):
+    """Review note 1: a failure that rolls back outside _commit_and_dispatch must not leave notices for a later commit."""
+    s = registry()
+    user, rec = _pending_rec(s, 992101)
+    _follower(s, rec, user)
+    life = _lifecycle(RecommendationRepository())
+    log = []
+    _wire(life, s, log)
+    life.notify_reply = AsyncMock(side_effect=RuntimeError("failed before commit"))
+    with pytest.raises(RuntimeError):
+        asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
+    assert FOLLOWER_NOTICES_KEY in s.info  # queued, nothing committed yet
+    s.rollback()
+    assert FOLLOWER_NOTICES_KEY not in s.info
+    # an unrelated later commit on the same session sends nothing
+    s.add(Recommendation(analyst_id=user.id, asset="ETHUSDT", side="LONG", entry=D("1"), stop_loss=D("0.5"),
+                         targets=[{"price": "2", "close_percent": 100}], status=RecommendationStatusEnum.PENDING, market="Futures"))
+    s.commit()
+    assert not [e for e in log if isinstance(e, tuple)]
+
+
+def test_savepoint_rollback_keeps_queued_notices(registry):
+    s = registry()
+    from sqlalchemy import text
+    s.execute(text("select 1"))  # an outer transaction exists, so begin_nested is a real SAVEPOINT
+    s.info[FOLLOWER_NOTICES_KEY] = [("t", "title", "detail", "AUTO")]
+    sp = s.begin_nested()
+    sp.rollback()
+    assert FOLLOWER_NOTICES_KEY in s.info
+
+
+def test_notice_still_sent_when_commit_succeeded_but_card_update_failed(registry):
+    """Review note 3: committed-but-dispatch-failed branch still tells the follower (the change is real)."""
+    s = registry()
+    user, rec = _pending_rec(s, 992102)
+    _follower(s, rec, user)
+    life = _lifecycle(RecommendationRepository())
+    log = []
+    _wire(life, s, log)
+    life.notify_card_update = AsyncMock(side_effect=RuntimeError("card update failed"))
+    with pytest.raises(RuntimeError):
+        asyncio.run(life.close_recommendation_async(rec.id, str(user.telegram_user_id), D("60000"), s, reason="MANUAL_CLOSE"))
+    sends = [e for e in log if isinstance(e, tuple)]
+    assert len(sends) == 1 and "COMMIT" in log[:log.index(sends[0])]
