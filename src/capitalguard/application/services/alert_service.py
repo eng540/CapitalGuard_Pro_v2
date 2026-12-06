@@ -1150,6 +1150,7 @@ class AlertService:
                     "profit_stop_trailing_value": _to_decimal(
                         getattr(rec, "profit_stop_trailing_value", None)
                     ) if getattr(rec, "profit_stop_trailing_value", None) is not None else None,
+                    "profit_stop_trailing_unit": getattr(rec, "profit_stop_trailing_unit", None),
                     "profit_stop_active": getattr(rec, "profit_stop_active", False),
                     "original_published_at": None,
                     "created_at": getattr(rec, "created_at", None),
@@ -1197,6 +1198,7 @@ class AlertService:
                     "profit_stop_mode": getattr(getattr(trade, "source_recommendation", None), "profit_stop_mode", "NONE"),
                     "profit_stop_price": _to_decimal(getattr(getattr(trade, "source_recommendation", None), "profit_stop_price", None)) if getattr(getattr(trade, "source_recommendation", None), "profit_stop_price", None) is not None else None,
                     "profit_stop_trailing_value": _to_decimal(getattr(getattr(trade, "source_recommendation", None), "profit_stop_trailing_value", None)) if getattr(getattr(trade, "source_recommendation", None), "profit_stop_trailing_value", None) is not None else None,
+                    "profit_stop_trailing_unit": getattr(getattr(trade, "source_recommendation", None), "profit_stop_trailing_unit", None),
                     "profit_stop_active": bool(getattr(getattr(trade, "source_recommendation", None), "profit_stop_active", False)),
                     "break_even_after_profit_pct": getattr(getattr(trade, "source_recommendation", None), "break_even_after_profit_pct", None),
                     "break_even_buffer": getattr(getattr(trade, "source_recommendation", None), "break_even_buffer", "0"),

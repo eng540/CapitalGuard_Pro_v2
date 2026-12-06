@@ -389,14 +389,22 @@ class StrategyEngine:
         side = str(rec.get("side", "LONG")).upper()
         rec_id = int(rec["id"])
 
-        # Determine if trailing_value is percentage
-        is_percentage = False
-        heuristic_threshold = self.config.get("percentage_threshold", TRAILING_PERCENT_MAX)
-        try:
-            if trailing_value <= Decimal(str(heuristic_threshold)):
-                is_percentage = True
-        except Exception:
+        # Determine if trailing_value is percentage. F-50: a stored unit wins
+        # ('percentage' / 'price_distance'); only NULL/'legacy_guess' rows keep
+        # the pre-F-50 <=10 heuristic.
+        stored_unit = rec.get("profit_stop_trailing_unit")
+        if stored_unit == "percentage":
+            is_percentage = True
+        elif stored_unit == "price_distance":
             is_percentage = False
+        else:
+            is_percentage = False
+            heuristic_threshold = self.config.get("percentage_threshold", TRAILING_PERCENT_MAX)
+            try:
+                if trailing_value <= Decimal(str(heuristic_threshold)):
+                    is_percentage = True
+            except Exception:
+                is_percentage = False
 
         # reference price
         if side == "LONG":
