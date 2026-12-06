@@ -39,7 +39,7 @@ from capitalguard.domain.entities import (
 )
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing
-from capitalguard.domain.financial_metrics import price_return_pct
+from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 # Type-only imports
@@ -593,7 +593,7 @@ class LifecycleService:
         actual_close = min(_to_decimal(close_percent), curr_pct)
         
         rec.open_size_percent = curr_pct - actual_close
-        pnl = float(price_return_pct(rec.entry, price, rec.side))
+        pnl = float(price_return_pct(effective_entry(rec), price, rec.side))
         
         partial_event_data = {
             "price": float(price),

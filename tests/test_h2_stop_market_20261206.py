@@ -103,3 +103,62 @@ def test_stop_activation_and_sl_jump_in_one_tick_activates_then_closes():
     acts = _run(s, _rec("LONG", O.STOP_MARKET, "100", "90"), "101", "85", "88")
     assert len(s.lifecycle_service.activations) == 1 and s.lifecycle_service.inval == []
     assert [(a.reason) for a in acts] == ["SL_HIT"]
+
+
+# ---- results are evaluated on the activation price (STOP), entry otherwise
+def test_effective_entry_prefers_activation_price():
+    import types
+    from capitalguard.domain.financial_metrics import effective_entry
+    assert effective_entry(types.SimpleNamespace(entry=D("100"), entry_activation_price=D("103"))) == D("103")
+    assert effective_entry(types.SimpleNamespace(entry=D("100"), entry_activation_price=None)) == D("100")
+    assert effective_entry(types.SimpleNamespace(entry=D("100"))) == D("100")  # entity/legacy row without the field
+
+
+def test_analytics_win_rate_uses_activation_price():
+    import types
+    from capitalguard.application.services.analytics_service import AnalyticsService
+    from capitalguard.domain.entities import RecommendationStatus as RS
+    rec = types.SimpleNamespace(status=RS.CLOSED, exit_price=101.0, side="LONG", entry=D("100"),
+                                entry_activation_price=D("103"))
+    svc = AnalyticsService.__new__(AnalyticsService)
+    svc.repo = types.SimpleNamespace(list_all_for_user=lambda s, user_telegram_id: [rec])
+    # bought at 103 (gap), closed at 101: a loss, not the +1% that entry 100 would show
+    assert svc.win_rate_for_user(None, 1) == 0.0
+    rec.entry_activation_price = None
+    assert svc.win_rate_for_user(None, 1) == 100.0
+
+
+def test_activation_event_persists_price_and_late_flag(db_session):
+    import asyncio
+    from decimal import Decimal
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from contextlib import contextmanager
+    import capitalguard.application.services.lifecycle_service as ls
+    from capitalguard.infrastructure.db.models import Recommendation as _R
+    rec = _R(analyst_id=1, asset="ETHUSDT", side="LONG", entry=D("2000"), stop_loss=D("1950"),
+             targets=[{"price": "2100", "close_percent": 100.0}], status=R.PENDING, order_type=O.STOP_MARKET,
+             market="Futures", is_shadow=False)
+    db_session.add(rec)
+    db_session.flush()
+
+    @contextmanager
+    def scope():
+        yield db_session
+    svc = LifecycleService.__new__(LifecycleService)
+    svc.repo = __import__("capitalguard.infrastructure.db.repository", fromlist=["x"]).RecommendationRepository()
+    async def noop(*a, **k):
+        return None
+    svc.notify_reply = noop
+    svc._commit_and_dispatch = noop
+    import pytest as _p
+    mp = _p.MonkeyPatch(); mp.setattr(ls, "session_scope", scope)
+    try:
+        asyncio.run(svc.process_activation_event(rec.id, activation_price=D("2003"), late=True))
+    finally:
+        mp.undo()
+    db_session.expire_all()
+    row = db_session.query(Recommendation).filter_by(id=rec.id).one()
+    assert row.status == R.ACTIVE and row.entry_activation_price == Decimal("2003") and row.entry_activation_late is True
+    ev = db_session.query(RecommendationEvent).filter_by(recommendation_id=rec.id, event_type="ACTIVATED").one()
+    assert ev.event_data["late"] is True and ev.event_data["activation_price"] == "2003"

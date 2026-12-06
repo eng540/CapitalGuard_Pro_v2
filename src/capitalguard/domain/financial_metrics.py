@@ -16,6 +16,12 @@ def _bad(reason: str, strict: bool = False) -> Optional[Decimal]:
     return Decimal("0")
 
 
+def effective_entry(rec: Any) -> Any:
+    """Result base of a recommendation: the recorded activation price (STOP_MARKET, H2) when present, else entry."""
+    activation = getattr(rec, "entry_activation_price", None)
+    return activation if activation is not None else rec.entry
+
+
 def price_return_pct(entry: Any, exit_price: Any, side: Any, *, strict: bool = False) -> Optional[Decimal]:
     """Canonical unleveraged price-return percentage.
 
