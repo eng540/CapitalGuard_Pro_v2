@@ -222,9 +222,9 @@ def test_restore_upload_group_chat_with_admin_user_id_is_refused(admin_id, tmp_p
 
 def test_every_admin_message_and_command_handler_is_registered_with_the_private_admin_filter(monkeypatch):
     # Waffar #533 note 2: handlers that still compare chat id are reachable only through admin_filter
-    # (username AND private chat). Pin that wiring so a new registration cannot skip it.
+    # (numeric admin id AND private chat). Pin that wiring so a new registration cannot skip it.
     from telegram.ext import CallbackQueryHandler
-    monkeypatch.setattr(ac, "ADMIN_USERNAMES", ["adm"])
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "555000", raising=False)
     handlers = []
     app = SimpleNamespace(add_handler=lambda h, *a, **k: handlers.append(h))
     ac.register_admin_commands(app)
@@ -239,6 +239,42 @@ def _contains(f, target):
     if f is target:
         return True
     return any(_contains(x, target) for x in (getattr(f, a, None) for a in ("base_filter", "and_filter")) if x is not None)
+
+
+# ---- admin filter by numeric user id (owner-approved; usernames can change hands)
+def _real_update(user_id, username, chat_type="private"):
+    import datetime
+    from telegram import Chat, Message, Update, User
+    chat = Chat(id=user_id if chat_type == "private" else -100, type=chat_type)
+    msg = Message(1, datetime.datetime.now(datetime.timezone.utc), chat, from_user=User(user_id, "n", False, username=username), text="/admin")
+    return Update(1, message=msg)
+
+
+def test_admin_filter_matches_numeric_id_in_private_chat_whatever_the_username(admin_id):
+    assert ac.admin_filter.check_update(_real_update(555000, "renamed_admin"))
+    assert ac.admin_filter.check_update(_real_update(555000, None))  # no username at all
+
+
+def test_admin_filter_rejects_a_user_who_took_the_admins_old_username(admin_id, monkeypatch):
+    monkeypatch.setattr(ac, "ADMIN_USERNAMES", ["old_admin_name"])
+    assert not ac.admin_filter.check_update(_real_update(999, "old_admin_name"))
+
+
+def test_admin_filter_rejects_admin_id_in_a_group(admin_id):
+    assert not ac.admin_filter.check_update(_real_update(555000, "x", chat_type="group"))
+
+
+def test_admin_filter_fails_closed_when_admin_id_is_unset(monkeypatch):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", None, raising=False)
+    assert not ac.admin_filter.check_update(_real_update(555000, "x"))
+    assert not ac.admin_filter.check_update(_real_update(0, "x"))
+
+
+def test_nothing_is_registered_without_an_admin_id(monkeypatch):
+    monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", None, raising=False)
+    handlers = []
+    ac.register_admin_commands(SimpleNamespace(add_handler=lambda h, *a, **k: handlers.append(h)))
+    assert handlers == []
 
 
 # ---- F-47 note 3: the uploaded restore file is deleted once used, failed, cancelled or replaced

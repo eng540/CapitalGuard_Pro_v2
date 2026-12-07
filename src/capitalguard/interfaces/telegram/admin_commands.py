@@ -44,12 +44,23 @@ from capitalguard.config import settings
 
 log = logging.getLogger(__name__)
 
-ADMIN_USERNAMES = [
+ADMIN_USERNAMES = [  # legacy, no longer used for access (usernames can change hands); kept so the env var is not an error
     u.strip()
     for u in (os.getenv("ADMIN_USERNAMES") or "").split(",")
     if u.strip()
 ]
-admin_filter = filters.User(username=ADMIN_USERNAMES) & filters.ChatType.PRIVATE
+
+
+class _AdminUserIdFilter(filters.MessageFilter):
+    """Admin by NUMERIC user id (TELEGRAM_ADMIN_CHAT_ID), read at call time. Fails closed: an unset or
+    non-matching id never passes. A stock filters.User(user_id=[]) would match everyone, so it is not used."""
+
+    def filter(self, message) -> bool:
+        user = getattr(message, "from_user", None)
+        return user is not None and _is_admin(user.id)
+
+
+admin_filter = _AdminUserIdFilter() & filters.ChatType.PRIVATE
 
 # Callback data constants
 _CB_CONFIRM_RESTORE = "admin:confirm_restore"
@@ -863,8 +874,8 @@ async def verify_sample_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
-    if not ADMIN_USERNAMES:
-        log.warning("ADMIN_USERNAMES not set. Admin commands unavailable.")
+    if not getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None):
+        log.warning("TELEGRAM_ADMIN_CHAT_ID not set. Admin commands unavailable.")
         return
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
@@ -903,5 +914,5 @@ def register_admin_commands(app: Application) -> None:
         )
     )
 
-    log.info(f"Admin commands registered for: {ADMIN_USERNAMES}")
+    log.info("Admin commands registered (filter: numeric admin id, private chat).")
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/admin_commands.py ---

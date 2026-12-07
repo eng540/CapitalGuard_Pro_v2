@@ -143,7 +143,7 @@ def test_command_replies_only_to_the_admin_with_a_summary(monkeypatch):
 
 
 def test_command_is_registered_behind_the_admin_filter(monkeypatch):
-    monkeypatch.setattr(admin_commands, "ADMIN_USERNAMES", ["boss"])
+    monkeypatch.setattr(admin_commands.settings, "TELEGRAM_ADMIN_CHAT_ID", "555000", raising=False)
     added = []
     app = SimpleNamespace(add_handler=lambda h, *a, **k: added.append(h))
     admin_commands.register_admin_commands(app)
