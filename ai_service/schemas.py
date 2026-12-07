@@ -52,7 +52,7 @@ class ParsedDataResponse(BaseModel):
     targets: List[TargetResponse]
     leverage: Optional[str] = None
     market: Optional[str] = None
-    order_type: Optional[str] = "LIMIT"
+    order_type: Optional[str] = None
     notes: Optional[str] = None
     hold_target: Optional[dict] = None
     stop_close: Optional[str] = None
