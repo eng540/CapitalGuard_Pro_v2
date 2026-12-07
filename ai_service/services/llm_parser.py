@@ -64,7 +64,7 @@ Output Format (Strict JSON):
 {
   "asset": "BTCUSDT",
   "side": "LONG",      // Must be LONG or SHORT
-  "entry": 50000.0,    // Number only
+  "entry": 50000.0,    // Number only (null only when entry_kind is MARKET)
   "stop_loss": 49000.0,// Number only
   "entry_high": null,  // second independent entry level, or null
   "targets": [51000, 52000], // Array of numbers (ordinary take-profits only)
@@ -78,6 +78,9 @@ Output Format (Strict JSON):
 
 If the text contains "Closed at" or "PnL", IGNORE the exit price and PnL. Extract the original Entry and Stop Loss.
 If crucial data (Entry, SL, Asset) is missing, return {"error": "Missing data"}.
+Exception, market entry: when the post says to enter at the current / market price with no entry number ("now", "at market",
+"market entry", "بالسعر الحالي", "دخول فوري ماركت"), set "entry_kind": "MARKET" and "entry": null. Never invent an entry price for
+it. The asset, side, stop loss and targets are still required; a missing entry is an error in every other case.
 """
 
 def _build_google_payload(text):
@@ -142,7 +145,13 @@ def _normalize_llm_output(raw: str) -> Optional[Dict[str, Any]]:
         data["targets"] = normalize_targets(data.get("targets"))
         # Owner 63130801: the conflict check never voids the model's reading; it stamps named REVIEW flags and the
         # reading travels on (the bot gate names the conflict and decides provisional/review).
+        # A market entry carries no number by design (entry_kind MARKET, entry null): the bot fills the candle price at the
+        # post time. Only that exact shape skips the entry check; every other missing entry stays a malformed value.
+        market_no_entry = str(data.get("entry_kind") or "").strip().upper() == "MARKET" and not _present(data.get("entry"))
         flags = _financial_consistency_check(data)
+        if market_no_entry:
+            flags = [f for f in flags if f != "ENTRY_INVALID"]
+            data["entry"] = None
         if any(f in ("ENTRY_INVALID", "STOP_LOSS_INVALID") for f in flags):
             return None  # a price that is not a usable number is a malformed value, not a conflict: there is nothing to carry
         if flags:
