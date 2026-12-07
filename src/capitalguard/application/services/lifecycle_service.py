@@ -1219,6 +1219,9 @@ class LifecycleService:
         ).with_for_update().first()
         if not trade:
             raise ValueError(f"Trade #{trade_id} not found")
+        if not trade.is_personal:
+            # M2 gate B: a WATCH item is tracked outside the portfolio; explicit activation is not a way into it.
+            raise ValueError("A tracked (WATCH) item is not a portfolio trade and cannot be activated")
         if trade.status == UserTradeStatusEnum.ACTIVATED:
             return trade
         if trade.status not in (UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST):
@@ -1252,7 +1255,7 @@ class LifecycleService:
     async def process_user_trade_invalidation_event(self, item_id: int, price: Decimal):
          with session_scope() as s:
             trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
-            if trade and trade.status in [UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST]:
+            if trade and trade.is_personal and trade.status in [UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST]:  # M2 gate A: a WATCH item has no closed state from a stop touch
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = price
                 trade.open_size_percent = Decimal("0")
