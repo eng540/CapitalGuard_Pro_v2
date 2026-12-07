@@ -10,10 +10,11 @@ import re
 import unicodedata
 import logging
 from typing import Dict, Any, Optional, List, Tuple
-from decimal import Decimal, InvalidOperation, getcontext
+from decimal import Context, Decimal, InvalidOperation, localcontext
 
-# Ensure sufficient precision for crypto prices
-getcontext().prec = 18
+# Precision for crypto prices, applied only while parse_with_regex runs. Never set on the
+# global (thread) context: that leaked into every other importer in the process.
+_PRICE_CONTEXT = Context(prec=18)
 
 # Import shared SSoT utilities
 from services.parsing_utils import parse_decimal_token, normalize_targets, _financial_consistency_check
@@ -462,7 +463,7 @@ def _kv_fallback(text: str) -> Optional[Dict[str, Any]]:
 # ----------------------------
 # Public API: parse_with_regex
 # ----------------------------
-def parse_with_regex(text: str, user_id: Optional[int] = None, lang_hint: Optional[str] = None, allow_llm_fallback: bool = True) -> Optional[Dict[str, Any]]:
+def _parse_with_regex_impl(text: str, user_id: Optional[int] = None, lang_hint: Optional[str] = None, allow_llm_fallback: bool = True) -> Optional[Dict[str, Any]]:
     """
     Multi-level regex parser entrypoint.
     Returns a dict on success:
@@ -572,3 +573,8 @@ def parse_with_regex(text: str, user_id: Optional[int] = None, lang_hint: Option
         log.exception(f"regex_v2 parsing failed unexpectedly: {e}")
         return None
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: ai_service/services/regex_parser.py ---
+
+
+def parse_with_regex(text: str, user_id: Optional[int] = None, lang_hint: Optional[str] = None, allow_llm_fallback: bool = True) -> Optional[Dict[str, Any]]:
+    with localcontext(_PRICE_CONTEXT):
+        return _parse_with_regex_impl(text, user_id, lang_hint, allow_llm_fallback)
