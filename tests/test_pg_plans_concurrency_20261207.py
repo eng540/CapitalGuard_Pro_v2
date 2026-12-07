@@ -6,10 +6,28 @@ the meter itself does count the second trade."""
 import threading
 from decimal import Decimal
 
+import pytest
 from sqlalchemy import text
 
 from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
 from tests.test_pg_plans_savepoints_20261207 import _seed_plans, _user
+
+
+@pytest.fixture(autouse=True)
+def plan_limits_restored(engine):
+    """plan_limits has no FK to users, so the users TRUNCATE does not clear it and a test that edits a limit would leak
+    it to later PG plans tests in the same run. Snapshot the table before and put it back after."""
+    def snap():
+        with engine.connect() as c:
+            return {(r[0], r[1]): r[2] for r in c.execute(text("SELECT plan_code, limit_key, limit_value FROM plan_limits"))}
+    before = snap()
+    yield
+    with engine.begin() as c:
+        for (plan, key), val in snap().items():
+            if (plan, key) not in before:
+                c.execute(text("DELETE FROM plan_limits WHERE plan_code=:p AND limit_key=:k"), {"p": plan, "k": key})
+        for (plan, key), val in before.items():
+            c.execute(text("UPDATE plan_limits SET limit_value=:v WHERE plan_code=:p AND limit_key=:k"), {"v": val, "p": plan, "k": key})
 
 
 def _trade(uid, ref):
