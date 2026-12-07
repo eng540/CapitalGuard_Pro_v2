@@ -470,12 +470,8 @@ class HistoricalForwardingService:
         not touch staging. The caller refuses only when the flag is on and the decision is not allowed."""
         try:
             from capitalguard.application.services.entitlement_service import EntitlementService
-            from capitalguard.config import settings as _settings
-            from capitalguard.infrastructure.db.models import User
 
-            user = session.get(User, receipt.forwarding_user_id)
-            admin_id = str(getattr(_settings, "TELEGRAM_ADMIN_CHAT_ID", "") or "")
-            is_admin = bool(user is not None and admin_id and str(user.telegram_user_id) == admin_id)
+            is_admin = EntitlementService.is_plan_admin(session, receipt.forwarding_user_id)
             with session.begin_nested():
                 decision = EntitlementService().historical_forward_decision(
                     session, receipt.forwarding_user_id, is_admin=is_admin)

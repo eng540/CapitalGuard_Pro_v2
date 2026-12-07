@@ -578,6 +578,13 @@ class CreationService:
             logger.error(f"[BG Rec {rec_id}]: UNHANDLED CRASH ({type(e).__name__})")
             return False
 
+    @staticmethod
+    def _shadow_tracked_rec_cap(db_session: Session, new_trade) -> None:
+        """Plans and caps PR 4, SHADOW: log what the tracked-rec cap would decide. Refuses nothing, never raises."""
+        from capitalguard.application.services.entitlement_service import EntitlementService
+
+        EntitlementService().shadow_tracked_rec_cap(db_session, new_trade)
+
     # --- Public API - Create Trade (Trader) ---
     async def create_trade_from_forwarding_async(
         self, 
@@ -682,6 +689,7 @@ class CreationService:
             )
             db_session.add(new_trade)
             db_session.flush()
+            self._shadow_tracked_rec_cap(db_session, new_trade)
             db_session.add(UserTradeEvent(
                 user_trade_id=new_trade.id,
                 event_type="LOGGED_DIRECT_INPUT" if source_type == "DIRECT_INPUT" else "FORWARDED",
@@ -809,6 +817,7 @@ class CreationService:
             )
             db_session.add(new_trade)
             db_session.flush()
+            self._shadow_tracked_rec_cap(db_session, new_trade)
             db_session.add(UserTradeEvent(
                 user_trade_id=new_trade.id,
                 event_type="TRACKING_STARTED",

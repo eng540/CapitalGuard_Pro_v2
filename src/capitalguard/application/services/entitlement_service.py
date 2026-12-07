@@ -1,6 +1,7 @@
 """R3 non-commercial entitlements and zero-value ledger service."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
@@ -14,6 +15,9 @@ from capitalguard.infrastructure.db.models import EntitlementGrant, Subscription
 
 class BillingDisabledError(RuntimeError):
     """Raised when a commercial operation is attempted before the R3 gate opens."""
+
+
+logger = logging.getLogger(__name__)
 
 
 class EntitlementService:
@@ -284,11 +288,63 @@ class EntitlementService:
         return ForwardCapDecision(used <= limit, used, limit, resets_at, "WITHIN_LIMIT" if used <= limit else "OVER_LIMIT")
 
 
+    # --- Plans and caps PR 4: ACTIVE_TRACKED_RECS meter, SHADOW only ---
+    ACTIVE_TRACKED_STATUSES = ("PENDING_ACTIVATION", "ACTIVATED")  # owner: PENDING counts as active; WATCHLIST does not
+
+    def active_tracked_recs_used(self, session: Session, user_id: int) -> int:
+        """Live count of the user's active tracked trades (current state, no second counter)."""
+        from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum
+
+        statuses = [UserTradeStatusEnum[name] for name in self.ACTIVE_TRACKED_STATUSES]
+        return int(session.execute(
+            select(func.count()).select_from(UserTrade).where(UserTrade.user_id == user_id, UserTrade.status.in_(statuses))
+        ).scalar_one())
+
+    def tracked_rec_decision(self, session: Session, user_id: int, *, is_admin: bool = False) -> "ForwardCapDecision":
+        """What enforcement WOULD do for a tracked trade that was just added. `used` includes it, so `allowed` is False
+        only when used > limit. Same rules as the forward cap: admin never capped, a missing limit row is reported as
+        NO_LIMIT_CONFIGURED, NULL limit is UNLIMITED. There is no reset window: this is a current-state count."""
+        used = self.active_tracked_recs_used(session, user_id)
+        if is_admin:
+            return ForwardCapDecision(True, used, None, None, "ADMIN_UNCAPPED")
+        try:
+            limit = self.limit_for(session, user_id, "ACTIVE_TRACKED_RECS")
+        except LookupError:
+            return ForwardCapDecision(True, used, None, None, "NO_LIMIT_CONFIGURED")
+        if limit is None:
+            return ForwardCapDecision(True, used, None, None, "UNLIMITED")
+        return ForwardCapDecision(used <= limit, used, limit, None, "WITHIN_LIMIT" if used <= limit else "OVER_LIMIT")
+
+    @staticmethod
+    def is_plan_admin(session: Session, user_id: int) -> bool:
+        """Admin = the numeric TELEGRAM_ADMIN_CHAT_ID user (same rule as the admin filter); never capped."""
+        from capitalguard.infrastructure.db.models import User
+
+        user = session.get(User, user_id)
+        admin_id = str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", "") or "")
+        return bool(user is not None and admin_id and str(user.telegram_user_id) == admin_id)
+
+    def shadow_tracked_rec_cap(self, session: Session, trade) -> "ForwardCapDecision | None":
+        """SHADOW: log what the tracked-rec cap would decide for a just-flushed trade. Refuses nothing, never raises
+        (a failure returns None and must not touch trade creation). Only trades that count as active are checked."""
+        try:
+            if getattr(trade.status, "name", str(trade.status)) not in self.ACTIVE_TRACKED_STATUSES:
+                return None
+            with session.begin_nested():
+                decision = self.tracked_rec_decision(session, trade.user_id, is_admin=self.is_plan_admin(session, trade.user_id))
+            if not decision.allowed:
+                logger.warning("plan cap SHADOW would refuse tracked rec: user_id=%s used=%s limit=%s trade_id=%s",
+                               trade.user_id, decision.used, decision.limit, trade.id)
+            return decision
+        except Exception as exc:
+            logger.warning("tracked rec cap shadow check skipped: error_type=%s", type(exc).__name__)
+            return None
+
 
 @dataclass(frozen=True)
 class ForwardCapDecision:
     allowed: bool
     used: int
     limit: int | None
-    resets_at: datetime
+    resets_at: datetime | None
     reason: str
