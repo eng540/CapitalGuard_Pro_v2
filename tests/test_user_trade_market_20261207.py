@@ -108,3 +108,30 @@ def test_tracked_trade_inherits_the_source_market(registry, monkeypatch, n, rec_
     out = asyncio.run(svc.create_trade_from_recommendation(str(analyst.telegram_user_id), rec.id, s))
     assert out.get("success") or out.get("trade_id")
     assert s.query(UserTrade).one().market == stored
+
+
+@pytest.mark.parametrize("n,market,key_market", [(1, None, "Futures"), (2, "Futures", "Futures"), (3, "Spot", "Spot")])
+def test_commit_safety_net_key_equals_the_worker_index_key(registry, n, market, key_market):
+    """_commit_and_dispatch records the committed symbol key; the worker looks it up by the index key. They must be the
+    same string for a NULL (legacy), Futures and Spot user trade (a NULL row once became 'SYM:None' and the net missed)."""
+    from capitalguard.application.services import alert_service as als
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    s, t = _persisted(registry, market, 880500 + n)
+    index_key = None
+    for d in RecommendationRepository().list_all_active_triggers_data(s):
+        if d["item_type"] == "user_trade" and d["id"] == t.id:
+            index_key = f"{str(d['asset']).upper()}:{d['market']}"
+    assert index_key == f"BTCUSDT:{key_market}"
+    bag = set()
+    token = als._TICK_COMMITS.set(bag)
+    try:
+        svc = LifecycleService.__new__(LifecycleService)
+        svc.alert_service = AlertService.__new__(AlertService)
+        svc.alert_service.schedule_rebuild_index = lambda *a, **k: None
+        try:
+            asyncio.run(svc._commit_and_dispatch(s, t, rebuild_alerts=False))
+        except Exception:
+            pass
+    finally:
+        als._TICK_COMMITS.reset(token)
+    assert bag == {index_key}
