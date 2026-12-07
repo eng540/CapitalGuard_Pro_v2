@@ -70,9 +70,15 @@ def valid_leverage(value) -> int | None:
 
 
 def strict_leverage(value) -> int | None:
-    """valid_leverage for typed input surfaces: same integer 1..125 rule, but a fractional value
-    ("20.9") is refused instead of truncated — typed input is never adjusted, only rejected."""
-    s = str(value).lower().replace("x", "").replace("×", "").strip()
+    """valid_leverage for typed input surfaces: same integer 1..125 rule, but refused instead of
+    adjusted — a fractional value ("20.9") is never truncated, and an "x" is a unit marker only:
+    a single leading or trailing x/× is accepted ("20x", "x20"), anything else with an x inside
+    or more than one x ("2x0", "x2x") is refused. Typed input is never adjusted, only rejected."""
+    s = str(value).strip().lower()
+    if s.startswith(("x", "×")):
+        s = s[1:].strip()
+    elif s.endswith(("x", "×")):
+        s = s[:-1].strip()
     if not re.fullmatch(r"-?\d+", s):
         return None
     return valid_leverage(s)

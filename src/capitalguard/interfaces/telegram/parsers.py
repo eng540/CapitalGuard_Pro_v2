@@ -168,19 +168,21 @@ def parse_trailing_distance(input_str: str) -> Optional[Dict[str, Union[str, Dec
 _LEV_LABELS = {"lev", "leverage", "رافعة", "الرافعة"}
 _LEV_LABELED_VALUE = re.compile(r"^(?:lev(?:erage)?|رافعة|الرافعة)[:=]?(\d{1,4})[xX×]?$", re.IGNORECASE)
 _LEV_LABELED_ANY = re.compile(r"^(?:lev(?:erage)?|رافعة|الرافعة)[:=](.*)$", re.IGNORECASE)
-_LEV_BARE = re.compile(r"^(\d{1,4})[xX×]$", re.IGNORECASE)
-_LEV_BARE_X_FIRST = re.compile(r"^[xX×](\d{1,4})$", re.IGNORECASE)
-_LEV_TRAILING_X = re.compile(r"^\d{1,4}$")
+_LEV_BARE = re.compile(r"^(\d{1,4}(?:\.\d+)?)[xX×]$", re.IGNORECASE)
+_LEV_BARE_X_FIRST = re.compile(r"^[xX×](\d{1,4}(?:\.\d+)?)$", re.IGNORECASE)
+_LEV_TRAILING_X = re.compile(r"^\d+(?:\.\d+)?$")
 
 def _pop_leverage_tokens(tokens: List[str]) -> tuple:
     """Peel one optional trailing leverage marker off a quick-command token list.
 
     Accepted forms: `20x`, `x20`, `20 x`, `×20`, `lev:20`, `lev 20` (and the Arabic labels رافعة/الرافعة).
     Returns (remaining_tokens, leverage_int_or_None, marker_seen). A marker-shaped token whose
-    value fails valid_leverage (integer 1..125) sets marker_seen so the caller rejects the whole
-    command instead of guessing: an unclear leverage is refused, never adjusted or dropped.
+    value fails strict_leverage (integer 1..125, no fractional) sets marker_seen so the caller
+    rejects the whole command instead of guessing: an unclear leverage is refused, never adjusted
+    or dropped. Fractional forms ("20.9x", "x20.9", "20.9 x", "lev:20.9") pop as markers and are
+    refused — never truncated, never falling through to be dropped as an invalid target.
     """
-    from capitalguard.interfaces.telegram.leverage_text import valid_leverage
+    from capitalguard.interfaces.telegram.leverage_text import strict_leverage
     tokens = list(tokens)
     marker_seen = False
     raw_value = None
@@ -207,9 +209,18 @@ def _pop_leverage_tokens(tokens: List[str]) -> tuple:
                 raw_value = tokens[-2]
                 tokens.pop()
                 tokens.pop()
+            elif len(tokens) >= 2 and tokens[-2].lower() in {"x", "×"} and _LEV_TRAILING_X.fullmatch(tokens[-1]):
+                # spaced x-first form "x 20": leverage-shaped but ambiguous; refused as unclear,
+                # never silently read as a price target with the leverage dropped
+                marker_seen = True
+                raw_value = None
+                tokens.pop()
+                tokens.pop()
     if not marker_seen:
         return tokens, None, False
-    return tokens, valid_leverage(raw_value), True
+    # strict on every typed surface: a fractional value ("20.9", in any form) is refused, never
+    # truncated; the caller then rejects the whole command instead of dropping the marker.
+    return tokens, strict_leverage(raw_value), True
 
 def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
     """Parses a quick recommendation command string. An optional trailing leverage marker

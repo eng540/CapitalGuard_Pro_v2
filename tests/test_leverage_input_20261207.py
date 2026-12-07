@@ -484,3 +484,42 @@ def test_no_margin_line_without_stored_leverage():
     rec = _rec_ns(leverage_x=None, status="CLOSED", exit_price=Decimal("110"))
     assert ui_texts._margin_return_line(rec) == ""
     assert "على الهامش" not in ui_texts._build_status_dashboard(rec)
+
+
+# ---- 11. review round 2: fractional leverage in the quick command is refused, never truncated or dropped ----
+
+@pytest.mark.parametrize("tail", [
+    "lev:20.9", "leverage=20.9", "رافعة:20.9", "20.9x", "x20.9", "20.9 ×", "20.9 x", "lev 20.9",
+])
+def test_quick_command_fractional_leverage_rejects_whole_command(tail):
+    # never truncated to 20, never silently dropped as an invalid target: the command is refused
+    assert parse_rec_command(f"BTCUSDT LONG 60000 59000 61000 {tail}") is None
+
+
+def test_quick_command_integer_forms_still_parse_after_strict_switch():
+    for tail, expected in [("20x", 20), ("x20", 20), ("20 x", 20), ("×20", 20), ("lev:20", 20), ("lev 20", 20)]:
+        got = parse_rec_command(f"BTCUSDT LONG 60000 59000 61000 {tail}")
+        assert got is not None and got["leverage_x"] == expected, tail
+
+
+# ---- 12. review round 2 (their side): strict_leverage unit-marker x, spaced x-first form ----
+
+@pytest.mark.parametrize("value", ["2x0", "x2x", "20x9", "xx20", "20xx"])
+def test_strict_leverage_refuses_x_inside_the_number(value):
+    # x is a unit marker only (one leading or trailing); an x inside the digits is bad input,
+    # never silently stripped and re-read ("2x0" must not become 20)
+    from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+    assert strict_leverage(value) is None
+
+
+@pytest.mark.parametrize("value,expected", [("20x", 20), ("x20", 20), ("×20", 20), ("20×", 20), ("20", 20)])
+def test_strict_leverage_unit_marker_forms(value, expected):
+    from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+    assert strict_leverage(value) == expected
+
+
+@pytest.mark.parametrize("tail", ["x 20", "× 20", "x ٢٠", "x 200"])
+def test_quick_command_spaced_x_first_rejects_as_unclear(tail):
+    # "x 20" is leverage-shaped but ambiguous: refuse the command, never read 20 as a bare target
+    # with the leverage silently dropped
+    assert parse_rec_command(f"BTCUSDT LONG 60000 59000 61000 {tail}") is None
