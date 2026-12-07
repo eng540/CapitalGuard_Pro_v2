@@ -35,8 +35,9 @@ def test_stored_market_is_canonical_or_null_never_guessed(value, expected):
     assert _stored_market(value) == expected
 
 
-@pytest.mark.parametrize("n,market,stored", [(1, "Spot", "Spot"), (2, "Futures", "Futures"), (3, None, None), (4, "Margin", None)])
-def test_forward_creation_stores_the_market(registry, n, market, stored):
+@pytest.mark.parametrize("n,market,stored,assumed", [(1, "Spot", "Spot", False), (2, "Futures", "Futures", False),
+                                                     (3, None, "Futures", True), (4, "Margin", "Futures", True)])
+def test_forward_creation_stores_the_market(registry, n, market, stored, assumed):
     s = registry()
     analyst, _ = _analyst(s, 880300 + n)
     data = dict(_FWD_DATA) if market is None else dict(_FWD_DATA, market=market)
@@ -47,7 +48,9 @@ def test_forward_creation_stores_the_market(registry, n, market, stored):
             status_to_set="WATCHLIST", original_published_at=None, channel_info=None)
 
     assert asyncio.run(go()).get("success") is True
-    assert s.query(UserTrade).one().market == stored
+    row = s.query(UserTrade).one()
+    assert row.market == stored
+    assert row.market_assumed is assumed  # M2b: an unstated or unrecognised market is Futures pre-filled AND marked assumed
 
 
 def _trade(market):
@@ -135,3 +138,73 @@ def test_commit_safety_net_key_equals_the_worker_index_key(registry, n, market, 
     finally:
         als._TICK_COMMITS.reset(token)
     assert bag == {index_key}
+
+
+def test_a_caller_marked_assumed_market_stays_assumed_even_with_a_value(registry):
+    s = registry()
+    analyst, _ = _analyst(s, 880601)
+
+    async def go():
+        return await _forward_service().create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=dict(_FWD_DATA, market="Futures", market_source="ASSUMED"),
+            original_text="fwd", db_session=s, status_to_set="WATCHLIST", original_published_at=None, channel_info=None)
+
+    assert asyncio.run(go()).get("success") is True
+    row = s.query(UserTrade).one()
+    assert (row.market, row.market_assumed) == ("Futures", True)
+
+
+@pytest.mark.parametrize("raw_market,expected", [("Spot", "Spot"), ("SPOT", "Spot"), ("futures", "Futures"), (None, None), ("", None), ("Margin", None)])
+def test_review_hydration_keeps_the_market_the_ai_read(raw_market, expected):
+    """Before M2b the review path dropped the AI's market, so a Spot post was stored as a Futures one."""
+    from capitalguard.interfaces.telegram.forward_parsing_handler import _hydrate_review_data, _serialize_data_for_db
+    raw = {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "95", "targets": [{"price": "105", "close_percent": 100}]}
+    if raw_market is not None:
+        raw["market"] = raw_market
+    out = _hydrate_review_data(raw)
+    assert out.get("market") == expected
+    assert ("market" in out) is (expected is not None)  # absent = not stated, never a made-up value
+    assert _serialize_data_for_db(out)["market"] == expected  # None stays None: no literal "Futures" for an unstated market
+    again = _hydrate_review_data(_serialize_data_for_db(out))  # session recovery reads result_data back
+    assert again.get("market") == expected and ("market" in again) is (expected is not None)
+
+
+@pytest.mark.parametrize("n,raw_market,stored,assumed", [(1, None, "Futures", True), (2, "Spot", "Spot", False), (3, "Futures", "Futures", False)])
+def test_recovered_session_keeps_assumed_through_serialize_and_creation(registry, n, raw_market, stored, assumed):
+    """hydrate -> serialize (attempt.result_data) -> hydrate (recovery) -> create: an unstated market must still be assumed."""
+    from capitalguard.interfaces.telegram.forward_parsing_handler import _hydrate_review_data, _serialize_data_for_db
+    s = registry()
+    analyst, _ = _analyst(s, 880700 + n)
+    raw = {"asset": "BTCUSDT", "side": "LONG", "entry": "60000", "stop_loss": "59000", "targets": [{"price": "62000", "close_percent": 100}]}
+    if raw_market:
+        raw["market"] = raw_market
+    recovered = _hydrate_review_data(_serialize_data_for_db(_hydrate_review_data(raw)))
+
+    async def go():
+        return await _forward_service().create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=recovered, original_text="fwd", db_session=s,
+            status_to_set="WATCHLIST", original_published_at=None, channel_info=None)
+
+    assert asyncio.run(go()).get("success") is True
+    row = s.query(UserTrade).one()
+    assert (row.market, row.market_assumed) == (stored, assumed)
+
+
+def test_continuum_handoff_marks_a_missing_signal_market_assumed():
+    from capitalguard.application.services.web_command_service import WebCommandService
+    sig = lambda m: SimpleNamespace(asset="BTCUSDT", side="LONG", market=m, entry=1, stop_loss=1, targets=[])
+    stated = WebCommandService._continuum_trade_data(sig("Spot"), {})
+    assumed = WebCommandService._continuum_trade_data(sig(None), {})
+    assert stated["market"] == "Spot" and "market_source" not in stated
+    assert assumed["market"] == "Futures" and assumed["market_source"] == "ASSUMED"
+
+
+def test_market_assumed_migration_is_one_nullable_boolean_on_the_head():
+    root = Path("alembic/versions")
+    text = (root / "20261208a_add_user_trade_market_assumed.py").read_text()
+    assert 'down_revision = "20261207c_add_user_trade_market"' in text
+    assert text.count("add_column(") == 1 and "sa.Boolean()" in text and "nullable=True" in text
+    assert "server_default" not in text and "execute(" not in text
+    kids = [p for p in root.glob("*.py") if 'down_revision = "20261207c_add_user_trade_market"' in p.read_text()]
+    assert len(kids) == 1
+    assert UserTrade.__table__.c["market_assumed"].nullable is True

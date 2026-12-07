@@ -106,6 +106,12 @@ def _stored_market(value: Any) -> Optional[str]:
     return canon if canon in ("Futures", "Spot") else None
 
 
+def _market_assumed(trade_data: Dict[str, Any]) -> bool:
+    """True when the market was not stated (no market, or the caller marked it ASSUMED): Futures is pre-filled and the row
+    says so. False only for a market the post or the user stated."""
+    return _stored_market(trade_data.get('market')) is None or str(trade_data.get('market_source') or '').upper() == 'ASSUMED'
+
+
 def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
     """The one accepted leverage rule is the integer 1..125 rule, Futures only. Typed input is
     never adjusted (strict_leverage refuses a fractional value) and never guessed."""
@@ -699,7 +705,8 @@ class CreationService:
                 trader_sequence=trade_sequence,
                 user_id=trader_user.id,
                 leverage_x=trade_leverage_x,
-                market=_stored_market(trade_data.get('market')),
+                market=_stored_market(trade_data.get('market')) or "Futures",
+                market_assumed=_market_assumed(trade_data),
                 asset=trade_data['asset'],
                 side=trade_data['side'],
                 entry=entry_dec,

@@ -116,7 +116,7 @@ def _serialize_data_for_db(data: Dict[str, Any]) -> Dict[str, Any]:
             {"price": str(t.get("price")) if t.get("price") is not None else "0", "close_percent": t.get("close_percent", 0.0)}
             for t in targets
         ],
-        "market": data.get("market", "Futures"),
+        "market": data.get("market"),  # None when not stated: recovery must not read an assumed Futures as stated (M2b)
         "order_type": data.get("order_type", "LIMIT"),
         "notes": data.get("notes"),
         "leverage_x": data.get("leverage_x")
@@ -128,13 +128,17 @@ def _hydrate_review_data(raw: Dict[str, Any]) -> Dict[str, Any]:
     result_data. Targets come from the structured values (no 'price@percent'
     string round-trip), so a null close_percent defaults to 0 and never drops
     its target."""
-    return {
+    out = {
         "asset": raw.get("asset"),
         "side": raw.get("side"),
         "entry": parse_number(raw.get("entry")),
         "stop_loss": parse_number(raw.get("stop_loss")),
         "targets": targets_from_structured(raw.get("targets", [])),
     }
+    stated = str(raw.get("market") or "").strip().upper()
+    if stated in ("SPOT", "FUTURES"):  # M2b: the market the AI read from the post is kept; absent = not stated (assumed at creation)
+        out["market"] = "Spot" if stated == "SPOT" else "Futures"
+    return out
 
 def clean_parsing_conversation_state(context: ContextTypes.DEFAULT_TYPE):
     keys_to_pop = [
