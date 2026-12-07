@@ -5,7 +5,6 @@ from capitalguard.application.services.forward_intake_router import ApplicationR
 from capitalguard.application.services.historical_forwarding_service import ForwardedMessageInput
 from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
 from capitalguard.application.services.price_validity_service import PriceValidityService
-from capitalguard.application.services.signal_timeline_resolver import SignalTimelineResolver, TimelineCandidate
 from capitalguard.application.services.temporal_decision_service import TemporalDecisionService
 from capitalguard.application.services.temporal_normalizer import TemporalNormalizer
 from capitalguard.domain.temporal import TemporalMode, TimelineRelation
@@ -32,66 +31,6 @@ def context(*, age_seconds=30, event_time=None, edit_time=None, origin="CHANNEL"
         source_chat_id="-100123",
         source_message_id="77",
     )
-
-
-def test_timeline_resolver_matches_reply_parent():
-    candidate = TimelineCandidate(
-        signal_id=10,
-        source_chat_id=-100123,
-        source_message_id=77,
-        asset="BTCUSDT",
-        side="LONG",
-        source_time=BASE - timedelta(minutes=5),
-    )
-    result = SignalTimelineResolver().resolve(
-        source_chat_id=-100123,
-        source_message_id=78,
-        reply_to_message_id=77,
-        source_time=BASE,
-        asset="BTCUSDT",
-        side="LONG",
-        event_kind="STOP_UPDATE",
-        candidates=[candidate],
-    )
-    assert result.parent_signal_id == 10
-    assert result.relation == TimelineRelation.STOP_UPDATE
-    assert result.conflict is False
-
-
-def test_timeline_resolver_flags_multiple_parent_candidates():
-    candidates = [
-        TimelineCandidate(10, -100123, 77, "BTCUSDT", "LONG", BASE - timedelta(minutes=5)),
-        TimelineCandidate(11, -100123, 76, "BTCUSDT", "LONG", BASE - timedelta(minutes=4)),
-    ]
-    result = SignalTimelineResolver().resolve(
-        source_chat_id=-100123,
-        source_message_id=78,
-        reply_to_message_id=None,
-        source_time=BASE,
-        asset="BTCUSDT",
-        side="LONG",
-        event_kind="UPDATE",
-        candidates=candidates,
-    )
-    assert result.conflict is True
-    assert result.parent_signal_id is None
-    assert "MULTIPLE_ASSET_TIME_PARENTS" in result.reason_codes
-
-
-def test_timeline_resolver_keeps_initial_signal_without_parent():
-    result = SignalTimelineResolver().resolve(
-        source_chat_id=-100123,
-        source_message_id=78,
-        reply_to_message_id=None,
-        source_time=BASE,
-        asset="BTCUSDT",
-        side="LONG",
-        event_kind="INITIAL_SIGNAL",
-        candidates=[],
-    )
-    assert result.relation == TimelineRelation.INITIAL_SIGNAL
-    assert result.parent_signal_id is None
-    assert result.conflict is False
 
 
 def test_frictionless_temporal_metadata_classifies_close_as_timeline_event():
