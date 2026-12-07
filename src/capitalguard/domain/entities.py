@@ -72,6 +72,8 @@ class Recommendation:
 
     market: Optional[str] = "Futures"
     notes: Optional[str] = None
+    # Optional Futures leverage (integer 1..125); None = none recorded. Display only; stats stay on price return.
+    leverage_x: Optional[int] = None
     
     status: RecommendationStatus = RecommendationStatus.PENDING
     exit_price: Optional[float] = None

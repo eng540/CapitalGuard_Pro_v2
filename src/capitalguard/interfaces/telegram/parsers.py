@@ -165,13 +165,58 @@ def parse_trailing_distance(input_str: str) -> Optional[Dict[str, Union[str, Dec
     
     return None
 
+_LEV_LABELS = {"lev", "leverage", "رافعة", "الرافعة"}
+_LEV_LABELED_VALUE = re.compile(r"^(?:lev(?:erage)?|رافعة|الرافعة)[:=]?(\d{1,4})x?$", re.IGNORECASE)
+_LEV_LABELED_ANY = re.compile(r"^(?:lev(?:erage)?|رافعة|الرافعة)[:=](.*)$", re.IGNORECASE)
+_LEV_BARE = re.compile(r"^(\d{1,4})x$", re.IGNORECASE)
+_LEV_BARE_X_FIRST = re.compile(r"^x(\d{1,4})$", re.IGNORECASE)
+
+def _pop_leverage_tokens(tokens: List[str]) -> tuple:
+    """Peel one optional trailing leverage marker off a quick-command token list.
+
+    Accepted forms: `20x`, `x20`, `lev:20`, `lev 20` (and the Arabic labels رافعة/الرافعة).
+    Returns (remaining_tokens, leverage_int_or_None, marker_seen). A marker-shaped token whose
+    value fails valid_leverage (integer 1..125) sets marker_seen so the caller rejects the whole
+    command instead of guessing: an unclear leverage is refused, never adjusted or dropped.
+    """
+    from capitalguard.interfaces.telegram.leverage_text import valid_leverage
+    tokens = list(tokens)
+    marker_seen = False
+    raw_value = None
+    if tokens:
+        m = _LEV_LABELED_VALUE.match(tokens[-1]) or _LEV_BARE.match(tokens[-1]) or _LEV_BARE_X_FIRST.match(tokens[-1])
+        if m:
+            marker_seen = True
+            raw_value = m.group(1)
+            tokens.pop()
+        else:
+            labeled = _LEV_LABELED_ANY.match(tokens[-1])
+            if labeled:
+                # labeled but not a clean number ("lev:abc"): still a marker, refused below
+                marker_seen = True
+                raw_value = labeled.group(1)
+                tokens.pop()
+            elif len(tokens) >= 2 and tokens[-2].strip().lower().rstrip(":") in _LEV_LABELS:
+                marker_seen = True
+                raw_value = tokens.pop()
+                tokens.pop()
+    if not marker_seen:
+        return tokens, None, False
+    return tokens, valid_leverage(raw_value), True
+
 def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
-    """Parses a quick recommendation command string."""
+    """Parses a quick recommendation command string. An optional trailing leverage marker
+    (`20x`, `lev:20`, `رافعة 20`) is accepted after the targets; a marker with an out-of-range
+    value rejects the whole command (no guessing)."""
     try:
         normalized_text = _normalize_text(text)
         parts = normalized_text.split()
-        
+
         if not parts or len(parts) < 5:
+            return None
+
+        parts, leverage_x, lev_marker_seen = _pop_leverage_tokens(parts)
+        if lev_marker_seen and leverage_x is None:
             return None
 
         asset = parts[0].upper()
@@ -190,11 +235,14 @@ def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
         if not all([asset, side, entry, stop_loss, targets, entry > 0, stop_loss > 0]):
             return None
 
-        return {
+        result = {
             "asset": asset, "side": side, "entry": entry,
             "stop_loss": stop_loss, "targets": targets,
             "market": "Futures", "order_type": "LIMIT",
         }
+        if leverage_x is not None:
+            result["leverage_x"] = leverage_x
+        return result
     except (ValueError, IndexError, TypeError) as e:
         log.error("Error parsing rec command (%s)", type(e).__name__)
         return None
@@ -210,6 +258,7 @@ def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
         "targets": ["targets", "tps", "أهداف", "اهداف"],
         "market": ["market", "سوق"],
         "notes": ["notes", "note", "ملاحظات", "ملاحظة"],
+        "leverage_x": ["leverage", "lev", "رافعة", "الرافعة"],
     }
     reverse_key_map = {alias.lower(): key for key, aliases in key_map.items() for alias in aliases}
 
@@ -226,6 +275,11 @@ def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
                 main_key = reverse_key_map[key_str]
                 if main_key == "targets":
                     data[main_key] = parse_targets_list(value_str.split())
+                elif main_key == "leverage_x":
+                    # The only accepted leverage is valid_leverage's integer 1..125. An unclear value is
+                    # left empty (falsy) here and stays editable in the review card; it is never guessed.
+                    from capitalguard.interfaces.telegram.leverage_text import valid_leverage
+                    data[main_key] = valid_leverage(value_str)
                 elif main_key in ["entry", "stop_loss"]:
                     data[main_key] = parse_number(value_str)
                 elif main_key in ["asset", "side", "market"]:
