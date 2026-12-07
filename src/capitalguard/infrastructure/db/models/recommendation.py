@@ -216,3 +216,17 @@ def _arrival_is_write_once(mapper, connection, target):
         hist = sa.inspect(target).attrs[name].history
         if hist.has_changes() and hist.deleted and hist.deleted[0] is not None:
             raise ArrivalPriceImmutableError(f"{name} is write-once")
+
+
+def _arrival_set_guard(target, value, oldvalue, initiator):
+    """active_history=True loads the stored value even on an expired instance, so a change is caught at the assignment
+    (the before_update check cannot see the old value once the instance was expired)."""
+    from sqlalchemy.orm.attributes import NO_VALUE, NEVER_SET
+    if oldvalue in (None, NO_VALUE, NEVER_SET):
+        return
+    if value != oldvalue:
+        raise ArrivalPriceImmutableError("arrival is write-once")
+
+
+for _col in (UserTrade.arrival_price, UserTrade.arrival_source, UserTrade.arrival_at):
+    sa.event.listen(_col, "set", _arrival_set_guard, active_history=True)
