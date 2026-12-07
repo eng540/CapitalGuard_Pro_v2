@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     TELEGRAM_CHANNEL_INVITE_LINK: str | None = None
     TELEGRAM_ADMIN_CHAT_ID: str | None = None
 
+    # Plans and caps: refuse over-limit historical forwards only when true. Default false = shadow (log only).
+    PLAN_LIMITS_ENFORCED: bool = False
+
     # Admin configuration
     ADMIN_USERNAMES: str | None = None
     ADMIN_CONTACT: str | None = None
