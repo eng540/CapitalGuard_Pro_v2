@@ -221,7 +221,7 @@ def test_restore_upload_group_chat_with_admin_user_id_is_refused(admin_id, tmp_p
 
 def test_every_admin_message_and_command_handler_is_registered_with_the_private_admin_filter(monkeypatch):
     # Waffar #533 note 2: handlers that still compare chat id are reachable only through admin_filter
-    # (username AND private chat). Pin that wiring so a new registration cannot skip it.
+    # (numeric admin id AND private chat). Pin that wiring so a new registration cannot skip it.
     from telegram.ext import CallbackQueryHandler
     monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "555000", raising=False)
     handlers = []
@@ -274,3 +274,67 @@ def test_nothing_is_registered_without_an_admin_id(monkeypatch):
     handlers = []
     ac.register_admin_commands(SimpleNamespace(add_handler=lambda h, *a, **k: handlers.append(h)))
     assert handlers == []
+
+
+# ---- F-47 note 3: the uploaded restore file is deleted once used, failed, cancelled or replaced
+_GOOD = "backups/restore_" + "a" * 32 + ".sql"
+
+
+def _pending_file(tmp_path, monkeypatch, name=_GOOD):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "backups").mkdir(exist_ok=True)
+    (tmp_path / name).write_bytes(b"-- sql")
+    return name
+
+
+def _query(data):
+    return SimpleNamespace(data=data, from_user=SimpleNamespace(id=555000), answer=AsyncMock(),
+                           edit_message_text=AsyncMock(), message=SimpleNamespace(reply_text=AsyncMock()))
+
+
+@pytest.mark.parametrize("outcome", ["ok", "fail"])
+def test_confirm_restore_deletes_the_temp_file_whether_restore_succeeds_or_fails(admin_id, tmp_path, monkeypatch, outcome):
+    p = _pending_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(ac.BackupService, "restore_backup",
+                        AsyncMock(return_value=None) if outcome == "ok" else AsyncMock(side_effect=RuntimeError("x")))
+    ctx = SimpleNamespace(user_data={"pending_restore_path": p, "pending_restore_file": "n.sql"})
+    asyncio.run(ac.handle_restore_confirmation(SimpleNamespace(callback_query=_query(ac._CB_CONFIRM_RESTORE)), ctx))
+    ac.BackupService.restore_backup.assert_awaited_once_with(p)  # the file existed when the restore ran
+    assert not (tmp_path / p).exists()
+
+
+def test_cancel_restore_deletes_the_temp_file(admin_id, tmp_path, monkeypatch):
+    p = _pending_file(tmp_path, monkeypatch)
+    ctx = SimpleNamespace(user_data={"pending_restore_path": p, "pending_restore_file": "n.sql"})
+    asyncio.run(ac.handle_restore_confirmation(SimpleNamespace(callback_query=_query(ac._CB_CANCEL_RESTORE)), ctx))
+    assert not (tmp_path / p).exists() and ctx.user_data == {}
+
+
+def test_a_newer_upload_deletes_the_older_pending_file(admin_id, tmp_path, monkeypatch):
+    ctx, saved = _ctx(tmp_path, monkeypatch)
+    asyncio.run(ac.handle_restore_document(_doc_update(555000, 555000, "one.sql"), ctx))
+    first = saved["path"]
+    asyncio.run(ac.handle_restore_document(_doc_update(555000, 555000, "two.sql"), ctx))
+    assert saved["path"] != first and not (tmp_path / first).exists() and (tmp_path / saved["path"]).exists()
+
+
+def test_failed_download_removes_the_partial_file(admin_id, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    async def dl(path):
+        seen["path"] = path
+        open(path, "wb").write(b"par")
+        raise OSError("cut")
+    ctx = SimpleNamespace(bot=SimpleNamespace(get_file=AsyncMock(return_value=SimpleNamespace(download_to_drive=dl))), user_data={})
+    asyncio.run(ac.handle_restore_document(_doc_update(555000, 555000, "x.sql"), ctx))
+    assert "path" in seen and not (tmp_path / seen["path"]).exists() and ctx.user_data == {}
+
+
+@pytest.mark.parametrize("name", ["backups/keep.sql", "backups/restore_x.sql", "backups/../outside.sql", "other/restore_" + "b" * 32 + ".sql"])
+def test_only_server_generated_restore_names_are_ever_deleted(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "backups").mkdir()
+    (tmp_path / "other").mkdir()
+    (tmp_path / name).write_bytes(b"x")
+    ac._remove_restore_temp(name)
+    assert (tmp_path / name).exists()
