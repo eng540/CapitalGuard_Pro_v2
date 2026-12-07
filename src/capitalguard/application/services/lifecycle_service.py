@@ -1278,7 +1278,7 @@ class LifecycleService:
     async def process_user_trade_sl_hit_event(self, item_id: int, price: Decimal):
          with session_scope() as s:
             trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
-            if trade and trade.status == UserTradeStatusEnum.ACTIVATED:
+            if trade and trade.status == UserTradeStatusEnum.ACTIVATED and trade.is_personal:  # M2: a WATCH item's stop touch is never a closed trade
                 pnl = float(price_return_pct(trade.entry, price, trade.side))
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = price
@@ -1317,7 +1317,7 @@ class LifecycleService:
                 UserTrade.id == item_id
             ).with_for_update().first()
             
-            if not trade or trade.status != UserTradeStatusEnum.ACTIVATED: 
+            if not trade or trade.status != UserTradeStatusEnum.ACTIVATED or not trade.is_personal:  # M2: a target touch on a WATCH item is never recorded as an execution
                 return
             
             event_type = f"TP{target_index}_HIT"
