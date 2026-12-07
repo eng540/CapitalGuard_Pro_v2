@@ -775,7 +775,7 @@ async def get_trader_recommendation_read_model(telegram_id: int, request: Reques
         if not user:
             raise HTTPException(status_code=404, detail="Trader identity was not found")
         trades = session.execute(
-            select(UserTrade).where(UserTrade.user_id == user.id).order_by(UserTrade.created_at.desc(), UserTrade.id.desc()).limit(100)
+            select(UserTrade).where(UserTrade.user_id == user.id, UserTrade.is_personal).order_by(UserTrade.created_at.desc(), UserTrade.id.desc()).limit(100)
         ).scalars().all()
         return {
             "ok": True,

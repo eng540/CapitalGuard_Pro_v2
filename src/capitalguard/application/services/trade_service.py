@@ -242,7 +242,7 @@ class TradeService:
         else:
             trades = (
                 db_session.query(UserTrade.asset)
-                .filter(UserTrade.user_id == user.id)
+                .filter(UserTrade.user_id == user.id, UserTrade.is_personal)
                 .order_by(UserTrade.created_at.desc())
                 .limit(limit * 5)
                 .all()
@@ -360,6 +360,7 @@ class TradeService:
             db_session.query(UserTrade)
             .filter(
                 UserTrade.user_id == user.id,
+                UserTrade.is_personal,
                 UserTrade.status == UserTradeStatusEnum.CLOSED,
             )
             .order_by(UserTrade.created_at.desc())

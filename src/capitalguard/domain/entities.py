@@ -40,7 +40,7 @@ class UserTradeStatus(Enum):
     Defines the state of a user's personal trade record.
     ✅ R1-S1: Updated for new logic.
     """
-    WATCHLIST = "WATCHLIST" # Forwarded/Tracked for channel auditing. Does NOT count towards user PnL.
+    WATCHLIST = "WATCHLIST" # Forwarded/Tracked for channel auditing. Does NOT count towards user PnL. (Today an entry touch moves it to ACTIVATED in alert_service; M1b stops that for tracking_kind WATCH.)
     PENDING_ACTIVATION = "PENDING_ACTIVATION" # User clicked "Activate", waiting for entry price hit. Does NOT count yet.
     ACTIVATED = "ACTIVATED" # Trade is live. This IS the basis for all user PnL calculations.
     CLOSED = "CLOSED" # Trade is closed.

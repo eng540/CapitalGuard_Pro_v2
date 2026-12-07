@@ -302,7 +302,7 @@ class EntitlementService:
 
         statuses = [UserTradeStatusEnum[name] for name in self.ACTIVE_TRACKED_STATUSES]
         return int(session.execute(
-            select(func.count()).select_from(UserTrade).where(UserTrade.user_id == user_id, UserTrade.status.in_(statuses))
+            select(func.count()).select_from(UserTrade).where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status.in_(statuses))
         ).scalar_one())
 
     def tracked_rec_decision(self, session: Session, user_id: int, *, is_admin: bool = False) -> "ForwardCapDecision":
