@@ -1,0 +1,74 @@
+"""M2c (Smart Forwarding): the arrival price is captured once at the post time and never changes (vision v4.1, M2)."""
+import asyncio
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from capitalguard.infrastructure.db.models import UserTrade
+from capitalguard.infrastructure.db.models.recommendation import ArrivalPriceImmutableError
+from tests.test_leverage_input_20261207 import _FWD_DATA, _forward_service  # noqa: F401
+from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
+from tests.test_reconcile_independent_session import registry  # noqa: F401
+
+AT = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)
+
+
+def _create(s, tid, **extra):
+    analyst, _ = _analyst(s, tid)
+
+    async def go():
+        return await _forward_service().create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=dict(_FWD_DATA, **extra), original_text="fwd",
+            db_session=s, status_to_set="WATCHLIST", original_published_at=None, channel_info=None)
+
+    assert asyncio.run(go()).get("success") is True
+    return s.query(UserTrade).one()
+
+
+def test_creation_stores_the_captured_arrival(registry):
+    s = registry()
+    t = _create(s, 880801, arrival={"price": "61234.5", "source": "POST_TIME_CANDLE", "at": AT})
+    assert (t.arrival_price, t.arrival_source) == (Decimal("61234.5"), "POST_TIME_CANDLE")
+    assert t.arrival_at is not None
+
+
+@pytest.mark.parametrize("n,arrival", [(1, None), (2, {}), (3, {"price": None}), (4, {"price": "abc"}), (5, {"price": "0"}), (6, {"price": "-5"}), (7, {"price": "NaN"})])
+def test_no_or_unusable_arrival_is_not_stored_and_never_computed(registry, n, arrival):
+    s = registry()
+    t = _create(s, 880810 + n, **({} if arrival is None else {"arrival": arrival}))
+    assert t.arrival_price is None and t.arrival_source is None and t.arrival_at is None
+
+
+@pytest.mark.parametrize("field,value", [("arrival_price", Decimal("1")), ("arrival_source", "OTHER"), ("arrival_at", datetime(2020, 1, 1, tzinfo=timezone.utc))])
+def test_arrival_cannot_change_once_set(registry, field, value):
+    s = registry()
+    t = _create(s, 880820, arrival={"price": "100", "source": "POST_TIME_CANDLE", "at": AT})
+    s.commit()
+    setattr(t, field, value)
+    with pytest.raises(ArrivalPriceImmutableError):
+        s.flush()
+    s.rollback()
+    assert s.query(UserTrade).one().arrival_price == Decimal("100.00000000")
+
+
+def test_other_columns_still_update_and_a_null_arrival_can_be_set_once(registry):
+    s = registry()
+    t = _create(s, 880830)
+    t.stop_loss = Decimal("58000")
+    t.arrival_price = Decimal("60500")  # first write on a row that had none
+    s.flush()
+    t.stop_loss = Decimal("57000")  # unrelated update after arrival is set
+    s.flush()
+    assert s.query(UserTrade).one().arrival_price == Decimal("60500.00000000")
+
+
+def test_migration_is_three_nullable_columns_on_the_single_head():
+    root = Path("alembic/versions")
+    text = (root / "20261208b_add_user_trade_arrival.py").read_text()
+    assert 'down_revision = "20261208a_add_user_trade_market_assumed"' in text
+    assert text.count("add_column(") == 3 and text.count("nullable=True") == 3
+    assert "server_default" not in text and "execute(" not in text
+    kids = [p for p in root.glob("*.py") if 'down_revision = "20261208a_add_user_trade_market_assumed"' in p.read_text()]
+    assert len(kids) == 1

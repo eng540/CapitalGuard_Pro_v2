@@ -131,6 +131,11 @@ class UserTrade(Base):
     market = Column(String(16), nullable=True)
     # M2b: True = the post did not state the market and Futures was pre-filled; False = stated; NULL = legacy or tracked row.
     market_assumed = Column(Boolean, nullable=True)
+    # M2c: the market price captured ONCE at the original post time (not the entry the publisher stated). Write-once: the
+    # before_update guard below refuses any change after it is set. NULL = not captured (every legacy row).
+    arrival_price = Column(Numeric(20, 8), nullable=True)
+    arrival_source = Column(String(24), nullable=True)
+    arrival_at = Column(DateTime(timezone=True), nullable=True)
 
     # UserTrade protection policy mirrors Recommendation so tracked trades can
     # inherit one canonical StrategyEngine contract without a parallel engine.
@@ -199,3 +204,15 @@ class PublishedMessage(Base):
     telegram_channel_id = Column(BigInteger, nullable=False)
     telegram_message_id = Column(BigInteger, nullable=False)
     recommendation = relationship("Recommendation", back_populates="published_messages")
+
+class ArrivalPriceImmutableError(ValueError):
+    pass
+
+
+@sa.event.listens_for(UserTrade, "before_update")
+def _arrival_is_write_once(mapper, connection, target):
+    """The arrival price, its source and its time are captured once; once set they never change (vision v4.1)."""
+    for name in ("arrival_price", "arrival_source", "arrival_at"):
+        hist = sa.inspect(target).attrs[name].history
+        if hist.has_changes() and hist.deleted and hist.deleted[0] is not None:
+            raise ArrivalPriceImmutableError(f"{name} is write-once")
