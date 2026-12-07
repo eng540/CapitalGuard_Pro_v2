@@ -653,6 +653,19 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
 async def portfolio_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     await PortfolioController.show_hub(update, context, db_session, db_user)
 
+@uow_transaction
+@require_active_user
+async def pending_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
+    """/pending (owner decision 2026-12-06, split out of #495): the analyst's own PENDING
+    recommendations, N separate messages, one per recommendation, each with Cancel / Continue
+    monitoring. Display only — acting happens through the message buttons."""
+    from capitalguard.application.services.pending_reminder_service import send_pending_list
+    from capitalguard.infrastructure.notify.telegram import TelegramNotifier
+    notifier = get_service(context, "notifier", TelegramNotifier)
+    found, _sent = await send_pending_list(notifier, db_session, db_user)
+    if found == 0 and update.message:
+        await update.message.reply_text("✅ You have no pending recommendations.")
+
 async def resolve_pending_reminder_callback(
     action: str, rec_id: int, db_user, db_session, lifecycle: LifecycleService,
 ) -> str:
@@ -725,6 +738,8 @@ async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEF
 
 def register_management_handlers(app: Application):
     app.add_handler(CommandHandler(["myportfolio", "open"], portfolio_command_entry))
+    # /pending: on-demand list of the analyst's own PENDING recommendations (N separate messages).
+    app.add_handler(CommandHandler("pending", pending_command_entry))
     
     # ✅ REGISTER PUBLIC REFRESH FIRST (Bypass global auth)
     # Matches "rec:refresh:..."

@@ -174,3 +174,68 @@ async def pending_reminder_loop(notifier) -> None:
         except Exception:
             log.exception("pending reminder sweep failed")
         await asyncio.sleep(CHECK_SECONDS)
+
+
+def pending_for_analyst(session: Session, analyst_user_id: int) -> List[Recommendation]:
+    """Every PENDING recommendation owned by this analyst, oldest first. Ownership filter is
+    the privacy rule: an analyst never sees another analyst's recommendations."""
+    return (
+        session.query(Recommendation)
+        .filter(
+            Recommendation.status == RecommendationStatusEnum.PENDING,
+            Recommendation.analyst_id == analyst_user_id,
+        )
+        .order_by(Recommendation.created_at.asc())
+        .all()
+    )
+
+
+def pending_command_text(rec: Recommendation, part: int, parts: int, remaining: int = 0) -> str:
+    header = f"⏳ Pending recommendation ({part}/{parts}):" if parts > 1 else "⏳ Pending recommendation:"
+    lines = [header, _rec_line(rec),
+             "Cancel records no entry and no result; Continue monitoring keeps tracking."]
+    if remaining:
+        lines.append(f"(+{remaining} more pending — act on these or run /pending again.)")
+    return "\n".join(lines)
+
+
+async def send_pending_list(notifier, session: Session, db_user, sleep=asyncio.sleep) -> "tuple[int, int]":
+    """/pending command (owner decision 2026-12-06, split out of #495): on demand, send the
+    analyst their own PENDING recommendations as N SEPARATE messages — one per recommendation,
+    oldest first — each carrying exactly the two actions of the weekly notice (Cancel / Continue
+    monitoring, same `pending_reminder:*` callbacks and ownership checks). Display only: nothing
+    here changes any recommendation or tracking state.
+
+    Conventions carried over from #495: capped at MAX_RECS_PER_MESSAGE (45) messages per
+    invocation (the last one names how many more remain), sends staggered 0.5s, and a failed
+    send (None from the notifier — e.g. Forbidden) stops the loop instead of erroring per rec.
+    The 3900-char/(part i/n) text rule is trivially satisfied: one rec line per message.
+    Deliberately NOT carried over: no PENDING_REMINDER_SENT events are written. The command is
+    user-invoked, and stamping viewed recs would silently reset the weekly sweep's cadence.
+
+    Returns (found, sent): how many PENDING recs the analyst has vs how many messages delivered."""
+    from capitalguard.interfaces.telegram.keyboards import pending_reminder_keyboard
+
+    recs = pending_for_analyst(session, db_user.id)
+    if not recs:
+        return 0, 0
+    chat_id = getattr(db_user, "telegram_user_id", None)
+    if not chat_id:
+        log.warning("/pending: no chat for analyst user_id=%s", db_user.id)
+        return len(recs), 0
+    shown = recs[:MAX_RECS_PER_MESSAGE]
+    remaining = len(recs) - len(shown)
+    sent = 0
+    for part, rec in enumerate(shown, start=1):
+        result = await notifier.send_private_text(
+            chat_id,
+            pending_command_text(rec, part, len(shown), remaining if part == len(shown) else 0),
+            keyboard=pending_reminder_keyboard(rec.id),
+        )
+        if result is None:
+            # No error loop: stop at the first undelivered message; the analyst can re-run.
+            log.warning("/pending send failed analyst=%s at part=%s/%s; stopping", db_user.id, part, len(shown))
+            break
+        sent += 1
+        await sleep(0.5)
+    return len(recs), sent

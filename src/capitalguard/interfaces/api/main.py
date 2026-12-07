@@ -363,6 +363,7 @@ async def on_startup():
     private_commands = [
         BotCommand("newrec", "📊 New Recommendation"),
         BotCommand("myportfolio", "📂 View My Trades"),
+        BotCommand("pending", "⏳ My Pending Recommendations"),
         BotCommand("help", "ℹ️ Show Help"),
     ]
     await ptb_app.bot.set_my_commands(private_commands)
