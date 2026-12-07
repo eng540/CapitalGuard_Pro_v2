@@ -123,3 +123,25 @@ async def test_tracking_a_recommendation_site_logs_too(seeded, trade_service, ca
     assert res["success"] is True
     would = [r.getMessage() for r in caplog.records if "would refuse tracked rec" in r.getMessage()]
     assert len(would) == 1 and "used=6 limit=5" in would[0] and f"trade_id={res['trade_id']}" in would[0]
+
+
+async def test_watchlist_guard_over_cap_user_creating_watchlist_triggers_no_check(seeded, trade_service, caplog, monkeypatch):
+    """Pins the WATCHLIST guard where it matters: the user is ALREADY over the cap, so an unguarded check would log."""
+    u = _user(seeded, 7412)
+    for i in range(7):
+        _trade(seeded, u, UserTradeStatusEnum.ACTIVATED, i)  # 7 active, FREE cap 5
+    calls = []
+    orig = EntitlementService.tracked_rec_decision
+
+    def spy(self, *a, **k):
+        calls.append(1)
+        return orig(self, *a, **k)
+    monkeypatch.setattr(EntitlementService, "tracked_rec_decision", spy)
+    caplog.set_level(logging.WARNING)
+    assert (await _forward(trade_service, seeded, u, 50, status="WATCHLIST"))["success"] is True
+    assert calls == []
+    assert not [r for r in caplog.records if "would refuse tracked rec" in r.getMessage()]
+    # control: the same over-cap user creating a PENDING trade IS checked and logged
+    assert (await _forward(trade_service, seeded, u, 51, status="PENDING_ACTIVATION"))["success"] is True
+    assert calls == [1]
+    assert len([r for r in caplog.records if "would refuse tracked rec" in r.getMessage()]) == 1
