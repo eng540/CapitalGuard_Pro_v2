@@ -141,7 +141,9 @@ async def test_restore_secret_not_in_argv_and_error_fixed(setup, monkeypatch, ca
     cap = _patch_exec(monkeypatch, rc=2)
     caplog.set_level(logging.DEBUG)
     with pytest.raises(bs.BackupError) as ei:
-        await bs.BackupService.restore_backup("/tmp/x.sql")
+        dump = setup / "x.sql"
+        dump.write_bytes(b"--\n-- PostgreSQL database dump\n--\n")
+        await bs.BackupService.restore_backup(str(dump))
     assert str(ei.value) == "psql restore failed"
     argv = cap["argv"]
     assert argv[0] == "psql" and "-d" not in argv

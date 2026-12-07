@@ -448,6 +448,15 @@ async def handle_restore_document(
         await update.message.reply_text("❌ فشل تنزيل الملف.")
         return
 
+    # F-47 (B14): only a plain pg_dump script (the format BackupService creates) may proceed to the
+    # confirmation step; anything else is rejected before a confirm prompt exists.
+    from capitalguard.infrastructure.db.backup_service import is_pg_dump
+    if not is_pg_dump(download_path):
+        _remove_restore_temp(download_path)
+        log.warning("handle_restore_document: rejected non-pg_dump upload '%s'", doc.file_name[:80])
+        await update.message.reply_text("❌ الملف ليس نسخة pg_dump صالحة أنتجها هذا النظام.")
+        return
+
     # ✅ BUG-R1 FIX: حفظ المسار في user_data لاستخدامه عند التأكيد
     _remove_restore_temp(context.user_data.get("pending_restore_path"))  # a newer upload replaces the older pending one
     context.user_data["pending_restore_path"] = download_path

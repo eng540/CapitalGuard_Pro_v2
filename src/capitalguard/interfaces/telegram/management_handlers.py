@@ -572,7 +572,17 @@ class ActionRouter:
         # Refresh logic is handled separately via on_public_refresh_callback
         if data.action == ManagementAction.REFRESH.value:
              return # Should be caught by specific handler
-             
+
+        # F-32 (B14): recommendation management is analyst-only at the router, not only at the
+        # service's owner check. Trader-owned positions (POSITION) and the hub (MGMT) stay
+        # active-user paths; require_analyst_user has no admin override, and this gate matches it.
+        if data.namespace in (CallbackNamespace.RECOMMENDATION.value, CallbackNamespace.EXIT_STRATEGY.value):
+            if not db_user or db_user.user_type != UserTypeEntity.ANALYST:
+                log.warning("Blocked non-analyst on %s:%s (user %s).", data.namespace, data.action,
+                            getattr(db_user, "telegram_user_id", None))
+                await query.answer("🚫 Permission Denied: Analysts only.", show_alert=True)
+                return
+
         # Normal Private Chat Handling
         if data.namespace == CallbackNamespace.MGMT.value:
             if data.action == ManagementAction.HUB.value: return await PortfolioController.show_hub(update, context, db_session, db_user)

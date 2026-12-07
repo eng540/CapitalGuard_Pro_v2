@@ -134,7 +134,7 @@ def _ctx(tmp_path, monkeypatch):
     saved = {}
     async def dl(path):
         saved["path"] = path
-        open(path, "wb").write(b"-- sql")
+        open(path, "wb").write(b"--\n-- PostgreSQL database dump\n--\n")
     tg_file = SimpleNamespace(download_to_drive=dl)
     bot = SimpleNamespace(get_file=AsyncMock(return_value=tg_file))
     return SimpleNamespace(bot=bot, user_data={}), saved
