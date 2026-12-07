@@ -186,10 +186,10 @@ class StatusDeterminer:
 
             if status_value == RecommendationStatus.CLOSED.value:
                 # A recommendation cancelled or auto-invalidated before activation is CLOSED with a
-                # PENDING_CANCELLED or INVALIDATED event (no entry, no result). Show the same cancelled icon a cancelled user
+                # PENDING_CANCELLED, INVALIDATED or REVERSED_BEFORE_ENTRY event (no entry, no result). Show the same cancelled icon a cancelled user
                 # trade gets, not the closed-with-result check.
                 for _ev in (_get_attr(item, 'events') or []):
-                    if str(_get_attr(_ev, 'event_type') or '').upper() in ('PENDING_CANCELLED', 'INVALIDATED'):
+                    if str(_get_attr(_ev, 'event_type') or '').upper() in ('PENDING_CANCELLED', 'INVALIDATED', 'REVERSED_BEFORE_ENTRY'):
                         return StatusIcons.CANCELLED
                 return StatusIcons.CLOSED
                 
