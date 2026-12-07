@@ -159,6 +159,37 @@ def _schedule_arrival_after_commit(db_session, trade_id, asset, market, post_tim
     event.listen(db_session, "after_commit", _fire, once=True)
 
 
+def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: Any) -> Dict[str, Any]:
+    """One-tap market confirm (M2): the owner of a personal trade whose market was ASSUMED says Futures or Spot.
+    Same market: only market_assumed becomes False. A flip to Spot: the stored arrival was read from Futures candles, so it
+    is dropped (the one declared exception to write-once, by a Core UPDATE) and re-captured on Spot candles at the SAME
+    post time (the stored arrival_at) after the commit. Anything else (unknown market, other user's row, not assumed,
+    watch row) changes nothing. Returns {ok, changed, recapture}; the caller commits."""
+    chosen = _stored_market(market)
+    if chosen is None:
+        return {"ok": False, "reason": "bad_market"}
+    from sqlalchemy import update
+    row = db_session.execute(select(UserTrade).where(UserTrade.id == trade_id, UserTrade.user_id == user_id)).scalar_one_or_none()
+    if row is None or not row.is_personal:
+        return {"ok": False, "reason": "not_found"}
+    if row.market_assumed is not True:
+        return {"ok": True, "changed": False, "recapture": False}
+    current = _stored_market(row.market) or "Futures"
+    values: Dict[str, Any] = {"market_assumed": False}
+    post_time, recapture = row.arrival_at, False
+    if chosen != current:
+        values["market"] = chosen
+        if row.arrival_price is not None:
+            values.update(arrival_price=None, arrival_source=None, arrival_at=None)
+            recapture = post_time is not None
+    db_session.execute(update(UserTrade).where(UserTrade.id == trade_id,
+                                               UserTrade.market_assumed.is_(True)).values(**values))
+    db_session.expire(row)
+    if recapture:
+        _schedule_arrival_after_commit(db_session, trade_id, row.asset, chosen, post_time)
+    return {"ok": True, "changed": chosen != current, "recapture": recapture}
+
+
 def _arrival_fields(trade_data: Dict[str, Any]) -> Dict[str, Any]:
     """The arrival price the caller captured at the post time ({price, source, at}). All three are required: a price
     without its source or a timezone-aware time is not stored. A bad arrival is dropped, never raised: it must not kill
