@@ -523,3 +523,19 @@ def test_quick_command_spaced_x_first_rejects_as_unclear(tail):
     # "x 20" is leverage-shaped but ambiguous: refuse the command, never read 20 as a bare target
     # with the leverage silently dropped
     assert parse_rec_command(f"BTCUSDT LONG 60000 59000 61000 {tail}") is None
+
+
+# ---- 13. follow-up after merge: malformed leverage-shaped tokens reject, never fall through to targets ----
+
+@pytest.mark.parametrize("tail", ["2x0", "20xx", "xx20", "x2x", "20x9", "lev:2x0"])
+def test_quick_command_malformed_leverage_token_rejects_whole_command(tail):
+    # leverage-shaped but in no accepted form: refused as unclear, matching the text editor.
+    # Previously these failed strict parsing and fell through as invalid price targets, so the
+    # command was accepted with the leverage silently dropped ("Leverage: —" on the review card).
+    assert parse_rec_command(f"BTCUSDT LONG 60000 59000 61000 {tail}") is None
+
+
+def test_quick_command_ordinary_targets_unaffected_by_malformed_guard():
+    got = parse_rec_command("BTCUSDT LONG 60000 59000 61000 62000 63000 20x")
+    assert got["leverage_x"] == 20
+    assert [t["price"] for t in got["targets"]] == [Decimal("61000"), Decimal("62000"), Decimal("63000")]

@@ -171,6 +171,9 @@ _LEV_LABELED_ANY = re.compile(r"^(?:lev(?:erage)?|رافعة|الرافعة)[:=]
 _LEV_BARE = re.compile(r"^(\d{1,4}(?:\.\d+)?)[xX×]$", re.IGNORECASE)
 _LEV_BARE_X_FIRST = re.compile(r"^[xX×](\d{1,4}(?:\.\d+)?)$", re.IGNORECASE)
 _LEV_TRAILING_X = re.compile(r"^\d+(?:\.\d+)?$")
+# digits and x/× mixed but in no accepted form ("2x0", "20xx", "xx20", "x2x", "20x9"):
+# leverage-shaped yet malformed — refused as unclear, never a price target
+_LEV_MALFORMED = re.compile(r"^(?=.*[xX×])(?=.*\d)[\dxX×.]+$")
 
 def _pop_leverage_tokens(tokens: List[str]) -> tuple:
     """Peel one optional trailing leverage marker off a quick-command token list.
@@ -208,6 +211,10 @@ def _pop_leverage_tokens(tokens: List[str]) -> tuple:
                 marker_seen = True
                 raw_value = tokens[-2]
                 tokens.pop()
+                tokens.pop()
+            elif _LEV_MALFORMED.match(tokens[-1]):
+                marker_seen = True
+                raw_value = None
                 tokens.pop()
             elif len(tokens) >= 2 and tokens[-2].lower() in {"x", "×"} and _LEV_TRAILING_X.fullmatch(tokens[-1]):
                 # spaced x-first form "x 20": leverage-shaped but ambiguous; refused as unclear,
