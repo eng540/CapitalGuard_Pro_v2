@@ -46,7 +46,7 @@ class ParsedDataResponse(BaseModel):
     """
     asset: str
     side: str
-    entry: str
+    entry: Optional[str] = None   # null only for a market entry (entry_kind MARKET): the bot fills the post-time candle price
     stop_loss: str
     entry_high: Optional[str] = None
     targets: List[TargetResponse]
