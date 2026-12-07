@@ -472,6 +472,7 @@ class HistoricalForwardingService:
             from capitalguard.application.services.entitlement_service import EntitlementService
 
             is_admin = EntitlementService.is_plan_admin(session, receipt.forwarding_user_id)
+            EntitlementService.lock_user_meters(session, receipt.forwarding_user_id)
             with session.begin_nested():
                 decision = EntitlementService().historical_forward_decision(
                     session, receipt.forwarding_user_id, is_admin=is_admin)

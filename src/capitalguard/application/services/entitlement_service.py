@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, text
 from sqlalchemy.orm import Session
 
 from capitalguard.config import settings
@@ -374,12 +375,45 @@ class EntitlementService:
         admin_id = str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", "") or "")
         return bool(user is not None and admin_id and str(user.telegram_user_id) == admin_id)
 
+    METER_LOCK_NAMESPACE = 7142
+    METER_LOCK_WAIT_SECONDS = 2.0
+
+    @classmethod
+    def lock_user_meters(cls, session: Session, user_id: int, *, wait_seconds: float | None = None) -> bool:
+        """Serialise the count-based meters per user (concurrent transactions each read used=N and both passed, #553).
+        A transaction-scoped PostgreSQL advisory lock, taken just BEFORE the count and held to commit/rollback, so a
+        competing transaction counts only after this one committed. Only when PLAN_LIMITS_ENFORCED is on and the bind
+        is PostgreSQL (otherwise False, nothing happens). Bounded wait via try-lock polling (no SET LOCAL side effects);
+        on timeout or any error it fails OPEN: logs, returns False, never raises, never blocks creation for good."""
+        if not bool(getattr(settings, "PLAN_LIMITS_ENFORCED", False)):
+            return False
+        wait = cls.METER_LOCK_WAIT_SECONDS if wait_seconds is None else wait_seconds
+        try:
+            if session.get_bind().dialect.name != "postgresql":
+                return False
+            deadline = time.monotonic() + wait
+            with session.begin_nested():
+                while True:
+                    got = session.execute(
+                        text("SELECT pg_try_advisory_xact_lock(:ns, :k)"), {"ns": cls.METER_LOCK_NAMESPACE, "k": int(user_id)}
+                    ).scalar()
+                    if got:
+                        return True
+                    if time.monotonic() >= deadline:
+                        logger.warning("plan meter lock timeout, failing open: user_id=%s", user_id)
+                        return False
+                    time.sleep(0.05)
+        except Exception as exc:
+            logger.warning("plan meter lock skipped: error_type=%s", type(exc).__name__)
+            return False
+
     def shadow_tracked_rec_cap(self, session: Session, trade) -> "ForwardCapDecision | None":
         """SHADOW: log what the tracked-rec cap would decide for a just-flushed trade. Refuses nothing, never raises
         (a failure returns None and must not touch trade creation). Only trades that count as active are checked."""
         try:
             if getattr(trade.status, "name", str(trade.status)) not in self.ACTIVE_TRACKED_STATUSES:
                 return None
+            self.lock_user_meters(session, trade.user_id)
             with session.begin_nested():
                 decision = self.tracked_rec_decision(session, trade.user_id, is_admin=self.is_plan_admin(session, trade.user_id))
             if not decision.allowed:
