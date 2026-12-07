@@ -112,6 +112,21 @@ def _market_assumed(trade_data: Dict[str, Any]) -> bool:
     return _stored_market(trade_data.get('market')) is None or str(trade_data.get('market_source') or '').upper() == 'ASSUMED'
 
 
+def _arrival_fields(trade_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The arrival price the caller captured at the post time ({price, source, at}); nothing when it did not capture one.
+    Never computed here: a missing or unusable price is simply not stored."""
+    arrival = trade_data.get('arrival')
+    if not isinstance(arrival, dict):
+        return {}
+    try:
+        price = Decimal(str(arrival.get('price')))
+    except (InvalidOperation, ValueError):
+        return {}
+    if not (price.is_finite() and price > 0):
+        return {}
+    return {"arrival_price": price, "arrival_source": str(arrival.get('source') or '')[:24] or None, "arrival_at": arrival.get('at')}
+
+
 def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
     """The one accepted leverage rule is the integer 1..125 rule, Futures only. Typed input is
     never adjusted (strict_leverage refuses a fractional value) and never guessed."""
@@ -707,6 +722,7 @@ class CreationService:
                 leverage_x=trade_leverage_x,
                 market=_stored_market(trade_data.get('market')) or "Futures",
                 market_assumed=_market_assumed(trade_data),
+                **_arrival_fields(trade_data),
                 asset=trade_data['asset'],
                 side=trade_data['side'],
                 entry=entry_dec,
