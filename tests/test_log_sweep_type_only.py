@@ -21,7 +21,6 @@ FILES = [
     "interfaces/telegram/ui_texts.py",
     "interfaces/telegram/handler_flow.py",
     "boot.py",
-    "interfaces/telegram/bot_polling_runner.py",
     "application/services/publication_outbox_service.py",
 ]
 LOG_NAMES = {"log", "logger", "logging"}

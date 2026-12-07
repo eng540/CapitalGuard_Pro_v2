@@ -1,7 +1,7 @@
 """Returned-error typing: exception text and raw HTTP bodies must not travel
 inside result objects toward callers (user notifications, DB event payloads).
 
-Follow-up to B2b-3. Three sites, each driven with a secret-bearing failure:
+Follow-up to B2b-3. Two sites, each driven with a secret-bearing failure:
 1. parsing_service.extract_trade_data outer except: ParsingResult.error_message
    carries only the exception class name (no consumer reads it today; verified
    by repo-wide consumer trace).
@@ -9,8 +9,6 @@ Follow-up to B2b-3. Three sites, each driven with a secret-bearing failure:
    the parsed integer Binance error code only - never response.text (which
    autotrade_service forwards into a user Telegram notification and a DB
    ORDER_FAILED event) and never str(e).
-3. system_monitor.check_system_health: {'error': ...} carries the exception
-   class name only (sole consumer is the internal monitor loop).
 
 Compatibility pinned: result shapes and keys are unchanged, values are still
 str; autotrade's `res.message[:160]` slicing and event_data keys keep working.
@@ -119,19 +117,3 @@ async def test_parsing_result_error_message_is_type_only(monkeypatch):
     assert res.success is False
     assert res.error_message == "RuntimeError"
     assert SECRET not in (res.error_message or "")
-
-
-@pytest.mark.asyncio
-async def test_system_health_error_value_is_type_only(monkeypatch):
-    pytest.importorskip("psutil")  # dead module, psutil is not in requirements.txt (CI does not install it)
-    from capitalguard.infrastructure.monitoring import system_monitor
-
-    monkeypatch.setattr(
-        system_monitor.psutil,
-        "virtual_memory",
-        lambda: (_ for _ in ()).throw(RuntimeError(SECRET)),
-    )
-    mon = system_monitor.SystemMonitor.__new__(system_monitor.SystemMonitor)
-    health = await mon.check_system_health()
-    assert health == {"error": "RuntimeError"}
-    assert SECRET not in str(health)

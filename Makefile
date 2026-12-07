@@ -15,8 +15,6 @@ api:
 watcher:
 	@echo "PriceStreamer runs inside the API process; use 'make api' to start it."
 
-bot:
-	. .venv/bin/activate && python -m capitalguard.interfaces.telegram.bot_polling_runner
 
 migrate:
 	. .venv/bin/activate && alembic upgrade head || (alembic revision --autogenerate -m "init" && alembic upgrade head)

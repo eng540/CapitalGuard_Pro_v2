@@ -37,12 +37,10 @@ B2B3_CONVERTED = [
     "infrastructure/core_engine.py",
     "infrastructure/execution/binance_exec.py",
     "infrastructure/market/ws_client.py",
-    "infrastructure/monitoring/system_monitor.py",
     "infrastructure/notify/telegram.py",
     "infrastructure/pricing/binance.py",
     "infrastructure/pricing/coingecko_client.py",
     "infrastructure/sched/price_streamer.py",
-    "infrastructure/sched/shared_queue.py",
     "application/services/autotrade_service.py",
     "interfaces/telegram/forward_parsing_handler.py",
 ]
