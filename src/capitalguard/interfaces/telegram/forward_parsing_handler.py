@@ -118,7 +118,8 @@ def _serialize_data_for_db(data: Dict[str, Any]) -> Dict[str, Any]:
         ],
         "market": data.get("market", "Futures"),
         "order_type": data.get("order_type", "LIMIT"),
-        "notes": data.get("notes")
+        "notes": data.get("notes"),
+        "leverage_x": data.get("leverage_x")
     }
 
 
@@ -709,6 +710,7 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             "entry": "💰 Send the correct Entry price:",
             "stop_loss": "🛑 Send the correct Stop Loss price:",
             "targets": "🎯 Send the correct Targets (e.g., 61k 62k@50):",
+            "leverage": "⚖️ Send the Leverage as an integer 1-125 (e.g., 20), or 'none' to clear it:",
         }
         prompt_text = prompts.get(field_to_edit, f"Send the new value for '{_h(field_to_edit)}':")
         cancel_edit_button = InlineKeyboardButton(
@@ -738,6 +740,7 @@ _EDIT_FIELD_LABELS = {
     "entry": "Entry",
     "stop_loss": "Stop Loss",
     "targets": "Targets",
+    "leverage": "Leverage",
 }
 
 # --- Correction Value Handler ---
@@ -780,6 +783,18 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             if not targets: raise ValueError("Invalid targets format or no valid targets found.")
             temp_data['targets'] = targets
             validated = True
+        elif field_to_edit == "leverage":
+            # strict_leverage is the only accepted rule (integer 1..125, no truncation); anything
+            # else is rejected here so the value is re-asked, and 'none' clears the field. Never guessed.
+            from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+            if user_input.strip().lower() in {"none", "clear", "-", "بدون", "لا"}:
+                temp_data['leverage_x'] = None
+                validated = True
+            else:
+                lev = strict_leverage(user_input)
+                if lev is None: raise ValueError("Leverage must be an integer between 1 and 125.")
+                temp_data['leverage_x'] = lev
+                validated = True
         
         if validated:
             trade_service = get_service(context, "trade_service", TradeService)
@@ -788,7 +803,11 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             temp_data.setdefault('stop_loss', current_data.get('stop_loss', Decimal('0.5')))
             temp_data.setdefault('targets', current_data.get('targets', [{"price":Decimal('2'), "close_percent":100}]))
             
-            current_data[field_to_edit] = temp_data[field_to_edit]
+            # the leverage edit field stores under its model name, leverage_x
+            if field_to_edit == "leverage":
+                current_data['leverage_x'] = temp_data['leverage_x']
+            else:
+                current_data[field_to_edit] = temp_data[field_to_edit]
             log.info(f"Field '{field_to_edit}' corrected successfully by user {update.effective_user.id}")
             context.user_data.pop(EDITING_FIELD_KEY, None)
             

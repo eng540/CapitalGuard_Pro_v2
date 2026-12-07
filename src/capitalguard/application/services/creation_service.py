@@ -99,6 +99,19 @@ def _validate_market_and_side(market: Any, side: Any) -> Tuple[str, str]:
         raise RecommendationValidationError("Spot recommendations support Long only.")
     return ("Spot" if normalized_market == "SPOT" else "Futures", normalized_side)
 
+def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
+    """The one accepted leverage rule is the integer 1..125 rule, Futures only. Typed input is
+    never adjusted (strict_leverage refuses a fractional value) and never guessed."""
+    if value is None:
+        return None
+    from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+    lev = strict_leverage(value)
+    if lev is None:
+        raise RecommendationValidationError("Leverage must be an integer between 1 and 125.")
+    if str(market).upper() == "SPOT":
+        raise RecommendationValidationError("Leverage applies to Futures only; Spot recommendations carry no leverage.")
+    return lev
+
 # --- Service Class ---
 
 async def _publish_symbol_event(asset: str, market: str, action: str = "ADD") -> None:
@@ -361,6 +374,7 @@ class CreationService:
         asset = kwargs['asset'].strip().upper()
         market, side = _validate_market_and_side(kwargs.get('market', 'Futures'), kwargs['side'])
         order_type = OrderTypeEnum[kwargs['order_type'].upper()]
+        leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
         if target_channel_ids:
             active_channel_ids = {
@@ -400,7 +414,7 @@ class CreationService:
             analyst_sequence=rec_sequence,
             analyst_id=user.id, asset=asset, side=side, entry=final_entry, stop_loss=sl,
             targets=targets_db, order_type=order_type, status=status, market=market,
-            notes=kwargs.get('notes'), exit_strategy=ExitStrategyEnum.CLOSE_AT_FINAL_TP,
+            notes=kwargs.get('notes'), leverage_x=leverage_x, exit_strategy=ExitStrategyEnum.CLOSE_AT_FINAL_TP,
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
             is_shadow=True # ✅ Start as Shadow (الحفظ كظل)
         )
@@ -617,6 +631,15 @@ class CreationService:
                 return {'success': False, 'error': str(validation_exc)}
             targets_for_db = [{'price': str(t['price']), 'close_percent': t.get('close_percent', 0.0)} for t in targets_list_validated]
 
+            # Futures-only holds on EVERY creation path: user_trades has no market column, so the
+            # guard reads the input's market. Leverage is optional; what arrives unclear stays empty.
+            from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+            trade_leverage_x = strict_leverage(trade_data.get('leverage_x'))
+            if trade_leverage_x is not None and str(trade_data.get('market') or '').strip().upper() == 'SPOT':
+                logger.warning(f"Leverage refused on Spot forward trade user {user_id}")
+                db_session.rollback()
+                return {'success': False, 'error': 'Leverage applies to Futures only; Spot trades carry no leverage.'}
+
             source_channel_id = int((channel_info or {}).get('id') or 0)
             dedup_decision = self.dedup_service.check_and_record(
                 db_session,
@@ -668,6 +691,7 @@ class CreationService:
                 public_ref=trade_public_ref,
                 trader_sequence=trade_sequence,
                 user_id=trader_user.id,
+                leverage_x=trade_leverage_x,
                 asset=trade_data['asset'],
                 side=trade_data['side'],
                 entry=entry_dec,
@@ -814,6 +838,8 @@ class CreationService:
                 profit_stop_active=bool(getattr(rec_orm, "profit_stop_active", False)),
                 break_even_after_profit_pct=getattr(rec_orm, "break_even_after_profit_pct", None),
                 break_even_buffer=getattr(rec_orm, "break_even_buffer", Decimal("0")),
+                # A tracked trade inherits the source recommendation's stored leverage (Futures display only).
+                leverage_x=getattr(rec_orm, "leverage_x", None),
             )
             db_session.add(new_trade)
             db_session.flush()

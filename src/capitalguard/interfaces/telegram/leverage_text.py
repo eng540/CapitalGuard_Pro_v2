@@ -69,6 +69,15 @@ def valid_leverage(value) -> int | None:
     return n if 1 <= n <= MARKET_LEVERAGE_MAX else None
 
 
+def strict_leverage(value) -> int | None:
+    """valid_leverage for typed input surfaces: same integer 1..125 rule, but a fractional value
+    ("20.9") is refused instead of truncated — typed input is never adjusted, only rejected."""
+    s = str(value).lower().replace("x", "").replace("×", "").strip()
+    if not re.fullmatch(r"-?\d+", s):
+        return None
+    return valid_leverage(s)
+
+
 _HEADER_WORDS = {"long", "short", "buy", "sell", "شراء", "بيع", "لونج", "شورت", "signal", "futures", "perp"}
 _SYMBOL = re.compile(r"^#?[A-Za-z0-9]{2,12}(?:/?(?:USDT|USD|BUSD|USDC)(?:\.P|PERP)?)?$")
 

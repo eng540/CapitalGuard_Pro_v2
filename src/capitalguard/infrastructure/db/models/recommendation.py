@@ -63,6 +63,8 @@ class Recommendation(Base):
     exit_strategy = Column(Enum(ExitStrategyEnum, name="exitstrategyenum"), nullable=False, default=ExitStrategyEnum.CLOSE_AT_FINAL_TP)
     market = Column(String, nullable=True, default="Futures")
     notes = Column(Text, nullable=True)
+    # Optional Futures leverage (1..125); NULL for Spot and for records where it was never given.
+    leverage_x = Column(Integer, nullable=True)
     open_size_percent = Column(Numeric(5, 2), nullable=False, server_default='100.00')
     exit_price = Column(Numeric(20, 8), nullable=True)
     is_shadow = Column(Boolean, default=False, server_default='false', nullable=False, index=True)
@@ -116,6 +118,8 @@ class UserTrade(Base):
     last_exit_pnl_percentage = Column(Numeric(10, 4), nullable=True)
     pnl_basis = Column(String(24), nullable=True)
     open_size_percent = Column(Numeric(5, 2), nullable=False, server_default='100.00')
+    # Optional Futures leverage (1..125); tracked trades inherit it from their source recommendation.
+    leverage_x = Column(Integer, nullable=True)
     source_forwarded_text = Column(Text, nullable=True)
     source_type = Column(String(32), nullable=False, server_default="FORWARD", index=True)
 

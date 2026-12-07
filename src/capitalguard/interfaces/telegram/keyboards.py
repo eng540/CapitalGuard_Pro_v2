@@ -453,6 +453,8 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
             item_str += f"@{int(close_pct) if close_pct == int(close_pct) else close_pct:.1f}%"
         target_items.append(item_str)
     target_str = ", ".join(target_items) if target_items else "N/A"
+    leverage_x = parsed_data.get('leverage_x')
+    leverage_str = f"{leverage_x}x" if leverage_x else "—"
 
     ns = CallbackNamespace.FORWARD_PARSE
     keyboard = [
@@ -471,6 +473,10 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
         [
             InlineKeyboardButton(f"📝 {_truncate_text(f'Targets: {target_str}', 50)}",
                                  callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "targets"))
+        ],
+        [
+            InlineKeyboardButton(f"⚖️ {_truncate_text(f'الرافعة: {leverage_str}')}",
+                                 callback_data=CallbackBuilder.create(ns, CallbackAction.EDIT_FIELD, "leverage"))
         ],
         [
             InlineKeyboardButton("🚀 Activate Trade",
