@@ -90,7 +90,7 @@ def _auto_batch(db_session, *, raw_text, claim_status="CANONICAL", source_time=S
         source_origin_type="CHANNEL",
         source_message_timestamp=source_time,
         raw_text=raw_text,
-        content_hash="b" * 64,
+        content_hash=HistoricalForwardingService._source_content_hash(raw_text, {}),  # the hash a real receipt of this text carries
         validation_status="STAGED",
         metadata_json={"event_kind": "INITIAL_SIGNAL"},
     )
