@@ -51,6 +51,9 @@ def register_all_handlers(application: Application):
     # (Runs after Group 0 conversations)
     register_forward_parsing_handlers(application) # (Group 1)
 
+    from .text_signal_handler import register_text_signal_handlers
+    register_text_signal_handlers(application) # (Group 1: txtrec preview callbacks + field corrections)
+
     # --- PRIORITY GROUP 1: STATELESS CALLBACK HANDLERS ---
     # (R2): This now *only* registers stateless navigation and
     # immediate action callbacks. /myportfolio (command) is also here.

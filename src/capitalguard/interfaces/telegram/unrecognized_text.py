@@ -154,6 +154,10 @@ async def reply_if_unhandled(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if snap is None or snap[0] != update.update_id or snap[1]:
             return
         if looks_like_trade_text(update.message.text or "") and typed_read_allowed(getattr(update.effective_user, "id", None)):
+            from capitalguard.interfaces.telegram.text_signal_handler import try_text_signal_preview_for_analyst
+
+            if await try_text_signal_preview_for_analyst(update, context):
+                return  # analyst chose the create-rec-by-text preview; non-analysts never enter
             from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
 
             await direct_historical_forward_handler(update, context)  # same reader, same staging, no channel (unverified source)

@@ -583,6 +583,7 @@ def main_creation_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("💬 Interactive Builder", callback_data="method_interactive")],
         [InlineKeyboardButton("⚡️ Quick Command", callback_data="method_quick")],
         [InlineKeyboardButton("📋 Text Editor Paste", callback_data="method_editor")],
+        [InlineKeyboardButton("📝 نص التوصية", callback_data="method_text")],
     ])
 
 def asset_choice_keyboard(recent_assets: List[str]) -> InlineKeyboardMarkup:

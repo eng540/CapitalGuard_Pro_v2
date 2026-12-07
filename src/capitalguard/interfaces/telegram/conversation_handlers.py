@@ -145,6 +145,9 @@ loge = logging.getLogger("capitalguard.errors")
     AWAIT_USER_TRADE_CLOSE_PRICE
 ) = range(AWAITING_CHANNELS + 1, AWAITING_CHANNELS + 4)
 
+# --- Text-signal (create-rec-by-text) state: the pasted signal text inside the creation conversation ---
+AWAIT_SIGNAL_TEXT = AWAIT_USER_TRADE_CLOSE_PRICE + 1
+
 # ==============================================================================
 # 2. STATE KEYS (COMPLETE)
 # ==============================================================================
@@ -175,7 +178,8 @@ ORIGINAL_MESSAGE_MESSAGE_ID_KEY = "original_message_message_id"
 def clean_creation_state(context: ContextTypes.DEFAULT_TYPE):
     """تنظيف حالة إنشاء التوصية بشكل كامل."""
     for key in [DRAFT_KEY, CHANNEL_PICKER_KEY, LAST_ACTIVITY_KEY_CREATION,
-                CREATION_MENU_CHAT_ID_KEY, CREATION_MENU_MESSAGE_ID_KEY]:
+                CREATION_MENU_CHAT_ID_KEY, CREATION_MENU_MESSAGE_ID_KEY,
+                "txtsig_preview"]:
         context.user_data.pop(key, None)
 
 LAST_INPUT_STATE_KEY = "last_input_state"  # management_handlers fallback prompt state, persisted with user_data
@@ -389,6 +393,15 @@ async def method_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
             "</pre>"
         )
         
+    if choice == "text":
+        prompt = (
+            "📝 <b>إنشاء توصية من نص</b>\n\n"
+            "أرسل أو الصق نص التوصية (مثال: تحليل قناة أو توصية مكتوبة). "
+            "سيقرأه النظام ويعرض <b>معاينة قابلة للتعديل</b> — لن يُنشر شيء قبل اعتمادك."
+        )
+        await safe_edit_message(query, text=prompt)
+        return AWAIT_SIGNAL_TEXT
+
     await safe_edit_message(query, text=prompt)
     return AWAIT_TEXT_INPUT
 
@@ -411,6 +424,63 @@ async def received_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     await update.message.reply_text("❌ تنسيق غير صالح. يرجى التأكد من اتباع المثال أعلاه.")
     return AWAIT_TEXT_INPUT
+
+@uow_transaction
+@require_active_user
+async def received_signal_text(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs) -> int:
+    """FLOW B: the pasted signal text inside the creation conversation — one verified read, then the
+    editable preview. Nothing is published without approval."""
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    if await handle_timeout(update, context, CONVERSATION_TIMEOUT_CREATION, LAST_ACTIVITY_KEY_CREATION, clean_creation_state):
+        return ConversationHandler.END
+    update_creation_activity(context)
+    raw_text = (update.message.text or "").strip()
+    preview = await tsh.build_preview_from_text(raw_text, db_user.id, update.message.message_id, update.message.date)
+    if preview is None:
+        await update.message.reply_text("⚠️ تعذّرت قراءة النص كتوصية. أعد الإرسال بصيغة أوضح، أو /cancel للخروج.")
+        return AWAIT_SIGNAL_TEXT
+    tsh.clear_preview(context)
+    context.user_data[tsh.PREVIEW_KEY] = preview
+    sent = await update.message.reply_html(tsh.render_preview_card(preview), reply_markup=tsh.preview_keyboard(preview))
+    preview["card_message_id"] = getattr(sent, "message_id", None)
+    return AWAIT_SIGNAL_TEXT
+
+
+@uow_transaction
+@require_active_user
+@require_analyst_user
+async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs) -> int:
+    """ENTRY POINT: approve a text-signal preview. Validates the preview token and freshness (stale
+    cards from an older preview can never overwrite a live draft), re-validates every blocker, writes
+    the COMPLETE draft (including order_type and market), then shows the final review card INSIDE the
+    creation conversation. No auto-publish: the review card is mandatory."""
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    query = update.callback_query
+    parts = (query.data or "").split(":")
+    pid = parts[-1] if len(parts) >= 3 else ""
+    preview = tsh.get_preview(context)
+    if not tsh.pid_matches(preview, pid):
+        await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
+        return ConversationHandler.END
+    if not tsh.preview_is_fresh(preview):
+        tsh.clear_preview(context)
+        await query.answer("⌛ انتهت صلاحية المعاينة. أعد إرسال النص.", show_alert=True)
+        return ConversationHandler.END
+    blockers = tsh.preview_blockers(preview)
+    if blockers:
+        await query.answer("⚠️ " + blockers[0], show_alert=True)
+        await query.edit_message_text(tsh.render_preview_card(preview), parse_mode="HTML", reply_markup=tsh.preview_keyboard(preview))
+        return ConversationHandler.END
+    clean_creation_state(context)
+    clean_management_state(context)
+    update_creation_activity(context)
+    context.user_data[DRAFT_KEY] = tsh.seed_draft_from_preview(preview)
+    tsh.clear_preview(context)
+    tsh._unregister_pid(preview["pid"])
+    await query.answer()
+    await show_review_card(update, context)
+    return AWAITING_REVIEW
+
 
 async def asset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """معالجة اختيار الأصل."""
@@ -1204,6 +1274,7 @@ def register_conversation_handlers(app: Application):
             CommandHandler("newrec", newrec_entrypoint),
             CommandHandler("rec", start_text_input_entrypoint),
             CommandHandler("editor", start_text_input_entrypoint),
+            CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
         ],
         states={
             SELECT_METHOD: [CallbackQueryHandler(method_chosen, pattern="^method_")],
@@ -1218,6 +1289,10 @@ def register_conversation_handlers(app: Application):
             ],
             AWAITING_TYPE: [CallbackQueryHandler(type_handler, pattern="^type_")],
             AWAITING_PRICES: [MessageHandler(filters.TEXT & ~filters.COMMAND, prices_handler)],
+            AWAIT_SIGNAL_TEXT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.REPLY, received_signal_text),
+                CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
+            ],
             AWAITING_REVIEW: [CallbackQueryHandler(review_handler, pattern=f"^{CallbackNamespace.RECOMMENDATION.value}:")],
             AWAITING_NOTES: [MessageHandler(filters.TEXT & ~filters.COMMAND, master_reply_handler)],
             AWAITING_CHANNELS: [CallbackQueryHandler(channel_picker_handler, pattern=f"^{CallbackNamespace.PUBLICATION.value}:")],
