@@ -504,6 +504,7 @@ class WebCommandService:
             "asset": signal.asset,
             "side": signal.side,
             "market": signal.market or "Futures",
+            **({} if signal.market else {"market_source": "ASSUMED"}),
             "entry": signal.entry,
             "stop_loss": signal.stop_loss,
             "targets": targets,

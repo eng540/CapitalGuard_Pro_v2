@@ -128,13 +128,17 @@ def _hydrate_review_data(raw: Dict[str, Any]) -> Dict[str, Any]:
     result_data. Targets come from the structured values (no 'price@percent'
     string round-trip), so a null close_percent defaults to 0 and never drops
     its target."""
-    return {
+    out = {
         "asset": raw.get("asset"),
         "side": raw.get("side"),
         "entry": parse_number(raw.get("entry")),
         "stop_loss": parse_number(raw.get("stop_loss")),
         "targets": targets_from_structured(raw.get("targets", [])),
     }
+    stated = str(raw.get("market") or "").strip().upper()
+    if stated in ("SPOT", "FUTURES"):  # M2b: the market the AI read from the post is kept; absent = not stated (assumed at creation)
+        out["market"] = "Spot" if stated == "SPOT" else "Futures"
+    return out
 
 def clean_parsing_conversation_state(context: ContextTypes.DEFAULT_TYPE):
     keys_to_pop = [

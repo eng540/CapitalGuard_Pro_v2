@@ -129,6 +129,8 @@ class UserTrade(Base):
     # Smart Forwarding M2: the market the item was stated or read as ('Futures' or 'Spot'). NULL = a legacy row, which
     # is tracked as Futures exactly as before. Written once at creation; never rewritten by the price engine.
     market = Column(String(16), nullable=True)
+    # M2b: True = the post did not state the market and Futures was pre-filled; False = stated; NULL = legacy or tracked row.
+    market_assumed = Column(Boolean, nullable=True)
 
     # UserTrade protection policy mirrors Recommendation so tracked trades can
     # inherit one canonical StrategyEngine contract without a parallel engine.
