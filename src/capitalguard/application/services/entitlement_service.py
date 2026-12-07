@@ -315,6 +315,56 @@ class EntitlementService:
             return ForwardCapDecision(True, used, None, None, "UNLIMITED")
         return ForwardCapDecision(used <= limit, used, limit, None, "WITHIN_LIMIT" if used <= limit else "OVER_LIMIT")
 
+    # --- Plans and caps PR 5: admin assignment (ADMIN_GRANT only) and a read-only usage view ---
+    MAX_ASSIGNMENT_DAYS = 3650
+
+    def assign_plan(
+        self, session: Session, user_id: int, plan_code: str, *, actor_user_id: int | None, idempotency_key: str,
+        days: int | None = None, at: datetime | None = None,
+    ):
+        """Record an ADMIN_GRANT assignment starting now (optionally for `days`). Returns (assignment, created).
+        The plan must exist and be active. A repeated idempotency_key (unique constraint, savepoint) returns the stored row (created=False): a retried
+        Telegram update never writes twice. Source PAYMENT does not exist in this phase."""
+        from sqlalchemy.exc import IntegrityError
+        from capitalguard.infrastructure.db.models import PlanDefinition, UserPlanAssignment
+
+        code = str(plan_code or "").strip().upper()
+        plan = session.get(PlanDefinition, code)
+        if plan is None or not plan.is_active:
+            raise ValueError(f"Unknown or inactive plan: {code!r}")
+        if days is not None and not (1 <= int(days) <= self.MAX_ASSIGNMENT_DAYS):
+            raise ValueError("days must be between 1 and %d" % self.MAX_ASSIGNMENT_DAYS)
+        start = self._utc(at) or datetime.now(timezone.utc)
+        row = UserPlanAssignment(
+            user_id=user_id, plan_code=code, starts_at=start, ends_at=start + timedelta(days=int(days)) if days else None,
+            source="ADMIN_GRANT", actor_user_id=actor_user_id, idempotency_key=idempotency_key,
+        )
+        try:
+            with session.begin_nested():
+                session.add(row)
+        except IntegrityError:
+            existing = session.execute(
+                select(UserPlanAssignment).where(UserPlanAssignment.idempotency_key == idempotency_key)
+            ).scalar_one()
+            return existing, False
+        return row, True
+
+    def usage_summary(self, session: Session, user_id: int, *, at: datetime | None = None) -> dict:
+        """Read-only: plan in force, each limit and current use. Refuses and writes nothing."""
+        _, resets_at = self.utc_day_window(at)
+        out = {"plan": self.plan_for(session, user_id, at=at), "resets_at": resets_at, "meters": {}}
+        used = {
+            "HISTORICAL_FORWARDS_PER_DAY": self.historical_forwards_used(session, user_id, at=at),
+            "ACTIVE_TRACKED_RECS": self.active_tracked_recs_used(session, user_id),
+        }
+        for key in sorted(self.LIMIT_KEYS):
+            try:
+                limit, configured = self.limit_for(session, user_id, key, at=at), True
+            except LookupError:
+                limit, configured = None, False
+            out["meters"][key] = {"used": used.get(key), "limit": limit, "configured": configured}
+        return out
+
     @staticmethod
     def is_plan_admin(session: Session, user_id: int) -> bool:
         """Admin = the numeric TELEGRAM_ADMIN_CHAT_ID user (same rule as the admin filter); never capped."""

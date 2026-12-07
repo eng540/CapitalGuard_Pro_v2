@@ -81,7 +81,9 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<code>/grantaccess &lt;telegram_user_id&gt;</code> — منح الوصول\n"
         "<code>/revokeaccess &lt;telegram_user_id&gt;</code> — سحب الوصول\n"
         "<code>/makeanalyst &lt;telegram_user_id&gt;</code> — ترقية إلى محلل\n"
-        "<code>/grantalpha &lt;telegram_user_id&gt; &lt;FEATURES&gt;</code> — منح Alpha مجاني\n\n"
+        "<code>/grantalpha &lt;telegram_user_id&gt; &lt;FEATURES&gt;</code> — منح Alpha مجاني\n"
+        "<code>/setplan &lt;telegram_user_id&gt; &lt;FREE|PRO|ANALYST&gt; [days]</code> — تعيين خطة (بدون دفع)\n"
+        "<code>/planusage &lt;telegram_user_id&gt;</code> — عرض الخطة والاستخدام\n\n"
         "<b>Historical Intake</b>\n"
         "أرسل أي Forward من قناة إلى الخاص — اكتشاف وتدقيق تلقائي\n"
         "<code>/historical_forward_start &lt;channel_code&gt;</code> — فتح دفعة إعادة توجيه\n"
@@ -252,6 +254,69 @@ async def grant_alpha_cmd(
     except Exception as exc:
         log.error("grant_alpha_cmd failed (%s)", type(exc).__name__)
         await update.message.reply_text("❌ تعذر تسجيل منح Alpha. لم يتم تحصيل أي مبلغ.")
+
+
+@uow_transaction
+async def set_plan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
+    """Admin: /setplan <telegram_user_id> <FREE|PRO|ANALYST> [days]. ADMIN_GRANT only, no payment, zero cost.
+    Idempotent per Telegram message, so a retried update never writes twice."""
+    if not _is_admin_private_user(update):
+        return
+    args = list(context.args or [])
+    if len(args) not in (2, 3):
+        await update.message.reply_text("Usage: /setplan <telegram_user_id> <PLAN> [days]")
+        return
+    try:
+        target_tid = int(args[0])
+        days = int(args[2]) if len(args) == 3 else None
+        repo = UserRepository(db_session)
+        target = repo.find_by_telegram_id(target_tid)
+        if target is None:
+            await update.message.reply_text(f"User {target_tid} not found.")
+            return
+        actor = repo.find_by_telegram_id(update.effective_user.id)
+        key = f"admin-setplan:{update.effective_chat.id}:{update.message.message_id}"
+        row, created = EntitlementService(billing_enabled=False).assign_plan(
+            db_session, target.id, args[1], actor_user_id=actor.id if actor else None, idempotency_key=key, days=days)
+        until = row.ends_at.date().isoformat() if row.ends_at else "no end date"
+        verb = "assigned" if created else "already recorded"
+        await update.message.reply_text(f"✅ Plan {row.plan_code} {verb} for {target_tid} ({until}). No charge.")
+        log.info("Admin plan assignment: user=%s plan=%s created=%s", target_tid, row.plan_code, created)
+    except ValueError as exc:
+        log.warning("set_plan_cmd invalid input (%s)", type(exc).__name__)
+        await update.message.reply_text("⚠️ Invalid input. Check the user id, the plan name (FREE, PRO, ANALYST) and days.")
+    except Exception as exc:
+        log.error("set_plan_cmd failed (%s)", type(exc).__name__)
+        await update.message.reply_text("❌ Could not record the plan.")
+
+
+@uow_transaction
+async def plan_usage_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
+    """Admin: /planusage <telegram_user_id>. Read-only."""
+    if not _is_admin_private_user(update):
+        return
+    if len(context.args or []) != 1:
+        await update.message.reply_text("Usage: /planusage <telegram_user_id>")
+        return
+    try:
+        target_tid = int(context.args[0])
+        target = UserRepository(db_session).find_by_telegram_id(target_tid)
+        if target is None:
+            await update.message.reply_text(f"User {target_tid} not found.")
+            return
+        summary = EntitlementService(billing_enabled=False).usage_summary(db_session, target.id)
+        lines = [f"Plan: {summary['plan']}", f"Daily counters reset at {summary['resets_at'].isoformat()} (UTC)"]
+        for key, m in summary["meters"].items():
+            limit = "unlimited" if m["configured"] and m["limit"] is None else ("NOT CONFIGURED" if not m["configured"] else m["limit"])
+            used = "n/a" if m["used"] is None else m["used"]
+            lines.append(f"{key}: used {used} / limit {limit}")
+        lines.append(f"Enforcement: {'ON' if getattr(settings, 'PLAN_LIMITS_ENFORCED', False) else 'OFF (shadow, nothing is refused)'}")
+        await update.message.reply_text("\n".join(lines))
+    except ValueError:
+        await update.message.reply_text("⚠️ Invalid user id.")
+    except Exception as exc:
+        log.error("plan_usage_cmd failed (%s)", type(exc).__name__)
+        await update.message.reply_text("❌ Could not read usage.")
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -895,6 +960,8 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("makeanalyst", make_analyst_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("revokeaccess", revoke_access_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("grantalpha", grant_alpha_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("setplan", set_plan_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("planusage", plan_usage_cmd, filters=admin_filter))
 
     # أوامر النسخ الاحتياطي
     app.add_handler(CommandHandler("backup", cmd_backup, filters=admin_filter))
