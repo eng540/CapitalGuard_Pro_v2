@@ -464,6 +464,27 @@ class HistoricalForwardingService:
         session.flush()
         return batch
 
+    def _shadow_plan_cap(self, session: Session, receipt: HistoricalForwardReceipt) -> None:
+        """Plans and caps PR 2, SHADOW MODE: log what the daily forward cap would decide. It never refuses, never
+        changes the receipt and never raises: a failure here must not touch staging."""
+        try:
+            from capitalguard.application.services.entitlement_service import EntitlementService
+            from capitalguard.config import settings as _settings
+            from capitalguard.infrastructure.db.models import User
+
+            user = session.get(User, receipt.forwarding_user_id)
+            admin_id = str(getattr(_settings, "TELEGRAM_ADMIN_CHAT_ID", "") or "")
+            is_admin = bool(user is not None and admin_id and str(user.telegram_user_id) == admin_id)
+            with session.begin_nested():
+                decision = EntitlementService().historical_forward_decision(
+                    session, receipt.forwarding_user_id, is_admin=is_admin)
+            if not decision.allowed:
+                logger.warning(
+                    "plan cap SHADOW would refuse: user_id=%s used=%s limit=%s resets_at=%s receipt_id=%s",
+                    receipt.forwarding_user_id, decision.used, decision.limit, decision.resets_at.isoformat(), receipt.id)
+        except Exception as exc:
+            logger.warning("plan cap shadow check skipped: error_type=%s", type(exc).__name__)
+
     def stage_message(
         self,
         session: Session,
@@ -569,6 +590,7 @@ class HistoricalForwardingService:
         session.add(receipt)
         session.flush()
         if receipt.validation_status == "STAGED":
+            self._shadow_plan_cap(session, receipt)
             self.message_foundation_service.record_receipt(session, receipt=receipt)
         decision = (
             "DUPLICATE"

@@ -1,10 +1,11 @@
 """R3 non-commercial entitlements and zero-value ledger service."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from capitalguard.config import settings
@@ -235,3 +236,55 @@ class EntitlementService:
         if row is None:
             raise LookupError(f"No limit configured for plan {plan} key {key}")
         return row.limit_value
+
+    # --- Plans and caps PR 2: historical forward meter, SHADOW only (measures and decides, refuses nothing) ---
+    @staticmethod
+    def utc_day_window(at: datetime | None = None) -> tuple[datetime, datetime]:
+        """[start, next start) of the UTC calendar day containing `at` (owner decision: UTC calendar-day reset)."""
+        moment = (at or datetime.now(timezone.utc))
+        moment = moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+        start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        return start, start + timedelta(days=1)
+
+    def historical_forwards_used(self, session: Session, user_id: int, *, at: datetime | None = None) -> int:
+        """STAGED historical forward receipts of this user in the current UTC day. The receipts table is the
+        meter (design note section 3): no second counter, so nothing can drift."""
+        from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+
+        start, end = self.utc_day_window(at)
+        return int(session.execute(
+            select(func.count()).select_from(HistoricalForwardReceipt).where(
+                HistoricalForwardReceipt.forwarding_user_id == user_id,
+                HistoricalForwardReceipt.validation_status == "STAGED",
+                HistoricalForwardReceipt.created_at >= start,
+                HistoricalForwardReceipt.created_at < end,
+            )
+        ).scalar_one())
+
+    def historical_forward_decision(
+        self, session: Session, user_id: int, *, is_admin: bool = False, at: datetime | None = None,
+    ) -> "ForwardCapDecision":
+        """What enforcement WOULD do for the user's latest staged forward. `used` includes that forward, so
+        `allowed` is False only when used > limit. Admin is never capped. A missing plan_limits row is reported as
+        NO_LIMIT_CONFIGURED (allowed) rather than silently reading as unlimited."""
+        _, resets_at = self.utc_day_window(at)
+        used = self.historical_forwards_used(session, user_id, at=at)
+        if is_admin:
+            return ForwardCapDecision(True, used, None, resets_at, "ADMIN_UNCAPPED")
+        try:
+            limit = self.limit_for(session, user_id, "HISTORICAL_FORWARDS_PER_DAY", at=at)
+        except LookupError:
+            return ForwardCapDecision(True, used, None, resets_at, "NO_LIMIT_CONFIGURED")
+        if limit is None:
+            return ForwardCapDecision(True, used, None, resets_at, "UNLIMITED")
+        return ForwardCapDecision(used <= limit, used, limit, resets_at, "WITHIN_LIMIT" if used <= limit else "OVER_LIMIT")
+
+
+
+@dataclass(frozen=True)
+class ForwardCapDecision:
+    allowed: bool
+    used: int
+    limit: int | None
+    resets_at: datetime
+    reason: str
