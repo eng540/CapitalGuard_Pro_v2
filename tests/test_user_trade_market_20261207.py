@@ -164,7 +164,30 @@ def test_review_hydration_keeps_the_market_the_ai_read(raw_market, expected):
     out = _hydrate_review_data(raw)
     assert out.get("market") == expected
     assert ("market" in out) is (expected is not None)  # absent = not stated, never a made-up value
-    assert _serialize_data_for_db(out)["market"] == (expected or "Futures")
+    assert _serialize_data_for_db(out)["market"] == expected  # None stays None: no literal "Futures" for an unstated market
+    again = _hydrate_review_data(_serialize_data_for_db(out))  # session recovery reads result_data back
+    assert again.get("market") == expected and ("market" in again) is (expected is not None)
+
+
+@pytest.mark.parametrize("n,raw_market,stored,assumed", [(1, None, "Futures", True), (2, "Spot", "Spot", False), (3, "Futures", "Futures", False)])
+def test_recovered_session_keeps_assumed_through_serialize_and_creation(registry, n, raw_market, stored, assumed):
+    """hydrate -> serialize (attempt.result_data) -> hydrate (recovery) -> create: an unstated market must still be assumed."""
+    from capitalguard.interfaces.telegram.forward_parsing_handler import _hydrate_review_data, _serialize_data_for_db
+    s = registry()
+    analyst, _ = _analyst(s, 880700 + n)
+    raw = {"asset": "BTCUSDT", "side": "LONG", "entry": "60000", "stop_loss": "59000", "targets": [{"price": "62000", "close_percent": 100}]}
+    if raw_market:
+        raw["market"] = raw_market
+    recovered = _hydrate_review_data(_serialize_data_for_db(_hydrate_review_data(raw)))
+
+    async def go():
+        return await _forward_service().create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=recovered, original_text="fwd", db_session=s,
+            status_to_set="WATCHLIST", original_published_at=None, channel_info=None)
+
+    assert asyncio.run(go()).get("success") is True
+    row = s.query(UserTrade).one()
+    assert (row.market, row.market_assumed) == (stored, assumed)
 
 
 def test_continuum_handoff_marks_a_missing_signal_market_assumed():

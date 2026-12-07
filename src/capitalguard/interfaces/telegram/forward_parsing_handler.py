@@ -116,7 +116,7 @@ def _serialize_data_for_db(data: Dict[str, Any]) -> Dict[str, Any]:
             {"price": str(t.get("price")) if t.get("price") is not None else "0", "close_percent": t.get("close_percent", 0.0)}
             for t in targets
         ],
-        "market": data.get("market", "Futures"),
+        "market": data.get("market"),  # None when not stated: recovery must not read an assumed Futures as stated (M2b)
         "order_type": data.get("order_type", "LIMIT"),
         "notes": data.get("notes"),
         "leverage_x": data.get("leverage_x")
