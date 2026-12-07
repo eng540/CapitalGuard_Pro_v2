@@ -34,7 +34,11 @@ def test_creation_stores_the_captured_arrival(registry):
     assert t.arrival_at is not None
 
 
-@pytest.mark.parametrize("n,arrival", [(1, None), (2, {}), (3, {"price": None}), (4, {"price": "abc"}), (5, {"price": "0"}), (6, {"price": "-5"}), (7, {"price": "NaN"})])
+@pytest.mark.parametrize("n,arrival", [(1, None), (2, {}), (3, {"price": None}), (4, {"price": "abc"}), (5, {"price": "0"}), (6, {"price": "-5"}), (7, {"price": "NaN"}),
+    (8, {"price": "1E+30", "source": "POST_TIME_CANDLE", "at": AT}), (9, {"price": "1e-9", "source": "POST_TIME_CANDLE", "at": AT}),
+    (10, {"price": "100", "source": "POST_TIME_CANDLE", "at": "2026-12-07T09:00:00Z"}), (11, {"price": "100", "source": "POST_TIME_CANDLE", "at": 1765098000}),
+    (12, {"price": "100", "source": "POST_TIME_CANDLE", "at": datetime(2026, 12, 7, 9, 0)}), (13, {"price": "100", "source": "", "at": AT}),
+    (14, {"price": "100", "at": AT}), (15, {"price": "100", "source": "POST_TIME_CANDLE"})])
 def test_no_or_unusable_arrival_is_not_stored_and_never_computed(registry, n, arrival):
     s = registry()
     t = _create(s, 880810 + n, **({} if arrival is None else {"arrival": arrival}))
@@ -46,9 +50,8 @@ def test_arrival_cannot_change_once_set(registry, field, value):
     s = registry()
     t = _create(s, 880820, arrival={"price": "100", "source": "POST_TIME_CANDLE", "at": AT})
     s.commit()
-    setattr(t, field, value)
     with pytest.raises(ArrivalPriceImmutableError):
-        s.flush()
+        setattr(t, field, value)
     s.rollback()
     assert s.query(UserTrade).one().arrival_price == Decimal("100.00000000")
 
@@ -72,3 +75,39 @@ def test_migration_is_three_nullable_columns_on_the_single_head():
     assert "server_default" not in text and "execute(" not in text
     kids = [p for p in root.glob("*.py") if 'down_revision = "20261208a_add_user_trade_market_assumed"' in p.read_text()]
     assert len(kids) == 1
+
+
+@pytest.mark.parametrize("field,value", [("arrival_price", Decimal("999")), ("arrival_source", "OTHER"), ("arrival_at", datetime(2020, 1, 1, tzinfo=timezone.utc))])
+def test_arrival_cannot_change_on_an_expired_instance(registry, field, value):
+    """Waffar's bypass: after session.expire() the old value is not loaded, so a history-only check let 100 become 999."""
+    s = registry()
+    t = _create(s, 880840, arrival={"price": "100", "source": "POST_TIME_CANDLE", "at": AT})
+    s.commit()
+    s.expire(t)
+    with pytest.raises(ArrivalPriceImmutableError):
+        setattr(t, field, value)
+    s.rollback()
+    assert s.query(UserTrade).one().arrival_price == Decimal("100.00000000")
+
+
+def test_setting_the_same_arrival_again_is_allowed(registry):
+    s = registry()
+    t = _create(s, 880841, arrival={"price": "100", "source": "POST_TIME_CANDLE", "at": AT})
+    s.commit()
+    s.expire(t)
+    t.arrival_price = Decimal("100")
+    s.flush()
+
+
+def test_a_bad_arrival_never_kills_the_trade(registry):
+    s = registry()
+    t = _create(s, 880842, arrival={"price": "1E+30", "source": "x", "at": "bad"})
+    s.commit()
+    assert t.id and t.arrival_price is None
+
+
+def test_bounds_edges_are_stored(registry):
+    s = registry()
+    t = _create(s, 880843, arrival={"price": "0.00000001", "source": "POST_TIME_CANDLE", "at": AT})
+    s.commit()
+    assert t.arrival_price == Decimal("0.00000001")

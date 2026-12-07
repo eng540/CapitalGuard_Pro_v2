@@ -112,19 +112,28 @@ def _market_assumed(trade_data: Dict[str, Any]) -> bool:
     return _stored_market(trade_data.get('market')) is None or str(trade_data.get('market_source') or '').upper() == 'ASSUMED'
 
 
+_ARRIVAL_MIN = Decimal("0.00000001")
+_ARRIVAL_MAX = Decimal("1000000000000")  # Numeric(20,8): 12 integer digits
+
+
 def _arrival_fields(trade_data: Dict[str, Any]) -> Dict[str, Any]:
-    """The arrival price the caller captured at the post time ({price, source, at}); nothing when it did not capture one.
-    Never computed here: a missing or unusable price is simply not stored."""
+    """The arrival price the caller captured at the post time ({price, source, at}). All three are required: a price
+    without its source or a timezone-aware time is not stored. A bad arrival is dropped, never raised: it must not kill
+    the forwarded trade. Never computed here."""
     arrival = trade_data.get('arrival')
     if not isinstance(arrival, dict):
+        return {}
+    at = arrival.get('at')
+    source = str(arrival.get('source') or '').strip()[:24]
+    if not source or not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
         return {}
     try:
         price = Decimal(str(arrival.get('price')))
     except (InvalidOperation, ValueError):
         return {}
-    if not (price.is_finite() and price > 0):
+    if not (price.is_finite() and _ARRIVAL_MIN <= price < _ARRIVAL_MAX):
         return {}
-    return {"arrival_price": price, "arrival_source": str(arrival.get('source') or '')[:24] or None, "arrival_at": arrival.get('at')}
+    return {"arrival_price": price, "arrival_source": source, "arrival_at": at}
 
 
 def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
