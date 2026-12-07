@@ -859,6 +859,8 @@ async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_s
             reason = "خدمة التحليل غير متاحة"
         extra = " نص الرسالة لا يحتوي توصية، لكن لم أتمكن من قراءة الصورة." if text_not_signal else ""
         await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+    elif failure_class == "AI_MULTIPLE_SIGNALS":
+        await message.reply_text("ℹ️ هذه الرسالة تحتوي أكثر من توصية. أرسل كل توصية في رسالة منفصلة لأقرأها وتُضاف. لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
     else:
         await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
 
