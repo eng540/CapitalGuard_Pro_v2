@@ -33,7 +33,7 @@ from capitalguard.infrastructure.db.models import (
     UserTradeStatusEnum, 
     UserTradeEvent
 )
-from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository, user_trade_market
 from capitalguard.domain.value_objects import close_percent_total_is_valid
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
@@ -244,7 +244,7 @@ class LifecycleService:
             committed = True
             if self.alert_service is not None:
                 try:  # tell the alert worker (if this runs inside its tick) that this symbol's lifecycle just committed
-                    self.alert_service.note_committed_mutation(getattr(obj, "asset", None), getattr(obj, "market", "Futures"))  # no market attribute (user trade): Futures
+                    self.alert_service.note_committed_mutation(getattr(obj, "asset", None), user_trade_market(obj) if isinstance(obj, UserTrade) else getattr(obj, "market", "Futures"))  # user trade: its stored market (NULL legacy row = Futures), the same key the index builders use
                 except Exception as _exc:
                     _log_swallowed(logger, "lifecycle_service:note_commit", _exc, level=logging.WARNING)
             

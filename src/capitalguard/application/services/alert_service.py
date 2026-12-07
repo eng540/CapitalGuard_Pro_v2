@@ -44,7 +44,7 @@ import time
 from datetime import datetime, timezone
 
 from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
-from capitalguard.infrastructure.db.repository import RecommendationRepository, user_trade_close_fill_ok
+from capitalguard.infrastructure.db.repository import RecommendationRepository, user_trade_close_fill_ok, user_trade_market
 from capitalguard.infrastructure.db.models import (
     Recommendation,
     UserTrade,
@@ -1186,7 +1186,7 @@ class AlertService:
                     "targets": targets_list,
                     "status": trade.status,
                     "order_type": OrderTypeEnum.LIMIT,
-                    "market": "Futures",
+                    "market": user_trade_market(trade),
                     # The tick stream is Futures-only. A close-based paper stop fill is allowed only when the
                     # trade's venue is Futures: source rec market Futures, or an untracked manual/forward trade
                     # (legacy Futures assumption, unverified). Spot, unknown or source-gone keep the stop fill.

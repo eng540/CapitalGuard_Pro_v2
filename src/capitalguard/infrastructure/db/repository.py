@@ -42,10 +42,22 @@ logger = logging.getLogger(__name__)
 # USER REPOSITORY
 # ==========================================================
 
+def user_trade_market(trade) -> str:
+    """The venue key market of a user trade: its stored market ('Futures'/'Spot') or, for a legacy NULL row, Futures
+    (the behaviour before the column existed)."""
+    from capitalguard.infrastructure.market.market_venue import canonical_market
+    stored = getattr(trade, "market", None)
+    if stored is None or str(stored).strip() == "":
+        return "Futures"
+    return canonical_market(stored)
+
+
 def user_trade_close_fill_ok(trade) -> bool:
     """True only when a user trade resolves to the Futures venue, the only venue the tick stream carries.
     Source recommendation market Futures, or an untracked manual/forward trade (legacy Futures assumption,
     unverified). Spot, NULL/unknown market, or a tracked trade whose source is gone: False (stop fill is kept)."""
+    if user_trade_market(trade) != "Futures":
+        return False
     src = getattr(trade, "source_recommendation", None)
     if src is not None:
         raw = getattr(src, "market", None)
@@ -506,7 +518,7 @@ class RecommendationRepository:
                 data = {
                     "id": trade.id, "item_type": "user_trade", "tracking_kind": getattr(trade, "tracking_kind", None), "user_id": user_id_str, "user_db_id": trade.user_id,
                     "asset": trade.asset, "side": trade.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
-                    "status": trade.status, "order_type": OrderTypeEnum.LIMIT, "market": "Futures",
+                    "status": trade.status, "order_type": OrderTypeEnum.LIMIT, "market": user_trade_market(trade),
                     "processed_events": {e.event_type for e in trade.events},
                     # F-75 (owner decision D7): a tracked trade inherits its source recommendation's
                     # protection exactly as the incremental path does; direct inputs keep NONE.

@@ -126,6 +126,9 @@ class UserTrade(Base):
     # Smart Forwarding M1a: NULL or 'PERSONAL' = a trade in the user's own portfolio (every row that exists today);
     # 'WATCH' = a tracked item outside the portfolio. Nullable and unwritten by any code yet: no row carries 'WATCH'.
     tracking_kind = Column(String(16), nullable=True)
+    # Smart Forwarding M2: the market the item was stated or read as ('Futures' or 'Spot'). NULL = a legacy row, which
+    # is tracked as Futures exactly as before. Written once at creation; never rewritten by the price engine.
+    market = Column(String(16), nullable=True)
 
     # UserTrade protection policy mirrors Recommendation so tracked trades can
     # inherit one canonical StrategyEngine contract without a parallel engine.

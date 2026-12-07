@@ -99,6 +99,13 @@ def _validate_market_and_side(market: Any, side: Any) -> Tuple[str, str]:
         raise RecommendationValidationError("Spot recommendations support Long only.")
     return ("Spot" if normalized_market == "SPOT" else "Futures", normalized_side)
 
+def _stored_market(value: Any) -> Optional[str]:
+    """'Futures' or 'Spot' for a user trade's market column; anything unclear stays NULL (never guessed)."""
+    from capitalguard.infrastructure.market.market_venue import canonical_market
+    canon = canonical_market(value)
+    return canon if canon in ("Futures", "Spot") else None
+
+
 def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
     """The one accepted leverage rule is the integer 1..125 rule, Futures only. Typed input is
     never adjusted (strict_leverage refuses a fractional value) and never guessed."""
@@ -692,6 +699,7 @@ class CreationService:
                 trader_sequence=trade_sequence,
                 user_id=trader_user.id,
                 leverage_x=trade_leverage_x,
+                market=_stored_market(trade_data.get('market')),
                 asset=trade_data['asset'],
                 side=trade_data['side'],
                 entry=entry_dec,
@@ -820,6 +828,7 @@ class CreationService:
                 trader_sequence=trade_sequence,
                 user_id=trader_user.id, 
                 asset=rec_orm.asset, 
+                market=_stored_market(getattr(rec_orm, "market", None)),
                 side=rec_orm.side, 
                 entry=rec_orm.entry, 
                 stop_loss=rec_orm.stop_loss, 
