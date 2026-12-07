@@ -45,6 +45,7 @@ from capitalguard.infrastructure.db.performance_repository import PerformanceRep
 
 # Notifiers, Executors
 from capitalguard.infrastructure.notify.telegram import TelegramNotifier
+from capitalguard.infrastructure.execution.binance_exec import BinanceExec, BinanceCreds
 
 log = logging.getLogger(__name__)
 
