@@ -126,11 +126,13 @@ def test_pg_dump_restore_preserves_schema_data_and_allows_further_migration(cfg,
         reng = create_engine(u.set(database=target).render_as_string(hide_password=False))
         try:
             assert _table_digests(reng) == before  # byte-identical row content per table
-            with reng.connect() as conn:
+            # Close every connection explicitly: a bare `eng.connect().execute(...)` stays idle in transaction until it
+            # is garbage collected, and the next test's DROP SCHEMA ... CASCADE then waits on it forever (CI hang).
+            with reng.connect() as conn, eng.connect() as src:
                 assert conn.execute(text("select count(*) from pg_constraint where contype='f'")).scalar() == \
-                    eng.connect().execute(text("select count(*) from pg_constraint where contype='f'")).scalar()
+                    src.execute(text("select count(*) from pg_constraint where contype='f'")).scalar()
                 assert conn.execute(text("select version_num from alembic_version")).scalar() == \
-                    eng.connect().execute(text("select version_num from alembic_version")).scalar()
+                    src.execute(text("select version_num from alembic_version")).scalar()
             # a restored database can be migrated further (downgrade/upgrade the newest revisions)
             os.environ["DATABASE_URL"] = u.set(database=target).render_as_string(hide_password=False).replace("%2F", "/")
             command.downgrade(c, "-2")
