@@ -32,6 +32,15 @@ _READING = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _clean_edit_registry():
+    # the edit-prompt registry is module-level process state: never let one test's
+    # registration leak into another (pytest-randomly orders CI runs)
+    tsh._EDIT_REGISTRY.clear()
+    yield
+    tsh._EDIT_REGISTRY.clear()
+
+
 def _unwrap(fn):
     while hasattr(fn, "__wrapped__"):
         fn = fn.__wrapped__
