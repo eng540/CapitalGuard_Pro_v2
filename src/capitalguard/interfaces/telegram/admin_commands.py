@@ -22,6 +22,7 @@
 import html
 import logging
 import os
+import re
 import uuid
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -43,12 +44,23 @@ from capitalguard.config import settings
 
 log = logging.getLogger(__name__)
 
-ADMIN_USERNAMES = [
+ADMIN_USERNAMES = [  # legacy, no longer used for access (usernames can change hands); kept so the env var is not an error
     u.strip()
     for u in (os.getenv("ADMIN_USERNAMES") or "").split(",")
     if u.strip()
 ]
-admin_filter = filters.User(username=ADMIN_USERNAMES) & filters.ChatType.PRIVATE
+
+
+class _AdminUserIdFilter(filters.MessageFilter):
+    """Admin by NUMERIC user id (TELEGRAM_ADMIN_CHAT_ID), read at call time. Fails closed: an unset or
+    non-matching id never passes. A stock filters.User(user_id=[]) would match everyone, so it is not used."""
+
+    def filter(self, message) -> bool:
+        user = getattr(message, "from_user", None)
+        return user is not None and _is_admin(user.id)
+
+
+admin_filter = _AdminUserIdFilter() & filters.ChatType.PRIVATE
 
 # Callback data constants
 _CB_CONFIRM_RESTORE = "admin:confirm_restore"
@@ -246,6 +258,22 @@ async def grant_alpha_cmd(
 # Backup command
 # ─────────────────────────────────────────────────────────────────
 
+_RESTORE_TMP_RE = re.compile(r"^backups/restore_[0-9a-f]{32}\.sql$")
+
+
+def _remove_restore_temp(path) -> None:
+    """F-47 note 3: delete the uploaded restore file once it is used, cancelled, replaced or failed.
+    Only a path of the exact server-generated shape is ever removed; anything else is left alone."""
+    if not isinstance(path, str) or not _RESTORE_TMP_RE.match(path):
+        return
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        log.debug("restore temp file already gone")
+    except OSError as exc:
+        log.warning("restore temp file not removed: %s", type(exc).__name__)
+
+
 def _is_admin(chat_id) -> bool:
     """تحقق مركزي من صلاحية المدير."""
     admin_id = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
@@ -333,7 +361,7 @@ async def handle_restore_document(
 
     الخطوة 1: تنزيل الملف وحفظ مساره في user_data، ثم طلب التأكيد.
     """
-    if not _is_admin(update.effective_chat.id):
+    if not _is_admin_private_user(update):
         return
 
     doc = update.message.document
@@ -351,10 +379,12 @@ async def handle_restore_document(
         await file.download_to_drive(download_path)
     except Exception as e:
         log.error("handle_restore_document: download failed (%s)", type(e).__name__)
+        _remove_restore_temp(locals().get("download_path"))
         await update.message.reply_text("❌ فشل تنزيل الملف.")
         return
 
     # ✅ BUG-R1 FIX: حفظ المسار في user_data لاستخدامه عند التأكيد
+    _remove_restore_temp(context.user_data.get("pending_restore_path"))  # a newer upload replaces the older pending one
     context.user_data["pending_restore_path"] = download_path
     context.user_data["pending_restore_file"] = doc.file_name
 
@@ -397,7 +427,7 @@ async def handle_restore_confirmation(
         return
 
     if query.data == _CB_CANCEL_RESTORE:
-        context.user_data.pop("pending_restore_path", None)
+        _remove_restore_temp(context.user_data.pop("pending_restore_path", None))
         context.user_data.pop("pending_restore_file", None)
         await query.edit_message_text("✅ تم إلغاء عملية الاسترجاع.")
         log.info("Admin cancelled restore operation.")
@@ -419,7 +449,10 @@ async def handle_restore_confirmation(
         )
 
         try:
-            await BackupService.restore_backup(download_path)
+            try:
+                await BackupService.restore_backup(download_path)
+            finally:
+                _remove_restore_temp(download_path)
             await query.message.reply_text(
                 "✅ <b>تمت عملية الاسترجاع بنجاح.</b>\n\n"
                 f"الملف المُستخدم: <code>{html.escape(file_name)}</code>\n\n"
@@ -841,8 +874,8 @@ async def verify_sample_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
-    if not ADMIN_USERNAMES:
-        log.warning("ADMIN_USERNAMES not set. Admin commands unavailable.")
+    if not getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None):
+        log.warning("TELEGRAM_ADMIN_CHAT_ID not set. Admin commands unavailable.")
         return
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
@@ -881,5 +914,5 @@ def register_admin_commands(app: Application) -> None:
         )
     )
 
-    log.info(f"Admin commands registered for: {ADMIN_USERNAMES}")
+    log.info("Admin commands registered (filter: numeric admin id, private chat).")
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/admin_commands.py ---

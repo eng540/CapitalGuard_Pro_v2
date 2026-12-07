@@ -991,6 +991,24 @@ class HistoricalMarketReplayService:
             coverage = self._coverage_from_candles(start=macro_start, end=end_utc, interval="1d", candles=[
                 MarketCandle(asset=self._provider_symbol(signal), market=signal.market, open_time=t, open=Decimal("1"), high=Decimal("1"), low=Decimal("1"), close=Decimal("1"), volume=Decimal("1"), data_source="ADAPTIVE_MACRO") for t in macro_times
             ])
+        # F-02 remainder: persist the same coverage block and activation-risk flags the standard path stores, so
+        # HistoricalReplayDecisionAuthority sees gaps/bounds and the right reason for an adaptive run too.
+        # The reuse/reprocess decision itself is unchanged (a non-FULL status is already invalid).
+        _risk = bool((not state.activated) and run.coverage_status != "FULL")
+        run.result_json = {
+            **(run.result_json or {}),
+            "activation_risk": _risk,
+            "entry_ambiguity": _risk,
+            "coverage": None if coverage is None else {
+                "status": coverage.status.value, "ratio": coverage.coverage_ratio,
+                "requested_start": macro_start.isoformat(), "requested_end": end_utc.isoformat(),
+                "actual_start": coverage.actual_start.isoformat() if coverage.actual_start else None,
+                "actual_end": coverage.actual_end.isoformat() if coverage.actual_end else None,
+                "expected_candles": coverage.expected_candles, "actual_candles": coverage.actual_candles,
+                "gaps": [[g0.isoformat(), g1.isoformat()] for g0, g1 in coverage.gaps],
+            },
+        }
+        session.flush()
         return {"run": run, "events": all_events, "status": run.status, "replayed": not created, "coverage": coverage, "measurement_candles": _mcandles}
 
     @staticmethod

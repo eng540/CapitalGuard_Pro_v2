@@ -35,6 +35,10 @@ def start_loop_freeze_watchdog(loop: asyncio.AbstractEventLoop) -> threading.Thr
                 last_dump = time.monotonic()
                 log.error("LoopFreezeWatchdog: event loop silent for %.0fs; dumping thread stacks", age)
                 faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+            except RuntimeError as exc:
+                if loop.is_closed():
+                    return  # the loop closed between the check above and the call: same quiet exit, no warning
+                log.warning("LoopFreezeWatchdog error (%s)", type(exc).__name__)
             except Exception as exc:
                 log.warning("LoopFreezeWatchdog error (%s)", type(exc).__name__)
 

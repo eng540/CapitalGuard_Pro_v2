@@ -200,26 +200,44 @@ corrected_data_dict = {
     'stop_loss': Decimal('59000'), 'targets': [{'price': Decimal('61500'), 'close_percent': 100.0}] # Corrected target
 }
 
-@pytest.mark.skip(reason="Requires session_scope/UOW setup for async correction method")
-@pytest.mark.asyncio
-async def test_record_correction_saves_diff(parsing_service: ParsingService, mock_parsing_repo: MagicMock):
-    """Tests that corrections are recorded with the correct diff."""
-    await parsing_service.record_correction(mock_attempt_id, corrected_data_dict, original_parsed_data_dict)
-
-    mock_parsing_repo.update_attempt.assert_called_once()
-    update_args = mock_parsing_repo.update_attempt.call_args[1]
-    assert update_args['attempt_id'] == mock_attempt_id
-    assert update_args['was_corrected'] is True
-    assert 'corrections_diff' in update_args
-    diff = update_args['corrections_diff']
-    # Check specific diffs (converting Decimals to float/str for comparison if needed)
-    assert 'entry' in diff
-    assert diff['entry']['old'] == '60000' # Stored as string from Decimal
-    assert diff['entry']['new'] == '60100'
-    assert 'targets' in diff
-    # Diff format for lists might vary, check presence and basic structure
-    assert isinstance(diff['targets']['old'], list)
-    assert isinstance(diff['targets']['new'], list)
-    assert diff['targets']['new'][0][0] == 61500.0 # Example check on float price
-
 # --- END of test_parsing.py ---
+
+
+# The correction path the Telegram review flow actually calls (forward_parsing_handler._record_correction_local).
+@pytest.mark.asyncio
+async def test_handler_record_correction_local_writes_diff_and_commits(monkeypatch):
+    import capitalguard.interfaces.telegram.forward_parsing_handler as fph
+    repo = MagicMock()
+    monkeypatch.setattr(fph, "ParsingRepository", MagicMock(return_value=repo))
+    db = MagicMock()
+    await fph._record_correction_local(db, mock_attempt_id, corrected_data_dict, original_parsed_data_dict)
+    repo.update_attempt.assert_called_once()
+    kw = repo.update_attempt.call_args.kwargs
+    assert kw["attempt_id"] == mock_attempt_id and kw["was_corrected"] is True
+    assert set(kw["corrections_diff"]) == {"entry", "targets"}
+    db.commit.assert_called_once()
+    db.rollback.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_handler_record_correction_local_skips_when_nothing_changed(monkeypatch):
+    import capitalguard.interfaces.telegram.forward_parsing_handler as fph
+    repo = MagicMock()
+    monkeypatch.setattr(fph, "ParsingRepository", MagicMock(return_value=repo))
+    db = MagicMock()
+    await fph._record_correction_local(db, mock_attempt_id, dict(original_parsed_data_dict), original_parsed_data_dict)
+    await fph._record_correction_local(db, mock_attempt_id, corrected_data_dict, None)
+    repo.update_attempt.assert_not_called()
+    db.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_handler_record_correction_local_rolls_back_on_repo_failure(monkeypatch):
+    import capitalguard.interfaces.telegram.forward_parsing_handler as fph
+    repo = MagicMock()
+    repo.update_attempt.side_effect = RuntimeError("boom")
+    monkeypatch.setattr(fph, "ParsingRepository", MagicMock(return_value=repo))
+    db = MagicMock()
+    await fph._record_correction_local(db, mock_attempt_id, corrected_data_dict, original_parsed_data_dict)
+    db.rollback.assert_called_once()
+    db.commit.assert_not_called()

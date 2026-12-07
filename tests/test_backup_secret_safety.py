@@ -255,7 +255,7 @@ async def test_restore_download_failure_reply_and_log_do_not_echo(monkeypatch, c
     leak = f"https://api.telegram.org/file/bot123:TOKEN-SECRET/{SECRET}"
     doc = SimpleNamespace(file_name="r.sql", file_id="f")
     msg = SimpleNamespace(reply_text=AsyncMock(), document=doc)
-    upd = SimpleNamespace(effective_chat=SimpleNamespace(id=7), message=msg)
+    upd = SimpleNamespace(effective_chat=SimpleNamespace(id=7, type="private"), effective_user=SimpleNamespace(id=7), message=msg)
     ctx = SimpleNamespace(bot=SimpleNamespace(get_file=AsyncMock(side_effect=Exception(leak))), user_data={})
     caplog.set_level(logging.DEBUG)
     await ac.handle_restore_document(upd, ctx)
