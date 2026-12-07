@@ -1717,13 +1717,13 @@ class AlertService:
                     if published_at and datetime.now(timezone.utc) < published_at:
                         return actions
 
-                    if "INVALIDATED" not in processed_events and self._is_price_condition_met(
+                    if trigger.get("tracking_kind") == "WATCH":
+                        pass  # M2: a WATCH item is neither invalidated, closed nor activated by a price touch (lifecycle refuses it too)
+                    elif "INVALIDATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, sl_price, "SL"
                     ):
                         await self.lifecycle_service.process_user_trade_invalidation_event(item_id, sl_price)
                         self._mark_mutated(trigger)
-                    elif trigger.get("tracking_kind") == "WATCH":
-                        pass  # M1b: a WATCH item never auto-activates; lifecycle also refuses it
                     elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, entry_price, "ENTRY"
                     ):
