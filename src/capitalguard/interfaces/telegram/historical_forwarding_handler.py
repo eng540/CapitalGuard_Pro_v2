@@ -1681,6 +1681,14 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
             f"receipt_id={receipt.id}\n"
             "Telegram did not expose a verifiable channel origin. Forward the original message, not a copy."
         )
+    elif receipt.validation_status == "REJECTED_PLAN_LIMIT":
+        plan_limit = (receipt.metadata_json or {}).get("plan_limit") or {}
+        reply = (
+            "📥 REJECTED_PLAN_LIMIT\n"
+            f"receipt_id={receipt.id}\n"
+            f"Daily historical-forward limit reached ({plan_limit.get('used')}/{plan_limit.get('limit')}). "
+            f"The count resets at {plan_limit.get('resets_at')} (UTC)."
+        )
     else:
         reply = (
             f"📥 {receipt.validation_status}\n"

@@ -202,8 +202,9 @@ class EntitlementService:
     DEFAULT_PLAN = "FREE"
 
     def plan_for(self, session: Session, user_id: int, *, at: datetime | None = None) -> str:
-        """Plan code in force at `at` (latest assignment whose window covers it); FREE when none."""
-        from capitalguard.infrastructure.db.models import UserPlanAssignment
+        """Plan code in force at `at` (latest assignment whose window covers it). With no assignment: ANALYST for a
+        user whose user_type is ANALYST (owner default: Analyst without numeric caps in phase 1), else FREE."""
+        from capitalguard.infrastructure.db.models import User, UserPlanAssignment
 
         moment = self._utc(at) or datetime.now(timezone.utc)
         rows = session.execute(
@@ -215,6 +216,9 @@ class EntitlementService:
             ends = self._utc(row.ends_at)
             if ends is None or ends >= moment:
                 return row.plan_code
+        user = session.get(User, user_id)
+        if user is not None and str(getattr(user.user_type, "value", user.user_type)).upper() == "ANALYST":
+            return "ANALYST"
         return self.DEFAULT_PLAN
 
     LIMIT_KEYS = frozenset({"ACTIVE_TRACKED_RECS", "CHANNELS", "HISTORICAL_FORWARDS_PER_DAY"})

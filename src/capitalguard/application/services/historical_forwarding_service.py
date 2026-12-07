@@ -464,9 +464,10 @@ class HistoricalForwardingService:
         session.flush()
         return batch
 
-    def _shadow_plan_cap(self, session: Session, receipt: HistoricalForwardReceipt) -> None:
-        """Plans and caps PR 2, SHADOW MODE: log what the daily forward cap would decide. It never refuses, never
-        changes the receipt and never raises: a failure here must not touch staging."""
+    def _shadow_plan_cap(self, session: Session, receipt: HistoricalForwardReceipt):
+        """Plans and caps PR 2/3: decide the daily forward cap for a STAGED receipt. With PLAN_LIMITS_ENFORCED false
+        (default) this only logs what it WOULD do. It never raises and fails OPEN: a failure returns None and must
+        not touch staging. The caller refuses only when the flag is on and the decision is not allowed."""
         try:
             from capitalguard.application.services.entitlement_service import EntitlementService
             from capitalguard.config import settings as _settings
@@ -482,8 +483,10 @@ class HistoricalForwardingService:
                 logger.warning(
                     "plan cap SHADOW would refuse: user_id=%s used=%s limit=%s resets_at=%s receipt_id=%s",
                     receipt.forwarding_user_id, decision.used, decision.limit, decision.resets_at.isoformat(), receipt.id)
+            return decision
         except Exception as exc:
             logger.warning("plan cap shadow check skipped: error_type=%s", type(exc).__name__)
+            return None
 
     def stage_message(
         self,
@@ -590,8 +593,17 @@ class HistoricalForwardingService:
         session.add(receipt)
         session.flush()
         if receipt.validation_status == "STAGED":
-            self._shadow_plan_cap(session, receipt)
-            self.message_foundation_service.record_receipt(session, receipt=receipt)
+            cap = self._shadow_plan_cap(session, receipt)
+            from capitalguard.config import settings as _flag_settings
+            if cap is not None and not cap.allowed and bool(getattr(_flag_settings, "PLAN_LIMITS_ENFORCED", False)):
+                # Enforcement (flag on): the receipt stops being STAGED, so the meter (STAGED receipts) never counts it.
+                receipt.validation_status = "REJECTED_PLAN_LIMIT"
+                receipt.rejection_reason = f"DAILY_FORWARD_LIMIT used={cap.used} limit={cap.limit}"
+                receipt.metadata_json = {**(receipt.metadata_json or {}), "plan_limit": {
+                    "used": cap.used, "limit": cap.limit, "resets_at": cap.resets_at.isoformat()}}
+                session.flush()
+            else:
+                self.message_foundation_service.record_receipt(session, receipt=receipt)
         decision = (
             "DUPLICATE"
             if receipt.validation_status == "DUPLICATE"
