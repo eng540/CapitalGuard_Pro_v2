@@ -128,3 +128,41 @@ def test_handler_reply_for_a_refused_forward(seeded, monkeypatch):
     assert replies and replies[0].startswith("📥 REJECTED_PLAN_LIMIT")
     assert "limit reached (6/5)" in replies[0]
     assert "2026-12-" in replies[0] and "UTC" in replies[0]
+
+
+def test_analyst_with_a_valid_free_assignment_resolves_to_free_and_is_limited(seeded, monkeypatch):
+    """Pins plan_for priority: an explicit assignment beats the ANALYST user_type default."""
+    _enforce(monkeypatch)
+    a = UserRepository(seeded).find_or_create(telegram_id=7301, user_type=UserType.ANALYST, first_name="A")
+    seeded.add(UserPlanAssignment(user_id=a.id, plan_code="FREE", starts_at=datetime.now(timezone.utc) - timedelta(days=1),
+                                  source="ADMIN_GRANT", idempotency_key="t-e-7301"))
+    seeded.flush()
+    assert SVC.plan_for(seeded, a.id) == "FREE"
+    b = _batch(seeded, a, code="CH-E-8", chat=-1009208)
+    out = [_stage(seeded, b, a, i, chat=-1009208).validation_status for i in range(7)]
+    assert out == ["STAGED"] * 5 + ["REJECTED_PLAN_LIMIT"] * 2
+
+
+def test_expired_free_assignment_falls_back_to_the_analyst_default(seeded):
+    a = UserRepository(seeded).find_or_create(telegram_id=7302, user_type=UserType.ANALYST, first_name="A")
+    now = datetime.now(timezone.utc)
+    seeded.add(UserPlanAssignment(user_id=a.id, plan_code="FREE", starts_at=now - timedelta(days=3), ends_at=now - timedelta(days=1),
+                                  source="ADMIN_GRANT", idempotency_key="t-e-7302"))
+    seeded.flush()
+    assert SVC.plan_for(seeded, a.id) == "ANALYST"
+
+
+def test_would_refuse_log_is_written_with_the_flag_on_too(seeded, monkeypatch, caplog):
+    """Current wording: the 'plan cap SHADOW would refuse' line is emitted for every over-cap forward, flag on or off."""
+    import logging
+    _enforce(monkeypatch)
+    u = _user(seeded, 7303)
+    b = _batch(seeded, u, code="CH-E-9", chat=-1009209)
+    caplog.set_level(logging.WARNING)
+    for i in range(7):
+        _stage(seeded, b, u, i, chat=-1009209)
+    lines = [r.getMessage() for r in caplog.records if "plan cap SHADOW would refuse" in r.getMessage()]
+    assert len(lines) == 2
+    # refused receipts are not counted, so the 7th forward reports used=6 again (not 7)
+    assert all(f"user_id={u.id} used=6 limit=5" in line for line in lines)
+    assert lines[0] != lines[1]  # different receipt_id
