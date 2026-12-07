@@ -46,6 +46,10 @@ logger = logging.getLogger(__name__)
 # ✅ BUG-B1 FIX: لا شيء على مستوى الوحدة — المجلد يُنشأ فقط عند الحاجة
 BACKUP_DIR = Path("backups")
 MAX_BACKUPS = 7                          # أقصى عدد للنسخ المحفوظة
+# F-73: the first scheduled backup runs this long after process start (was 12 h: every redeploy restarted the wait, so a
+# day with many deploys took no backup at all). Later backups keep the 12 h cadence.
+INITIAL_BACKUP_DELAY_SECONDS = 30 * 60
+BACKUP_INTERVAL_SECONDS = 12 * 3600
 MAX_TELEGRAM_SIZE = 45 * 1024 * 1024    # 45MB (Telegram limit 50MB مع هامش أمان)
 
 
@@ -357,9 +361,41 @@ class BackupService:
 # Background loop
 # ─────────────────────────────────────────────────────────────────
 
+async def _notify_admin(token: str, admin_id: str, text: str) -> None:
+    """Plain-text notice to the admin (no file, no data). Never raises: a failed notice must not stop the loop."""
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            await client.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data={"chat_id": admin_id, "text": text},
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("auto_backup_loop: admin notice failed (%s)", type(exc).__name__)
+
+
+async def run_backup_cycle(token: str, admin_id: str) -> None:
+    """One scheduled backup. F-73: a backup that was created but NOT delivered (over the Telegram size limit or a
+    network error), or that failed, now tells the admin in plain text instead of only writing a log line."""
+    logger.info("auto_backup_loop: Starting scheduled backup...")
+    try:
+        backup_path = await BackupService.create_backup()
+        sent = await BackupService.send_backup_to_telegram(
+            backup_path=backup_path,
+            token=token,
+            admin_id=str(admin_id),
+            caption="📦 النسخة الاحتياطية التلقائية — CapitalGuard",
+        )
+        if not sent:
+            logger.warning("auto_backup_loop: Backup created but not sent to Telegram. Path: %s", backup_path)
+            await _notify_admin(token, str(admin_id), "⚠️ النسخة الاحتياطية أُنشئت لكنها لم تُرسل (حجمها فوق حد تيليجرام أو خطأ شبكة). راجع السجل.")
+    except Exception as e:
+        logger.error("auto_backup_loop: error (%s)", type(e).__name__)
+        await _notify_admin(token, str(admin_id), "⚠️ فشلت النسخة الاحتياطية التلقائية. راجع السجل.")
+
+
 async def auto_backup_loop() -> None:
     """
-    مهمة خلفية: نسخ احتياطي تلقائي كل 12 ساعة مع إرسال للمدير.
+    مهمة خلفية: نسخ احتياطي تلقائي مع إرسال للمدير: الأولى بعد INITIAL_BACKUP_DELAY_SECONDS من البدء، ثم كل 12 ساعة.
     تعمل بالتوازي مع FastAPI/Bot بدون تأثير على الأداء.
     """
     token: Optional[str] = getattr(settings, "TELEGRAM_BOT_TOKEN", None)
@@ -372,29 +408,10 @@ async def auto_backup_loop() -> None:
         )
         return
 
-    logger.info("auto_backup_loop: started — first backup in 12 hours.")
+    logger.info("auto_backup_loop: started — first backup in %d minutes.", INITIAL_BACKUP_DELAY_SECONDS // 60)
 
+    delay = INITIAL_BACKUP_DELAY_SECONDS
     while True:
-        # الانتظار 12 ساعة بين كل نسخة
-        await asyncio.sleep(12 * 3600)
-
-        logger.info("auto_backup_loop: Starting scheduled backup...")
-        try:
-            backup_path = await BackupService.create_backup()
-
-            sent = await BackupService.send_backup_to_telegram(
-                backup_path=backup_path,
-                token=token,
-                admin_id=str(admin_id),
-                caption="📦 النسخة الاحتياطية التلقائية (كل 12 ساعة) — CapitalGuard",
-            )
-
-            if not sent:
-                # الملف أُنشئ لكن لم يُرسل (كبير الحجم أو خطأ شبكة)
-                logger.warning(
-                    "auto_backup_loop: Backup created but not sent to Telegram. "
-                    f"Path: {backup_path}"
-                )
-
-        except Exception as e:
-            logger.error("auto_backup_loop: error (%s)", type(e).__name__)
+        await asyncio.sleep(delay)
+        await run_backup_cycle(token, str(admin_id))
+        delay = BACKUP_INTERVAL_SECONDS
