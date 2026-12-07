@@ -148,3 +148,35 @@ def test_handler_glue_uses_notifier_and_answers_empty(registry, monkeypatch):
     notifier2.send_private_text.assert_not_awaited()
     message2.reply_text.assert_awaited_once()
     assert "no pending" in message2.reply_text.await_args.args[0]
+
+
+def test_send_spacing_is_half_second_between_messages_only(registry):
+    """#540 review: the 0.5s stagger must be real, and only BETWEEN sends — deleting
+    the sleep or sleeping after the last message must fail this test."""
+    s = registry()
+    user, _ = _rec(s, 995010)
+    _rec(s, 995010)
+    _rec(s, 995010)
+    notifier = _notifier()
+    sleeps = []
+
+    async def _record(seconds):
+        sleeps.append(seconds)
+
+    found, sent = asyncio.run(prs.send_pending_list(notifier, s, user, sleep=_record))
+    assert (found, sent) == (3, 3)
+    assert sleeps == [0.5, 0.5]  # between the three messages; none after the last
+
+
+def test_total_send_failure_gets_an_error_reply(registry, monkeypatch):
+    """#540 review note: recs exist but every send fails -> the analyst hears about it."""
+    import capitalguard.interfaces.telegram.management_handlers as mh
+    s = registry()
+    user, rec = _rec(s, 995011)
+    notifier = _notifier(result=None)
+    monkeypatch.setattr(mh, "get_service", lambda *a, **k: notifier)
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(message=message, effective_user=SimpleNamespace(id=995011, first_name="PC", username=None), callback_query=None)
+    asyncio.run(mh.pending_command_entry(update, SimpleNamespace(user_data={})))
+    message.reply_text.assert_awaited_once()
+    assert "Could not deliver" in message.reply_text.await_args.args[0]

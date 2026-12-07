@@ -662,9 +662,12 @@ async def pending_command_entry(update: Update, context: ContextTypes.DEFAULT_TY
     from capitalguard.application.services.pending_reminder_service import send_pending_list
     from capitalguard.infrastructure.notify.telegram import TelegramNotifier
     notifier = get_service(context, "notifier", TelegramNotifier)
-    found, _sent = await send_pending_list(notifier, db_session, db_user)
-    if found == 0 and update.message:
+    found, sent = await send_pending_list(notifier, db_session, db_user)
+    if update.message and found == 0:
         await update.message.reply_text("✅ You have no pending recommendations.")
+    elif update.message and sent == 0:
+        # Recs exist but every send failed (e.g. blocked chat): say so instead of staying silent.
+        await update.message.reply_text("⚠️ Could not deliver your pending list right now — please try again in a moment.")
 
 async def resolve_pending_reminder_callback(
     action: str, rec_id: int, db_user, db_session, lifecycle: LifecycleService,

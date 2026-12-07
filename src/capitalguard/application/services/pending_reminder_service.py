@@ -237,5 +237,7 @@ async def send_pending_list(notifier, session: Session, db_user, sleep=asyncio.s
             log.warning("/pending send failed analyst=%s at part=%s/%s; stopping", db_user.id, part, len(shown))
             break
         sent += 1
-        await sleep(0.5)
+        # Stagger sends, but only BETWEEN messages: never sleep after the last one.
+        if part < len(shown):
+            await sleep(0.5)
     return len(recs), sent
