@@ -135,7 +135,48 @@ def _create_at(s, tid, published, **extra):
     return s.query(UserTrade).one()
 
 
-def test_creation_captures_the_arrival_at_the_original_post_time(registry, monkeypatch):
+def _create_commit_wait(s, tid, published, commit=True, **extra):
+    """Create, optionally commit, then let the background capture task finish (all inside one loop)."""
+    analyst, _ = _analyst(s, tid)
+    seen = {}
+
+    async def go():
+        out = await _forward_service().create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=dict(_FWD_DATA, **extra), original_text="fwd",
+            db_session=s, status_to_set="WATCHLIST", original_published_at=published, channel_info=None)
+        assert out.get("success") is True
+        seen["before_commit_tasks"] = len(cs._ARRIVAL_TASKS)
+        if commit:
+            s.commit()
+        else:
+            s.rollback()
+        seen["after_commit_tasks"] = len(cs._ARRIVAL_TASKS)
+        if cs._ARRIVAL_TASKS:
+            await asyncio.gather(*list(cs._ARRIVAL_TASKS))
+
+    asyncio.run(go())
+    return seen
+
+
+@pytest.fixture
+def writer(registry, monkeypatch):
+    """The background task writes through its own session; the test points that at the test database."""
+    from contextlib import contextmanager
+    import capitalguard.infrastructure.db.uow as uow
+
+    @contextmanager
+    def own():
+        s2 = registry()
+        try:
+            yield s2
+            s2.commit()
+        finally:
+            pass
+
+    monkeypatch.setattr(uow, "independent_write_session", own)
+
+
+def test_creation_captures_the_arrival_after_the_commit_not_before(registry, monkeypatch, writer):
     calls = []
 
     async def fake(asset, market, post_time):
@@ -143,9 +184,42 @@ def test_creation_captures_the_arrival_at_the_original_post_time(registry, monke
         return {"price": "61000.5", "source": "POST_TIME_CANDLE", "at": post_time}
 
     monkeypatch.setattr(cs, "_capture_arrival", fake)
-    t = _create_at(registry(), 880901, POST, market="Spot")
+    s = registry()
+    seen = _create_commit_wait(s, 880901, POST, market="Spot")
+    assert seen == {"before_commit_tasks": 0, "after_commit_tasks": 1}  # nothing is scheduled until the commit
     assert calls == [("BTCUSDT", "Spot", POST)]  # the item's own market and the ORIGINAL post time
+    t = s.query(UserTrade).one()
+    s.refresh(t)
     assert (t.arrival_price, t.arrival_source) == (Decimal("61000.5"), "POST_TIME_CANDLE")
+
+
+def test_a_rolled_back_trade_captures_nothing(registry, monkeypatch, writer):
+    async def boom(*a, **k):
+        raise AssertionError("must not fetch")
+
+    monkeypatch.setattr(cs, "_capture_arrival", boom)
+    seen = _create_commit_wait(registry(), 880905, POST, commit=False)
+    assert seen["after_commit_tasks"] == 0
+
+
+def test_store_arrival_once_never_overwrites(registry):
+    s = registry()
+    t = _create(s, 880906, arrival={"price": "100", "source": "POST_TIME_CANDLE", "at": AT})
+    s.commit()
+    first = cs._store_arrival_once(s, t.id, {"arrival_price": Decimal("999"), "arrival_source": "X", "arrival_at": AT})
+    s.commit()
+    s.expire_all()
+    assert first == 0 and s.query(UserTrade).one().arrival_price == Decimal("100.00000000")
+    t2 = _create_for_null(s)
+    assert cs._store_arrival_once(s, t2.id, {"arrival_price": Decimal("7"), "arrival_source": "X", "arrival_at": AT}) == 1
+
+
+def _create_for_null(s):
+    t = UserTrade(user_id=s.query(UserTrade).one().user_id, asset="ETHUSDT", side="LONG", entry=Decimal("1"), stop_loss=Decimal("0.5"),
+                  targets=[{"price": "2", "close_percent": 100.0}])
+    s.add(t)
+    s.commit()
+    return t
 
 
 def test_a_caller_supplied_arrival_is_kept_and_nothing_is_fetched(registry, monkeypatch):
@@ -154,7 +228,7 @@ def test_a_caller_supplied_arrival_is_kept_and_nothing_is_fetched(registry, monk
 
     monkeypatch.setattr(cs, "_capture_arrival", boom)
     t = _create_at(registry(), 880902, POST, arrival={"price": "5", "source": "X", "at": AT})
-    assert t.arrival_price == Decimal("5")
+    assert t.arrival_price == Decimal("5") and not cs._ARRIVAL_TASKS
 
 
 def test_no_post_time_means_no_arrival_and_no_fetch_that_matters(registry):
@@ -213,3 +287,24 @@ def test_capture_has_a_hard_time_limit():
 
     out, took = asyncio.run(go())
     assert out is None and took < 0.9
+
+
+def test_the_exchange_client_is_limited_to_one_short_request(monkeypatch):
+    """The abandoned worker thread cannot be cancelled, so it must end on its own: one request, 3 s, no backoff retries."""
+    from capitalguard.application.services import market_entry as me
+    from capitalguard.infrastructure.market.binance_client import BinanceClient
+    seen = {}
+    monkeypatch.setattr(BinanceClient, "get_historical_ohlcv", lambda self, **kw: seen.update(kw) or [])
+    me._bounded_provider().client.get_historical_ohlcv(symbol="BTCUSDT", interval="1m", start=POST, end=POST, market="FUTURES", limit=10,
+                                                       timeout_seconds=30, max_retries=8)
+    assert seen["timeout_seconds"] == 3.0 and seen["max_retries"] == 0
+
+
+def test_a_failing_capture_or_write_is_swallowed(registry, monkeypatch, writer):
+    async def boom(*a, **k):
+        raise RuntimeError("exchange down")
+
+    monkeypatch.setattr(cs, "_capture_arrival", boom)
+    s = registry()
+    _create_commit_wait(s, 880907, POST)  # would raise out of gather() if the task let the error escape
+    assert s.query(UserTrade).one().arrival_price is None

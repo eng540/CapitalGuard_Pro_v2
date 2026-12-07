@@ -142,6 +142,23 @@ def independent_read_session() -> Generator[Session, None, None]:
         except Exception as exc:
             log.debug("Independent read session close failed: error_type=%s", type(exc).__name__)
 
+@contextmanager
+def independent_write_session() -> Generator[Session, None, None]:
+    """A short-lived session outside the task-scoped registry that COMMITS on success (rolls back on error). For one
+    small post-commit write from a background task; it never touches SessionScoped or any caller session."""
+    session = _session_factory()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        try:
+            session.close()
+        except Exception as exc:
+            log.debug("Independent write session close failed: error_type=%s", type(exc).__name__)
+
 # --- PTB Handler Decorator ---
 
 def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
