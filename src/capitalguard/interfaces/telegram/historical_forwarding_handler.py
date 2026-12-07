@@ -1094,6 +1094,17 @@ async def direct_historical_forward_handler(
     decision = None
     ai_url = None
     live_rec = None
+    if not forwarded_input.raw_text and not ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
+        # Nothing to read (sticker, poll, voice, a file without a caption): say so once. Never stage an empty receipt,
+        # never discover a source for it, and never leave the trader without an answer.
+        if verdict_already_sent(db_session):
+            return
+        mark_retry_done(db_session)
+        await message.reply_text(
+            "ℹ️ لا يوجد في هذه الرسالة نص ولا صورة لأقرأها. أعد توجيه التوصية كنص أو كصورة. لم يُحفظ شيء.",
+            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+        )
+        return
     if single_truth_live() and ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
         # Reviewer gate B: the unified reader is text-only for now. Never run the old image path and never stage a
         # caption-only reading: refuse plainly, nothing is saved, and a retry job (if any) ends here.
