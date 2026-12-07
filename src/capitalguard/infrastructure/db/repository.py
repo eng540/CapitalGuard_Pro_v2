@@ -537,7 +537,7 @@ class RecommendationRepository:
 
     def get_open_trades_for_trader(self, session: Session, trader_user_id: int) -> List[UserTrade]:
         return session.query(UserTrade).options(selectinload(UserTrade.watched_channel)).filter(
-            UserTrade.user_id == trader_user_id,
+            UserTrade.user_id == trader_user_id, UserTrade.is_personal,
             UserTrade.status.in_([UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.ACTIVATED]),
         ).order_by(UserTrade.created_at.desc()).all()
 
@@ -558,7 +558,7 @@ class RecommendationRepository:
             active_statuses = [UserTradeStatusEnum.ACTIVATED, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST]
             subquery = (
                 select(UserTrade.watched_channel_id, func.count(UserTrade.id).label("active_trade_count"))
-                .where(UserTrade.user_id == user_id, UserTrade.status.in_(active_statuses))
+                .where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status.in_(active_statuses))
                 .group_by(UserTrade.watched_channel_id).subquery()
             )
             stmt = (
@@ -570,7 +570,7 @@ class RecommendationRepository:
             results = session.execute(stmt).all()
             direct_input_count_stmt = (
                 select(func.count(UserTrade.id))
-                .where(UserTrade.user_id == user_id, UserTrade.status.in_(active_statuses), UserTrade.watched_channel_id.is_(None))
+                .where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status.in_(active_statuses), UserTrade.watched_channel_id.is_(None))
             )
             direct_input_count = session.execute(direct_input_count_stmt).scalar() or 0
             summary_list = [{"id": r.id, "title": r.channel_title, "count": r.active_trade_count} for r in results]

@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey, Enum, Text, BigInteger, Numeric, func
 )
 from sqlalchemy.orm import relationship
+from sqlalchemy.ext.hybrid import hybrid_property
 from .base import Base, JSON_TYPE
 from capitalguard.domain.entities import (
     RecommendationStatus as RecommendationStatusEnum,
@@ -122,6 +123,9 @@ class UserTrade(Base):
     leverage_x = Column(Integer, nullable=True)
     source_forwarded_text = Column(Text, nullable=True)
     source_type = Column(String(32), nullable=False, server_default="FORWARD", index=True)
+    # Smart Forwarding M1a: NULL or 'PERSONAL' = a trade in the user's own portfolio (every row that exists today);
+    # 'WATCH' = a tracked item outside the portfolio. Nullable and unwritten by any code yet: no row carries 'WATCH'.
+    tracking_kind = Column(String(16), nullable=True)
 
     # UserTrade protection policy mirrors Recommendation so tracked trades can
     # inherit one canonical StrategyEngine contract without a parallel engine.
@@ -145,6 +149,15 @@ class UserTrade(Base):
     
     # ✅ R1-S1 HOTFIX 10: Add relationship to the new event table
     events = relationship("UserTradeEvent", back_populates="user_trade", cascade="all, delete-orphan", lazy="selectin")
+
+    @hybrid_property
+    def is_personal(self):
+        """True for a portfolio trade. NULL (every legacy row) counts as personal; only an explicit 'WATCH' is excluded."""
+        return self.tracking_kind != "WATCH"
+
+    @is_personal.expression
+    def is_personal(cls):
+        return sa.or_(cls.tracking_kind.is_(None), cls.tracking_kind != "WATCH")
 
 
 class RecommendationEvent(Base):

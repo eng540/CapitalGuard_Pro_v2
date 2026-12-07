@@ -14,14 +14,14 @@ class PerformanceRepository:
     def __init__(self, session: Session): self.session = session
     def get_closed_activated_trades_for_user(self, user_id: int) -> List[UserTrade]:
         try:
-            stmt = select(UserTrade).where(UserTrade.user_id == user_id, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None))
+            stmt = select(UserTrade).where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None))
             return self.session.execute(stmt).scalars().all()
         except Exception as e:
             log.error(f"Error fetching performance data for user {user_id} ({type(e).__name__})"); return []
     def get_trader_funnel_metrics(self, user_id: int) -> Dict[str, int]:
         try:
             def count_where(*conditions) -> int:
-                stmt = select(func.count(UserTrade.id)).where(UserTrade.user_id == user_id, *conditions)
+                stmt = select(func.count(UserTrade.id)).where(UserTrade.user_id == user_id, UserTrade.is_personal, *conditions)
                 return int(self.session.execute(stmt).scalar_one() or 0)
             total_logged = count_where(); direct_logged = count_where(UserTrade.source_type == "DIRECT_INPUT"); activated = count_where(UserTrade.activated_at.isnot(None)); closed_activated = count_where(UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None))
             return {"total_logged": total_logged, "direct_input_logged": direct_logged, "forward_logged": max(total_logged - direct_logged, 0), "activated": activated, "closed_activated": closed_activated}
@@ -29,7 +29,7 @@ class PerformanceRepository:
             log.error(f"Error calculating funnel metrics for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
     def get_activated_portfolio_summary(self, user_id: int) -> Dict[str, Any]:
         try:
-            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(UserTrade.user_id == user_id, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None)).cte("activated_closed_trades")
+            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None)).cte("activated_closed_trades")
             stmt = select(
                 func.count(cte.c.pnl_percentage).label("total_trades"),
                 func.sum(case((cte.c.pnl_percentage > 0, 1), else_=0)).label("winning_trades"),
