@@ -22,6 +22,7 @@
 import html
 import logging
 import os
+import re
 import uuid
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -246,6 +247,22 @@ async def grant_alpha_cmd(
 # Backup command
 # ─────────────────────────────────────────────────────────────────
 
+_RESTORE_TMP_RE = re.compile(r"^backups/restore_[0-9a-f]{32}\.sql$")
+
+
+def _remove_restore_temp(path) -> None:
+    """F-47 note 3: delete the uploaded restore file once it is used, cancelled, replaced or failed.
+    Only a path of the exact server-generated shape is ever removed; anything else is left alone."""
+    if not isinstance(path, str) or not _RESTORE_TMP_RE.match(path):
+        return
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        log.debug("restore temp file already gone")
+    except OSError as exc:
+        log.warning("restore temp file not removed: %s", type(exc).__name__)
+
+
 def _is_admin(chat_id) -> bool:
     """تحقق مركزي من صلاحية المدير."""
     admin_id = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
@@ -351,10 +368,12 @@ async def handle_restore_document(
         await file.download_to_drive(download_path)
     except Exception as e:
         log.error("handle_restore_document: download failed (%s)", type(e).__name__)
+        _remove_restore_temp(locals().get("download_path"))
         await update.message.reply_text("❌ فشل تنزيل الملف.")
         return
 
     # ✅ BUG-R1 FIX: حفظ المسار في user_data لاستخدامه عند التأكيد
+    _remove_restore_temp(context.user_data.get("pending_restore_path"))  # a newer upload replaces the older pending one
     context.user_data["pending_restore_path"] = download_path
     context.user_data["pending_restore_file"] = doc.file_name
 
@@ -397,7 +416,7 @@ async def handle_restore_confirmation(
         return
 
     if query.data == _CB_CANCEL_RESTORE:
-        context.user_data.pop("pending_restore_path", None)
+        _remove_restore_temp(context.user_data.pop("pending_restore_path", None))
         context.user_data.pop("pending_restore_file", None)
         await query.edit_message_text("✅ تم إلغاء عملية الاسترجاع.")
         log.info("Admin cancelled restore operation.")
@@ -419,7 +438,10 @@ async def handle_restore_confirmation(
         )
 
         try:
-            await BackupService.restore_backup(download_path)
+            try:
+                await BackupService.restore_backup(download_path)
+            finally:
+                _remove_restore_temp(download_path)
             await query.message.reply_text(
                 "✅ <b>تمت عملية الاسترجاع بنجاح.</b>\n\n"
                 f"الملف المُستخدم: <code>{html.escape(file_name)}</code>\n\n"
