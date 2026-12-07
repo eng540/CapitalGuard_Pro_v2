@@ -81,3 +81,46 @@ def card_note(market_entry: Optional[dict]) -> Optional[str]:
         return None
     zone = f"، المنطقة تمتد إلى {market_entry['zone_to']}" if market_entry.get("zone_to") else ""
     return f"الدخول بالسعر الحالي (CMP{zone}): سُجّل عند سعر شمعة وقت النشر {market_entry['price']} (مصدر السعر: شمعة السوق، لا رقم مكتوب في الرسالة)"
+
+
+ARRIVAL_TIMEOUT_SECONDS = 3.0
+ARRIVAL_CLIENT_TIMEOUT = 3.0  # per request, no retry: the worker thread cannot be cancelled, so it must end by itself
+
+
+def _bounded_provider():
+    """The same historical provider the market-entry path uses, with its client limited to ONE request of at most
+    ARRIVAL_CLIENT_TIMEOUT seconds (no backoff retries), so an abandoned worker thread ends on its own."""
+    from capitalguard.infrastructure.market.binance_client import BinanceClient
+    from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+
+    class _OneShotClient(BinanceClient):
+        def get_historical_ohlcv(self, **kw):
+            kw["timeout_seconds"] = ARRIVAL_CLIENT_TIMEOUT
+            kw["max_retries"] = 0
+            return super().get_historical_ohlcv(**kw)
+
+    return BinanceHistoricalOhlcvProvider(client=_OneShotClient())
+
+
+async def capture_arrival(asset: Any, market: Any, post_time: Optional[datetime], timeout: float = ARRIVAL_TIMEOUT_SECONDS,
+                          provider: Any = None) -> Optional[dict]:
+    """The arrival price (M2): the open of the 1m decision candle at the ORIGINAL post time, on the item's own market,
+    fetched once. One lookup, no waiting, one request without retry, hard time limit. Returns {price, source, at} or None; never raises, so a missing
+    candle or a slow exchange never blocks the trade (it is simply stored without an arrival)."""
+    if post_time is None or not asset:
+        return None
+    import asyncio
+    try:
+        start = post_time if post_time.tzinfo else post_time.replace(tzinfo=timezone.utc)
+        if provider is None:
+            provider = _bounded_provider()
+        kind = "SPOT" if str(market or "").strip().upper() == "SPOT" else "FUTURES"
+        candles, _endpoint, _coverage = await asyncio.wait_for(asyncio.to_thread(
+            provider.fetch_with_coverage, asset=str(asset).upper(), market=kind, interval="1m",
+            start=start, end=start + timedelta(minutes=4), limit=10), timeout=timeout)
+        found = resolve_market_entry(candles, start)
+    except Exception:
+        return None
+    if not found:
+        return None
+    return {"price": format(found[0], "f"), "source": found[1], "at": start}

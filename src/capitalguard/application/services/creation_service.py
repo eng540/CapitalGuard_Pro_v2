@@ -116,6 +116,49 @@ _ARRIVAL_MIN = Decimal("0.00000001")
 _ARRIVAL_MAX = Decimal("1000000000000")  # Numeric(20,8): 12 integer digits
 
 
+async def _capture_arrival(asset, market, post_time):
+    from capitalguard.application.services.market_entry import capture_arrival
+    return await capture_arrival(asset, market, post_time)
+
+
+_ARRIVAL_TASKS: Set["asyncio.Task"] = set()  # strong references: a fire-and-forget task can be garbage-collected mid-run
+
+
+def _store_arrival_once(session, trade_id: int, fields: Dict[str, Any]) -> int:
+    """Write the arrival only where none is stored (WHERE arrival_price IS NULL): the set-once rule in the statement
+    itself. Returns the rows written (0 or 1)."""
+    from sqlalchemy import update
+    result = session.execute(
+        update(UserTrade).where(UserTrade.id == trade_id, UserTrade.arrival_price.is_(None)).values(**fields))
+    return int(result.rowcount or 0)
+
+
+async def _capture_and_store_arrival(trade_id, asset, market, post_time) -> None:
+    try:
+        found = await _capture_arrival(asset, market, post_time)
+        fields = _arrival_fields({"arrival": found}) if found else {}
+        if not fields:
+            return
+        from capitalguard.infrastructure.db.uow import independent_write_session
+        with independent_write_session() as session:
+            _store_arrival_once(session, trade_id, fields)
+    except Exception as exc:  # NULL is an accepted state: a failed capture costs nothing
+        logger.info("arrival capture skipped: error_type=%s", type(exc).__name__)
+
+
+def _schedule_arrival_after_commit(db_session, trade_id, asset, market, post_time) -> None:
+    """Capture the arrival in a background task AFTER the trade is committed, so the confirmation reply, the event loop
+    and the open transaction never wait on the exchange. If the transaction rolls back the task finds no row to update."""
+    def _fire(_session):
+        try:
+            task = asyncio.get_running_loop().create_task(_capture_and_store_arrival(trade_id, asset, market, post_time))
+        except RuntimeError:
+            return
+        _ARRIVAL_TASKS.add(task)
+        task.add_done_callback(_ARRIVAL_TASKS.discard)
+    event.listen(db_session, "after_commit", _fire, once=True)
+
+
 def _arrival_fields(trade_data: Dict[str, Any]) -> Dict[str, Any]:
     """The arrival price the caller captured at the post time ({price, source, at}). All three are required: a price
     without its source or a timezone-aware time is not stored. A bad arrival is dropped, never raised: it must not kill
@@ -723,6 +766,7 @@ class CreationService:
                     watched_channel.channel_catalog_id = channel_catalog.id
                     db_session.flush()
 
+            _arrival = trade_data.get('arrival') if isinstance(trade_data.get('arrival'), dict) else None  # a caller-supplied arrival is kept; otherwise it is captured AFTER the commit (below)
             trade_public_ref, trade_sequence = IdentityService.trade_identity(db_session, trader_user.id)
             new_trade = UserTrade(
                 public_ref=trade_public_ref,
@@ -731,7 +775,7 @@ class CreationService:
                 leverage_x=trade_leverage_x,
                 market=_stored_market(trade_data.get('market')) or "Futures",
                 market_assumed=_market_assumed(trade_data),
-                **_arrival_fields(trade_data),
+                **_arrival_fields(dict(trade_data, arrival=_arrival)),
                 asset=trade_data['asset'],
                 side=trade_data['side'],
                 entry=entry_dec,
@@ -783,6 +827,8 @@ class CreationService:
                 else:
                     logger.error(f"Failed to build trigger data for new UserTrade {new_trade.id}")
             
+            if _arrival is None and original_published_at is not None:
+                _schedule_arrival_after_commit(db_session, new_trade.id, new_trade.asset, _stored_market(trade_data.get('market')) or "Futures", original_published_at)
             logger.info(f"UserTrade {new_trade.id} created for user {user_id} with status {status_to_set}.")
             return {
                 'success': True,
