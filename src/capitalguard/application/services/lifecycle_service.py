@@ -1174,7 +1174,12 @@ class LifecycleService:
             trade = s.query(UserTrade).options(selectinload(UserTrade.events)).filter(
                 UserTrade.id == item_id
             ).with_for_update().first()
-            
+
+            # Smart Forwarding M1b: a WATCH item is tracked outside the portfolio and is never activated by a price
+            # touch. Only a personal trade (tracking_kind NULL or PERSONAL) may auto-activate.
+            if trade is not None and not trade.is_personal:
+                return
+
             if trade and trade.status in (
                 UserTradeStatusEnum.PENDING_ACTIVATION,
                 UserTradeStatusEnum.WATCHLIST,

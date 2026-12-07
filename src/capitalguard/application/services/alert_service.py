@@ -1176,6 +1176,7 @@ class AlertService:
                 return {
                     "id": trade.id,
                     "item_type": "user_trade",
+                    "tracking_kind": getattr(trade, "tracking_kind", None),
                     "user_id": str(user.telegram_user_id),
                     "user_db_id": trade.user_id,
                     "asset": trade.asset,
@@ -1721,6 +1722,8 @@ class AlertService:
                     ):
                         await self.lifecycle_service.process_user_trade_invalidation_event(item_id, sl_price)
                         self._mark_mutated(trigger)
+                    elif trigger.get("tracking_kind") == "WATCH":
+                        pass  # M1b: a WATCH item never auto-activates; lifecycle also refuses it
                     elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, entry_price, "ENTRY"
                     ):
