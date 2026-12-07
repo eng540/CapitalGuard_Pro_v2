@@ -55,6 +55,9 @@ Mapping Rules:
   INITIAL (a new plan starting at the post; when the post carries a full plan, event_kind is INITIAL even if it also
   reports that an earlier trade closed), LIVE_UPDATE (the trade is still open; a list of hit targets does not close it),
   TARGET_HIT, CLOSED (the trade is finished and the post carries no new usable plan).
+- Values basis: "values_basis" is STATED when every price is written in the post, and CHART when the entry, stop and targets
+  are levels read off a chart or drawing that the post shows or describes (an analysis with visible levels). Never invent a
+  price that has no basis in the post or its chart: use null for it.
 - Several plans: when the post holds more than one separate trade plan (each with its own asset or side, entry, stop loss and
   targets), set "signal_count" to their number and fill the fields from the first one only. Never merge two plans into one.
 - Targets: Extract all take-profit prices.
@@ -73,6 +76,7 @@ Output Format (Strict JSON):
   "message_kind": "SIGNAL", // SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
   "entry_kind": "LIMIT",    // MARKET | LIMIT | ZONE | LADDER or null
   "event_kind": "INITIAL",  // INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
+  "values_basis": "STATED", // STATED | CHART
   "signal_count": 1         // number of separate trade plans in the post (2 or more when it holds several)
 }
 
