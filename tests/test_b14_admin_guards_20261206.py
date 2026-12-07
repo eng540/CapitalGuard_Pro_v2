@@ -1,5 +1,6 @@
 """B14 (F-74/F-43): admin commands gated by numeric user id in a private chat."""
 import asyncio
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -338,3 +339,43 @@ def test_only_server_generated_restore_names_are_ever_deleted(tmp_path, monkeypa
     (tmp_path / name).write_bytes(b"x")
     ac._remove_restore_temp(name)
     assert (tmp_path / name).exists()
+
+
+@pytest.mark.parametrize("name", [
+    "backups/restore_" + "a" * 32 + ".sql.bak",   # extra suffix: the $ anchor
+    "backups/restore_" + "a" * 32 + ".sqlx",
+    "xbackups/restore_" + "a" * 32 + ".sql",      # extra prefix: the ^ anchor
+    "backups/restore_" + "g" * 32 + ".sql",       # non-hex letter: [0-9a-f], not [0-9a-z]
+    "backups/restore_" + "A" * 32 + ".sql",       # upper-case hex is not what uuid4().hex produces
+    "backups/restore_" + "a" * 31 + ".sql",       # too short
+    "backups/restore_" + "a" * 33 + ".sql",       # too long
+])
+def test_restore_temp_pattern_rejects_near_misses(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "backups").mkdir()
+    (tmp_path / "xbackups").mkdir()
+    (tmp_path / name).write_bytes(b"x")
+    ac._remove_restore_temp(name)
+    assert (tmp_path / name).exists(), name
+
+
+def test_restore_temp_pattern_accepts_what_the_upload_handler_generates(admin_id, tmp_path, monkeypatch):
+    ctx, saved = _ctx(tmp_path, monkeypatch)
+    asyncio.run(ac.handle_restore_document(_doc_update(555000, 555000, "x.sql"), ctx))
+    assert (tmp_path / saved["path"]).exists()
+    ac._remove_restore_temp(saved["path"])
+    assert not (tmp_path / saved["path"]).exists()
+
+
+def test_the_temp_file_still_exists_while_the_restore_runs(admin_id, tmp_path, monkeypatch):
+    # #539 follow-up: the file must be deleted AFTER restore_backup used it, not before.
+    p = _pending_file(tmp_path, monkeypatch)
+    seen = {}
+
+    async def fake_restore(path):
+        seen["existed"] = os.path.exists(path)
+
+    monkeypatch.setattr(ac.BackupService, "restore_backup", fake_restore)
+    ctx = SimpleNamespace(user_data={"pending_restore_path": p, "pending_restore_file": "n.sql"})
+    asyncio.run(ac.handle_restore_confirmation(SimpleNamespace(callback_query=_query(ac._CB_CONFIRM_RESTORE)), ctx))
+    assert seen == {"existed": True} and not (tmp_path / p).exists()
