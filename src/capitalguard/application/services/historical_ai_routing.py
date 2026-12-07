@@ -130,6 +130,9 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
         _v = str(raw.get(_k) or "").strip().upper()
         if _v in _allowed:
             out[_k] = _v  # carried and stored only: step 0 of the model-decides plan, no behaviour reads it yet
+    _basis = str(raw.get("values_basis") or "").strip().upper()
+    if _basis in {"STATED", "CHART"}:
+        out["values_basis"] = _basis  # CHART = levels read off a chart the post shows: kept, and marked inferred
     return out
 
 
@@ -356,13 +359,16 @@ async def route_text_ai_first(
         return failed("AI_INCONSISTENT_DATA")   # a value that is not a number at all stays unread (D28b)
     _logic_flags = [] if (market_pending or report is None or report.is_consistent) else list(report.errors)
     _kind = str(hydrated.get("message_kind") or "").strip().upper()
-    if _kind in {"ANALYSIS", "TEST", "SHOWCASE"}:
+    _chart_basis = hydrated.get("values_basis") == "CHART"
+    if _kind in {"ANALYSIS", "TEST", "SHOWCASE"} and not (_kind == "ANALYSIS" and _chart_basis):
         # The model read the whole post as commentary / a test / a showcase, not a trade plan (owner 59996907 plan,
         # step c): never staged, never simulated, whatever numbers the post contains.
         return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_" + _kind)
     # Single record: the model's reading, as is. Nothing from the local reading is merged, compared or flagged;
     # only the facts of a closing post (exit price, reported result) are carried over.
     record = _carry_closing_facts(d, hydrated)
+    if _kind == "ANALYSIS" and _chart_basis:
+        record["inferred_from_chart"] = True  # owner: chart-based values are accepted as inferred with evidence, never as stated
     record.update(_mark_stated_splits(hydrated, text))
     if _logic_flags:
         # D28b (owner 63130801): a logic conflict (stop or target on the wrong side, targets out of order) never voids
