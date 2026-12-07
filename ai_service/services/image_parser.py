@@ -473,7 +473,7 @@ async def parse_with_vision(image_url: str, caption: str = "") -> Optional[Dict[
                     parsed_object["review_flags"] = _flags
 
                 parsed_object.setdefault("market", None)  # never assume a market the image does not state
-                parsed_object.setdefault("order_type", parsed_object.get("order_type", "LIMIT"))
+                parsed_object.setdefault("order_type", None)  # never a default LIMIT: unstated stays unstated
                 parsed_object.setdefault("notes", parsed_object.get("notes", ""))
                 
                 telemetry_log.info(json.dumps({**meta, "success": True, "asset": parsed_object.get("asset"), "side": parsed_object.get("side"), "num_targets": len(parsed_object.get("targets", []))}))

@@ -106,7 +106,7 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
         ],
         "leverage": str(data.get("leverage")) if data.get("leverage") is not None else None,
         "market": data.get("market"),  # None when the source does not state it
-        "order_type": data.get("order_type", "LIMIT"),
+        "order_type": data.get("order_type"),  # None unless the source states it: never a default (owner direction 2026-12-07)
         "notes": data.get("notes"),
         "hold_target": data.get("hold_target") if isinstance(data.get("hold_target"), dict) else None,
         # Close-conditioned stop timeframe as the model read it ("1d", "4h", ...). The consumer verifies it against the post.
