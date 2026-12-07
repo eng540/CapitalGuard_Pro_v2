@@ -71,6 +71,7 @@ async def readiness_check():
     return {"status": "ok", "router_enabled": router_enabled()}
 
 # --- ✅ NEW (v3.1): Helper function to serialize Decimals ---
+_VALUES_BASIS = frozenset({"STATED", "CHART"})
 _MESSAGE_KINDS = frozenset({"SIGNAL", "ANALYSIS", "UPDATE", "CLOSED_REPORT", "TEST", "SHOWCASE"})
 _ENTRY_KINDS = frozenset({"MARKET", "LIMIT", "ZONE", "LADDER"})
 _EVENT_KINDS = frozenset({"INITIAL", "LIVE_UPDATE", "TARGET_HIT", "CLOSED"})
@@ -114,6 +115,7 @@ def _serialize_data_for_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "message_kind": _enum_or_none(data.get("message_kind"), _MESSAGE_KINDS),
         "entry_kind": _enum_or_none(data.get("entry_kind"), _ENTRY_KINDS),
         "event_kind": _enum_or_none(data.get("event_kind"), _EVENT_KINDS),
+        "values_basis": _enum_or_none(data.get("values_basis"), _VALUES_BASIS),
     }
 
 @app.post("/ai/parse", response_model=ParseResponse)

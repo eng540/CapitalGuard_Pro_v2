@@ -60,6 +60,7 @@ class ParsedDataResponse(BaseModel):
     message_kind: Optional[str] = None   # SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
     entry_kind: Optional[str] = None     # MARKET | LIMIT | ZONE | LADDER
     event_kind: Optional[str] = None     # INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
+    values_basis: Optional[str] = None   # STATED (numbers written in the post) | CHART (levels read off a chart the post shows)
 
 class ChartLevelItem(BaseModel):
     """مستوى سعري مقروء من صورة شارت (تصميم v5 الجزء 3). مصدره صورة دائمًا ولا يبني صفقة."""
