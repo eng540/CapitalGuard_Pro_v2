@@ -128,9 +128,18 @@ def test_only_the_first_long_short_line_is_the_headline():
 
 
 def test_closed_rec_with_other_event_types_keeps_closed_icon():
-    """Waffar #502: only PENDING_CANCELLED / INVALIDATED show the cancelled icon; a CLOSED rec whose
+    """Waffar #502: only the before-entry terminations show the cancelled icon; a CLOSED rec whose
     events are an activation and a stop (or only a target) stays CLOSED."""
-    for events in (["ACTIVATED", "SL"], ["ACTIVATED", "TP1", "TP2"], ["REVERSED_BEFORE_ENTRY"], []):
+    for events in (["ACTIVATED", "SL"], ["ACTIVATED", "TP1", "TP2"], []):
         item = SimpleNamespace(is_user_trade=False, status=SimpleNamespace(value="CLOSED"),
                                events=[SimpleNamespace(event_type=e) for e in events])
         assert StatusDeterminer.determine_icon(item) == StatusIcons.CLOSED, events
+
+
+def test_closed_rec_reversed_before_entry_shows_the_cancelled_icon():
+    """Owner-approved (Dec 7): REVERSED_BEFORE_ENTRY is a termination before entry (no entry, no result),
+    same as PENDING_CANCELLED / INVALIDATED. Before: it showed the closed icon."""
+    for events in (["REVERSED_BEFORE_ENTRY"], ["reversed_before_entry"], ["PENDING_CANCELLED"], ["INVALIDATED"]):
+        item = SimpleNamespace(is_user_trade=False, status=SimpleNamespace(value="CLOSED"),
+                               events=[SimpleNamespace(event_type=e) for e in events])
+        assert StatusDeterminer.determine_icon(item) == StatusIcons.CANCELLED, events
