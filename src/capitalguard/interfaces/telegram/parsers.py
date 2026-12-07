@@ -166,15 +166,16 @@ def parse_trailing_distance(input_str: str) -> Optional[Dict[str, Union[str, Dec
     return None
 
 _LEV_LABELS = {"lev", "leverage", "رافعة", "الرافعة"}
-_LEV_LABELED_VALUE = re.compile(r"^(?:lev(?:erage)?|رافعة|الرافعة)[:=]?(\d{1,4})x?$", re.IGNORECASE)
+_LEV_LABELED_VALUE = re.compile(r"^(?:lev(?:erage)?|رافعة|الرافعة)[:=]?(\d{1,4})[xX×]?$", re.IGNORECASE)
 _LEV_LABELED_ANY = re.compile(r"^(?:lev(?:erage)?|رافعة|الرافعة)[:=](.*)$", re.IGNORECASE)
-_LEV_BARE = re.compile(r"^(\d{1,4})x$", re.IGNORECASE)
-_LEV_BARE_X_FIRST = re.compile(r"^x(\d{1,4})$", re.IGNORECASE)
+_LEV_BARE = re.compile(r"^(\d{1,4})[xX×]$", re.IGNORECASE)
+_LEV_BARE_X_FIRST = re.compile(r"^[xX×](\d{1,4})$", re.IGNORECASE)
+_LEV_TRAILING_X = re.compile(r"^\d{1,4}$")
 
 def _pop_leverage_tokens(tokens: List[str]) -> tuple:
     """Peel one optional trailing leverage marker off a quick-command token list.
 
-    Accepted forms: `20x`, `x20`, `lev:20`, `lev 20` (and the Arabic labels رافعة/الرافعة).
+    Accepted forms: `20x`, `x20`, `20 x`, `×20`, `lev:20`, `lev 20` (and the Arabic labels رافعة/الرافعة).
     Returns (remaining_tokens, leverage_int_or_None, marker_seen). A marker-shaped token whose
     value fails valid_leverage (integer 1..125) sets marker_seen so the caller rejects the whole
     command instead of guessing: an unclear leverage is refused, never adjusted or dropped.
@@ -199,6 +200,12 @@ def _pop_leverage_tokens(tokens: List[str]) -> tuple:
             elif len(tokens) >= 2 and tokens[-2].strip().lower().rstrip(":") in _LEV_LABELS:
                 marker_seen = True
                 raw_value = tokens.pop()
+                tokens.pop()
+            elif len(tokens) >= 2 and tokens[-1].lower() in {"x", "×"} and _LEV_TRAILING_X.fullmatch(tokens[-2]):
+                # spaced bare form "20 x": never a target, never silently dropped
+                marker_seen = True
+                raw_value = tokens[-2]
+                tokens.pop()
                 tokens.pop()
     if not marker_seen:
         return tokens, None, False
@@ -276,10 +283,10 @@ def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
                 if main_key == "targets":
                     data[main_key] = parse_targets_list(value_str.split())
                 elif main_key == "leverage_x":
-                    # The only accepted leverage is valid_leverage's integer 1..125. An unclear value is
-                    # left empty (falsy) here and stays editable in the review card; it is never guessed.
-                    from capitalguard.interfaces.telegram.leverage_text import valid_leverage
-                    data[main_key] = valid_leverage(value_str)
+                    # The only accepted leverage is the strict integer 1..125 rule (no truncation).
+                    # An unclear value is left empty (falsy) here and stays editable in the review card.
+                    from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+                    data[main_key] = strict_leverage(value_str)
                 elif main_key in ["entry", "stop_loss"]:
                     data[main_key] = parse_number(value_str)
                 elif main_key in ["asset", "side", "market"]:

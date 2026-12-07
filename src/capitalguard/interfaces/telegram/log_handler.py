@@ -86,12 +86,19 @@ def _review_text(trade_data: Dict[str, Any]) -> str:
         f"{html.escape(str(target.get('price')))} ({target.get('close_percent', 0):g}%)"
         for target in targets
     )
+    leverage_x = trade_data.get("leverage_x")
+    leverage_line = (
+        f"الرافعة: <b>{leverage_x}x</b>\n"
+        if isinstance(leverage_x, int) and not isinstance(leverage_x, bool) and leverage_x > 0
+        else ""
+    )
     return (
         "<b>مراجعة الصفقة المباشرة</b>\n\n"
         f"الأصل: <code>{html.escape(str(trade_data.get('asset', '')))}</code>\n"
         f"الاتجاه: <b>{html.escape(str(trade_data.get('side', '')))}</b>\n"
         f"الدخول: <code>{html.escape(str(trade_data.get('entry', '')))}</code>\n"
         f"الوقف: <code>{html.escape(str(trade_data.get('stop_loss', '')))}</code>\n"
+        f"{leverage_line}"
         f"الأهداف: <code>{html.escape(target_text)}</code>\n\n"
         "الحالة بعد التأكيد: <b>WATCHLIST</b>\n"
         "المصدر: <b>DIRECT_INPUT</b>"

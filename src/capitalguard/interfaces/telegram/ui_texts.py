@@ -120,7 +120,12 @@ def _margin_return_line(rec: Any) -> str:
         margin_pct = view.get("margin_return_pct_before_costs")
         if margin_pct is None:
             return ""
-        return (f"\nعلى الهامش ({stored}x، قبل الرسوم والتمويل): <b>{float(margin_pct):+.2f}%</b>"
+        # A margined position cannot lose beyond its margin: liquidation hits near -100%, so the
+        # display never goes below it and says why when the raw leveraged figure would have.
+        liquidated = margin_pct < Decimal('-100')
+        shown = Decimal('-100') if liquidated else margin_pct
+        liquidation_note = " (تصفية محتملة)" if liquidated else ""
+        return (f"\nعلى الهامش ({stored}x، قبل الرسوم والتمويل): <b>{float(shown):+.2f}%</b>{liquidation_note}"
                 f" · <i>العائد الرسمي أعلاه سعري بلا رافعة</i>")
     except Exception as _exc:
         _log_swallowed(log, "ui_texts:_margin_return_line", _exc, level=logging.DEBUG)

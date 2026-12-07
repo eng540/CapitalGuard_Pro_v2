@@ -784,14 +784,14 @@ async def correction_value_handler(update: Update, context: ContextTypes.DEFAULT
             temp_data['targets'] = targets
             validated = True
         elif field_to_edit == "leverage":
-            # valid_leverage is the only accepted rule (integer 1..125); anything else is rejected
-            # here so the value is re-asked, and 'none' clears the field. Never guessed.
-            from capitalguard.interfaces.telegram.leverage_text import valid_leverage
+            # strict_leverage is the only accepted rule (integer 1..125, no truncation); anything
+            # else is rejected here so the value is re-asked, and 'none' clears the field. Never guessed.
+            from capitalguard.interfaces.telegram.leverage_text import strict_leverage
             if user_input.strip().lower() in {"none", "clear", "-", "بدون", "لا"}:
                 temp_data['leverage_x'] = None
                 validated = True
             else:
-                lev = valid_leverage(user_input)
+                lev = strict_leverage(user_input)
                 if lev is None: raise ValueError("Leverage must be an integer between 1 and 125.")
                 temp_data['leverage_x'] = lev
                 validated = True

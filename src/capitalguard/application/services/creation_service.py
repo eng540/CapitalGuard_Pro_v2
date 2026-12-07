@@ -100,12 +100,12 @@ def _validate_market_and_side(market: Any, side: Any) -> Tuple[str, str]:
     return ("Spot" if normalized_market == "SPOT" else "Futures", normalized_side)
 
 def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
-    """The one accepted leverage rule is valid_leverage (integer 1..125), Futures only.
-    No guessing: an unclear or out-of-range value is rejected, never adjusted or invented."""
+    """The one accepted leverage rule is the integer 1..125 rule, Futures only. Typed input is
+    never adjusted (strict_leverage refuses a fractional value) and never guessed."""
     if value is None:
         return None
-    from capitalguard.interfaces.telegram.leverage_text import valid_leverage
-    lev = valid_leverage(value)
+    from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+    lev = strict_leverage(value)
     if lev is None:
         raise RecommendationValidationError("Leverage must be an integer between 1 and 125.")
     if str(market).upper() == "SPOT":
@@ -624,6 +624,15 @@ class CreationService:
                 return {'success': False, 'error': str(validation_exc)}
             targets_for_db = [{'price': str(t['price']), 'close_percent': t.get('close_percent', 0.0)} for t in targets_list_validated]
 
+            # Futures-only holds on EVERY creation path: user_trades has no market column, so the
+            # guard reads the input's market. Leverage is optional; what arrives unclear stays empty.
+            from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+            trade_leverage_x = strict_leverage(trade_data.get('leverage_x'))
+            if trade_leverage_x is not None and str(trade_data.get('market') or '').strip().upper() == 'SPOT':
+                logger.warning(f"Leverage refused on Spot forward trade user {user_id}")
+                db_session.rollback()
+                return {'success': False, 'error': 'Leverage applies to Futures only; Spot trades carry no leverage.'}
+
             source_channel_id = int((channel_info or {}).get('id') or 0)
             dedup_decision = self.dedup_service.check_and_record(
                 db_session,
@@ -670,10 +679,6 @@ class CreationService:
                     watched_channel.channel_catalog_id = channel_catalog.id
                     db_session.flush()
 
-            # Leverage is optional and validated once at input (review card / parsers); anything that
-            # still arrives unclear is left empty here, never guessed (valid_leverage: integer 1..125).
-            from capitalguard.interfaces.telegram.leverage_text import valid_leverage
-            trade_leverage_x = valid_leverage(trade_data.get('leverage_x'))
             trade_public_ref, trade_sequence = IdentityService.trade_identity(db_session, trader_user.id)
             new_trade = UserTrade(
                 public_ref=trade_public_ref,

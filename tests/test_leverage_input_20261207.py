@@ -345,6 +345,141 @@ def test_margin_line_matches_margin_view_exactly():
     assert f"{expected:+.2f}%" in ui_texts._margin_return_line(rec)
 
 
+# ---- 4c. forward user-trade path: leverage persists, and Spot is refused there too ----
+
+def _forward_service():
+    from unittest.mock import MagicMock
+    from capitalguard.application.services.creation_service import CreationService
+    dedup = MagicMock()
+    dedup.check_and_record = MagicMock(return_value=types.SimpleNamespace(duplicate=False, ledger=object()))
+    svc = CreationService(RecommendationRepository(), MagicMock(), MagicMock(), MagicMock(), dedup_service=dedup)
+    svc.alert_service = None
+    return svc
+
+
+_FWD_DATA = {
+    "asset": "BTCUSDT", "side": "LONG", "entry": Decimal("60000"), "stop_loss": Decimal("59000"),
+    "targets": [{"price": Decimal("62000"), "close_percent": 100.0}],
+}
+
+
+def test_forward_trade_persists_leverage(registry):
+    """Pin (mirrors the #548 shape): a forwarded trade carrying leverage stores it on the row."""
+    s = registry()
+    analyst, _ch = _analyst(s, 880208)
+    svc = _forward_service()
+
+    async def go():
+        return await svc.create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=dict(_FWD_DATA, leverage_x=10),
+            original_text="fwd", db_session=s, status_to_set="WATCHLIST",
+            original_published_at=None, channel_info=None)
+
+    out = asyncio.run(go())
+    assert out.get("success") is True
+    assert s.query(UserTrade).one().leverage_x == 10
+
+
+def test_forward_trade_refuses_leverage_on_spot(registry):
+    """user_trades has no market column, so the Futures-only guard reads trade_data.market."""
+    s = registry()
+    analyst, _ch = _analyst(s, 880209)
+    svc = _forward_service()
+
+    async def go():
+        return await svc.create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id),
+            trade_data=dict(_FWD_DATA, market="Spot", leverage_x=10),
+            original_text="fwd", db_session=s, status_to_set="WATCHLIST",
+            original_published_at=None, channel_info=None)
+
+    out = asyncio.run(go())
+    assert out == {'success': False, 'error': 'Leverage applies to Futures only; Spot trades carry no leverage.'}
+    assert s.query(UserTrade).count() == 0
+
+
+def test_forward_trade_spot_without_leverage_still_works(registry):
+    s = registry()
+    analyst, _ch = _analyst(s, 880210)
+    svc = _forward_service()
+
+    async def go():
+        return await svc.create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=dict(_FWD_DATA, market="Spot"),
+            original_text="fwd", db_session=s, status_to_set="WATCHLIST",
+            original_published_at=None, channel_info=None)
+
+    out = asyncio.run(go())
+    assert out.get("success") is True
+    assert s.query(UserTrade).one().leverage_x is None
+
+
+# ---- 4d. typed input is never adjusted: fractional leverage is refused, not truncated ----
+
+def test_strict_leverage_refuses_fractional():
+    from capitalguard.interfaces.telegram.leverage_text import strict_leverage
+    assert strict_leverage("20.9") is None
+    assert strict_leverage("20.9x") is None
+    assert strict_leverage("20") == 20
+    assert strict_leverage("20x") == 20
+    assert strict_leverage(None) is None
+
+
+def test_creation_refuses_fractional_leverage():
+    with pytest.raises(RecommendationValidationError):
+        _validate_leverage_x("20.9", "Futures")
+
+
+def test_editor_fractional_leverage_left_empty():
+    parsed = parse_editor_command(_EDITOR_BASE + "\nlev: 20.9")
+    assert parsed is not None and not parsed["leverage_x"]
+
+
+@pytest.mark.asyncio
+async def test_forward_card_rejects_fractional_leverage(monkeypatch):
+    state, ctx, sent = await _correct_leverage(monkeypatch, "20.9")
+    assert "leverage_x" not in ctx.user_data[fph.CURRENT_EDIT_DATA_KEY]
+    assert sent[-1]["text"].startswith("⚠️ <b>Invalid Input:</b>")
+
+
+# ---- 3c. no silent forms: spaced bare and multiplication-sign forms are explicit ----
+
+@pytest.mark.parametrize("tail,expected", [("20 x", 20), ("×20", 20), ("20 ×", 20)])
+def test_quick_command_spaced_and_multiplication_forms(tail, expected):
+    parsed = parse_rec_command(f"BTCUSDT LONG 60000 59000 61000 62000 {tail}")
+    assert parsed is not None and parsed["leverage_x"] == expected
+
+
+def test_quick_command_spaced_out_of_range_rejects():
+    assert parse_rec_command("BTCUSDT LONG 60000 59000 61000 200 x") is None
+
+
+# ---- 6b. /log (DIRECT_INPUT) confirm screen shows the typed leverage ----
+
+def test_log_review_text_shows_leverage():
+    from capitalguard.interfaces.telegram import log_handler
+    text = log_handler._review_text(dict(_FWD_DATA, leverage_x=20))
+    assert "الرافعة: <b>20x</b>" in text
+    assert "الرافعة" not in log_handler._review_text(dict(_FWD_DATA))
+
+
+# ---- 7b. margin display floor: never below -100%, labeled as possible liquidation ----
+
+def test_margin_line_floors_at_liquidation():
+    # (92-100)/100 = -8% price return; x20 raw margin -160% is impossible (liquidation first)
+    rec = _rec_ns(leverage_x=20, status="CLOSED", exit_price=Decimal("92"))
+    line = ui_texts._margin_return_line(rec)
+    assert "-100.00%" in line and "-160" not in line
+    assert "تصفية محتملة" in line
+
+
+def test_margin_line_ordinary_loss_has_no_liquidation_label():
+    rec = _rec_ns(leverage_x=20, status="CLOSED", exit_price=Decimal("98"))
+    line = ui_texts._margin_return_line(rec)
+    assert "-40.00%" in line and "تصفية محتملة" not in line
+
+
+
 def test_no_margin_line_without_stored_leverage():
     rec = _rec_ns(leverage_x=None, status="CLOSED", exit_price=Decimal("110"))
     assert ui_texts._margin_return_line(rec) == ""
