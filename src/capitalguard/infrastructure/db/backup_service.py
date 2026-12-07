@@ -110,6 +110,19 @@ _SAFE_QUERY_ENV = {
     "connect_timeout": "PGCONNECT_TIMEOUT",
 }
 
+# F-47 (B14): restore accepts only plain pg_dump output, the one format this service creates.
+_PG_DUMP_MARKER = b"PostgreSQL database dump"
+_PG_DUMP_HEAD_BYTES = 8192
+
+
+def is_pg_dump(path: str) -> bool:
+    """True when the file starts like a plain pg_dump script. Never raises."""
+    try:
+        with open(path, "rb") as fh:
+            return _PG_DUMP_MARKER in fh.read(_PG_DUMP_HEAD_BYTES)
+    except OSError:
+        return False
+
 
 def _passfile_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace(":", "\\:")
@@ -278,6 +291,11 @@ class BackupService:
         Raises:
             Exception: عند فشل psql مع تفاصيل الخطأ.
         """
+        # F-47 (B14): refuse anything that is not a plain pg_dump script before touching psql.
+        if not is_pg_dump(backup_file_path):
+            logger.error("psql restore refused: not a pg_dump file")
+            raise BackupError("restore refused: not a pg_dump file")
+
         connection = _get_pg_url()
         _parse_pg_url(connection)
 
