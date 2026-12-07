@@ -469,6 +469,28 @@ def _count_duplicate_events(session, now=None) -> int:
     return int(session.execute(select(func.count()).select_from(grouped)).scalar() or 0)
 
 
+STUCK_SHADOW_REC_MIN_AGE_SECONDS = 900  # longer than the whole background activation retry window
+
+
+def _count_stuck_shadow_recs(session, now=None) -> int:
+    """F-44 detection: recommendations still marked shadow (not monitored, not tracked) more than 15 minutes after creation,
+    i.e. past the whole background activation retry window. Closed ones are ignored. Counts only; 0 is the healthy value.
+    Detection only: no repair, no state change."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.domain.entities import RecommendationStatus
+    from sqlalchemy import func, select
+
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=STUCK_SHADOW_REC_MIN_AGE_SECONDS)
+    return int(session.execute(
+        select(func.count()).select_from(Recommendation).where(
+            Recommendation.is_shadow.is_(True),
+            Recommendation.created_at < cutoff,
+            Recommendation.status.in_((RecommendationStatus.PENDING, RecommendationStatus.ACTIVE)),
+        )
+    ).scalar() or 0)
+
+
 def _refresh_stuck_receipts() -> None:
     """Background thread: /ready never waits for the DB. A 1s statement timeout bounds the query on Postgres."""
     import time
@@ -483,10 +505,12 @@ def _refresh_stuck_receipts() -> None:
             cache["value"] = _count_stuck_receipts(session)
             cache["left"] = _count_left_receipts(session)
             cache["dup_events"] = _count_duplicate_events(session)
+            cache["shadow_stuck"] = _count_stuck_shadow_recs(session)
     except Exception:
         cache["value"] = None
         cache["left"] = None
         cache["dup_events"] = None
+        cache["shadow_stuck"] = None
     finally:
         cache["at"] = time.monotonic()
         cache["running"] = False
@@ -620,6 +644,8 @@ def readiness_check():
         "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
         # Informational: single-fire trade events recorded twice for one trade in 7 days (0 = healthy). Counts only.
         "duplicate_trade_events_7d": _STUCK_CACHE.get("dup_events"),
+        # Informational (F-44): recommendations still shadow (unmonitored) 15+ minutes after creation (0 = healthy). Counts only.
+        "stuck_shadow_recommendations": _STUCK_CACHE.get("shadow_stuck"),
         # Informational: plan-meter lock waits that timed out and failed open since process start (0 = healthy; always 0
         # while PLAN_LIMITS_ENFORCED is false). Count only.
         "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
