@@ -75,7 +75,7 @@ def _auto_batch(db_session):
         source_origin_type="CHANNEL",
         source_message_timestamp=SOURCE_TIME,
         raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
-        content_hash="b" * 64,
+        content_hash=HistoricalForwardingService._source_content_hash("#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", {}),  # the hash a real receipt of this text carries
         validation_status="STAGED",
         metadata_json={"event_kind": "INITIAL_SIGNAL"},
     )

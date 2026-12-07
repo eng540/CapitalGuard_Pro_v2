@@ -296,6 +296,7 @@ class HistoricalForwardingService:
         source_chat_id: int,
         source_message_id: int,
         requesting_user_id: int | None = None,
+        content_hash: str | None = None,
     ) -> dict[str, Any] | None:
         """Resolve duplicate identity strictly by Telegram source chat + message ID.
 
@@ -310,6 +311,15 @@ class HistoricalForwardingService:
             )
         ).scalar_one_or_none()
         if canonical is None:
+            return None
+        if content_hash is not None and session.execute(
+            select(HistoricalMessageRevision.id).where(
+                HistoricalMessageRevision.message_id == canonical.id,
+                HistoricalMessageRevision.content_hash == content_hash,
+            ).limit(1)
+        ).first() is None:
+            # The post was EDITED after it was registered: this text is a revision no earlier receipt carried, so it is
+            # a new observation read from its own text, never a duplicate that would show the old reading as current.
             return None
 
         replay = session.execute(
@@ -563,6 +573,7 @@ class HistoricalForwardingService:
                 source_chat_id=source_chat_id,
                 source_message_id=int(message.source_message_id),
                 requesting_user_id=message.forwarding_user_id,
+                content_hash=content_hash,
             )
             if duplicate_resolution is not None:
                 validation_status = "DUPLICATE"
