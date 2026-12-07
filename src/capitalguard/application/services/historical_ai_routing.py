@@ -331,6 +331,10 @@ async def route_text_ai_first(
     if reply.get("status") != "success" or not reply.get("data"):
         if reply.get("error_code") == "malformed_output":
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_MALFORMED_OUTPUT")
+        if reply.get("error_code") == "multiple_signals":
+            # The message holds more than one trade plan: a content verdict (never a provider failure, never a retry).
+            # One message = one recommendation; the handler tells the sender to send them separately. Nothing is saved.
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_MULTIPLE_SIGNALS")
         code = str(reply.get("error_code") or "").strip().lower()
         # ai-service contract (tests/test_ai_service_error_contract.py): a "no recognisable signal" answer is
         # status=error with NO error_code (or error_code=no_signal); every real failure carries a code.

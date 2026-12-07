@@ -55,6 +55,8 @@ Mapping Rules:
   INITIAL (a new plan starting at the post; when the post carries a full plan, event_kind is INITIAL even if it also
   reports that an earlier trade closed), LIVE_UPDATE (the trade is still open; a list of hit targets does not close it),
   TARGET_HIT, CLOSED (the trade is finished and the post carries no new usable plan).
+- Several plans: when the post holds more than one separate trade plan (each with its own asset or side, entry, stop loss and
+  targets), set "signal_count" to their number and fill the fields from the first one only. Never merge two plans into one.
 - Targets: Extract all take-profit prices.
 - SL: Extract Stop Loss.
 
@@ -70,7 +72,8 @@ Output Format (Strict JSON):
   "stop_close": null,  // "1d" | "4h" | "2h" | "1h" | "30m" | "15m" or null
   "message_kind": "SIGNAL", // SIGNAL | ANALYSIS | UPDATE | CLOSED_REPORT | TEST | SHOWCASE
   "entry_kind": "LIMIT",    // MARKET | LIMIT | ZONE | LADDER or null
-  "event_kind": "INITIAL"   // INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
+  "event_kind": "INITIAL",  // INITIAL | LIVE_UPDATE | TARGET_HIT | CLOSED
+  "signal_count": 1         // number of separate trade plans in the post (2 or more when it holds several)
 }
 
 If the text contains "Closed at" or "PnL", IGNORE the exit price and PnL. Extract the original Entry and Stop Loss.
@@ -228,6 +231,8 @@ def _classify_llm_output(raw: str):
         return "malformed", None
     if data.get("error") or _all_null(data):
         return "content", None
+    if _is_number(data.get("signal_count")) and float(data["signal_count"]) >= 2:
+        return "multiple", None  # the model saw several plans: never answered with the first one as if it were the whole post
     if not _schema_ok(data):
         return "malformed", None
     parsed = _normalize_llm_output(raw)
@@ -260,6 +265,10 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
                 log.warning("AI text route returned malformed output route=%s status=%s", route.route_name, status)
                 malformed_seen = True
                 continue
+            if verdict == "multiple":
+                router.record_success(route)  # a content verdict, not provider ill-health
+                log.info("AI text route found several signals route=%s status=%s", route.route_name, status)
+                return {"__error_code__": "multiple_signals"}
             if parsed:
                 router.record_success(route)
                 log.info("AI text route succeeded route=%s status=%s", route.route_name, status)
