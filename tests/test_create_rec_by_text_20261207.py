@@ -244,10 +244,19 @@ def test_fork_delegates_for_non_analyst():
     # even when a previewable reading exists
     ctx = _ctx()
     with patch.object(tsh, "_resolve_db_user", return_value=SimpleNamespace(id=1, user_type=None)), \
-         patch("capitalguard.interfaces.telegram.admin_commands._is_admin_private_user", return_value=False), \
          patch.object(tsh, "build_preview_from_text", AsyncMock(return_value=_preview())) as build:
         assert asyncio.run(tsh.try_text_signal_preview_for_analyst(_upd(), ctx)) is False
     assert build.await_count == 0
+
+
+def test_real_analyst_gate_analyst_true_trader_false():
+    # no patching of the gate itself: the import path and the role comparison must be real
+    # (regression: UserType imported from the wrong module made the gate False for everyone)
+    from capitalguard.infrastructure.db.models import UserType
+    assert tsh._is_analyst_user(None, SimpleNamespace(user_type=UserType.ANALYST)) is True
+    non_analyst = SimpleNamespace(user_type=UserType.TRADER) if hasattr(UserType, "TRADER") else SimpleNamespace(user_type=None)
+    assert tsh._is_analyst_user(None, non_analyst) is False
+    assert tsh._is_analyst_user(None, None) is False
 
 
 def test_fork_fails_closed_on_lookup_error():
@@ -430,6 +439,20 @@ def test_approve_blocked_on_spot_conflict():
     assert r == ConversationHandler.END and ch.DRAFT_KEY not in ctx.user_data
 
 
+def test_approve_decorator_stack_denies_non_analyst_db_user():
+    # mutant pin: require_analyst_user removed from the approve entry must not go unnoticed.
+    # Peel uow_transaction + require_active_user; the NEXT layer must be the analyst gate.
+    p = _preview(order_type="LIMIT")
+    ctx = _ctx({tsh.PREVIEW_KEY: p})
+    upd, q = _approve(p["pid"])
+    gate = ch.text_signal_approve_entry.__wrapped__.__wrapped__
+    with patch.object(ch, "show_review_card", AsyncMock()):
+        r = asyncio.run(gate(upd, ctx, db_session=MagicMock(), db_user=SimpleNamespace(id=1, user_type=None)))
+    assert r is None                                   # denied by the gate, body never ran
+    assert ch.DRAFT_KEY not in ctx.user_data           # no draft written
+    assert q.answer.await_count == 1 and "Permission Denied" in str(q.answer.await_args)
+
+
 def test_approve_seeds_complete_draft_and_enters_review():
     p = _preview(order_type="LIMIT")
     ctx = _ctx({tsh.PREVIEW_KEY: p})
@@ -517,3 +540,10 @@ def test_preview_state_key_distinct_from_forward_keys():
     forward_keys = {v for k, v in vars(fph).items() if k.isupper() and isinstance(v, str)}
     assert tsh.PREVIEW_KEY not in forward_keys
     assert tsh.CALLBACK_PREFIX != "fwd_parse"
+
+
+def test_card_shows_entry_note_like_the_historical_path():
+    p = _preview(entry_note="مستويات دخول مذكورة: 60000 و 59500 — المحاكاة تستخدم المستوى الأول")
+    text = tsh.render_preview_card(p)
+    assert "مستويات دخول مذكورة" in text
+    assert "ℹ️" not in tsh.render_preview_card(_preview())

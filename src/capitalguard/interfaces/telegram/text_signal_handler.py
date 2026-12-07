@@ -93,6 +93,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         "market": data.get("market"),          # as read; None => analyst must choose
         "leverage": data.get("leverage"),      # as read; None => no leverage line
         "entry_kind": data.get("entry_kind"),
+        "entry_note": data.get("entry_note"),  # range/ladder note, shown like the historical path
         "notes": None,
         "order_type": None,                    # never pre-chosen
         "awaiting_field": None,
@@ -212,6 +213,10 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         f"السوق: <b>{_fmt(preview.get('market'))}</b>",
         f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>",
         f"الدخول: <code>{entry}</code>",
+    ]
+    if preview.get("entry_note"):
+        lines.append(f"ℹ️ {_h(str(preview['entry_note']))}")
+    lines += [
         f"الوقف: <code>{_fmt(preview.get('stop_loss'))}</code>",
         f"الأهداف: {_fmt_targets(preview.get('targets') or [])}",
         f"الرافعة: <b>{(_fmt(str(preview['leverage']) + 'x') if _has_leverage(preview) else '—')}</b>",
@@ -324,10 +329,12 @@ def _resolve_db_user(update: Update):
 
 
 def _is_analyst_user(update: Update, db_user) -> bool:
+    """Preview gate == approve gate: ANALYST role only (require_analyst_user on the approve entry
+    has no admin override, so the preview gate must not grant what approval would deny).
+    Import path mirrors auth.py (UserType lives in infrastructure.db.models)."""
     try:
-        from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
-        from capitalguard.domain.value_objects import UserType
-        return bool(_is_admin_private_user(update) or (db_user and db_user.user_type == UserType.ANALYST))
+        from capitalguard.infrastructure.db.models import UserType
+        return bool(db_user and db_user.user_type == UserType.ANALYST)
     except Exception as exc:
         log.warning("text-signal analyst check failed: error_type=%s", type(exc).__name__)
         return False
