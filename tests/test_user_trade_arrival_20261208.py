@@ -111,3 +111,105 @@ def test_bounds_edges_are_stored(registry):
     t = _create(s, 880843, arrival={"price": "0.00000001", "source": "POST_TIME_CANDLE", "at": AT})
     s.commit()
     assert t.arrival_price == Decimal("0.00000001")
+
+
+# ---- M2e: the capture ----
+import time
+from types import SimpleNamespace
+
+from capitalguard.application.services import creation_service as cs
+from capitalguard.application.services.market_entry import capture_arrival
+
+POST = datetime(2026, 12, 7, 9, 0, 30, tzinfo=timezone.utc)
+
+
+def _create_at(s, tid, published, **extra):
+    analyst, _ = _analyst(s, tid)
+
+    async def go():
+        return await _forward_service().create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=dict(_FWD_DATA, **extra), original_text="fwd",
+            db_session=s, status_to_set="WATCHLIST", original_published_at=published, channel_info=None)
+
+    assert asyncio.run(go()).get("success") is True
+    return s.query(UserTrade).one()
+
+
+def test_creation_captures_the_arrival_at_the_original_post_time(registry, monkeypatch):
+    calls = []
+
+    async def fake(asset, market, post_time):
+        calls.append((asset, market, post_time))
+        return {"price": "61000.5", "source": "POST_TIME_CANDLE", "at": post_time}
+
+    monkeypatch.setattr(cs, "_capture_arrival", fake)
+    t = _create_at(registry(), 880901, POST, market="Spot")
+    assert calls == [("BTCUSDT", "Spot", POST)]  # the item's own market and the ORIGINAL post time
+    assert (t.arrival_price, t.arrival_source) == (Decimal("61000.5"), "POST_TIME_CANDLE")
+
+
+def test_a_caller_supplied_arrival_is_kept_and_nothing_is_fetched(registry, monkeypatch):
+    async def boom(*a, **k):
+        raise AssertionError("must not fetch")
+
+    monkeypatch.setattr(cs, "_capture_arrival", boom)
+    t = _create_at(registry(), 880902, POST, arrival={"price": "5", "source": "X", "at": AT})
+    assert t.arrival_price == Decimal("5")
+
+
+def test_no_post_time_means_no_arrival_and_no_fetch_that_matters(registry):
+    t = _create_at(registry(), 880903, None)
+    assert t.arrival_price is None
+
+
+def test_a_failed_capture_never_blocks_the_trade(registry, monkeypatch):
+    async def none(*a, **k):
+        return None
+
+    monkeypatch.setattr(cs, "_capture_arrival", none)
+    t = _create_at(registry(), 880904, POST)
+    assert t.id and t.arrival_price is None
+
+
+class _Prov:
+    def __init__(self, candles=None, exc=None, delay=0.0):
+        self.candles, self.exc, self.delay, self.kw = candles or [], exc, delay, None
+
+    def fetch_with_coverage(self, **kw):
+        self.kw = kw
+        time.sleep(self.delay)
+        if self.exc:
+            raise self.exc
+        return self.candles, "ep", None
+
+
+def _c(minutes, seconds, o):
+    return SimpleNamespace(open_time=datetime(2026, 12, 7, 9, minutes, seconds, tzinfo=timezone.utc), open=o)
+
+
+def test_capture_takes_the_decision_candle_open_on_the_items_market():
+    p = _Prov([_c(0, 0, "1"), _c(1, 0, "60000"), _c(2, 0, "60100")])
+    out = asyncio.run(capture_arrival("btcusdt", "Spot", POST, provider=p))
+    assert out == {"price": "60000", "source": "POST_TIME_CANDLE", "at": POST}
+    assert p.kw["market"] == "SPOT" and p.kw["asset"] == "BTCUSDT" and p.kw["interval"] == "1m"
+    p2 = _Prov([_c(1, 0, "7")])
+    asyncio.run(capture_arrival("ETHUSDT", "Futures", POST, provider=p2))
+    assert p2.kw["market"] == "FUTURES"
+
+
+@pytest.mark.parametrize("name,prov,post", [
+    ("no candle", _Prov([]), POST), ("provider error", _Prov(exc=RuntimeError("x")), POST),
+    ("no post time", _Prov([_c(1, 0, "9")]), None), ("bad price", _Prov([_c(1, 0, "0")]), POST),
+])
+def test_capture_returns_none_never_raises(name, prov, post):
+    assert asyncio.run(capture_arrival("BTCUSDT", "Futures", post, provider=prov)) is None
+
+
+def test_capture_has_a_hard_time_limit():
+    async def go():
+        t0 = time.monotonic()  # measured inside the loop: asyncio.run itself waits for the worker thread at shutdown
+        out = await capture_arrival("BTCUSDT", "Futures", POST, timeout=0.2, provider=_Prov([_c(1, 0, "9")], delay=1.0))
+        return out, time.monotonic() - t0
+
+    out, took = asyncio.run(go())
+    assert out is None and took < 0.9

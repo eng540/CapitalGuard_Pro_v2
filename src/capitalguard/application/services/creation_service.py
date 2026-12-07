@@ -116,6 +116,11 @@ _ARRIVAL_MIN = Decimal("0.00000001")
 _ARRIVAL_MAX = Decimal("1000000000000")  # Numeric(20,8): 12 integer digits
 
 
+async def _capture_arrival(asset, market, post_time):
+    from capitalguard.application.services.market_entry import capture_arrival
+    return await capture_arrival(asset, market, post_time)
+
+
 def _arrival_fields(trade_data: Dict[str, Any]) -> Dict[str, Any]:
     """The arrival price the caller captured at the post time ({price, source, at}). All three are required: a price
     without its source or a timezone-aware time is not stored. A bad arrival is dropped, never raised: it must not kill
@@ -723,6 +728,9 @@ class CreationService:
                     watched_channel.channel_catalog_id = channel_catalog.id
                     db_session.flush()
 
+            _arrival = trade_data.get('arrival')
+            if not isinstance(_arrival, dict):  # captured once, at creation, from the ORIGINAL post time; none without a post time
+                _arrival = await _capture_arrival(trade_data['asset'], _stored_market(trade_data.get('market')) or "Futures", original_published_at)
             trade_public_ref, trade_sequence = IdentityService.trade_identity(db_session, trader_user.id)
             new_trade = UserTrade(
                 public_ref=trade_public_ref,
@@ -731,7 +739,7 @@ class CreationService:
                 leverage_x=trade_leverage_x,
                 market=_stored_market(trade_data.get('market')) or "Futures",
                 market_assumed=_market_assumed(trade_data),
-                **_arrival_fields(trade_data),
+                **_arrival_fields(dict(trade_data, arrival=_arrival)),
                 asset=trade_data['asset'],
                 side=trade_data['side'],
                 entry=entry_dec,
