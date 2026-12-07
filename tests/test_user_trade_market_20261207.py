@@ -1,0 +1,110 @@
+"""M2a (Smart Forwarding): user_trades.market. A forwarded or tracked item keeps the market it was read as, and the
+price engine keys it on that market. Before this, both trigger builders hardcoded 'Futures' for every user trade, so a
+Spot item would have been measured against Futures prices. NULL (every legacy row) still means Futures."""
+import asyncio
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from capitalguard.application.services.alert_service import AlertService
+from capitalguard.application.services.creation_service import _stored_market
+from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum
+from capitalguard.infrastructure.db.repository import (
+    RecommendationRepository,
+    user_trade_close_fill_ok,
+    user_trade_market,
+)
+from tests.test_leverage_input_20261207 import _FWD_DATA, _forward_service  # noqa: F401
+from tests.test_p1_unified_activation_20261206 import PAYLOAD, _service  # noqa: F401
+from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
+from tests.test_reconcile_independent_session import registry  # noqa: F401
+
+
+def test_column_is_nullable_string_without_default():
+    col = UserTrade.__table__.c["market"]
+    assert col.nullable is True and col.default is None and col.server_default is None
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("Spot", "Spot"), ("SPOT", "Spot"), ("spot", "Spot"), ("Futures", "Futures"), ("future", "Futures"),
+    (None, None), ("", None), ("Margin", None), ("perp-dex", None),
+])
+def test_stored_market_is_canonical_or_null_never_guessed(value, expected):
+    assert _stored_market(value) == expected
+
+
+@pytest.mark.parametrize("n,market,stored", [(1, "Spot", "Spot"), (2, "Futures", "Futures"), (3, None, None), (4, "Margin", None)])
+def test_forward_creation_stores_the_market(registry, n, market, stored):
+    s = registry()
+    analyst, _ = _analyst(s, 880300 + n)
+    data = dict(_FWD_DATA) if market is None else dict(_FWD_DATA, market=market)
+
+    async def go():
+        return await _forward_service().create_trade_from_forwarding_async(
+            user_id=str(analyst.telegram_user_id), trade_data=data, original_text="fwd", db_session=s,
+            status_to_set="WATCHLIST", original_published_at=None, channel_info=None)
+
+    assert asyncio.run(go()).get("success") is True
+    assert s.query(UserTrade).one().market == stored
+
+
+def _trade(market):
+    return SimpleNamespace(market=market, source_recommendation=None, source_recommendation_id=None, source_type="FORWARD")
+
+
+def test_user_trade_market_defaults_a_legacy_row_to_futures():
+    assert user_trade_market(_trade(None)) == "Futures"
+    assert user_trade_market(_trade("")) == "Futures"
+    assert user_trade_market(_trade("Futures")) == "Futures"
+    assert user_trade_market(_trade("spot")) == "Spot"
+
+
+def test_a_spot_item_never_gets_the_futures_close_fill():
+    assert user_trade_close_fill_ok(_trade(None)) is True      # legacy behaviour unchanged
+    assert user_trade_close_fill_ok(_trade("Futures")) is True
+    assert user_trade_close_fill_ok(_trade("Spot")) is False
+
+
+def _persisted(registry, market, tid):
+    s = registry()
+    analyst, _ = _analyst(s, tid)
+    t = UserTrade(user_id=analyst.id, asset="BTCUSDT", side="LONG", entry=Decimal("100"), stop_loss=Decimal("95"),
+                  targets=[{"price": "105", "close_percent": 100.0}], status=UserTradeStatusEnum.WATCHLIST, market=market)
+    s.add(t)
+    s.commit()
+    return s, t
+
+
+@pytest.mark.parametrize("n,market,key_market", [(1, None, "Futures"), (2, "Futures", "Futures"), (3, "Spot", "Spot")])
+def test_both_trigger_builders_key_a_user_trade_on_its_market(registry, n, market, key_market):
+    s, t = _persisted(registry, market, 880400 + n)
+    full = [d for d in RecommendationRepository().list_all_active_triggers_data(s) if d["item_type"] == "user_trade" and d["id"] == t.id]
+    assert full and full[0]["market"] == key_market
+    inc = AlertService.__new__(AlertService).build_trigger_data_from_orm(t)
+    assert inc and inc["market"] == key_market
+
+
+def test_migration_is_one_nullable_column_chained_to_the_single_head():
+    root = Path("alembic/versions")
+    text = (root / "20261207c_add_user_trade_market.py").read_text()
+    assert 'down_revision = "20261207b_add_tracking_kind"' in text
+    assert text.count("add_column(") == 1 and "nullable=True" in text
+    assert "server_default" not in text and "execute(" not in text
+    kids = [p for p in root.glob("*.py") if 'down_revision = "20261207b_add_tracking_kind"' in p.read_text()]
+    assert len(kids) == 1, "no second head"
+
+
+@pytest.mark.parametrize("n,rec_market,stored", [(1, "Futures", "Futures"), (2, "Spot", "Spot")])
+def test_tracked_trade_inherits_the_source_market(registry, monkeypatch, n, rec_market, stored):
+    from capitalguard.infrastructure.db.models import Recommendation
+    s = registry()
+    svc, _ = _service(monkeypatch)
+    svc.alert_service.build_trigger_data_from_orm = lambda rec: {"asset": rec.asset, "id": rec.id}
+    analyst, _ch = _analyst(s, 880500 + n)
+    asyncio.run(svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **dict(PAYLOAD, market=rec_market)))
+    rec = s.query(Recommendation).one()
+    out = asyncio.run(svc.create_trade_from_recommendation(str(analyst.telegram_user_id), rec.id, s))
+    assert out.get("success") or out.get("trade_id")
+    assert s.query(UserTrade).one().market == stored
