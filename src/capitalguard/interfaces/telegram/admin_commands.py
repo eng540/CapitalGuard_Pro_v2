@@ -978,8 +978,15 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("inspect_receipt", inspect_receipt_cmd, filters=admin_filter))
 
     # استلام ملف .sql لطلب الاسترجاع (Step 1)
+    # Only a .sql file belongs to the restore flow. Any other admin document must fall through to the later
+    # handlers of group 0 (PTB runs the FIRST matching handler per group, so a broader filter swallowed every
+    # admin document, a forwarded one included, and answered nothing). The extension test is the same
+    # case-sensitive ".sql" suffix the handler itself checks, so the restore path is unchanged.
     app.add_handler(
-        MessageHandler(filters.Document.ALL & admin_filter, handle_restore_document)
+        MessageHandler(
+            filters.Document.FileExtension("sql", case_sensitive=True) & admin_filter,
+            handle_restore_document,
+        )
     )
 
     # ✅ BUG-R1 FIX: معالج زرَّي التأكيد/الإلغاء (Step 2)
