@@ -73,6 +73,7 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "historical_stuck_receipts": None,
             "historical_ai_left_receipts": None,
             "duplicate_trade_events_7d": None,
+            "plan_meter_lock_timeouts": 0,
         },
     }
 
@@ -377,3 +378,15 @@ def test_historical_intake_rejects_empty_items_after_service_auth(client: TestCl
 
     assert response.status_code == 422
     assert "between 1 and 5000" in response.json()["detail"]
+
+
+def test_ready_reports_plan_meter_lock_timeouts(client: TestClient, monkeypatch):
+    from capitalguard.application.services import entitlement_service
+
+    monkeypatch.setattr(entitlement_service, "METER_LOCK_TIMEOUTS", 3)
+    app.state.runtime_status = "starting"
+    app.state.ready = False
+    app.state.ptb_app = None
+    app.state.services = None
+    app.state.degraded_tasks.clear()
+    assert client.get("/ready").json()["detail"]["checks"]["plan_meter_lock_timeouts"] == 3

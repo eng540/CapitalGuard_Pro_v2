@@ -20,6 +20,10 @@ class BillingDisabledError(RuntimeError):
 
 logger = logging.getLogger(__name__)
 
+# Process-local count of meter-lock waits that timed out and failed open (read by /ready, informational). Stays 0 while
+# PLAN_LIMITS_ENFORCED is false, because the lock is never attempted then.
+METER_LOCK_TIMEOUTS = 0
+
 
 class EntitlementService:
     """Auditable feature grants for Alpha; deliberately contains no charge operation."""
@@ -400,6 +404,8 @@ class EntitlementService:
                     if got:
                         return True
                     if time.monotonic() >= deadline:
+                        global METER_LOCK_TIMEOUTS
+                        METER_LOCK_TIMEOUTS += 1
                         logger.warning("plan meter lock timeout, failing open: user_id=%s", user_id)
                         return False
                     time.sleep(0.05)

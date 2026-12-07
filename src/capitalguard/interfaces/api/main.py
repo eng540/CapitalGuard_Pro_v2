@@ -556,6 +556,12 @@ def _spot_silent_count(alert_service, spot_ages: dict) -> int:
     return sum(1 for k in keys if spot_ages.get(k) is None or spot_ages[k] > SPOT_SILENT_SECONDS)
 
 
+def _plan_meter_lock_timeouts() -> int:
+    from capitalguard.application.services import entitlement_service
+
+    return int(entitlement_service.METER_LOCK_TIMEOUTS)
+
+
 @app.get("/ready", status_code=200, tags=["System"])
 def readiness_check():
     """Dependency readiness with explicit degraded background-task reporting.
@@ -614,6 +620,9 @@ def readiness_check():
         "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
         # Informational: single-fire trade events recorded twice for one trade in 7 days (0 = healthy). Counts only.
         "duplicate_trade_events_7d": _STUCK_CACHE.get("dup_events"),
+        # Informational: plan-meter lock waits that timed out and failed open since process start (0 = healthy; always 0
+        # while PLAN_LIMITS_ENFORCED is false). Count only.
+        "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
     }
     if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind or spot_red:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
