@@ -504,7 +504,7 @@ class RecommendationRepository:
                 src = getattr(trade, "source_recommendation", None)
 
                 data = {
-                    "id": trade.id, "item_type": "user_trade", "user_id": user_id_str, "user_db_id": trade.user_id,
+                    "id": trade.id, "item_type": "user_trade", "tracking_kind": getattr(trade, "tracking_kind", None), "user_id": user_id_str, "user_db_id": trade.user_id,
                     "asset": trade.asset, "side": trade.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
                     "status": trade.status, "order_type": OrderTypeEnum.LIMIT, "market": "Futures",
                     "processed_events": {e.event_type for e in trade.events},
