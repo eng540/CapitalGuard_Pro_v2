@@ -81,6 +81,56 @@ def _extract_leverage_str(notes: str) -> str:
     found = extract_leverage(notes)
     return f" • <b>{found}</b>" if found else ""
 
+def _header_leverage_str(rec: Any) -> str:
+    """The stored leverage_x field is the single source of truth for the card header.
+    The notes-text reading stays only as a legacy fallback for records that predate the field."""
+    stored = getattr(rec, 'leverage_x', None)
+    if isinstance(stored, int) and not isinstance(stored, bool) and stored > 0:
+        return f" • <b>{stored}x</b>"
+    return _extract_leverage_str(getattr(rec, 'notes', '') or '')
+
+def _margin_return_line(rec: Any) -> str:
+    """Closed-card extra line: when a leverage is stored, the labeled margin return shows beside the
+    canonical (unlevered) price return. Every number keeps its basis label; stats are untouched."""
+    try:
+        stored = getattr(rec, 'leverage_x', None)
+        if not isinstance(stored, int) or isinstance(stored, bool) or not (1 <= stored <= 125):
+            return ""
+        exit_price = _get_attr(rec, 'exit_price', None)
+        if exit_price is None:
+            return ""
+        entry = _to_decimal(effective_entry(rec) or 0)
+        side = _get_attr(rec, 'side', 'LONG')
+        if not entry or entry <= 0:
+            return ""
+        from capitalguard.application.services.position_returns import exits_from_events
+        from capitalguard.application.services.result_views import margin_view
+        events = getattr(rec, 'events', None) or []
+        closed_pct = Decimal('0')
+        for event in events:
+            event_data = getattr(event, 'event_data', None) or {}
+            if "PARTIAL" in str(getattr(event, 'event_type', '')):
+                pct = event_data.get('amount', 0) or event_data.get('closed_percent', 0)
+                if pct:
+                    closed_pct += _to_decimal(pct)
+        remaining = max(Decimal('0'), Decimal('100') - closed_pct)
+        if remaining <= 0:
+            return ""
+        view = margin_view(entry, side, exits_from_events(events, exit_price, remaining), stored)
+        margin_pct = view.get("margin_return_pct_before_costs")
+        if margin_pct is None:
+            return ""
+        # A margined position cannot lose beyond its margin: liquidation hits near -100%, so the
+        # display never goes below it and says why when the raw leveraged figure would have.
+        liquidated = margin_pct < Decimal('-100')
+        shown = Decimal('-100') if liquidated else margin_pct
+        liquidation_note = " (تصفية محتملة)" if liquidated else ""
+        return (f"\nعلى الهامش ({stored}x، قبل الرسوم والتمويل): <b>{float(shown):+.2f}%</b>{liquidation_note}"
+                f" · <i>العائد الرسمي أعلاه سعري بلا رافعة</i>")
+    except Exception as _exc:
+        _log_swallowed(log, "ui_texts:_margin_return_line", _exc, level=logging.DEBUG)
+        return ""
+
 
 def _record_identity(rec: Any) -> tuple[str, str]:
     """Return a source badge plus scoped and global identifiers when available."""
@@ -212,10 +262,9 @@ def _build_header(rec: Recommendation, bot_username: str) -> str:
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
         side = _get_attr(rec.side, 'value', 'LONG')
         status = _get_attr(rec, 'status')
-        notes = getattr(rec, 'notes', '')
         
-        # ✅ FIX: Leverage only if present
-        lev_str = _extract_leverage_str(notes)
+        # Leverage: the stored field is the source of truth; notes parsing is the legacy fallback only.
+        lev_str = _header_leverage_str(rec)
         
         link = _get_webapp_link(getattr(rec, 'id', 0), bot_username)
         
@@ -254,6 +303,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
                 f"🏁 <b>TRADE CLOSED</b>\n"
                 f"Result: <b>{_format_pnl_display(pnl_data['total_pnl'])}</b>{dur_str}\n"
                 f"Exit: <code>{_format_price_clean(exit_price)}</code>"
+                f"{_margin_return_line(rec)}"
             )
 
         if is_initial_publish:
@@ -446,6 +496,10 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         f"Entry Price: <code>{_format_price_clean(entry)}</code>\n"
         f"Stop Loss: <code>{_format_price_clean(sl)}</code>\n"
     )
+
+    leverage_x = draft.get("leverage_x")
+    if isinstance(leverage_x, int) and not isinstance(leverage_x, bool) and leverage_x > 0:
+        text += f"الرافعة: <b>{leverage_x}x</b>\n"
     
     if preview_price:
          text += f"Market Price: <code>{_format_price_clean(preview_price)}</code>\n"

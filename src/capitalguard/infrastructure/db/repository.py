@@ -318,6 +318,7 @@ class RecommendationRepository:
                 status=safe_status, # Injected safe status
                 market=row.market,
                 notes=row.notes,
+                leverage_x=getattr(row, "leverage_x", None),
                 created_at=row.created_at,
                 updated_at=row.updated_at,
                 exit_price=float(row.exit_price) if row.exit_price is not None else None,
@@ -402,7 +403,8 @@ class RecommendationRepository:
                 closed_at=trade.closed_at,
                 exit_price=float(trade.close_price) if trade.close_price is not None else None,
                 exit_strategy=ExitStrategyEntity.MANUAL_CLOSE_ONLY,
-                analyst_id=trade.user_id
+                analyst_id=trade.user_id,
+                leverage_x=getattr(trade, "leverage_x", None),
             )
             
             trader = getattr(trade, 'user', None)
