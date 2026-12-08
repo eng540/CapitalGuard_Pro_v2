@@ -100,8 +100,8 @@ def test_every_review_button_changes_the_card_after_txtrec_ok(monkeypatch, db_se
 @pytest.mark.parametrize("action", ["cancel", "add_notes", "choose_channels"])
 def test_a_failed_card_edit_alerts_instead_of_looking_dead(monkeypatch, db_session, action):
     calls = _run(monkeypatch, db_session, True, action, edit_fails=True)
-    alerts = [d for e, d in calls if e == "answerCallbackQuery" and "show_alert': True" in d]
-    assert alerts and "تعذّر تحديث البطاقة" in alerts[0], calls
+    alerts = [d for e, d in calls if e == "sendMessage" and "تعذّر تحديث البطاقة" in d]   # a new message: the callback is already answered
+    assert alerts, calls
 
 
 @pytest.mark.parametrize("action,expected", [("cancel", "إلغاء العملية"), ("add_notes", "أضف ملاحظاتك"), ("choose_channels", "اختر القنوات")])
@@ -117,3 +117,77 @@ def test_review_buttons_work_whatever_creation_state_was_left_in_the_process(mon
     calls = _run(monkeypatch, db_session, True, "cancel", via_preview_clicks=True, stale_state=state)
     edits = [d for e, d in calls if e == "editMessageText"]
     assert edits and "إلغاء العملية" in edits[0], (state, calls)
+
+
+
+# ---- the no-draft and token-mismatch branches, and the helper itself, through the same review_handler ----
+def _unwrap_fn(fn):
+    while hasattr(fn, "__wrapped__"):
+        fn = fn.__wrapped__
+    return fn
+
+
+def _direct(user_data, data, edit_fails=False):
+    from types import SimpleNamespace
+    q = SimpleNamespace(id="q1", data=data, answer=AsyncMock(), message=SimpleNamespace(reply_text=AsyncMock()),
+                        edit_message_text=AsyncMock(side_effect=RuntimeError("edit failed") if edit_fails else None))
+    upd = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=1), effective_chat=SimpleNamespace(id=1), message=None)
+    ctx = SimpleNamespace(user_data=user_data, bot=None)
+    ch.update_creation_activity(ctx)                                 # a live session: the timeout branch must not answer first
+    r = asyncio.run(_unwrap_fn(ch.review_handler)(upd, ctx, None, SimpleNamespace(id=1)))
+    return q, r
+
+
+def test_no_draft_says_the_session_ended_and_never_reads_a_token():
+    q, r = _direct({}, "rec:cancel:abc", edit_fails=False)
+    assert "انتهت الجلسة" in q.edit_message_text.await_args.kwargs["text"] and r == ch.ConversationHandler.END
+    assert q.edit_message_text.await_count == 1                     # forcing _draft_present True would fall through to the token read / generic error
+
+
+def test_a_draft_without_a_token_counts_as_no_draft():
+    q, _ = _direct({ch.DRAFT_KEY: {"asset": "X"}}, "rec:cancel:abc")
+    assert "انتهت الجلسة" in q.edit_message_text.await_args.kwargs["text"]
+
+
+@pytest.mark.parametrize("data,draft", [("rec:cancel:abc", {}), ("rec:cancel:WRONGTOKEN12", {"token": "RIGHTTOKEN123456"})])
+def test_failed_edit_in_the_no_draft_and_token_mismatch_branches_alerts(data, draft):
+    q, _ = _direct({ch.DRAFT_KEY: draft} if draft else {}, data, edit_fails=True)
+    q.message.reply_text.assert_awaited_once()
+    assert "تعذّر تحديث البطاقة" in q.message.reply_text.await_args.args[0]
+
+
+class _Q:
+    def __init__(self, exc):
+        self._exc = exc
+        self.message = type("M", (), {"reply_text": AsyncMock()})()
+
+    async def edit_message_text(self, **kw):
+        if self._exc is not None:
+            raise self._exc
+
+
+def _run_safe_edit(exc):
+    q = _Q(exc)
+    ok = asyncio.run(ch.safe_edit_message(q, text="x"))
+    return ok, q.message.reply_text
+
+
+def test_message_is_not_modified_is_success_and_sends_no_alert():
+    from telegram.error import BadRequest
+    ok, reply = _run_safe_edit(BadRequest("Message is not modified: specified new message content is exactly the same"))
+    assert ok is True
+    reply.assert_not_called()
+
+
+def test_other_bad_request_and_other_errors_return_false_and_alert_once():
+    from telegram.error import BadRequest
+    for exc in (BadRequest("Message to edit not found"), RuntimeError("boom")):
+        ok, reply = _run_safe_edit(exc)
+        assert ok is False
+        assert reply.await_count == 1
+
+
+def test_a_successful_edit_sends_no_alert():
+    ok, reply = _run_safe_edit(None)
+    assert ok is True
+    reply.assert_not_called()

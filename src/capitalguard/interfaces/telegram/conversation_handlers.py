@@ -241,7 +241,8 @@ def _normalize_publication_queue_notice(text: Optional[str]) -> Optional[str]:
 
 
 async def safe_edit_message(query: CallbackQuery, text=None, reply_markup=None, parse_mode=ParseMode.HTML):
-    """تحرير الرسالة بشكل آمن مع استعادة الأخطاء."""
+    """تحرير الرسالة بشكل آمن مع استعادة الأخطاء. On a failed edit it also tells the user (a new message: the callback is
+    already answered, so a second answer would be dropped), so no caller leaves a dead-looking button. Returns False on failure."""
     try:
         await query.edit_message_text(text=_normalize_publication_queue_notice(text), reply_markup=reply_markup, parse_mode=parse_mode, disable_web_page_preview=True)
         return True
@@ -249,10 +250,10 @@ async def safe_edit_message(query: CallbackQuery, text=None, reply_markup=None, 
         if "message is not modified" in str(e).lower():
             return True
         log.warning("Handled BadRequest in safe_edit_message (%s)", type(e).__name__)
-        return False
     except Exception as e:
         log.error("Error in safe_edit_message (%s)", type(e).__name__)
-        return False
+    await _alert_edit_failed(query)
+    return False
 
 async def _preload_asset_prices(price_service: PriceService, assets: List[str]):
     """Background task to warm up the price cache for recent assets."""
@@ -666,9 +667,9 @@ async def creation_timeout_handler(update: Update, context: ContextTypes.DEFAULT
     return ConversationHandler.END
 
 async def _alert_edit_failed(query) -> None:
-    """The card edit failed (safe_edit_message returned False): tell the user instead of leaving a dead-looking button."""
+    """The card edit failed: tell the user in a new message instead of leaving a dead-looking button."""
     try:
-        await query.answer("⚠️ تعذّر تحديث البطاقة. أعد المحاولة أو ابدأ من جديد بـ /newrec.", show_alert=True)
+        await query.message.reply_text("⚠️ تعذّر تحديث البطاقة. أعد المحاولة أو ابدأ من جديد بـ /newrec.")
     except Exception as exc:
         log.warning("review card alert failed (%s)", type(exc).__name__)
 
@@ -689,8 +690,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
     _draft_present = bool(draft and draft.get("token"))
     log.info("review_handler: callback received draft_present=%s input_mode=%s", _draft_present, (draft or {}).get("input_mode"))
     if not _draft_present:
-        if not await safe_edit_message(query, text="❌ انتهت الجلسة. يرجى /newrec للبدء من جديد."):
-            await _alert_edit_failed(query)
+        await safe_edit_message(query, text="❌ انتهت الجلسة. يرجى /newrec للبدء من جديد.")
         return ConversationHandler.END
 
     try:
@@ -736,18 +736,15 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
             selected_ids = context.user_data.setdefault(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in all_channels if ch.is_active})
             keyboard = build_channel_picker_keyboard(draft['token'], all_channels, selected_ids)
-            if not await safe_edit_message(query, text="📢 <b>اختر القنوات للنشر</b>", reply_markup=keyboard):
-                await _alert_edit_failed(query)
+            await safe_edit_message(query, text="📢 <b>اختر القنوات للنشر</b>", reply_markup=keyboard)
             return AWAITING_CHANNELS
 
         elif action == "add_notes":
-            if not await safe_edit_message(query, text="📝 <b>أضف ملاحظاتك</b>\nأرسل النص الآن:"):
-                await _alert_edit_failed(query)
+            await safe_edit_message(query, text="📝 <b>أضف ملاحظاتك</b>\nأرسل النص الآن:")
             return AWAITING_NOTES
 
         elif action == "cancel":
-            if not await safe_edit_message(query, text="❌ تم إلغاء العملية."):
-                await _alert_edit_failed(query)
+            await safe_edit_message(query, text="❌ تم إلغاء العملية.")
             clean_creation_state(context)
             clear_stray_input_state(context)
             return ConversationHandler.END
