@@ -169,6 +169,8 @@ def _drop_follower_notices_on_rollback(session, previous_transaction) -> None:
 from capitalguard.application.services.position_returns import close_fields as _close_fields
 
 
+_ENGINE_SL_MODES = frozenset({"TRAILING", "BREAK_EVEN"})  # the only stop moves the strategy engine makes
+
 class LifecycleService:
     def __init__(
         self,
@@ -752,13 +754,13 @@ class LifecycleService:
     # --- Recommendation Updates ---
 
     async def update_sl_for_user_async(self, rec_id: int, user_id: str, new_sl: Decimal, 
-                                       db_session: Optional[Session] = None, *, from_trailing: bool = False):
-        """`from_trailing` is passed only by the strategy engine's trailing move: a profit-protecting stop may sit at or
-        beyond entry (protection_policy.py), so the loss-side rule of a manual edit is skipped for it. Every other
+                                       db_session: Optional[Session] = None, *, engine_mode: Optional[str] = None):
+        """`engine_mode` ("TRAILING" or "BREAK_EVEN") is passed only by the strategy engine's own stop moves: a profit-protecting
+        stop may sit at or beyond entry (protection_policy.py), so the loss-side rule of a manual edit is skipped for it. Every other
         check (positive finite values, targets, closed trade) still runs. A manual edit never sets it."""
         if db_session is None: 
             with session_scope() as s: 
-                return await self.update_sl_for_user_async(rec_id, user_id, new_sl, s, from_trailing=from_trailing)
+                return await self.update_sl_for_user_async(rec_id, user_id, new_sl, s, engine_mode=engine_mode)
         
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
@@ -775,12 +777,12 @@ class LifecycleService:
             ]
             _validate_recommendation_data(
                 rec.side, _to_decimal(rec.entry), new_sl, 
-                targets_list, is_breakeven_move=False, skip_stop_side=from_trailing,
+                targets_list, is_breakeven_move=False, skip_stop_side=engine_mode in _ENGINE_SL_MODES,
             )
         except ValueError as e:
             raise ValueError(f"Invalid SL: {e}")
 
-        _sl_mode = "TRAILING" if from_trailing else "MANUAL"
+        _sl_mode = engine_mode if engine_mode in _ENGINE_SL_MODES else "MANUAL"
         rec.stop_loss = new_sl
         sl_event_data = {"new": str(new_sl)}
         db_session.add(RecommendationEvent(
