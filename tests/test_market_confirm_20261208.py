@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 import pytest
+import sqlalchemy as sa
 
 from capitalguard.application.services import creation_service as cs
 from capitalguard.infrastructure.db.models import UserTrade
@@ -13,6 +14,13 @@ from tests.test_reconcile_independent_session import registry  # noqa: F401
 
 def _row(s, tid, **extra):
     t = _create(s, tid, arrival={"price": "100", "source": "POST_TIME_CANDLE", "at": AT}, **extra)
+    s.query(UserTrade).filter_by(id=t.id).update({"original_published_at": AT}); s.commit()
+    return t
+
+
+def _no_arrival(s, tid):
+    t = _create(s, tid)
+    s.query(UserTrade).filter_by(id=t.id).update({"original_published_at": AT}); s.commit()
     return t
 
 
@@ -49,10 +57,45 @@ def test_flip_to_spot_drops_arrival_and_recaptures_at_same_post_time(registry, c
     assert (tid, asset, market, post.replace(tzinfo=None)) == (t.id, t.asset, "Spot", AT.replace(tzinfo=None))
 
 
-def test_flip_without_stored_arrival_changes_market_only(registry, calls):
-    s = registry(); t = _create(s, 881003)
+def test_flip_before_any_arrival_exists_still_schedules_the_spot_capture(registry, calls):
+    """The first Futures capture is still running, or failed: no arrival is stored yet, the Spot capture must still run."""
+    s = registry(); t = _no_arrival(s, 881003)
     r = cs.confirm_user_trade_market(s, t.user_id, t.id, "Spot"); s.commit()
-    assert r == {"ok": True, "changed": True, "recapture": False} and _fresh(s, t).market == "Spot" and calls == []
+    assert r == {"ok": True, "changed": True, "recapture": True} and _fresh(s, t).market == "Spot" and len(calls) == 1
+
+
+def test_flip_without_any_post_time_changes_market_only(registry, calls):
+    s = registry(); t = _create(s, 881007)
+    r = cs.confirm_user_trade_market(s, t.user_id, t.id, "Spot"); s.commit()
+    assert r == {"ok": True, "changed": True, "recapture": False} and calls == []
+
+
+def test_stale_futures_capture_after_a_flip_is_a_noop_but_a_spot_capture_lands(registry):
+    s = registry(); t = _no_arrival(s, 881008)
+    cs.confirm_user_trade_market(s, t.user_id, t.id, "Spot"); s.commit()
+    f = {"arrival_price": Decimal("61000"), "arrival_source": "POST_TIME_CANDLE", "arrival_at": AT}
+    assert cs._store_arrival_once(s, t.id, f, "Futures") == 0
+    s.commit(); assert _fresh(s, t).arrival_price is None
+    assert cs._store_arrival_once(s, t.id, dict(f, arrival_price=Decimal("60990")), "Spot") == 1
+    s.commit(); assert _fresh(s, t).arrival_price == Decimal("60990")
+
+
+def test_reverse_flip_spot_to_futures_drops_and_recaptures(registry, calls):
+    s = registry(); t = _row(s, 881009, market="Spot")
+    s.query(UserTrade).filter_by(id=t.id).update({"market_assumed": True}); s.commit()
+    r = cs.confirm_user_trade_market(s, t.user_id, t.id, "Futures"); s.commit()
+    t = _fresh(s, t)
+    assert r == {"ok": True, "changed": True, "recapture": True} and (t.market, t.arrival_price) == ("Futures", None)
+    assert calls[0][3] == "Futures"
+
+
+def test_two_concurrent_confirmations_schedule_one_recapture(registry, calls):
+    s = registry(); t = _row(s, 881010)
+    s.get(UserTrade, t.id)  # loaded: market_assumed True in memory
+    s.execute(sa.update(UserTrade).where(UserTrade.id == t.id).values(market_assumed=False)); s.flush()  # the other confirmation won; this session did not expire
+    s.identity_map[s.identity_key(UserTrade, t.id)].__dict__["market_assumed"] = True
+    r = cs.confirm_user_trade_market(s, t.user_id, t.id, "Spot")
+    assert r == {"ok": True, "changed": False, "recapture": False} and calls == []
 
 
 def test_already_confirmed_is_a_noop(registry, calls):

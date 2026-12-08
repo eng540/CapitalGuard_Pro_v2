@@ -124,12 +124,14 @@ async def _capture_arrival(asset, market, post_time):
 _ARRIVAL_TASKS: Set["asyncio.Task"] = set()  # strong references: a fire-and-forget task can be garbage-collected mid-run
 
 
-def _store_arrival_once(session, trade_id: int, fields: Dict[str, Any]) -> int:
-    """Write the arrival only where none is stored (WHERE arrival_price IS NULL): the set-once rule in the statement
-    itself. Returns the rows written (0 or 1)."""
-    from sqlalchemy import update
+def _store_arrival_once(session, trade_id: int, fields: Dict[str, Any], market: str) -> int:
+    """Write the arrival only where none is stored (WHERE arrival_price IS NULL: the set-once rule in the statement itself)
+    AND only while the row's market (NULL = Futures) is still the market it was captured on, so a capture that was running
+    when the owner flipped the market is a no-op instead of storing a Futures price on a Spot row. Returns rows written."""
+    from sqlalchemy import update, func
     result = session.execute(
-        update(UserTrade).where(UserTrade.id == trade_id, UserTrade.arrival_price.is_(None)).values(**fields))
+        update(UserTrade).where(UserTrade.id == trade_id, UserTrade.arrival_price.is_(None),
+                                func.coalesce(UserTrade.market, "Futures") == market).values(**fields))
     return int(result.rowcount or 0)
 
 
@@ -141,7 +143,7 @@ async def _capture_and_store_arrival(trade_id, asset, market, post_time) -> None
             return
         from capitalguard.infrastructure.db.uow import independent_write_session
         with independent_write_session() as session:
-            _store_arrival_once(session, trade_id, fields)
+            _store_arrival_once(session, trade_id, fields, _stored_market(market) or "Futures")
     except Exception as exc:  # NULL is an accepted state: a failed capture costs nothing
         logger.info("arrival capture skipped: error_type=%s", type(exc).__name__)
 
@@ -176,17 +178,21 @@ def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: A
         return {"ok": True, "changed": False, "recapture": False}
     current = _stored_market(row.market) or "Futures"
     values: Dict[str, Any] = {"market_assumed": False}
-    post_time, recapture = row.arrival_at, False
+    post_time, recapture = row.original_published_at, False
     if chosen != current:
         values["market"] = chosen
         if row.arrival_price is not None:
             values.update(arrival_price=None, arrival_source=None, arrival_at=None)
-            recapture = post_time is not None
-    db_session.execute(update(UserTrade).where(UserTrade.id == trade_id,
-                                               UserTrade.market_assumed.is_(True)).values(**values))
+        recapture = post_time is not None  # also when no arrival exists yet (capture still running or failed)
+    # market_assumed IS TRUE in the WHERE is the only guard against two concurrent confirmations both scheduling a recapture.
+    asset = row.asset
+    written = db_session.execute(update(UserTrade).where(UserTrade.id == trade_id,
+                                                         UserTrade.market_assumed.is_(True)).values(**values)).rowcount
     db_session.expire(row)
+    if not written:  # a concurrent confirmation won: nothing changed here, nothing to recapture
+        return {"ok": True, "changed": False, "recapture": False}
     if recapture:
-        _schedule_arrival_after_commit(db_session, trade_id, row.asset, chosen, post_time)
+        _schedule_arrival_after_commit(db_session, trade_id, asset, chosen, post_time)
     return {"ok": True, "changed": chosen != current, "recapture": recapture}
 
 

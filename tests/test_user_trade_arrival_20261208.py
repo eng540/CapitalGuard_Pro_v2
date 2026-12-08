@@ -206,12 +206,12 @@ def test_store_arrival_once_never_overwrites(registry):
     s = registry()
     t = _create(s, 880906, arrival={"price": "100", "source": "POST_TIME_CANDLE", "at": AT})
     s.commit()
-    first = cs._store_arrival_once(s, t.id, {"arrival_price": Decimal("999"), "arrival_source": "X", "arrival_at": AT})
+    first = cs._store_arrival_once(s, t.id, {"arrival_price": Decimal("999"), "arrival_source": "X", "arrival_at": AT}, "Futures")
     s.commit()
     s.expire_all()
     assert first == 0 and s.query(UserTrade).one().arrival_price == Decimal("100.00000000")
     t2 = _create_for_null(s)
-    assert cs._store_arrival_once(s, t2.id, {"arrival_price": Decimal("7"), "arrival_source": "X", "arrival_at": AT}) == 1
+    assert cs._store_arrival_once(s, t2.id, {"arrival_price": Decimal("7"), "arrival_source": "X", "arrival_at": AT}, "Futures") == 1
 
 
 def _create_for_null(s):
