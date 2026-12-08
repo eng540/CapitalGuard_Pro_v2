@@ -149,6 +149,12 @@ def watch_items(session, limit: int = 10) -> str:
     def _t(v):
         return v.isoformat() if v else "-"
     out = [f"عناصر المراقبة: {total}، مفتوحة: {open_n}، المعروض: {len(rows)}"]
+    # Counts only (no ids): by status, and how many carry a replay marker. Lets the owner size a change to WATCH tracking.
+    by_status = {}
+    for st, n in session.query(UserTrade.status, func.count(UserTrade.id)).filter(UserTrade.tracking_kind == "WATCH").group_by(UserTrade.status).all():
+        by_status[str(getattr(st, "value", st))] = n
+    marked = session.query(func.count(UserTrade.id)).filter(UserTrade.tracking_kind == "WATCH", UserTrade.replay_marker_at.isnot(None)).scalar() or 0
+    out.append("حسب الحالة: " + ("، ".join(f"{k}={v}" for k, v in sorted(by_status.items())) or "-") + f"، بعلامة إعادة: {marked}")
     for r in rows:
         ev = session.query(UserTradeEvent.event_type, UserTradeEvent.event_timestamp).filter(
             UserTradeEvent.user_trade_id == r.id).order_by(UserTradeEvent.id.desc()).first()
