@@ -402,7 +402,7 @@ class HistoricalMarketReplayService:
                 continue
             if covered is not None and c.open_time != covered:
                 break  # a gap: nothing past it is evidence
-            if c.open_time > expires_at:  # live: now - published > max_age, checked BEFORE stop and target
+            if c.open_time + step > expires_at:  # live: every tick of this candle is past published + max_age (checked BEFORE stop and target)
                 return {"event": ("EXPIRED", None, c.open_time, False), "covered_until": covered}
             from .alert_service import price_condition_met as _touch  # the live predicate, not a copy
             stop_hit = stop is not None and _touch(side, c.low, c.high, stop, "SL")
