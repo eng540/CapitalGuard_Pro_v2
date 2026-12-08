@@ -137,3 +137,23 @@ def test_partial_window_at_ratio_one_is_still_adopted(db_session, monkeypatch):
     """A minute-grid off-by-one, not missing data: it alone is not a barrier."""
     offer, result = _stored_run_chain(db_session, monkeypatch, 886006, coverage_status="PARTIAL_WINDOW", coverage_ratio=1.0)
     assert offer["run"]["coverage_end"] is not None and result["gap"] == "PARTIAL"
+
+
+def _fresh_item(**kw):
+    """What the fresh-simulation branch of auto_progress_canonical_batch puts in the item (coverage_end already present)."""
+    return {"signal_id": 5, "replay_run_id": 9, "coverage_end": "2025-01-01T12:09:00", "lifecycle_status": "ACTIVE_POSITION",
+            "coverage_status": "FULL", "coverage_ratio": 1.0, **kw}
+
+
+def test_fresh_item_with_ratio_below_one_is_not_adopted(db_session):
+    assert h._run_for_offer(db_session, _fresh_item(coverage_ratio=0.9))["coverage_end"] is None
+
+
+def test_fresh_item_with_gapped_or_unavailable_coverage_is_not_adopted(db_session):
+    assert h._run_for_offer(db_session, _fresh_item(coverage_status="GAPPED"))["coverage_end"] is None
+    assert h._run_for_offer(db_session, _fresh_item(coverage_status="UNAVAILABLE"))["coverage_end"] is None
+
+
+def test_fresh_item_with_full_coverage_or_partial_window_at_ratio_one_keeps_its_end(db_session):
+    assert h._run_for_offer(db_session, _fresh_item())["coverage_end"] == "2025-01-01T12:09:00"
+    assert h._run_for_offer(db_session, _fresh_item(coverage_status="PARTIAL_WINDOW"))["coverage_end"] == "2025-01-01T12:09:00"
