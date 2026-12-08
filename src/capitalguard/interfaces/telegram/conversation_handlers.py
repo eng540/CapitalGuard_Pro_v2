@@ -664,6 +664,14 @@ async def creation_timeout_handler(update: Update, context: ContextTypes.DEFAULT
         await message.reply_text("⌛ انتهت جلسة إنشاء التوصية لعدم وجود نشاط. ارسل /newrec لبدء جلسة جديدة.")
     return ConversationHandler.END
 
+async def _alert_edit_failed(query) -> None:
+    """The card edit failed (safe_edit_message returned False): tell the user instead of leaving a dead-looking button."""
+    try:
+        await query.answer("⚠️ تعذّر تحديث البطاقة. أعد المحاولة أو ابدأ من جديد بـ /newrec.", show_alert=True)
+    except Exception as exc:
+        log.warning("review card alert failed (%s)", type(exc).__name__)
+
+
 @uow_transaction
 @require_active_user
 @require_analyst_user
@@ -677,8 +685,11 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
     update_creation_activity(context)
 
     draft = context.user_data.get(DRAFT_KEY)
-    if not draft or not draft.get("token"):
-        await safe_edit_message(query, text="❌ انتهت الجلسة. يرجى /newrec للبدء من جديد.")
+    _draft_present = bool(draft and draft.get("token"))
+    log.info("review_handler: callback received draft_present=%s input_mode=%s", _draft_present, (draft or {}).get("input_mode"))
+    if not _draft_present:
+        if not await safe_edit_message(query, text="❌ انتهت الجلسة. يرجى /newrec للبدء من جديد."):
+            await _alert_edit_failed(query)
         return ConversationHandler.END
 
     try:
@@ -687,6 +698,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
         params = callback_data.get('params', [])
         token_in_callback = params[0] if params else None
         short_token = draft["token"][:12]
+        log.info("review_handler: action=%s token_match=%s", action, token_in_callback == short_token)
 
         if not token_in_callback or token_in_callback != short_token:
             await safe_edit_message(query, text="❌ جلسة منتهية الصلاحية.")
@@ -723,15 +735,18 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
             selected_ids = context.user_data.setdefault(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in all_channels if ch.is_active})
             keyboard = build_channel_picker_keyboard(draft['token'], all_channels, selected_ids)
-            await safe_edit_message(query, text="📢 <b>اختر القنوات للنشر</b>", reply_markup=keyboard)
+            if not await safe_edit_message(query, text="📢 <b>اختر القنوات للنشر</b>", reply_markup=keyboard):
+                await _alert_edit_failed(query)
             return AWAITING_CHANNELS
 
         elif action == "add_notes":
-            await safe_edit_message(query, text="📝 <b>أضف ملاحظاتك</b>\nأرسل النص الآن:")
+            if not await safe_edit_message(query, text="📝 <b>أضف ملاحظاتك</b>\nأرسل النص الآن:"):
+                await _alert_edit_failed(query)
             return AWAITING_NOTES
 
         elif action == "cancel":
-            await safe_edit_message(query, text="❌ تم إلغاء العملية.")
+            if not await safe_edit_message(query, text="❌ تم إلغاء العملية."):
+                await _alert_edit_failed(query)
             clean_creation_state(context)
             clear_stray_input_state(context)
             return ConversationHandler.END
