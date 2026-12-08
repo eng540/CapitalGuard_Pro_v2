@@ -1268,6 +1268,10 @@ class LifecycleService:
         if trade.status != UserTradeStatusEnum.WATCHLIST:
             raise ValueError("This tracked item has already ended and cannot be converted")
         trade.tracking_kind = "PERSONAL"
+        # Same plan-slot check a new personal creation applies (creation_service._shadow_tracked_rec_cap): shadow, it logs
+        # what the cap would decide and refuses nothing. Only on a real WATCH to PERSONAL transition (no-op paths returned above).
+        from capitalguard.application.services.creation_service import CreationService
+        CreationService._shadow_tracked_rec_cap(db_session, trade)
         db_session.add(UserTradeEvent(
             user_trade_id=trade.id,
             event_type="WATCH_CONVERTED",
