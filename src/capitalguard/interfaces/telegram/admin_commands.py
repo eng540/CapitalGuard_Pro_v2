@@ -931,6 +931,25 @@ async def watch_items_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await update.message.reply_text(text)
 
 
+async def protection_counts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /protection_counts prints counts of ACTIVE trades by profit-stop mode (no ids, no users)."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.historical_inspect_service import protection_counts
+    from capitalguard.infrastructure.db.uow import session_scope
+
+    def _run():
+        with session_scope() as s:
+            return protection_counts(s)
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("protection_counts failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر القراءة ({type(exc).__name__})."
+    await update.message.reply_text(text)
+
+
 async def db_defaults_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only, read-only. /db_defaults compares the live column defaults of 7 columns with the migration values (SELECT only)."""
     if not _is_admin(update.effective_chat.id):
@@ -1044,6 +1063,7 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_items", watch_items_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("protection_counts", protection_counts_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_replay", watch_replay_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("db_defaults", db_defaults_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))

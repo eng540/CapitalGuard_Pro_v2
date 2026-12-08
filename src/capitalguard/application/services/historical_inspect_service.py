@@ -159,6 +159,26 @@ def watch_items(session, limit: int = 10) -> str:
     return "\n".join(out)
 
 
+def protection_counts(session) -> str:
+    """Read-only COUNTS of ACTIVE recommendations that the strategy engine evaluates, for the owner admin chat. By profit-stop mode,
+    plus how many have a break-even rule and how many already have the stop at or beyond entry. SELECT only. Counts only: no ids, no users."""
+    from sqlalchemy import func
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
+
+    base = session.query(Recommendation).filter(Recommendation.status == RecommendationStatusEnum.ACTIVE)
+    active = base.count()
+    prot = base.filter(Recommendation.profit_stop_active.is_(True))
+    by_mode = dict(prot.with_entities(Recommendation.profit_stop_mode, func.count(Recommendation.id)).group_by(Recommendation.profit_stop_mode).all())
+    be = prot.filter(Recommendation.break_even_after_profit_pct.isnot(None)).count()
+    long_beyond = prot.filter(Recommendation.side == "LONG", Recommendation.stop_loss >= Recommendation.entry).count()
+    short_beyond = prot.filter(Recommendation.side == "SHORT", Recommendation.stop_loss <= Recommendation.entry).count()
+    modes = "، ".join(f"{k}={v}" for k, v in sorted(by_mode.items())) or "-"
+    return (f"صفقات ACTIVE: {active}، بحماية فعّالة: {sum(by_mode.values())}\n"
+            f"حسب الوضع: {modes}\n"
+            f"بقاعدة break-even: {be}\n"
+            f"وقفها عند/فوق الدخول أصلًا: LONG={long_beyond}، SHORT={short_beyond}")
+
+
 DB_DEFAULTS_EXPECTED = {
     ("ai_retry_jobs", "kind"): "FORWARD",
     ("channel_catalog", "is_active"): "true",
