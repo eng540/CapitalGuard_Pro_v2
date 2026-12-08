@@ -680,7 +680,7 @@ async def test_each_tick_gets_a_fresh_commit_bag(registry, monkeypatch):
 
 
 async def test_null_market_commit_signal_key_matches_the_index_key(registry, monkeypatch):
-    """A recommendation with a NULL market is indexed under asset:None (pre-existing). The commit signal must use the same
+    """A recommendation with a NULL market is indexed under asset:Futures (was asset:None until the NULL-market fix). The commit signal must use the same
     key, otherwise a post-commit raise on such an item would be signalled under the wrong symbol."""
     e = await _env(registry, True, status=RecommendationStatusEnum.PENDING, real_scheduler=True)
     try:
@@ -688,7 +688,7 @@ async def test_null_market_commit_signal_key_matches_the_index_key(registry, mon
         r.market = None
         e.s.commit()
         assert await e.svc.build_triggers_index()
-        key = "BTCUSDT:None"
+        key = "BTCUSDT:Futures"
         assert list(e.svc.active_triggers) == [key]
 
         async def boom(*a, **k):

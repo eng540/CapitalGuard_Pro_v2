@@ -43,6 +43,12 @@ def venue_of_key(key: str) -> str:
     return key.split(":", 1)[1] if ":" in key else FUTURES
 
 
+def index_market(value: Any) -> Any:
+    """Market for an index KEY: canonical_market, except that an absent (NULL/None) market is Futures. The price stream
+    already subscribes a NULL-market item as Futures; keying it 'SYMBOL:None' made it unmatchable (it never fired)."""
+    return FUTURES if value is None else canonical_market(value)
+
+
 def canonical_market(value: Any) -> Any:
     """Canonical market for index keys: a stored 'spot'/'SPOT'/'future' becomes 'Spot'/'Futures'.
     NULL and unknown values are returned unchanged (NULL keeps its current key; unknown stays unmatched and is
