@@ -1022,11 +1022,15 @@ async def _reply_chart_levels(message, db_session, db_user, reply, forwarded_inp
         preview = tsh.build_preview_from_chart_levels(levels, plaus, message.message_id, getattr(message, "date", None))
         tsh.clear_preview(context)
         context.user_data[tsh.PREVIEW_KEY] = preview
-        sent = await message.reply_html(
-            tsh.render_preview_card(preview),
-            reply_markup=tsh.preview_keyboard(preview),
-            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
-        )
+        try:
+            sent = await message.reply_html(
+                tsh.render_preview_card(preview),
+                reply_markup=tsh.preview_keyboard(preview),
+                reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+            )
+        except Exception:
+            tsh.clear_preview(context)  # no card reached the user: never leave an invisible live preview behind
+            raise
         preview["card_message_id"] = getattr(sent, "message_id", None)
         return
     await message.reply_text(
