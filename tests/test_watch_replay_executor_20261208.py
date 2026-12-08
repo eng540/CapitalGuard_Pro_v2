@@ -204,3 +204,11 @@ def test_both_writers_take_the_row_lock():
     import inspect
     for fn in (LifecycleService._write_replay_marker, LifecycleService._write_replay_partial):
         assert "with_for_update()" in inspect.getsource(fn)
+
+
+def test_coverage_one_minute_short_of_now_is_still_complete_but_two_is_partial(db_session, life):
+    # the last CLOSED candle opens at floor(now) - 1m, so covered_until == floor(now); one minute less is tolerated (provider lag)
+    a = _watch(db_session, 94050)
+    assert _run(life, a, Prov(_full()[:9]))["status"] == "MARKED"                    # covered_until = now - 1m
+    b = _watch(db_session, 94051)
+    assert _run(life, b, Prov(_full()[:8]))["status"] == "PARTIAL"                   # now - 2m
