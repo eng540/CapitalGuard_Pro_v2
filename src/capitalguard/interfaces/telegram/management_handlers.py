@@ -589,6 +589,33 @@ class PortfolioController:
             _log_swallowed(log, "management_handlers:public_refresh", e, level=logging.ERROR)
             await query.answer("⚠️ Update Failed")
 
+ORPHAN_CREATION_NOTICE = "⚠️ هذه المعاينة لم تعد صالحة. أرسل /newrec للبدء من جديد."
+
+
+async def _answer_orphan_creation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A creation-flow button (review card, channel picker, wizard step) is owned by the creation conversation (group 0).
+    Its state lives in memory and is cleared at startup, while the draft is restored from persisted user_data, so after a
+    restart nothing answered the button at all. Answer it unless the conversation is live or the handler already answered
+    (it records the callback id first; this group runs after it for the same update, even when the conversation ended)."""
+    from capitalguard.interfaces.telegram.conversation_handlers import REVIEW_ANSWERED_KEY, _creation_conversation_active
+    query = update.callback_query
+    if query is None:
+        return
+    if context.user_data.get(REVIEW_ANSWERED_KEY) == getattr(query, "id", None):
+        context.user_data.pop(REVIEW_ANSWERED_KEY, None)
+        return
+    if _creation_conversation_active(update, context):
+        return
+    try:
+        await query.answer(ORPHAN_CREATION_NOTICE, show_alert=True)
+    except Exception as _e:
+        log.warning("orphan creation callback: could not answer error_type=%s", type(_e).__name__)
+
+
+async def on_orphan_wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _answer_orphan_creation_callback(update, context)
+
+
 class ActionRouter:
     @classmethod
     async def dispatch(cls, update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user):
@@ -609,6 +636,10 @@ class ActionRouter:
                 await query.answer("🚫 Permission Denied: Analysts only.", show_alert=True)
                 return
 
+        # Channel-picker buttons belong to the creation conversation; the router has no branch for them.
+        if data.namespace == CallbackNamespace.PUBLICATION.value:
+            return await _answer_orphan_creation_callback(update, context)
+
         # Normal Private Chat Handling
         if data.namespace == CallbackNamespace.MGMT.value:
             if data.action == ManagementAction.HUB.value: return await PortfolioController.show_hub(update, context, db_session, db_user)
@@ -625,13 +656,12 @@ class ActionRouter:
                 ManagementAction.SET_FIXED.value, ManagementAction.SET_TRAILING.value,
                 ManagementAction.CLOSE_MANUAL.value, "add_notes"
             ]
-            if data.namespace == CallbackNamespace.RECOMMENDATION.value and data.action in ("add_notes", ManagementAction.CANCEL_STRATEGY.value) and data.get_int(0) is None:
-                # Review-card "Add Notes" carries a creation draft token, not a recommendation id. The creation
-                # conversation (group 0) owns it; taking it here stored a management input state with no rec id,
+            if data.namespace == CallbackNamespace.RECOMMENDATION.value and data.action in ("add_notes", "publish", "choose_channels", ManagementAction.CANCEL_STRATEGY.value) and data.get_int(0) is None:
+                # Review-card buttons (Add Notes, Publish Now, Cancel Creation) carry a creation draft token, not a recommendation id.
+                # The creation conversation (group 0) owns them; taking Add Notes here stored a management input state with no rec id,
                 # so the notes reply was read as a management edit and failed with "Not found".
-                from capitalguard.interfaces.telegram.conversation_handlers import DRAFT_KEY
-                if not context.user_data.get(DRAFT_KEY):
-                    await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
+                # Only the live conversation owns these buttons: see _answer_orphan_creation_callback.
+                await _answer_orphan_creation_callback(update, context)
                 return
             if data.action in INPUT_ACTIONS:
                 return await PortfolioController.handle_edit_selection(update, context, db_session, db_user, data)
@@ -803,6 +833,9 @@ def register_management_handlers(app: Application):
     # Standard Protected Handlers
     app.add_handler(CallbackQueryHandler(on_callback, pattern=rf"^(?:{CallbackNamespace.MGMT.value}|{CallbackNamespace.RECOMMENDATION.value}|{CallbackNamespace.POSITION.value}|{CallbackNamespace.EXIT_STRATEGY.value}|{CallbackNamespace.PUBLICATION.value}):"), group=1)
     
+    # Wizard steps of the creation conversation (method/asset/side/market/type): answered here only when no live conversation owns them.
+    app.add_handler(CallbackQueryHandler(on_orphan_wizard_callback, pattern=r"^(?:method_|asset_|side_|market_|type_)"), group=1)
+
     # ✅ SECURITY FIX: Only listen to text in PRIVATE chats.
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text_input), group=2)
 

@@ -107,7 +107,8 @@ def test_review_add_notes_with_a_live_draft_is_left_to_the_creation_conversation
     # so the notes reply failed with "Not found". Now it stores no state and edits nothing.
     ctx = _ctx()
     ctx.user_data["rec_creation_draft"] = {"token": "t" * 20}
-    q, edit = _dispatch_add_notes(world, ctx)
+    with patch("capitalguard.interfaces.telegram.conversation_handlers._creation_conversation_active", return_value=True):
+        q, edit = _dispatch_add_notes(world, ctx)
     assert not [v for v in ctx.user_data.values() if isinstance(v, dict) and v.get("action") == "add_notes"]
     edit.assert_not_awaited()
     q.answer.assert_not_awaited()

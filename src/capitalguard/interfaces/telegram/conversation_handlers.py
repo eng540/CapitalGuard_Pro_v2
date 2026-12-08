@@ -154,6 +154,7 @@ AWAIT_SIGNAL_TEXT = AWAIT_USER_TRADE_CLOSE_PRICE + 1
 
 # --- Creation Keys ---
 DRAFT_KEY = "rec_creation_draft"
+REVIEW_ANSWERED_KEY = "_review_cb_answered"
 CHANNEL_PICKER_KEY = "channel_picker_selection"
 LAST_ACTIVITY_KEY_CREATION = "last_creation_activity"
 CREATION_MENU_CHAT_ID_KEY = "rec_creation_menu_chat_id"
@@ -670,6 +671,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
     """معالجة مراجعة التوصية."""
     query = update.callback_query
     await query.answer()
+    context.user_data[REVIEW_ANSWERED_KEY] = getattr(query, "id", None)  # tells the management router (group 1) this callback was answered here
     if await handle_timeout(update, context, CONVERSATION_TIMEOUT_CREATION, LAST_ACTIVITY_KEY_CREATION, clean_creation_state):
         return ConversationHandler.END
     update_creation_activity(context)
@@ -747,6 +749,7 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
     """معالجة اختيار القنوات - الإصدار النهائي المصحح."""
     query = update.callback_query
     await query.answer()
+    context.user_data[REVIEW_ANSWERED_KEY] = getattr(query, "id", None)  # see review_handler
     if await handle_timeout(update, context, CONVERSATION_TIMEOUT_CREATION, LAST_ACTIVITY_KEY_CREATION, clean_creation_state):
         return ConversationHandler.END
     update_creation_activity(context)
