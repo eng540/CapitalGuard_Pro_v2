@@ -1,5 +1,5 @@
-"""P3: WATCH follows to the full close behind WATCH_FULL_TRACKING_ENABLED (default OFF). OFF = unchanged (ends at the first target).
-ON = every target touch before the last is its own non-terminal event; the item ends at the stop, the LAST target or age."""
+"""P3 (the switch is removed; this is the one behaviour): every target touch before the last is its own non-terminal event;
+the item ends at the stop, the LAST target or age."""
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from capitalguard.application.services import alert_service as alert_module
-from capitalguard.application.services.alert_service import AlertService, watch_full_tracking_enabled
+from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatus
 from tests.test_watch_expiry_sweep_20261208 import _state, _watch, life  # noqa: F401
@@ -40,59 +40,43 @@ def _tick(low, high, processed=(), targets=TPS, side="LONG", stop=D("90")):
     return life_.calls
 
 
-@pytest.fixture
-def on(monkeypatch):
-    monkeypatch.setenv("WATCH_FULL_TRACKING_ENABLED", "1")
-
-
-def test_default_is_off_and_off_ends_at_the_first_target(monkeypatch):
-    monkeypatch.delenv("WATCH_FULL_TRACKING_ENABLED", raising=False)
-    assert watch_full_tracking_enabled() is False
-    assert _tick(95, 111) == [("END", "TARGET_REACHED", D("110"), None)]
-
-
-@pytest.mark.parametrize("v,want", [("1", True), ("true", True), ("ON", True), (" yes ", True), ("0", False), ("", False), ("off", False)])
-def test_flag_parsing(monkeypatch, v, want):
-    monkeypatch.setenv("WATCH_FULL_TRACKING_ENABLED", v)
-    assert watch_full_tracking_enabled() is want
-
-
-def test_on_first_target_is_recorded_not_terminal(on):
+def test_first_target_is_recorded_not_terminal():
     assert _tick(95, 111) == [("TP", 1, D("110"))]
 
 
-def test_on_second_target_after_the_first(on):
+def test_second_target_after_the_first():
     assert _tick(105, 121, processed={"WATCH_TP1_HIT"}) == [("TP", 2, D("120"))]
 
 
-def test_on_last_target_ends_with_full_detail(on):
+def test_last_target_ends_with_full_detail():
     assert _tick(105, 131, processed={"WATCH_TP1_HIT", "WATCH_TP2_HIT"}) == [
         ("END", "TARGET_REACHED", D("130"), {"tracking": "FULL", "targets_total": 3})]
 
 
-def test_on_one_wide_candle_records_every_target_in_order_then_ends(on):
+def test_one_wide_candle_records_every_target_in_order_then_ends():
     assert _tick(95, 135) == [("TP", 1, D("110")), ("TP", 2, D("120")), ("END", "TARGET_REACHED", D("130"), {"tracking": "FULL", "targets_total": 3})]
 
 
-def test_on_a_target_not_touched_stops_the_walk(on):
+def test_a_target_not_touched_stops_the_walk():
     assert _tick(95, 105) == []
     assert _tick(95, 115, processed={"WATCH_TP1_HIT"}) == []          # TP2 not reached: nothing new, TP3 never looked at
 
 
-def test_on_stop_after_a_target_ends_as_a_stop_and_a_tie_goes_to_the_stop(on):
+def test_stop_after_a_target_ends_as_a_stop_and_a_tie_goes_to_the_stop():
     assert _tick(89, 105, processed={"WATCH_TP1_HIT"})[0][:2] == ("END", "STOP_TOUCHED")
     assert _tick(89, 111)[0][:2] == ("END", "STOP_TOUCHED")             # stop and TP1 in one candle: stop wins, no target recorded
     assert _tick(89, 111) == [("END", "STOP_TOUCHED", D("90"), None)]
 
 
-def test_on_short_side(on):
+def test_short_side():
     sh = [{"price": D("90")}, {"price": D("80")}]
     assert _tick(89, 105, targets=sh, side="SHORT", stop=D("110")) == [("TP", 1, D("90"))]
     assert _tick(79, 85, targets=sh, side="SHORT", stop=D("110"), processed={"WATCH_TP1_HIT"})[0][:2] == ("END", "TARGET_REACHED")
 
 
-def test_on_a_single_target_item_behaves_exactly_like_off(on):
-    assert _tick(95, 111, targets=[{"price": D("110")}]) == [("END", "TARGET_REACHED", D("110"), None)]
+def test_a_single_target_item_ends_at_its_only_target():
+    assert _tick(95, 111, targets=[{"price": D("110")}]) == [
+        ("END", "TARGET_REACHED", D("110"), {"tracking": "FULL", "targets_total": 1})]
 
 
 # ---- the writers (real rows) ----
@@ -126,6 +110,6 @@ def test_the_channel_evaluation_ignores_the_target_events(db_session):
     assert "WATCH_TP1_HIT" not in P._WATCH_END_EVENTS
 
 
-def test_on_targets_are_taken_in_order_a_later_one_never_counts_before_an_earlier_one(on):
+def test_targets_are_taken_in_order_a_later_one_never_counts_before_an_earlier_one():
     odd = [{"price": D("130")}, {"price": D("110")}, {"price": D("120")}]          # out of order: TP1 (130) not reached yet
     assert _tick(95, 125, targets=odd) == []

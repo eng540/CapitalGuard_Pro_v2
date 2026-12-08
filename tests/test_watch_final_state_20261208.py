@@ -1,5 +1,6 @@
-"""M3 WATCH final state (Waffar's conditions): a WATCH item ends CANCELLED (never CLOSED/ACTIVATED, no PnL) by a stop touch,
-the first target touch, or age, written only by lifecycle_service; the alert engine only reports which one happened."""
+"""M3 WATCH final state: a WATCH item ends CANCELLED (never CLOSED/ACTIVATED, no PnL) by a stop touch, the LAST target touch
+(P3: earlier targets are their own WATCH_TP events), or age, written only by lifecycle_service; the alert engine only reports
+which one happened."""
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -19,10 +20,13 @@ NOW = datetime.now(timezone.utc)
 
 class _Life:
     def __init__(self):
-        self.terminal, self.invalidated, self.activated = [], [], []
+        self.terminal, self.invalidated, self.activated, self.targets = [], [], [], []
 
-    async def process_watch_terminal_event(self, item_id, reason, price=None):
+    async def process_watch_terminal_event(self, item_id, reason, price=None, **kw):
         self.terminal.append((item_id, reason, price))
+
+    async def process_watch_target_event(self, item_id, index, price):
+        self.targets.append((item_id, index, price))
 
     async def process_user_trade_invalidation_event(self, item_id, price):
         self.invalidated.append(item_id)
@@ -52,10 +56,14 @@ def test_short_side_mirrors():
     assert _eval("WATCH", "100", "89", side="SHORT", entry="100", stop="110", targets=("90",)).terminal == [(7, "TARGET_REACHED", D("90"))]
 
 
-def test_first_target_touch_reports_target_reached_with_that_price():
-    assert _eval("WATCH", "110", "100").terminal == [(7, "TARGET_REACHED", D("110"))]
+def test_an_earlier_target_touch_is_recorded_and_only_the_last_ends_it():
+    """P3: the first of two targets is its own WATCH_TP event, not an ending; the last target ends it with its price."""
+    life = _eval("WATCH", "110", "100")
+    assert life.terminal == [] and life.targets == [(7, 1, D("110"))]
+    assert _eval("WATCH", "120", "100").terminal == [(7, "TARGET_REACHED", D("120"))]
     assert _eval("WATCH", "109.99", "100").terminal == []
-    assert _eval("WATCH", "125", "100").terminal == [(7, "TARGET_REACHED", D("110"))]     # TP1 is the terminal target, once
+    wide = _eval("WATCH", "125", "100")                                                  # one wide candle crosses both targets
+    assert wide.targets == [(7, 1, D("110"))] and wide.terminal == [(7, "TARGET_REACHED", D("120"))]  # TP1 event, the last ends it
 
 
 def test_stop_wins_a_same_candle_tie_with_a_target():

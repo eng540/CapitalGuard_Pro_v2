@@ -1345,19 +1345,34 @@ class LifecycleService:
             return False
         return True
 
-    async def process_watch_target_event(self, item_id: int, index: int, price: Decimal) -> bool:
-        """P3 (flag ON only): a NON-terminal WATCH target touch (every target before the last). Appends WATCH_TP{index}_HIT once per
-        item (checked under the row lock, so a repeat or a race writes nothing twice). Never changes the status and never closes the
-        item; the same row guards and the same replay boundary as the terminal writer (LIVE owns the marker and after)."""
+    async def process_watch_target_event(self, item_id: int, index: int, price: Decimal,
+                                         event_time: Optional[datetime] = None, source: str = "LIVE") -> bool:
+        """P3 (the switch is removed; this is the one behaviour): a NON-terminal WATCH target touch (every target before the last).
+        Appends WATCH_TP{index}_HIT once per item (checked under the row lock, so a repeat or a race writes nothing twice). Never
+        changes the status and never closes the item; the same row guards and the same replay boundary as the terminal writer
+        (LIVE owns the marker and after, REPLAY strictly before it). With event_time (a replayed touch, e.g. the Follow gap fill)
+        the event is written under its unique key at its OWN time, so a retry is a no-op."""
+        if source not in ("LIVE", "REPLAY"):
+            raise ValueError("Unknown WATCH event source.")
+        if source == "REPLAY" and event_time is None:
+            raise ValueError("A replayed WATCH event needs its own event time.")
         event_type = f"WATCH_TP{int(index)}_HIT"
         with session_scope() as s:
             trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
             if trade is None or trade.is_personal or trade.status != UserTradeStatusEnum.WATCHLIST:
                 return False
             now = datetime.now(timezone.utc)
+            at = event_time or now
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
             marker = trade.replay_marker_at
-            if marker is not None and now < (marker if marker.tzinfo else marker.replace(tzinfo=timezone.utc)):
-                return False
+            if marker is not None:
+                marker = marker if marker.tzinfo else marker.replace(tzinfo=timezone.utc)
+                if (source == "REPLAY" and at >= marker) or (source == "LIVE" and now < marker):
+                    return False
+            if event_time is not None:
+                return self.add_keyed_event(s, trade, event_type, at,
+                                            {"index": int(index), "price": str(price), "at": at.isoformat(), "tracking": "FULL"})
             if any(e.event_type == event_type for e in trade.events):
                 return False
             s.add(UserTradeEvent(user_trade_id=trade.id, event_type=event_type,
@@ -1431,8 +1446,10 @@ class LifecycleService:
         """PR3 gap fill: continue the historical run of `signal_id` over `candles` (the minutes between its coverage end and now) with the
         ONE evaluator, replay_candles, resuming from the state the stored events give (the engine's own `initial_state` mechanism).
         It runs inside a SAVEPOINT that is rolled back, so no historical event is written; only the verdict is read.
-        Returns {"status": "OPEN"} or {"status": "ENDED", "reason": STOP_TOUCHED|TARGET_REACHED, "price", "at"}. A stop wins over a target (replay_candles, called
-        without a run id as here, records a stop+target candle as SL, the conservative reading; it never emits AMBIGUOUS in this call); the first target ends it (the WATCH rule)."""
+        Returns {"status": "OPEN", "tp_events"} or {"status": "ENDED", "reason": STOP_TOUCHED|TARGET_REACHED, "price", "at", "tp_events"}.
+        A stop wins over a target (replay_candles, called without a run id as here, records a stop+target candle as SL, the conservative
+        reading; it never emits AMBIGUOUS in this call). P3: only the LAST target ends it; every earlier target touch is returned in
+        tp_events ({"index", "price", "at"}) so the caller records each as its own WATCH_TP{index}_HIT event after the commit."""
         from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
         from capitalguard.application.services.adaptive_historical_replay import LifecycleState
         from capitalguard.infrastructure.db.models import HistoricalSignalEvent
@@ -1454,12 +1471,18 @@ class LifecycleService:
             seen = [(e.event_type, e.event_timestamp, e.price) for e in events]
         finally:
             sp.rollback()
+        tp_events = []
         for kind, at, price in seen:
             if kind == "SL":
-                return {"status": "ENDED", "reason": "STOP_TOUCHED", "price": Decimal(str(price)) if price is not None else stop, "at": at}
+                return {"status": "ENDED", "reason": "STOP_TOUCHED", "price": Decimal(str(price)) if price is not None else stop, "at": at,
+                        "tp_events": tp_events}
             if kind.startswith("TP"):
-                return {"status": "ENDED", "reason": "TARGET_REACHED", "price": Decimal(str(price)) if price is not None else None, "at": at}
-        return {"status": "OPEN"}
+                idx = int(kind[2:]) if kind[2:].isdigit() else len(tp_events) + 1
+                tp_events.append({"index": idx, "price": Decimal(str(price)) if price is not None else None, "at": at})
+                if idx >= len(levels):
+                    return {"status": "ENDED", "reason": "TARGET_REACHED", "price": Decimal(str(price)) if price is not None else None,
+                            "at": at, "tp_events": tp_events}
+        return {"status": "OPEN", "tp_events": tp_events}
 
     @staticmethod
     def adopt_historical_run_boundary(session, item_id: int, covered_until: datetime) -> bool:

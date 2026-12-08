@@ -68,13 +68,6 @@ if False:
     from .price_service import PriceService
 
 log = logging.getLogger(__name__)
-def watch_full_tracking_enabled() -> bool:
-    """P3 switch (default OFF). OFF: a WATCH item ends at the stop, the FIRST target or age (unchanged). ON: it records each target
-    touch as its own event and ends at the stop, the LAST target or age. Read per tick, so a restart with the variable flips it."""
-    import os
-    return os.getenv("WATCH_FULL_TRACKING_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
-
-
 WATCH_MAX_AGE = timedelta(days=30)   # M3: a WATCH item older than this (from the original post time) ends CANCELLED/EXPIRED
 
 # ── Constants ──────────────────────────────────────────────────────────────
@@ -1758,18 +1751,17 @@ class AlertService:
 
                     if trigger.get("tracking_kind") == "WATCH":
                         # M3: a WATCH item is never invalidated, closed or activated (lifecycle refuses those too); it ends
-                        # CANCELLED by exactly one of: expiry by age, a stop touch, the first target touch. A stop wins a
-                        # same-candle tie with a target (the order inside a candle is unknown).
-                        _tp1 = (trigger.get("targets") or [None])[0]
+                        # CANCELLED by exactly one of: expiry by age, a stop touch, the LAST target touch. A stop wins a
+                        # same-candle tie with a target (the order inside a candle is unknown). P3 (the switch is removed:
+                        # this is the one behaviour): every target touch before the last is its own WATCH_TP{i}_HIT event.
+                        # Ascending order, so one wide candle that crosses several targets records them all before the ending.
                         if published_at and datetime.now(timezone.utc) - published_at > WATCH_MAX_AGE:
                             await self.lifecycle_service.process_watch_terminal_event(item_id, "EXPIRED")
                             self._mark_mutated(trigger)
                         elif self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
                             await self.lifecycle_service.process_watch_terminal_event(item_id, "STOP_TOUCHED", sl_price)
                             self._mark_mutated(trigger)
-                        elif watch_full_tracking_enabled() and len(trigger.get("targets") or []) > 1:
-                            # P3 (flag ON): every target touch is its own event; the item ends at the LAST target. Ascending order,
-                            # so one wide candle that crosses several targets records them all before the ending.
+                        else:
                             _tps = trigger.get("targets") or []
                             for _i, _t in enumerate(_tps, 1):
                                 if f"WATCH_TP{_i}_HIT" in processed_events:
@@ -1783,9 +1775,6 @@ class AlertService:
                                 else:
                                     await self.lifecycle_service.process_watch_target_event(item_id, _i, _price)
                                 self._mark_mutated(trigger)
-                        elif _tp1 is not None and self._is_price_condition_met(side, low_price, high_price, Decimal(str(_tp1.get("price"))), "TP"):
-                            await self.lifecycle_service.process_watch_terminal_event(item_id, "TARGET_REACHED", Decimal(str(_tp1.get("price"))))
-                            self._mark_mutated(trigger)
                     elif "INVALIDATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, sl_price, "SL"
                     ):
