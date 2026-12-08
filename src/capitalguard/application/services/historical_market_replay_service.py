@@ -388,6 +388,31 @@ class HistoricalMarketReplayService:
     def _candle_stop_hit(side: str | None, candle: MarketCandle, stop: Decimal) -> bool:
         return HistoricalMarketReplayService._range_stop_hit(side, candle.high, candle.low, stop)
 
+    @staticmethod
+    def replay_watch_candles(side, stop, first_target, candles, published_at, max_age, step=timedelta(minutes=1)):
+        """M4.3: pure walk of a WATCH item over candles (no I/O). Same rules as the live WATCH branch: the first
+        terminal touch wins, a stop beats a target inside one candle, the 30-day age ends it from the ORIGINAL post time.
+        Only candles that open at or after the post time count (the candle holding the post is skipped, conservative).
+        Returns {"event": None | (reason, price, event_time, ambiguous), "covered_until": datetime | None}.
+        covered_until is the first instant NOT covered, the replay marker when no event was found."""
+        covered = None
+        expires_at = published_at + max_age
+        for c in sorted(candles, key=lambda x: x.open_time):
+            if c.open_time < published_at:
+                continue
+            if covered is not None and c.open_time != covered:
+                break  # a gap: nothing past it is evidence
+            if c.open_time > expires_at:
+                return {"event": ("EXPIRED", None, expires_at, False), "covered_until": covered}
+            stop_hit = stop is not None and HistoricalMarketReplayService._range_stop_hit(side, c.high, c.low, stop)
+            tp_hit = first_target is not None and HistoricalMarketReplayService._range_target_hit(side, c.high, c.low, first_target)
+            if stop_hit:
+                return {"event": ("STOP_TOUCHED", stop, c.open_time, bool(tp_hit)), "covered_until": covered}
+            if tp_hit:
+                return {"event": ("TARGET_REACHED", first_target, c.open_time, False), "covered_until": covered}
+            covered = c.open_time + step
+        return {"event": None, "covered_until": covered}
+
     def _signal_levels(self, session: Session, signal_id: int):
         signal = session.get(HistoricalSignal, signal_id)
         if signal is None:
