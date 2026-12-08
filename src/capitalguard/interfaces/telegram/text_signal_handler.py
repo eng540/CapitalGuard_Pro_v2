@@ -269,7 +269,8 @@ def _fmt(value: Any) -> str:
     if value in (None, "", []):
         return "—"
     if isinstance(value, (int, float, Decimal)):
-        return _h(format(Decimal(str(value)), "f"))
+        # Trailing zeros are noise ('1422.10000000' from a Decimal column); normalize() drops them, 'f' avoids exponents.
+        return _h(format(Decimal(str(value)).normalize(), "f"))
     return _h(str(value))
 
 
