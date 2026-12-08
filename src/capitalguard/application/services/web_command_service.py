@@ -18,7 +18,7 @@ from capitalguard.application.services.operational_admission_service import Oper
 from capitalguard.application.services.operational_decision_service import OperationalDecisionService
 from capitalguard.config import settings
 from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch, HistoricalSignal, HistoricalSignalEvidence, HistoricalSignalMaterialization, UserTrade, UserTradeStatusEnum, WebCommandAudit
-from capitalguard.infrastructure.db.repository import UserRepository
+from capitalguard.infrastructure.db.repository import UserRepository, user_trade_market
 
 
 logger = logging.getLogger(__name__)
@@ -709,7 +709,7 @@ class WebCommandService:
             raise WebCommandError("Continuum UserTrade is not pending activation")
         if lifecycle_service is None or price_service is None:
             raise WebCommandError("Continuum activation services unavailable")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
+        live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         try:
@@ -788,7 +788,7 @@ class WebCommandService:
             raise WebCommandError("UserTrade is already cancelled")
         if trade.status != UserTradeStatusEnum.ACTIVATED:
             raise WebCommandError("Pending UserTrade must be cancelled without a market price")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
+        live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         closed_trade = await lifecycle_service.close_user_trade_async(
@@ -922,7 +922,7 @@ class WebCommandService:
         remaining_percent = Decimal(str(trade.open_size_percent))
         if requested_percent >= remaining_percent:
             raise WebCommandError("Partial close percentage must be less than the remaining open size; use full close")
-        live_price = await price_service.get_cached_price(trade.asset, "Futures", force_refresh=True, allow_coingecko=False)
+        live_price = await price_service.get_cached_price(trade.asset, user_trade_market(trade), force_refresh=True, allow_coingecko=False)
         if not isinstance(live_price, (int, float)) or live_price <= 0:
             raise WebCommandError("Trusted market price is unavailable; UserTrade was not changed")
         updated_trade = await lifecycle_service.partial_close_user_trade_async(
