@@ -88,6 +88,24 @@ def test_target_event_is_written_once_and_never_closes(db_session, life):
     assert evs == ["WATCH_TP1_HIT"] and row.status == UserTradeStatus.WATCHLIST and row.closed_at is None
 
 
+def test_a_replayed_touch_is_written_at_its_own_time_and_an_index_is_written_once_across_sources(db_session, life):
+    """REPLAY writes WATCH_TP{i}_HIT under its own minute; the same index is written once across LIVE and REPLAY
+    (a live touch first, then the gap fill, or two replay runs with different minutes, never write it twice)."""
+    t = _watch(db_session, 96006, targets=[{"price": "110"}, {"price": "120"}], original_published_at=PUB)
+    at = PUB + timedelta(minutes=3)
+    assert asyncio.run(life.process_watch_target_event(t.id, 1, D("110"), event_time=at, source="REPLAY")) is True
+    db_session.expire_all()
+    ev = db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == t.id).one()
+    assert ev.event_type == "WATCH_TP1_HIT" and ev.event_data["at"] == at.isoformat() and ev.event_data["tracking"] == "FULL"
+    assert asyncio.run(life.process_watch_target_event(t.id, 1, D("110"), event_time=at + timedelta(minutes=1), source="REPLAY")) is False
+    assert asyncio.run(life.process_watch_target_event(t.id, 1, D("110"))) is False          # the live path finds it too
+    row, evs = _state(db_session, t)
+    assert evs == ["WATCH_TP1_HIT"] and row.status == UserTradeStatus.WATCHLIST
+    t2 = _watch(db_session, 96007, targets=[{"price": "110"}, {"price": "120"}], original_published_at=PUB)
+    assert asyncio.run(life.process_watch_target_event(t2.id, 1, D("110"))) is True           # live first ...
+    assert asyncio.run(life.process_watch_target_event(t2.id, 1, D("110"), event_time=PUB + timedelta(minutes=2), source="REPLAY")) is False  # ... blocks the replay
+
+
 def test_target_event_refuses_personal_closed_and_before_the_marker(db_session, life):
     p = _watch(db_session, 96002, tracking_kind="PERSONAL")
     c = _watch(db_session, 96003, status=UserTradeStatus.CANCELLED)

@@ -260,6 +260,12 @@ def test_a_press_without_a_run_end_warns_instead_of_staying_silent(registry):
     assert "⚠️" in text and "لم تُفحص" in text
 
 
+def test_the_ended_confirmation_names_the_last_target_not_the_first():
+    """P3: under the one behaviour a gap ENDED means the stop or the LAST target; the text must not say the first."""
+    text = h._follow_confirmation_text(1, COVER, "ENDED")
+    assert "الهدف الأخير" in text and "الهدف الأول" not in text
+
+
 def test_the_stored_offer_of_a_duplicate_shaped_item_carries_the_recovered_run(registry):
     s = registry()
     sig = _signal(s, 15, True)
@@ -337,3 +343,38 @@ def test_the_gap_target_events_are_written_after_the_commit_at_their_own_times(r
     a, k = calls[0]
     assert a[:3] == (t.id, 1, D("110"))
     assert k["event_time"] == COVER + M and k["source"] == "REPLAY"
+
+
+def test_an_ending_at_the_last_target_writes_no_target_event_for_it(registry):
+    """The last target is the ENDING (written by the terminal writer), never also a WATCH_TP event; only the earlier touches are."""
+    s = registry()
+    u, _ = _analyst(s, 884031)
+    sig = _signal2(s, 34)
+    t = UserTrade(user_id=u.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"),
+                  targets=[{"price": "110"}, {"price": "120"}], status=UserTradeStatus.WATCHLIST, tracking_kind="WATCH",
+                  original_published_at=PUB)
+    s.add(t)
+    s.commit()
+    tps, ends = [], []
+
+    class _L:
+        async def process_watch_target_event(self, *a, **k):
+            tps.append((a, k))
+
+        async def process_watch_terminal_event(self, *a, **k):
+            ends.append((a, k))
+
+    async def go():
+        run = {"signal_id": sig.id, "coverage_end": COVER.isoformat()}
+        now = COVER + 3 * M
+        marker, state = await h._adopt_run_boundary(s, t.id, run, _L(),
+                                                    provider=_Prov([_c(0, 95, 105), _c(1, 95, 111), _c(2, 95, 121)]), now=now)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert state == "ENDED" and tps == [] and ends == []                               # not before the commit
+        s.commit()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    asyncio.run(go())
+    assert [a[:2] for a, k in tps] == [(t.id, 1)] and tps[0][1]["event_time"] == COVER + M   # TP1 only, at its own minute
+    assert len(ends) == 1 and ends[0][0][1] == "TARGET_REACHED" and ends[0][1]["event_time"] == COVER + 2 * M

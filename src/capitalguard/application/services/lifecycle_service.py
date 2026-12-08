@@ -1370,11 +1370,11 @@ class LifecycleService:
                 marker = marker if marker.tzinfo else marker.replace(tzinfo=timezone.utc)
                 if (source == "REPLAY" and at >= marker) or (source == "LIVE" and now < marker):
                     return False
+            if any(e.event_type == event_type for e in trade.events):
+                return False
             if event_time is not None:
                 return self.add_keyed_event(s, trade, event_type, at,
                                             {"index": int(index), "price": str(price), "at": at.isoformat(), "tracking": "FULL"})
-            if any(e.event_type == event_type for e in trade.events):
-                return False
             s.add(UserTradeEvent(user_trade_id=trade.id, event_type=event_type,
                                  event_data={"index": int(index), "price": str(price), "at": now.isoformat(), "tracking": "FULL"}))
         return True
