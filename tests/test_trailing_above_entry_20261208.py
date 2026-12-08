@@ -53,10 +53,10 @@ def test_manual_edit_above_entry_is_still_refused_long_and_short():
 
 def test_trailing_move_beyond_entry_is_applied_long_and_short():
     life = _life(T)
-    _call(life, "100.2", from_trailing=True)
+    _call(life, "100.2", engine_mode="TRAILING")
     assert life.repo.get_for_update.return_value.stop_loss == D("100.2")
     life = _short_life()
-    _call(life, "99.8", from_trailing=True)
+    _call(life, "99.8", engine_mode="TRAILING")
     assert life.repo.get_for_update.return_value.stop_loss == D("99.8")
 
 
@@ -64,13 +64,13 @@ def test_closed_trade_is_still_refused_for_a_trailing_move():
     life = _life(T)
     life.repo.get_for_update.return_value.status = RecommendationStatus.CLOSED
     with pytest.raises(ValueError, match="Closed"):
-        _call(life, "100.2", from_trailing=True)
+        _call(life, "100.2", engine_mode="TRAILING")
 
 
 def test_event_mode_is_trailing_only_for_the_trailing_move():
     life = _life(T)
     session = MagicMock()
-    asyncio.run(life.update_sl_for_user_async(5, None, D("100.2"), session, from_trailing=True))
+    asyncio.run(life.update_sl_for_user_async(5, None, D("100.2"), session, engine_mode="TRAILING"))
     assert session.add.call_args[0][0].event_data["mode"] == "TRAILING"
     session = MagicMock()
     asyncio.run(life.update_sl_for_user_async(5, None, D("99"), session))
@@ -78,7 +78,7 @@ def test_event_mode_is_trailing_only_for_the_trailing_move():
 
 
 @pytest.mark.asyncio
-async def test_dispatch_marks_only_trailing_actions(db_session, monkeypatch):
+async def test_dispatch_passes_the_engine_mode_through(db_session, monkeypatch):
     user, rec, svc, life, closer = await _setup(db_session, monkeypatch)
     calls = []
 
@@ -90,7 +90,7 @@ async def test_dispatch_marks_only_trailing_actions(db_session, monkeypatch):
     await svc._dispatch_actions([MoveSLAction(rec_id=rec.id, new_sl=D("1670"), metadata={"mode": "TRAILING"})], trig)
     await svc._dispatch_actions([MoveSLAction(rec_id=rec.id, new_sl=D("1670"), metadata={"mode": "BREAK_EVEN"})], trig)
     await svc._dispatch_actions([MoveSLAction(rec_id=rec.id, new_sl=D("1670"), metadata=None)], trig)
-    assert [c["from_trailing"] for c in calls] == [True, False, False]
+    assert [c["engine_mode"] for c in calls] == ["TRAILING", "BREAK_EVEN", None]
 
 
 @pytest.mark.asyncio
