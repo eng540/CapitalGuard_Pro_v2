@@ -730,6 +730,8 @@ async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_T
             if origin is None:
                 raise ValueError("forward preview has no stored channel or publish time")
             text = render_forward_text(preview)
+            from capitalguard.interfaces.telegram.historical_forwarding_handler import record_forward_edit
+            record_forward_edit(db_session, db_user, preview)
         proxy_message = SimpleNamespace(
             text=text,
             caption=None,

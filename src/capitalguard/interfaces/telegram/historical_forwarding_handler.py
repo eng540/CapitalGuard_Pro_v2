@@ -1578,6 +1578,40 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     await query.message.reply_text(f"⚠️ {text}")
 
 
+def _plain(value):
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value if value is None or isinstance(value, (bool, int, float, str)) else str(value)
+
+
+def record_forward_edit(db_session, db_user, preview: dict) -> bool:
+    """v4.1 4d-4: an edit keeps the previous values and logs who/what/when before the simulation re-runs. Append-only list in the batch
+    metadata (no table; a failed simulation has no trade yet, so UserTradeEvent.event_data cannot hold it: departure declared in the PR).
+    Nothing is deleted. Returns False (and logs) when it could not be written; the caller still re-runs."""
+    try:
+        batch_id = preview.get("edit_batch_id")
+        batch = db_session.get(HistoricalImportBatch, int(batch_id)) if batch_id is not None else None
+        if batch is None or not db_user or batch.requested_by_user_id != db_user.id:
+            return False
+        fields = ("asset", "side", "entry", "stop_loss", "targets", "market", "entry_kind", "leverage", "notes")
+        after = _plain({k: preview.get(k) for k in fields})
+        md = dict(batch.metadata_json or {})
+        log_rows = list(md.get("edit_log") or [])
+        prior = _plain(preview.get("prior_values") or {})
+        if log_rows:
+            prior = log_rows[-1].get("after") or prior     # the previous edit's values are this edit's "before"
+        log_rows.append({"at": datetime.now(timezone.utc).isoformat(), "by_user_id": db_user.id, "before": prior, "after": after})
+        md["edit_log"] = log_rows
+        batch.metadata_json = md
+        db_session.flush()
+        return True
+    except Exception as exc:
+        log.warning("forward edit log failed: error_type=%s", type(exc).__name__)
+        return False
+
+
 async def _edit_press(query, context, db_session, db_user, batch_id: int) -> None:
     """Failed simulation -> the editable draft card from the stored reading (existing text_signal_handler builder and card). The
     edit buttons and «إعادة المحاكاة» there run the historical path again with the edited values."""
@@ -1594,6 +1628,8 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
         return
     await query.answer()
     preview = tsh.forward_preview_from_reading(offer.get("raw_text") or "", offer.get("reading") or {}, query.message.message_id, published, offer.get("channel"))
+    preview["edit_batch_id"] = batch_id
+    preview["prior_values"] = _plain(offer.get("reading") or {})
     await tsh.show_forward_draft(query.message, context, preview)
 
 

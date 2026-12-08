@@ -188,3 +188,67 @@ def test_edit_offer_needs_channel_time_and_text():
         sess.get.return_value = broken
         assert hfh._edit_offer_for_single_card(sess, [(data, rec, "PARSED")], "x") is None
     assert hfh._edit_offer_for_single_card(sess, [], "x") is None
+
+
+# ---- v4.1 4d-4: the previous values and an edit event are kept before the simulation re-runs ----
+def _batch_session(md=None, owner=1):
+    batch = SimpleNamespace(requested_by_user_id=owner, metadata_json=md)
+    s = MagicMock(); s.get.return_value = batch
+    return s, batch
+
+
+def test_edit_press_remembers_the_batch_and_the_prior_values():
+    shown = {}
+
+    async def fake_show(message, context, preview):
+        shown["p"] = preview
+    offer = {"reading": READING, "published_at": PUB.isoformat(), "raw_text": "raw", "channel": CH}
+    s, _ = _batch_session({"edit_offer": offer})
+    q = SimpleNamespace(answer=AsyncMock(), message=SimpleNamespace(message_id=4))
+    import pytest as _p
+    mp = _p.MonkeyPatch(); mp.setattr(tsh, "show_forward_draft", fake_show)
+    try:
+        asyncio.run(hfh._edit_press(q, SimpleNamespace(user_data={}), s, SimpleNamespace(id=1), 11))
+    finally:
+        mp.undo()
+    assert shown["p"]["edit_batch_id"] == 11 and shown["p"]["prior_values"]["entry"] == "47000"
+
+
+def test_record_forward_edit_appends_before_after_who_and_when():
+    s, batch = _batch_session({"edit_offer": {"x": 1}})
+    p = _preview(entry=Decimal("47500"), edit_batch_id=11, prior_values=dict(READING))
+    assert hfh.record_forward_edit(s, SimpleNamespace(id=1), p) is True
+    row = batch.metadata_json["edit_log"][0]
+    assert row["by_user_id"] == 1 and row["at"] and row["before"]["entry"] == "47000" and row["after"]["entry"] == "47500"
+    assert batch.metadata_json["edit_offer"] == {"x": 1}                # nothing existing is removed
+
+
+def test_a_second_edit_chains_from_the_first_edits_values_and_never_overwrites_it():
+    s, batch = _batch_session()
+    p = _preview(entry=Decimal("47500"), edit_batch_id=11, prior_values=dict(READING))
+    hfh.record_forward_edit(s, SimpleNamespace(id=1), p)
+    p["entry"] = Decimal("47800")
+    hfh.record_forward_edit(s, SimpleNamespace(id=1), p)
+    first, second = batch.metadata_json["edit_log"]
+    assert first["after"]["entry"] == "47500" and second["before"]["entry"] == "47500" and second["after"]["entry"] == "47800"
+
+
+@pytest.mark.parametrize("kw", [dict(edit_batch_id=None), dict(edit_batch_id=11)])
+def test_record_forward_edit_writes_nothing_without_a_batch_or_for_another_user(kw):
+    s, batch = _batch_session(owner=2)
+    if kw["edit_batch_id"] is None:
+        s.get.return_value = None
+    assert hfh.record_forward_edit(s, SimpleNamespace(id=1), _preview(**kw)) is False
+    assert batch.metadata_json is None
+
+
+def test_rerun_records_the_edit_before_it_replays(monkeypatch):
+    order = []
+    monkeypatch.setattr(hfh, "record_forward_edit", lambda *a, **k: order.append("log") or True)
+
+    async def fake(update, context, db_session, db_user, **kw):
+        order.append("replay")
+    monkeypatch.setattr(hfh, "direct_historical_forward_handler", fake)
+    upd, q = _upd()
+    asyncio.run(tsh._handoff_to_historical(upd, _ctx(), MagicMock(), SimpleNamespace(id=1), _preview(edit_batch_id=11)))
+    assert order == ["log", "replay"]
