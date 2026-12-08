@@ -153,6 +153,7 @@ def build_preview_from_chart_levels(chart_levels: Dict[str, Any], plaus: Optiona
         from capitalguard.application.services.chart_levels_card import _reason_line
         note.append(_reason_line(plaus))
     preview["entry_note"] = " | ".join(note) or None
+    preview["notes"] = preview["entry_note"]  # seeds the draft notes; the analyst reviews them before approval
     return preview
 
 

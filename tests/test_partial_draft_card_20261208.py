@@ -120,3 +120,45 @@ def test_redelivery_sends_no_second_card(monkeypatch):
     ctx = SimpleNamespace(user_data={})
     m = _run_reply(monkeypatch, SimpleNamespace(telegram_user_id=1), ctx, wrote=False)
     assert not m.html and not m.plain and tsh.PREVIEW_KEY not in ctx.user_data
+
+
+def test_unassigned_numbers_are_seeded_into_draft_notes():
+    p = build([L("0.0531", "unknown", "PRICE_ONLY")])
+    assert p["notes"] == p["entry_note"] and "0.0531" in p["notes"]
+    assert build([L("1", "target")])["notes"] is None
+
+
+def test_reply_failure_clears_the_preview(monkeypatch):
+    import pytest
+    monkeypatch.setattr(tsh, "_is_analyst_user", lambda *a, **k: True)
+    async def plaus(*a, **k): return {"status": "OK"}
+    monkeypatch.setattr("capitalguard.application.services.chart_plausibility.evaluate_chart_plausibility", plaus)
+    monkeypatch.setattr(hfh, "_write_chart_levels_record", lambda *a, **k: True)
+    monkeypatch.setattr(hfh, "PriceService", lambda: None)
+
+    class Bad(Msg):
+        async def reply_html(self, text, **k): raise RuntimeError("send failed")
+    ctx = SimpleNamespace(user_data={})
+    reply = {"chart_levels": {"asset": "ERAUSDT", "levels": [L("0.0531", "target")]}}
+    with pytest.raises(RuntimeError):
+        asyncio.run(hfh._reply_chart_levels(Bad(), None, SimpleNamespace(telegram_user_id=1), reply,
+                                            SimpleNamespace(source_message_timestamp=None), ctx))
+    assert tsh.PREVIEW_KEY not in ctx.user_data
+
+
+def _review(**extra):
+    from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price
+    d = {"asset": "ERAUSDT", "side": "LONG", "entry": "1", "stop_loss": "0.5", "targets": [{"price": "2", "close_percent": 0}]}
+    d.update(extra)
+    return build_review_text_with_price(d)
+
+
+def test_confirmation_card_shows_draft_notes_when_present():
+    t = _review(notes="أرقام شوهدت على الصورة دون وصف: 0.0531")
+    assert "الملاحظات" in t and "0.0531" in t
+    assert "الملاحظات" not in _review() and "الملاحظات" not in _review(notes="  ")
+
+
+def test_confirmation_card_escapes_and_caps_notes():
+    t = _review(notes="<b>x</b>" + "y" * 400)
+    assert "&lt;b&gt;" in t and "<b>x</b>" not in t and "y" * 301 not in t
