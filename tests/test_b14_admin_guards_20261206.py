@@ -229,6 +229,10 @@ def test_every_admin_message_and_command_handler_is_registered_with_the_private_
     app = SimpleNamespace(add_handler=lambda h, *a, **k: handlers.append(h))
     ac.register_admin_commands(app)
     plain = [h for h in handlers if not isinstance(h, CallbackQueryHandler)]
+    # the only handler without the admin filter is the refusal-only fallback for non-admins (registered after the admin one)
+    fallbacks = [h for h in plain if h.callback is ac._admin_only_reply]
+    assert len(fallbacks) == 1
+    plain = [h for h in plain if h.callback is not ac._admin_only_reply]
     assert len(plain) >= 15
     for h in plain:
         assert ac.admin_filter is h.filters or _contains(h.filters, ac.admin_filter), h.callback.__name__
