@@ -59,11 +59,15 @@ def test_gap_stops_evidence_and_marker_is_before_gap():
     assert r["event"] is None and r["covered_until"] == T0 + M
 
 
-def test_expiry_at_post_plus_age_not_before():
+def test_expiry_when_the_whole_candle_is_past_post_plus_age():
     base = T0 + AGE
-    assert run("LONG", [c(0, 95, 105, base)])["event"] is None
-    r = run("LONG", [c(0, 95, 105, base), c(1, 95, 105, base)])
-    assert r["event"] == ("EXPIRED", None, base + M, False)
+    assert run("LONG", [c(-1, 95, 105, base)])["event"] is None                   # candle closes exactly at the limit: not yet
+    assert run("LONG", [c(-1, 95, 105, base), c(0, 95, 105, base)])["event"] == ("EXPIRED", None, base, False)
+
+
+def test_candle_opening_exactly_at_the_limit_expires_even_if_it_touches_the_stop():
+    base = T0 + AGE
+    assert run("LONG", [c(-1, 95, 105, base), c(0, 80, 120, base)])["event"][0] == "EXPIRED"   # live: every tick is past 30 days
 
 
 def test_no_candles():

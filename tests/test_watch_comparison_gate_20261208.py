@@ -159,3 +159,11 @@ def test_every_split_gives_exactly_the_single_walk_result_including_the_event_ca
         evs = [e.event_type for e in db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == t.id).all()]
         assert evs == ["WATCH_TARGET_REACHED"], (k, evs)                        # once: never lost, never twice
         assert db_session.get(UserTrade, t.id).closed_at.replace(tzinfo=timezone.utc) == event_time
+
+
+def test_candle_opening_exactly_at_the_limit_expires_in_both_even_on_a_stop_touch(monkeypatch):
+    prev = MarketCandle("X", "FUTURES", PUB + WATCH_MAX_AGE - M, D("95"), D("105"), D("95"), D("105"), D(1), "t")
+    edge = MarketCandle("X", "FUTURES", PUB + WATCH_MAX_AGE, D("85"), D("105"), D("85"), D("105"), D(1), "t")
+    rep = R.replay_watch_candles("LONG", D("90"), D("110"), [prev, edge], PUB, WATCH_MAX_AGE)["event"]
+    live = _live_verdict("LONG", D("90"), D("110"), [prev, edge], monkeypatch)
+    assert rep[0] == "EXPIRED" and live[0] == "EXPIRED"
