@@ -649,8 +649,8 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         try:
             original_published_at_dt = audit_data.get("original_published_at")
             
-            if action == CallbackAction.WATCH_CHANNEL.value and CreationService.watch_creation_enabled():
-                # M3: with the flag on, WATCH creates a tracked item outside the portfolio (flag off: the line below, unchanged).
+            if action == CallbackAction.WATCH_CHANNEL.value:
+                # M3: WATCH creates a tracked item outside the portfolio (flag off: the line below, unchanged).
                 result = await trade_service.create_watch_from_review_async(
                     user_id=str(db_user.telegram_user_id), trade_data=current_data, original_text=raw_text,
                     original_published_at=original_published_at_dt,

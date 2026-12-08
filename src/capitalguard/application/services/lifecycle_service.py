@@ -17,6 +17,7 @@ import hashlib
 import logging
 import asyncio
 import inspect
+from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
@@ -1463,6 +1464,55 @@ class LifecycleService:
         if covered is None or covered < floor_now - step:
             return self._write_replay_partial(item_id, published, covered, failed)
         return self._write_replay_marker(item_id, covered)
+
+    async def replay_watch_item_and_notify_async(self, item_id: int) -> Dict[str, Any]:
+        """The creation-time replay of a followed item, then ONE private result card to the follower. Same replay function and
+        boundary as before; the notice never raises and never changes the replay result."""
+        result = await self.replay_watch_item_async(item_id)
+        try:
+            await self._notify_watch_replay_result(item_id, result)
+        except Exception as exc:
+            logger.warning("WATCH replay result notice failed for item %s (%s)", item_id, type(exc).__name__)
+        return result
+
+    @staticmethod
+    def render_watch_replay_card(item_id: int, asset: str, side: str, result: Dict[str, Any]) -> Optional[str]:
+        """Plain-text simulation result for a followed item, or None when there is nothing to say (SKIPPED, IN_FLIGHT).
+        Honest about scope: the replay checks the stop and the FIRST target only (not the entry, not later targets)."""
+        status = (result or {}).get("status")
+        head = f"📊 نتيجة محاكاة المتابعة #{item_id}\n{asset} {side}\nمن وقت النشر الأصلي (شموع دقيقة)\n\n"
+        note = "\n\nملاحظة: المحاكاة تفحص الوقف والهدف الأول فقط؛ لم يُفحص الدخول ولا بقية الأهداف بعد. لم يُنشر شيء."
+        if status == "ENDED":
+            at = result.get("at")
+            when = at.strftime("%Y-%m-%d %H:%M UTC") if hasattr(at, "strftime") else "-"
+            reason = result.get("reason")
+            if reason == "STOP_TOUCHED":
+                body = f"🛑 لُمس الوقف في {when}."
+            elif reason == "TARGET_REACHED":
+                body = f"🎯 لُمس الهدف الأول في {when}."
+            else:
+                body = f"⌛ انتهت مدة المتابعة (30 يومًا) في {when}."
+            if result.get("ambiguous"):
+                body += "\nالوقف والهدف لُمسا في الشمعة نفسها؛ احتُسب الوقف أولًا (حكم متحفظ)."
+            return head + body + "\nأُغلقت المتابعة." + note
+        if status == "MARKED":
+            m = result.get("marker")
+            when = m.strftime("%Y-%m-%d %H:%M UTC") if hasattr(m, "strftime") else "-"
+            return head + f"لم يُلمس الوقف ولا الهدف الأول حتى {when}.\nالمتابعة مستمرة حيًّا من هذه اللحظة." + note
+        if status == "PARTIAL":
+            return head + "بيانات السوق غير مكتملة، لذلك لم تكتمل المحاكاة ولم تُسجَّل نتيجة." + note
+        return None
+
+    async def _notify_watch_replay_result(self, item_id: int, result: Dict[str, Any]) -> None:
+        with session_scope() as s:
+            t = s.query(UserTrade).filter(UserTrade.id == item_id).first()
+            if t is None or t.is_personal:
+                return
+            text = self.render_watch_replay_card(item_id, str(t.asset), str(t.side), result)
+            user = s.get(User, t.user_id) if text else None
+            chat_id = getattr(user, "telegram_user_id", None)
+        if text and chat_id:
+            await self._send_private_to_user(SimpleNamespace(telegram_user_id=chat_id), text)
 
     @staticmethod
     def _write_replay_marker(item_id: int, covered_until: datetime) -> Dict[str, Any]:

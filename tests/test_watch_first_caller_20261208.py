@@ -34,28 +34,6 @@ def flag_on(monkeypatch):
     monkeypatch.setenv("WATCH_CREATION_ENABLED", "1")
 
 
-def test_the_environment_default_is_off(registry, monkeypatch):
-    monkeypatch.delenv("WATCH_CREATION_ENABLED", raising=False)
-    s = registry()
-    analyst, _ = _analyst(s, 881001)
-    svc = _svc()
-    assert svc.watch_creation_enabled() is False
-    r = _review(svc, analyst, s)
-    assert r["success"] is False and r["code"] == "WATCH_DISABLED" and s.query(UserTrade).count() == 0
-
-
-@pytest.mark.parametrize("val", ["", "0", "false", "off", "no"])
-def test_other_off_values_stay_off(registry, monkeypatch, val):
-    monkeypatch.setenv("WATCH_CREATION_ENABLED", val)
-    assert _svc().watch_creation_enabled() is False
-
-
-@pytest.mark.parametrize("val", ["1", "true", "TRUE", "yes", "on"])
-def test_on_values(monkeypatch, val):
-    monkeypatch.setenv("WATCH_CREATION_ENABLED", val)
-    assert _svc().watch_creation_enabled() is True
-
-
 def test_flag_on_writes_a_watch_row_with_the_real_writer(registry, flag_on):
     s = registry()
     analyst, _ = _analyst(s, 881002)
@@ -150,16 +128,6 @@ def _card_ctx(published=T0):
 
 def _action(a):
     return CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, a)
-
-
-@pytest.mark.asyncio
-async def test_card_watch_with_the_flag_absent_is_the_old_hinge_call(monkeypatch):
-    monkeypatch.delenv("WATCH_CREATION_ENABLED", raising=False)
-    ts = _FakeTrade()
-    await _run_card(monkeypatch, _action(CallbackAction.WATCH_CHANNEL), ts, _card_ctx())
-    assert [c[0] for c in ts.calls] == ["hinge"]
-    k = ts.calls[0][1]
-    assert k["status_to_set"] == "WATCHLIST" and "tracking_kind" not in k
 
 
 @pytest.mark.asyncio

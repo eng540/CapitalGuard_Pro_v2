@@ -79,9 +79,9 @@ def test_follow_creates_a_watch_with_original_publish_time_and_channel_then_clea
 
 
 def test_follow_refusal_keeps_the_card_and_says_why():
-    q, ts, ctx = _follow(fp(), {"success": False, "code": "WATCH_DISABLED"})
+    q, ts, ctx = _follow(fp(), {"success": False, "code": "ENTRY_PENDING"})
     assert tsh.PREVIEW_KEY in ctx.user_data
-    assert "غير مفعّلة" in q.message.reply_html.call_args.args[0]
+    assert "الدخول غير محدد" in q.message.reply_html.call_args.args[0]
 
 
 def test_follow_with_blockers_creates_nothing():

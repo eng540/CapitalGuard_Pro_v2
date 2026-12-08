@@ -721,25 +721,17 @@ class CreationService:
 
         EntitlementService().shadow_tracked_rec_cap(db_session, new_trade)
 
-    @staticmethod
-    def watch_creation_enabled() -> bool:
-        """M3 flag: absence means OFF. Read at call time so a restart is the only switch."""
-        import os
-        return os.getenv("WATCH_CREATION_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}
-
     async def create_watch_from_review_async(self, user_id: str, trade_data: Dict[str, Any], original_text: Optional[str],
                                              original_published_at: Optional[datetime], channel_info: Optional[Dict[str, Any]],
                                              db_session: Session) -> Dict[str, Any]:
         """M3 first caller adapter (review card, WATCH action). Refuses with a stable `code`, never a generic error:
-        WATCH_DISABLED (flag off), PUBLISH_TIME_MISSING (no fallback to created_at: it would rebase the 30-day expiry),
+        PUBLISH_TIME_MISSING (no fallback to created_at: it would rebase the 30-day expiry),
         and the SignalCandidate codes (ENTRY_PENDING, MARKET_UNKNOWN, ...). Everything else is the real writer."""
         from capitalguard.domain.signal_candidate import CandidateError, from_reading
 
         def _refuse(code: str) -> Dict[str, Any]:
             return {'success': False, 'code': code, 'error': f'Watch item was not created ({code}).'}
 
-        if not self.watch_creation_enabled():
-            return _refuse('WATCH_DISABLED')
         if original_published_at is None:
             return _refuse('PUBLISH_TIME_MISSING')
         try:
