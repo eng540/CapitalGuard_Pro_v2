@@ -202,12 +202,13 @@ def test_status_write_guard_would_catch_a_stray_writer(tmp_path):
     assert [h[2] for h in _status_enum_writes(tmp_path)] == ["assign"]
 
 
-def test_user_trade_creation_from_forwarding_has_exactly_three_callers():
+def test_user_trade_creation_from_forwarding_has_exactly_the_approved_callers():
     callers = set()
     for p in SRC.rglob("*.py"):
         for n in ast.walk(ast.parse(p.read_text())):
             if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "create_trade_from_forwarding_async":
                 callers.add(p.as_posix().split("src/capitalguard/")[1])
-    # trade_service.py is the thin wrapper (it forwards to creation_service); the three real callers sit beside it.
+    # trade_service.py is the thin wrapper (it forwards to creation_service); the three real callers sit beside it, and (M3) the WATCH writer inside creation_service itself (status/kind are constants).
     assert callers == {"interfaces/telegram/forward_parsing_handler.py", "interfaces/telegram/log_handler.py",
-                       "application/services/web_command_service.py", "application/services/trade_service.py"}
+                       "application/services/web_command_service.py", "application/services/trade_service.py",
+                       "application/services/creation_service.py"}

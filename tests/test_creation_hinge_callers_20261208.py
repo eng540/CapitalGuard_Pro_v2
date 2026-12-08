@@ -1,7 +1,7 @@
 """M3 guard: every caller of the single creation hinge `create_trade_from_forwarding_async` is on an approved list.
 A new caller outside the list fails this test. Approved callers (V4.1, M3): the legacy forward review (forward_parsing_handler),
-`/log` (log_handler, WATCHLIST), the Continuum bridge (web_command_service, PENDING_ACTIVATION), and the trade_service
-delegate. Scans the source with the AST, so comments and strings do not count."""
+`/log` (log_handler, WATCHLIST), the Continuum bridge (web_command_service, PENDING_ACTIVATION), the trade_service
+delegate, and (M3) the WATCH writer inside creation_service itself. Scans the source with the AST, so comments and strings do not count."""
 import ast
 from pathlib import Path
 
@@ -12,6 +12,7 @@ APPROVED = {
     "interfaces/telegram/log_handler.py": 1,
     "application/services/web_command_service.py": 1,
     "application/services/trade_service.py": 1,   # delegate to creation_service
+    "application/services/creation_service.py": 1,  # M3: create_watch_from_candidate, the first WATCH writer (status/kind are constants)
 }
 
 
