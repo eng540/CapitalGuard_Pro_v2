@@ -54,6 +54,16 @@ def exit_code(found: list[str], baseline: list[str], mode: str) -> int:
     return 0 if mode == "report" else (1 if new_differences(found, baseline) else 0)
 
 
+def render(found: list[str], baseline: list[str], mode: str) -> list[str]:
+    """The log lines. In report mode the last line is BASELINE_JSON=<list>, ready to paste into the baseline file."""
+    fresh = new_differences(found, baseline)
+    lines = [f"model-vs-migration differences: total={len(found)} baseline={len(baseline)} new={len(fresh)} mode={mode}"]
+    lines += [("NEW  " if x in fresh else "base ") + x for x in found]
+    if mode == "report":
+        lines.append("BASELINE_JSON=" + json.dumps(found))
+    return lines
+
+
 def main() -> int:
     from sqlalchemy import create_engine
     from alembic.autogenerate import compare_metadata
@@ -67,13 +77,8 @@ def main() -> int:
         ctx = MigrationContext.configure(conn, opts={"compare_type": False, "compare_server_default": True})
         found = summarize(compare_metadata(ctx, Base.metadata))
     baseline = json.loads(BASELINE.read_text()) if BASELINE.exists() else []
-    fresh = new_differences(found, baseline)
     mode = os.getenv("MODEL_DIFF_MODE", "enforce")
-    print(f"model-vs-migration differences: total={len(found)} baseline={len(baseline)} new={len(fresh)} mode={mode}")
-    for x in found:
-        print(("NEW  " if x in fresh else "base ") + x)
-    if mode == "report":
-        print("BASELINE_JSON=" + json.dumps(found))
+    print("\n".join(render(found, baseline, mode)))
     return exit_code(found, baseline, mode)
 
 

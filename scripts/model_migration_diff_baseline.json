@@ -1,1 +1,11 @@
-[]
+[
+ "modify_default ai_retry_jobs.kind",
+ "modify_default channel_catalog.is_active",
+ "modify_default dedup_ledger.outcome",
+ "modify_default scoped_identity_counters.next_value",
+ "modify_default scoped_identity_counters.scope_id",
+ "modify_default user_trades.status",
+ "modify_default watched_channels.is_active",
+ "remove_table migration_audit_orphan_channel_refs",
+ "remove_table migration_audit_reconcile_log"
+]

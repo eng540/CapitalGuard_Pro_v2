@@ -86,3 +86,30 @@ def test_the_script_is_read_only():
     src = pathlib.Path("scripts/verify_model_vs_migration_diff.py").read_text()
     for bad in ("create_all", "drop_all", ".execute(", "commit(", "upgrade(", "INSERT", "UPDATE ", "DELETE", "ALTER "):
         assert bad not in src, bad
+
+
+def test_report_mode_prints_the_baseline_json_line_and_enforce_does_not():
+    rep = vmd.render(["modify_default t.x"], [], "report")
+    assert rep[-1] == 'BASELINE_JSON=["modify_default t.x"]' and rep[0].endswith("mode=report")
+    assert not any(l.startswith("BASELINE_JSON=") for l in vmd.render(["modify_default t.x"], [], "enforce"))
+    assert vmd.render(["a", "b"], ["a"], "enforce")[1:] == ["base a", "NEW  b"]
+
+
+def test_the_pinned_baseline_is_exactly_the_nine_reviewed_differences():
+    assert json.loads(vmd.BASELINE.read_text()) == [
+        "modify_default ai_retry_jobs.kind", "modify_default channel_catalog.is_active", "modify_default dedup_ledger.outcome",
+        "modify_default scoped_identity_counters.next_value", "modify_default scoped_identity_counters.scope_id",
+        "modify_default user_trades.status", "modify_default watched_channels.is_active",
+        "remove_table migration_audit_orphan_channel_refs", "remove_table migration_audit_reconcile_log"]
+
+
+def test_the_workflow_sets_enforce_explicitly_and_the_script_default_is_enforce_too():
+    ci = pathlib.Path(".github/workflows/ci.yml").read_text()
+    job = ci[ci.index("fresh-postgres-migration:"):ci.index("postgres-integration-tests:")]
+    assert "MODEL_DIFF_MODE: enforce" in job and "MODEL_DIFF_MODE: report" not in job
+    assert 'os.getenv("MODEL_DIFF_MODE", "enforce")' in pathlib.Path("scripts/verify_model_vs_migration_diff.py").read_text()
+
+
+def test_no_pinned_difference_hides_a_missing_column_or_a_nullability_change():
+    kinds = {x.split(" ")[0] for x in json.loads(vmd.BASELINE.read_text())}
+    assert kinds <= {"modify_default", "remove_table"}  # add_column / remove_column / modify_nullable are never baselined
