@@ -393,6 +393,19 @@ def _watch_offer_for_single_card(session, parsed_results, source_label, progress
     }
 
 
+# A run with a hole (GAPPED), no data (UNAVAILABLE) or a coverage ratio below 1 is not adopted as the point where live tracking
+# continues: Follow says so instead. PARTIAL_WINDOW alone is not a barrier (a minute-grid off-by-one at ratio 1.0, not missing data).
+_NON_ADOPTING_COVERAGE = {"GAPPED", "UNAVAILABLE"}
+
+
+def _coverage_blocks_adoption(status, ratio) -> bool:
+    try:
+        below_one = ratio is not None and float(ratio) < 1.0
+    except (TypeError, ValueError):
+        below_one = True
+    return str(status or "") in _NON_ADOPTING_COVERAGE or below_one
+
+
 def _run_for_offer(session, item: dict) -> dict:
     """The run behind the card. Items built through the duplicate path or rebuilt from stored rows carry the run id but not its
     coverage end or signal id (only the fresh-simulation branch writes them), so the missing fields are read back from the stored
@@ -400,6 +413,8 @@ def _run_for_offer(session, item: dict) -> dict:
     run = {"signal_id": item.get("signal_id"), "replay_run_id": item.get("replay_run_id"),
            "coverage_end": item.get("coverage_end"), "lifecycle_status": item.get("lifecycle_status")}
     if run["coverage_end"] or run["replay_run_id"] is None:
+        if _coverage_blocks_adoption(item.get("coverage_status"), item.get("coverage_ratio")):
+            run["coverage_end"] = None
         return run
     try:
         from capitalguard.infrastructure.db.models import HistoricalReplayRun
@@ -408,7 +423,7 @@ def _run_for_offer(session, item: dict) -> dict:
         row = None
     if row is not None:
         run["signal_id"] = run["signal_id"] or row.signal_id
-        run["coverage_end"] = row.actual_end.isoformat() if row.actual_end else None
+        run["coverage_end"] = row.actual_end.isoformat() if row.actual_end and not _coverage_blocks_adoption(row.coverage_status, row.coverage_ratio) else None
     return run
 
 

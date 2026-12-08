@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -64,3 +64,29 @@ def test_multi_year_cursor_preserves_activation_and_remaining_targets(db_session
     assert event_types.count("ACTIVATED") == 1 and "TP1" in event_types and "TP2" in event_types
     assert result["run"].provider_metadata["current_stop"] == "90"
     assert result["run"].provider_metadata["remaining_target_indices"] == []
+
+
+def _day_zero_run(db_session, entry, last_minute, replay_end):
+    signal, bridge = _setup(db_session)
+    signal.decision_timestamp = datetime(2025, 1, 1, 12, 30, tzinfo=UTC); signal.entry = Decimal(entry); signal.stop_loss = Decimal("90"); signal.targets = [{"price": "200", "close_percent": 100}]
+    minutes = [c(datetime(2025, 1, 1, 12, 30, tzinfo=UTC) + timedelta(minutes=i)) for i in range(0, last_minute + 1)]
+    provider = AdaptiveFakeProvider([], minutes)
+    result = HistoricalMarketReplayService().replay_g6(db_session, signal_id=signal.id, materialization_id=bridge.id, start=signal.decision_timestamp, replay_end=replay_end, provider=provider)
+    return result["run"], provider
+
+
+def test_same_day_post_active_position_stores_actual_start_and_end_from_minute_coverage(db_session):
+    run, provider = _day_zero_run(db_session, "101", 59, datetime(2025, 1, 1, 13, 30, tzinfo=UTC))
+    assert provider.daily_calls == [] and (run.provider_metadata or {}).get("macro_chunks", []) == []     # the live shape: no daily chunk
+    assert run.actual_start.replace(tzinfo=UTC) == datetime(2025, 1, 1, 12, 30, tzinfo=UTC)
+    assert run.actual_end.replace(tzinfo=UTC) == datetime(2025, 1, 1, 13, 29, tzinfo=UTC)
+
+
+def test_same_day_post_untouched_entry_stores_actual_end_too(db_session):
+    run, _ = _day_zero_run(db_session, "95", 59, datetime(2025, 1, 1, 13, 30, tzinfo=UTC))
+    assert run.actual_end.replace(tzinfo=UTC) == datetime(2025, 1, 1, 13, 29, tzinfo=UTC)
+
+
+def test_actual_end_is_the_last_observed_minute_not_the_requested_end(db_session):
+    run, _ = _day_zero_run(db_session, "101", 59, datetime(2025, 1, 1, 14, 30, tzinfo=UTC))
+    assert run.actual_end.replace(tzinfo=UTC) == datetime(2025, 1, 1, 13, 29, tzinfo=UTC)
