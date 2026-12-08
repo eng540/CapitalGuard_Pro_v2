@@ -1548,7 +1548,7 @@ async def _adopt_run_boundary(db_session, item_id: int, run, lifecycle=None, pro
     FRESH (the run ends within ~2 min of now: its coverage end is the marker), OPEN / ENDED (an older card: the minutes between the
     run's coverage end and now are walked with the SAME replay_candles from the run's stored state, so no moment has no owner; the marker
     is now, an ending is written after the commit with source REPLAY and its own event time), PARTIAL (the gap could not be fully
-    checked: no marker, a WATCH_REPLAY_PARTIAL event, live tracking starts now and the message says so), NO_RUN (no coverage end).
+    checked: no marker, a partial-tracking event written by LifecycleService, live tracking starts now and the message says so), NO_RUN (no coverage end).
     Never raises: a failure here must not undo a created item."""
     from datetime import timedelta
     from capitalguard.application.services.lifecycle_service import LifecycleService
