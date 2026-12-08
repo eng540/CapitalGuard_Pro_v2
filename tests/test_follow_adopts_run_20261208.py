@@ -125,3 +125,28 @@ def test_an_unknown_switch_value_falls_back_to_the_card_default(monkeypatch):
         assert h._repeat_result_card_enabled() is True
     monkeypatch.setenv("FOLLOW_RESULT_MESSAGE", " Confirm ")
     assert h._repeat_result_card_enabled() is False
+
+
+def test_a_press_logs_item_gap_state_and_marker_only(monkeypatch, registry, caplog):
+    s = registry()
+    user, _ = _analyst(s, 885001)
+    b = _batch(s, user, _run_offer())
+    with caplog.at_level("INFO"):
+        _press(monkeypatch, s, user, b.id)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Follow press:")]
+    assert len(lines) == 1 and "gap_state=FRESH" in lines[0] and "marker=20" in lines[0] and "run_has_end=True" in lines[0]
+    assert "BTCUSDT" not in lines[0] and "47000" not in lines[0]
+
+
+def test_a_refused_adoption_logs_which_condition_refused_it(registry, caplog):
+    from capitalguard.infrastructure.db.models import UserTrade as _UT
+    s = registry()
+    user, _ = _analyst(s, 885002)
+    t = _UT(user_id=user.id, asset="BTCUSDT", side="LONG", entry=1, stop_loss=0.5, targets=[{"price": 2}], status=UserTradeStatus.WATCHLIST,
+            tracking_kind="WATCH", original_published_at=T0, replay_marker_at=T0)
+    s.add(t)
+    s.commit()
+    with caplog.at_level("INFO"):
+        assert LifecycleService.adopt_historical_run_boundary(s, t.id, T0) is False
+    msg = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Follow adopt refused")]
+    assert len(msg) == 1 and "found=True" in msg[0] and "personal=False" in msg[0] and "marker_set=True" in msg[0]
