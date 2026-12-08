@@ -181,17 +181,19 @@ def _process(app, update):
     asyncio.run(go())
 
 
-def test_real_registration_forwarded_text_reaches_the_draft_card_and_nothing_else_runs(monkeypatch, db_session):
+def test_real_registration_forwarded_text_goes_to_the_historical_path_first_not_the_draft_card(monkeypatch, db_session):
+    # Owner order (vision v4.1): forward -> AI read -> historical simulation from the original publish time -> result card.
     app = _app()
     p = fp()
     user, sent = _wire(monkeypatch, db_session, app, p)
     ran = []
     orig = hfh.route_text_ai_first_verified
     monkeypatch.setattr(hfh, "route_text_ai_first_verified", lambda *a, **k: ran.append(1) or orig(*a, **k))
+    monkeypatch.setenv("AI_SERVICE_URL", "http://ai.invalid")
     _process(app, _update(app))
     html = " ".join(str(a) + str(k) for a, k in sent)
-    assert "معاينة رسالة محوّلة" in html
-    assert ran == []                                            # the historical reader never ran
+    assert "معاينة رسالة محوّلة" not in html
+    assert ran == [1]                                           # the historical reader ran
 
 
 def test_real_registration_unreadable_forward_continues_on_the_historical_path(monkeypatch, db_session):
@@ -203,15 +205,8 @@ def test_real_registration_unreadable_forward_continues_on_the_historical_path(m
     assert sent, "the historical path must still answer"
 
 
-def test_a_typed_text_handoff_without_forward_origin_never_gets_the_forward_card(monkeypatch):
-    called = []
-
-    async def spy(*a, **k):
-        called.append(1)
-        return True
-    monkeypatch.setattr(tsh, "try_forward_draft_card", spy)
-    src = inspect.getsource(hfh.direct_historical_forward_handler)
-    assert 'details.get("source_timestamp") is not None' in src and "RETRY_STATE.get() is None" in src
+def test_the_live_forward_handler_no_longer_routes_to_the_draft_card_first():
+    assert "try_forward_draft_card" not in inspect.getsource(hfh.direct_historical_forward_handler)
 
 
 def test_hist_button_is_refused_on_a_forward_preview():

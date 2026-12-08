@@ -293,6 +293,25 @@ def _auto_job_name(chat_id: int, batch_id: int) -> str:
     return f"{AUTO_JOB_PREFIX}:{chat_id}:{batch_id}"
 
 
+_OPEN_LIFECYCLES = {"ACTIVE_POSITION", "PENDING_ORDER"}
+_LEGACY_OPEN_REPLAY_STATUSES = {"ACTIVE": "ACTIVE_POSITION", "PENDING_ORDER": "PENDING_ORDER"}
+
+
+def _follow_allowed(progression_items) -> bool:
+    """«متابعة» is offered only for a recommendation the simulation shows is still OPEN: the entry not hit yet (PENDING_ORDER) or in
+    position with targets left (ACTIVE_POSITION). One that already ended (CLOSED_STOP, CLOSED_TARGETS, CLOSED_UNVERIFIABLE) is a finished
+    simulated result and gets no Follow. The engine's own lifecycle_status decides (a COMPLETED replay run can still be an OPEN
+    position: the run reached now); a missing or unknown state offers nothing."""
+    items = list(progression_items or [])
+    if len(items) != 1:
+        return False
+    item = items[0]
+    lifecycle = str(item.get("lifecycle_status") or "").upper()
+    if not lifecycle:
+        lifecycle = _LEGACY_OPEN_REPLAY_STATUSES.get(str(item.get("replay_status") or "").upper(), "")
+    return lifecycle in _OPEN_LIFECYCLES
+
+
 def _watch_offer_for_single_card(session, parsed_results, source_label) -> dict | None:
     """M3: the WATCH choice on the single result card, always offered (no flag).
     The offer is stored on the batch so the button press reads exactly what the card showed. The publish time is NOT required
@@ -675,7 +694,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             allowed_actions = {"DISMISS"}
             watch_offer = _watch_offer_for_single_card(
                 session, parsed_results if preview.total_records == 1 else [], None,
-            )
+            ) if _follow_allowed(progression_items) else None
             if watch_offer is not None:
                 allowed_actions = ["WATCH", "DISMISS"]
                 if batch:
@@ -1171,14 +1190,6 @@ async def direct_historical_forward_handler(
             reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
         )
         return
-    if forwarded_input.raw_text and not ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
-        # A live forwarded text gets the editable draft card (follow = watch only). Not on an automatic retry (the card is for a
-        # message the user just sent), and not for the typed-text handoff (no forward origin). Anything else: the path below.
-        from capitalguard.interfaces.telegram.historical_ai_retry import RETRY_STATE
-        if RETRY_STATE.get() is None and details.get("source_timestamp") is not None:
-            from capitalguard.interfaces.telegram.text_signal_handler import try_forward_draft_card
-            if await try_forward_draft_card(update, context, forwarded_input.raw_text, details, db_user):
-                return
     if single_truth_live() and ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
         # Reviewer gate B: the unified reader is text-only for now. Never run the old image path and never stage a
         # caption-only reading: refuse plainly, nothing is saved, and a retry job (if any) ends here.
