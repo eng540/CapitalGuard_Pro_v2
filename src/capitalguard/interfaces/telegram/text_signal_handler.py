@@ -100,6 +100,62 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
     }
 
 
+def build_preview_from_chart_levels(chart_levels: Dict[str, Any], plaus: Optional[Dict[str, Any]], message_id: Optional[int],
+                                    message_date) -> Dict[str, Any]:
+    """Draft preview from a chart-image levels read (the same reading the lab card shows). Nothing is guessed:
+    a field is filled only from a level whose role word was PRINTED on the chart (LABELED), and only when that
+    role appears once (entry/stop) so two candidates never pick a winner. Side, market and order type stay empty.
+    Every other number is listed in the note as seen-but-unassigned; the analyst fills the rest with the edit
+    buttons, and the card's blockers keep approval closed until every field is complete."""
+    from decimal import InvalidOperation
+    from capitalguard.application.services.chart_plausibility import normalize_chart_asset
+
+    def _price(v):
+        try:
+            d = Decimal(str(v))
+        except (InvalidOperation, ValueError):
+            return None
+        return d if d > 0 else None
+
+    entries, stops, targets, unassigned = [], [], [], []
+    for lvl in (chart_levels or {}).get("levels") or []:
+        if not isinstance(lvl, dict):
+            continue
+        price = _price(lvl.get("price"))
+        if price is None:
+            continue
+        labeled = lvl.get("level_class") == "LABELED"
+        role = str(lvl.get("role"))
+        if labeled and role == "entry":
+            entries.append(price)
+        elif labeled and role == "stop_loss":
+            stops.append(price)
+        elif labeled and role == "target":
+            targets.append(price)
+        else:
+            unassigned.append(price)
+    data: Dict[str, Any] = {"asset": normalize_chart_asset((chart_levels or {}).get("asset"))}
+    if len(entries) == 1:
+        data["entry"] = entries[0]
+    else:
+        unassigned.extend(entries)
+    if len(stops) == 1:
+        data["stop_loss"] = stops[0]
+    else:
+        unassigned.extend(stops)
+    data["targets"] = [{"price": t, "close_percent": 0} for t in targets]
+    preview = new_preview_state("", data, message_id, message_date)
+    preview["source"] = "image"
+    note = []
+    if unassigned:
+        note.append("أرقام شوهدت على الصورة دون وصف ولم تُعيَّن لأي حقل: " + "، ".join(format(p, "f") for p in unassigned))
+    if plaus and plaus.get("status") == "FLAGGED":
+        from capitalguard.application.services.chart_levels_card import _reason_line
+        note.append(_reason_line(plaus))
+    preview["entry_note"] = " | ".join(note) or None
+    return preview
+
+
 def get_preview(context: ContextTypes.DEFAULT_TYPE) -> Optional[Dict[str, Any]]:
     return context.user_data.get(PREVIEW_KEY)
 
@@ -235,6 +291,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         entry = "بالسعر الحالي (لم يُحدَّد رقم)"
     lines = [
         "🔎 <b>معاينة فقط — لن يُنشر شيء قبل اعتمادك</b>",
+        *(["🖼 مسودة من صورة شارت: يظهر فقط ما كان مكتوبًا عليها، والباقي فارغ لتكمله بأزرار التعديل."]
+          if preview.get("source") == "image" else []),
         "",
         f"💎 الأصل: <b>{_fmt(preview.get('asset'))}</b>",
         f"الاتجاه: {icon} <b>{_fmt(preview.get('side'))}</b>",
@@ -270,10 +328,13 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(f"✏️ {_FIELD_LABELS[f]}", callback_data=f"txtrec:ed:{f}:{pid}") for f in chunk]
         for chunk in (_EDITABLE_FIELDS[:4], _EDITABLE_FIELDS[4:])
     ]
+    cancel_btn = InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")
+    # The historical handoff replays the stored TEXT; an image draft has none, so it gets no such button.
+    last_row = [cancel_btn] if preview.get("source") == "image" else [
+        InlineKeyboardButton("🕓 تدقيق تاريخي", callback_data=f"txtrec:hist:{pid}"), cancel_btn]
     actions = [
         [InlineKeyboardButton("✅ إنشاء التوصية", callback_data=f"txtrec:ok:{pid}")],
-        [InlineKeyboardButton("🕓 تدقيق تاريخي", callback_data=f"txtrec:hist:{pid}"),
-         InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")],
+        last_row,
     ]
     return InlineKeyboardMarkup([ot_row, mk_row] + edit_rows + actions)
 
@@ -470,6 +531,9 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             log.debug("text-signal edit-prompt delete failed: error_type=%s", type(exc).__name__)
         return
     if action == "hist":
+        if preview.get("source") == "image":
+            await query.answer("⚠️ المسودة من صورة ولا نص لها للتدقيق التاريخي.", show_alert=True)
+            return
         await _handoff_to_historical(update, context, db_session, db_user, preview)
         return
     await query.answer()
