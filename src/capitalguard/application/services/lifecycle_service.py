@@ -1334,33 +1334,51 @@ class LifecycleService:
             return False
         return True
 
-    async def process_watch_terminal_event(self, item_id: int, reason: str, price: Optional[Decimal] = None):
+    async def process_watch_terminal_event(self, item_id: int, reason: str, price: Optional[Decimal] = None,
+                                           event_time: Optional[datetime] = None, source: str = "LIVE"):
+        """The one write function for a WATCH item's end (live and, from M4.3, replay). `event_time` is the event's OWN time
+        (the candle's time for a replay); without it the call is a live tick at 'now' and behaves exactly as before.
+        With it the event is written under its unique key (a retry of the same event is a no-op) and the replay boundary
+        applies: with a replay_marker_at set, a REPLAY may only write events strictly BEFORE the marker and LIVE only events
+        AT or AFTER it, so the two sides never both own an instant and no instant is owned by neither."""
         event_type = self.WATCH_TERMINAL_EVENTS.get(reason)
         if event_type is None:
             raise ValueError("Unknown WATCH terminal reason.")
+        if source not in ("LIVE", "REPLAY"):
+            raise ValueError("Unknown WATCH event source.")
+        if source == "REPLAY" and event_time is None:
+            raise ValueError("A replayed WATCH event needs its own event time.")
         with session_scope() as s:
             trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
             if trade is None or trade.is_personal or trade.status != UserTradeStatusEnum.WATCHLIST:
                 return
-            now = datetime.now(timezone.utc)
+            at = event_time or datetime.now(timezone.utc)
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
+            marker = trade.replay_marker_at
+            if marker is not None:
+                marker = marker if marker.tzinfo else marker.replace(tzinfo=timezone.utc)
+                if (source == "REPLAY" and at >= marker) or (source == "LIVE" and at < marker):
+                    return
+            published = trade.original_published_at
+            data = {
+                "reason": reason,
+                "price": str(price) if price is not None else None,
+                "at": at.isoformat(),
+                "source": {"public_ref": trade.public_ref, "source_type": trade.source_type,
+                           "watched_channel_id": trade.watched_channel_id,
+                           "original_published_at": published.isoformat() if published else None},
+            }
+            if event_time is not None:
+                if not self.add_keyed_event(s, trade, event_type, at, data):
+                    return
+            else:
+                s.add(UserTradeEvent(user_trade_id=trade.id, event_type=event_type, event_data=data))
             trade.status = UserTradeStatusEnum.CANCELLED
             trade.close_price = None
             trade.pnl_percentage = None
             trade.open_size_percent = Decimal("0")
-            trade.closed_at = now
-            published = trade.original_published_at
-            s.add(UserTradeEvent(
-                user_trade_id=trade.id,
-                event_type=event_type,
-                event_data={
-                    "reason": reason,
-                    "price": str(price) if price is not None else None,
-                    "at": now.isoformat(),
-                    "source": {"public_ref": trade.public_ref, "source_type": trade.source_type,
-                               "watched_channel_id": trade.watched_channel_id,
-                               "original_published_at": published.isoformat() if published else None},
-                },
-            ))
+            trade.closed_at = at
             if self.alert_service:
                 await self.alert_service.remove_single_trigger("user_trade", item_id)
             await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
