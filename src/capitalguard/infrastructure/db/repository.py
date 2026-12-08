@@ -447,6 +447,7 @@ class RecommendationRepository:
             setattr(trade_entity, 'source_type', stored_source_type or 'DIRECT_INPUT')
             setattr(trade_entity, 'source_recommendation_id', trade.source_recommendation_id)
             setattr(trade_entity, 'orm_status_value', safe_trade_status.value) # Use normalized value
+            setattr(trade_entity, 'market_assumed', getattr(trade, 'market_assumed', None))
             if trade.pnl_percentage is not None:
                 setattr(trade_entity, 'final_pnl_percentage', float(trade.pnl_percentage))
                 setattr(trade_entity, 'pnl_basis', getattr(trade, 'pnl_basis', None) or 'LEGACY_LAST_EXIT')

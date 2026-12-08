@@ -174,6 +174,8 @@ def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: A
     row = db_session.execute(select(UserTrade).where(UserTrade.id == trade_id, UserTrade.user_id == user_id)).scalar_one_or_none()
     if row is None or not row.is_personal:
         return {"ok": False, "reason": "not_found"}
+    if row.status == UserTradeStatusEnum.CLOSED:  # a stale button tapped after the trade closed must not rewrite its market
+        return {"ok": False, "reason": "closed"}
     if row.market_assumed is not True:
         return {"ok": True, "changed": False, "recapture": False}
     current = _stored_market(row.market) or "Futures"
@@ -193,7 +195,7 @@ def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: A
         return {"ok": True, "changed": False, "recapture": False}
     if recapture:
         _schedule_arrival_after_commit(db_session, trade_id, asset, chosen, post_time)
-    return {"ok": True, "changed": chosen != current, "recapture": recapture}
+    return {"ok": True, "changed": chosen != current, "recapture": recapture, "asset": asset, "old_market": current}
 
 
 def _arrival_fields(trade_data: Dict[str, Any]) -> Dict[str, Any]:
