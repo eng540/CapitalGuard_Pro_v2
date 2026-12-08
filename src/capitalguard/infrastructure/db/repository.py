@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 # USER REPOSITORY
 # ==========================================================
 
+from capitalguard.infrastructure.market.market_venue import index_market as _index_market  # noqa: E402
+
+
 def user_trade_market(trade) -> str:
     """The venue key market of a user trade: its stored market ('Futures'/'Spot') or, for a legacy NULL row, Futures
     (the behaviour before the column existed)."""
@@ -486,7 +489,7 @@ class RecommendationRepository:
                 data = {
                     "id": rec.id, "item_type": "recommendation", "user_id": user_id_str, "user_db_id": rec.analyst_id,
                     "asset": rec.asset, "side": rec.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
-                    "status": rec.status, "order_type": rec.order_type, "market": rec.market,
+                    "status": rec.status, "order_type": rec.order_type, "market": _index_market(rec.market),
                     "processed_events": {e.event_type for e in rec.events},
                     "profit_stop_mode": getattr(rec, 'profit_stop_mode', 'NONE'),
                     # F-75: an unset value is None (as in the incremental path), never Decimal(0).
