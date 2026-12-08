@@ -469,7 +469,12 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     blockers = tsh.preview_blockers(preview)
     if blockers:
         await query.answer("⚠️ " + blockers[0], show_alert=True)
-        await query.edit_message_text(tsh.render_preview_card(preview), parse_mode="HTML", reply_markup=tsh.preview_keyboard(preview))
+        try:
+            await query.edit_message_text(tsh.render_preview_card(preview), parse_mode="HTML", reply_markup=tsh.preview_keyboard(preview))
+        except BadRequest as exc:
+            # The card already shows these blockers, so the edit is often identical; that must not become a second, generic error.
+            if "not modified" not in str(exc).lower():
+                raise
         return ConversationHandler.END
     clean_creation_state(context)
     clean_management_state(context)
