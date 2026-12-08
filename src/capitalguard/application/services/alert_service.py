@@ -1076,7 +1076,7 @@ class AlertService:
                             act.rec_id, triggers_for_key
                         ),
                         new_sl=act.new_sl,
-                        from_trailing=(act.metadata or {}).get("mode") == "TRAILING",
+                        engine_mode=(act.metadata or {}).get("mode"),
                     )
                 elif isinstance(act, AlertAction):
                     if hasattr(self.lifecycle_service, "send_alert_async"):
