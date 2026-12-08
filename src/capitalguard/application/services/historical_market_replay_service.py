@@ -708,6 +708,18 @@ class HistoricalMarketReplayService:
         incomplete_after_activation = False
         fetched_at = datetime.now(timezone.utc)
 
+        stored_start = None
+        stored_end = None
+
+        def _track_actual(coverage) -> None:
+            # The one writer of the run's STORED actual_start/actual_end: daily AND minute coverage both feed it (min start,
+            # max end). first_actual/last_actual stay daily-only on purpose: the exit logic below reads them as before.
+            nonlocal stored_start, stored_end
+            if coverage.actual_start is not None and (stored_start is None or coverage.actual_start < stored_start):
+                stored_start = coverage.actual_start
+            if coverage.actual_end is not None and (stored_end is None or coverage.actual_end > stored_end):
+                stored_end = coverage.actual_end
+
         def range_touches(candle, level: Decimal, *, is_stop: bool = False) -> bool:
             # The shared touch rule (ج): one implementation for candle and high/low shapes.
             if is_stop:
@@ -744,6 +756,7 @@ class HistoricalMarketReplayService:
             minute_statuses.append(minute_coverage.status.value)
             minute_expected += minute_coverage.expected_candles
             minute_actual += minute_coverage.actual_candles
+            _track_actual(minute_coverage)
             # The post day is the only day the entry may be reached causally from the post time. If its minute data
             # is missing or starts late or has gaps, later days must not decide the entry (they put the fill at the
             # next day's open at a price the trade never had). Stop and say so.
@@ -806,6 +819,7 @@ class HistoricalMarketReplayService:
                 first_actual = coverage.actual_start
             if coverage.actual_end is not None and (last_actual is None or coverage.actual_end > last_actual):
                 last_actual = coverage.actual_end
+            _track_actual(coverage)
             macro_chunks.append({
                 "start": annual.start.isoformat(), "end": annual.end.isoformat(),
                 "limit": annual.limit, "coverage_status": coverage.status.value,
@@ -854,6 +868,7 @@ class HistoricalMarketReplayService:
                 minute_statuses.append(minute_coverage.status.value)
                 minute_expected += minute_coverage.expected_candles
                 minute_actual += minute_coverage.actual_candles
+                _track_actual(minute_coverage)
                 if state.activated and minute_coverage.status.value in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"}: incomplete_after_activation=True
                 if not minutes:
                     event_time = self._utc(day_candle.open_time)
@@ -942,8 +957,8 @@ class HistoricalMarketReplayService:
         coverage_statuses = macro_statuses + (minute_statuses if (state.activated or self._stop_before_entry) else [])
         run.coverage_status = "FULL" if coverage_statuses and not any(status in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"} for status in coverage_statuses) else ("GAPPED" if "GAPPED" in coverage_statuses else "PARTIAL_WINDOW")
         run.coverage_ratio = (macro_actual / macro_expected) if macro_expected else ((minute_actual / minute_expected) if minute_expected else 0.0)
-        run.actual_start = first_actual
-        run.actual_end = last_actual
+        run.actual_start = stored_start
+        run.actual_end = stored_end
         run.provider = "MULTI_SOURCE"
         run.provider_endpoint = "ADAPTIVE_DAILY_1M"
         run.data_source = run.provider
