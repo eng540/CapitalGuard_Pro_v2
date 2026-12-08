@@ -12,7 +12,7 @@ from tests.test_watch_first_caller_20261208 import _svc
 from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
 from tests.test_reconcile_independent_session import registry  # noqa: F401
 
-END = T0 + timedelta(hours=3, minutes=7)
+END = (datetime.now(timezone.utc) - timedelta(seconds=30)).replace(second=0, microsecond=0)   # a fresh card: inside the gap threshold
 
 
 def _run_offer(end=END.isoformat()):

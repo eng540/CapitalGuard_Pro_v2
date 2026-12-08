@@ -1539,21 +1539,99 @@ _WATCH_REFUSAL_AR = {
 }
 
 
-def _adopt_run_boundary(db_session, item_id: int, run) -> datetime | None:
-    """The historical run shown on the card is the single source: its coverage end becomes the replay marker of the followed item
-    (no second walk over the candles). Returns the marker written, or None when the run carried no coverage end (live tracking
-    then starts from now, as before the replay existed). Never raises: a failed marker must not undo a created item."""
+FOLLOW_GAP_THRESHOLD_SECONDS = 120
+FOLLOW_GAP_FETCH_TIMEOUT = 30.0
+
+
+async def _adopt_run_boundary(db_session, item_id: int, run, lifecycle=None, provider=None, now=None):
+    """The historical run shown on the card is the single source. Returns (marker, state):
+    FRESH (the run ends within ~2 min of now: its coverage end is the marker), OPEN / ENDED (an older card: the minutes between the
+    run's coverage end and now are walked with the SAME replay_candles from the run's stored state, so no moment has no owner; the marker
+    is now, an ending is written after the commit with source REPLAY and its own event time), PARTIAL (the gap could not be fully
+    checked: no marker, a WATCH_REPLAY_PARTIAL event, live tracking starts now and the message says so), NO_RUN (no coverage end).
+    Never raises: a failure here must not undo a created item."""
+    from datetime import timedelta
     from capitalguard.application.services.lifecycle_service import LifecycleService
     raw = (run or {}).get("coverage_end")
     try:
         end = datetime.fromisoformat(str(raw)) if raw else None
-        if end is not None and end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
-        if end is not None and LifecycleService.adopt_historical_run_boundary(db_session, item_id, end):
-            return end
+    except ValueError:
+        end = None
+    if end is None:
+        return None, "NO_RUN"
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    now = (now or datetime.now(timezone.utc)).replace(second=0, microsecond=0)
+    try:
+        if (now - end).total_seconds() <= FOLLOW_GAP_THRESHOLD_SECONDS:
+            return (end, "FRESH") if LifecycleService.adopt_historical_run_boundary(db_session, item_id, end) else (None, "NO_RUN")
+        verdict = await _follow_gap_verdict(db_session, run, end, now, provider)
+        if verdict is None:
+            return _follow_gap_partial(db_session, item_id, end, "GAP_NOT_COVERED")
+        if not LifecycleService.adopt_historical_run_boundary(db_session, item_id, now):
+            return None, "NO_RUN"
+        if verdict["status"] == "ENDED" and lifecycle is not None:
+            _end_after_commit(db_session, lifecycle, item_id, verdict)
+        return now, verdict["status"]
     except Exception as exc:
-        log.warning("Follow boundary not adopted: item=%s error_type=%s", item_id, type(exc).__name__)
-    return None
+        log.warning("Follow gap not filled: item=%s error_type=%s", item_id, type(exc).__name__)
+        try:
+            return _follow_gap_partial(db_session, item_id, end, "GAP_FAILED")
+        except Exception:
+            return None, "PARTIAL"
+
+
+async def _follow_gap_verdict(db_session, run, end, now, provider):
+    """Fetch the gap minutes [end, now) and give the one evaluator's verdict, or None when the data is not complete."""
+    from datetime import timedelta
+    from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    signal = db_session.get(HistoricalSignal, int(run["signal_id"]))
+    expected = int((now - end).total_seconds() // 60)
+    if signal is None or expected < 1 or expected > 1000:
+        return None
+    R = HistoricalMarketReplayService()
+    if provider is None:
+        from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+        provider = BinanceHistoricalOhlcvProvider()
+    candles, _ep, _cov = await asyncio.wait_for(asyncio.to_thread(
+        provider.fetch_with_coverage, asset=R._provider_symbol(signal), market=R._fetch_market(signal), interval="1m",
+        start=end, end=now, limit=1000), timeout=FOLLOW_GAP_FETCH_TIMEOUT)
+    opens = sorted({c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)
+                    for c in candles if end <= (c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)) < now})
+    if len(opens) != expected or opens[0] != end:
+        return None
+    return LifecycleService.evaluate_follow_gap(db_session, int(run["signal_id"]), candles, now)
+
+
+def _follow_gap_partial(db_session, item_id: int, end, why: str):
+    """Option (c): the gap could not be checked. No marker, one deterministic WATCH_REPLAY_PARTIAL event, live tracking from now."""
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.infrastructure.db.models import UserTrade
+    trade = db_session.get(UserTrade, item_id)
+    if trade is not None and trade.original_published_at is not None:
+        LifecycleService.add_keyed_event(db_session, trade, "WATCH_REPLAY_PARTIAL", trade.original_published_at,
+                                         {"reason": why, "covered_until": end.isoformat()})
+    return None, "PARTIAL"
+
+
+def _end_after_commit(db_session, lifecycle, item_id: int, verdict) -> None:
+    """The ending is written by the one terminal writer, which opens its own session: only after the creating transaction commits."""
+    from sqlalchemy import event as _sa_event
+
+    def _fire(_session):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(lifecycle.process_watch_terminal_event(
+            item_id, verdict["reason"], verdict.get("price"), event_time=verdict["at"], source="REPLAY"))
+        _FOLLOW_END_TASKS.add(task)
+        task.add_done_callback(_FOLLOW_END_TASKS.discard)
+    _sa_event.listen(db_session, "after_commit", _fire, once=True)
+
+
+_FOLLOW_END_TASKS: set = set()
 
 
 def _repeat_result_card_enabled() -> bool:
@@ -1564,12 +1642,15 @@ def _repeat_result_card_enabled() -> bool:
     return os.getenv("FOLLOW_RESULT_MESSAGE", "card").strip().lower() != "confirm"
 
 
-def _follow_confirmation_text(item_id: int, marker) -> str:
+def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str:
     base = f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}"
+    if state == "PARTIAL":
+        return base + "\n⚠️ بيانات الدقائق بين المحاكاة واللحظة لم تكتمل، فلم تُفحص؛ التتبع الحي يبدأ من الآن."
+    if state == "ENDED":
+        return base + "\nانتهت المتابعة: لُمس الوقف أو الهدف الأول بعد آخر نقطة غطتها المحاكاة وقبل ضغطك."
     if marker is None:
         return base + "\nالتتبع الحي يبدأ من الآن."
-    return base + f"\nالتتبع الحي يكمل من آخر نقطة غطتها المحاكاة ({marker.strftime('%Y-%m-%d %H:%M UTC')})."
-
+    return base + f"\nالتتبع الحي يكمل من {marker.strftime('%Y-%m-%d %H:%M UTC')} (فُحصت الدقائق حتى الآن بالمحرك نفسه)."
 
 
 async def _watch_press(query, context, db_session, db_user, batch_id: int) -> None:
@@ -1607,12 +1688,12 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     await query.answer()
     if result.get("success") and result.get("trade_id"):
         item_id = int(result["trade_id"])
-        marker = _adopt_run_boundary(db_session, item_id, offer.get("run"))
+        marker, gap_state = await _adopt_run_boundary(db_session, item_id, offer.get("run"), getattr(trade_service, "lifecycle_service", None))
         metadata["watch_result"] = {"trade_id": item_id, "at": datetime.now(timezone.utc).isoformat(),
-                                    "boundary": marker.isoformat() if marker else None}
+                                    "boundary": marker.isoformat() if marker else None, "gap": gap_state}
         batch.metadata_json = metadata
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text(_follow_confirmation_text(item_id, marker))
+        await query.message.reply_text(_follow_confirmation_text(item_id, marker, gap_state))
         if _repeat_result_card_enabled() and getattr(query.message, "text_html", None):
             await query.message.reply_text(query.message.text_html, parse_mode="HTML")
         return
