@@ -911,8 +911,6 @@ async def active_users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def watch_items_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only, read-only. /watch_items [n] lists the most recent WATCH items (ids, status, times, replay marker, newest event)."""
     if not _is_admin(update.effective_chat.id):
-        if update.message:
-            await update.message.reply_text("🚫 هذا الأمر للمشرف فقط.")
         return
     import asyncio
     from capitalguard.application.services.historical_inspect_service import watch_items
@@ -1054,10 +1052,17 @@ async def verify_sample_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.message.reply_text(text[i:i + 3800])
 
 
+async def _admin_only_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fallback for an admin command typed by a non-admin: the admin handler's filter rejects them before it runs."""
+    if update.message:
+        await update.message.reply_text("🚫 هذا الأمر للمشرف فقط.")
+
+
 def register_admin_commands(app: Application) -> None:
     """تسجيل جميع أوامر المشرف."""
     if not getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None):
         log.warning("TELEGRAM_ADMIN_CHAT_ID not set. Admin commands unavailable.")
+        app.add_handler(CommandHandler("watch_items", _admin_only_reply, filters=filters.ChatType.PRIVATE))
         return
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
@@ -1065,6 +1070,7 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_items", watch_items_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("watch_items", _admin_only_reply, filters=filters.ChatType.PRIVATE))  # non-admins: same group, after the admin handler
     app.add_handler(CommandHandler("protection_counts", protection_counts_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_replay", watch_replay_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("db_defaults", db_defaults_cmd, filters=admin_filter))
