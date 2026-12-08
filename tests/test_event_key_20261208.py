@@ -70,9 +70,55 @@ def test_events_without_a_key_never_collide(db_session):
     assert _n(db_session, t) == 3 and all(e.event_key is None for e in db_session.query(UserTradeEvent).all())
 
 
-def test_the_migration_is_additive_and_chained():
+def test_the_stored_time_is_the_events_own_time_and_the_key_is_deterministic(db_session):
+    """(b) event_timestamp is set explicitly from the event time (never the server's now()), so a retry computes the same key."""
+    t = _trade(db_session, 99006)
+    LifecycleService.add_keyed_event(db_session, t, "X", T0)
+    db_session.commit()
+    row = db_session.query(UserTradeEvent).filter_by(user_trade_id=t.id).one()
+    assert row.event_timestamp.replace(tzinfo=timezone.utc) == T0
+    assert row.event_key == LifecycleService.event_key(t.id, "X", T0)
+
+
+def _migration():
     root = Path(__file__).resolve().parents[1] / "alembic" / "versions"
-    text = (root / "20261208c_add_user_trade_event_key.py").read_text()
+    return (root / "20261208c_add_user_trade_event_key.py").read_text()
+
+
+def test_the_migration_is_additive_chained_and_builds_the_index_without_blocking_writes():
+    text = _migration()
     assert 'down_revision = "20261208b_add_user_trade_arrival"' in text
-    assert "add_column" in text and "nullable=True" in text and "unique=True" in text
-    assert "op.execute" not in text and "drop_table" not in text
+    assert 'add_column("user_trade_events", sa.Column("event_key", sa.String(length=160), nullable=True))' in text
+    assert "CREATE UNIQUE INDEX CONCURRENTLY" in text and "autocommit_block()" in text      # no write lock on PostgreSQL
+    assert "DROP INDEX IF EXISTS" in text                                                    # a failed earlier build is cleared
+    for forbidden in ("UPDATE ", "DELETE ", "drop_table", "DROP TABLE", "TRUNCATE"):
+        assert forbidden not in text.replace('"""', "").split("def upgrade")[1].split("def downgrade")[0]
+
+
+def test_the_concurrent_statements_run_inside_the_autocommit_block_only():
+    up = _migration().split("def upgrade")[1].split("def downgrade")[0]
+    block = up.split("autocommit_block()")[1]
+    assert block.index("DROP INDEX IF EXISTS") < block.index("CREATE UNIQUE INDEX CONCURRENTLY")
+    assert "CONCURRENTLY" not in up.split("autocommit_block()")[0]
+
+
+def test_the_migration_runs_on_sqlite_up_and_down(tmp_path):
+    """The non-PostgreSQL branch really builds and drops the unique index (alembic operations on a scratch database)."""
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mig", Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20261208c_add_user_trade_event_key.py")
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    eng = sa.create_engine(f"sqlite:///{tmp_path}/m.db")
+    with eng.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE user_trade_events (id INTEGER PRIMARY KEY, event_type TEXT)"))
+        conn.execute(sa.text("INSERT INTO user_trade_events (event_type) VALUES ('A'), ('B')"))
+        with Operations.context(MigrationContext.configure(conn)):
+            mig.upgrade()
+            idx = {i["name"]: i for i in sa.inspect(conn).get_indexes("user_trade_events")}
+            assert mig.INDEX in idx and idx[mig.INDEX]["unique"]
+            assert conn.execute(sa.text("SELECT count(*) FROM user_trade_events WHERE event_key IS NULL")).scalar() == 2   # no backfill
+            mig.downgrade()
+            assert "event_key" not in {c["name"] for c in sa.inspect(conn).get_columns("user_trade_events")}
