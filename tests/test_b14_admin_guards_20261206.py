@@ -278,7 +278,8 @@ def test_nothing_is_registered_without_an_admin_id(monkeypatch):
     monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", None, raising=False)
     handlers = []
     ac.register_admin_commands(SimpleNamespace(add_handler=lambda h, *a, **k: handlers.append(h)))
-    assert handlers == []
+    # no admin command is registered; only the refusal-only fallback exists
+    assert [h.callback for h in handlers] == [ac._admin_only_reply]
 
 
 # ---- F-47 note 3: the uploaded restore file is deleted once used, failed, cancelled or replaced
