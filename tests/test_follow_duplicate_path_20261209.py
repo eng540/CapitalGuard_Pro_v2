@@ -25,15 +25,28 @@ def _progressed(db_session):
 
 def _chain(db_session, monkeypatch, item, uid):
     """progress item -> offer -> stored on a real batch -> the press. Returns (offer, state recorded by the press)."""
+    out = {}
     user, _ = _analyst(db_session, uid)
     data = dict(READING)
     data["semantic_status"] = "SUCCESS"
     offer = h._watch_offer_for_single_card(db_session, [(data, {"metadata": {"source_message_timestamp": T0}}, "PARSED")], "Src", progression_item=item)
     assert offer is not None
     b = _batch(db_session, user, offer=offer)
-    _press(monkeypatch, db_session, user, b.id)
+    q = _press(monkeypatch, db_session, user, b.id)
+    db_session.flush()
     db_session.refresh(b)
-    return offer, (b.metadata_json or {}).get("watch_result") or {}
+    out["text"] = q.message.reply_text.await_args_list[0].args[0]
+    result = (b.metadata_json or {}).get("watch_result") or {}
+    result["_text"] = out["text"]
+    return offer, result
+
+
+def _pinned(offer, result):
+    """The run's end is stored verbatim; this run ended long before the press, so the gap is PARTIAL: no marker, and the text says so.
+    On main 7e60bcef the same chain gave gap NO_RUN and a silent text."""
+    assert offer["run"]["coverage_end"] == END.replace(tzinfo=None).isoformat()
+    assert result["gap"] == "PARTIAL" and result["boundary"] is None and result["trade_id"] == 1
+    assert "من الآن" in result["_text"] and result["_text"].count("\n") >= 1
 
 
 def test_duplicate_path_item_chain_ends_in_a_run_with_an_end_and_never_in_a_silent_no_run(db_session, monkeypatch):
@@ -45,7 +58,7 @@ def test_duplicate_path_item_chain_ends_in_a_run_with_an_end_and_never_in_a_sile
     assert not item.get("coverage_end") and not item.get("signal_id")        # the defect, on a real batch
     offer, result = _chain(db_session, monkeypatch, item, 886001)
     assert offer["run"]["coverage_end"] is not None and offer["run"]["signal_id"] is not None
-    assert result.get("gap") != "NO_RUN"                                      # on main 7e60bcef: NO_RUN (silent)
+    _pinned(offer, result)
 
 
 def test_ingested_without_a_stored_summary_chain_ends_in_a_run_with_an_end(db_session, monkeypatch):
@@ -61,4 +74,4 @@ def test_ingested_without_a_stored_summary_chain_ends_in_a_run_with_an_end(db_se
     assert not item.get("coverage_end")                                       # the defect: _item_from_db has no coverage end
     offer, result = _chain(db_session, monkeypatch, item, 886002)
     assert offer["run"]["coverage_end"] is not None
-    assert result.get("gap") != "NO_RUN"
+    _pinned(offer, result)

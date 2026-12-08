@@ -25,8 +25,11 @@ def _fresh_end():
     yield
 
 
-def _run_offer(end=None):
-    end = end or END.isoformat()
+_UNSET = object()
+
+
+def _run_offer(end=_UNSET):
+    end = END.isoformat() if end is _UNSET else end
     return {"reading": dict(READING), "published_at": T0.isoformat(), "channel": {"id": -100555, "title": "C"}, "raw_text": "t",
             "run": {"signal_id": 5, "replay_run_id": 9, "coverage_end": end, "lifecycle_status": "ACTIVE_POSITION"}}
 
