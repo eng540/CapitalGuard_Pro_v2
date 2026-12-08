@@ -246,27 +246,7 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
     analyzing_message = await message.reply_text("⏳ Analyzing forwarded message...")
     context.user_data[ORIGINAL_MESSAGE_ID_KEY] = analyzing_message.message_id
     user_db_id = db_user.id
-
-    # Forwarded text behaves like typed text: the same verified reader and draft card (edit buttons, follow, cancel),
-    # dated at the ORIGINAL publish time. Not readable / any error => the legacy review card below, unchanged.
-    try:
-        from capitalguard.interfaces.telegram.text_signal_handler import (
-            build_forward_preview, render_preview_card, preview_keyboard, PREVIEW_KEY, clear_preview)
-        fwd_preview = await build_forward_preview(message.text, user_db_id, message.message_id, original_published_at, channel_info)
-        if fwd_preview is not None:
-            clear_preview(context)
-            context.user_data[PREVIEW_KEY] = fwd_preview
-            fwd_preview["card_message_id"] = analyzing_message.message_id
-            shown = await smart_safe_edit(
-                context.bot, analyzing_message.chat.id, analyzing_message.message_id,
-                text=render_preview_card(fwd_preview), reply_markup=preview_keyboard(fwd_preview), parse_mode=ParseMode.HTML)
-            if shown:
-                clean_parsing_conversation_state(context)
-                return ConversationHandler.END
-            clear_preview(context)
-    except Exception as exc:
-        log.warning("forward draft card failed, legacy card used: error_type=%s", type(exc).__name__)
-
+    
     parsing_repo = ParsingRepository(db_session)
     attempt = parsing_repo.add_attempt(
         user_id=user_db_id, raw_content=message.text,
