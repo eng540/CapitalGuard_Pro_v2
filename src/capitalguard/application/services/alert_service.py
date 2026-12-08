@@ -60,7 +60,7 @@ from capitalguard.application.strategy.engine import (
     AlertAction,
 )
 from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
-from capitalguard.infrastructure.market.market_venue import canonical_market
+from capitalguard.infrastructure.market.market_venue import canonical_market, index_market
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 if False:
@@ -986,11 +986,11 @@ class AlertService:
     def note_committed_mutation(self, asset: Any, market: Any) -> None:
         """Called by the lifecycle right after a COMMIT. Inside a worker tick it records the symbol key, so the worker
         refreshes the index even if a later step of the handler (card update, notification) raises. Never raises.
-        The key mirrors the index builder exactly (asset.upper():market, a NULL recommendation market is indexed as 'None')."""
+        The key mirrors the index builder exactly (asset.upper():market, a NULL market is indexed as Futures)."""
         try:
             bag = _TICK_COMMITS.get()
             if bag is not None:
-                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{canonical_market(market)}")
+                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{index_market(market)}")
         except Exception as _e:
             log.error("note_committed_mutation failed (%s)", type(_e).__name__)
 
@@ -998,7 +998,7 @@ class AlertService:
         """A lifecycle handler is about to change this trigger's item (activation, target hit, invalidation). Remember the
         symbol key so the worker refreshes the index before it evaluates the next queued tick."""
         try:
-            key = f"{str(trigger.get('asset')).upper()}:{canonical_market(trigger.get('market', 'Futures'))}"
+            key = f"{str(trigger.get('asset')).upper()}:{index_market(trigger.get('market', 'Futures'))}"
             self._mutated_keys.add(key)
         except Exception as _e:
             log.error("mark_mutated failed (%s)", type(_e).__name__)
@@ -1139,7 +1139,7 @@ class AlertService:
                     "targets": targets_list,
                     "status": rec.status,
                     "order_type": rec.order_type,
-                    "market": canonical_market(rec.market),
+                    "market": index_market(rec.market),
                     "processed_events": {
                         e.event_type for e in (getattr(rec, "events", []) or [])
                     },
@@ -1233,7 +1233,7 @@ class AlertService:
         if not asset:
             log.error("add_trigger_data: missing asset for item %s", item_id)
             return
-        key = f"{asset.upper()}:{canonical_market(item_data.get('market', 'Futures'))}"
+        key = f"{asset.upper()}:{index_market(item_data.get('market', 'Futures'))}"
 
         try:
             if self._triggers_lock is not None:
@@ -1475,7 +1475,7 @@ class AlertService:
                 asset = d.get("asset")
                 if not asset:
                     continue
-                key = f"{asset.upper()}:{canonical_market(d.get('market', 'Futures'))}"
+                key = f"{asset.upper()}:{index_market(d.get('market', 'Futures'))}"
                 new_index.setdefault(key, []).append(d)
             except Exception as _e:
                 log.error("Failed to process trigger item: %s (%s)", d.get("id"), type(_e).__name__)
