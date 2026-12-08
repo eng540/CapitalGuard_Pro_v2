@@ -41,6 +41,12 @@ logger = logging.getLogger(__name__)
 DECIMAL_CONTEXT = Context(prec=28, rounding="ROUND_HALF_EVEN")
 getcontext().prec = DECIMAL_CONTEXT.prec
 
+def _status_text(value: Any) -> str:
+    """Status as upper-case text. The trigger index carries the ORM enum member, and str() of a plain
+    Enum is 'RecommendationStatus.ACTIVE', which never matched 'ACTIVE': the engine skipped every trade."""
+    return str(getattr(value, "value", value) or "").upper()
+
+
 # --- Action data classes ---
 @dataclass(frozen=True)
 class BaseAction:
@@ -228,7 +234,7 @@ class StrategyEngine:
         self._state.clear()
         for rec in recs:
             try:
-                status = str(rec.get("status", "")).upper()
+                status = _status_text(rec.get("status"))
                 if status in {"ACTIVE", "ACTIVATED"}:
                     self.initialize_state_for_recommendation(rec)
             except Exception as _e:
@@ -299,7 +305,7 @@ class StrategyEngine:
     def _evaluate_single_locked(self, rec: Dict[str, Any], high: Decimal, low: Decimal, close: Decimal, ts: int) -> List[Action]:
         actions: List[Action] = []
         # Basic validation and eligibility
-        if not rec or str(rec.get("status", "")).upper() not in {"ACTIVE", "ACTIVATED"} or not rec.get("profit_stop_active", False):
+        if not rec or _status_text(rec.get("status")) not in {"ACTIVE", "ACTIVATED"} or not rec.get("profit_stop_active", False):
             return actions
 
         rec_id = int(rec["id"])
