@@ -21,14 +21,6 @@ def _upd(chat_id=1):
     return SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=SimpleNamespace(reply_text=AsyncMock()))
 
 
-def test_watch_items_tells_a_non_admin_instead_of_staying_silent(monkeypatch):
-    monkeypatch.setattr(ac, "_is_admin", lambda cid: False)
-    u = _upd()
-    asyncio.run(ac.watch_items_cmd(u, SimpleNamespace(args=[])))
-    u.message.reply_text.assert_awaited_once()
-    assert "للمشرف" in u.message.reply_text.await_args.args[0]
-
-
 def test_historical_channels_lists_a_claimed_channel_once(db_session):
     db_session.add(ChannelCatalog(public_ref="CH-X1", channel_code="CH-000901", telegram_channel_id=-100901, title="Alpha", is_active=True))
     db_session.add(HistoricalShadowChannel(telegram_channel_id=-100901, title="Alpha", claim_status="UNCLAIMED"))

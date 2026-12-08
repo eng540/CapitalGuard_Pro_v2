@@ -911,8 +911,6 @@ async def active_users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def watch_items_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only, read-only. /watch_items [n] lists the most recent WATCH items (ids, status, times, replay marker, newest event)."""
     if not _is_admin(update.effective_chat.id):
-        if update.message:
-            await update.message.reply_text("🚫 هذا الأمر للمشرف فقط.")
         return
     import asyncio
     from capitalguard.application.services.historical_inspect_service import watch_items
