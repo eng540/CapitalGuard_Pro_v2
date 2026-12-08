@@ -931,6 +931,25 @@ async def watch_items_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await update.message.reply_text(text)
 
 
+async def db_defaults_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /db_defaults compares the live column defaults of 7 columns with the migration values (SELECT only)."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.historical_inspect_service import db_defaults
+    from capitalguard.infrastructure.db.uow import session_scope
+
+    def _run():
+        with session_scope() as s:
+            return db_defaults(s)
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("db_defaults failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر القراءة ({type(exc).__name__})."
+    await update.message.reply_text(text)
+
+
 async def watch_replay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only. /watch_replay <item_id> re-runs the WATCH replay of ONE item whose replay stopped PARTIAL. It writes only through
     the existing replay path (a terminal event or the replay marker); a row that is not replayable is reported and left alone."""
@@ -1026,6 +1045,7 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_items", watch_items_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_replay", watch_replay_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("db_defaults", db_defaults_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_sample", verify_sample_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))

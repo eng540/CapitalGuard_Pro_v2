@@ -159,6 +159,46 @@ def watch_items(session, limit: int = 10) -> str:
     return "\n".join(out)
 
 
+DB_DEFAULTS_EXPECTED = {
+    ("ai_retry_jobs", "kind"): "FORWARD",
+    ("channel_catalog", "is_active"): "true",
+    ("dedup_ledger", "outcome"): "accepted",
+    ("scoped_identity_counters", "next_value"): "1",
+    ("scoped_identity_counters", "scope_id"): "0",
+    ("user_trades", "status"): "WATCHLIST",
+    ("watched_channels", "is_active"): "true",
+}
+
+
+def _norm_default(raw):
+    """'FORWARD'::character varying -> FORWARD ; true -> true ; None -> None."""
+    if raw is None:
+        return None
+    return str(raw).split("::")[0].strip().strip("'")
+
+
+def compare_db_defaults(found: dict) -> str:
+    """Pure: found maps (table, column) -> raw column_default (or missing). One line per expected column plus a summary."""
+    out, bad = [], 0
+    for key, want in DB_DEFAULTS_EXPECTED.items():
+        got = _norm_default(found.get(key))
+        ok = got is not None and got.lower() == want.lower()
+        bad += 0 if ok else 1
+        out.append(f"{'OK' if ok else 'DIFF'} {key[0]}.{key[1]} المتوقع={want} الحالي={got if got is not None else 'غير موجود'}")
+    return f"افتراضيات القاعدة الحية: {len(DB_DEFAULTS_EXPECTED) - bad}/{len(DB_DEFAULTS_EXPECTED)} مطابقة\n" + "\n".join(out)
+
+
+def db_defaults(session) -> str:
+    """Read-only: SELECT column_default from information_schema for the 7 columns the model-vs-migration baseline lists."""
+    from sqlalchemy import text
+    rows = session.execute(text(
+        "SELECT table_name, column_name, column_default FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name IN "
+        "('ai_retry_jobs','channel_catalog','dedup_ledger','scoped_identity_counters','user_trades','watched_channels')")).all()
+    found = {(r[0], r[1]): r[2] for r in rows}
+    return compare_db_defaults(found)
+
+
 def ops_counters(session) -> str:
     """Read-only counters for the owner admin chat: retry queue, publication deliveries, a silent-zero proxy
     (closed user trades that have a close price but a null or zero stored pnl), and the deferred-read states.
