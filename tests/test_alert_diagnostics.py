@@ -188,7 +188,9 @@ def test_unknown_or_other_recommendations_are_never_described():
     svc = _svc()
     svc._apply_new_index({KEY: [_trig(1), _trig(2, sl="1600")]})
     assert svc.diagnostics(99)["recommendation"] == {"found": False}
-    text = json.dumps(svc.diagnostics(1))
+    diag = svc.diagnostics(1)
+    diag.pop("instance_id", None)  # a random uuid hex: it can contain "1600" by chance (~0.04% of runs), which made this test flaky
+    text = json.dumps(diag)
     assert "1600" not in text and '"id": 2' not in text
 
 
