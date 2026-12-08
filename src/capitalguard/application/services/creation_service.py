@@ -798,12 +798,20 @@ class CreationService:
                 source_text=original_text,
             )
             if dedup_decision.duplicate:
-                return {
+                result = {
                     'success': False,
                     'duplicate': True,
                     'error': 'Duplicate signal already tracked within deduplication window.',
                     'fingerprint': dedup_decision.fingerprint,
                 }
+                # M3: when the earlier copy is a live tracked (WATCH) item, say so and point to the conversion command.
+                _ledger = getattr(dedup_decision, "ledger", None)
+                if getattr(_ledger, "entity_type", None) == 'user_trade':
+                    _prior = db_session.get(UserTrade, _ledger.entity_id) if _ledger.entity_id else None
+                    if _prior is not None and _prior.user_id == trader_user.id and not _prior.is_personal and _prior.status == UserTradeStatusEnum.WATCHLIST:
+                        result['watch_trade_id'] = _prior.id
+                        result['error'] = 'This signal is already tracked as a watch item. Convert that watch item to a personal trade instead of forwarding it again.'
+                return result
 
             watched_channel = None
             if channel_info and channel_info.get('id'):
