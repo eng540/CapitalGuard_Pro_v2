@@ -1060,6 +1060,8 @@ class CreationService:
                         trigger_data.get("market", "Futures"),
                     )
 
+            if rec_orm.created_at is not None:  # same set-once, after-commit capture as a forwarded trade: the price at the ORIGINAL publish time
+                _schedule_arrival_after_commit(db_session, new_trade.id, new_trade.asset, _stored_market(getattr(rec_orm, "market", None)) or "Futures", rec_orm.created_at)
             logger.info(f"UserTrade {new_trade.id} created user {user_id} tracking Rec {rec_id} with status {user_trade_status.value}.")
             return {
                 'success': True,
