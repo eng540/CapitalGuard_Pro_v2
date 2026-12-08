@@ -124,5 +124,7 @@ def test_incomplete_card_keyboard_has_no_edit_or_complete_callback_through_real_
     assert [b.callback_data.rsplit(":", 1)[-1] for row in kb.inline_keyboard for b in row] == ["DISMISS"]
     # no caller of the card builders names an edit-type action
     src = inspect.getsource(hh) + inspect.getsource(LiveReviewService)
-    for name in ("EDIT", "COMPLETE_DATA", "MANUAL_ENTRY"):
+    for name in ("COMPLETE_DATA", "MANUAL_ENTRY"):
         assert f'"{name}"' not in src and f"'{name}'" not in src
+    # EDIT: owner 80134611 allows it ONLY on a FAILED simulation (the draft card): the gate plus the callback, nowhere else.
+    assert src.count('"EDIT"') == 2 and "if _edit_allowed(progression_items):" in src

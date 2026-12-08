@@ -99,7 +99,7 @@ def test_follow_on_a_typed_preview_is_refused():
 
 def test_follow_callback_is_registered_and_forward_hist_is_refused():
     src = inspect.getsource(tsh.register_text_signal_handlers)
-    assert "|fw)" in src
+    assert "|fw|rr)" in src
 
 
 def test_build_forward_preview_marks_source_dates_at_publish_time_and_keeps_channel(monkeypatch):
