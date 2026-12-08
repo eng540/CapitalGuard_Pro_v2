@@ -1252,6 +1252,31 @@ class LifecycleService:
         )
         return trade
 
+    async def convert_watch_to_personal_async(self, user_id: str, trade_id: int, db_session: Session) -> UserTrade:
+        """M3 gate (b): the explicit, owner-only way from a tracked (WATCH) item to a personal one. It is its own command and
+        never goes through activate_pending: it only changes the kind to PERSONAL and leaves the status WATCHLIST, so from here
+        the item behaves like any personal watchlist item (an entry touch activates it, a stop touch invalidates it). Only a
+        live WATCH item converts; one that already ended (CANCELLED) is refused. Converting twice is a no-op."""
+        user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
+        if not user:
+            raise ValueError("User not found.")
+        trade = db_session.query(UserTrade).filter(UserTrade.id == trade_id, UserTrade.user_id == user.id).with_for_update().first()
+        if not trade:
+            raise ValueError(f"Trade #{trade_id} not found")
+        if trade.is_personal:
+            return trade
+        if trade.status != UserTradeStatusEnum.WATCHLIST:
+            raise ValueError("This tracked item has already ended and cannot be converted")
+        trade.tracking_kind = "PERSONAL"
+        db_session.add(UserTradeEvent(
+            user_trade_id=trade.id,
+            event_type="WATCH_CONVERTED",
+            event_data={"from": "WATCH", "to": "PERSONAL", "status": UserTradeStatusEnum.WATCHLIST.value,
+                        "at": datetime.now(timezone.utc).isoformat()},
+        ))
+        await self._commit_and_dispatch(db_session, trade, rebuild_alerts=True)
+        return trade
+
     async def process_user_trade_invalidation_event(self, item_id: int, price: Decimal):
          with session_scope() as s:
             trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
