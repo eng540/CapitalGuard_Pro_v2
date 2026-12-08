@@ -625,6 +625,14 @@ class ActionRouter:
                 ManagementAction.SET_FIXED.value, ManagementAction.SET_TRAILING.value,
                 ManagementAction.CLOSE_MANUAL.value, "add_notes"
             ]
+            if data.action == "add_notes" and data.get_int(0) is None:
+                # Review-card "Add Notes" carries a creation draft token, not a recommendation id. The creation
+                # conversation (group 0) owns it; taking it here stored a management input state with no rec id,
+                # so the notes reply was read as a management edit and failed with "Not found".
+                from capitalguard.interfaces.telegram.conversation_handlers import DRAFT_KEY
+                if not context.user_data.get(DRAFT_KEY):
+                    await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
+                return
             if data.action in INPUT_ACTIONS:
                 return await PortfolioController.handle_edit_selection(update, context, db_session, db_user, data)
             if data.action in [ManagementAction.CLOSE_MARKET.value, ManagementAction.MOVE_TO_BE.value, ManagementAction.CANCEL_STRATEGY.value]:

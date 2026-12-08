@@ -152,7 +152,35 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("سبوت يدعم الاتجاه LONG فقط — عدّل الاتجاه أو السوق")
     if _is_spot(preview) and _has_leverage(preview):
         blockers.append("الرافعة للفيوتشر فقط — احذف الرافعة أو اختر Futures")
+    blockers.extend(_level_blockers(preview))
     return blockers
+
+
+def _level_blockers(preview: Dict[str, Any]) -> List[str]:
+    """Entry/stop/target order for the read side, with the same rules the core applies at publish
+    (LONG: stop < entry < targets; SHORT: targets < entry < stop). MARKET is skipped: the core uses the live
+    price as its entry. Missing or unreadable values are reported by the missing-fields blocker, not here."""
+    side = str(preview.get("side") or "").upper()
+    if side not in ("LONG", "SHORT") or str(preview.get("order_type") or "").upper() == "MARKET":
+        return []
+    try:
+        entry, stop = Decimal(str(preview["entry"])), Decimal(str(preview["stop_loss"]))
+        prices = [Decimal(str(t["price"])) for t in (preview.get("targets") or [])]
+    except (KeyError, TypeError, ArithmeticError, ValueError):
+        return []
+    if not prices:
+        return []
+    if side == "LONG":
+        if stop >= entry:
+            return ["مستويات غير متسقة: في LONG يجب أن يكون الوقف أقل من الدخول"]
+        if any(p <= entry for p in prices):
+            return ["مستويات غير متسقة: في LONG يجب أن تكون الأهداف أعلى من الدخول"]
+    else:
+        if stop <= entry:
+            return ["مستويات غير متسقة: في SHORT يجب أن يكون الوقف أعلى من الدخول"]
+        if any(p >= entry for p in prices):
+            return ["مستويات غير متسقة: في SHORT يجب أن تكون الأهداف أقل من الدخول"]
+    return []
 
 
 def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:

@@ -93,23 +93,40 @@ def test_each_stale_review_button_mutates_nothing(world, label):
     create.assert_not_called()
 
 
-def test_stale_add_notes_then_text_hits_not_found_and_changes_no_record(world):
-    ctx = _ctx()
+def _dispatch_add_notes(world, ctx):
     life = _lifecycle(world.s)
-    upd = SimpleNamespace(callback_query=_query(_review_buttons()["📝 Add Notes"]), effective_chat=SimpleNamespace(type="private"))
-    with patch.object(mh, "get_service", return_value=life), patch.object(mh, "safe_edit_message", new_callable=AsyncMock):
+    q = _query(_review_buttons()["📝 Add Notes"])
+    upd = SimpleNamespace(callback_query=q, effective_chat=SimpleNamespace(type="private"))
+    with patch.object(mh, "get_service", return_value=life), patch.object(mh, "safe_edit_message", new_callable=AsyncMock) as edit:
         asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))
-    states = [v for v in ctx.user_data.values() if isinstance(v, dict) and v.get("action") == "add_notes"]
-    assert states and all(st["rec_id"] is None for st in states)
+    return q, edit
+
+
+def test_review_add_notes_with_a_live_draft_is_left_to_the_creation_conversation(world):
+    # Before: the management router also took this click, stored an input state with rec_id None and rewrote the card,
+    # so the notes reply failed with "Not found". Now it stores no state and edits nothing.
+    ctx = _ctx()
+    ctx.user_data["rec_creation_draft"] = {"token": "t" * 20}
+    q, edit = _dispatch_add_notes(world, ctx)
+    assert not [v for v in ctx.user_data.values() if isinstance(v, dict) and v.get("action") == "add_notes"]
+    edit.assert_not_awaited()
+    q.answer.assert_not_awaited()
     before = _snap(world.s)
-    msg = MagicMock(); msg.text = "evil note"; msg.reply_text = AsyncMock()
-    with patch.object(mh, "get_service", return_value=life):
+    msg = MagicMock(); msg.text = "my note"; msg.reply_text = AsyncMock()
+    with patch.object(mh, "get_service", return_value=_lifecycle(world.s)):
         asyncio.run(mh.PortfolioController.handle_text_input(SimpleNamespace(message=msg), ctx, world.s, world.a))
     world.s.flush()
     assert _snap(world.s) == before
-    msg.reply_text.assert_awaited()
-    # characterization: after the failed save the input state is NOT cleared, so the next private text is read the same way
-    assert any(isinstance(v, dict) and v.get("action") == "add_notes" for v in ctx.user_data.values())
+    msg.reply_text.assert_not_awaited()
+
+
+def test_stale_review_add_notes_without_a_draft_says_the_preview_is_stale_and_stores_no_state(world):
+    ctx = _ctx()
+    q, edit = _dispatch_add_notes(world, ctx)
+    assert not [v for v in ctx.user_data.values() if isinstance(v, dict) and v.get("action") == "add_notes"]
+    edit.assert_not_awaited()
+    q.answer.assert_awaited_once()
+    assert q.answer.await_args.kwargs.get("show_alert") is True
 
 
 def test_service_with_none_rec_id_raises_not_found_and_writes_nothing(world):
