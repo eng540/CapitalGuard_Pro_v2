@@ -31,6 +31,7 @@ def _press(monkeypatch, s, user, batch_id, card_text=None):
 
 
 def test_follow_writes_the_runs_coverage_end_as_the_marker_and_nothing_replays(registry, monkeypatch):
+    monkeypatch.setenv("FOLLOW_RESULT_MESSAGE", "confirm")
     s = registry()
     u, _ = _analyst(s, 883001)
     b = _batch(s, u, offer=_run_offer())
@@ -39,7 +40,6 @@ def test_follow_writes_the_runs_coverage_end_as_the_marker_and_nothing_replays(r
     assert row.status == UserTradeStatus.WATCHLIST and row.replay_marker_at.replace(tzinfo=timezone.utc) == END
     s.refresh(b)
     assert b.metadata_json["watch_result"]["boundary"] == END.isoformat()
-    assert q.message.reply_text.await_count == 1                      # ONE short confirmation, no second result card
     text = q.message.reply_text.await_args.args[0]
     assert str(row.id) in text and END.strftime("%Y-%m-%d %H:%M UTC") in text
 
@@ -72,15 +72,28 @@ def test_a_garbage_coverage_end_never_undoes_the_created_item(registry, monkeypa
     assert row.replay_marker_at is None and row.status == UserTradeStatus.WATCHLIST
 
 
-def test_the_switch_repeats_the_card_only_when_on(registry, monkeypatch):
+def test_default_sends_the_one_existing_result_card_once_after_the_confirmation(registry, monkeypatch):
+    monkeypatch.delenv("FOLLOW_RESULT_MESSAGE", raising=False)
     s = registry()
     u, _ = _analyst(s, 883005)
     q = _press(monkeypatch, s, u, _batch(s, u, offer=_run_offer()).id, card_text="CARD")
-    assert q.message.reply_text.await_count == 1                      # default OFF
-    monkeypatch.setenv("FOLLOW_REPEAT_RESULT_CARD", "1")
-    u2, _ = _analyst(s, 883006)
-    q2 = _press(monkeypatch, s, u2, _batch(s, u2, offer=_run_offer()).id, card_text="CARD")
-    assert q2.message.reply_text.await_count == 2 and q2.message.reply_text.await_args.args[0] == "CARD"
+    assert q.message.reply_text.await_count == 2 and q.message.reply_text.await_args.args[0] == "CARD"
+
+
+def test_confirm_mode_sends_the_short_confirmation_only(registry, monkeypatch):
+    monkeypatch.setenv("FOLLOW_RESULT_MESSAGE", "confirm")
+    s = registry()
+    u, _ = _analyst(s, 883006)
+    q = _press(monkeypatch, s, u, _batch(s, u, offer=_run_offer()).id, card_text="CARD")
+    assert q.message.reply_text.await_count == 1 and "CARD" not in q.message.reply_text.await_args.args[0]
+
+
+def test_no_card_text_means_no_second_message_in_default_mode(registry, monkeypatch):
+    monkeypatch.delenv("FOLLOW_RESULT_MESSAGE", raising=False)
+    s = registry()
+    u, _ = _analyst(s, 883008)
+    q = _press(monkeypatch, s, u, _batch(s, u, offer=_run_offer()).id, card_text=None)
+    assert q.message.reply_text.await_count == 1
 
 
 def test_the_offer_carries_the_run_of_the_progression_item(registry):
@@ -104,3 +117,11 @@ def test_the_boundary_writer_refuses_a_second_marker_a_personal_row_and_a_closed
     assert f(s, p.id, END) is False and f(s, c.id, END) is False and f(s, a.id, None) is False
     s.refresh(a)
     assert a.replay_marker_at.replace(tzinfo=timezone.utc) == END
+
+
+def test_an_unknown_switch_value_falls_back_to_the_card_default(monkeypatch):
+    for v in ("garbage", "", "CARD", " card "):
+        monkeypatch.setenv("FOLLOW_RESULT_MESSAGE", v)
+        assert h._repeat_result_card_enabled() is True
+    monkeypatch.setenv("FOLLOW_RESULT_MESSAGE", " Confirm ")
+    assert h._repeat_result_card_enabled() is False

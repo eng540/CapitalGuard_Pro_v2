@@ -1557,10 +1557,11 @@ def _adopt_run_boundary(db_session, item_id: int, run) -> datetime | None:
 
 
 def _repeat_result_card_enabled() -> bool:
-    """Switch for the owner's pending answer (post-Follow message). OFF = a short confirmation only (Waffar's recommendation, the
-    result card is shown once). ON = the same result card is also repeated under the confirmation."""
+    """The ONE switch for the post-Follow message (the owner's answer is still pending; this is an interim default, not a ruling).
+    FOLLOW_RESULT_MESSAGE=card (default): after the short confirmation, the one existing result card is sent once to the follower.
+    FOLLOW_RESULT_MESSAGE=confirm: the short confirmation only. Either choice is this one line."""
     import os
-    return os.getenv("FOLLOW_REPEAT_RESULT_CARD", "").strip().lower() in {"1", "true", "yes", "on"}
+    return os.getenv("FOLLOW_RESULT_MESSAGE", "card").strip().lower() != "confirm"
 
 
 def _follow_confirmation_text(item_id: int, marker) -> str:
