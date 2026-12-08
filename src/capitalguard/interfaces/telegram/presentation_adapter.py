@@ -41,6 +41,7 @@ class CardAction(str, Enum):
     RETRY = "RETRY"
     PROVIDE_SOURCE = "PROVIDE_SOURCE"
     DISMISS = "DISMISS"
+    WATCH = "WATCH"
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,7 @@ _ACTION_LABELS: dict[str, str] = {
     CardAction.RETRY.value: "إعادة المحاولة",
     CardAction.PROVIDE_SOURCE.value: "إثبات المصدر",
     CardAction.DISMISS.value: "إلغاء",
+    CardAction.WATCH.value: "مراقبة فقط (خارج محفظتي)",
 }
 
 _INTERNAL_FIELDS = {

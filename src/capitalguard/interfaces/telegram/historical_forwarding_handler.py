@@ -293,6 +293,45 @@ def _auto_job_name(chat_id: int, batch_id: int) -> str:
     return f"{AUTO_JOB_PREFIX}:{chat_id}:{batch_id}"
 
 
+def _watch_offer_for_single_card(session, parsed_results, source_label) -> dict | None:
+    """M3: the WATCH choice on the single result card, behind WATCH_CREATION_ENABLED (flag off: no offer, the card is unchanged).
+    The offer is stored on the batch so the button press reads exactly what the card showed. The publish time is NOT required
+    to show the button: a missing time is refused with PUBLISH_TIME_MISSING when it is pressed (never rebased on created_at)."""
+    from capitalguard.application.services.creation_service import CreationService
+    from capitalguard.domain.signal_candidate import CandidateError, from_reading
+    if not CreationService.watch_creation_enabled() or len(parsed_results) != 1:
+        return None
+    data, record, _status = parsed_results[0]
+    if str((data or {}).get("semantic_status") or "").upper() != "SUCCESS" and _status not in ("PARSED", "SUCCESS"):
+        return None
+    meta = (record or {}).get("metadata") or {}
+    published = meta.get("source_message_timestamp") or meta.get("source_timestamp")
+    if hasattr(published, "isoformat"):
+        published = published.isoformat()
+    receipt = None
+    try:
+        rid = meta.get("forwarding_receipt_id")
+        receipt = session.get(HistoricalForwardReceipt, int(rid)) if rid is not None else None
+    except (TypeError, ValueError):
+        receipt = None
+    channel_id = getattr(receipt, "source_chat_id", None)
+    reading = {
+        "asset": data.get("asset"), "side": data.get("side"), "entry": data.get("entry"), "stop_loss": data.get("stop_loss"),
+        "targets": [{"price": str(t.get("price")), "close_percent": t.get("close_percent")} for t in (data.get("targets") or []) if isinstance(t, dict)],
+        "market": data.get("market"), "entry_kind": data.get("entry_kind"), "entry_high": data.get("entry_high"),
+    }
+    reading = {k: (str(v) if v is not None and k in ("entry", "stop_loss", "entry_high") else v) for k, v in reading.items()}
+    try:
+        from_reading(reading, original_published_at=None, channel_info=None, source_kind="FORWARD")
+    except CandidateError:
+        return None   # an incomplete reading offers no WATCH (the card keeps its other actions)
+    return {
+        "reading": reading, "published_at": published,
+        "channel": {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")} if channel_id else None,
+        "raw_text": getattr(receipt, "raw_text", None),
+    }
+
+
 def _preview_action_markup(batch_id: int, allowed_actions: set[str]) -> InlineKeyboardMarkup | None:
     """Backward-compatible keyboard wrapper for the shared presentation adapter."""
     ordered_actions = [
@@ -634,6 +673,13 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             # progression already runs in the background; owner commands must not
             # leak into this card or block the user's result.
             allowed_actions = {"DISMISS"}
+            watch_offer = _watch_offer_for_single_card(
+                session, parsed_results if preview.total_records == 1 else [], None,
+            )
+            if watch_offer is not None:
+                allowed_actions = ["WATCH", "DISMISS"]
+                if batch:
+                    batch.metadata_json = {**dict(batch.metadata_json or {}), "watch_offer": watch_offer}
             source_label = metadata.get("source_title") or "المصدر"
             replay_completed = sum(
                 1 for item in progression_items
@@ -1401,6 +1447,56 @@ async def direct_historical_forward_handler(
     )
 
 
+_WATCH_REFUSAL_AR = {
+    "WATCH_DISABLED": "المراقبة غير مفعّلة حاليًا.",
+    "PUBLISH_TIME_MISSING": "لا يوجد وقت نشر موثوق لهذه الرسالة، فلا يمكن مراقبتها (لن نعتمد وقت وصولها).",
+}
+
+
+async def _watch_press(query, context, db_session, db_user, batch_id: int) -> None:
+    """M3 caller of the WATCH adapter from the historical result card. One press creates at most one WATCH row per batch:
+    the batch row is locked, and the outcome is recorded on it so a second press (or a double tap) answers from the record.
+    The batch status never changes (WATCH is a separate choice from the preview decision). Plan slots: plan limits are
+    stopped by the owner, so none are enforced here."""
+    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.interfaces.telegram.helpers import get_service
+    batch = db_session.execute(
+        select(HistoricalImportBatch).where(HistoricalImportBatch.id == batch_id).with_for_update()
+    ).scalar_one_or_none()
+    if batch is None or not db_user or batch.requested_by_user_id != db_user.id:
+        await query.answer("تعذر تطبيق القرار", show_alert=True)
+        return
+    metadata = dict(batch.metadata_json or {})
+    done = metadata.get("watch_result")
+    if done and done.get("trade_id"):
+        await query.answer("سبقت إضافتها للمراقبة.", show_alert=True)
+        return
+    offer = metadata.get("watch_offer")
+    if not offer:
+        await query.answer("لا يوجد خيار مراقبة لهذه الرسالة.", show_alert=True)
+        return
+    published = offer.get("published_at")
+    try:
+        published_dt = datetime.fromisoformat(str(published)) if published else None
+    except ValueError:
+        published_dt = None
+    trade_service = get_service(context, "trade_service", TradeService)
+    result = await trade_service.create_watch_from_review_async(
+        user_id=str(db_user.telegram_user_id), trade_data=offer["reading"], original_text=offer.get("raw_text"),
+        original_published_at=published_dt, channel_info=offer.get("channel"), db_session=db_session,
+    )
+    await query.answer()
+    if result.get("success") and result.get("trade_id"):
+        metadata["watch_result"] = {"trade_id": int(result["trade_id"]), "at": datetime.now(timezone.utc).isoformat()}
+        batch.metadata_json = metadata
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(f"✅ أُضيفت إلى المراقبة (خارج محفظتك). رقم العنصر: {int(result['trade_id'])}")
+        return
+    code = str(result.get("code") or "")
+    text = _WATCH_REFUSAL_AR.get(code) or (f"تعذر إضافتها للمراقبة ({code})." if code else "تعذر إضافتها للمراقبة.")
+    await query.message.reply_text(f"⚠️ {text}")
+
+
 @uow_transaction
 @require_active_user
 async def historical_preview_decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
@@ -1410,6 +1506,9 @@ async def historical_preview_decision_callback(update: Update, context: ContextT
     try:
         _, batch_text, action = query.data.split(":", 2)
         batch_id = int(batch_text)
+        if action == "WATCH":
+            await _watch_press(query, context, db_session, db_user, batch_id)
+            return
         batch = HistoricalForwardingService().apply_preview_decision(
             db_session,
             batch_id=batch_id,
