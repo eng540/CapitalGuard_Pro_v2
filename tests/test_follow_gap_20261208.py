@@ -146,9 +146,26 @@ def test_a_gap_stop_ends_the_item_through_the_terminal_writer_after_commit(regis
         run = {"signal_id": sig.id, "coverage_end": COVER.isoformat()}
         now = COVER + 3 * M
         marker, state = await h._adopt_run_boundary(s, t.id, run, _L(), provider=_Prov([_c(0, 95, 105), _c(1, 89, 105), _c(2, 95, 105)]), now=now)
+        for _ in range(3):
+            await asyncio.sleep(0)                                           # give an eager task every chance to run
         assert state == "ENDED" and calls == []                          # not before the commit
         s.commit()
         await asyncio.sleep(0)
         await asyncio.sleep(0)
     asyncio.run(go())
     assert len(calls) == 1 and calls[0][0][1] == "STOP_TOUCHED" and calls[0][1]["source"] == "REPLAY" and calls[0][1]["event_time"] == COVER + M
+
+
+def test_the_stored_fill_is_what_makes_a_gap_stop_a_trade_stop(registry):
+    s = registry()
+    filled, unfilled = _signal(s, 10, True), _signal(s, 11, False)
+    gap = [_c(0, 91, 99), _c(1, 88, 95)]                              # the entry (100) is never touched in the gap; the stop is
+    assert _gap(s, filled, gap, COVER + 2 * M)["reason"] == "STOP_TOUCHED"
+    assert _gap(s, unfilled, gap, COVER + 2 * M) == {"status": "OPEN"}
+
+
+def test_a_stop_and_target_in_one_gap_candle_is_the_conservative_stop(registry):
+    s = registry()
+    sig = _signal(s, 12, True)
+    out = _gap(s, sig, [_c(0, 88, 112)], COVER + 1 * M)
+    assert out["status"] == "ENDED" and out["reason"] == "STOP_TOUCHED"
