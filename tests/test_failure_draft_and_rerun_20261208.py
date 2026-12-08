@@ -130,7 +130,10 @@ def _press(action, p, ctx=None):
 def test_rr_callback_refuses_a_typed_preview_and_a_blocked_forward(monkeypatch):
     handoff = AsyncMock()
     monkeypatch.setattr(tsh, "_handoff_to_historical", handoff)
-    typed = tsh.new_preview_state("t", {"asset": "BTCUSDT", "side": "LONG"}, 1, PUB)
+    typed = tsh.new_preview_state("t", {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("47000"), "stop_loss": Decimal("46000"),
+                                         "targets": [{"price": Decimal("48000")}], "market": "Futures"}, 1, PUB)   # complete: only the forward guard can refuse it
+    typed["order_type"] = "LIMIT"
+    assert not tsh.preview_blockers(typed)
     q = _press("rr", typed)
     assert q.answer.call_args.kwargs.get("show_alert") is True
     bad = _preview(stop_loss=Decimal("48500"))                      # stop above entry for a LONG
