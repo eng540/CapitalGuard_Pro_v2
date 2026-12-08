@@ -993,7 +993,7 @@ def checked_reading(data):
     return out if not _all_empty(out) else None
 
 
-async def _reply_chart_levels(message, db_session, db_user, reply, forwarded_input) -> None:
+async def _reply_chart_levels(message, db_session, db_user, reply, forwarded_input, context=None) -> None:
     """Lab-only: show the image levels with plausibility and store an isolated CHART_LEVELS record.
     Never stages, replays or executes. Idempotent per delivered message (reviewer MEDIUM 3): a redelivery
     writes no second record and sends no second card. Any other failure propagates to the caller, which
@@ -1015,6 +1015,20 @@ async def _reply_chart_levels(message, db_session, db_user, reply, forwarded_inp
         plausibility_blob=plaus_blob,
     ):
         return  # already recorded for this delivered message: no second card
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    if context is not None and tsh._is_analyst_user(None, db_user):
+        # Analyst: the same draft card as a typed recommendation (review, edit buttons, blockers). Only values the
+        # chart printed with a role word are filled; nothing is guessed, and approval stays closed until complete.
+        preview = tsh.build_preview_from_chart_levels(levels, plaus, message.message_id, getattr(message, "date", None))
+        tsh.clear_preview(context)
+        context.user_data[tsh.PREVIEW_KEY] = preview
+        sent = await message.reply_html(
+            tsh.render_preview_card(preview),
+            reply_markup=tsh.preview_keyboard(preview),
+            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+        )
+        preview["card_message_id"] = getattr(sent, "message_id", None)
+        return
     await message.reply_text(
         build_chart_levels_card(levels, plaus),
         reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
@@ -1273,7 +1287,7 @@ async def direct_historical_forward_handler(
             if verdict_already_sent(db_session):
                 return
             try:
-                await _reply_chart_levels(message, db_session, db_user, image_decision.image_result, forwarded_input)
+                await _reply_chart_levels(message, db_session, db_user, image_decision.image_result, forwarded_input, context)
             except Exception as exc:  # reviewer MEDIUM 1: no failure escapes the handler
                 log.warning("chart levels card failed, falling back to the plain verdict: error_type=%s", type(exc).__name__)
                 db_session.rollback()
