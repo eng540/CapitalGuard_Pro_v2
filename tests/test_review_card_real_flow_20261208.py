@@ -154,3 +154,40 @@ def test_failed_edit_in_the_no_draft_and_token_mismatch_branches_alerts(data, dr
     q, _ = _direct({ch.DRAFT_KEY: draft} if draft else {}, data, edit_fails=True)
     q.message.reply_text.assert_awaited_once()
     assert "تعذّر تحديث البطاقة" in q.message.reply_text.await_args.args[0]
+
+
+class _Q:
+    def __init__(self, exc):
+        self._exc = exc
+        self.message = type("M", (), {"reply_text": AsyncMock()})()
+
+    async def edit_message_text(self, **kw):
+        if self._exc is not None:
+            raise self._exc
+
+
+def _run_safe_edit(exc):
+    q = _Q(exc)
+    ok = asyncio.run(ch.safe_edit_message(q, text="x"))
+    return ok, q.message.reply_text
+
+
+def test_message_is_not_modified_is_success_and_sends_no_alert():
+    from telegram.error import BadRequest
+    ok, reply = _run_safe_edit(BadRequest("Message is not modified: specified new message content is exactly the same"))
+    assert ok is True
+    reply.assert_not_called()
+
+
+def test_other_bad_request_and_other_errors_return_false_and_alert_once():
+    from telegram.error import BadRequest
+    for exc in (BadRequest("Message to edit not found"), RuntimeError("boom")):
+        ok, reply = _run_safe_edit(exc)
+        assert ok is False
+        assert reply.await_count == 1
+
+
+def test_a_successful_edit_sends_no_alert():
+    ok, reply = _run_safe_edit(None)
+    assert ok is True
+    reply.assert_not_called()
