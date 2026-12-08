@@ -104,7 +104,9 @@ class _PersistenceCodec:
         if marker == "set":
             return set(_PersistenceCodec.decode(v) for v in value.get("items", []))
         if marker == "decimal":
-            return Decimal(value.get("value", "0"))
+            if "value" not in value:
+                raise ValueError("Decimal persistence payload has no value")
+            return Decimal(value["value"])
         raise ValueError("Unknown persistence payload type")
 
 

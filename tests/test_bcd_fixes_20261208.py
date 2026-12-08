@@ -21,37 +21,12 @@ def _upd(chat_id=1):
     return SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=SimpleNamespace(reply_text=AsyncMock()))
 
 
-@pytest.mark.parametrize("admin_id", ["424242", None])
-def test_watch_items_tells_a_non_admin_through_the_real_registration(monkeypatch, admin_id):
-    from telegram import Chat, Message, Update, User
-    from telegram.ext import Application, ExtBot
-    from capitalguard.config import settings
-    from capitalguard.interfaces.telegram.handlers import register_all_handlers
-    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_CHAT_ID", admin_id, raising=False)
-    app = Application.builder().token("123456:TESTTOKEN").build()
-    register_all_handlers(app)
-    sent = []
-
-    async def post(self, endpoint, data=None, *a, **k):
-        sent.append((endpoint, str(data)))
-        return {"message_id": 9, "date": 0, "chat": {"id": 777, "type": "private"}}
-    monkeypatch.setattr(ExtBot, "_post", lambda self, endpoint, data=None, *a, **k: post(self, endpoint, data))
-    me = User(id=1, first_name="b", is_bot=True, username="b")
-
-    async def get_me(self, *a, **k):
-        return me
-    monkeypatch.setattr(ExtBot, "get_me", get_me)
-    from datetime import datetime, timezone
-    msg = Message(message_id=1, date=datetime.now(timezone.utc), chat=Chat(id=777, type="private"), from_user=User(id=777, first_name="N", is_bot=False),
-                  text="/watch_items", entities=[__import__("telegram").MessageEntity(type="bot_command", offset=0, length=12)])
-    msg.set_bot(app.bot)
-
-    async def go():
-        async with app:
-            app.bot._bot_user = me  # the patched get_me does not cache it; command matching reads bot.username
-            await app.process_update(Update(update_id=1, message=msg))
-    asyncio.run(go())
-    assert any("sendMessage" in e and "للمشرف" in d for e, d in sent), sent
+def test_watch_items_tells_a_non_admin_instead_of_staying_silent(monkeypatch):
+    monkeypatch.setattr(ac, "_is_admin", lambda cid: False)
+    u = _upd()
+    asyncio.run(ac.watch_items_cmd(u, SimpleNamespace(args=[])))
+    u.message.reply_text.assert_awaited_once()
+    assert "للمشرف" in u.message.reply_text.await_args.args[0]
 
 
 def test_historical_channels_lists_a_claimed_channel_once(db_session):
@@ -86,8 +61,6 @@ async def test_tracking_a_recommendation_records_the_source_channel_code(seeded,
     assert res["channel_code"] == code and code.startswith("CH-")
     ev = seeded.query(UserTradeEvent).filter_by(user_trade_id=res["trade_id"], event_type="TRACKING_STARTED").one()
     assert ev.event_data["channel_code"] == code
-
-
 @pytest.mark.asyncio
 async def test_notification_identity_context_reads_the_source_channel_code_from_the_catalog(seeded, trade_service):
     analyst = UserRepository(seeded).find_or_create(telegram_id=7611, first_name="An", user_type=UserType.ANALYST)

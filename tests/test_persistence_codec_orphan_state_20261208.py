@@ -73,3 +73,8 @@ def test_a_channel_picker_button_is_answered_outside_the_picker_state_and_left_a
     data = CallbackBuilder.create(CallbackNamespace.PUBLICATION, "toggle", "tok", "1")
     assert _dispatch(db_session, analyst, data, ch.AWAITING_REVIEW).answer.await_count == 1
     assert _dispatch(db_session, analyst, data, ch.AWAITING_CHANNELS).answer.await_count == 0
+
+
+def test_decimal_payload_without_a_value_is_rejected_not_read_as_zero():
+    with pytest.raises(ValueError):
+        _load_persistence(b"{\"__type__\": \"decimal\"}")
