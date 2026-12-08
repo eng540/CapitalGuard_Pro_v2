@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from capitalguard.interfaces.telegram import text_signal_handler as tsh
-from capitalguard.interfaces.telegram import forward_parsing_handler as fph
 
 PUB = datetime(2026, 12, 8, 9, 30, tzinfo=timezone.utc)
 CH = {"id": -1001, "title": "Gold Channel"}
@@ -103,51 +102,6 @@ def test_follow_callback_is_registered_and_forward_hist_is_refused():
     assert "|fw)" in src
 
 
-def _fwd_update():
-    msg = SimpleNamespace(text="BTC long entry 47000 sl 46000 tp 48000", message_id=5, reply_text=AsyncMock(),
-                          reply_html=AsyncMock(),
-                          forward_origin=SimpleNamespace(date=PUB, chat=SimpleNamespace(id=-1001, title="Gold Channel")))
-    msg.reply_text.return_value = SimpleNamespace(message_id=11, chat=SimpleNamespace(id=3))
-    return SimpleNamespace(message=msg)
-
-
-def _run_forward(monkeypatch, preview, shown=True):
-    monkeypatch.setattr(fph, "AI_SERVICE_URL", "http://ai")
-    monkeypatch.setattr(fph, "historical_forwarding_active", lambda c: False)
-    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=preview))
-    edit = AsyncMock(return_value=shown)
-    monkeypatch.setattr(fph, "smart_safe_edit", edit)
-    ctx = SimpleNamespace(user_data={}, bot=MagicMock())
-    fn = inspect.unwrap(fph.forwarded_message_handler)
-    session = MagicMock()
-    try:
-        res = asyncio.run(fn(_fwd_update(), ctx, session, SimpleNamespace(id=1)))
-    except Exception as exc:  # legacy path reached (no AI): the assertion below decides
-        res = exc
-    return res, ctx, edit, session
-
-
-def test_forwarded_text_shows_the_draft_card_and_skips_the_legacy_card(monkeypatch):
-    p = fp()
-    res, ctx, edit, session = _run_forward(monkeypatch, p)
-    from telegram.ext import ConversationHandler
-    assert res == ConversationHandler.END
-    assert ctx.user_data[tsh.PREVIEW_KEY] is p and p["card_message_id"] == 11
-    assert "معاينة رسالة محوّلة" in edit.call_args.kwargs["text"]
-    session.commit.assert_not_called()
-
-
-def test_unreadable_forward_falls_back_to_the_legacy_flow(monkeypatch):
-    res, ctx, edit, session = _run_forward(monkeypatch, None)
-    assert tsh.PREVIEW_KEY not in ctx.user_data
-    assert res == fph.AWAIT_REVIEW
-
-
-def test_failed_card_edit_falls_back_and_leaves_no_preview(monkeypatch):
-    res, ctx, edit, session = _run_forward(monkeypatch, fp(), shown=False)
-    assert tsh.PREVIEW_KEY not in ctx.user_data
-
-
 def test_build_forward_preview_marks_source_dates_at_publish_time_and_keeps_channel(monkeypatch):
     seen = {}
 
@@ -159,3 +113,165 @@ def test_build_forward_preview_marks_source_dates_at_publish_time_and_keeps_chan
     assert p["source"] == "forward" and p["channel_info"] == CH and seen["date"] == PUB
     monkeypatch.setattr(tsh, "build_preview_from_text", AsyncMock(return_value=None))
     assert asyncio.run(tsh.build_forward_preview("x", 1, 5, PUB, CH)) is None
+
+
+# ---- through the REAL registration (app.process_update), not by calling handlers directly ----
+
+import pytest  # noqa: E402
+from telegram import Chat, Message, MessageOriginChannel, Update, User  # noqa: E402
+from telegram.ext import Application  # noqa: E402
+
+from capitalguard.infrastructure.db import uow as uow_mod  # noqa: E402
+from capitalguard.infrastructure.db.repository import UserRepository  # noqa: E402
+from capitalguard.interfaces.telegram import auth as auth_mod  # noqa: E402
+from capitalguard.interfaces.telegram import historical_forwarding_handler as hfh  # noqa: E402
+from capitalguard.interfaces.telegram.handlers import register_all_handlers  # noqa: E402
+
+TEXT = "BTCUSDT LONG entry 47000 stop 46000 tp 48000"
+
+
+def _app():
+    app = Application.builder().token("123456:TESTTOKEN").build()
+    register_all_handlers(app)
+    return app
+
+
+def _update(app, text=TEXT, forwarded=True):
+    chat = Chat(id=555, type="private")
+    kw = {}
+    if forwarded:
+        kw["forward_origin"] = MessageOriginChannel(date=PUB, chat=Chat(id=-1001, type="channel", title="Gold Channel"), message_id=77)
+    msg = Message(message_id=5, date=PUB, chat=chat, from_user=User(id=555, first_name="T", is_bot=False), text=text, **kw)
+    msg.set_bot(app.bot)
+    return Update(update_id=1, message=msg)
+
+
+def _wire(monkeypatch, db_session, app, preview):
+    user = UserRepository(db_session).find_or_create(telegram_id=555, first_name="T")
+    user.is_active = True
+    db_session.flush()
+    class _SS:
+        def __call__(self):
+            return db_session
+
+        def remove(self):
+            pass
+    monkeypatch.setattr(uow_mod, "SessionScoped", _SS())
+    monkeypatch.setattr(auth_mod, "get_db_user", lambda u, c, s: user)
+    sent = []
+
+    async def post(*a, **k):
+        sent.append((a, k))
+        return {"message_id": 99, "date": 0, "chat": {"id": 555, "type": "private"}}
+    from telegram.ext import ExtBot
+    me = User(id=1, first_name="b", is_bot=True, username="b")
+
+    async def get_me(self, *a, **k):
+        return me
+    monkeypatch.setattr(ExtBot, "get_me", get_me)
+    monkeypatch.setattr(ExtBot, "_post", lambda self, *a, **k: post(*a, **k))
+    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=preview))
+    return user, sent
+
+
+def _process(app, update):
+    async def go():
+        async with app:
+            await app.process_update(update)
+    asyncio.run(go())
+
+
+def test_real_registration_forwarded_text_reaches_the_draft_card_and_nothing_else_runs(monkeypatch, db_session):
+    app = _app()
+    p = fp()
+    user, sent = _wire(monkeypatch, db_session, app, p)
+    ran = []
+    orig = hfh.route_text_ai_first_verified
+    monkeypatch.setattr(hfh, "route_text_ai_first_verified", lambda *a, **k: ran.append(1) or orig(*a, **k))
+    _process(app, _update(app))
+    html = " ".join(str(a) + str(k) for a, k in sent)
+    assert "معاينة رسالة محوّلة" in html
+    assert ran == []                                            # the historical reader never ran
+
+
+def test_real_registration_unreadable_forward_continues_on_the_historical_path(monkeypatch, db_session):
+    app = _app()
+    user, sent = _wire(monkeypatch, db_session, app, None)
+    monkeypatch.setenv("AI_SERVICE_URL", "")
+    _process(app, _update(app))
+    assert not any("معاينة رسالة محوّلة" in (str(a) + str(k)) for a, k in sent)
+    assert sent, "the historical path must still answer"
+
+
+def test_a_typed_text_handoff_without_forward_origin_never_gets_the_forward_card(monkeypatch):
+    called = []
+
+    async def spy(*a, **k):
+        called.append(1)
+        return True
+    monkeypatch.setattr(tsh, "try_forward_draft_card", spy)
+    src = inspect.getsource(hfh.direct_historical_forward_handler)
+    assert 'details.get("source_timestamp") is not None' in src and "RETRY_STATE.get() is None" in src
+
+
+def test_hist_button_is_refused_on_a_forward_preview():
+    p = fp()
+    q = _query(f"txtrec:hist:{p['pid']}")
+    ctx = SimpleNamespace(user_data={tsh.PREVIEW_KEY: p})
+    asyncio.run(tsh.text_signal_callback(SimpleNamespace(callback_query=q), ctx))
+    assert q.answer.call_args.kwargs.get("show_alert") is True and "تُتابَع فقط" in q.answer.call_args.args[0]
+
+
+def test_real_registration_an_automatic_retry_never_gets_the_forward_card(monkeypatch, db_session):
+    from capitalguard.interfaces.telegram.historical_ai_retry import RETRY_STATE
+    app = _app()
+    user, sent = _wire(monkeypatch, db_session, app, fp())
+    monkeypatch.setenv("AI_SERVICE_URL", "")
+    token = RETRY_STATE.set({"x": 1})
+    try:
+        _process(app, _update(app))
+    finally:
+        RETRY_STATE.reset(token)
+    assert tsh.build_forward_preview.call_count == 0
+    assert not any("معاينة رسالة محوّلة" in (str(a) + str(k)) for a, k in sent)
+
+
+def _direct(update_msg, details, db_user=SimpleNamespace(id=1), raw=TEXT):
+    ctx = SimpleNamespace(user_data={})
+    upd = SimpleNamespace(message=update_msg)
+    return ctx, asyncio.run(tsh.try_forward_draft_card(upd, ctx, raw, details, db_user))
+
+
+def _msg():
+    sent = SimpleNamespace(message_id=42)
+    return SimpleNamespace(message_id=5, reply_html=AsyncMock(return_value=sent))
+
+
+def test_try_forward_draft_card_requires_text_publish_time_message_and_user(monkeypatch):
+    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=fp()))
+    base = {"source_timestamp": PUB, "source_chat_id": -1001, "source_title": None}
+    for kw in (dict(raw=""), dict(db_user=None)):
+        assert _direct(_msg(), base, **kw)[1] is False
+    assert _direct(_msg(), {**base, "source_timestamp": None})[1] is False
+    assert _direct(None, base)[1] is False
+    assert tsh.build_forward_preview.call_count == 0
+
+
+def test_try_forward_draft_card_channel_title_falls_back_and_unreadable_is_quiet(monkeypatch, caplog):
+    b = AsyncMock(return_value=fp())
+    monkeypatch.setattr(tsh, "build_forward_preview", b)
+    ctx, ok = _direct(_msg(), {"source_timestamp": PUB, "source_chat_id": -1001, "source_title": None})
+    assert ok is True and b.call_args.args[4] == {"id": -1001, "title": "Unknown Channel"}
+    assert ctx.user_data[tsh.PREVIEW_KEY]["card_message_id"] == 42
+    _, ok = _direct(_msg(), {"source_timestamp": PUB, "source_chat_id": None, "source_title": "x"})
+    assert b.call_args.args[4] is None
+    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=None))
+    ctx, ok = _direct(_msg(), {"source_timestamp": PUB, "source_chat_id": 1, "source_title": "x"})
+    assert ok is False and tsh.PREVIEW_KEY not in ctx.user_data and "forward draft card failed" not in caplog.text
+
+
+def test_a_failed_card_send_leaves_no_preview_and_falls_back(monkeypatch):
+    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=fp()))
+    m = SimpleNamespace(message_id=5, reply_html=AsyncMock(side_effect=RuntimeError("x")))
+    ctx, ok = _direct(m, {"source_timestamp": PUB, "source_chat_id": 1, "source_title": "x"})
+    assert ok is False and tsh.PREVIEW_KEY not in ctx.user_data

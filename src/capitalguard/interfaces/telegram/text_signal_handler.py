@@ -581,6 +581,30 @@ async def build_forward_preview(raw_text: str, user_id: int, message_id: Optiona
     return preview
 
 
+async def try_forward_draft_card(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str, details: Dict[str, Any], db_user) -> bool:
+    """Called by the live forward handler (historical_forwarding_handler.direct_historical_forward_handler) for a forwarded TEXT with an
+    original publish time. True = the draft card was shown and the update is handled; False (unreadable, no reader, any error) =
+    the caller continues with its own historical path unchanged. Never raises."""
+    try:
+        published_at = details.get("source_timestamp")
+        message = update.message
+        if not (raw_text and published_at and message and db_user):
+            return False
+        channel_info = {"id": details.get("source_chat_id"), "title": details.get("source_title") or "Unknown Channel"} if details.get("source_chat_id") else None
+        preview = await build_forward_preview(raw_text, db_user.id, message.message_id, published_at, channel_info)
+        if preview is None:
+            return False
+        clear_preview(context)
+        context.user_data[PREVIEW_KEY] = preview
+        sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
+        preview["card_message_id"] = getattr(sent, "message_id", None)
+        return True
+    except Exception as exc:
+        clear_preview(context)
+        log.warning("forward draft card failed, historical path continues: error_type=%s", type(exc).__name__)
+        return False
+
+
 async def _follow_forward_preview(query, context, db_session, db_user, preview: Dict[str, Any]) -> None:
     """«متابعة»: WATCH only, through the existing creation_service.create_watch_from_review_async. Never publishes."""
     if not _is_forward(preview):

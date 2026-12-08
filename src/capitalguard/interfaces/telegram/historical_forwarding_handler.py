@@ -1171,6 +1171,14 @@ async def direct_historical_forward_handler(
             reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
         )
         return
+    if forwarded_input.raw_text and not ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
+        # A live forwarded text gets the editable draft card (follow = watch only). Not on an automatic retry (the card is for a
+        # message the user just sent), and not for the typed-text handoff (no forward origin). Anything else: the path below.
+        from capitalguard.interfaces.telegram.historical_ai_retry import RETRY_STATE
+        if RETRY_STATE.get() is None and details.get("source_timestamp") is not None:
+            from capitalguard.interfaces.telegram.text_signal_handler import try_forward_draft_card
+            if await try_forward_draft_card(update, context, forwarded_input.raw_text, details, db_user):
+                return
     if single_truth_live() and ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
         # Reviewer gate B: the unified reader is text-only for now. Never run the old image path and never stage a
         # caption-only reading: refuse plainly, nothing is saved, and a retry job (if any) ends here.
