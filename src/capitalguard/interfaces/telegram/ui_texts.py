@@ -513,6 +513,10 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
             tag = f" ({int(pct)}%)" if pct > 0 else ""
             text += f"TP{i}: <code>{_format_price_clean(price)}</code>{tag}\n"
     
+    notes = str(draft.get("notes") or "").strip()
+    if notes:
+        text += f"\n📝 <b>الملاحظات:</b> {_h(notes[:300])}\n"
+
     text += f"\n📤 <i>Ready to publish?</i>"
     return text
 

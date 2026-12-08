@@ -144,3 +144,21 @@ def test_reply_failure_clears_the_preview(monkeypatch):
         asyncio.run(hfh._reply_chart_levels(Bad(), None, SimpleNamespace(telegram_user_id=1), reply,
                                             SimpleNamespace(source_message_timestamp=None), ctx))
     assert tsh.PREVIEW_KEY not in ctx.user_data
+
+
+def _review(**extra):
+    from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price
+    d = {"asset": "ERAUSDT", "side": "LONG", "entry": "1", "stop_loss": "0.5", "targets": [{"price": "2", "close_percent": 0}]}
+    d.update(extra)
+    return build_review_text_with_price(d)
+
+
+def test_confirmation_card_shows_draft_notes_when_present():
+    t = _review(notes="أرقام شوهدت على الصورة دون وصف: 0.0531")
+    assert "الملاحظات" in t and "0.0531" in t
+    assert "الملاحظات" not in _review() and "الملاحظات" not in _review(notes="  ")
+
+
+def test_confirmation_card_escapes_and_caps_notes():
+    t = _review(notes="<b>x</b>" + "y" * 400)
+    assert "&lt;b&gt;" in t and "<b>x</b>" not in t and "y" * 301 not in t
