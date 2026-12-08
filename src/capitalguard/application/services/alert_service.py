@@ -138,6 +138,21 @@ _TICK_COMMITS: "contextvars.ContextVar[Optional[set]]" = contextvars.ContextVar(
 _REBUILD_RETRY_DELAYS = (0, 1.0, 3.0)  # seconds before each rebuild attempt
 
 
+def price_condition_met(side, low_price, high_price, target_price, condition_type) -> bool:
+    """The one touch predicate (live ticks and the M4.3 WATCH replay share it): a candle range touches a level."""
+    side_upper = (side or "").upper()
+    cond = (condition_type or "").upper()
+    if side_upper == "LONG":
+        if cond.startswith("TP"):  return high_price >= target_price
+        if cond == "SL":           return low_price  <= target_price
+        if cond == "ENTRY":        return low_price  <= target_price
+    elif side_upper == "SHORT":
+        if cond.startswith("TP"):  return low_price  <= target_price
+        if cond == "SL":           return high_price >= target_price
+        if cond == "ENTRY":        return high_price >= target_price
+    return False
+
+
 class AlertService:
     """
     AlertService v30 — Partitioned Processing.
@@ -1585,17 +1600,7 @@ class AlertService:
         target_price: Decimal,
         condition_type: str,
     ) -> bool:
-        side_upper = (side or "").upper()
-        cond = (condition_type or "").upper()
-        if side_upper == "LONG":
-            if cond.startswith("TP"):  return high_price >= target_price
-            if cond == "SL":           return low_price  <= target_price
-            if cond == "ENTRY":        return low_price  <= target_price
-        elif side_upper == "SHORT":
-            if cond.startswith("TP"):  return low_price  <= target_price
-            if cond == "SL":           return high_price >= target_price
-            if cond == "ENTRY":        return high_price >= target_price
-        return False
+        return price_condition_met(side, low_price, high_price, target_price, condition_type)
 
     @staticmethod
     def _is_stop_order(order_type: Any) -> bool:

@@ -63,8 +63,32 @@ def test_expiry_at_post_plus_age_not_before():
     base = T0 + AGE
     assert run("LONG", [c(0, 95, 105, base)])["event"] is None
     r = run("LONG", [c(0, 95, 105, base), c(1, 95, 105, base)])
-    assert r["event"] == ("EXPIRED", None, base, False)
+    assert r["event"] == ("EXPIRED", None, base + M, False)
 
 
 def test_no_candles():
     assert run("LONG", []) == {"event": None, "covered_until": None}
+
+
+def test_expiry_beats_stop_and_target_in_the_same_candle():
+    base = T0 + AGE
+    r = run("LONG", [c(0, 95, 105, base), c(1, 80, 120, base)])
+    assert r["event"][0] == "EXPIRED"
+
+
+def test_touch_versus_cross_edges_long_and_short():
+    # a level touched EXACTLY counts; one tick short does not (same predicate as live)
+    assert run("LONG", [c(0, 90, 105)])["event"][0] == "STOP_TOUCHED"
+    assert run("LONG", [c(0, "90.00000001", 105)])["event"] is None
+    assert run("LONG", [c(0, 95, 110)])["event"][0] == "TARGET_REACHED"
+    assert run("LONG", [c(0, 95, "109.99999999")])["event"] is None
+    assert run("SHORT", [c(0, 95, 100)], stop="100", tp="80")["event"][0] == "STOP_TOUCHED"
+    assert run("SHORT", [c(0, 95, "99.99999999")], stop="100", tp="80")["event"] is None
+    assert run("SHORT", [c(0, 80, 95)], stop="100", tp="80")["event"][0] == "TARGET_REACHED"
+    assert run("SHORT", [c(0, "80.00000001", 95)], stop="100", tp="80")["event"] is None
+
+
+def test_replay_uses_the_live_predicate():
+    import inspect
+    src = inspect.getsource(S.replay_watch_candles)
+    assert "price_condition_met" in src and "_range_stop_hit" not in src
