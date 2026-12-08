@@ -102,19 +102,6 @@ def test_follow_callback_is_registered_and_forward_hist_is_refused():
     assert "|fw|rr)" in src
 
 
-def test_build_forward_preview_marks_source_dates_at_publish_time_and_keeps_channel(monkeypatch):
-    seen = {}
-
-    async def fake(raw, uid, mid, date):
-        seen["date"] = date
-        return tsh.new_preview_state(raw, {"asset": "BTCUSDT", "side": "LONG"}, mid, date)
-    monkeypatch.setattr(tsh, "build_preview_from_text", fake)
-    p = asyncio.run(tsh.build_forward_preview("x", 1, 5, PUB, CH))
-    assert p["source"] == "forward" and p["channel_info"] == CH and seen["date"] == PUB
-    monkeypatch.setattr(tsh, "build_preview_from_text", AsyncMock(return_value=None))
-    assert asyncio.run(tsh.build_forward_preview("x", 1, 5, PUB, CH)) is None
-
-
 # ---- through the REAL registration (app.process_update), not by calling handlers directly ----
 
 import pytest  # noqa: E402
@@ -170,7 +157,6 @@ def _wire(monkeypatch, db_session, app, preview):
         return me
     monkeypatch.setattr(ExtBot, "get_me", get_me)
     monkeypatch.setattr(ExtBot, "_post", lambda self, *a, **k: post(*a, **k))
-    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=preview))
     return user, sent
 
 
@@ -205,8 +191,10 @@ def test_real_registration_unreadable_forward_continues_on_the_historical_path(m
     assert sent, "the historical path must still answer"
 
 
-def test_the_live_forward_handler_no_longer_routes_to_the_draft_card_first():
-    assert "try_forward_draft_card" not in inspect.getsource(hfh.direct_historical_forward_handler)
+def test_the_dead_reader_built_draft_entry_points_are_gone_and_one_draft_card_display_remains():
+    assert not hasattr(tsh, "try_forward_draft_card") and not hasattr(tsh, "build_forward_preview")
+    assert callable(tsh.show_forward_draft)
+    assert "show_forward_draft" not in inspect.getsource(hfh.direct_historical_forward_handler)
 
 
 def test_hist_button_is_refused_on_a_forward_preview():
@@ -227,46 +215,6 @@ def test_real_registration_an_automatic_retry_never_gets_the_forward_card(monkey
         _process(app, _update(app))
     finally:
         RETRY_STATE.reset(token)
-    assert tsh.build_forward_preview.call_count == 0
     assert not any("معاينة رسالة محوّلة" in (str(a) + str(k)) for a, k in sent)
 
 
-def _direct(update_msg, details, db_user=SimpleNamespace(id=1), raw=TEXT):
-    ctx = SimpleNamespace(user_data={})
-    upd = SimpleNamespace(message=update_msg)
-    return ctx, asyncio.run(tsh.try_forward_draft_card(upd, ctx, raw, details, db_user))
-
-
-def _msg():
-    sent = SimpleNamespace(message_id=42)
-    return SimpleNamespace(message_id=5, reply_html=AsyncMock(return_value=sent))
-
-
-def test_try_forward_draft_card_requires_text_publish_time_message_and_user(monkeypatch):
-    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=fp()))
-    base = {"source_timestamp": PUB, "source_chat_id": -1001, "source_title": None}
-    for kw in (dict(raw=""), dict(db_user=None)):
-        assert _direct(_msg(), base, **kw)[1] is False
-    assert _direct(_msg(), {**base, "source_timestamp": None})[1] is False
-    assert _direct(None, base)[1] is False
-    assert tsh.build_forward_preview.call_count == 0
-
-
-def test_try_forward_draft_card_channel_title_falls_back_and_unreadable_is_quiet(monkeypatch, caplog):
-    b = AsyncMock(return_value=fp())
-    monkeypatch.setattr(tsh, "build_forward_preview", b)
-    ctx, ok = _direct(_msg(), {"source_timestamp": PUB, "source_chat_id": -1001, "source_title": None})
-    assert ok is True and b.call_args.args[4] == {"id": -1001, "title": "Unknown Channel"}
-    assert ctx.user_data[tsh.PREVIEW_KEY]["card_message_id"] == 42
-    _, ok = _direct(_msg(), {"source_timestamp": PUB, "source_chat_id": None, "source_title": "x"})
-    assert b.call_args.args[4] is None
-    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=None))
-    ctx, ok = _direct(_msg(), {"source_timestamp": PUB, "source_chat_id": 1, "source_title": "x"})
-    assert ok is False and tsh.PREVIEW_KEY not in ctx.user_data and "forward draft card failed" not in caplog.text
-
-
-def test_a_failed_card_send_leaves_no_preview_and_falls_back(monkeypatch):
-    monkeypatch.setattr(tsh, "build_forward_preview", AsyncMock(return_value=fp()))
-    m = SimpleNamespace(message_id=5, reply_html=AsyncMock(side_effect=RuntimeError("x")))
-    ctx, ok = _direct(m, {"source_timestamp": PUB, "source_chat_id": 1, "source_title": "x"})
-    assert ok is False and tsh.PREVIEW_KEY not in ctx.user_data

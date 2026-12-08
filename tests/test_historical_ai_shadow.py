@@ -286,11 +286,6 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
             return {}
         return _call
     monkeypatch.setattr(h, "make_http_ai_call", fake_http)
-    # These tests pin the historical reader. The live-forward draft card has its own tests (test_forward_text_draft_card_20261208).
-    import capitalguard.interfaces.telegram.text_signal_handler as _tsh
-    async def _no_card(*a, **k):
-        return False
-    monkeypatch.setattr(_tsh, "try_forward_draft_card", _no_card)
     monkeypatch.setenv("AI_SERVICE_URL", "http://ai.internal")
     monkeypatch.delenv("HISTORICAL_AI_ROUTING_MODE", raising=False)
     if mode:
