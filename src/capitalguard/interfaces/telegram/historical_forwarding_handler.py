@@ -1605,7 +1605,7 @@ async def _follow_gap_verdict(db_session, run, end, now, provider):
 
 
 def _follow_gap_partial(db_session, item_id: int, end, why: str):
-    """Option (c): the gap could not be checked. No marker, one deterministic WATCH_REPLAY_PARTIAL event, live tracking from now."""
+    """Option (c): the gap could not be checked. No marker, one deterministic partial-tracking event (LifecycleService), live tracking from now."""
     from capitalguard.application.services.lifecycle_service import LifecycleService
     LifecycleService.write_follow_gap_partial(db_session, item_id, end, why)
     return None, "PARTIAL"
