@@ -1278,6 +1278,41 @@ class LifecycleService:
                     mode="AUTO",
                 )
 
+    # M3: a WATCH item has one terminal state, CANCELLED (no market exit, no PnL), reached by a stop touch, the first
+    # target touch, or age. Written here only (the single state writer); the alert engine just reports which happened.
+    WATCH_TERMINAL_EVENTS = {"STOP_TOUCHED": "WATCH_STOP_TOUCHED", "TARGET_REACHED": "WATCH_TARGET_REACHED", "EXPIRED": "WATCH_EXPIRED"}
+
+    async def process_watch_terminal_event(self, item_id: int, reason: str, price: Optional[Decimal] = None):
+        event_type = self.WATCH_TERMINAL_EVENTS.get(reason)
+        if event_type is None:
+            raise ValueError("Unknown WATCH terminal reason.")
+        with session_scope() as s:
+            trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
+            if trade is None or trade.is_personal or trade.status != UserTradeStatusEnum.WATCHLIST:
+                return
+            now = datetime.now(timezone.utc)
+            trade.status = UserTradeStatusEnum.CANCELLED
+            trade.close_price = None
+            trade.pnl_percentage = None
+            trade.open_size_percent = Decimal("0")
+            trade.closed_at = now
+            published = trade.original_published_at
+            s.add(UserTradeEvent(
+                user_trade_id=trade.id,
+                event_type=event_type,
+                event_data={
+                    "reason": reason,
+                    "price": str(price) if price is not None else None,
+                    "at": now.isoformat(),
+                    "source": {"public_ref": trade.public_ref, "source_type": trade.source_type,
+                               "watched_channel_id": trade.watched_channel_id,
+                               "original_published_at": published.isoformat() if published else None},
+                },
+            ))
+            if self.alert_service:
+                await self.alert_service.remove_single_trigger("user_trade", item_id)
+            await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
+
     async def process_user_trade_sl_hit_event(self, item_id: int, price: Decimal):
          with session_scope() as s:
             trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()

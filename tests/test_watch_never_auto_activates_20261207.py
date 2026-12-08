@@ -24,6 +24,9 @@ class _Life:
     async def process_user_trade_invalidation_event(self, item_id, price):
         pass
 
+    async def process_watch_terminal_event(self, item_id, reason, price=None):
+        self.terminal = getattr(self, "terminal", []) + [(item_id, reason, price)]
+
 
 def _eval(kind, status=UserTradeStatus.WATCHLIST, high="101", low="99"):
     s = AlertService.__new__(AlertService)

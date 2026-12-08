@@ -41,8 +41,11 @@ def test_engine_still_invalidates_a_personal_item(kind, status):
 
 @pytest.mark.parametrize("status", [UserTradeStatus.WATCHLIST, UserTradeStatus.PENDING_ACTIVATION])
 def test_engine_does_not_invalidate_a_watch_item(status):
+    """M3 (migrated from "does nothing on a stop touch"): a WATCH item is still never invalidated or activated; the stop touch
+    now ends it through its own terminal call (CANCELLED/WATCH_STOP_TOUCHED), covered in test_watch_final_state_20261208."""
     life_ = _engine("WATCH", status)
     assert life_.invalidated == [] and life_.activated == []
+    assert life_.terminal == [(7, "STOP_TOUCHED", D("90"))]
 
 
 @pytest.mark.parametrize("n,kind,closed", [(1, None, True), (2, "PERSONAL", True), (3, "WATCH", False)])
