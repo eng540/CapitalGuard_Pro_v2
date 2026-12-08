@@ -412,6 +412,35 @@ def test_approve_rejects_foreign_pid_without_touching_draft():
     assert q.answer.await_count == 1
 
 
+def test_approve_rejects_a_forwarded_draft_even_when_it_is_otherwise_valid(monkeypatch):
+    # A forwarded draft is watch-only: a hand-made txtrec:ok must not create a draft or show the review card.
+    shown = []
+
+    async def _show(update, context):
+        shown.append(1)
+    monkeypatch.setattr(ch, "show_review_card", _show)
+    p = _preview(order_type="LIMIT", source="forward", channel_info={"id": -1001, "title": "C"})
+    assert not tsh.preview_blockers(p) and tsh.preview_is_fresh(p)       # valid: only the source stops it
+    ctx = _ctx({tsh.PREVIEW_KEY: p})
+    upd, q = _approve(p["pid"])
+    r = asyncio.run(_unwrap(ch.text_signal_approve_entry)(upd, ctx, MagicMock(), SimpleNamespace(id=1)))
+    assert r == ConversationHandler.END and ch.DRAFT_KEY not in ctx.user_data and shown == []
+    assert tsh.PREVIEW_KEY in ctx.user_data and q.answer.await_count == 1
+
+
+def test_approve_still_accepts_the_same_typed_draft(monkeypatch):
+    shown = []
+
+    async def _show(update, context):
+        shown.append(1)
+    monkeypatch.setattr(ch, "show_review_card", _show)
+    p = _preview(order_type="LIMIT")
+    ctx = _ctx({tsh.PREVIEW_KEY: p})
+    upd, q = _approve(p["pid"])
+    r = asyncio.run(_unwrap(ch.text_signal_approve_entry)(upd, ctx, MagicMock(), SimpleNamespace(id=1)))
+    assert r == ch.AWAITING_REVIEW and ch.DRAFT_KEY in ctx.user_data and shown == [1]
+
+
 def test_approve_rejects_expired_preview():
     p = _preview(order_type="LIMIT",
                  issued_at=(datetime.now(timezone.utc) - timedelta(seconds=tsh.PREVIEW_TTL_SECONDS + 5)).isoformat())
