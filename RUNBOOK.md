@@ -49,6 +49,8 @@
 
 يجب أن تكون قاعدة PostgreSQL هي المرجع في Railway؛ لا تستخدم SQLite للتحقق من migration الإنتاجية. قبل أي migration حساسة نفّذ backup واحتفظ برقم deployment وmigration head ودليل restore.
 
+ترحيل `20261208c_add_user_trade_event_key` (فهرس `user_trade_events.event_key` الفريد): يُنشأ الفهرس بـ`CREATE UNIQUE INDEX CONCURRENTLY` داخل كتلة autocommit، ودخول هذه الكتلة يثبّت `ADD COLUMN` المعلّق قبلها. إن فشل بناء الفهرس في منتصفه، فإعادة التشغيل العادية تتوقف عند `add_column` لأن العمود صار موجودًا. الاسترداد خطوة يدوية واحدة: إما حذف العمود `event_key` (عمود جديد فارغ، ويلزم قرار المالك قبل أي حذف) ثم إعادة النشر، أو وسم المراجعة (`alembic stamp`) بعد التأكد من وجود الفهرس وصلاحيته (غير `INVALID`). لا يُحذف شيء آخر، ولا يُستخدم Rollback للنشر لهذا الغرض. الترحيل `20261208d_add_user_trade_replay_marker` إضافة عمود nullable فقط.
+
 ## المراقبة والإيقاف
 
 راقب readiness، سجلات فشل Redis وTelegram وAlertService، reconnects الخاصة بـ Binance، أخطاء مهام النسخ الاحتياطي، ونسبة رفض Dedup. عند الإيقاف، يلغي التطبيق المهام الخلفية ثم يوقف AlertService وTelegram. لا تعتبر عملية الإقلاع ناجحة إلا بعد ظهور رسالة startup complete.
