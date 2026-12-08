@@ -36,7 +36,6 @@ def _go(svc, commit=True):
 
 
 def test_schedules_one_replay_for_the_new_item(monkeypatch):
-    monkeypatch.setenv("WATCH_REPLAY_ENABLED", "1")
     svc = _svc({"success": True, "trade_id": 7})
     _go(svc)
     svc.lifecycle_service.replay_watch_item_and_notify_async.assert_called_once_with(7)
@@ -44,14 +43,12 @@ def test_schedules_one_replay_for_the_new_item(monkeypatch):
 
 @pytest.mark.parametrize("result", [{"success": False, "code": "PUBLISH_TIME_MISSING"}, {"success": True}, {"success": False, "trade_id": 7}])
 def test_nothing_created_never_replays(monkeypatch, result):
-    monkeypatch.setenv("WATCH_REPLAY_ENABLED", "1")
     svc = _svc(result)
     _go(svc)
     svc.lifecycle_service.replay_watch_item_and_notify_async.assert_not_called()
 
 
 def test_a_failing_replay_never_breaks_the_creation_result(monkeypatch):
-    monkeypatch.setenv("WATCH_REPLAY_ENABLED", "1")
     svc = _svc({"success": True, "trade_id": 7})
     svc.lifecycle_service.replay_watch_item_and_notify_async = AsyncMock(side_effect=RuntimeError("x"))
     assert _go(svc)["success"] is True
@@ -65,7 +62,6 @@ def test_only_one_caller_exists_in_the_source():
 
 
 def test_nothing_runs_until_the_creating_transaction_commits(monkeypatch):
-    monkeypatch.setenv("WATCH_REPLAY_ENABLED", "1")
     svc = _svc({"success": True, "trade_id": 7})
     _go(svc, commit=False)
     svc.lifecycle_service.replay_watch_item_and_notify_async.assert_not_called()

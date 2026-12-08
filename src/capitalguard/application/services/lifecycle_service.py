@@ -1476,25 +1476,28 @@ class LifecycleService:
         return result
 
     @staticmethod
-    def render_watch_replay_card(item_id: int, asset: str, side: str, result: Dict[str, Any]) -> Optional[str]:
+    def render_watch_replay_card(item_id: int, asset: str, side: str, result: Dict[str, Any], closed: bool = False) -> Optional[str]:
         """Plain-text simulation result for a followed item, or None when there is nothing to say (SKIPPED, IN_FLIGHT).
-        Honest about scope: the replay checks the stop and the FIRST target only (not the entry, not later targets)."""
+        Honest about scope: the replay checks the stop and the FIRST target only (not the entry, not later targets), so it says the
+        PRICE touched a level after the post, never that a trade ran. `closed` is the item's real stored state after the replay:
+        the card says it was closed only when it was."""
         status = (result or {}).get("status")
         head = f"📊 نتيجة محاكاة المتابعة #{item_id}\n{asset} {side}\nمن وقت النشر الأصلي (شموع دقيقة)\n\n"
-        note = "\n\nملاحظة: المحاكاة تفحص الوقف والهدف الأول فقط؛ لم يُفحص الدخول ولا بقية الأهداف بعد. لم يُنشر شيء."
+        note = "\n\nملاحظة: المحاكاة تفحص الوقف والهدف الأول فقط؛ لم يُفحص الدخول ولا بقية الأهداف بعد، فهذه ليست نتيجة صفقة. لم يُنشر شيء."
         if status == "ENDED":
             at = result.get("at")
             when = at.strftime("%Y-%m-%d %H:%M UTC") if hasattr(at, "strftime") else "-"
             reason = result.get("reason")
             if reason == "STOP_TOUCHED":
-                body = f"🛑 لُمس الوقف في {when}."
+                body = f"🛑 السعر لمس مستوى الوقف بعد النشر ({when}). لم يُفحص الدخول."
             elif reason == "TARGET_REACHED":
-                body = f"🎯 لُمس الهدف الأول في {when}."
+                body = f"🎯 السعر لمس مستوى الهدف الأول بعد النشر ({when}). لم يُفحص الدخول."
             else:
                 body = f"⌛ انتهت مدة المتابعة (30 يومًا) في {when}."
             if result.get("ambiguous"):
                 body += "\nالوقف والهدف لُمسا في الشمعة نفسها؛ احتُسب الوقف أولًا (حكم متحفظ)."
-            return head + body + "\nأُغلقت المتابعة." + note
+            body += "\nأُغلقت المتابعة." if closed else "\nلم تُسجَّل نتيجة نهائية للمتابعة بعد، وما زالت قيد المتابعة."
+            return head + body + note
         if status == "MARKED":
             m = result.get("marker")
             when = m.strftime("%Y-%m-%d %H:%M UTC") if hasattr(m, "strftime") else "-"
@@ -1508,7 +1511,8 @@ class LifecycleService:
             t = s.query(UserTrade).filter(UserTrade.id == item_id).first()
             if t is None or t.is_personal:
                 return
-            text = self.render_watch_replay_card(item_id, str(t.asset), str(t.side), result)
+            closed = t.status != UserTradeStatusEnum.WATCHLIST      # the stored state, not the replay's claim
+            text = self.render_watch_replay_card(item_id, str(t.asset), str(t.side), result, closed=closed)
             user = s.get(User, t.user_id) if text else None
             chat_id = getattr(user, "telegram_user_id", None)
         if text and chat_id:

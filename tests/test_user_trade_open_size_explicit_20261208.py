@@ -14,7 +14,6 @@ from tests.test_reconcile_independent_session import registry  # noqa: F401
 
 
 def test_the_forward_path_sets_open_size_before_the_insert(registry, monkeypatch):
-    monkeypatch.setenv("WATCH_CREATION_ENABLED", "1")
     s = registry()
     analyst, _ = _analyst(s, 883001)
     seen = []

@@ -1,4 +1,4 @@
-"""M3: the WATCH button on the historical result card (the live forward path), behind WATCH_CREATION_ENABLED.
+"""M3: the WATCH button on the historical result card (the live forward path).
 Real writer, real dedup ledger, real batch row. Only the Telegram query object and the service getter are stand-ins."""
 import asyncio
 from datetime import datetime, timezone
@@ -17,11 +17,6 @@ from tests.test_reconcile_independent_session import registry  # noqa: F401
 T0 = datetime(2026, 12, 8, 0, 25, 37, tzinfo=timezone.utc)
 READING = {"asset": "ETHUSDT", "side": "LONG", "entry": "3000", "stop_loss": "2900",
            "targets": [{"price": "3100", "close_percent": 0}, {"price": "3200", "close_percent": 0}], "market": "Futures"}
-
-
-@pytest.fixture
-def flag_on(monkeypatch):
-    monkeypatch.setenv("WATCH_CREATION_ENABLED", "1")
 
 
 def _batch(s, user, offer="default", status="DRY_RUN"):
@@ -48,7 +43,7 @@ def _press(monkeypatch, s, user, batch_id):
     return q
 
 
-def test_press_creates_one_watch_row_and_records_it(registry, flag_on, monkeypatch):
+def test_press_creates_one_watch_row_and_records_it(registry, monkeypatch):
     s = registry()
     u, _ = _analyst(s, 882001)
     b = _batch(s, u)
@@ -60,7 +55,7 @@ def test_press_creates_one_watch_row_and_records_it(registry, flag_on, monkeypat
     q.edit_message_reply_markup.assert_awaited_once()
 
 
-def test_a_second_press_creates_nothing(registry, flag_on, monkeypatch):
+def test_a_second_press_creates_nothing(registry, monkeypatch):
     s = registry()
     u, _ = _analyst(s, 882002)
     b = _batch(s, u)
@@ -70,7 +65,7 @@ def test_a_second_press_creates_nothing(registry, flag_on, monkeypatch):
     assert "سبقت" in q.answer.await_args.args[0]
 
 
-def test_a_missing_publish_time_is_refused_with_its_code(registry, flag_on, monkeypatch):
+def test_a_missing_publish_time_is_refused_with_its_code(registry, monkeypatch):
     s = registry()
     u, _ = _analyst(s, 882003)
     b = _batch(s, u, offer={"reading": dict(READING), "published_at": None, "channel": None, "raw_text": "t"})
@@ -81,7 +76,7 @@ def test_a_missing_publish_time_is_refused_with_its_code(registry, flag_on, monk
     assert "watch_result" not in b.metadata_json
 
 
-def test_only_the_requester_can_press(registry, flag_on, monkeypatch):
+def test_only_the_requester_can_press(registry, monkeypatch):
     s = registry()
     u, _ = _analyst(s, 882004)
     other, _ = _analyst(s, 882005)
@@ -90,7 +85,7 @@ def test_only_the_requester_can_press(registry, flag_on, monkeypatch):
     assert s.query(UserTrade).count() == 0 and q.answer.await_args.kwargs.get("show_alert") is True
 
 
-def test_no_offer_means_no_creation(registry, flag_on, monkeypatch):
+def test_no_offer_means_no_creation(registry, monkeypatch):
     s = registry()
     u, _ = _analyst(s, 882006)
     b = _batch(s, u, offer=None)

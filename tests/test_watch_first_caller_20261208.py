@@ -1,5 +1,5 @@
-"""M3 PR6: the first caller of the WATCH writer, the review card's WATCH action, behind WATCH_CREATION_ENABLED.
-Flag tests use the real environment default (absence = off) and the real writer and the real dedup ledger: nothing of the
+"""M3 PR6: the first caller of the WATCH writer, the review card's WATCH action.
+Tests use the real writer and the real dedup ledger: nothing of the
 writer or the gate is mocked. Rejections carry a stable `code`."""
 import asyncio
 from datetime import datetime, timezone
@@ -29,12 +29,7 @@ def _review(svc, analyst, s, data=None, published=T0, channel=CH):
         str(analyst.telegram_user_id), dict(data or _FWD_DATA), "fwd", published, channel, s))
 
 
-@pytest.fixture
-def flag_on(monkeypatch):
-    monkeypatch.setenv("WATCH_CREATION_ENABLED", "1")
-
-
-def test_flag_on_writes_a_watch_row_with_the_real_writer(registry, flag_on):
+def test_writes_a_watch_row_with_the_real_writer(registry):
     s = registry()
     analyst, _ = _analyst(s, 881002)
     r = _review(_svc(), analyst, s)
@@ -45,7 +40,7 @@ def test_flag_on_writes_a_watch_row_with_the_real_writer(registry, flag_on):
     assert row.watched_channel_id is not None                       # the card's channel reached the writer
 
 
-def test_a_missing_publish_time_is_rejected_never_rebased(registry, flag_on):
+def test_a_missing_publish_time_is_rejected_never_rebased(registry):
     s = registry()
     analyst, _ = _analyst(s, 881003)
     r = _review(_svc(), analyst, s, published=None)
@@ -58,14 +53,14 @@ def test_a_missing_publish_time_is_rejected_never_rebased(registry, flag_on):
     ({"market": "Margin"}, "MARKET_UNKNOWN"),
     ({"side": "SIDEWAYS"}, "SIDE_INVALID"),
 ])
-def test_an_unusable_reading_is_rejected_with_its_code_and_creates_nothing(registry, flag_on, patch, code):
+def test_an_unusable_reading_is_rejected_with_its_code_and_creates_nothing(registry, patch, code):
     s = registry()
     analyst, _ = _analyst(s, 881010)
     r = _review(_svc(), analyst, s, data=dict(_FWD_DATA, **patch))
     assert r["success"] is False and r["code"] == code and s.query(UserTrade).count() == 0
 
 
-def test_an_unknown_source_gives_a_watch_without_a_channel(registry, flag_on):
+def test_an_unknown_source_gives_a_watch_without_a_channel(registry):
     s = registry()
     analyst, _ = _analyst(s, 881004)
     assert _review(_svc(), analyst, s, channel=None)["success"] is True
@@ -73,7 +68,7 @@ def test_an_unknown_source_gives_a_watch_without_a_channel(registry, flag_on):
     assert row.tracking_kind == "WATCH" and row.watched_channel_id is None
 
 
-def test_the_same_signal_forwarded_again_without_a_channel_reaches_the_dedup_branch(registry, flag_on):
+def test_the_same_signal_forwarded_again_without_a_channel_reaches_the_dedup_branch(registry):
     """(d) the fingerprint works without a channel id; the second watch is a duplicate and writes nothing."""
     s = registry()
     analyst, _ = _analyst(s, 881005)
@@ -83,7 +78,7 @@ def test_the_same_signal_forwarded_again_without_a_channel_reaches_the_dedup_bra
     assert r["success"] is False and r.get("duplicate") is True and s.query(UserTrade).count() == 1
 
 
-def test_a_watch_then_the_same_signal_as_a_personal_trade_points_to_the_conversion(registry, flag_on):
+def test_a_watch_then_the_same_signal_as_a_personal_trade_points_to_the_conversion(registry):
     """(c) the #594 branch: the personal forward is refused as a duplicate and names the live watch item."""
     s = registry()
     analyst, _ = _analyst(s, 881006)
@@ -97,7 +92,7 @@ def test_a_watch_then_the_same_signal_as_a_personal_trade_points_to_the_conversi
     assert "watch item" in r["error"] and s.query(UserTrade).count() == 1
 
 
-# --- the handler: flag off is the old behaviour, flag on routes WATCH to the adapter ---
+# --- the handler: the review card's WATCH action routes to the adapter ---
 import types as _types
 from tests.test_f48_sites_reached import _ctx, _review as _run_card
 from capitalguard.interfaces.telegram.forward_parsing_handler import CallbackAction, CallbackBuilder, CallbackNamespace
@@ -131,7 +126,7 @@ def _action(a):
 
 
 @pytest.mark.asyncio
-async def test_card_watch_with_the_flag_on_goes_to_the_adapter_only(monkeypatch, flag_on):
+async def test_card_watch_goes_to_the_adapter_only(monkeypatch):
     ts = _FakeTrade()
     await _run_card(monkeypatch, _action(CallbackAction.WATCH_CHANNEL), ts, _card_ctx())
     assert [c[0] for c in ts.calls] == ["watch"]
@@ -140,14 +135,14 @@ async def test_card_watch_with_the_flag_on_goes_to_the_adapter_only(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_card_confirm_is_untouched_by_the_flag(monkeypatch, flag_on):
+async def test_card_confirm_is_untouched_by_watch(monkeypatch):
     ts = _FakeTrade()
     await _run_card(monkeypatch, _action(CallbackAction.CONFIRM), ts, _card_ctx())
     assert [c[0] for c in ts.calls] == ["hinge"] and ts.calls[0][1]["status_to_set"] == "PENDING_ACTIVATION"
 
 
 @pytest.mark.asyncio
-async def test_a_rejection_code_reaches_the_user_text(monkeypatch, flag_on):
+async def test_a_rejection_code_reaches_the_user_text(monkeypatch):
     from tests.test_f48_sites_reached import _Capture
     ts = _FakeTrade({"success": False, "code": "PUBLISH_TIME_MISSING", "error": "Watch item was not created (PUBLISH_TIME_MISSING)."})
     sent = await _run_card(monkeypatch, _action(CallbackAction.WATCH_CHANNEL), ts, _card_ctx(published=None))
