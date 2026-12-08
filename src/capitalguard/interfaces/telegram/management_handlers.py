@@ -625,7 +625,7 @@ class ActionRouter:
                 ManagementAction.SET_FIXED.value, ManagementAction.SET_TRAILING.value,
                 ManagementAction.CLOSE_MANUAL.value, "add_notes"
             ]
-            if data.action == "add_notes" and data.get_int(0) is None:
+            if data.namespace == CallbackNamespace.RECOMMENDATION.value and data.action in ("add_notes", ManagementAction.CANCEL_STRATEGY.value) and data.get_int(0) is None:
                 # Review-card "Add Notes" carries a creation draft token, not a recommendation id. The creation
                 # conversation (group 0) owns it; taking it here stored a management input state with no rec id,
                 # so the notes reply was read as a management edit and failed with "Not found".
