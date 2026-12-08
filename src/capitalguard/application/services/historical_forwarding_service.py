@@ -298,10 +298,14 @@ class HistoricalForwardingService:
         requesting_user_id: int | None = None,
         content_hash: str | None = None,
     ) -> dict[str, Any] | None:
-        """Resolve duplicate identity strictly by Telegram source chat + message ID.
+        """Resolve duplicate identity by Telegram source chat + message ID.
 
-        Content similarity/hash is deliberately excluded from identity. A new
-        Telegram message with identical text is a new historical observation.
+        Identity is the (chat, message id) pair only: a new Telegram message with identical text is a new historical
+        observation, and content similarity never makes two messages one. The ONE use of content is edit detection:
+        when `content_hash` is given and no stored revision of this message carries it, the post was edited after it was
+        registered, so this text is a new observation (None is returned), never a duplicate that would show the old
+        reading as current. `requesting_user_id` only limits the stored-reading fallback to that user's own earlier receipt; it never
+        changes identity.
         """
         canonical = session.execute(
             select(HistoricalCanonicalMessage).where(
