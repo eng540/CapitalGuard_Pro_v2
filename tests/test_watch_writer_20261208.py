@@ -1,0 +1,108 @@
+"""M3 first WATCH writer (gate (a)/(d)): a SignalCandidate becomes a WATCHLIST row with tracking_kind WATCH through the single
+creation hinge, behind SF_WATCH_WRITER (off by default). Never ACTIVATED, never in the portfolio, never a second creator."""
+import asyncio
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import pytest
+
+from capitalguard.domain.signal_candidate import from_reading
+from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatusEnum
+from capitalguard.infrastructure.db.repository import RecommendationRepository
+from tests.test_leverage_input_20261207 import _FWD_DATA, _forward_service  # noqa: F401
+from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
+from tests.test_reconcile_independent_session import registry  # noqa: F401
+
+T0 = datetime(2026, 12, 8, 0, 25, 37, tzinfo=timezone.utc)
+READING = {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("60000"), "stop_loss": Decimal("59000"),
+           "targets": [{"price": Decimal("62000"), "close_percent": 100.0}]}
+
+
+def _cand(**kw):
+    return from_reading(dict(READING, **kw), original_published_at=T0, channel_info={"id": -100777, "title": "Ch"})
+
+
+def _watch(s, analyst, cand):
+    return asyncio.run(_forward_service().create_watch_from_candidate(str(analyst.telegram_user_id), cand, "fwd", s))
+
+
+def test_flag_off_by_default_writes_nothing(registry, monkeypatch):
+    monkeypatch.delenv("SF_WATCH_WRITER", raising=False)
+    s = registry()
+    analyst, _ = _analyst(s, 880801)
+    assert _watch(s, analyst, _cand()) == {'success': False, 'error': 'WATCH_DISABLED'}
+    assert s.query(UserTrade).count() == 0
+
+
+def test_flag_on_writes_a_watchlist_watch_row(registry, monkeypatch):
+    monkeypatch.setenv("SF_WATCH_WRITER", "1")
+    s = registry()
+    analyst, _ = _analyst(s, 880802)
+    assert _watch(s, analyst, _cand(market="Spot")).get("success") is True
+    row = s.query(UserTrade).one()
+    assert (row.status, row.tracking_kind, row.is_personal) == (UserTradeStatusEnum.WATCHLIST, "WATCH", False)
+    assert (row.market, row.market_assumed) == ("Spot", False)
+    assert (row.asset, row.side, row.entry, row.stop_loss) == ("BTCUSDT", "LONG", Decimal("60000"), Decimal("59000"))
+    assert row.original_published_at.replace(tzinfo=timezone.utc) == T0 and row.activated_at is None
+    ev = s.query(UserTradeEvent).filter_by(user_trade_id=row.id).one()
+    assert ev.event_type == "FORWARDED" and ev.event_data["tracking_kind"] == "WATCH"
+
+
+def test_unstated_market_is_futures_assumed(registry, monkeypatch):
+    monkeypatch.setenv("SF_WATCH_WRITER", "1")
+    s = registry()
+    analyst, _ = _analyst(s, 880803)
+    assert _watch(s, analyst, _cand()).get("success") is True
+    row = s.query(UserTrade).one()
+    assert (row.market, row.market_assumed) == ("Futures", True)
+
+
+def test_the_hinge_dedup_runs_with_the_candidate_channel_and_a_duplicate_writes_nothing(registry, monkeypatch):
+    """The fixture's dedup is a mock, so this pins the wiring: the candidate's channel reaches the dedup check and a
+    duplicate decision stops the write (the ledger itself is covered by the dedup tests)."""
+    import types
+    monkeypatch.setenv("SF_WATCH_WRITER", "1")
+    s = registry()
+    analyst, _ = _analyst(s, 880804)
+    svc = _forward_service()
+    svc.dedup_service.check_and_record.return_value = types.SimpleNamespace(duplicate=True, fingerprint="fp", ledger=object())
+    r = asyncio.run(svc.create_watch_from_candidate(str(analyst.telegram_user_id), _cand(), "fwd", s))
+    assert r.get("duplicate") is True and s.query(UserTrade).count() == 0
+    kw = svc.dedup_service.check_and_record.call_args.kwargs
+    assert kw["source_channel_id"] == -100777 and kw["asset"] == "BTCUSDT" and kw["side"] == "LONG"
+
+
+def test_watch_row_reaches_the_tracking_index_marked_watch(registry, monkeypatch):
+    monkeypatch.setenv("SF_WATCH_WRITER", "1")
+    s = registry()
+    analyst, _ = _analyst(s, 880805)
+    assert _watch(s, analyst, _cand()).get("success") is True
+    rows = [d for d in RecommendationRepository().list_all_active_triggers_data(s) if d["item_type"] == "user_trade"]
+    assert len(rows) == 1 and rows[0]["tracking_kind"] == "WATCH"
+
+
+@pytest.mark.parametrize("kind,status,ok", [(None, "WATCHLIST", True), ("PERSONAL", "WATCHLIST", True), ("PERSONAL", "PENDING_ACTIVATION", True),
+                                            ("WATCH", "WATCHLIST", True), ("WATCH", "PENDING_ACTIVATION", False), ("WATCH", "ACTIVATED", False),
+                                            ("BOGUS", "WATCHLIST", False), ("", "WATCHLIST", False)])
+def test_hinge_tracking_kind_rules(registry, kind, status, ok):
+    s = registry()
+    analyst, _ = _analyst(s, 880810 + len(kind or "n") * 10 + len(status))
+    r = asyncio.run(_forward_service().create_trade_from_forwarding_async(
+        user_id=str(analyst.telegram_user_id), trade_data=dict(_FWD_DATA), original_text="fwd", db_session=s,
+        status_to_set=status, original_published_at=None, channel_info=None, tracking_kind=kind))
+    assert bool(r.get("success")) is ok
+    assert s.query(UserTrade).count() == (1 if ok else 0)
+    if ok:
+        assert s.query(UserTrade).one().tracking_kind == kind
+
+
+def test_existing_callers_leave_tracking_kind_null(registry):
+    s = registry()
+    analyst, _ = _analyst(s, 880830)
+    r = asyncio.run(_forward_service().create_trade_from_forwarding_async(
+        user_id=str(analyst.telegram_user_id), trade_data=dict(_FWD_DATA), original_text="fwd", db_session=s,
+        status_to_set="WATCHLIST", original_published_at=None, channel_info=None))
+    assert r.get("success") is True
+    row = s.query(UserTrade).one()
+    assert row.tracking_kind is None and row.is_personal is True
+    assert "tracking_kind" not in s.query(UserTradeEvent).filter_by(user_trade_id=row.id).one().event_data

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 import html
+import os
 import logging
 import json
 import asyncio
@@ -718,6 +719,24 @@ class CreationService:
 
         EntitlementService().shadow_tracked_rec_cap(db_session, new_trade)
 
+    async def create_watch_from_candidate(self, user_id: str, candidate: Any, original_text: Optional[str], db_session: Session) -> Dict[str, Any]:
+        """M3 first WATCH writer: a tracked-outside-the-portfolio item from a SignalCandidate. It goes through the single
+        creation hinge (same validation, dedup, channel, market and arrival handling) with tracking_kind WATCH and status
+        WATCHLIST; it never creates an ACTIVATED row. Off unless SF_WATCH_WRITER=1 (nothing calls it yet)."""
+        if os.getenv("SF_WATCH_WRITER", "0") != "1":
+            return {'success': False, 'error': 'WATCH_DISABLED'}
+        trade_data = {
+            'asset': candidate.asset, 'side': candidate.side, 'entry': candidate.entry, 'stop_loss': candidate.stop_loss,
+            'targets': [{'price': t.price, 'close_percent': t.close_percent} for t in candidate.targets],
+            'market': candidate.market, 'market_source': 'ASSUMED' if candidate.market_assumed else 'STATED',
+        }
+        channel_info = {'id': candidate.channel_id, 'title': candidate.channel_title} if candidate.channel_id else None
+        return await self.create_trade_from_forwarding_async(
+            user_id=user_id, trade_data=trade_data, original_text=original_text, db_session=db_session,
+            status_to_set="WATCHLIST", original_published_at=candidate.original_published_at, channel_info=channel_info,
+            source_type=candidate.source_kind, tracking_kind="WATCH",
+        )
+
     # --- Public API - Create Trade (Trader) ---
     async def create_trade_from_forwarding_async(
         self, 
@@ -729,9 +748,14 @@ class CreationService:
         original_published_at: Optional[datetime],
         channel_info: Optional[Dict[str, Any]],
         source_type: Optional[str] = None,
+        tracking_kind: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Core Algorithm - R1: Trader Copy/Forward or direct input."""
+        """Core Algorithm - R1: Trader Copy/Forward or direct input.
+        `tracking_kind` None keeps every existing caller unchanged (a legacy/personal row). "WATCH" (M3) marks an item tracked
+        outside the portfolio; it is only ever a WATCHLIST row, so any other status with WATCH is refused."""
         source_type = source_type or trade_data.get("source_type") or "FORWARD"
+        if tracking_kind is not None and (tracking_kind not in ("PERSONAL", "WATCH") or (tracking_kind == "WATCH" and status_to_set != "WATCHLIST")):
+            return {'success': False, 'error': 'Invalid tracking kind for this status.'}
         trader_user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not trader_user:
             return {'success': False, 'error': 'User not found'}
@@ -821,6 +845,7 @@ class CreationService:
                 stop_loss=sl_dec,
                 targets=targets_for_db,
                 status=UserTradeStatusEnum[status_to_set],
+                tracking_kind=tracking_kind,
                 source_forwarded_text=original_text,
                 source_type=source_type,
                 original_published_at=original_published_at,
@@ -844,6 +869,7 @@ class CreationService:
                     "source_type": source_type,
                     "status": status_to_set,
                     "asset": new_trade.asset,
+                    **({"tracking_kind": tracking_kind} if tracking_kind else {}),
                 },
             ))
             db_session.flush()
