@@ -193,6 +193,11 @@ def _has_leverage(preview: Dict[str, Any]) -> bool:
     return lev not in (None, "", 0)
 
 
+def _is_forward(preview: Dict[str, Any]) -> bool:
+    """A forwarded-text draft: it can only be FOLLOWED (a watch item). It never publishes."""
+    return preview.get("source") == "forward"
+
+
 def preview_blockers(preview: Dict[str, Any]) -> List[str]:
     """Arabic, user-visible reasons the preview cannot be approved yet. Empty list = approvable."""
     blockers: List[str] = []
@@ -201,9 +206,9 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
                if preview.get(key) in (None, "", [])]
     if missing:
         blockers.append("حقول ناقصة: " + "، ".join(missing))
-    if not preview.get("market"):
+    if not preview.get("market") and not _is_forward(preview):
         blockers.append("اختر السوق (Futures أو Spot)")
-    if not preview.get("order_type"):
+    if not preview.get("order_type") and not _is_forward(preview):
         blockers.append("اختر نوع الطلب (LIMIT أو MARKET أو STOP_MARKET)")
     if _is_spot(preview) and str(preview.get("side") or "").upper() == "SHORT":
         blockers.append("سبوت يدعم الاتجاه LONG فقط — عدّل الاتجاه أو السوق")
@@ -291,15 +296,18 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     entry = _fmt(preview.get("entry"))
     if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         entry = "بالسعر الحالي (لم يُحدَّد رقم)"
+    fwd = _is_forward(preview)
     lines = [
-        "🔎 <b>معاينة فقط — لن يُنشر شيء قبل اعتمادك</b>",
+        ("🔎 <b>معاينة رسالة محوّلة — «متابعة» تتبّعها فقط ولا تنشر شيئًا</b>" if fwd
+         else "🔎 <b>معاينة فقط — لن يُنشر شيء قبل اعتمادك</b>"),
+        *([f"📣 القناة: <b>{_h(str((preview.get('channel_info') or {}).get('title') or 'غير معروفة'))}</b>"] if fwd else []),
         *(["🖼 مسودة من صورة شارت: يظهر فقط ما كان مكتوبًا عليها، والباقي فارغ لتكمله بأزرار التعديل."]
           if preview.get("source") == "image" else []),
         "",
         f"💎 الأصل: <b>{_fmt(preview.get('asset'))}</b>",
         f"الاتجاه: {icon} <b>{_fmt(preview.get('side'))}</b>",
         f"السوق: <b>{_fmt(preview.get('market'))}</b>",
-        f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>",
+        *([] if fwd else [f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>"]),
         f"الدخول: <code>{entry}</code>",
     ]
     if preview.get("entry_resolved_from_market"):
@@ -318,7 +326,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         lines.extend("⚠️ " + b for b in blockers)
     else:
         lines.append("")
-        lines.append("اضغط «إنشاء التوصية» للانتقال إلى بطاقة المراجعة النهائية (اختيار القنوات ثم النشر).")
+        lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
+                     else "اضغط «إنشاء التوصية» للانتقال إلى بطاقة المراجعة النهائية (اختيار القنوات ثم النشر).")
     return "\n".join(lines)
 
 
@@ -333,6 +342,9 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         for chunk in (_EDITABLE_FIELDS[:4], _EDITABLE_FIELDS[4:])
     ]
     cancel_btn = InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")
+    if _is_forward(preview):
+        return InlineKeyboardMarkup([mk_row] + edit_rows + [
+            [InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
     # The historical handoff replays the stored TEXT; an image draft has none, so it gets no such button.
     last_row = [cancel_btn] if preview.get("source") == "image" else [
         InlineKeyboardButton("🕓 تدقيق تاريخي", callback_data=f"txtrec:hist:{pid}"), cancel_btn]
@@ -534,13 +546,109 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         except Exception as exc:
             log.debug("text-signal edit-prompt delete failed: error_type=%s", type(exc).__name__)
         return
+    if action == "fw":
+        await _follow_forward_preview(query, context, db_session, db_user, preview)
+        return
     if action == "hist":
+        if _is_forward(preview):
+            await query.answer("⚠️ الرسالة المحوّلة تُتابَع فقط.", show_alert=True)
+            return
         if preview.get("source") == "image":
             await query.answer("⚠️ المسودة من صورة ولا نص لها للتدقيق التاريخي.", show_alert=True)
             return
         await _handoff_to_historical(update, context, db_session, db_user, preview)
         return
     await query.answer()
+
+
+_FOLLOW_REFUSALS = {
+    "WATCH_DISABLED": "المتابعة غير مفعّلة حاليًا.",
+    "PUBLISH_TIME_MISSING": "لا يوجد وقت نشر أصلي لهذه الرسالة.",
+    "ENTRY_PENDING": "الدخول غير محدد. عدّله بزر «الدخول» ثم أعد المحاولة.",
+    "MARKET_UNKNOWN": "السوق غير معروف. اختر السوق ثم أعد المحاولة.",
+}
+
+
+async def build_forward_preview(raw_text: str, user_id: int, message_id: Optional[int], published_at,
+                                channel_info: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The forwarded-text draft: the SAME reader and builder as typed text, dated at the ORIGINAL publish time
+    (a market entry is the candle price then, labelled). None => not readable; the caller keeps the legacy review card."""
+    preview = await build_preview_from_text(raw_text, user_id, message_id, published_at)
+    if preview is None:
+        return None
+    preview["source"] = "forward"
+    preview["channel_info"] = dict(channel_info) if channel_info else None
+    return preview
+
+
+async def try_forward_draft_card(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str, details: Dict[str, Any], db_user) -> bool:
+    """Called by the live forward handler (historical_forwarding_handler.direct_historical_forward_handler) for a forwarded TEXT with an
+    original publish time. True = the draft card was shown and the update is handled; False (unreadable, no reader, any error) =
+    the caller continues with its own historical path unchanged. Never raises."""
+    try:
+        published_at = details.get("source_timestamp")
+        message = update.message
+        if not (raw_text and published_at and message and db_user):
+            return False
+        channel_info = {"id": details.get("source_chat_id"), "title": details.get("source_title") or "Unknown Channel"} if details.get("source_chat_id") else None
+        preview = await build_forward_preview(raw_text, db_user.id, message.message_id, published_at, channel_info)
+        if preview is None:
+            return False
+        clear_preview(context)
+        context.user_data[PREVIEW_KEY] = preview
+        sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
+        preview["card_message_id"] = getattr(sent, "message_id", None)
+        return True
+    except Exception as exc:
+        clear_preview(context)
+        log.warning("forward draft card failed, historical path continues: error_type=%s", type(exc).__name__)
+        return False
+
+
+async def _follow_forward_preview(query, context, db_session, db_user, preview: Dict[str, Any]) -> None:
+    """«متابعة»: WATCH only, through the existing creation_service.create_watch_from_review_async. Never publishes."""
+    if not _is_forward(preview):
+        await query.answer("⚠️ هذه المعاينة ليست لرسالة محوّلة.", show_alert=True)
+        return
+    blockers = preview_blockers(preview)
+    if blockers:
+        await query.answer("⚠️ " + blockers[0], show_alert=True)
+        return
+    if db_session is None or db_user is None:
+        await query.answer("⚠️ تعذّرت المتابعة الآن. أعد المحاولة.", show_alert=True)
+        return
+    try:
+        published_at = datetime.fromisoformat(str(preview.get("message_date")))
+    except (TypeError, ValueError):
+        published_at = None
+    trade_data = {
+        "asset": preview["asset"], "side": preview["side"], "entry": preview["entry"],
+        "stop_loss": preview["stop_loss"], "targets": preview["targets"],
+        "market": preview.get("market"), "entry_kind": preview.get("entry_kind"),
+    }
+    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.interfaces.telegram.helpers import get_service
+    trade_service = get_service(context, "trade_service", TradeService)
+    await query.answer()
+    try:
+        result = await trade_service.create_watch_from_review_async(
+            user_id=str(db_user.telegram_user_id), trade_data=trade_data, original_text=preview.get("raw_text"),
+            original_published_at=published_at, channel_info=preview.get("channel_info"), db_session=db_session)
+    except Exception as exc:
+        log.warning("text-signal follow failed: error_type=%s", type(exc).__name__)
+        result = {"success": False, "code": "ERROR"}
+    if not result.get("success"):
+        reason = _FOLLOW_REFUSALS.get(str(result.get("code")), "تعذّر إنشاء المتابعة. لم يُنشأ شيء.")
+        await query.message.reply_html(f"❌ {_h(reason)}")
+        return
+    clear_preview(context)
+    _unregister_pid(preview.get("pid"))
+    try:
+        await query.edit_message_text(
+            f"👁️ <b>تمت المتابعة</b> (#{_h(str(result.get('trade_id')))})\nتُتابَع من وقت نشرها الأصلي ولم يُنشر شيء.",
+            parse_mode="HTML")
+    except Exception as exc:
+        log.debug("text-signal follow card edit failed: error_type=%s", type(exc).__name__)
 
 
 async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, preview: Dict[str, Any]) -> None:
@@ -669,7 +777,7 @@ def register_text_signal_handlers(app: Application) -> None:
     from capitalguard.infrastructure.db.uow import uow_transaction
     from capitalguard.interfaces.telegram.auth import require_active_user
     guarded = uow_transaction(require_active_user(text_signal_callback))
-    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|hist|no):"), group=1)
+    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|hist|no|fw):"), group=1)
     app.add_handler(
         MessageHandler(
             filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _PREVIEW_EDIT_REPLY,

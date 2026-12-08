@@ -57,6 +57,7 @@ ADAPTER = "create_watch_from_review_async"
 ADAPTER_APPROVED = {
     "interfaces/telegram/forward_parsing_handler.py": 1,   # the review card's WATCH action, behind WATCH_CREATION_ENABLED
     "interfaces/telegram/historical_forwarding_handler.py": 1,   # the historical result card's WATCH button, behind WATCH_CREATION_ENABLED
+    "interfaces/telegram/text_signal_handler.py": 1,       # the forwarded-text draft card «متابعة», behind WATCH_CREATION_ENABLED (adapter-side flag)
     "application/services/trade_service.py": 1,            # delegate to creation_service
 }
 
