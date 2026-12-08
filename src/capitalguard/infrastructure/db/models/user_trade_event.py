@@ -7,7 +7,7 @@ preventing duplicate notifications (Spam Bug B).
 """
 
 from sqlalchemy import (
-    Column, Integer, String, DateTime, ForeignKey, func
+    Column, Integer, String, DateTime, ForeignKey, Index, func
 )
 from sqlalchemy.orm import relationship
 from .base import Base, JSON_TYPE
@@ -33,6 +33,14 @@ class UserTradeEvent(Base):
     # A flexible JSONB field to store data relevant to the event
     # Example for 'TP1_HIT': {"price": 123.45}
     event_data = Column(JSON_TYPE, nullable=True)
+
+    # M4.1: optional idempotency key for events delivered by a replay (trade + type + event time). NULL for every existing
+    # row and every live event; a unique index treats NULLs as distinct (PostgreSQL and SQLite), so nothing existing can collide.
+    event_key = Column(String(160), nullable=True)
+
+    __table_args__ = (
+        Index("uq_user_trade_events_event_key", "event_key", unique=True),
+    )
 
     # Defines the many-to-one relationship back to the UserTrade model
     user_trade = relationship("UserTrade", back_populates="events")
