@@ -496,6 +496,14 @@ class TradeService:
                     "WATCH replay task failed (%s)", type(t.exception()).__name__))
             _sa_event.listen(kwargs["db_session"], "after_commit", _fire, once=True)
         return result
+    async def rerun_watch_replay_async(self, item_id: int) -> dict:
+        """Admin re-run of the WATCH replay for ONE item (its replay stopped PARTIAL: the exchange data was incomplete at creation).
+        Same function, same boundary and same keyed events as the creation-time replay, so a repeat writes nothing twice. Refuses
+        while WATCH_REPLAY_ENABLED is off. Returns the replay result dict."""
+        if not self.watch_replay_enabled():
+            return {"status": "SKIPPED", "code": "REPLAY_DISABLED"}
+        return await self.lifecycle_service.replay_watch_item_async(int(item_id))
+
     async def create_trade_from_recommendation(self, *args, **kwargs): return await self.creation_service.create_trade_from_recommendation(*args, **kwargs)
     
     async def close_user_trade_async(self, *args, **kwargs): return await self.lifecycle_service.close_user_trade_async(*args, **kwargs)
