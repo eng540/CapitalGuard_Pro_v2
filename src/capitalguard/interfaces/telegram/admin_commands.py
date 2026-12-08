@@ -931,6 +931,27 @@ async def watch_items_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await update.message.reply_text(text)
 
 
+async def watch_replay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only. /watch_replay <item_id> re-runs the WATCH replay of ONE item whose replay stopped PARTIAL. It writes only through
+    the existing replay path (a terminal event or the replay marker); a row that is not replayable is reported and left alone."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.interfaces.telegram.helpers import get_service
+    args = context.args or []
+    if len(args) != 1 or not args[0].isdigit():
+        await update.message.reply_text("الاستخدام: /watch_replay <رقم العنصر>")
+        return
+    try:
+        res = await get_service(context, "trade_service", TradeService).rerun_watch_replay_async(int(args[0]))
+        text = f"إعادة العرض للعنصر #{args[0]}: {res.get('status')}" + (f" ({res.get('code')})" if res.get("code") else "") \
+            + (f" سبب={res.get('reason')}" if res.get("reason") else "")
+    except Exception as exc:
+        log.warning("watch_replay failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر التنفيذ ({type(exc).__name__})."
+    await update.message.reply_text(text)
+
+
 async def verify_gap_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only, read-only. /verify_gap [days] [limit] counts, per uncovered/partial verify check, how many stored
     receipts it would flag. SELECT only; the output is counts and receipt IDs only - no message text, no user data."""
@@ -1004,6 +1025,7 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_items", watch_items_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("watch_replay", watch_replay_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_sample", verify_sample_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
