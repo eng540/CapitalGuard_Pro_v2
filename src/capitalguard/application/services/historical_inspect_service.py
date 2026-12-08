@@ -131,6 +131,31 @@ def active_user_counts(session, days: int = 30) -> str:
     ])
 
 
+def watch_items(session, limit: int = 10) -> str:
+    """Read-only list of the most recent WATCH items for the owner admin chat: id, asset, side, status, timestamps, the replay
+    marker, and the type and time of the item's newest event. SELECT only. No user ids, no names, no message text."""
+    from sqlalchemy import func
+    from capitalguard.infrastructure.db.models import UserTrade
+    from capitalguard.infrastructure.db.models.user_trade_event import UserTradeEvent
+
+    limit = max(1, min(int(limit), 30))
+    rows = session.query(UserTrade).filter(UserTrade.tracking_kind == "WATCH").order_by(UserTrade.id.desc()).limit(limit).all()
+    total = session.query(func.count(UserTrade.id)).filter(UserTrade.tracking_kind == "WATCH").scalar() or 0
+    open_n = session.query(func.count(UserTrade.id)).filter(UserTrade.tracking_kind == "WATCH", UserTrade.closed_at.is_(None)).scalar() or 0
+
+    def _t(v):
+        return v.isoformat() if v else "-"
+    out = [f"عناصر المراقبة: {total}، مفتوحة: {open_n}، المعروض: {len(rows)}"]
+    for r in rows:
+        ev = session.query(UserTradeEvent.event_type, UserTradeEvent.event_timestamp).filter(
+            UserTradeEvent.user_trade_id == r.id).order_by(UserTradeEvent.id.desc()).first()
+        status = getattr(r.status, "value", r.status)
+        out.append(f"#{r.id} {r.asset} {r.side} حالة={status} أُنشئ={_t(r.created_at)} نُشر={_t(r.original_published_at)} "
+                   f"علامة_الإعادة={_t(r.replay_marker_at)} أُغلق={_t(r.closed_at)} "
+                   f"آخر_حدث={ev[0] if ev else '-'}@{_t(ev[1]) if ev else '-'}")
+    return "\n".join(out)
+
+
 def ops_counters(session) -> str:
     """Read-only counters for the owner admin chat: retry queue, publication deliveries, a silent-zero proxy
     (closed user trades that have a close price but a null or zero stored pnl), and the deferred-read states.
