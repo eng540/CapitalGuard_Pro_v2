@@ -129,3 +129,38 @@ def test_result_names_the_asset_and_the_market_it_left(registry, calls):
     s = registry(); t = _row(s, 881020)
     r = cs.confirm_user_trade_market(s, t.user_id, t.id, "Spot")
     assert (r["asset"], r["old_market"]) == (t.asset, "Futures")
+
+
+def test_capture_task_stores_a_spot_arrival_on_a_flipped_row_and_ignores_a_stale_futures_one(registry, monkeypatch):
+    from contextlib import contextmanager
+    import capitalguard.infrastructure.db.uow as uow
+
+    @contextmanager
+    def own():
+        s2 = registry()
+        yield s2
+        s2.commit()
+
+    monkeypatch.setattr(uow, "independent_write_session", own)
+    seen = []
+
+    async def fake(asset, market, post_time):
+        seen.append(market)
+        return {"price": "60990" if market == "Spot" else "61000", "source": "POST_TIME_CANDLE", "at": AT}
+
+    monkeypatch.setattr(cs, "_capture_arrival", fake)
+    s = registry(); t = _no_arrival(s, 881030)
+    cs.confirm_user_trade_market(s, t.user_id, t.id, "Spot"); s.commit()
+    asyncio.run(cs._capture_and_store_arrival(t.id, t.asset, "Futures", AT))  # the stale first capture finishes late
+    assert _fresh(s, t).arrival_price is None
+    asyncio.run(cs._capture_and_store_arrival(t.id, t.asset, "Spot", AT))
+    assert _fresh(s, t).arrival_price == Decimal("60990") and seen == ["Futures", "Spot"]
+
+
+def test_a_closed_trade_cannot_be_flipped_by_a_stale_button(registry, calls):
+    from capitalguard.infrastructure.db.models import UserTradeStatusEnum
+    s = registry(); t = _row(s, 881040)
+    s.query(UserTrade).filter_by(id=t.id).update({"status": UserTradeStatusEnum.CLOSED}); s.commit()
+    assert cs.confirm_user_trade_market(s, t.user_id, t.id, "Spot") == {"ok": False, "reason": "closed"}
+    t = _fresh(s, t)
+    assert (t.market, t.market_assumed, t.arrival_price) == ("Futures", True, Decimal("100")) and calls == []
