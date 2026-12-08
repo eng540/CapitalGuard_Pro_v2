@@ -451,7 +451,7 @@ class RecommendationRepository:
                 setattr(trade_entity, 'final_pnl_percentage', float(trade.pnl_percentage))
                 setattr(trade_entity, 'pnl_basis', getattr(trade, 'pnl_basis', None) or 'LEGACY_LAST_EXIT')
             
-            setattr(trade_entity, 'market', "Futures")
+            setattr(trade_entity, 'market', user_trade_market(trade))  # stored market; a NULL legacy row is Futures (was hardcoded Futures)
             setattr(trade_entity, 'notes', None)
             setattr(trade_entity, 'activated_at', trade.activated_at)
             
