@@ -1,5 +1,6 @@
 """M3 first WATCH writer (gate (a)/(d)): a SignalCandidate becomes a WATCHLIST row with tracking_kind WATCH through the single
-creation hinge, behind SF_WATCH_WRITER (off by default). Never ACTIVATED, never in the portfolio, never a second creator."""
+creation hinge. The writer is tested directly; only its (future) caller is gated. Never ACTIVATED, never in the portfolio,
+never a second creator."""
 import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -26,16 +27,7 @@ def _watch(s, analyst, cand):
     return asyncio.run(_forward_service().create_watch_from_candidate(str(analyst.telegram_user_id), cand, "fwd", s))
 
 
-def test_flag_off_by_default_writes_nothing(registry, monkeypatch):
-    monkeypatch.delenv("SF_WATCH_WRITER", raising=False)
-    s = registry()
-    analyst, _ = _analyst(s, 880801)
-    assert _watch(s, analyst, _cand()) == {'success': False, 'error': 'WATCH_DISABLED'}
-    assert s.query(UserTrade).count() == 0
-
-
-def test_flag_on_writes_a_watchlist_watch_row(registry, monkeypatch):
-    monkeypatch.setenv("SF_WATCH_WRITER", "1")
+def test_writes_a_watchlist_watch_row(registry):
     s = registry()
     analyst, _ = _analyst(s, 880802)
     assert _watch(s, analyst, _cand(market="Spot")).get("success") is True
@@ -48,8 +40,7 @@ def test_flag_on_writes_a_watchlist_watch_row(registry, monkeypatch):
     assert ev.event_type == "FORWARDED" and ev.event_data["tracking_kind"] == "WATCH"
 
 
-def test_unstated_market_is_futures_assumed(registry, monkeypatch):
-    monkeypatch.setenv("SF_WATCH_WRITER", "1")
+def test_unstated_market_is_futures_assumed(registry):
     s = registry()
     analyst, _ = _analyst(s, 880803)
     assert _watch(s, analyst, _cand()).get("success") is True
@@ -57,11 +48,10 @@ def test_unstated_market_is_futures_assumed(registry, monkeypatch):
     assert (row.market, row.market_assumed) == ("Futures", True)
 
 
-def test_the_hinge_dedup_runs_with_the_candidate_channel_and_a_duplicate_writes_nothing(registry, monkeypatch):
+def test_the_hinge_dedup_runs_with_the_candidate_channel_and_a_duplicate_writes_nothing(registry):
     """The fixture's dedup is a mock, so this pins the wiring: the candidate's channel reaches the dedup check and a
     duplicate decision stops the write (the ledger itself is covered by the dedup tests)."""
     import types
-    monkeypatch.setenv("SF_WATCH_WRITER", "1")
     s = registry()
     analyst, _ = _analyst(s, 880804)
     svc = _forward_service()
@@ -72,8 +62,7 @@ def test_the_hinge_dedup_runs_with_the_candidate_channel_and_a_duplicate_writes_
     assert kw["source_channel_id"] == -100777 and kw["asset"] == "BTCUSDT" and kw["side"] == "LONG"
 
 
-def test_watch_row_reaches_the_tracking_index_marked_watch(registry, monkeypatch):
-    monkeypatch.setenv("SF_WATCH_WRITER", "1")
+def test_watch_row_reaches_the_tracking_index_marked_watch(registry):
     s = registry()
     analyst, _ = _analyst(s, 880805)
     assert _watch(s, analyst, _cand()).get("success") is True
@@ -106,3 +95,27 @@ def test_existing_callers_leave_tracking_kind_null(registry):
     row = s.query(UserTrade).one()
     assert row.tracking_kind is None and row.is_personal is True
     assert "tracking_kind" not in s.query(UserTradeEvent).filter_by(user_trade_id=row.id).one().event_data
+
+
+def test_status_and_kind_are_constants_not_parameters():
+    import inspect
+    from capitalguard.application.services.creation_service import CreationService, _WATCH_KIND, _WATCH_STATUS
+    params = set(inspect.signature(CreationService.create_watch_from_candidate).parameters)
+    assert params == {"self", "user_id", "candidate", "original_text", "db_session"}
+    assert (_WATCH_STATUS, _WATCH_KIND) == ("WATCHLIST", "WATCH")
+
+
+def test_entry_rule_a_zone_candidate_stores_its_numeric_entry(registry):
+    s = registry()
+    analyst, _ = _analyst(s, 880806)
+    c = _cand(entry_kind="ZONE", entry_high=Decimal("60500"))
+    assert _watch(s, analyst, c).get("success") is True
+    row = s.query(UserTrade).one()
+    assert row.entry == Decimal("60000") and row.status == UserTradeStatusEnum.WATCHLIST
+
+
+def test_a_pending_entry_never_reaches_the_writer():
+    from capitalguard.domain.signal_candidate import CandidateError
+    with pytest.raises(CandidateError) as e:
+        _cand(entry=None, entry_kind="MARKET")
+    assert str(e.value) == "ENTRY_PENDING"

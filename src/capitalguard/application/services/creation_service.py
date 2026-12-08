@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 import html
-import os
 import logging
 import json
 import asyncio
@@ -112,6 +111,9 @@ def _market_assumed(trade_data: Dict[str, Any]) -> bool:
     says so. False only for a market the post or the user stated."""
     return _stored_market(trade_data.get('market')) is None or str(trade_data.get('market_source') or '').upper() == 'ASSUMED'
 
+
+_WATCH_STATUS = "WATCHLIST"   # M3: the only status a WATCH item is ever created with
+_WATCH_KIND = "WATCH"
 
 _ARRIVAL_MIN = Decimal("0.00000001")
 _ARRIVAL_MAX = Decimal("1000000000000")  # Numeric(20,8): 12 integer digits
@@ -721,10 +723,10 @@ class CreationService:
 
     async def create_watch_from_candidate(self, user_id: str, candidate: Any, original_text: Optional[str], db_session: Session) -> Dict[str, Any]:
         """M3 first WATCH writer: a tracked-outside-the-portfolio item from a SignalCandidate. It goes through the single
-        creation hinge (same validation, dedup, channel, market and arrival handling) with tracking_kind WATCH and status
-        WATCHLIST; it never creates an ACTIVATED row. Off unless SF_WATCH_WRITER=1 (nothing calls it yet)."""
-        if os.getenv("SF_WATCH_WRITER", "0") != "1":
-            return {'success': False, 'error': 'WATCH_DISABLED'}
+        creation hinge (same validation, dedup, channel, market and arrival handling). Status WATCHLIST and tracking_kind
+        WATCH are constants here, never parameters, so this can never create an ACTIVATED or personal row. Entry rule: the
+        candidate always carries a numeric entry (a pending MARKET/ZONE entry is resolved before a candidate exists), so
+        the row stores that number as its entry. Only the caller is gated; nothing calls this yet."""
         trade_data = {
             'asset': candidate.asset, 'side': candidate.side, 'entry': candidate.entry, 'stop_loss': candidate.stop_loss,
             'targets': [{'price': t.price, 'close_percent': t.close_percent} for t in candidate.targets],
@@ -733,8 +735,8 @@ class CreationService:
         channel_info = {'id': candidate.channel_id, 'title': candidate.channel_title} if candidate.channel_id else None
         return await self.create_trade_from_forwarding_async(
             user_id=user_id, trade_data=trade_data, original_text=original_text, db_session=db_session,
-            status_to_set="WATCHLIST", original_published_at=candidate.original_published_at, channel_info=channel_info,
-            source_type=candidate.source_kind, tracking_kind="WATCH",
+            status_to_set=_WATCH_STATUS, original_published_at=candidate.original_published_at, channel_info=channel_info,
+            source_type=candidate.source_kind, tracking_kind=_WATCH_KIND,
         )
 
     # --- Public API - Create Trade (Trader) ---
