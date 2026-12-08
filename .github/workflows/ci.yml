@@ -89,9 +89,9 @@ jobs:
         run: PYTHONPATH=src alembic upgrade head
       - name: Verify fresh schema
         run: PYTHONPATH=src python scripts/verify_fresh_postgres_migration.py
-      - name: Compare ORM models with the migrated schema (report only until the baseline is pinned)
+      - name: Compare ORM models with the migrated schema (fails on any difference outside the pinned baseline)
         env:
-          MODEL_DIFF_MODE: report
+          MODEL_DIFF_MODE: enforce
         run: PYTHONPATH=src python scripts/verify_model_vs_migration_diff.py
       - name: Verify reconciliation
         env:
