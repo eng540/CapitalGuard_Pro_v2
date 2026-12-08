@@ -112,6 +112,8 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
     asset = asset.strip().upper().replace("/", "").replace("-", "").replace(" ", "")
     if asset.endswith((".P", ".PERP")):
         asset = asset.rsplit(".", 1)[0]   # the perpetual marker (BTCUSDT.P) is not part of the symbol; without this it became BTCUSDT.PUSDT
+        if not asset:
+            return None   # a bare ".P" has no symbol: unusable, never the "USDT" pair
     if asset.endswith("USTD") and not asset.endswith("USDT"):
         asset = asset[:-4] + "USDT"   # the common USTD typo (CKB/USTD) is the USDT pair
     elif asset.endswith("USD") and not asset.endswith(("USDT", "USDC")):

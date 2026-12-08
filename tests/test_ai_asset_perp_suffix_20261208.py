@@ -29,3 +29,9 @@ def test_routing_end_to_end_keeps_clean_symbol():
                 "targets": [{"price": 59200, "close_percent": 0}, {"price": 58000, "close_percent": 0}]}}
     d = asyncio.run(r.route_text_ai_first(r.NO_LOCAL, "BTCUSDT.P SHORT entry 60500 sl 61100 tp 59200 58000", call))
     assert d.outcome == r.AI_PARSED and d.data["asset"] == "BTCUSDT"
+
+
+@pytest.mark.parametrize("raw", [".P", ".PERP", " .p "])
+def test_bare_marker_is_unusable_not_usdt(raw):
+    d = {"asset": raw, "side": "LONG", "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 0}]}
+    assert r._hydrate(d) is None
