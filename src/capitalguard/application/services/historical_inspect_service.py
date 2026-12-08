@@ -131,6 +131,9 @@ def active_user_counts(session, days: int = 30) -> str:
     ])
 
 
+WATCH_ITEMS_MAX = 12   # about 175 characters a row: 12 rows stay far under Telegram's 4096-character message limit
+
+
 def watch_items(session, limit: int = 10) -> str:
     """Read-only list of the most recent WATCH items for the owner admin chat: id, asset, side, status, timestamps, the replay
     marker, and the type and time of the item's newest event. SELECT only. No user ids, no names, no message text."""
@@ -138,7 +141,7 @@ def watch_items(session, limit: int = 10) -> str:
     from capitalguard.infrastructure.db.models import UserTrade
     from capitalguard.infrastructure.db.models.user_trade_event import UserTradeEvent
 
-    limit = max(1, min(int(limit), 30))
+    limit = max(1, min(int(limit), WATCH_ITEMS_MAX))
     rows = session.query(UserTrade).filter(UserTrade.tracking_kind == "WATCH").order_by(UserTrade.id.desc()).limit(limit).all()
     total = session.query(func.count(UserTrade.id)).filter(UserTrade.tracking_kind == "WATCH").scalar() or 0
     open_n = session.query(func.count(UserTrade.id)).filter(UserTrade.tracking_kind == "WATCH", UserTrade.closed_at.is_(None)).scalar() or 0

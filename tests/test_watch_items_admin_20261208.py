@@ -72,3 +72,18 @@ def test_command_is_registered_admin_only_and_read_only():
     assert "_is_admin(update.effective_chat.id)" in body and ".add(" not in body and ".commit(" not in body
     svc = inspect.getsource(watch_items)
     assert ".add(" not in svc and ".commit(" not in svc and ".delete(" not in svc and ".update(" not in svc
+
+
+def test_upper_bound_is_pinned_and_output_fits_one_telegram_message():
+    from capitalguard.application.services.historical_inspect_service import WATCH_ITEMS_MAX
+    s = _s()
+    u = User(telegram_user_id=2)
+    s.add(u)
+    s.flush()
+    for _ in range(WATCH_ITEMS_MAX + 8):
+        t = _trade(s, u, "WATCH", closed=NOW)
+        s.add(UserTradeEvent(user_trade_id=t.id, event_type="WATCH_STOP_TOUCHED", event_timestamp=NOW))
+    s.commit()
+    out = watch_items(s, limit=999)
+    assert WATCH_ITEMS_MAX == 12 and out.count("#") == WATCH_ITEMS_MAX
+    assert len(out) < 4096

@@ -4,6 +4,7 @@ SQLAlchemy ORM models.
 ✅ THE FIX (R1-S1 Hotfix 10): Linked UserTrade model to the new UserTradeEvent
        model via the 'events' relationship to solve notification spam (Bug B).
 """
+from decimal import Decimal
 import sqlalchemy as sa
 from sqlalchemy import (
     Column, Integer, String, DateTime, Boolean,
@@ -118,7 +119,7 @@ class UserTrade(Base):
     # D2 option A (20261204): pnl_percentage is the weighted price return when pnl_basis == WEIGHTED_EXITS; NULL basis = legacy row, never recomputed.
     last_exit_pnl_percentage = Column(Numeric(10, 4), nullable=True)
     pnl_basis = Column(String(24), nullable=True)
-    open_size_percent = Column(Numeric(5, 2), nullable=False, server_default='100.00')
+    open_size_percent = Column(Numeric(5, 2), nullable=False, default=Decimal('100.00'))  # migrated schema has NO server default (20251208 drops it): the ORM supplies 100.00
     # Optional Futures leverage (1..125); tracked trades inherit it from their source recommendation.
     leverage_x = Column(Integer, nullable=True)
     source_forwarded_text = Column(Text, nullable=True)
