@@ -124,3 +124,8 @@ def test_terminal_detail_is_merged_but_never_overrides_the_reason(db_session, li
 def test_the_channel_evaluation_ignores_the_target_events(db_session):
     from capitalguard.infrastructure.db.performance_repository import PerformanceRepository as P
     assert "WATCH_TP1_HIT" not in P._WATCH_END_EVENTS
+
+
+def test_on_targets_are_taken_in_order_a_later_one_never_counts_before_an_earlier_one(on):
+    odd = [{"price": D("130")}, {"price": D("110")}, {"price": D("120")}]          # out of order: TP1 (130) not reached yet
+    assert _tick(95, 125, targets=odd) == []
