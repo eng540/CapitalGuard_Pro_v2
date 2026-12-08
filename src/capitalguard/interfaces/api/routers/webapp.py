@@ -21,7 +21,7 @@ from sqlalchemy import func, select
 
 from capitalguard.config import get_r5_observation_status, settings
 from capitalguard.infrastructure.db.uow import session_scope
-from capitalguard.infrastructure.db.repository import UserRepository, ChannelRepository, RecommendationRepository
+from capitalguard.infrastructure.db.repository import UserRepository, ChannelRepository, RecommendationRepository, user_trade_market
 from capitalguard.interfaces.telegram.parsers import parse_targets_list
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.trade_service import TradeService
@@ -306,7 +306,7 @@ def _serialize_trade_read_model(trade: UserTrade) -> dict[str, Any]:
         "display_ref": public_ref,
         "asset": trade.asset,
         "side": trade.side,
-        "market": "Futures",
+        "market": user_trade_market(trade),
         "entry": float(trade.entry),
         "stop_loss": float(trade.stop_loss),
         "open_size_percent": float(trade.open_size_percent),
