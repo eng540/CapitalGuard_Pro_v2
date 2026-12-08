@@ -1,5 +1,5 @@
 """Item 2 (owed): a WATCH row whose replay stopped PARTIAL could not be re-run. /watch_replay <id> (admin only) re-runs ONE item through
-the existing replay path, behind the same flag. Nothing new is written by the command itself."""
+the existing replay path. Nothing new is written by the command itself."""
 import asyncio
 import inspect
 from unittest.mock import AsyncMock, MagicMock
@@ -17,7 +17,6 @@ def _svc(result=None):
 
 
 def test_runs_the_existing_replay_for_exactly_that_item_when_enabled(monkeypatch):
-    monkeypatch.setenv("WATCH_REPLAY_ENABLED", "1")
     svc = _svc({"status": "ENDED", "reason": "STOP_TOUCHED"})
     r = asyncio.run(svc.rerun_watch_replay_async("7"))
     assert r["status"] == "ENDED"

@@ -17,13 +17,13 @@ R = LifecycleService.render_watch_replay_card
 
 
 def test_stop_target_expiry_marked_and_partial_each_have_their_own_text():
-    stop = R(5, "BTCUSDT", "SHORT", {"status": "ENDED", "reason": "STOP_TOUCHED", "at": AT, "ambiguous": False})
-    tp = R(5, "BTCUSDT", "SHORT", {"status": "ENDED", "reason": "TARGET_REACHED", "at": AT, "ambiguous": False})
-    exp = R(5, "BTCUSDT", "SHORT", {"status": "ENDED", "reason": "EXPIRED", "at": AT, "ambiguous": False})
+    stop = R(5, "BTCUSDT", "SHORT", {"status": "ENDED", "reason": "STOP_TOUCHED", "at": AT, "ambiguous": False}, closed=True)
+    tp = R(5, "BTCUSDT", "SHORT", {"status": "ENDED", "reason": "TARGET_REACHED", "at": AT, "ambiguous": False}, closed=True)
+    exp = R(5, "BTCUSDT", "SHORT", {"status": "ENDED", "reason": "EXPIRED", "at": AT, "ambiguous": False}, closed=True)
     mk = R(5, "BTCUSDT", "SHORT", {"status": "MARKED", "marker": AT})
     part = R(5, "BTCUSDT", "SHORT", {"status": "PARTIAL"})
-    assert "لُمس الوقف" in stop and "2026-12-08 10:30 UTC" in stop and "أُغلقت المتابعة" in stop
-    assert "لُمس الهدف الأول" in tp and "30 يومًا" in exp
+    assert "السعر لمس مستوى الوقف بعد النشر" in stop and "لم يُفحص الدخول" in stop and "2026-12-08 10:30 UTC" in stop and "أُغلقت المتابعة" in stop
+    assert "السعر لمس مستوى الهدف الأول بعد النشر" in tp and "30 يومًا" in exp
     assert "لم يُلمس الوقف" in mk and "مستمرة" in mk and "أُغلقت" not in mk
     assert "غير مكتملة" in part
     for t in (stop, tp, exp, mk, part):
@@ -83,3 +83,28 @@ def test_no_card_for_a_skipped_replay_or_a_personal_item(db_session, life):
     life.replay_watch_item_async = AsyncMock(return_value={"status": "MARKED", "marker": AT})
     asyncio.run(life.replay_watch_item_and_notify_async(p.id))
     life.notifier.send_private_text.assert_not_awaited()
+
+
+def test_partial_wording_is_pinned():
+    t = R(5, "BTCUSDT", "LONG", {"status": "PARTIAL"})
+    assert "بيانات السوق غير مكتملة، لذلك لم تكتمل المحاكاة ولم تُسجَّل نتيجة." in t and "أُغلقت" not in t
+
+
+def test_the_card_says_closed_only_when_the_item_really_is_closed():
+    ended = {"status": "ENDED", "reason": "STOP_TOUCHED", "at": AT, "ambiguous": False}
+    assert "أُغلقت المتابعة" in R(5, "BTCUSDT", "LONG", ended, closed=True)
+    not_closed = R(5, "BTCUSDT", "LONG", ended, closed=False)
+    assert "أُغلقت" not in not_closed and "لم تُسجَّل نتيجة نهائية" in not_closed
+
+
+def test_the_notice_reads_the_stored_state_not_the_replay_claim(db_session, life):
+    t = _item(db_session, 96010)                                     # still WATCHLIST although the replay claims ENDED (an event skipped by the boundary)
+    life.replay_watch_item_async = AsyncMock(return_value={"status": "ENDED", "reason": "STOP_TOUCHED", "at": AT, "ambiguous": False})
+    asyncio.run(life.replay_watch_item_and_notify_async(t.id))
+    text = life.notifier.send_private_text.await_args.args[1]
+    assert "أُغلقت" not in text and "لم تُسجَّل نتيجة نهائية" in text
+    t2 = _item(db_session, 96011)
+    t2.status = UserTradeStatus.CANCELLED
+    db_session.commit()
+    asyncio.run(life.replay_watch_item_and_notify_async(t2.id))
+    assert "أُغلقت المتابعة" in life.notifier.send_private_text.await_args.args[1]
