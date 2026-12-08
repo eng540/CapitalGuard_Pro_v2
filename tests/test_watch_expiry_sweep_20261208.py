@@ -94,3 +94,31 @@ def test_the_sweep_is_bounded_and_runs_in_the_index_sync_loop():
     assert "await self._expire_stale_watch_items()" in inspect.getsource(AlertService._run_index_sync)
     assert "process_watch_terminal_event(item_id, \"EXPIRED\")" in inspect.getsource(AlertService._expire_stale_watch_items)
     assert "UserTradeEvent(" not in inspect.getsource(AlertService._expire_stale_watch_items)
+
+
+def test_the_sweep_takes_the_oldest_ids_first_so_a_bounded_pass_makes_progress(db_session, life, svc, monkeypatch):
+    """Pins .order_by(UserTrade.id): with the bound lowered to 2, the two lowest ids end first and the next pass ends the third."""
+    monkeypatch.setattr(AlertService, "WATCH_EXPIRY_SWEEP_LIMIT", 2)
+    ts = [_watch(db_session, 95100 + i, published=OLD) for i in range(3)]
+    ids = sorted(t.id for t in ts)
+    assert asyncio.run(svc._expire_stale_watch_items()) == 2
+    done = [i for i in ids if _state(db_session, db_session.get(UserTrade, i))[0].status == UserTradeStatus.CANCELLED]
+    assert done == ids[:2]
+    assert asyncio.run(svc._expire_stale_watch_items()) == 1
+
+
+def test_the_sweep_query_orders_by_id_ascending_in_the_sql_it_sends(db_session, life, svc):
+    """The natural row order is also id order in the test database, so the data test above cannot see a deleted ORDER BY; the SQL can."""
+    from sqlalchemy import event
+    seen = []
+    eng = db_session.get_bind()
+    fn = lambda conn, cur, stmt, *a: seen.append(stmt)
+    event.listen(eng, "before_cursor_execute", fn)
+    try:
+        _watch(db_session, 95200, published=OLD)
+        seen.clear()
+        asyncio.run(svc._expire_stale_watch_items())
+    finally:
+        event.remove(eng, "before_cursor_execute", fn)
+    sweep = [s for s in seen if "SELECT user_trades.id AS user_trades_id" in s and "tracking_kind" in s and "original_published_at <" in s]
+    assert len(sweep) == 1 and "ORDER BY user_trades.id" in sweep[0] and "DESC" not in sweep[0].split("ORDER BY")[1]
