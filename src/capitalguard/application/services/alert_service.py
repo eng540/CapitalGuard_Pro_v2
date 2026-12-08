@@ -41,7 +41,7 @@ from typing import List, Dict, Any, Optional, Union
 from decimal import Decimal, InvalidOperation
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from capitalguard.infrastructure.db.uow import session_scope, independent_read_session
 from capitalguard.infrastructure.db.repository import RecommendationRepository, user_trade_close_fill_ok, user_trade_market
@@ -68,6 +68,7 @@ if False:
     from .price_service import PriceService
 
 log = logging.getLogger(__name__)
+WATCH_MAX_AGE = timedelta(days=30)   # M3: a WATCH item older than this (from the original post time) ends CANCELLED/EXPIRED
 
 # ── Constants ──────────────────────────────────────────────────────────────
 # حجم الـ routing queue (الطبقة 1)
@@ -1718,7 +1719,19 @@ class AlertService:
                         return actions
 
                     if trigger.get("tracking_kind") == "WATCH":
-                        pass  # M2: a WATCH item is neither invalidated, closed nor activated by a price touch (lifecycle refuses it too)
+                        # M3: a WATCH item is never invalidated, closed or activated (lifecycle refuses those too); it ends
+                        # CANCELLED by exactly one of: expiry by age, a stop touch, the first target touch. A stop wins a
+                        # same-candle tie with a target (the order inside a candle is unknown).
+                        _tp1 = (trigger.get("targets") or [None])[0]
+                        if published_at and datetime.now(timezone.utc) - published_at > WATCH_MAX_AGE:
+                            await self.lifecycle_service.process_watch_terminal_event(item_id, "EXPIRED")
+                            self._mark_mutated(trigger)
+                        elif self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
+                            await self.lifecycle_service.process_watch_terminal_event(item_id, "STOP_TOUCHED", sl_price)
+                            self._mark_mutated(trigger)
+                        elif _tp1 is not None and self._is_price_condition_met(side, low_price, high_price, Decimal(str(_tp1.get("price"))), "TP"):
+                            await self.lifecycle_service.process_watch_terminal_event(item_id, "TARGET_REACHED", Decimal(str(_tp1.get("price"))))
+                            self._mark_mutated(trigger)
                     elif "INVALIDATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, sl_price, "SL"
                     ):
