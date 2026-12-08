@@ -98,25 +98,13 @@ def test_no_offer_means_no_creation(registry, flag_on, monkeypatch):
     assert s.query(UserTrade).count() == 0
 
 
-def test_flag_off_press_creates_nothing(registry, monkeypatch):
-    monkeypatch.delenv("WATCH_CREATION_ENABLED", raising=False)
-    s = registry()
-    u, _ = _analyst(s, 882007)
-    b = _batch(s, u)
-    q = _press(monkeypatch, s, u, b.id)
-    assert s.query(UserTrade).count() == 0 and "غير مفعّلة" in q.message.reply_text.await_args.args[0]
-
-
 def _offer(s, data, **kw):
     return h._watch_offer_for_single_card(s, [(data, {"metadata": {"source_message_timestamp": T0}}, "PARSED")], "Src")
 
 
-def test_offer_only_with_flag_and_complete_reading(registry, monkeypatch):
+def test_offer_only_with_complete_reading(registry, monkeypatch):
     s = registry()
     data = dict(READING, semantic_status="SUCCESS")
-    monkeypatch.delenv("WATCH_CREATION_ENABLED", raising=False)
-    assert _offer(s, data) is None                                   # flag off: the card is unchanged
-    monkeypatch.setenv("WATCH_CREATION_ENABLED", "1")
     o = _offer(s, data)
     assert o["reading"]["asset"] == "ETHUSDT" and o["published_at"] == T0.isoformat()
     assert _offer(s, dict(data, side="SIDEWAYS")) is None            # unusable reading: no button

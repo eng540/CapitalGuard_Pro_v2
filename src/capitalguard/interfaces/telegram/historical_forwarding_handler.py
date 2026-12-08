@@ -294,12 +294,12 @@ def _auto_job_name(chat_id: int, batch_id: int) -> str:
 
 
 def _watch_offer_for_single_card(session, parsed_results, source_label) -> dict | None:
-    """M3: the WATCH choice on the single result card, behind WATCH_CREATION_ENABLED (flag off: no offer, the card is unchanged).
+    """M3: the WATCH choice on the single result card, always offered (no flag).
     The offer is stored on the batch so the button press reads exactly what the card showed. The publish time is NOT required
     to show the button: a missing time is refused with PUBLISH_TIME_MISSING when it is pressed (never rebased on created_at)."""
     from capitalguard.application.services.creation_service import CreationService
     from capitalguard.domain.signal_candidate import CandidateError, from_reading
-    if not CreationService.watch_creation_enabled() or len(parsed_results) != 1:
+    if len(parsed_results) != 1:
         return None
     data, record, _status = parsed_results[0]
     if str((data or {}).get("semantic_status") or "").upper() != "SUCCESS" and _status not in ("PARSED", "SUCCESS"):
@@ -1474,7 +1474,6 @@ async def direct_historical_forward_handler(
 
 
 _WATCH_REFUSAL_AR = {
-    "WATCH_DISABLED": "المراقبة غير مفعّلة حاليًا.",
     "PUBLISH_TIME_MISSING": "لا يوجد وقت نشر موثوق لهذه الرسالة، فلا يمكن مراقبتها (لن نعتمد وقت وصولها).",
 }
 

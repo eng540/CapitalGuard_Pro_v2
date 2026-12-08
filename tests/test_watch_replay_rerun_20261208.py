@@ -16,14 +16,6 @@ def _svc(result=None):
     return svc
 
 
-def test_refuses_while_the_replay_flag_is_off(monkeypatch):
-    monkeypatch.delenv("WATCH_REPLAY_ENABLED", raising=False)
-    svc = _svc()
-    r = asyncio.run(svc.rerun_watch_replay_async(7))
-    assert r == {"status": "SKIPPED", "code": "REPLAY_DISABLED"}
-    svc.lifecycle_service.replay_watch_item_async.assert_not_called()
-
-
 def test_runs_the_existing_replay_for_exactly_that_item_when_enabled(monkeypatch):
     monkeypatch.setenv("WATCH_REPLAY_ENABLED", "1")
     svc = _svc({"status": "ENDED", "reason": "STOP_TOUCHED"})

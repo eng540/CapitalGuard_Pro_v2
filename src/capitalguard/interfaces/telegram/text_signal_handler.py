@@ -562,7 +562,6 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 _FOLLOW_REFUSALS = {
-    "WATCH_DISABLED": "المتابعة غير مفعّلة حاليًا.",
     "PUBLISH_TIME_MISSING": "لا يوجد وقت نشر أصلي لهذه الرسالة.",
     "ENTRY_PENDING": "الدخول غير محدد. عدّله بزر «الدخول» ثم أعد المحاولة.",
     "MARKET_UNKNOWN": "السوق غير معروف. اختر السوق ثم أعد المحاولة.",
