@@ -1,6 +1,8 @@
 """PR3+M4: Follow adopts the historical run (single source). No second walk over the candles, no second result card.
 Real writer, real batch row; only the Telegram query and the service getter are stand-ins."""
 import asyncio
+
+import pytest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,7 +17,16 @@ from tests.test_reconcile_independent_session import registry  # noqa: F401
 END = (datetime.now(timezone.utc) - timedelta(seconds=30)).replace(second=0, microsecond=0)   # a fresh card: inside the gap threshold
 
 
-def _run_offer(end=END.isoformat()):
+@pytest.fixture(autouse=True)
+def _fresh_end():
+    # END is taken at execution time, so a slow collection can never push the press past the gap threshold
+    global END
+    END = (datetime.now(timezone.utc) - timedelta(seconds=30)).replace(second=0, microsecond=0)
+    yield
+
+
+def _run_offer(end=None):
+    end = end or END.isoformat()
     return {"reading": dict(READING), "published_at": T0.isoformat(), "channel": {"id": -100555, "title": "C"}, "raw_text": "t",
             "run": {"signal_id": 5, "replay_run_id": 9, "coverage_end": end, "lifecycle_status": "ACTIVE_POSITION"}}
 
