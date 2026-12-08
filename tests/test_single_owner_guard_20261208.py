@@ -51,7 +51,7 @@ OWNERS = {
     "route_text_ai_first": ({ROUTING: 1}, {ROUTING: 1}),
     "route_text_ai_first_verified": ({ROUTING: 1}, {H: 1, T: 1, "application/services/historical_ai_shadow.py": 1}),
     # historical engine: one full evaluator
-    "replay_candles": ({REPLAY: 1}, {REPLAY: 4}),
+    "replay_candles": ({REPLAY: 1}, {REPLAY: 4, LIFE: 1}),   # LIFE: the Follow gap fill (evaluate_follow_gap), the same evaluator, rolled back
     # PR3+M4: the second WATCH evaluator is deleted; a followed item adopts the historical run's boundary (no definition, no caller)
     "replay_watch_candles": ({}, {}),
     "replay_watch_item_async": ({}, {}),

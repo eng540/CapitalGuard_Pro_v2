@@ -1394,6 +1394,16 @@ class LifecycleService:
                 await self.alert_service.remove_single_trigger("user_trade", item_id)
             await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 
+    @classmethod
+    def write_follow_gap_partial(cls, session, item_id: int, covered_until: datetime, why: str) -> bool:
+        """The gap between a card's run and the Follow press could not be fully checked: one deterministic WATCH_REPLAY_PARTIAL event
+        (keyed at the post time, so a repeat writes nothing twice), no marker, no number. Live tracking carries on from now."""
+        t = session.get(UserTrade, item_id)
+        if t is None or t.is_personal or t.original_published_at is None:
+            return False
+        return cls.add_keyed_event(session, t, "WATCH_REPLAY_PARTIAL", t.original_published_at,
+                                   {"reason": why, "covered_until": covered_until.isoformat()})
+
     @staticmethod
     def evaluate_follow_gap(session, signal_id: int, candles, now: datetime) -> Dict[str, Any]:
         """PR3 gap fill: continue the historical run of `signal_id` over `candles` (the minutes between its coverage end and now) with the
