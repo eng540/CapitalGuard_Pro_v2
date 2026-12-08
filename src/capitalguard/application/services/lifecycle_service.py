@@ -1409,8 +1409,8 @@ class LifecycleService:
         """PR3 gap fill: continue the historical run of `signal_id` over `candles` (the minutes between its coverage end and now) with the
         ONE evaluator, replay_candles, resuming from the state the stored events give (the engine's own `initial_state` mechanism).
         It runs inside a SAVEPOINT that is rolled back, so no historical event is written; only the verdict is read.
-        Returns {"status": "OPEN"} or {"status": "ENDED", "reason": STOP_TOUCHED|TARGET_REACHED, "price", "at"}. A stop (or an
-        ambiguous stop/target candle, the conservative reading) wins over a target; the first target ends it (the WATCH rule)."""
+        Returns {"status": "OPEN"} or {"status": "ENDED", "reason": STOP_TOUCHED|TARGET_REACHED, "price", "at"}. A stop wins over a target (replay_candles, called
+        without a run id as here, records a stop+target candle as SL, the conservative reading; it never emits AMBIGUOUS in this call); the first target ends it (the WATCH rule)."""
         from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
         from capitalguard.application.services.adaptive_historical_replay import LifecycleState
         from capitalguard.infrastructure.db.models import HistoricalSignalEvent
@@ -1433,7 +1433,7 @@ class LifecycleService:
         finally:
             sp.rollback()
         for kind, at, price in seen:
-            if kind in ("SL", "AMBIGUOUS"):
+            if kind == "SL":
                 return {"status": "ENDED", "reason": "STOP_TOUCHED", "price": Decimal(str(price)) if price is not None else stop, "at": at}
             if kind.startswith("TP"):
                 return {"status": "ENDED", "reason": "TARGET_REACHED", "price": Decimal(str(price)) if price is not None else None, "at": at}
