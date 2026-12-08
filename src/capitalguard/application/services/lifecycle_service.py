@@ -104,7 +104,7 @@ def _require_rec_owner(db_session: Session, rec: Any, user_id: Optional[str]) ->
 
 # --- ENHANCED VALIDATION WITH BREAKEVEN SUPPORT ---
 def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal, targets: List[Dict[str, Any]], 
-                                 is_breakeven_move: bool = False):
+                                 is_breakeven_move: bool = False, skip_stop_side: bool = False):
     """✅ ENHANCED: Supports breakeven moves with tolerance."""
     side_upper = (str(side) or "").upper()
     
@@ -124,7 +124,7 @@ def _validate_recommendation_data(side: str, entry: Decimal, stop_loss: Decimal,
             min_allowed = entry * (Decimal('1') - BREAKEVEN_TOLERANCE)
             if stop_loss < min_allowed:
                 raise ValueError(f"SHORT breakeven SL cannot be more than {BREAKEVEN_TOLERANCE*100}% below entry.")
-    else:
+    elif not skip_stop_side:
         if side_upper == "LONG" and stop_loss >= entry:
             raise ValueError("LONG SL must be < Entry.")
         if side_upper == "SHORT" and stop_loss <= entry:
@@ -752,10 +752,13 @@ class LifecycleService:
     # --- Recommendation Updates ---
 
     async def update_sl_for_user_async(self, rec_id: int, user_id: str, new_sl: Decimal, 
-                                       db_session: Optional[Session] = None):
+                                       db_session: Optional[Session] = None, *, from_trailing: bool = False):
+        """`from_trailing` is passed only by the strategy engine's trailing move: a profit-protecting stop may sit at or
+        beyond entry (protection_policy.py), so the loss-side rule of a manual edit is skipped for it. Every other
+        check (positive finite values, targets, closed trade) still runs. A manual edit never sets it."""
         if db_session is None: 
             with session_scope() as s: 
-                return await self.update_sl_for_user_async(rec_id, user_id, new_sl, s)
+                return await self.update_sl_for_user_async(rec_id, user_id, new_sl, s, from_trailing=from_trailing)
         
         rec = self.repo.get_for_update(db_session, rec_id)
         if not rec: 
@@ -772,24 +775,25 @@ class LifecycleService:
             ]
             _validate_recommendation_data(
                 rec.side, _to_decimal(rec.entry), new_sl, 
-                targets_list, is_breakeven_move=False
+                targets_list, is_breakeven_move=False, skip_stop_side=from_trailing,
             )
         except ValueError as e:
             raise ValueError(f"Invalid SL: {e}")
 
+        _sl_mode = "TRAILING" if from_trailing else "MANUAL"
         rec.stop_loss = new_sl
         sl_event_data = {"new": str(new_sl)}
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id,
             event_type="SL_UPDATED",
-            event_data={**sl_event_data, "mode": "MANUAL"},
+            event_data={**sl_event_data, "mode": _sl_mode},
         ))
         await self._sync_tracked_trades_from_recommendation(
             db_session,
             rec,
             "SOURCE_SL_UPDATED",
             {"stop_loss": new_sl, **sl_event_data},
-            mode="MANUAL",
+            mode=_sl_mode,
         )
         
         # ✅ FIXED: Added await (from v106)
