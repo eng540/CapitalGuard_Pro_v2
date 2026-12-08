@@ -340,6 +340,7 @@ def _find_owned_user_trade_by_public_ref(session: Any, user_id: int, public_ref:
         select(UserTrade).where(
             UserTrade.user_id == user_id,
             UserTrade.public_ref == public_ref,
+            UserTrade.is_personal,  # M3: a tracked (WATCH) item is not a personal trade; 404 like the list, until a watch view exists
         )
     ).scalar_one_or_none()
 
