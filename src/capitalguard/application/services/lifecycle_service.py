@@ -1311,6 +1311,29 @@ class LifecycleService:
     # target touch, or age. Written here only (the single state writer); the alert engine just reports which happened.
     WATCH_TERMINAL_EVENTS = {"STOP_TOUCHED": "WATCH_STOP_TOUCHED", "TARGET_REACHED": "WATCH_TARGET_REACHED", "EXPIRED": "WATCH_EXPIRED"}
 
+    @staticmethod
+    def event_key(trade_id: int, event_type: str, event_time: datetime) -> str:
+        """M4.1: the unique key of one replayed event: trade + type + the event's own time (UTC, microseconds)."""
+        t = event_time if event_time.tzinfo else event_time.replace(tzinfo=timezone.utc)
+        return f"{int(trade_id)}|{event_type}|{t.astimezone(timezone.utc).isoformat()}"
+
+    @classmethod
+    def add_keyed_event(cls, session: Session, trade: UserTrade, event_type: str, event_time: datetime,
+                        event_data: Optional[Dict[str, Any]] = None) -> bool:
+        """M4.1: append one event under its unique key. Returns True when written, False when the same event (same trade,
+        type and time) is already stored, so a replay that restarts mid-way never writes a duplicate. The database is the
+        arbiter (unique index; NULL keys are distinct, so keyless events never collide), so two workers cannot both write it. Only LifecycleService writes events."""
+        from sqlalchemy.exc import IntegrityError
+        try:
+            with session.begin_nested():
+                session.add(UserTradeEvent(
+                    user_trade_id=trade.id, event_type=event_type, event_timestamp=event_time,
+                    event_data=event_data, event_key=cls.event_key(trade.id, event_type, event_time)))
+                session.flush()
+        except IntegrityError:
+            return False
+        return True
+
     async def process_watch_terminal_event(self, item_id: int, reason: str, price: Optional[Decimal] = None):
         event_type = self.WATCH_TERMINAL_EVENTS.get(reason)
         if event_type is None:
