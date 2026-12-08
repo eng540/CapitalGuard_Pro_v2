@@ -389,9 +389,27 @@ def _watch_offer_for_single_card(session, parsed_results, source_label, progress
         "channel": {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")} if channel_id else None,
         "raw_text": getattr(receipt, "raw_text", None),
         # PR3+M4: the historical run behind the card is the single source. Following adopts its coverage end as the boundary.
-        "run": {"signal_id": item.get("signal_id"), "replay_run_id": item.get("replay_run_id"),
-                "coverage_end": item.get("coverage_end"), "lifecycle_status": item.get("lifecycle_status")},
+        "run": _run_for_offer(session, item),
     }
+
+
+def _run_for_offer(session, item: dict) -> dict:
+    """The run behind the card. Items built through the duplicate path or rebuilt from stored rows carry the run id but not its
+    coverage end or signal id (only the fresh-simulation branch writes them), so the missing fields are read back from the stored
+    run row. Without a run id nothing can be recovered: the press then says so instead of staying silent."""
+    run = {"signal_id": item.get("signal_id"), "replay_run_id": item.get("replay_run_id"),
+           "coverage_end": item.get("coverage_end"), "lifecycle_status": item.get("lifecycle_status")}
+    if run["coverage_end"] or run["replay_run_id"] is None:
+        return run
+    try:
+        from capitalguard.infrastructure.db.models import HistoricalReplayRun
+        row = session.get(HistoricalReplayRun, int(run["replay_run_id"]))
+    except (TypeError, ValueError):
+        row = None
+    if row is not None:
+        run["signal_id"] = run["signal_id"] or row.signal_id
+        run["coverage_end"] = row.actual_end.isoformat() if row.actual_end else None
+    return run
 
 
 def _preview_action_markup(batch_id: int, allowed_actions: set[str]) -> InlineKeyboardMarkup | None:
@@ -1661,7 +1679,7 @@ def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str
     if state == "ENDED":
         return base + "\nانتهت المتابعة: لُمس الوقف أو الهدف الأول بعد آخر نقطة غطتها المحاكاة وقبل ضغطك."
     if marker is None:
-        return base + "\nالتتبع الحي يبدأ من الآن."
+        return base + "\n⚠️ تعذر تحديد نهاية تغطية المحاكاة، فلم تُفحص الدقائق بين المحاكاة واللحظة؛ التتبع الحي يبدأ من الآن."
     return base + f"\nالتتبع الحي يكمل من {marker.strftime('%Y-%m-%d %H:%M UTC')} (فُحصت الدقائق حتى الآن بالمحرك نفسه)."
 
 
@@ -1701,6 +1719,8 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     if result.get("success") and result.get("trade_id"):
         item_id = int(result["trade_id"])
         marker, gap_state = await _adopt_run_boundary(db_session, item_id, offer.get("run"), getattr(trade_service, "lifecycle_service", None))
+        log.info("Follow press: item=%s gap_state=%s marker=%s run_has_end=%s", item_id, gap_state,
+                 marker.isoformat() if marker else None, bool((offer.get("run") or {}).get("coverage_end")))
         metadata["watch_result"] = {"trade_id": item_id, "at": datetime.now(timezone.utc).isoformat(),
                                     "boundary": marker.isoformat() if marker else None, "gap": gap_state}
         batch.metadata_json = metadata

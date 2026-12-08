@@ -214,3 +214,55 @@ def test_a_failing_background_end_is_logged_not_swallowed(registry, caplog):
     msgs = [r.getMessage() for r in caplog.records if "Follow end task failed" in r.getMessage()]
     assert msgs == ["Follow end task failed: error_type=RuntimeError"]
     assert not h._FOLLOW_END_TASKS
+
+
+def _run_row(s, sig, end):
+    from uuid import uuid4
+    from capitalguard.infrastructure.db.models import HistoricalReplayRun
+    r = HistoricalReplayRun(run_ref=f"HREP-{uuid4().hex[:24].upper()}", signal_id=sig.id, materialization_id=1, request_fingerprint=uuid4().hex,
+                            replay_version="t", policy_version="t", status="COMPLETED", window_start=PUB, window_end=end, actual_end=end)
+    s.add(r)
+    s.flush()
+    return r
+
+
+def _offer_item(session, item):
+    from tests.test_watch_button_historical_card_20261208 import READING, T0
+    data = dict(READING)
+    data["semantic_status"] = "SUCCESS"
+    return h._watch_offer_for_single_card(session, [(data, {"metadata": {"source_message_timestamp": T0}}, "PARSED")], "Src", progression_item=item)
+
+
+def test_a_duplicate_or_db_restored_item_gets_its_run_recovered_from_the_stored_run(registry):
+    """Real run row; the item has only replay_run_id (the duplicate_item / _item_from_db shape): before the fix the offer's run had
+    coverage_end None and signal_id None, so the press adopted nothing."""
+    s = registry()
+    sig = _signal(s, 13, True)
+    row = _run_row(s, sig, COVER)
+    run = h._run_for_offer(s, {"replay_run_id": row.id, "lifecycle_status": "ACTIVE_POSITION"})
+    assert run["signal_id"] == sig.id and run["coverage_end"] == row.actual_end.isoformat() and run["replay_run_id"] == row.id
+
+
+def test_an_item_with_no_run_id_stays_without_an_end_and_does_not_guess(registry):
+    s = registry()
+    assert h._run_for_offer(s, {"lifecycle_status": "ACTIVE_POSITION"})["coverage_end"] is None
+    assert h._run_for_offer(s, {"replay_run_id": 999999})["coverage_end"] is None
+
+
+def test_a_press_without_a_run_end_warns_instead_of_staying_silent(registry):
+    s = registry()
+    u, _ = _analyst(s, 884008)
+    sig = _signal(s, 14, True)
+    t = _item(s, u, sig)
+    marker, state = asyncio.run(h._adopt_run_boundary(s, t.id, {"signal_id": sig.id, "coverage_end": None}, None, provider=_Prov([]), now=COVER))
+    assert (marker, state) == (None, "NO_RUN")
+    text = h._follow_confirmation_text(t.id, marker, state)
+    assert "⚠️" in text and "لم تُفحص" in text
+
+
+def test_the_stored_offer_of_a_duplicate_shaped_item_carries_the_recovered_run(registry):
+    s = registry()
+    sig = _signal(s, 15, True)
+    row = _run_row(s, sig, COVER)
+    offer = _offer_item(s, {"replay_run_id": row.id, "lifecycle_status": "ACTIVE_POSITION"})
+    assert offer["run"]["coverage_end"] == COVER.isoformat() and offer["run"]["signal_id"] == sig.id

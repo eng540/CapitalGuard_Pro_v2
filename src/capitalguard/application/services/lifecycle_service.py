@@ -1452,6 +1452,9 @@ class LifecycleService:
             covered_until = covered_until.replace(tzinfo=timezone.utc)
         t = session.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
         if t is None or t.is_personal or t.status != UserTradeStatusEnum.WATCHLIST or t.replay_marker_at is not None:
+            logger.info("Follow adopt refused: item=%s found=%s personal=%s status=%s marker_set=%s", item_id, t is not None,
+                        None if t is None else bool(t.is_personal), None if t is None else str(t.status),
+                        None if t is None else t.replay_marker_at is not None)
             return False
         t.replay_marker_at = covered_until
         return True
