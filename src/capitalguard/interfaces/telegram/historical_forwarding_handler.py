@@ -1539,6 +1539,12 @@ _WATCH_REFUSAL_AR = {
 }
 
 
+# Declared limits of the Follow gap fill (v4.1 line 255: creation with a fresh simulation; nothing is hidden):
+#  - A card whose run ended within 120 s of the press (FOLLOW_GAP_THRESHOLD_SECONDS) needs no fetch: the marker is the run's coverage end.
+#  - The gap is fetched in ONE call of at most 1000 one-minute candles (the provider limit), so a card older than 1000 minutes (~16.7 h)
+#    is always PARTIAL: no marker, one partial-tracking event, the confirmation says the minutes were not checked, live tracking starts now.
+#  - Tradeoff, declared: the fetch runs while the batch row lock taken by _watch_press is held, for up to FOLLOW_GAP_FETCH_TIMEOUT (30 s).
+#    A second press on the same batch waits that long, then answers from the recorded outcome (it never creates a second item).
 FOLLOW_GAP_THRESHOLD_SECONDS = 120
 FOLLOW_GAP_FETCH_TIMEOUT = 30.0
 
@@ -1623,11 +1629,21 @@ def _end_after_commit(db_session, lifecycle, item_id: int, verdict) -> None:
         task = loop.create_task(lifecycle.process_watch_terminal_event(
             item_id, verdict["reason"], verdict.get("price"), event_time=verdict["at"], source="REPLAY"))
         _FOLLOW_END_TASKS.add(task)
-        task.add_done_callback(_FOLLOW_END_TASKS.discard)
+        task.add_done_callback(_follow_end_done)
     _sa_event.listen(db_session, "after_commit", _fire, once=True)
 
 
 _FOLLOW_END_TASKS: set = set()
+
+
+def _follow_end_done(task) -> None:
+    """A failure of the background ending must not vanish: it is logged (error type and item only, no data) and the task is released."""
+    _FOLLOW_END_TASKS.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log.error("Follow end task failed: error_type=%s", type(exc).__name__)
 
 
 def _repeat_result_card_enabled() -> bool:

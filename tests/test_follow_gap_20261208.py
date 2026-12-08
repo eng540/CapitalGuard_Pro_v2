@@ -169,3 +169,48 @@ def test_a_stop_and_target_in_one_gap_candle_is_the_conservative_stop(registry):
     sig = _signal(s, 12, True)
     out = _gap(s, sig, [_c(0, 88, 112)], COVER + 1 * M)
     assert out["status"] == "ENDED" and out["reason"] == "STOP_TOUCHED"
+
+
+def test_a_second_press_does_not_duplicate_the_partial_event(registry):
+    s = registry()
+    u, _ = _analyst(s, 884005)
+    sig = _signal(s, 10, True)
+    t = _item(s, u, sig)
+    holes = [_c(0, 96, 104), _c(1, 96, 104), _c(3, 96, 104)]
+    assert _adopt(s, t, sig, COVER + 5 * M, holes) == (None, "PARTIAL")
+    assert _adopt(s, t, sig, COVER + 7 * M, holes) == (None, "PARTIAL")        # a later second press: a different 'now'
+    s.refresh(t)
+    assert [e.event_type for e in t.events].count("WATCH_REPLAY_PARTIAL") == 1
+
+
+def test_a_card_older_than_1000_minutes_is_always_partial(registry):
+    s = registry()
+    u, _ = _analyst(s, 884006)
+    sig = _signal(s, 11, True)
+    t = _item(s, u, sig)
+    assert _adopt(s, t, sig, COVER + 1001 * M, [_c(i, 96, 104) for i in range(1001)]) == (None, "PARTIAL")
+    s.refresh(t)
+    assert t.replay_marker_at is None
+
+
+def test_a_failing_background_end_is_logged_not_swallowed(registry, caplog):
+    s = registry()
+    u, _ = _analyst(s, 884007)
+    sig = _signal(s, 12, True)
+    t = _item(s, u, sig)
+
+    class _L:
+        async def process_watch_terminal_event(self, *a, **k):
+            raise RuntimeError("secret-row-data")
+
+    async def go():
+        run = {"signal_id": sig.id, "coverage_end": COVER.isoformat()}
+        await h._adopt_run_boundary(s, t.id, run, _L(), provider=_Prov([_c(0, 95, 105), _c(1, 89, 105), _c(2, 95, 105)]), now=COVER + 3 * M)
+        s.commit()
+        for _ in range(4):
+            await asyncio.sleep(0)
+    with caplog.at_level("ERROR"):
+        asyncio.run(go())
+    msgs = [r.getMessage() for r in caplog.records if "Follow end task failed" in r.getMessage()]
+    assert msgs == ["Follow end task failed: error_type=RuntimeError"]
+    assert not h._FOLLOW_END_TASKS
