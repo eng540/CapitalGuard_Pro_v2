@@ -884,6 +884,30 @@ async def ops_counters_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await update.message.reply_text(text)
 
 
+async def active_users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /active_users [days] prints distinct active-user counts and the count a first alert on old
+    NULL-market recommendations would reach. Numbers only."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.historical_inspect_service import active_user_counts
+    from capitalguard.infrastructure.db.uow import session_scope
+    try:
+        days = int((context.args or ["30"])[0])
+    except (TypeError, ValueError):
+        days = 30
+
+    def _run():
+        with session_scope() as s:
+            return active_user_counts(s, days=days)
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("active_users failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر القراءة ({type(exc).__name__})."
+    await update.message.reply_text(text)
+
+
 async def verify_gap_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only, read-only. /verify_gap [days] [limit] counts, per uncovered/partial verify check, how many stored
     receipts it would flag. SELECT only; the output is counts and receipt IDs only - no message text, no user data."""
@@ -955,6 +979,7 @@ def register_admin_commands(app: Application) -> None:
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_sample", verify_sample_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))

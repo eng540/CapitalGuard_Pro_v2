@@ -99,6 +99,38 @@ def inspect_receipt_state(session, receipt_id: int) -> str:
     ])
 
 
+def active_user_counts(session, days: int = 30) -> str:
+    """Read-only counts for the owner admin chat, for the flag-flip decision (owner-approved single count): how many distinct
+    users were ACTIVE in the last `days` days (forwarded something that was parsed, or created a user trade), the total user
+    rows, and how many distinct users a first alert on an old NULL-market recommendation would reach (the recommendation's
+    analyst plus every user trade tracking it, open recommendations only). SELECT only. Numbers only: no ids, no names, no text."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import func
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum, User, UserTrade
+    from capitalguard.infrastructure.db.models.parsing import ParsingAttempt
+
+    days = max(1, min(int(days), 365))
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    parsed = {r[0] for r in session.query(ParsingAttempt.user_id).filter(ParsingAttempt.created_at >= since).distinct().all()}
+    traded = {r[0] for r in session.query(UserTrade.user_id).filter(UserTrade.created_at >= since).distinct().all()}
+    open_null = session.query(Recommendation.id, Recommendation.analyst_id).filter(
+        Recommendation.market.is_(None),
+        Recommendation.status.in_((RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE))).all()
+    affected = {a for _i, a in open_null}
+    if open_null:
+        affected |= {r[0] for r in session.query(UserTrade.user_id).filter(
+            UserTrade.source_recommendation_id.in_([i for i, _a in open_null])).distinct().all()}
+    total = session.query(func.count(User.id)).scalar() or 0
+    return "\n".join([
+        f"نافذة: {days} يومًا",
+        f"مستخدمون نشطون (تحليل أو صفقة): {len(parsed | traded)}",
+        f"  منهم أرسلوا ما حُلِّل: {len(parsed)}",
+        f"  منهم أنشأوا صفقة: {len(traded)}",
+        f"إجمالي صفوف المستخدمين: {total}",
+        f"توصيات مفتوحة بسوق NULL: {len(open_null)}، مستخدمون سيصلهم أول تنبيه: {len(affected)}",
+    ])
+
+
 def ops_counters(session) -> str:
     """Read-only counters for the owner admin chat: retry queue, publication deliveries, a silent-zero proxy
     (closed user trades that have a close price but a null or zero stored pnl), and the deferred-read states.
