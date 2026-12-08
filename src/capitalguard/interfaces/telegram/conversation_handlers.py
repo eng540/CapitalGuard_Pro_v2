@@ -983,6 +983,21 @@ async def master_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     return None
 
 
+def _creation_conversation_state(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The live state of the creation conversation for this chat and user, or None. Fails closed (None)."""
+    try:
+        app = getattr(context, "application", None)
+        chat, user = update.effective_chat, update.effective_user
+        if app is None or chat is None or user is None:
+            return None
+        for handler in app.handlers.get(0, []):
+            if isinstance(handler, ConversationHandler) and handler.name == "recommendation_creation":
+                return handler._conversations.get((chat.id, user.id))
+    except Exception as exc:
+        log.warning("creation conversation state lookup failed (%s)", type(exc).__name__)
+    return None
+
+
 def _creation_conversation_active(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """True only while the creation ConversationHandler holds a live state for this chat and user.
     A draft left in persisted user_data (cancelled, expired, or restored after a restart, when conversation states
