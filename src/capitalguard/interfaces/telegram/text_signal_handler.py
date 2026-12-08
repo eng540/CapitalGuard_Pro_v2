@@ -344,7 +344,8 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     cancel_btn = InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")
     if _is_forward(preview):
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
-            [InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
+            [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
+             InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
     # The historical handoff replays the stored TEXT; an image draft has none, so it gets no such button.
     last_row = [cancel_btn] if preview.get("source") == "image" else [
         InlineKeyboardButton("🕓 تدقيق تاريخي", callback_data=f"txtrec:hist:{pid}"), cancel_btn]
@@ -549,6 +550,16 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if action == "fw":
         await _follow_forward_preview(query, context, db_session, db_user, preview)
         return
+    if action == "rr":
+        if not _is_forward(preview):
+            await query.answer("⚠️ إعادة المحاكاة للرسالة المحوّلة فقط.", show_alert=True)
+            return
+        blockers = preview_blockers(preview)
+        if blockers:
+            await query.answer("⚠️ " + blockers[0], show_alert=True)
+            return
+        await _handoff_to_historical(update, context, db_session, db_user, preview)
+        return
     if action == "hist":
         if _is_forward(preview):
             await query.answer("⚠️ الرسالة المحوّلة تُتابَع فقط.", show_alert=True)
@@ -593,15 +604,51 @@ async def try_forward_draft_card(update: Update, context: ContextTypes.DEFAULT_T
         preview = await build_forward_preview(raw_text, db_user.id, message.message_id, published_at, channel_info)
         if preview is None:
             return False
-        clear_preview(context)
-        context.user_data[PREVIEW_KEY] = preview
-        sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
-        preview["card_message_id"] = getattr(sent, "message_id", None)
+        await show_forward_draft(message, context, preview)
         return True
     except Exception as exc:
         clear_preview(context)
         log.warning("forward draft card failed, historical path continues: error_type=%s", type(exc).__name__)
         return False
+
+
+async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, preview: Dict[str, Any]) -> None:
+    """The one place a forwarded draft card is shown (reader-built or built from a stored reading)."""
+    clear_preview(context)
+    context.user_data[PREVIEW_KEY] = preview
+    sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
+    preview["card_message_id"] = getattr(sent, "message_id", None)
+
+
+def forward_preview_from_reading(raw_text: str, reading: Dict[str, Any], message_id: Optional[int], published_at,
+                                 channel_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Failure path (owner 80134611): the simulation of a forward failed, so the already-extracted values come back as the editable
+    draft card (no second read). Same state builder as the reader-built draft."""
+    preview = new_preview_state(raw_text, reading, message_id, published_at)
+    preview["source"] = "forward"
+    preview["channel_info"] = dict(channel_info) if channel_info else None
+    return preview
+
+
+def render_forward_text(preview: Dict[str, Any]) -> str:
+    """The edited values as plain text for the ONE reader and the ONE historical path (an edit re-runs the simulation)."""
+    lines = [f"{preview.get('asset') or ''} {preview.get('side') or ''}".strip()]
+    if preview.get("market"):
+        lines.append(f"Market: {preview['market']}")
+    lines.append(f"Entry: {preview.get('entry')}")
+    lines.append(f"SL: {preview.get('stop_loss')}")
+    for i, t in enumerate(preview.get("targets") or [], start=1):
+        price = t.get("price") if isinstance(t, dict) else t
+        lines.append(f"TP{i}: {price}")
+    return "\n".join(lines)
+
+
+class _ChannelOrigin:
+    """Carries the stored channel and ORIGINAL publish time into the historical handler (its origin reader needs these)."""
+    def __init__(self, chat_id, title, published_at):
+        self.chat = SimpleNamespace(id=chat_id, title=title, username=None)
+        self.date = published_at
+        self.message_id = None
 
 
 async def _follow_forward_preview(query, context, db_session, db_user, preview: Dict[str, Any]) -> None:
@@ -675,11 +722,19 @@ async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_T
         async def _reply_text(text, **kw):
             return await bot.send_message(chat_id=chat.id, text=text, **kw)
 
+        origin = None
+        text = preview.get("raw_text") or ""
+        if _is_forward(preview):
+            ci = preview.get("channel_info") or {}
+            origin = _ChannelOrigin(ci.get("id"), ci.get("title"), msg_date) if ci.get("id") and msg_date else None
+            if origin is None:
+                raise ValueError("forward preview has no stored channel or publish time")
+            text = render_forward_text(preview)
         proxy_message = SimpleNamespace(
-            text=preview.get("raw_text") or "",
+            text=text,
             caption=None,
             photo=[],
-            forward_origin=None,
+            forward_origin=origin,
             chat=chat,
             chat_id=chat.id,
             from_user=update.effective_user,
@@ -776,7 +831,7 @@ def register_text_signal_handlers(app: Application) -> None:
     from capitalguard.infrastructure.db.uow import uow_transaction
     from capitalguard.interfaces.telegram.auth import require_active_user
     guarded = uow_transaction(require_active_user(text_signal_callback))
-    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|hist|no|fw):"), group=1)
+    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|hist|no|fw|rr):"), group=1)
     app.add_handler(
         MessageHandler(
             filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _PREVIEW_EDIT_REPLY,

@@ -312,6 +312,45 @@ def _follow_allowed(progression_items) -> bool:
     return lifecycle in _OPEN_LIFECYCLES
 
 
+_FAILED_SIMULATION_STATUSES = {"REVIEW_REQUIRED", "REPLAY_FAILED", "FAILED", "PROGRESSION_FAILED", "NOT_MATERIALIZED"}
+
+
+def _edit_allowed(progression_items) -> bool:
+    """Owner 80134611: when the simulation FAILED, the extracted values come back as the editable draft card and an edit re-runs the
+    simulation. A provider outage (PROVIDER_UNAVAILABLE), a pending run or a finished result do not qualify: editing values would not help."""
+    items = list(progression_items or [])
+    return len(items) == 1 and str(items[0].get("replay_status") or "").upper() in _FAILED_SIMULATION_STATUSES
+
+
+def _edit_offer_for_single_card(session, parsed_results, source_label) -> dict | None:
+    """The stored reading the EDIT button turns into the draft card (same fields as the WATCH offer, no completeness requirement:
+    a failed simulation is often exactly an incomplete reading)."""
+    if len(parsed_results) != 1:
+        return None
+    data, record, _status = parsed_results[0]
+    meta = (record or {}).get("metadata") or {}
+    published = meta.get("source_message_timestamp") or meta.get("source_timestamp")
+    if hasattr(published, "isoformat"):
+        published = published.isoformat()
+    try:
+        rid = meta.get("forwarding_receipt_id")
+        receipt = session.get(HistoricalForwardReceipt, int(rid)) if rid is not None else None
+    except (TypeError, ValueError):
+        receipt = None
+    channel_id = getattr(receipt, "source_chat_id", None)
+    raw_text = getattr(receipt, "raw_text", None)
+    if not (channel_id and published and raw_text):
+        return None
+    reading = {
+        "asset": data.get("asset"), "side": data.get("side"), "entry": data.get("entry"), "stop_loss": data.get("stop_loss"),
+        "targets": [{"price": str(t.get("price")), "close_percent": t.get("close_percent")} for t in (data.get("targets") or []) if isinstance(t, dict)],
+        "market": data.get("market"), "entry_kind": data.get("entry_kind"),
+    }
+    reading = {k: (str(v) if v is not None and k in ("entry", "stop_loss") else v) for k, v in reading.items()}
+    return {"reading": reading, "published_at": published, "raw_text": raw_text,
+            "channel": {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")}}
+
+
 def _watch_offer_for_single_card(session, parsed_results, source_label) -> dict | None:
     """M3: the WATCH choice on the single result card, always offered (no flag).
     The offer is stored on the batch so the button press reads exactly what the card showed. The publish time is NOT required
@@ -700,6 +739,12 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 if batch:
                     batch.metadata_json = {**dict(batch.metadata_json or {}), "watch_offer": watch_offer}
             source_label = metadata.get("source_title") or "المصدر"
+            if _edit_allowed(progression_items):
+                edit_offer = _edit_offer_for_single_card(session, parsed_results if preview.total_records == 1 else [], source_label)
+                if edit_offer is not None:
+                    allowed_actions = ["EDIT", "DISMISS"]
+                    if batch:
+                        batch.metadata_json = {**dict(batch.metadata_json or {}), "edit_offer": edit_offer}
             replay_completed = sum(
                 1 for item in progression_items
                 if str(item.get("replay_status") or "").upper()
@@ -1533,6 +1578,25 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     await query.message.reply_text(f"⚠️ {text}")
 
 
+async def _edit_press(query, context, db_session, db_user, batch_id: int) -> None:
+    """Failed simulation -> the editable draft card from the stored reading (existing text_signal_handler builder and card). The
+    edit buttons and «إعادة المحاكاة» there run the historical path again with the edited values."""
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    batch = db_session.get(HistoricalImportBatch, batch_id)
+    offer = dict((batch.metadata_json or {}).get("edit_offer") or {}) if batch is not None else {}
+    if batch is None or not db_user or batch.requested_by_user_id != db_user.id or not offer:
+        await query.answer("لا يوجد تعديل متاح لهذه الرسالة.", show_alert=True)
+        return
+    try:
+        published = datetime.fromisoformat(str(offer["published_at"]))
+    except (KeyError, ValueError):
+        await query.answer("لا يوجد وقت نشر أصلي لهذه الرسالة.", show_alert=True)
+        return
+    await query.answer()
+    preview = tsh.forward_preview_from_reading(offer.get("raw_text") or "", offer.get("reading") or {}, query.message.message_id, published, offer.get("channel"))
+    await tsh.show_forward_draft(query.message, context, preview)
+
+
 @uow_transaction
 @require_active_user
 async def historical_preview_decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
@@ -1544,6 +1608,9 @@ async def historical_preview_decision_callback(update: Update, context: ContextT
         batch_id = int(batch_text)
         if action == "WATCH":
             await _watch_press(query, context, db_session, db_user, batch_id)
+            return
+        if action == "EDIT":
+            await _edit_press(query, context, db_session, db_user, batch_id)
             return
         batch = HistoricalForwardingService().apply_preview_decision(
             db_session,
