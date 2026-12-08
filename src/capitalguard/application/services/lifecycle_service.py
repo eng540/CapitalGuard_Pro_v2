@@ -1322,7 +1322,7 @@ class LifecycleService:
                         event_data: Optional[Dict[str, Any]] = None) -> bool:
         """M4.1: append one event under its unique key. Returns True when written, False when the same event (same trade,
         type and time) is already stored, so a replay that restarts mid-way never writes a duplicate. The database is the
-        arbiter (partial unique index), so two workers cannot both write it. Only LifecycleService writes events."""
+        arbiter (unique index; NULL keys are distinct, so keyless events never collide), so two workers cannot both write it. Only LifecycleService writes events."""
         from sqlalchemy.exc import IntegrityError
         try:
             with session.begin_nested():
