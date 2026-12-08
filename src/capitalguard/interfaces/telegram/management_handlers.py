@@ -293,6 +293,32 @@ class PortfolioController:
         await safe_edit_message(context.bot, update.callback_query.message.chat_id, update.callback_query.message.message_id, header, kb)
 
     @staticmethod
+    async def confirm_market(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
+        """One-tap market confirm (M2). pos:mkt:<F|S>:<trade id>. The service owns the rules (owner, assumed, flip drops and
+        recaptures the arrival); this commits, then refreshes the price index for the OLD and the NEW market key."""
+        from capitalguard.application.services.creation_service import confirm_user_trade_market
+        choice, trade_id = callback.get_str(0), callback.get_int(1)
+        market = {"F": "Futures", "S": "Spot"}.get(choice or "")
+        if market is None or trade_id is None:
+            await update.callback_query.answer("⚠️ Invalid.")
+            return
+        res = confirm_user_trade_market(db_session, db_user.id, trade_id, market)
+        if not res.get("ok"):
+            await update.callback_query.answer("⚠️ Not found.")
+            return
+        db_session.commit()
+        if res.get("changed"):
+            alerts = (context.bot_data.get("services") or {}).get("alert_service")
+            if alerts is not None:
+                try:
+                    alerts.note_committed_mutation(res["asset"], res["old_market"])
+                    alerts.note_committed_mutation(res["asset"], market)
+                    alerts.schedule_rebuild_index()
+                except Exception as _exc: _log_swallowed(log, "management_handlers:confirm_market", _exc, level=logging.WARNING)
+        await update.callback_query.answer("✅ تم تأكيد السوق")
+        return await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["trade", str(trade_id)]))
+
+    @staticmethod
     async def show_position(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, callback: TypedCallback):
         p_type, p_id = callback.get_str(0), callback.get_int(1)
         source, page = callback.get_str(2) or "activated", callback.get_int(3) or 1
@@ -311,7 +337,7 @@ class PortfolioController:
         is_trade = getattr(pos, "is_user_trade", False)
         kb = None
         if status in ["ACTIVE", "WATCHLIST"]:
-            kb = build_user_trade_control_keyboard(p_id, getattr(pos, "orm_status_value", None)) if is_trade else analyst_control_panel_keyboard(pos)
+            kb = build_user_trade_control_keyboard(p_id, getattr(pos, "orm_status_value", None), getattr(pos, "market_assumed", None) is True) if is_trade else analyst_control_panel_keyboard(pos)
         back = [InlineKeyboardButton("⬅️ Back", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "show_list", source, page))]
         if kb:
             new_kb = list(kb.inline_keyboard)
@@ -588,6 +614,8 @@ class ActionRouter:
             if data.action == ManagementAction.HUB.value: return await PortfolioController.show_hub(update, context, db_session, db_user)
             if data.action == ManagementAction.SHOW_LIST.value: return await PortfolioController.handle_list_navigation(update, context, db_session, db_user, data)
         if data.namespace == CallbackNamespace.POSITION.value:
+            if data.action == CallbackAction.CONFIRM_MARKET.value:
+                return await PortfolioController.confirm_market(update, context, db_session, db_user, data)
             return await PortfolioController.show_position(update, context, db_session, db_user, data)
         
         if data.namespace == CallbackNamespace.RECOMMENDATION.value or data.namespace == CallbackNamespace.EXIT_STRATEGY.value:

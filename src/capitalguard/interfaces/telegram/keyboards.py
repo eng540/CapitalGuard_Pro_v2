@@ -85,6 +85,7 @@ class CallbackAction(Enum):
     EDIT_FIELD = "edit_field"
     TOGGLE = "toggle"
     ACTIVATE_TRADE = "activate_trade"
+    CONFIRM_MARKET = "mkt"  # one-tap market confirm on a personal trade whose market was assumed (M2)
 
 class CallbackDataTooLongError(ValueError):
     """Fixed-text error; never carries the callback content."""
@@ -519,7 +520,7 @@ def analyst_control_panel_keyboard(rec: RecommendationEntity) -> InlineKeyboardM
     ]
     return InlineKeyboardMarkup(keyboard)
 
-def build_user_trade_control_keyboard(trade_id: int, orm_status_value: str) -> InlineKeyboardMarkup:
+def build_user_trade_control_keyboard(trade_id: int, orm_status_value: str, market_assumed: bool = False) -> InlineKeyboardMarkup:
     """
     Keyboard for managing a personal UserTrade.
     ✅ R2 (Design 3): Matches the new button layout.
@@ -553,8 +554,14 @@ def build_user_trade_control_keyboard(trade_id: int, orm_status_value: str) -> I
                                  callback_data=CallbackBuilder.create(ns_pos, CallbackAction.SHOW, "trade", trade_id))
         )
     
+    rows = [action_buttons] if action_buttons else []
+    if market_assumed is True:  # the post did not state the market: Futures was pre-filled, one tap confirms or flips it
+        rows.append([
+            InlineKeyboardButton("✅ العقود الآجلة (Futures)", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.CONFIRM_MARKET, "F", trade_id)),
+            InlineKeyboardButton("🔁 السوق الفوري (Spot)", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.CONFIRM_MARKET, "S", trade_id)),
+        ])
     # (The "Back" button is added by the caller)
-    return InlineKeyboardMarkup([action_buttons]) if action_buttons else None
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 # --- (Other Keyboards: build_confirmation_keyboard, creation flow, etc. remain) ---

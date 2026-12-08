@@ -193,7 +193,7 @@ def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: A
         return {"ok": True, "changed": False, "recapture": False}
     if recapture:
         _schedule_arrival_after_commit(db_session, trade_id, asset, chosen, post_time)
-    return {"ok": True, "changed": chosen != current, "recapture": recapture}
+    return {"ok": True, "changed": chosen != current, "recapture": recapture, "asset": asset, "old_market": current}
 
 
 def _arrival_fields(trade_data: Dict[str, Any]) -> Dict[str, Any]:
