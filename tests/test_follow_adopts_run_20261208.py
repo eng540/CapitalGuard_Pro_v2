@@ -1,0 +1,106 @@
+"""PR3+M4: Follow adopts the historical run (single source). No second walk over the candles, no second result card.
+Real writer, real batch row; only the Telegram query and the service getter are stand-ins."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock
+
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
+from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+from tests.test_watch_button_historical_card_20261208 import READING, T0, _batch, _offer
+from tests.test_watch_first_caller_20261208 import _svc
+from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
+from tests.test_reconcile_independent_session import registry  # noqa: F401
+
+END = T0 + timedelta(hours=3, minutes=7)
+
+
+def _run_offer(end=END.isoformat()):
+    return {"reading": dict(READING), "published_at": T0.isoformat(), "channel": {"id": -100555, "title": "C"}, "raw_text": "t",
+            "run": {"signal_id": 5, "replay_run_id": 9, "coverage_end": end, "lifecycle_status": "ACTIVE_POSITION"}}
+
+
+def _press(monkeypatch, s, user, batch_id, card_text=None):
+    svc = _svc()
+    monkeypatch.setattr("capitalguard.interfaces.telegram.helpers.get_service", lambda *a, **k: svc)
+    q = MagicMock()
+    q.answer, q.edit_message_reply_markup, q.message.reply_text = AsyncMock(), AsyncMock(), AsyncMock()
+    q.message.text_html = card_text
+    asyncio.run(h._watch_press(q, MagicMock(), s, user, batch_id))
+    return q
+
+
+def test_follow_writes_the_runs_coverage_end_as_the_marker_and_nothing_replays(registry, monkeypatch):
+    s = registry()
+    u, _ = _analyst(s, 883001)
+    b = _batch(s, u, offer=_run_offer())
+    q = _press(monkeypatch, s, u, b.id)
+    row = s.query(UserTrade).one()
+    assert row.status == UserTradeStatus.WATCHLIST and row.replay_marker_at.replace(tzinfo=timezone.utc) == END
+    s.refresh(b)
+    assert b.metadata_json["watch_result"]["boundary"] == END.isoformat()
+    assert q.message.reply_text.await_count == 1                      # ONE short confirmation, no second result card
+    text = q.message.reply_text.await_args.args[0]
+    assert str(row.id) in text and END.strftime("%Y-%m-%d %H:%M UTC") in text
+
+
+def test_no_coverage_end_means_no_marker_and_live_starts_now(registry, monkeypatch):
+    s = registry()
+    u, _ = _analyst(s, 883002)
+    b = _batch(s, u, offer=_run_offer(end=None))
+    q = _press(monkeypatch, s, u, b.id)
+    assert s.query(UserTrade).one().replay_marker_at is None
+    assert "من الآن" in q.message.reply_text.await_args.args[0]
+
+
+def test_offer_without_run_key_is_still_accepted(registry, monkeypatch):
+    s = registry()
+    u, _ = _analyst(s, 883003)
+    o = _run_offer()
+    o.pop("run")
+    b = _batch(s, u, offer=o)
+    _press(monkeypatch, s, u, b.id)
+    assert s.query(UserTrade).one().replay_marker_at is None
+
+
+def test_a_garbage_coverage_end_never_undoes_the_created_item(registry, monkeypatch):
+    s = registry()
+    u, _ = _analyst(s, 883004)
+    b = _batch(s, u, offer=_run_offer(end="not-a-date"))
+    _press(monkeypatch, s, u, b.id)
+    row = s.query(UserTrade).one()
+    assert row.replay_marker_at is None and row.status == UserTradeStatus.WATCHLIST
+
+
+def test_the_switch_repeats_the_card_only_when_on(registry, monkeypatch):
+    s = registry()
+    u, _ = _analyst(s, 883005)
+    q = _press(monkeypatch, s, u, _batch(s, u, offer=_run_offer()).id, card_text="CARD")
+    assert q.message.reply_text.await_count == 1                      # default OFF
+    monkeypatch.setenv("FOLLOW_REPEAT_RESULT_CARD", "1")
+    u2, _ = _analyst(s, 883006)
+    q2 = _press(monkeypatch, s, u2, _batch(s, u2, offer=_run_offer()).id, card_text="CARD")
+    assert q2.message.reply_text.await_count == 2 and q2.message.reply_text.await_args.args[0] == "CARD"
+
+
+def test_the_offer_carries_the_run_of_the_progression_item(registry):
+    s = registry()
+    item = {"signal_id": 5, "replay_run_id": 9, "coverage_end": END.isoformat(), "lifecycle_status": "ACTIVE_POSITION", "extra": 1}
+    data = dict(READING, semantic_status="SUCCESS")
+    o = h._watch_offer_for_single_card(s, [(data, {"metadata": {"source_message_timestamp": T0}}, "PARSED")], "Src", progression_item=item)
+    assert o["run"] == {"signal_id": 5, "replay_run_id": 9, "coverage_end": END.isoformat(), "lifecycle_status": "ACTIVE_POSITION"}
+
+
+def test_the_boundary_writer_refuses_a_second_marker_a_personal_row_and_a_closed_row(registry):
+    s = registry()
+    u, _ = _analyst(s, 883007)
+    mk = lambda **k: UserTrade(user_id=u.id, asset="ETHUSDT", side="LONG", entry=3000, stop_loss=2900, targets=[{"price": "3100"}],
+                               status=k.pop("status", UserTradeStatus.WATCHLIST), tracking_kind=k.pop("tk", "WATCH"), **k)
+    a, p, c = mk(), mk(tk="PERSONAL"), mk(status=UserTradeStatus.CANCELLED)
+    s.add_all([a, p, c])
+    s.commit()
+    f = LifecycleService.adopt_historical_run_boundary
+    assert f(s, a.id, END) is True and f(s, a.id, END + timedelta(hours=1)) is False
+    assert f(s, p.id, END) is False and f(s, c.id, END) is False and f(s, a.id, None) is False
+    s.refresh(a)
+    assert a.replay_marker_at.replace(tzinfo=timezone.utc) == END

@@ -18,7 +18,6 @@ def test_user_trade_rows_hold_no_reference_to_a_source_message_or_receipt():
 
 
 def test_live_watch_branch_and_replay_never_read_a_source_message_or_receipt():
-    for fn in (AlertService._evaluate_core_triggers, LifecycleService._replay_watch_item, LifecycleService.replay_watch_item_async,
-               LifecycleService.process_watch_terminal_event):
+    for fn in (AlertService._evaluate_core_triggers, LifecycleService.process_watch_terminal_event):
         src = inspect.getsource(fn)
         assert "source_message" not in src and "receipt" not in src.lower(), fn.__name__

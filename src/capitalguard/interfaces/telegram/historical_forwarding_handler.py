@@ -351,7 +351,7 @@ def _edit_offer_for_single_card(session, parsed_results, source_label) -> dict |
             "channel": {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")}}
 
 
-def _watch_offer_for_single_card(session, parsed_results, source_label) -> dict | None:
+def _watch_offer_for_single_card(session, parsed_results, source_label, progression_item=None) -> dict | None:
     """M3: the WATCH choice on the single result card, always offered (no flag).
     The offer is stored on the batch so the button press reads exactly what the card showed. The publish time is NOT required
     to show the button: a missing time is refused with PUBLISH_TIME_MISSING when it is pressed (never rebased on created_at)."""
@@ -383,10 +383,14 @@ def _watch_offer_for_single_card(session, parsed_results, source_label) -> dict 
         from_reading(reading, original_published_at=None, channel_info=None, source_kind="FORWARD")
     except CandidateError:
         return None   # an incomplete reading offers no WATCH (the card keeps its other actions)
+    item = progression_item or {}
     return {
         "reading": reading, "published_at": published,
         "channel": {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")} if channel_id else None,
         "raw_text": getattr(receipt, "raw_text", None),
+        # PR3+M4: the historical run behind the card is the single source. Following adopts its coverage end as the boundary.
+        "run": {"signal_id": item.get("signal_id"), "replay_run_id": item.get("replay_run_id"),
+                "coverage_end": item.get("coverage_end"), "lifecycle_status": item.get("lifecycle_status")},
     }
 
 
@@ -733,6 +737,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             allowed_actions = {"DISMISS"}
             watch_offer = _watch_offer_for_single_card(
                 session, parsed_results if preview.total_records == 1 else [], None,
+                progression_item=(progression_items[0] if len(progression_items) == 1 else None),
             ) if _follow_allowed(progression_items) else None
             if watch_offer is not None:
                 allowed_actions = ["WATCH", "DISMISS"]
@@ -1534,6 +1539,38 @@ _WATCH_REFUSAL_AR = {
 }
 
 
+def _adopt_run_boundary(db_session, item_id: int, run) -> datetime | None:
+    """The historical run shown on the card is the single source: its coverage end becomes the replay marker of the followed item
+    (no second walk over the candles). Returns the marker written, or None when the run carried no coverage end (live tracking
+    then starts from now, as before the replay existed). Never raises: a failed marker must not undo a created item."""
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    raw = (run or {}).get("coverage_end")
+    try:
+        end = datetime.fromisoformat(str(raw)) if raw else None
+        if end is not None and end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        if end is not None and LifecycleService.adopt_historical_run_boundary(db_session, item_id, end):
+            return end
+    except Exception as exc:
+        log.warning("Follow boundary not adopted: item=%s error_type=%s", item_id, type(exc).__name__)
+    return None
+
+
+def _repeat_result_card_enabled() -> bool:
+    """Switch for the owner's pending answer (post-Follow message). OFF = a short confirmation only (Waffar's recommendation, the
+    result card is shown once). ON = the same result card is also repeated under the confirmation."""
+    import os
+    return os.getenv("FOLLOW_REPEAT_RESULT_CARD", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _follow_confirmation_text(item_id: int, marker) -> str:
+    base = f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}"
+    if marker is None:
+        return base + "\nالتتبع الحي يبدأ من الآن."
+    return base + f"\nالتتبع الحي يكمل من آخر نقطة غطتها المحاكاة ({marker.strftime('%Y-%m-%d %H:%M UTC')})."
+
+
+
 async def _watch_press(query, context, db_session, db_user, batch_id: int) -> None:
     """M3 caller of the WATCH adapter from the historical result card. One press creates at most one WATCH row per batch:
     the batch row is locked, and the outcome is recorded on it so a second press (or a double tap) answers from the record.
@@ -1568,10 +1605,15 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     )
     await query.answer()
     if result.get("success") and result.get("trade_id"):
-        metadata["watch_result"] = {"trade_id": int(result["trade_id"]), "at": datetime.now(timezone.utc).isoformat()}
+        item_id = int(result["trade_id"])
+        marker = _adopt_run_boundary(db_session, item_id, offer.get("run"))
+        metadata["watch_result"] = {"trade_id": item_id, "at": datetime.now(timezone.utc).isoformat(),
+                                    "boundary": marker.isoformat() if marker else None}
         batch.metadata_json = metadata
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text(f"✅ أُضيفت إلى المراقبة (خارج محفظتك). رقم العنصر: {int(result['trade_id'])}")
+        await query.message.reply_text(_follow_confirmation_text(item_id, marker))
+        if _repeat_result_card_enabled() and getattr(query.message, "text_html", None):
+            await query.message.reply_text(query.message.text_html, parse_mode="HTML")
         return
     code = str(result.get("code") or "")
     text = _WATCH_REFUSAL_AR.get(code) or (f"تعذر إضافتها للمراقبة ({code})." if code else "تعذر إضافتها للمراقبة.")

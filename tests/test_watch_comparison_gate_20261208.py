@@ -1,9 +1,10 @@
-"""M4 comparison gate: the replay and the live WATCH branch must reach the SAME verdict (reason + price, never timestamps) on the
-same candles. Live = AlertService._evaluate_core_triggers fed one candle range at a time; replay = replay_watch_candles.
-Declared by design (not compared): the candle that holds the post time (live can cancel on a touch inside it; replay starts
-at the next candle), and expiry stamps (replay: the passing candle's open; live: the tick time).
-Boundary half: for EVERY split of a series into replay-before-marker / live-from-marker, the combined result equals the single
-walk, including a split exactly on the event candle (written once, by live, never lost, never twice)."""
+"""PR3+M4 comparison gate. The WATCH-only evaluator (replay_watch_candles) is deleted: the single evaluator is replay_candles, and a
+followed item adopts the historical run's boundary. Gate = BEFORE/AFTER on the same candles: for the same series, the live WATCH
+branch (AlertService._evaluate_core_triggers, unchanged) and replay_candles give the same stop/target verdict whenever the entry was
+touched in the first candle. Declared differences (not compared): replay_candles also checks the entry (the deleted evaluator did not),
+reports every target, and treats a stop and a target in one candle as AMBIGUOUS (live: the stop wins, a conservative verdict).
+Boundary half: for EVERY split of a series into run-before-marker / live-from-marker, an event is written once, by the owner of that
+instant (the writer refuses the other side), never lost, never twice."""
 import asyncio
 import random
 from contextlib import nullcontext
@@ -15,8 +16,9 @@ import pytest
 
 from capitalguard.application.services import alert_service as alert_module
 from capitalguard.application.services import lifecycle_service as lifecycle_module
-from capitalguard.application.services.alert_service import AlertService, WATCH_MAX_AGE
+from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService as R, MarketCandle
+from capitalguard.application.services.historical_signal_service import HistoricalSignalService
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatus
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
@@ -41,6 +43,16 @@ class _Clock(datetime):
         return cls.current
 
 
+def _oracle(candles):
+    """Event oracle for the boundary half only: the first touch of stop 90 / target 110 (LONG), stop first. Same touch rule as live."""
+    for c in sorted(candles, key=lambda x: x.open_time):
+        if c.low <= D("90"):
+            return ("STOP_TOUCHED", D("90"), c.open_time, False)
+        if c.high >= D("110"):
+            return ("TARGET_REACHED", D("110"), c.open_time, False)
+    return None
+
+
 def _live_verdict(side, stop, tp, candles, monkeypatch):
     """Feed candles to the live branch in time order; the first terminal verdict ends it (as the status change does)."""
     monkeypatch.setattr(alert_module, "datetime", _Clock)
@@ -58,11 +70,6 @@ def _live_verdict(side, stop, tp, candles, monkeypatch):
     return None
 
 
-def _replay_verdict(side, stop, tp, candles):
-    ev = R.replay_watch_candles(side, stop, tp, candles, PUB, WATCH_MAX_AGE)["event"]
-    return None if ev is None else (ev[0], ev[1])
-
-
 def _series(rng, n, lo=88, hi=112):
     out = []
     for i in range(n):
@@ -71,46 +78,51 @@ def _series(rng, n, lo=88, hi=112):
     return out
 
 
+def _historical_verdict(db_session, n, side, stop, tp, candles):
+    """The SAME candles through the single evaluator, replay_candles, for an entry-100 signal. SL -> STOP_TOUCHED, TP1 -> TARGET_REACHED."""
+    svc = HistoricalSignalService()
+    ev = svc.ingest_evidence(db_session, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=PUB, raw_text=f"gate {n}")
+    sig = svc.create_signal(db_session, evidence_id=ev.id, decision_timestamp=PUB, analyst_id=1, asset="BTCUSDT", side=side,
+                            entry=D("100"), stop_loss=stop, targets=[{"price": str(tp), "close_percent": 100}])
+    events = R().replay_candles(db_session, signal_id=sig.id, candles=candles, replay_end=candles[-1].open_time + M, interval="1m",
+                                fetched_at=candles[-1].open_time + 2 * M)
+    kinds = [e.event_type for e in events]
+    if "SL" in kinds:
+        return ("STOP_TOUCHED", None)
+    if "TP1" in kinds:
+        return ("TARGET_REACHED", None)
+    return None
+
+
+def _series_through_entry(rng, n, side):
+    cs = _series(rng, n)
+    first = cs[0]
+    cs[0] = MarketCandle("BTCUSDT", "FUTURES", first.open_time, D("100"), D("100.5"), D("99.5"), D("100"), D(1), "t")   # entry touched
+    return [MarketCandle("BTCUSDT", "FUTURES", c.open_time, c.open, c.high, c.low, c.close, c.volume, c.data_source) for c in cs]
+
+
 @pytest.mark.parametrize("side,stop,tp", [("LONG", D("90"), D("110")), ("SHORT", D("110"), D("90"))])
-def test_live_and_replay_agree_on_random_series(side, stop, tp, monkeypatch):
+def test_live_branch_and_the_single_evaluator_agree_after_the_entry(side, stop, tp, db_session, monkeypatch):
     rng = random.Random(20261208)
-    kinds = set()
-    for _ in range(120):
-        cs = _series(rng, rng.randint(1, 8), lo=rng.choice([85, 92, 96]), hi=rng.choice([104, 108, 115]))
-        live, rep = _live_verdict(side, stop, tp, cs, monkeypatch), _replay_verdict(side, stop, tp, cs)
-        assert live == rep, (side, [(c.low, c.high) for c in cs])
+    kinds, compared = set(), 0
+    for i in range(60):
+        cs = _series_through_entry(rng, rng.randint(2, 7), side)
+        # keep to series where stop and target are never in ONE candle (declared difference: replay_candles reports AMBIGUOUS)
+        if any(((c.low <= min(stop, tp) and c.high >= max(stop, tp))) for c in cs[1:]):
+            continue
+        live = _live_verdict(side, stop, tp, cs[1:], monkeypatch)
+        hist = _historical_verdict(db_session, f"{side}{i}", side, stop, tp, cs)
+        assert (live[0] if live else None) == (hist[0] if hist else None), (side, [(c.low, c.high) for c in cs])
         kinds.add(live[0] if live else None)
-    assert kinds == {"STOP_TOUCHED", "TARGET_REACHED", None}             # the sample really covers every verdict
+        compared += 1
+    assert compared >= 20 and kinds == {"STOP_TOUCHED", "TARGET_REACHED", None}
 
 
-@pytest.mark.parametrize("side,stop,tp,lo,hi,want", [
-    ("LONG", D("90"), D("110"), "90", "100", "STOP_TOUCHED"),            # touch, not cross
-    ("LONG", D("90"), D("110"), "90.01", "109.99", None),
-    ("LONG", D("90"), D("110"), "95", "110", "TARGET_REACHED"),
-    ("LONG", D("90"), D("110"), "89", "111", "STOP_TOUCHED"),            # same-candle tie: stop wins in both
-    ("SHORT", D("110"), D("90"), "100", "110", "STOP_TOUCHED"),
-    ("SHORT", D("110"), D("90"), "90", "100", "TARGET_REACHED"),
-    ("SHORT", D("110"), D("90"), "89", "111", "STOP_TOUCHED"),
-    ("SHORT", D("110"), D("90"), "90.01", "109.99", None),
-])
-def test_edge_cases_agree(side, stop, tp, lo, hi, want, monkeypatch):
-    c = MarketCandle("X", "FUTURES", PUB + M, D(lo), D(hi), D(lo), D(hi), D(1), "t")
-    live, rep = _live_verdict(side, stop, tp, [c], monkeypatch), _replay_verdict(side, stop, tp, [c])
-    assert live == rep and (live[0] if live else None) == want
-
-
-def test_expiry_is_checked_before_stop_and_target_in_both(monkeypatch):
-    late = MarketCandle("X", "FUTURES", PUB + WATCH_MAX_AGE + 2 * M, D("80"), D("120"), D("80"), D("120"), D(1), "t")
-    monkeypatch.setattr(alert_module, "datetime", _Clock)
-    _Clock.current = late.open_time + M
-    life = _Life()
-    svc = AlertService.__new__(AlertService)
-    svc.lifecycle_service, svc._mark_mutated = life, (lambda t: None)
-    trig = {"id": 1, "item_type": "user_trade", "status": UserTradeStatus.WATCHLIST, "side": "LONG", "tracking_kind": "WATCH",
-            "entry": D("100"), "stop_loss": D("90"), "targets": [{"price": D("110")}], "processed_events": set(), "original_published_at": PUB}
-    asyncio.run(svc._evaluate_core_triggers(trig, late.high, late.low, None))
-    rep = R.replay_watch_candles("LONG", D("90"), D("110"), [late], PUB, WATCH_MAX_AGE)["event"]
-    assert life.terminal[0][0] == "EXPIRED" and rep[0] == "EXPIRED"
+def test_declared_difference_the_single_evaluator_checks_the_entry_the_deleted_one_did_not(db_session):
+    """BEFORE (deleted evaluator): a stop touch with the entry never reached ended the item. AFTER: replay_candles ignores a stop
+    touched before the entry (the trade never opened)."""
+    cs = [MarketCandle("BTCUSDT", "FUTURES", PUB + (i + 1) * M, D("95"), D("96"), D("89"), D("90"), D(1), "t") for i in range(2)]
+    assert _historical_verdict(db_session, "noentry", "LONG", D("90"), D("110"), cs) is None
 
 
 # ---- boundary half: replay owns strictly before the marker, live owns the marker and after ----
@@ -137,14 +149,14 @@ def _item(db_session, tid, marker):
 def test_every_split_gives_exactly_the_single_walk_result_including_the_event_candle(db_session, life):
     cs = [MarketCandle("X", "FUTURES", PUB + (i + 1) * M, D("95"), D("105") if i != 3 else D("111"),
                        D("95"), D("105"), D(1), "t") for i in range(7)]       # the target is touched at candle index 3
-    whole = R.replay_watch_candles("LONG", D("90"), D("110"), cs, PUB, WATCH_MAX_AGE)["event"]
+    whole = _oracle(cs)
     assert whole[0] == "TARGET_REACHED"
     event_time = whole[2]
     for k in range(len(cs) + 1):
         marker = PUB + (k + 1) * M                                              # live owns candle k and after
         t = _item(db_session, 95000 + k, marker)
         for c in cs:                                                            # the same event stream goes to BOTH writers
-            hit = R.replay_watch_candles("LONG", D("90"), D("110"), [c], c.open_time - M, WATCH_MAX_AGE)["event"]
+            hit = _oracle([c])
             if hit is None:
                 continue
             src = "REPLAY" if c.open_time < marker else "LIVE"                  # who owns this instant by convention
@@ -159,11 +171,3 @@ def test_every_split_gives_exactly_the_single_walk_result_including_the_event_ca
         evs = [e.event_type for e in db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == t.id).all()]
         assert evs == ["WATCH_TARGET_REACHED"], (k, evs)                        # once: never lost, never twice
         assert db_session.get(UserTrade, t.id).closed_at.replace(tzinfo=timezone.utc) == event_time
-
-
-def test_candle_opening_exactly_at_the_limit_expires_in_both_even_on_a_stop_touch(monkeypatch):
-    prev = MarketCandle("X", "FUTURES", PUB + WATCH_MAX_AGE - M, D("95"), D("105"), D("95"), D("105"), D(1), "t")
-    edge = MarketCandle("X", "FUTURES", PUB + WATCH_MAX_AGE, D("85"), D("105"), D("85"), D("105"), D(1), "t")
-    rep = R.replay_watch_candles("LONG", D("90"), D("110"), [prev, edge], PUB, WATCH_MAX_AGE)["event"]
-    live = _live_verdict("LONG", D("90"), D("110"), [prev, edge], monkeypatch)
-    assert rep[0] == "EXPIRED" and live[0] == "EXPIRED"
