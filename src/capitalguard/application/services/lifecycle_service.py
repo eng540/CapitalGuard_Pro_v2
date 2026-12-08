@@ -1395,6 +1395,41 @@ class LifecycleService:
             await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 
     @staticmethod
+    def evaluate_follow_gap(session, signal_id: int, candles, now: datetime) -> Dict[str, Any]:
+        """PR3 gap fill: continue the historical run of `signal_id` over `candles` (the minutes between its coverage end and now) with the
+        ONE evaluator, replay_candles, resuming from the state the stored events give (the engine's own `initial_state` mechanism).
+        It runs inside a SAVEPOINT that is rolled back, so no historical event is written; only the verdict is read.
+        Returns {"status": "OPEN"} or {"status": "ENDED", "reason": STOP_TOUCHED|TARGET_REACHED, "price", "at"}. A stop (or an
+        ambiguous stop/target candle, the conservative reading) wins over a target; the first target ends it (the WATCH rule)."""
+        from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+        from capitalguard.application.services.adaptive_historical_replay import LifecycleState
+        from capitalguard.infrastructure.db.models import HistoricalSignalEvent
+        R = HistoricalMarketReplayService()
+        signal, _entry, stop, levels = R._signal_levels(session, signal_id)
+        stored = session.query(HistoricalSignalEvent).filter(HistoricalSignalEvent.signal_id == signal_id).order_by(
+            HistoricalSignalEvent.event_timestamp, HistoricalSignalEvent.id).all()
+        hit = {int(e.event_type[2:]) for e in stored if e.event_type.startswith("TP") and e.event_type[2:].isdigit()}
+        activated = bool(hit) or any(e.event_type == "ACTIVATED" for e in stored)
+        state = LifecycleState(
+            activated=activated, hit_target_indices=frozenset(hit),
+            remaining_target_indices=frozenset(set(range(1, len(levels) + 1)) - hit), current_stop=stop,
+            lifecycle_state="ACTIVE_POSITION" if activated else "PENDING_ORDER",
+            last_processed_timestamp=max((e.event_timestamp for e in stored), default=None))
+        sp = session.begin_nested()
+        try:
+            events = R.replay_candles(session, signal_id=signal_id, candles=list(candles), replay_end=now, interval="1m",
+                                      fetched_at=now, initial_state=state)
+            seen = [(e.event_type, e.event_timestamp, e.price) for e in events]
+        finally:
+            sp.rollback()
+        for kind, at, price in seen:
+            if kind in ("SL", "AMBIGUOUS"):
+                return {"status": "ENDED", "reason": "STOP_TOUCHED", "price": Decimal(str(price)) if price is not None else stop, "at": at}
+            if kind.startswith("TP"):
+                return {"status": "ENDED", "reason": "TARGET_REACHED", "price": Decimal(str(price)) if price is not None else None, "at": at}
+        return {"status": "OPEN"}
+
+    @staticmethod
     def adopt_historical_run_boundary(session, item_id: int, covered_until: datetime) -> bool:
         """PR3+M4 (single source = the historical run). The historical simulation that produced the card already walked the candles
         from the ORIGINAL publish time with replay_candles (the one evaluator). Following an OPEN result adopts that run's
