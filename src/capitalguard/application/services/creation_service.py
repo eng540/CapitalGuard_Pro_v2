@@ -977,6 +977,7 @@ class CreationService:
                 return {'success': False, 'error': 'This signal is already closed.'}
 
             watched_channel = None
+            channel_catalog = None
             source_channel = None
             if rec_orm.channel_id:
                 source_channel = db_session.query(Channel).filter(Channel.id == rec_orm.channel_id).first()
@@ -1044,7 +1045,7 @@ class CreationService:
                     "source_recommendation_id": rec_orm.id,
                     "source_public_ref": rec_orm.public_ref,
                     "source_status": rec_status.value,
-                    "channel_code": getattr(getattr(source_channel, "catalog", None), "channel_code", None),
+                    "channel_code": getattr(channel_catalog, "channel_code", None),
                 },
             ))
             db_session.flush()
@@ -1071,7 +1072,7 @@ class CreationService:
                 'source_recommendation_id': rec_orm.id,
                 'source_public_ref': rec_orm.public_ref,
                 'source_analyst_code': getattr(getattr(rec_orm, 'analyst', None), 'analyst_code', None),
-                'channel_code': getattr(getattr(source_channel, 'catalog', None), 'channel_code', None),
+                'channel_code': getattr(channel_catalog, 'channel_code', None),
                 'status': new_trade.status.value,
                 'asset': new_trade.asset,
             }

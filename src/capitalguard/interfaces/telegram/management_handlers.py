@@ -592,7 +592,7 @@ class PortfolioController:
 ORPHAN_CREATION_NOTICE = "⚠️ هذه المعاينة لم تعد صالحة. أرسل /newrec للبدء من جديد."
 
 
-async def _answer_orphan_creation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _answer_orphan_creation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_state=None) -> None:
     """A creation-flow button (review card, channel picker, wizard step) is owned by the creation conversation (group 0).
     Its state lives in memory and is cleared at startup, while the draft is restored from persisted user_data, so after a
     restart nothing answered the button at all. Answer it unless the conversation is live or the handler already answered
@@ -605,7 +605,12 @@ async def _answer_orphan_creation_callback(update: Update, context: ContextTypes
         context.user_data.pop(REVIEW_ANSWERED_KEY, None)
         return
     if _creation_conversation_active(update, context):
-        return
+        # A live conversation owns the button only in its owner state (review card: AWAITING_REVIEW, channel picker:
+        # AWAITING_CHANNELS). In any other state (an old card, a different step) the click is stale and must be answered.
+        from capitalguard.interfaces.telegram.conversation_handlers import _creation_conversation_state
+        state = _creation_conversation_state(update, context)
+        if owner_state is None or state is None or state == owner_state:
+            return
     try:
         await query.answer(ORPHAN_CREATION_NOTICE, show_alert=True)
     except Exception as _e:
@@ -638,7 +643,8 @@ class ActionRouter:
 
         # Channel-picker buttons belong to the creation conversation; the router has no branch for them.
         if data.namespace == CallbackNamespace.PUBLICATION.value:
-            return await _answer_orphan_creation_callback(update, context)
+            from capitalguard.interfaces.telegram.conversation_handlers import AWAITING_CHANNELS
+            return await _answer_orphan_creation_callback(update, context, owner_state=AWAITING_CHANNELS)
 
         # Normal Private Chat Handling
         if data.namespace == CallbackNamespace.MGMT.value:
@@ -661,7 +667,8 @@ class ActionRouter:
                 # The creation conversation (group 0) owns them; taking Add Notes here stored a management input state with no rec id,
                 # so the notes reply was read as a management edit and failed with "Not found".
                 # Only the live conversation owns these buttons: see _answer_orphan_creation_callback.
-                await _answer_orphan_creation_callback(update, context)
+                from capitalguard.interfaces.telegram.conversation_handlers import AWAITING_REVIEW
+                await _answer_orphan_creation_callback(update, context, owner_state=AWAITING_REVIEW)
                 return
             if data.action in INPUT_ACTIONS:
                 return await PortfolioController.handle_edit_selection(update, context, db_session, db_user, data)

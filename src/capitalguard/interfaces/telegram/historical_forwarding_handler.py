@@ -1608,6 +1608,9 @@ async def historical_channels_cmd(update: Update, context: ContextTypes.DEFAULT_
     lines = ["📚 Historical sources:"]
     lines.extend(f"{index}. {_catalog_label(catalog)} | CANONICAL" for index, catalog in enumerate(catalogs, start=1))
     offset = len(catalogs)
+    # A channel already listed as CANONICAL is not listed again as a shadow row (same Telegram id).
+    listed_ids = {catalog.telegram_channel_id for catalog in catalogs}
+    shadows = [shadow for shadow in shadows if shadow.telegram_channel_id not in listed_ids]
     lines.extend(
         f"{offset + index}. {shadow.title or 'Untitled shadow'} | "
         f"telegram_channel_id={shadow.telegram_channel_id} | {shadow.claim_status}"

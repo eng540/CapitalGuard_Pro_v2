@@ -11,6 +11,7 @@ from capitalguard.infrastructure.market.market_venue import spot_feed_enabled
 import re
 import html
 import json
+from decimal import Decimal
 import hmac
 import time
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -78,6 +79,10 @@ class _PersistenceCodec:
             return {"__type__": "tuple", "items": [_PersistenceCodec.encode(v) for v in value]}
         if isinstance(value, set):
             return {"__type__": "set", "items": [_PersistenceCodec.encode(v) for v in value]}
+        if isinstance(value, list):
+            return [_PersistenceCodec.encode(v) for v in value]
+        if isinstance(value, Decimal):
+            return {"__type__": "decimal", "value": str(value)}
         if value is None or isinstance(value, (str, int, float, bool)):
             return value
         raise TypeError(f"Unsupported persistence type: {type(value).__name__}")
@@ -98,6 +103,10 @@ class _PersistenceCodec:
             return tuple(_PersistenceCodec.decode(v) for v in value.get("items", []))
         if marker == "set":
             return set(_PersistenceCodec.decode(v) for v in value.get("items", []))
+        if marker == "decimal":
+            if "value" not in value:
+                raise ValueError("Decimal persistence payload has no value")
+            return Decimal(value["value"])
         raise ValueError("Unknown persistence payload type")
 
 

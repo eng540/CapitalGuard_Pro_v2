@@ -426,7 +426,11 @@ class LifecycleService:
         if source:
             source_ref = source.public_ref or f"REC-{source.id}"
             analyst_code = getattr(getattr(source, "analyst", None), "analyst_code", None)
-            channel_code = getattr(getattr(getattr(source, "channel", None), "catalog", None), "channel_code", None)
+            # Channel has no `catalog` relationship: read the catalog row by the channel's Telegram id (None when there is none).
+            source_tg_id = getattr(getattr(source, "channel", None), "telegram_channel_id", None)
+            if source_tg_id is not None:
+                from capitalguard.infrastructure.db.models import ChannelCatalog
+                channel_code = session.query(ChannelCatalog.channel_code).filter(ChannelCatalog.telegram_channel_id == source_tg_id).scalar()
         if not channel_code:
             watched_channel = getattr(trade, "watched_channel", None)
             channel_code = getattr(getattr(watched_channel, "catalog", None), "channel_code", None)
