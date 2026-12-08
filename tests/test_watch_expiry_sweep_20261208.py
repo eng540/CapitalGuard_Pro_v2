@@ -1,0 +1,96 @@
+"""Declared gap: a WATCH item past WATCH_MAX_AGE was ended only when a price for its symbol arrived. The 10-minute index sync now also
+ends every stale WATCH item through process_watch_terminal_event (EXPIRED). Same writer, same guards."""
+import asyncio
+import inspect
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal as D
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from capitalguard.application.services import alert_service as am
+from capitalguard.application.services.alert_service import AlertService, WATCH_MAX_AGE
+from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
+from tests.test_watch_replay_executor_20261208 import _state, _watch, life  # noqa: F401
+
+NOW = datetime.now(timezone.utc)
+OLD = NOW - WATCH_MAX_AGE - timedelta(hours=1)
+FRESH = NOW - timedelta(days=1)
+
+
+@pytest.fixture
+def svc(db_session, life, monkeypatch):
+    """A bare AlertService whose sweep reads the test session and ends items through the real LifecycleService writer."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _read():
+        yield db_session
+    monkeypatch.setattr(am, "independent_read_session", _read)
+    a = AlertService.__new__(AlertService)
+    a.lifecycle_service = life
+    return a
+
+
+def test_a_stale_watch_item_is_expired_with_no_price_event(db_session, life, svc):
+    t = _watch(db_session, 95001, published=OLD)
+    assert asyncio.run(svc._expire_stale_watch_items()) == 1
+    row, evs = _state(db_session, t)
+    assert row.status == UserTradeStatus.CANCELLED and evs == ["WATCH_EXPIRED"]
+    assert row.close_price is None and row.pnl_percentage is None
+
+
+def test_a_fresh_item_a_portfolio_trade_and_a_non_watchlist_item_are_left_alone(db_session, life, svc):
+    fresh = _watch(db_session, 95002, published=FRESH)
+    portfolio = _watch(db_session, 95003, published=OLD, tracking_kind=None)
+    cancelled = _watch(db_session, 95004, published=OLD, status=UserTradeStatus.CANCELLED)
+    nopub = _watch(db_session, 95005, published=None)
+    assert asyncio.run(svc._expire_stale_watch_items()) == 0
+    for t, st in ((fresh, UserTradeStatus.WATCHLIST), (portfolio, UserTradeStatus.WATCHLIST), (cancelled, UserTradeStatus.CANCELLED), (nopub, UserTradeStatus.WATCHLIST)):
+        row, evs = _state(db_session, t)
+        assert row.status == st and evs == []
+
+
+def test_a_repeat_sweep_writes_nothing_twice(db_session, life, svc):
+    t = _watch(db_session, 95006, published=OLD)
+    assert asyncio.run(svc._expire_stale_watch_items()) == 1
+    assert asyncio.run(svc._expire_stale_watch_items()) == 0
+    _row, evs = _state(db_session, t)
+    assert evs == ["WATCH_EXPIRED"]
+
+
+def test_expiry_through_the_sweep_and_through_a_price_tick_give_one_event(db_session, life, svc):
+    t = _watch(db_session, 95007, published=OLD)
+    asyncio.run(life.process_watch_terminal_event(t.id, "EXPIRED"))     # what the price path does
+    assert asyncio.run(svc._expire_stale_watch_items()) == 0
+    _row, evs = _state(db_session, t)
+    assert evs == ["WATCH_EXPIRED"]
+
+
+def test_one_failing_item_does_not_stop_the_rest_and_nothing_raises(db_session, life, svc):
+    a, b = _watch(db_session, 95008, published=OLD), _watch(db_session, 95009, published=OLD)
+    real = life.process_watch_terminal_event
+    calls = []
+
+    async def flaky(item_id, reason, *args, **kw):
+        calls.append(item_id)
+        if item_id == a.id:
+            raise RuntimeError("boom")
+        return await real(item_id, reason, *args, **kw)
+    life.process_watch_terminal_event = flaky
+    assert asyncio.run(svc._expire_stale_watch_items()) == 1 and set(calls) == {a.id, b.id}
+    assert _state(db_session, b)[0].status == UserTradeStatus.CANCELLED and _state(db_session, a)[0].status == UserTradeStatus.WATCHLIST
+
+
+def test_a_read_failure_never_raises(svc, monkeypatch):
+    def boom():
+        raise RuntimeError("db down")
+    monkeypatch.setattr(am, "independent_read_session", boom)
+    assert asyncio.run(svc._expire_stale_watch_items()) == 0
+
+
+def test_the_sweep_is_bounded_and_runs_in_the_index_sync_loop():
+    assert AlertService.WATCH_EXPIRY_SWEEP_LIMIT == 50 and ".limit(self.WATCH_EXPIRY_SWEEP_LIMIT)" in inspect.getsource(AlertService._expire_stale_watch_items)
+    assert "await self._expire_stale_watch_items()" in inspect.getsource(AlertService._run_index_sync)
+    assert "process_watch_terminal_event(item_id, \"EXPIRED\")" in inspect.getsource(AlertService._expire_stale_watch_items)
+    assert "UserTradeEvent(" not in inspect.getsource(AlertService._expire_stale_watch_items)

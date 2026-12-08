@@ -1587,6 +1587,31 @@ class AlertService:
                 await self.build_triggers_index()
             except Exception as _e:
                 log.error("Index sync iteration failed. (%s)", type(_e).__name__)
+            await self._expire_stale_watch_items()
+
+    WATCH_EXPIRY_SWEEP_LIMIT = 50
+
+    async def _expire_stale_watch_items(self) -> int:
+        """Safety net for the declared gap "WATCH expiry is evaluated only when a price arrives": every index sync also ends the
+        WATCH items older than WATCH_MAX_AGE (from the ORIGINAL post time) through the one writer, process_watch_terminal_event
+        (reason EXPIRED, live source). Its own guards (status WATCHLIST, row lock, replay boundary) make a repeat or a race a no-op.
+        Never raises; returns how many items it ended."""
+        ended = 0
+        try:
+            cutoff = datetime.now(timezone.utc) - WATCH_MAX_AGE
+            with independent_read_session() as s:
+                ids = [r[0] for r in s.query(UserTrade.id).filter(
+                    UserTrade.tracking_kind == "WATCH", UserTrade.status == UserTradeStatusEnum.WATCHLIST,
+                    UserTrade.original_published_at < cutoff).order_by(UserTrade.id).limit(self.WATCH_EXPIRY_SWEEP_LIMIT).all()]
+            for item_id in ids:
+                try:
+                    await self.lifecycle_service.process_watch_terminal_event(item_id, "EXPIRED")
+                    ended += 1
+                except Exception as _e:
+                    log.error("WATCH expiry sweep failed for item %s (%s)", item_id, type(_e).__name__)
+        except Exception as _e:
+            log.error("WATCH expiry sweep failed. (%s)", type(_e).__name__)
+        return ended
 
     # ─────────────────────────────────────────────────────────────────────────
     # Core evaluation helpers (بدون تغيير)
