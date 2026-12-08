@@ -67,3 +67,35 @@ def test_approving_an_inconsistent_preview_creates_no_draft_and_alerts_with_the_
     asyncio.run(inner(SimpleNamespace(callback_query=q), ctx, MagicMock(), SimpleNamespace(id=1)))
     assert ch.DRAFT_KEY not in ctx.user_data
     assert "مستويات غير متسقة" in q.answer.await_args.args[0]
+
+
+def _approve_blocked(edit_side_effect):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+
+    p = _p("SHORT", Decimal("47500"), Decimal("47000"), [Decimal("48000")])
+    p["issued_at"] = tsh.datetime.now(tsh.timezone.utc).isoformat()
+    ctx = SimpleNamespace(user_data={tsh.PREVIEW_KEY: p})
+    q = MagicMock(); q.data = "txtsig:approve:p1"; q.answer = AsyncMock()
+    q.edit_message_text = AsyncMock(side_effect=edit_side_effect)
+    inner = ch.text_signal_approve_entry
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+    return asyncio.run(inner(SimpleNamespace(callback_query=q), ctx, MagicMock(), SimpleNamespace(id=1))), q
+
+
+def test_blocked_approve_with_an_unchanged_card_is_not_turned_into_a_generic_error():
+    # Live: the alert showed the reason, then a second "unexpected error" message followed because the identical edit raised.
+    from telegram.error import BadRequest
+    from telegram.ext import ConversationHandler
+    r, q = _approve_blocked(BadRequest("Message is not modified: specified new message content and reply markup are exactly the same"))
+    assert r == ConversationHandler.END
+    q.answer.assert_awaited_once()
+
+
+def test_blocked_approve_still_raises_other_edit_failures():
+    from telegram.error import BadRequest
+    with pytest.raises(BadRequest):
+        _approve_blocked(BadRequest("Message to edit not found"))

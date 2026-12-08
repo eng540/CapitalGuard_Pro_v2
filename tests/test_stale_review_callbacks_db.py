@@ -120,6 +120,37 @@ def test_review_add_notes_with_a_live_draft_is_left_to_the_creation_conversation
     msg.reply_text.assert_not_awaited()
 
 
+def test_add_notes_with_a_numeric_rec_id_still_reaches_the_management_edit_flow(world):
+    # Guards the routing condition from widening: only a draft TOKEN is left to the creation conversation.
+    from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
+    ctx = _ctx()
+    cb = CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, "add_notes", 5)
+    upd = SimpleNamespace(callback_query=_query(cb), effective_chat=SimpleNamespace(type="private"))
+    with patch.object(mh, "get_service", return_value=_lifecycle(world.s)), \
+         patch.object(mh.PortfolioController, "handle_edit_selection", new_callable=AsyncMock) as edit_sel:
+        asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))
+    edit_sel.assert_awaited_once()
+
+
+def test_review_cancel_creation_with_a_live_draft_is_left_to_the_creation_conversation(world):
+    # Live (test bot, after #625): Cancel Creation printed the cancel text, then the management router also took the click
+    # (CANCEL_STRATEGY shares the "cancel" action) and added "Error: Not found". A numeric id still reaches management.
+    ctx = _ctx()
+    ctx.user_data["rec_creation_draft"] = {"token": "t" * 20}
+    life = _lifecycle(world.s)
+    upd = SimpleNamespace(callback_query=_query(_review_buttons()["❌ Cancel Creation"]), effective_chat=SimpleNamespace(type="private"))
+    with patch.object(mh, "get_service", return_value=life), \
+         patch.object(mh.PortfolioController, "handle_immediate_action", new_callable=AsyncMock) as imm:
+        asyncio.run(mh.ActionRouter.dispatch(upd, ctx, world.s, world.a))
+    imm.assert_not_awaited()
+    from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
+    upd2 = SimpleNamespace(callback_query=_query(CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, "cancel", 5)), effective_chat=SimpleNamespace(type="private"))
+    with patch.object(mh, "get_service", return_value=life), \
+         patch.object(mh.PortfolioController, "handle_immediate_action", new_callable=AsyncMock) as imm2:
+        asyncio.run(mh.ActionRouter.dispatch(upd2, ctx, world.s, world.a))
+    imm2.assert_awaited_once()
+
+
 def test_stale_review_add_notes_without_a_draft_says_the_preview_is_stale_and_stores_no_state(world):
     ctx = _ctx()
     q, edit = _dispatch_add_notes(world, ctx)
