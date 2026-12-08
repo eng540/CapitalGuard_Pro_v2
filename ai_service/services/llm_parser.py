@@ -84,7 +84,8 @@ If the text contains "Closed at" or "PnL", IGNORE the exit price and PnL. Extrac
 If crucial data (Entry, SL, Asset) is missing, return {"error": "Missing data"}.
 Exception, market entry: when the post says to enter at the current / market price with no entry number ("now", "at market",
 "market entry", "بالسعر الحالي", "دخول فوري ماركت"), set "entry_kind": "MARKET" and "entry": null. Never invent an entry price for
-it. The asset, side, stop loss and targets are still required; a missing entry is an error in every other case.
+it. If the post ALSO writes an entry number (for example "market entry 3000"), keep that number as "entry" exactly as written and
+set "entry_kind": "MARKET"; a written number is never dropped. The asset, side, stop loss and targets are still required; a missing entry is an error in every other case.
 """
 
 def _build_google_payload(text):
