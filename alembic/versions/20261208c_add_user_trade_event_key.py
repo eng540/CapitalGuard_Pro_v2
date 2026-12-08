@@ -7,7 +7,7 @@ Migration safety (choice stated): a plain CREATE INDEX blocks writes on user_tra
 therefore built CONCURRENTLY, outside the migration transaction (autocommit block), so inserts keep flowing. ADD COLUMN
 of a nullable column with no default is a metadata-only change and stays in the transaction. A failed concurrent build can
 leave an INVALID index behind, so the block first drops any leftover of that name (instant, and a no-op on the first run)
-and then builds it; re-running the migration is therefore safe. Other dialects (the SQLite tests) build it plainly.
+and then builds it. That makes the INDEX half re-runnable; the ADD COLUMN half is not (the column already exists after a failed build, so a plain rerun stops at add_column: see RUNBOOK.md for the one-step recovery). Other dialects (the SQLite tests) build it plainly.
 
 Revision ID: 20261208c_add_user_trade_event_key
 Revises: 20261208b_add_user_trade_arrival
