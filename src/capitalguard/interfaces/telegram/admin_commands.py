@@ -908,6 +908,29 @@ async def active_users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await update.message.reply_text(text)
 
 
+async def watch_items_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only, read-only. /watch_items [n] lists the most recent WATCH items (ids, status, times, replay marker, newest event)."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.historical_inspect_service import watch_items
+    from capitalguard.infrastructure.db.uow import session_scope
+    try:
+        n = int((context.args or ["10"])[0])
+    except (TypeError, ValueError):
+        n = 10
+
+    def _run():
+        with session_scope() as s:
+            return watch_items(s, limit=n)
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("watch_items failed: error_type=%s", type(exc).__name__)
+        text = f"تعذّر القراءة ({type(exc).__name__})."
+    await update.message.reply_text(text)
+
+
 async def verify_gap_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only, read-only. /verify_gap [days] [limit] counts, per uncovered/partial verify check, how many stored
     receipts it would flag. SELECT only; the output is counts and receipt IDs only - no message text, no user data."""
@@ -980,6 +1003,7 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("watch_items", watch_items_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_gap", verify_gap_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("verify_sample", verify_sample_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("golden_replay_audit", golden_replay_audit_cmd, filters=admin_filter))
