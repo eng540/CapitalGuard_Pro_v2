@@ -1345,8 +1345,28 @@ class LifecycleService:
             return False
         return True
 
+    async def process_watch_target_event(self, item_id: int, index: int, price: Decimal) -> bool:
+        """P3 (flag ON only): a NON-terminal WATCH target touch (every target before the last). Appends WATCH_TP{index}_HIT once per
+        item (checked under the row lock, so a repeat or a race writes nothing twice). Never changes the status and never closes the
+        item; the same row guards and the same replay boundary as the terminal writer (LIVE owns the marker and after)."""
+        event_type = f"WATCH_TP{int(index)}_HIT"
+        with session_scope() as s:
+            trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
+            if trade is None or trade.is_personal or trade.status != UserTradeStatusEnum.WATCHLIST:
+                return False
+            now = datetime.now(timezone.utc)
+            marker = trade.replay_marker_at
+            if marker is not None and now < (marker if marker.tzinfo else marker.replace(tzinfo=timezone.utc)):
+                return False
+            if any(e.event_type == event_type for e in trade.events):
+                return False
+            s.add(UserTradeEvent(user_trade_id=trade.id, event_type=event_type,
+                                 event_data={"index": int(index), "price": str(price), "at": now.isoformat(), "tracking": "FULL"}))
+        return True
+
     async def process_watch_terminal_event(self, item_id: int, reason: str, price: Optional[Decimal] = None,
-                                           event_time: Optional[datetime] = None, source: str = "LIVE"):
+                                           event_time: Optional[datetime] = None, source: str = "LIVE",
+                                           detail: Optional[Dict[str, Any]] = None):
         """The one write function for a WATCH item's end (live and, from M4.3, replay). `event_time` is the event's OWN time
         (the candle's time for a replay); without it the call is a live tick at 'now' and behaves exactly as before.
         With it the event is written under its unique key (a retry of the same event is a no-op) and the replay boundary
@@ -1380,6 +1400,8 @@ class LifecycleService:
                            "watched_channel_id": trade.watched_channel_id,
                            "original_published_at": published.isoformat() if published else None},
             }
+            if detail:
+                data.update({k: v for k, v in detail.items() if k not in data})
             if event_time is not None:
                 if not self.add_keyed_event(s, trade, event_type, at, data):
                     return
