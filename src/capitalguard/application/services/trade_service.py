@@ -466,6 +466,7 @@ class TradeService:
     # --- 6. PROXIES ---
     async def create_and_publish_recommendation_async(self, *args, **kwargs): return await self.creation_service.create_and_publish_recommendation_async(*args, **kwargs)
     async def create_trade_from_forwarding_async(self, *args, **kwargs): return await self.creation_service.create_trade_from_forwarding_async(*args, **kwargs)
+    async def create_watch_from_review_async(self, *args, **kwargs): return await self.creation_service.create_watch_from_review_async(*args, **kwargs)
     async def create_trade_from_recommendation(self, *args, **kwargs): return await self.creation_service.create_trade_from_recommendation(*args, **kwargs)
     
     async def close_user_trade_async(self, *args, **kwargs): return await self.lifecycle_service.close_user_trade_async(*args, **kwargs)

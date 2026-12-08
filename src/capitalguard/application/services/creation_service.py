@@ -721,6 +721,34 @@ class CreationService:
 
         EntitlementService().shadow_tracked_rec_cap(db_session, new_trade)
 
+    @staticmethod
+    def watch_creation_enabled() -> bool:
+        """M3 flag: absence means OFF. Read at call time so a restart is the only switch."""
+        import os
+        return os.getenv("WATCH_CREATION_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+    async def create_watch_from_review_async(self, user_id: str, trade_data: Dict[str, Any], original_text: Optional[str],
+                                             original_published_at: Optional[datetime], channel_info: Optional[Dict[str, Any]],
+                                             db_session: Session) -> Dict[str, Any]:
+        """M3 first caller adapter (review card, WATCH action). Refuses with a stable `code`, never a generic error:
+        WATCH_DISABLED (flag off), PUBLISH_TIME_MISSING (no fallback to created_at: it would rebase the 30-day expiry),
+        and the SignalCandidate codes (ENTRY_PENDING, MARKET_UNKNOWN, ...). Everything else is the real writer."""
+        from capitalguard.domain.signal_candidate import CandidateError, from_reading
+
+        def _refuse(code: str) -> Dict[str, Any]:
+            return {'success': False, 'code': code, 'error': f'Watch item was not created ({code}).'}
+
+        if not self.watch_creation_enabled():
+            return _refuse('WATCH_DISABLED')
+        if original_published_at is None:
+            return _refuse('PUBLISH_TIME_MISSING')
+        try:
+            candidate = from_reading(trade_data, original_published_at=original_published_at, channel_info=channel_info,
+                                     source_kind="FORWARD", source_text=original_text)
+        except CandidateError as exc:
+            return _refuse(str(exc))
+        return await self.create_watch_from_candidate(user_id, candidate, original_text, db_session)
+
     async def create_watch_from_candidate(self, user_id: str, candidate: Any, original_text: Optional[str], db_session: Session) -> Dict[str, Any]:
         """M3 first WATCH writer: a tracked-outside-the-portfolio item from a SignalCandidate. It goes through the single
         creation hinge (same validation, dedup, channel, market and arrival handling). Status WATCHLIST and tracking_kind

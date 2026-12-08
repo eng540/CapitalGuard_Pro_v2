@@ -16,20 +16,20 @@ APPROVED = {
 }
 
 
-def _callers(tree_source: str) -> int:
+def _callers(tree_source: str, name: str = NAME) -> int:
     n = 0
     for node in ast.walk(ast.parse(tree_source)):
         if isinstance(node, ast.Call):
             f = node.func
-            if (isinstance(f, ast.Attribute) and f.attr == NAME) or (isinstance(f, ast.Name) and f.id == NAME):
+            if (isinstance(f, ast.Attribute) and f.attr == name) or (isinstance(f, ast.Name) and f.id == name):
                 n += 1
     return n
 
 
-def _scan(root: Path) -> dict:
+def _scan(root: Path, name: str = NAME) -> dict:
     found = {}
     for p in root.rglob("*.py"):
-        n = _callers(p.read_text(encoding="utf-8"))
+        n = _callers(p.read_text(encoding="utf-8"), name)
         if n:
             found[p.relative_to(root).as_posix()] = n
     return found
@@ -48,3 +48,26 @@ def test_scanner_sees_a_new_caller(tmp_path):
 def test_scanner_counts_bare_name_calls(tmp_path):
     (tmp_path / "c.py").write_text(f"async def f():\n    return await {NAME}(1)\n")
     assert _scan(tmp_path) == {"c.py": 1}
+
+
+# M3 PR6: the WATCH writer and its adapter have their own approved-caller lists.
+WRITER = "create_watch_from_candidate"
+WRITER_APPROVED = {"application/services/creation_service.py": 1}   # only the adapter create_watch_from_review_async
+ADAPTER = "create_watch_from_review_async"
+ADAPTER_APPROVED = {
+    "interfaces/telegram/forward_parsing_handler.py": 1,   # the review card's WATCH action, behind WATCH_CREATION_ENABLED
+    "application/services/trade_service.py": 1,            # delegate to creation_service
+}
+
+
+def test_the_watch_writer_has_exactly_one_caller_the_adapter():
+    assert _scan(SRC, WRITER) == WRITER_APPROVED
+
+
+def test_the_watch_adapter_callers_are_exactly_the_approved_list():
+    assert _scan(SRC, ADAPTER) == ADAPTER_APPROVED
+
+
+def test_the_scanner_sees_a_new_watch_writer_caller(tmp_path):
+    (tmp_path / "a.py").write_text(f"async def f(s):\n    return await s.{WRITER}(1)\n")
+    assert _scan(tmp_path, WRITER) == {"a.py": 1}

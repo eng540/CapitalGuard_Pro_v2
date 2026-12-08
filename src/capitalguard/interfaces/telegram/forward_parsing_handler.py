@@ -31,6 +31,7 @@ from capitalguard.infrastructure.db.uow import uow_transaction
 from capitalguard.interfaces.telegram.helpers import get_service
 from capitalguard.interfaces.telegram.auth import require_active_user
 from capitalguard.interfaces.telegram.historical_forwarding_handler import historical_forwarding_active
+from capitalguard.application.services.creation_service import CreationService
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.image_parsing_service import ImageParsingService 
 from capitalguard.interfaces.telegram.keyboards import (
@@ -648,15 +649,23 @@ async def review_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         try:
             original_published_at_dt = audit_data.get("original_published_at")
             
-            result = await trade_service.create_trade_from_forwarding_async(
-                user_id=str(db_user.telegram_user_id),
-                trade_data=current_data,
-                original_text=raw_text,
-                db_session=db_session,
-                status_to_set=status_to_set,  # ✅ استخدام الحالة الصحيحة
-                original_published_at=original_published_at_dt, 
-                channel_info=audit_data.get("channel_info") if audit_data else None
-            )
+            if action == CallbackAction.WATCH_CHANNEL.value and CreationService.watch_creation_enabled():
+                # M3: with the flag on, WATCH creates a tracked item outside the portfolio (flag off: the line below, unchanged).
+                result = await trade_service.create_watch_from_review_async(
+                    user_id=str(db_user.telegram_user_id), trade_data=current_data, original_text=raw_text,
+                    original_published_at=original_published_at_dt,
+                    channel_info=audit_data.get("channel_info") if audit_data else None, db_session=db_session,
+                )
+            else:
+                result = await trade_service.create_trade_from_forwarding_async(
+                    user_id=str(db_user.telegram_user_id),
+                    trade_data=current_data,
+                    original_text=raw_text,
+                    db_session=db_session,
+                    status_to_set=status_to_set,  # ✅ استخدام الحالة الصحيحة
+                    original_published_at=original_published_at_dt, 
+                    channel_info=audit_data.get("channel_info") if audit_data else None
+                )
         except Exception as e:
             log.error(f"Error calling create_trade_from_forwarding_async ({type(e).__name__}).")
             await smart_safe_edit(context.bot, query.message.chat.id, original_message_id,
