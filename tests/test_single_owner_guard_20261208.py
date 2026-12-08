@@ -58,9 +58,10 @@ OWNERS = {
     "build_single_result_card": ({ADAPTER: 1}, {H: 2}),
     # DEBT: a second result-card template for the WATCH replay notice
     "render_watch_replay_card": ({LIFE: 1}, {LIFE: 1}),
-    # forward draft card: one shared display; the reader-built entry point has no live caller since historical-first (dead code, pinned)
-    "show_forward_draft": ({T: 1}, {H: 1, T: 1}),
-    "try_forward_draft_card": ({T: 1}, {}),
+    # forward draft card: ONE display; the reader-built entry points were dead since historical-first and are deleted (no definition, no caller)
+    "show_forward_draft": ({T: 1}, {H: 1}),
+    "try_forward_draft_card": ({}, {}),
+    "build_forward_preview": ({}, {}),
 }
 
 # State transitions: LifecycleService is the owner. Every other `.status =` write below is a different state machine (historical

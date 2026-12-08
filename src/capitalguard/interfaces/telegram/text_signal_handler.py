@@ -579,41 +579,8 @@ _FOLLOW_REFUSALS = {
 }
 
 
-async def build_forward_preview(raw_text: str, user_id: int, message_id: Optional[int], published_at,
-                                channel_info: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The forwarded-text draft: the SAME reader and builder as typed text, dated at the ORIGINAL publish time
-    (a market entry is the candle price then, labelled). None => not readable; the caller keeps the legacy review card."""
-    preview = await build_preview_from_text(raw_text, user_id, message_id, published_at)
-    if preview is None:
-        return None
-    preview["source"] = "forward"
-    preview["channel_info"] = dict(channel_info) if channel_info else None
-    return preview
-
-
-async def try_forward_draft_card(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str, details: Dict[str, Any], db_user) -> bool:
-    """Called by the live forward handler (historical_forwarding_handler.direct_historical_forward_handler) for a forwarded TEXT with an
-    original publish time. True = the draft card was shown and the update is handled; False (unreadable, no reader, any error) =
-    the caller continues with its own historical path unchanged. Never raises."""
-    try:
-        published_at = details.get("source_timestamp")
-        message = update.message
-        if not (raw_text and published_at and message and db_user):
-            return False
-        channel_info = {"id": details.get("source_chat_id"), "title": details.get("source_title") or "Unknown Channel"} if details.get("source_chat_id") else None
-        preview = await build_forward_preview(raw_text, db_user.id, message.message_id, published_at, channel_info)
-        if preview is None:
-            return False
-        await show_forward_draft(message, context, preview)
-        return True
-    except Exception as exc:
-        clear_preview(context)
-        log.warning("forward draft card failed, historical path continues: error_type=%s", type(exc).__name__)
-        return False
-
-
 async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, preview: Dict[str, Any]) -> None:
-    """The one place a forwarded draft card is shown (reader-built or built from a stored reading)."""
+    """The one place a forwarded draft card is shown (built from the stored reading of a failed simulation)."""
     clear_preview(context)
     context.user_data[PREVIEW_KEY] = preview
     sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
