@@ -110,6 +110,8 @@ def _hydrate(raw: Any) -> Optional[dict[str, Any]]:
     if not (isinstance(asset, str) and asset.strip()) or side not in {"LONG", "SHORT"} or (entry is None and not market_pending) or stop is None or not targets:
         return None
     asset = asset.strip().upper().replace("/", "").replace("-", "").replace(" ", "")
+    if asset.endswith((".P", ".PERP")):
+        asset = asset.rsplit(".", 1)[0]   # the perpetual marker (BTCUSDT.P) is not part of the symbol; without this it became BTCUSDT.PUSDT
     if asset.endswith("USTD") and not asset.endswith("USDT"):
         asset = asset[:-4] + "USDT"   # the common USTD typo (CKB/USTD) is the USDT pair
     elif asset.endswith("USD") and not asset.endswith(("USDT", "USDC")):
