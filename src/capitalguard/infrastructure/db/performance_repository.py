@@ -1,9 +1,10 @@
 import logging
 from typing import List, Dict, Any
 from decimal import Decimal
+from datetime import timezone
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func, case
-from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatusEnum
+from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatusEnum
 log = logging.getLogger(__name__)
 class PerformanceRepository:
     """Repository for activated-trade performance data.
@@ -46,3 +47,57 @@ class PerformanceRepository:
             return {"total_trades": 0, "winning_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0"), "weighted_trades": 0, "legacy_trades": 0, "incomplete_trades": 0}
         except Exception as e:
             log.error(f"Error calculating performance summary for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
+    WATCH_EVAL_MIN_SAMPLE = 10
+    _WATCH_END_EVENTS = {"WATCH_TARGET_REACHED": "target", "WATCH_STOP_TOUCHED": "stop", "WATCH_EXPIRED": "expired"}
+    def get_watched_channel_evaluation(self, user_id: int, watched_channel_id: int) -> Dict[str, Any]:
+        """M4.4: one user's own WATCH items from one watched channel, counted by how each ended. A personal read only: it never
+        feeds the public reputation and recomputes nothing old. Scope: tracking_kind 'WATCH' rows with this user_id AND this
+        watched_channel_id (a row whose watched_channel_id is NULL matches no channel query).
+        Each row lands in exactly ONE category, so total == target + stop + expired + open + partial + other:
+        a terminal WATCH event decides it (its TYPE, never the CANCELLED status, which does not say why), even if a
+        WATCH_REPLAY_PARTIAL event came earlier; else WATCHLIST with a partial event = partial; else WATCHLIST = open;
+        anything else (cancelled by another route, no WATCH end event) = other.
+        Rates are over the RESOLVED rows (target + stop + expired); below WATCH_EVAL_MIN_SAMPLE resolved rows every rate and
+        average is None. Average hours = the terminal event's event_timestamp minus original_published_at (UTC; a naive value is
+        UTC), for target and stop only: expired is always about 30 days from the post, so it carries no signal. Rows without a
+        post time are counted but not averaged. 'Unfilled' does not apply to a WATCH item (no fill logic): no field."""
+        try:
+            trades = self.session.execute(select(UserTrade).where(
+                UserTrade.user_id == user_id, UserTrade.watched_channel_id == watched_channel_id,
+                UserTrade.tracking_kind == "WATCH")).scalars().all()
+            ids = [t.id for t in trades]
+            events: Dict[int, List[Any]] = {}
+            if ids:
+                for e in self.session.execute(select(UserTradeEvent).where(UserTradeEvent.user_trade_id.in_(ids))).scalars().all():
+                    events.setdefault(e.user_trade_id, []).append(e)
+            counts = {"target": 0, "stop": 0, "expired": 0}
+            hours: Dict[str, List[float]] = {"target": [], "stop": []}
+            open_n = partial = other = 0
+            def _utc(d): return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+            for t in trades:
+                evs = events.get(t.id, [])
+                ends = [e for e in evs if e.event_type in self._WATCH_END_EVENTS]
+                if ends:
+                    end = ends[0]
+                    kind = self._WATCH_END_EVENTS[end.event_type]
+                    counts[kind] += 1
+                    if kind in hours and t.original_published_at is not None and end.event_timestamp is not None:
+                        hours[kind].append((_utc(end.event_timestamp) - _utc(t.original_published_at)).total_seconds() / 3600.0)
+                elif t.status == UserTradeStatusEnum.WATCHLIST:
+                    if any(e.event_type == "WATCH_REPLAY_PARTIAL" for e in evs):
+                        partial += 1
+                    else:
+                        open_n += 1
+                else:
+                    other += 1
+            resolved = sum(counts.values())
+            enough = resolved >= self.WATCH_EVAL_MIN_SAMPLE
+            def pct(n): return round(100.0 * n / resolved, 1) if enough else None
+            def avg(v): return round(sum(v) / len(v), 2) if enough and v else None
+            return {"total": len(trades), "resolved": resolved, "target": counts["target"], "stop": counts["stop"],
+                    "expired": counts["expired"], "open": open_n, "partial": partial, "other": other, "sufficient": enough,
+                    "min_sample": self.WATCH_EVAL_MIN_SAMPLE, "target_pct": pct(counts["target"]), "stop_pct": pct(counts["stop"]),
+                    "expired_pct": pct(counts["expired"]), "avg_hours_to_target": avg(hours["target"]),
+                    "avg_hours_to_stop": avg(hours["stop"])}
+        except Exception as e:
+            log.error(f"Error evaluating watched channel {watched_channel_id} for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
