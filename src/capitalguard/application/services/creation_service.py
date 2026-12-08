@@ -884,6 +884,7 @@ class CreationService:
                 targets=targets_for_db,
                 status=UserTradeStatusEnum[status_to_set],
                 tracking_kind=tracking_kind,
+                open_size_percent=Decimal("100.00"),   # the live column is NOT NULL with no server default (migration 20251208 dropped it)
                 source_forwarded_text=original_text,
                 source_type=source_type,
                 original_published_at=original_published_at,
