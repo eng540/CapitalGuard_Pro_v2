@@ -51,13 +51,14 @@ OWNERS = {
     "route_text_ai_first": ({ROUTING: 1}, {ROUTING: 1}),
     "route_text_ai_first_verified": ({ROUTING: 1}, {H: 1, T: 1, "application/services/historical_ai_shadow.py": 1}),
     # historical engine: one full evaluator
-    "replay_candles": ({REPLAY: 1}, {REPLAY: 4}),
-    # DEBT: a second, smaller evaluator for WATCH (no entry check). Pinned; the planned fix reuses replay_candles.
-    "replay_watch_candles": ({REPLAY: 1}, {LIFE: 1}),
+    "replay_candles": ({REPLAY: 1}, {REPLAY: 4, LIFE: 1}),   # LIFE: the Follow gap fill (evaluate_follow_gap), the same evaluator, rolled back
+    # PR3+M4: the second WATCH evaluator is deleted; a followed item adopts the historical run's boundary (no definition, no caller)
+    "replay_watch_candles": ({}, {}),
+    "replay_watch_item_async": ({}, {}),
     # presentation: one single-result card builder, called only by the historical handler
     "build_single_result_card": ({ADAPTER: 1}, {H: 2}),
-    # DEBT: a second result-card template for the WATCH replay notice
-    "render_watch_replay_card": ({LIFE: 1}, {LIFE: 1}),
+    # PR3+M4: the WATCH replay notice card is deleted (the result card is shown once, by build_single_result_card)
+    "render_watch_replay_card": ({}, {}),
     # forward draft card: ONE display; the reader-built entry points were dead since historical-first and are deleted (no definition, no caller)
     "show_forward_draft": ({T: 1}, {H: 1}),
     "try_forward_draft_card": ({}, {}),

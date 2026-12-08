@@ -1,0 +1,171 @@
+"""PR3 gap fill: no moment between a card's run and the Follow press is without an owner. The minutes in between are walked with the SAME
+replay_candles from the run's stored state (rolled back, nothing written to the historical record)."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal as D
+from unittest.mock import MagicMock
+
+import pytest
+
+from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService as R, MarketCandle
+from capitalguard.application.services.historical_signal_service import HistoricalSignalService
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.infrastructure.db.models import HistoricalSignalEvent, UserTrade, UserTradeStatus
+from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
+from tests.test_reconcile_independent_session import registry  # noqa: F401
+
+M = timedelta(minutes=1)
+PUB = datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc)
+COVER = PUB + 10 * M
+
+
+def _signal(s, n, activated):
+    svc = HistoricalSignalService()
+    ev = svc.ingest_evidence(s, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=PUB, raw_text=f"gap {n}")
+    sig = svc.create_signal(s, evidence_id=ev.id, decision_timestamp=PUB, analyst_id=1, asset="BTCUSDT", side="LONG", entry=D("100"),
+                            stop_loss=D("90"), targets=[{"price": "110", "close_percent": 100}], market="Futures")
+    if activated:    # the run (before COVER) already filled the entry
+        svc.record_event(s, signal_id=sig.id, event_type="ACTIVATED", event_timestamp=PUB + M, dedup_key=f"act{n}",
+                         market_as_of=PUB + M, data_source="t", price=D("100"))
+    s.flush()
+    return sig
+
+
+def _c(i, lo, hi):
+    return MarketCandle("BTCUSDT", "Futures", COVER + i * M, D(str(lo)), D(str(hi)), D(str(lo)), D(str(hi)), D(1), "t")
+
+
+def _gap(s, sig, candles, now):
+    n = s.query(HistoricalSignalEvent).count()
+    out = LifecycleService.evaluate_follow_gap(s, sig.id, candles, now)
+    assert s.query(HistoricalSignalEvent).count() == n          # rolled back: nothing written to the historical record
+    return out
+
+
+def test_stop_touched_in_the_gap_is_detected(registry):
+    s = registry()
+    sig = _signal(s, 1, True)
+    out = _gap(s, sig, [_c(0, 95, 105), _c(1, 89, 105), _c(2, 95, 105)], COVER + 3 * M)
+    assert out["status"] == "ENDED" and out["reason"] == "STOP_TOUCHED" and out["at"] == COVER + M
+
+
+def test_target_touched_in_the_gap_is_detected(registry):
+    s = registry()
+    sig = _signal(s, 2, True)
+    out = _gap(s, sig, [_c(0, 95, 105), _c(1, 95, 111)], COVER + 2 * M)
+    assert out["status"] == "ENDED" and out["reason"] == "TARGET_REACHED"
+
+
+def test_quiet_gap_stays_open(registry):
+    s = registry()
+    sig = _signal(s, 3, True)
+    assert _gap(s, sig, [_c(0, 95, 105), _c(1, 96, 104)], COVER + 2 * M) == {"status": "OPEN"}
+
+
+def test_pending_order_fills_in_the_gap_then_the_stop_ends_it(registry):
+    s = registry()
+    sig = _signal(s, 4, False)                                   # the run ended with the entry NOT yet touched
+    out = _gap(s, sig, [_c(0, 101, 105), _c(1, 99, 101), _c(2, 89, 100)], COVER + 3 * M)
+    assert out["status"] == "ENDED" and out["reason"] == "STOP_TOUCHED"          # entry touched in candle 1, stop in candle 2
+
+
+def test_pending_order_stop_before_the_entry_is_not_a_trade(registry):
+    s = registry()
+    sig = _signal(s, 5, False)
+    assert _gap(s, sig, [_c(0, 101, 105), _c(1, 88, 95)], COVER + 2 * M) == {"status": "OPEN"}
+
+
+class _Prov:
+    def __init__(self, candles):
+        self.candles = candles
+
+    def fetch_with_coverage(self, **kw):
+        return self.candles, "ep", None
+
+
+def _item(s, u, sig):
+    t = UserTrade(user_id=u.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"), targets=[{"price": "110"}],
+                  status=UserTradeStatus.WATCHLIST, tracking_kind="WATCH", original_published_at=PUB)
+    s.add(t)
+    s.commit()
+    return t
+
+
+def _adopt(s, t, sig, now, candles):
+    run = {"signal_id": sig.id, "coverage_end": COVER.isoformat()}
+    return asyncio.run(h._adopt_run_boundary(s, t.id, run, None, provider=_Prov(candles), now=now))
+
+
+def test_an_old_card_with_a_complete_quiet_gap_sets_the_marker_to_now(registry):
+    s = registry()
+    u, _ = _analyst(s, 884001)
+    sig = _signal(s, 6, True)
+    t = _item(s, u, sig)
+    now = COVER + 5 * M
+    marker, state = _adopt(s, t, sig, now, [_c(i, 96, 104) for i in range(5)])
+    assert (marker, state) == (now, "OPEN")
+    s.flush()
+    s.refresh(t)
+    assert t.replay_marker_at.replace(tzinfo=timezone.utc) == now
+
+
+def test_an_incomplete_gap_is_partial_no_marker_and_one_partial_event(registry):
+    s = registry()
+    u, _ = _analyst(s, 884002)
+    sig = _signal(s, 7, True)
+    t = _item(s, u, sig)
+    marker, state = _adopt(s, t, sig, COVER + 5 * M, [_c(0, 96, 104), _c(1, 96, 104), _c(3, 96, 104)])   # a hole
+    assert (marker, state) == (None, "PARTIAL")
+    s.refresh(t)
+    assert t.replay_marker_at is None
+    assert [e.event_type for e in t.events] == ["WATCH_REPLAY_PARTIAL"]
+
+
+def test_a_card_inside_the_threshold_needs_no_fetch(registry):
+    s = registry()
+    u, _ = _analyst(s, 884003)
+    sig = _signal(s, 8, True)
+    t = _item(s, u, sig)
+    marker, state = _adopt(s, t, sig, COVER + 1 * M, [])
+    assert (marker, state) == (COVER, "FRESH")
+
+
+def test_a_gap_stop_ends_the_item_through_the_terminal_writer_after_commit(registry):
+    s = registry()
+    u, _ = _analyst(s, 884004)
+    sig = _signal(s, 9, True)
+    t = _item(s, u, sig)
+    calls = []
+
+    class _L:
+        async def process_watch_terminal_event(self, *a, **k):
+            calls.append((a, k))
+
+    async def go():
+        run = {"signal_id": sig.id, "coverage_end": COVER.isoformat()}
+        now = COVER + 3 * M
+        marker, state = await h._adopt_run_boundary(s, t.id, run, _L(), provider=_Prov([_c(0, 95, 105), _c(1, 89, 105), _c(2, 95, 105)]), now=now)
+        for _ in range(3):
+            await asyncio.sleep(0)                                           # give an eager task every chance to run
+        assert state == "ENDED" and calls == []                          # not before the commit
+        s.commit()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    asyncio.run(go())
+    assert len(calls) == 1 and calls[0][0][1] == "STOP_TOUCHED" and calls[0][1]["source"] == "REPLAY" and calls[0][1]["event_time"] == COVER + M
+
+
+def test_the_stored_fill_is_what_makes_a_gap_stop_a_trade_stop(registry):
+    s = registry()
+    filled, unfilled = _signal(s, 10, True), _signal(s, 11, False)
+    gap = [_c(0, 91, 99), _c(1, 88, 95)]                              # the entry (100) is never touched in the gap; the stop is
+    assert _gap(s, filled, gap, COVER + 2 * M)["reason"] == "STOP_TOUCHED"
+    assert _gap(s, unfilled, gap, COVER + 2 * M) == {"status": "OPEN"}
+
+
+def test_a_stop_and_target_in_one_gap_candle_is_the_conservative_stop(registry):
+    s = registry()
+    sig = _signal(s, 12, True)
+    out = _gap(s, sig, [_c(0, 88, 112)], COVER + 1 * M)
+    assert out["status"] == "ENDED" and out["reason"] == "STOP_TOUCHED"

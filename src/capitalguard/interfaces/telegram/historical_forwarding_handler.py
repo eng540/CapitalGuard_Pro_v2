@@ -351,7 +351,7 @@ def _edit_offer_for_single_card(session, parsed_results, source_label) -> dict |
             "channel": {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")}}
 
 
-def _watch_offer_for_single_card(session, parsed_results, source_label) -> dict | None:
+def _watch_offer_for_single_card(session, parsed_results, source_label, progression_item=None) -> dict | None:
     """M3: the WATCH choice on the single result card, always offered (no flag).
     The offer is stored on the batch so the button press reads exactly what the card showed. The publish time is NOT required
     to show the button: a missing time is refused with PUBLISH_TIME_MISSING when it is pressed (never rebased on created_at)."""
@@ -383,10 +383,14 @@ def _watch_offer_for_single_card(session, parsed_results, source_label) -> dict 
         from_reading(reading, original_published_at=None, channel_info=None, source_kind="FORWARD")
     except CandidateError:
         return None   # an incomplete reading offers no WATCH (the card keeps its other actions)
+    item = progression_item or {}
     return {
         "reading": reading, "published_at": published,
         "channel": {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")} if channel_id else None,
         "raw_text": getattr(receipt, "raw_text", None),
+        # PR3+M4: the historical run behind the card is the single source. Following adopts its coverage end as the boundary.
+        "run": {"signal_id": item.get("signal_id"), "replay_run_id": item.get("replay_run_id"),
+                "coverage_end": item.get("coverage_end"), "lifecycle_status": item.get("lifecycle_status")},
     }
 
 
@@ -733,6 +737,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             allowed_actions = {"DISMISS"}
             watch_offer = _watch_offer_for_single_card(
                 session, parsed_results if preview.total_records == 1 else [], None,
+                progression_item=(progression_items[0] if len(progression_items) == 1 else None),
             ) if _follow_allowed(progression_items) else None
             if watch_offer is not None:
                 allowed_actions = ["WATCH", "DISMISS"]
@@ -1534,6 +1539,116 @@ _WATCH_REFUSAL_AR = {
 }
 
 
+FOLLOW_GAP_THRESHOLD_SECONDS = 120
+FOLLOW_GAP_FETCH_TIMEOUT = 30.0
+
+
+async def _adopt_run_boundary(db_session, item_id: int, run, lifecycle=None, provider=None, now=None):
+    """The historical run shown on the card is the single source. Returns (marker, state):
+    FRESH (the run ends within ~2 min of now: its coverage end is the marker), OPEN / ENDED (an older card: the minutes between the
+    run's coverage end and now are walked with the SAME replay_candles from the run's stored state, so no moment has no owner; the marker
+    is now, an ending is written after the commit with source REPLAY and its own event time), PARTIAL (the gap could not be fully
+    checked: no marker, a partial-tracking event written by LifecycleService, live tracking starts now and the message says so), NO_RUN (no coverage end).
+    Never raises: a failure here must not undo a created item."""
+    from datetime import timedelta
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    raw = (run or {}).get("coverage_end")
+    try:
+        end = datetime.fromisoformat(str(raw)) if raw else None
+    except ValueError:
+        end = None
+    if end is None:
+        return None, "NO_RUN"
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    now = (now or datetime.now(timezone.utc)).replace(second=0, microsecond=0)
+    try:
+        if (now - end).total_seconds() <= FOLLOW_GAP_THRESHOLD_SECONDS:
+            return (end, "FRESH") if LifecycleService.adopt_historical_run_boundary(db_session, item_id, end) else (None, "NO_RUN")
+        verdict = await _follow_gap_verdict(db_session, run, end, now, provider)
+        if verdict is None:
+            return _follow_gap_partial(db_session, item_id, end, "GAP_NOT_COVERED")
+        if not LifecycleService.adopt_historical_run_boundary(db_session, item_id, now):
+            return None, "NO_RUN"
+        if verdict["status"] == "ENDED" and lifecycle is not None:
+            _end_after_commit(db_session, lifecycle, item_id, verdict)
+        return now, verdict["status"]
+    except Exception as exc:
+        log.warning("Follow gap not filled: item=%s error_type=%s", item_id, type(exc).__name__)
+        try:
+            return _follow_gap_partial(db_session, item_id, end, "GAP_FAILED")
+        except Exception:
+            return None, "PARTIAL"
+
+
+async def _follow_gap_verdict(db_session, run, end, now, provider):
+    """Fetch the gap minutes [end, now) and give the one evaluator's verdict, or None when the data is not complete."""
+    from datetime import timedelta
+    from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    signal = db_session.get(HistoricalSignal, int(run["signal_id"]))
+    expected = int((now - end).total_seconds() // 60)
+    if signal is None or expected < 1 or expected > 1000:
+        return None
+    R = HistoricalMarketReplayService()
+    if provider is None:
+        from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+        provider = BinanceHistoricalOhlcvProvider()
+    candles, _ep, _cov = await asyncio.wait_for(asyncio.to_thread(
+        provider.fetch_with_coverage, asset=R._provider_symbol(signal), market=R._fetch_market(signal), interval="1m",
+        start=end, end=now, limit=1000), timeout=FOLLOW_GAP_FETCH_TIMEOUT)
+    opens = sorted({c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)
+                    for c in candles if end <= (c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)) < now})
+    if len(opens) != expected or opens[0] != end:
+        return None
+    return LifecycleService.evaluate_follow_gap(db_session, int(run["signal_id"]), candles, now)
+
+
+def _follow_gap_partial(db_session, item_id: int, end, why: str):
+    """Option (c): the gap could not be checked. No marker, one deterministic partial-tracking event (LifecycleService), live tracking from now."""
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    LifecycleService.write_follow_gap_partial(db_session, item_id, end, why)
+    return None, "PARTIAL"
+
+
+def _end_after_commit(db_session, lifecycle, item_id: int, verdict) -> None:
+    """The ending is written by the one terminal writer, which opens its own session: only after the creating transaction commits."""
+    from sqlalchemy import event as _sa_event
+
+    def _fire(_session):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(lifecycle.process_watch_terminal_event(
+            item_id, verdict["reason"], verdict.get("price"), event_time=verdict["at"], source="REPLAY"))
+        _FOLLOW_END_TASKS.add(task)
+        task.add_done_callback(_FOLLOW_END_TASKS.discard)
+    _sa_event.listen(db_session, "after_commit", _fire, once=True)
+
+
+_FOLLOW_END_TASKS: set = set()
+
+
+def _repeat_result_card_enabled() -> bool:
+    """The ONE switch for the post-Follow message (the owner's answer is still pending; this is an interim default, not a ruling).
+    FOLLOW_RESULT_MESSAGE=card (default): after the short confirmation, the one existing result card is sent once to the follower.
+    FOLLOW_RESULT_MESSAGE=confirm: the short confirmation only. Either choice is this one line."""
+    import os
+    return os.getenv("FOLLOW_RESULT_MESSAGE", "card").strip().lower() != "confirm"
+
+
+def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str:
+    base = f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}"
+    if state == "PARTIAL":
+        return base + "\n⚠️ بيانات الدقائق بين المحاكاة واللحظة لم تكتمل، فلم تُفحص؛ التتبع الحي يبدأ من الآن."
+    if state == "ENDED":
+        return base + "\nانتهت المتابعة: لُمس الوقف أو الهدف الأول بعد آخر نقطة غطتها المحاكاة وقبل ضغطك."
+    if marker is None:
+        return base + "\nالتتبع الحي يبدأ من الآن."
+    return base + f"\nالتتبع الحي يكمل من {marker.strftime('%Y-%m-%d %H:%M UTC')} (فُحصت الدقائق حتى الآن بالمحرك نفسه)."
+
+
 async def _watch_press(query, context, db_session, db_user, batch_id: int) -> None:
     """M3 caller of the WATCH adapter from the historical result card. One press creates at most one WATCH row per batch:
     the batch row is locked, and the outcome is recorded on it so a second press (or a double tap) answers from the record.
@@ -1568,10 +1683,15 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     )
     await query.answer()
     if result.get("success") and result.get("trade_id"):
-        metadata["watch_result"] = {"trade_id": int(result["trade_id"]), "at": datetime.now(timezone.utc).isoformat()}
+        item_id = int(result["trade_id"])
+        marker, gap_state = await _adopt_run_boundary(db_session, item_id, offer.get("run"), getattr(trade_service, "lifecycle_service", None))
+        metadata["watch_result"] = {"trade_id": item_id, "at": datetime.now(timezone.utc).isoformat(),
+                                    "boundary": marker.isoformat() if marker else None, "gap": gap_state}
         batch.metadata_json = metadata
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text(f"✅ أُضيفت إلى المراقبة (خارج محفظتك). رقم العنصر: {int(result['trade_id'])}")
+        await query.message.reply_text(_follow_confirmation_text(item_id, marker, gap_state))
+        if _repeat_result_card_enabled() and getattr(query.message, "text_html", None):
+            await query.message.reply_text(query.message.text_html, parse_mode="HTML")
         return
     code = str(result.get("code") or "")
     text = _WATCH_REFUSAL_AR.get(code) or (f"تعذر إضافتها للمراقبة ({code})." if code else "تعذر إضافتها للمراقبة.")

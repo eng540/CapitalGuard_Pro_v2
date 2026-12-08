@@ -1394,150 +1394,67 @@ class LifecycleService:
                 await self.alert_service.remove_single_trigger("user_trade", item_id)
             await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
 
-    # M4.3: the replay of a WATCH item over the candles since its ORIGINAL post time. In-process courtesy limiter: one replay per
-    # item at a time (a second call for the same item returns IN_FLIGHT) and WATCH_REPLAY_MAX_CONCURRENT replays overall, so the
-    # exchange is not hammered. Correctness never depends on it: the unique event key and the replay boundary stop duplicates.
-    WATCH_REPLAY_MAX_CONCURRENT = 1
-    WATCH_REPLAY_FETCH_TIMEOUT = 120.0
-    _watch_replay_inflight: set = set()
-    _watch_replay_sem = None
+    @classmethod
+    def write_follow_gap_partial(cls, session, item_id: int, covered_until: datetime, why: str) -> bool:
+        """The gap between a card's run and the Follow press could not be fully checked: one deterministic WATCH_REPLAY_PARTIAL event
+        (keyed at the post time, so a repeat writes nothing twice), no marker, no number. Live tracking carries on from now."""
+        t = session.get(UserTrade, item_id)
+        if t is None or t.is_personal or t.original_published_at is None:
+            return False
+        return cls.add_keyed_event(session, t, "WATCH_REPLAY_PARTIAL", t.original_published_at,
+                                   {"reason": why, "covered_until": covered_until.isoformat()})
 
-    async def replay_watch_item_async(self, item_id: int, provider=None, now: Optional[datetime] = None,
-                                      use_limiter: bool = True) -> Dict[str, Any]:
-        """Replays one WATCH item. Returns {"status": ..., ...}: ENDED (a terminal event was written through
-        process_watch_terminal_event, source REPLAY), MARKED (no event, the whole span covered: marker written, live owns the
-        marker and after), PARTIAL (data incomplete: a deterministic WATCH_REPLAY_PARTIAL event, no marker, no number),
-        SKIPPED (not a WATCH item in WATCHLIST, no publish time, or already marked), IN_FLIGHT. The network call runs in a
-        worker thread with NO session open."""
-        from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService as _R
-        from capitalguard.application.services.alert_service import WATCH_MAX_AGE
-        if use_limiter:
-            if item_id in LifecycleService._watch_replay_inflight:
-                return {"status": "IN_FLIGHT"}
-            LifecycleService._watch_replay_inflight.add(item_id)
-            if LifecycleService._watch_replay_sem is None:
-                LifecycleService._watch_replay_sem = asyncio.Semaphore(self.WATCH_REPLAY_MAX_CONCURRENT)
+    @staticmethod
+    def evaluate_follow_gap(session, signal_id: int, candles, now: datetime) -> Dict[str, Any]:
+        """PR3 gap fill: continue the historical run of `signal_id` over `candles` (the minutes between its coverage end and now) with the
+        ONE evaluator, replay_candles, resuming from the state the stored events give (the engine's own `initial_state` mechanism).
+        It runs inside a SAVEPOINT that is rolled back, so no historical event is written; only the verdict is read.
+        Returns {"status": "OPEN"} or {"status": "ENDED", "reason": STOP_TOUCHED|TARGET_REACHED, "price", "at"}. A stop wins over a target (replay_candles, called
+        without a run id as here, records a stop+target candle as SL, the conservative reading; it never emits AMBIGUOUS in this call); the first target ends it (the WATCH rule)."""
+        from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+        from capitalguard.application.services.adaptive_historical_replay import LifecycleState
+        from capitalguard.infrastructure.db.models import HistoricalSignalEvent
+        R = HistoricalMarketReplayService()
+        signal, _entry, stop, levels = R._signal_levels(session, signal_id)
+        stored = session.query(HistoricalSignalEvent).filter(HistoricalSignalEvent.signal_id == signal_id).order_by(
+            HistoricalSignalEvent.event_timestamp, HistoricalSignalEvent.id).all()
+        hit = {int(e.event_type[2:]) for e in stored if e.event_type.startswith("TP") and e.event_type[2:].isdigit()}
+        activated = bool(hit) or any(e.event_type == "ACTIVATED" for e in stored)
+        state = LifecycleState(
+            activated=activated, hit_target_indices=frozenset(hit),
+            remaining_target_indices=frozenset(set(range(1, len(levels) + 1)) - hit), current_stop=stop,
+            lifecycle_state="ACTIVE_POSITION" if activated else "PENDING_ORDER",
+            last_processed_timestamp=max((e.event_timestamp for e in stored), default=None))
+        sp = session.begin_nested()
         try:
-            if use_limiter:
-                async with LifecycleService._watch_replay_sem:
-                    return await self._replay_watch_item(item_id, provider, now, _R, WATCH_MAX_AGE)
-            return await self._replay_watch_item(item_id, provider, now, _R, WATCH_MAX_AGE)
+            events = R.replay_candles(session, signal_id=signal_id, candles=list(candles), replay_end=now, interval="1m",
+                                      fetched_at=now, initial_state=state)
+            seen = [(e.event_type, e.event_timestamp, e.price) for e in events]
         finally:
-            LifecycleService._watch_replay_inflight.discard(item_id)
-
-    async def _replay_watch_item(self, item_id, provider, now, _R, max_age) -> Dict[str, Any]:
-        from datetime import timedelta
-        with session_scope() as s:  # short read; closed before any network call
-            t = s.query(UserTrade).filter(UserTrade.id == item_id).first()
-            if t is None or t.is_personal or t.status != UserTradeStatusEnum.WATCHLIST or t.replay_marker_at is not None:
-                return {"status": "SKIPPED", "code": "NOT_REPLAYABLE"}
-            published = t.original_published_at
-            if published is None:
-                return {"status": "SKIPPED", "code": "PUBLISH_TIME_MISSING"}
-            if published.tzinfo is None:
-                published = published.replace(tzinfo=timezone.utc)
-            side, asset, stop = t.side, t.asset, Decimal(str(t.stop_loss))
-            tps = t.targets or []
-            tp1 = Decimal(str(tps[0].get("price"))) if tps and tps[0].get("price") is not None else None
-            market = "SPOT" if user_trade_market(t) == "Spot" else "FUTURES"
-        now = now or datetime.now(timezone.utc)
-        end = min(now, published + max_age + timedelta(minutes=2))  # one candle past expiry is enough to see it
-        candles, failed = [], False
-        try:
-            if provider is None:
-                from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
-                provider = BinanceHistoricalOhlcvProvider()
-            candles, _ep, _cov = await asyncio.wait_for(asyncio.to_thread(
-                provider.fetch_with_coverage, asset=str(asset).upper(), market=market, interval="1m",
-                start=published, end=end, limit=1000), timeout=self.WATCH_REPLAY_FETCH_TIMEOUT)
-        except Exception:
-            failed = True
-            logger.warning("WATCH replay fetch failed for item %s", item_id, exc_info=True)
-        step = timedelta(minutes=1)
-        r = _R.replay_watch_candles(side, stop, tp1, candles, published, max_age, step)
-        if r["event"] is not None:  # the first event of a contiguous prefix is a true first event, even if data later ends
-            reason, price, at, ambiguous = r["event"]
-            await self.process_watch_terminal_event(item_id, reason, price, event_time=at, source="REPLAY")
-            return {"status": "ENDED", "reason": reason, "at": at, "ambiguous": ambiguous}
-        covered = r["covered_until"]
-        floor_now = now.replace(second=0, microsecond=0)
-        if covered is None or covered < floor_now - step:
-            return self._write_replay_partial(item_id, published, covered, failed)
-        return self._write_replay_marker(item_id, covered)
-
-    async def replay_watch_item_and_notify_async(self, item_id: int) -> Dict[str, Any]:
-        """The creation-time replay of a followed item, then ONE private result card to the follower. Same replay function and
-        boundary as before; the notice never raises and never changes the replay result."""
-        result = await self.replay_watch_item_async(item_id)
-        try:
-            await self._notify_watch_replay_result(item_id, result)
-        except Exception as exc:
-            logger.warning("WATCH replay result notice failed for item %s (%s)", item_id, type(exc).__name__)
-        return result
+            sp.rollback()
+        for kind, at, price in seen:
+            if kind == "SL":
+                return {"status": "ENDED", "reason": "STOP_TOUCHED", "price": Decimal(str(price)) if price is not None else stop, "at": at}
+            if kind.startswith("TP"):
+                return {"status": "ENDED", "reason": "TARGET_REACHED", "price": Decimal(str(price)) if price is not None else None, "at": at}
+        return {"status": "OPEN"}
 
     @staticmethod
-    def render_watch_replay_card(item_id: int, asset: str, side: str, result: Dict[str, Any], closed: bool = False) -> Optional[str]:
-        """Plain-text simulation result for a followed item, or None when there is nothing to say (SKIPPED, IN_FLIGHT).
-        Honest about scope: the replay checks the stop and the FIRST target only (not the entry, not later targets), so it says the
-        PRICE touched a level after the post, never that a trade ran. `closed` is the item's real stored state after the replay:
-        the card says it was closed only when it was."""
-        status = (result or {}).get("status")
-        head = f"📊 نتيجة محاكاة المتابعة #{item_id}\n{asset} {side}\nمن وقت النشر الأصلي (شموع دقيقة)\n\n"
-        note = "\n\nملاحظة: المحاكاة تفحص الوقف والهدف الأول فقط؛ لم يُفحص الدخول ولا بقية الأهداف بعد، فهذه ليست نتيجة صفقة. لم يُنشر شيء."
-        if status == "ENDED":
-            at = result.get("at")
-            when = at.strftime("%Y-%m-%d %H:%M UTC") if hasattr(at, "strftime") else "-"
-            reason = result.get("reason")
-            if reason == "STOP_TOUCHED":
-                body = f"🛑 السعر لمس مستوى الوقف بعد النشر ({when}). لم يُفحص الدخول."
-            elif reason == "TARGET_REACHED":
-                body = f"🎯 السعر لمس مستوى الهدف الأول بعد النشر ({when}). لم يُفحص الدخول."
-            else:
-                body = f"⌛ انتهت مدة المتابعة (30 يومًا) في {when}."
-            if result.get("ambiguous"):
-                body += "\nالوقف والهدف لُمسا في الشمعة نفسها؛ احتُسب الوقف أولًا (حكم متحفظ)."
-            body += "\nأُغلقت المتابعة." if closed else "\nلم تُسجَّل نتيجة نهائية للمتابعة بعد، وما زالت قيد المتابعة."
-            return head + body + note
-        if status == "MARKED":
-            m = result.get("marker")
-            when = m.strftime("%Y-%m-%d %H:%M UTC") if hasattr(m, "strftime") else "-"
-            return head + f"لم يُلمس الوقف ولا الهدف الأول حتى {when}.\nالمتابعة مستمرة حيًّا من هذه اللحظة." + note
-        if status == "PARTIAL":
-            return head + "بيانات السوق غير مكتملة، لذلك لم تكتمل المحاكاة ولم تُسجَّل نتيجة." + note
-        return None
-
-    async def _notify_watch_replay_result(self, item_id: int, result: Dict[str, Any]) -> None:
-        with session_scope() as s:
-            t = s.query(UserTrade).filter(UserTrade.id == item_id).first()
-            if t is None or t.is_personal:
-                return
-            closed = t.status != UserTradeStatusEnum.WATCHLIST      # the stored state, not the replay's claim
-            text = self.render_watch_replay_card(item_id, str(t.asset), str(t.side), result, closed=closed)
-            user = s.get(User, t.user_id) if text else None
-            chat_id = getattr(user, "telegram_user_id", None)
-        if text and chat_id:
-            await self._send_private_to_user(SimpleNamespace(telegram_user_id=chat_id), text)
-
-    @staticmethod
-    def _write_replay_marker(item_id: int, covered_until: datetime) -> Dict[str, Any]:
-        with session_scope() as s:
-            t = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
-            if t is None or t.is_personal or t.status != UserTradeStatusEnum.WATCHLIST or t.replay_marker_at is not None:
-                return {"status": "SKIPPED", "code": "NOT_REPLAYABLE"}
-            t.replay_marker_at = covered_until
-        return {"status": "MARKED", "marker": covered_until}
-
-    def _write_replay_partial(self, item_id: int, published: datetime, covered, failed: bool) -> Dict[str, Any]:
-        """Incomplete data: no marker, no end, no number. One deterministic marker event (keyed at the post time) so a retry
-        writes nothing twice and the row is labelled partial tracking; live tracking carries on from now."""
-        with session_scope() as s:
-            t = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
-            if t is None or t.is_personal or t.status != UserTradeStatusEnum.WATCHLIST or t.replay_marker_at is not None:
-                return {"status": "SKIPPED", "code": "NOT_REPLAYABLE"}
-            self.add_keyed_event(s, t, "WATCH_REPLAY_PARTIAL", published, {
-                "reason": "FETCH_FAILED" if failed else "COVERAGE_INCOMPLETE",
-                "covered_until": covered.isoformat() if covered else None})
-        return {"status": "PARTIAL", "covered_until": covered}
+    def adopt_historical_run_boundary(session, item_id: int, covered_until: datetime) -> bool:
+        """PR3+M4 (single source = the historical run). The historical simulation that produced the card already walked the candles
+        from the ORIGINAL publish time with replay_candles (the one evaluator). Following an OPEN result adopts that run's
+        coverage end as the replay marker: the run owns everything strictly before it, live tracking owns the marker and after.
+        Nothing is re-walked here and no second evaluator exists. Returns False (writes nothing) for a row that is not a WATCH item
+        in WATCHLIST, or one that already has a marker."""
+        if covered_until is None:
+            return False
+        if covered_until.tzinfo is None:
+            covered_until = covered_until.replace(tzinfo=timezone.utc)
+        t = session.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
+        if t is None or t.is_personal or t.status != UserTradeStatusEnum.WATCHLIST or t.replay_marker_at is not None:
+            return False
+        t.replay_marker_at = covered_until
+        return True
 
     async def process_user_trade_sl_hit_event(self, item_id: int, price: Decimal):
          with session_scope() as s:

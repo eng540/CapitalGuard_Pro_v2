@@ -11,11 +11,59 @@ import pytest
 from capitalguard.application.services import alert_service as am
 from capitalguard.application.services.alert_service import AlertService, WATCH_MAX_AGE
 from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
-from tests.test_watch_replay_executor_20261208 import _state, _watch, life  # noqa: F401
+from contextlib import nullcontext  # noqa: F401
+from capitalguard.application.services import lifecycle_service as lifecycle_module
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.infrastructure.db.models import UserTradeEvent
+from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+
+PUB = datetime(2026, 12, 7, 10, 0, 0, tzinfo=timezone.utc)   # fixtures kept from the deleted replay-executor test (live expiry sweep uses them)
 
 NOW = datetime.now(timezone.utc)
 OLD = NOW - WATCH_MAX_AGE - timedelta(hours=1)
 FRESH = NOW - timedelta(days=1)
+
+
+@pytest.fixture
+def life(monkeypatch, db_session):
+    depth = {"n": 0}
+
+    class Scope:
+        def __enter__(self):
+            depth["n"] += 1
+            return db_session
+
+        def __exit__(self, *a):
+            depth["n"] -= 1
+            if a[0] is None:
+                db_session.commit()                                                   # like the real scope
+
+    monkeypatch.setattr(lifecycle_module, "session_scope", lambda: Scope())
+    svc = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
+    svc.alert_service = MagicMock()
+    svc.alert_service.remove_single_trigger = AsyncMock()
+    svc._commit_and_dispatch = AsyncMock(side_effect=lambda session, obj, rebuild_alerts=True: session.commit())
+    svc._depth = depth
+    return svc
+
+
+def _watch(db_session, tid, published=PUB, **kw):
+    user = UserRepository(db_session).find_or_create(telegram_id=tid, first_name="B")
+    f = dict(user_id=user.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"),
+             targets=[{"price": "110", "close_percent": 100.0}], status=UserTradeStatus.WATCHLIST,
+             tracking_kind="WATCH", original_published_at=published)
+    f.update(kw)
+    t = UserTrade(**f)
+    db_session.add(t)
+    db_session.commit()
+    return t
+
+
+def _state(db_session, t):
+    db_session.expire_all()
+    row = db_session.query(UserTrade).filter(UserTrade.id == t.id).one()
+    return row, [e.event_type for e in db_session.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == t.id).all()]
+
 
 
 @pytest.fixture
