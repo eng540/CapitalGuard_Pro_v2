@@ -57,6 +57,33 @@ def _trade(market):
     return SimpleNamespace(market=market, source_recommendation=None, source_recommendation_id=None, source_type="FORWARD")
 
 
+def _tracked(stored, src_market):
+    src = None if src_market == "__no_src__" else SimpleNamespace(market=src_market)
+    return SimpleNamespace(market=stored, source_recommendation=src,
+                           source_recommendation_id=(1 if src is not None else None), source_type="TRACKED_RECOMMENDATION")
+
+
+def test_tracked_trade_reads_the_source_market_not_the_stored_key():
+    # owner decision: an old row keyed Futures whose source recommendation is Spot is read as Spot, no row edits
+    assert user_trade_market(_tracked("Futures", "Spot")) == "Spot"
+    assert user_trade_market(_tracked("Spot", "Futures")) == "Futures"
+    assert user_trade_market(_tracked("Futures", "Futures")) == "Futures"
+
+
+def test_tracked_trade_falls_back_when_the_source_market_is_missing():
+    assert user_trade_market(_tracked("Spot", None)) == "Spot"      # source NULL: stored wins
+    assert user_trade_market(_tracked(None, None)) == "Futures"     # both NULL: legacy Futures
+    assert user_trade_market(_tracked("", "")) == "Futures"         # both empty: legacy Futures
+    assert user_trade_market(_tracked("Futures", None)) == "Futures"
+
+
+def test_close_fill_ok_with_a_spot_source_regardless_of_the_stored_key():
+    assert user_trade_close_fill_ok(_tracked("Futures", "Spot")) is False
+    assert user_trade_close_fill_ok(_tracked("Spot", "Futures")) is True
+    assert user_trade_close_fill_ok(_tracked("Futures", "Futures")) is True
+    assert user_trade_close_fill_ok(_tracked("Futures", None)) is False
+
+
 def test_user_trade_market_defaults_a_legacy_row_to_futures():
     assert user_trade_market(_trade(None)) == "Futures"
     assert user_trade_market(_trade("")) == "Futures"

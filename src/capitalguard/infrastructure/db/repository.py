@@ -46,9 +46,16 @@ from capitalguard.infrastructure.market.market_venue import index_market as _ind
 
 
 def user_trade_market(trade) -> str:
-    """The venue key market of a user trade: its stored market ('Futures'/'Spot') or, for a legacy NULL row, Futures
-    (the behaviour before the column existed)."""
+    """The venue key market of a user trade. A tracked trade reads its SOURCE recommendation's market (owner
+    decision: the source holds the truth, so old rows keyed Futures with a Spot source are read as Spot with no row
+    edits). Untracked rows, a missing source row, or a source with a NULL/empty market fall back to the stored
+    market, and a legacy NULL/empty stored market means Futures (the behaviour before the column existed)."""
     from capitalguard.infrastructure.market.market_venue import canonical_market
+    src = getattr(trade, "source_recommendation", None)
+    if src is not None:
+        raw = getattr(src, "market", None)
+        if raw is not None and str(getattr(raw, "value", raw)).strip() != "":
+            return canonical_market(raw)
     stored = getattr(trade, "market", None)
     if stored is None or str(stored).strip() == "":
         return "Futures"
