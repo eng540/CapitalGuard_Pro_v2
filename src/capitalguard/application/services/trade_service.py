@@ -81,6 +81,9 @@ def _parse_int_user_id(user_id: Any) -> Optional[int]:
 # ---------------------------
 # TradeService Class
 # ---------------------------
+_WATCH_REPLAY_TASKS: set = set()  # strong references so a background replay is never garbage-collected mid-run
+
+
 class TradeService:
     """
     [R3 Facade]
@@ -466,7 +469,33 @@ class TradeService:
     # --- 6. PROXIES ---
     async def create_and_publish_recommendation_async(self, *args, **kwargs): return await self.creation_service.create_and_publish_recommendation_async(*args, **kwargs)
     async def create_trade_from_forwarding_async(self, *args, **kwargs): return await self.creation_service.create_trade_from_forwarding_async(*args, **kwargs)
-    async def create_watch_from_review_async(self, *args, **kwargs): return await self.creation_service.create_watch_from_review_async(*args, **kwargs)
+    @staticmethod
+    def watch_replay_enabled() -> bool:
+        """M4.3 flag: absence means OFF (read at call time; a restart is the only switch)."""
+        import os
+        return os.getenv("WATCH_REPLAY_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+    async def create_watch_from_review_async(self, *args, **kwargs):
+        result = await self.creation_service.create_watch_from_review_async(*args, **kwargs)
+        if result.get('success') and result.get('trade_id') and self.watch_replay_enabled():
+            # The ONLY caller of the WATCH replay. Same pattern as the arrival capture: fire in a background task AFTER the
+            # creating transaction commits (the replay reads the row in its own session), never inside it.
+            import asyncio
+            from sqlalchemy import event as _sa_event
+            item_id = int(result['trade_id'])
+
+            def _fire(_session):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                task = loop.create_task(self.lifecycle_service.replay_watch_item_async(item_id))
+                _WATCH_REPLAY_TASKS.add(task)
+                task.add_done_callback(_WATCH_REPLAY_TASKS.discard)
+                task.add_done_callback(lambda t: t.cancelled() or t.exception() is None or logger.warning(
+                    "WATCH replay task failed (%s)", type(t.exception()).__name__))
+            _sa_event.listen(kwargs["db_session"], "after_commit", _fire, once=True)
+        return result
     async def create_trade_from_recommendation(self, *args, **kwargs): return await self.creation_service.create_trade_from_recommendation(*args, **kwargs)
     
     async def close_user_trade_async(self, *args, **kwargs): return await self.lifecycle_service.close_user_trade_async(*args, **kwargs)
