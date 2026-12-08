@@ -485,6 +485,7 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     tsh._unregister_pid(preview["pid"])
     await query.answer()
     await show_review_card(update, context)
+    log.info("text_signal_approve_entry: review card shown, returning state AWAITING_REVIEW")
     return AWAITING_REVIEW
 
 
