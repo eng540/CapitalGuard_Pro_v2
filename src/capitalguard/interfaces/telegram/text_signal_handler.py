@@ -301,6 +301,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>",
         f"الدخول: <code>{entry}</code>",
     ]
+    if preview.get("entry_resolved_from_market"):
+        lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس رقمًا قرأته من النص. عدّله بزر «الدخول» إن أردت رقمًا آخر.")
     if preview.get("entry_note"):
         lines.append(f"ℹ️ {_h(str(preview['entry_note']))}")
     lines += [
@@ -640,6 +642,8 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
         return
     preview[field] = value
     preview["awaiting_field"] = None
+    if field == "entry":
+        preview.pop("entry_resolved_from_market", None)  # a number the analyst typed is not a candle price
     _unregister_edit_prompt(message.chat_id, reply_to.message_id)
     card_id = preview.get("card_message_id")
     if card_id:
