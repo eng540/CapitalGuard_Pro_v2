@@ -682,6 +682,21 @@ def _already_seen(update_id) -> bool:
     return False
 
 
+def _update_diag(data) -> tuple:
+    """(update kind, callback-data prefix) for the webhook log. Only the kind and the first two ':' segments of a
+    callback's data (at most 24 chars); never message text, ids or tokens."""
+    if not isinstance(data, dict):
+        return "invalid", ""
+    cq = data.get("callback_query")
+    if isinstance(cq, dict):
+        raw = str(cq.get("data") or "")
+        return "callback_query", ":".join(raw.split(":")[:2])[:24]
+    for k in ("message", "edited_message", "channel_post", "my_chat_member"):
+        if k in data:
+            return k, ""
+    return "other", ""
+
+
 @app.post("/webhook/telegram")
 async def telegram_webhook(
     request: Request,
@@ -700,12 +715,16 @@ async def telegram_webhook(
     if ptb_app:
         try:
             data = await request.json()
+            _kind, _prefix = _update_diag(data)
             if _already_seen(data.get("update_id")):
+                log.info("webhook: update kind=%s data_prefix=%s duplicate_skipped=True", _kind, _prefix)
                 return {"status": "ok"}
+            if _prefix:
+                log.info("webhook: update kind=%s data_prefix=%s duplicate_skipped=False", _kind, _prefix)
             update = Update.de_json(data, ptb_app.bot)
             await ptb_app.process_update(update)
         except Exception as _e:
-            log.error("Error processing Telegram update in webhook. (%s)", type(_e).__name__)
+            log.error("Error processing Telegram update in webhook. (%s) kind=%s data_prefix=%s", type(_e).__name__, locals().get("_kind"), locals().get("_prefix"))
     return {"status": "ok"}
 
 @app.get("/")
