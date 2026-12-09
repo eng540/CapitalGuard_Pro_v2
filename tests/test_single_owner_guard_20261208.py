@@ -78,7 +78,8 @@ STATUS_WRITES = {
     "application/services/historical_evidence_ingestion_service.py": 1,
     "application/services/publication_outbox_service.py": 4,
     REPLAY: 13,
-    LIFE: 16,   # M3 retro: +1, the REPLAY branch of the personal activation writer (PENDING_ACTIVATION -> ACTIVATED at the real entry time)
+    LIFE: 17,   # M3 retro: +1, the REPLAY branch of the personal activation writer (PENDING_ACTIVATION -> ACTIVATED at the real entry time);
+    #           +1, cancel_retro_user_trade (the orphan row of a rejected retry -> CANCELLED by the one writer, explicit keyed event)
 }
 
 
