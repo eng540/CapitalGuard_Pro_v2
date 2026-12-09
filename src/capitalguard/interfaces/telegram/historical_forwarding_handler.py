@@ -8,7 +8,7 @@ import os
 import re
 from collections import Counter
 from decimal import Decimal
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from telegram import ReplyParameters, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -779,7 +779,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             if watch_offer is not None:
                 allowed_actions = watch_card_actions(watch_offer)   # M3: the explicit second choice (v4.1 4d-1); no default, nothing is created until one is pressed
                 if batch:
-                    batch.metadata_json = {**dict(batch.metadata_json or {}), "watch_offer": watch_offer}
+                    batch.metadata_json = {**dict(batch.metadata_json or {}), "watch_offer": watch_offer,
+                                           "card_issued_at": datetime.now(timezone.utc).isoformat()}   # policy slice A: the 30-minute card validity counts from the card's issue
             source_label = metadata.get("source_title") or "المصدر"
             if _edit_allowed(progression_items):
                 edit_offer = _edit_offer_for_single_card(session, parsed_results if preview.total_records == 1 else [], source_label)
@@ -1920,6 +1921,15 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
         published_dt = datetime.fromisoformat(str(published)) if published else None
     except ValueError:
         published_dt = None
+    now = datetime.now(timezone.utc)
+    if eligibility_stale(published_dt, now):            # policy slice A: 12 h eligibility from the publish time; a refusal writes nothing
+        await query.answer()
+        await query.message.reply_text("⚠️ تجاوزت التوصية أهلية الـ12 ساعة منذ نشرها. لم يُنشأ شيء.")
+        return
+    if card_validity_expired(metadata, batch, now):     # policy slice A: 30-minute card validity from the issue stamp
+        await query.answer()
+        await query.message.reply_text("⚠️ انتهت صلاحية البطاقة (30 دقيقة من إصدارها). لم يُنشأ شيء.")
+        return
     trade_service = get_service(context, "trade_service", TradeService)
     result = await trade_service.create_watch_from_review_async(
         user_id=str(db_user.telegram_user_id), trade_data=offer["reading"], original_text=offer.get("raw_text"),
@@ -1971,11 +1981,46 @@ def watch_card_actions(offer: dict) -> list:
     return ["WATCH", "DISMISS"]
 
 
+ELIGIBILITY_HOURS = 12          # policy slice A (v4.1): both presses adopt only within 12 h of the publish time
+CARD_VALIDITY_MINUTES = 30      # … and only while the card itself is fresh
+
+
+def eligibility_stale(published_at, now) -> str | None:
+    """Policy slice A: after ELIGIBILITY_HOURS from the publish time a recommendation is no longer adoptable (both presses refuse).
+    A missing publish time is NOT decided here: the personal side has its own refusal for it, the watch side never required one."""
+    if published_at is None:
+        return None
+    if published_at.tzinfo is None:
+        published_at = published_at.replace(tzinfo=timezone.utc)
+    return "ELIGIBILITY_EXPIRED" if now - published_at > timedelta(hours=ELIGIBILITY_HOURS) else None
+
+
+def card_issued_at(metadata, batch):
+    """The card's issue stamp. Batches from before the stamp fall back to the batch row's creation: the card was issued with it."""
+    raw = (metadata or {}).get("card_issued_at")
+    try:
+        issued = datetime.fromisoformat(str(raw)) if raw else None
+    except ValueError:
+        issued = None
+    if issued is None:
+        issued = getattr(batch, "created_at", None)
+    if issued is not None and issued.tzinfo is None:
+        issued = issued.replace(tzinfo=timezone.utc)
+    return issued
+
+
+def card_validity_expired(metadata, batch, now) -> bool:
+    issued = card_issued_at(metadata, batch)
+    return issued is not None and now - issued > timedelta(minutes=CARD_VALIDITY_MINUTES)
+
+
 def personal_staleness(published_at, now) -> str | None:
     """The 180 s LIVE_STALE age rule is REMOVED (owner ruling, telegram 84812751: the criterion is a recommendation still open with a
-    fresh simulation, which the gate and the gap walk decide; the 12 h eligibility and 30-minute card validity arrive with the policy PR).
-    Only a missing publish time stays a refusal. Returns a refusal code or None."""
-    return "PUBLISH_TIME_MISSING" if published_at is None else None
+    fresh simulation, which the gate and the gap walk decide). Policy slice A adds the 12 h eligibility from the publish time here.
+    Only a missing publish time stays a refusal of its own. Returns a refusal code or None."""
+    if published_at is None:
+        return "PUBLISH_TIME_MISSING"
+    return eligibility_stale(published_at, now)
 
 
 async def personal_gate_facts(db_session, offer: dict, now, provider=None, close_percents=None):
@@ -2144,12 +2189,22 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
     except ValueError:
         published_dt = None
     now = datetime.now(timezone.utc)
-    stale = personal_staleness(published_dt, now)
-    if stale:
-        await query.answer()
-        text = "انتهت صلاحيتها كإشارة حية؛ يمكنك مراقبتها فقط." if stale == "LIVE_STALE" else "وقت النشر مجهول؛ لا تُنشأ صفقة شخصية."
-        await query.message.reply_text(f"⚠️ {text} لم يُنشأ شيء.")
-        return
+    if retry_item is None:      # policy slice A: the 12 h eligibility and the 30-minute card validity govern the FIRST press; a retry settles a row the owner already chose inside those windows
+        stale = personal_staleness(published_dt, now)
+        if stale:
+            await query.answer()
+            if stale == "ELIGIBILITY_EXPIRED":
+                text = "تجاوزت التوصية أهلية الـ12 ساعة منذ نشرها."
+            elif stale == "LIVE_STALE":
+                text = "انتهت صلاحيتها كإشارة حية؛ يمكنك مراقبتها فقط."
+            else:
+                text = "وقت النشر مجهول؛ لا تُنشأ صفقة شخصية."
+            await query.message.reply_text(f"⚠️ {text} لم يُنشأ شيء.")
+            return
+        if card_validity_expired(metadata, batch, now):
+            await query.answer()
+            await query.message.reply_text("⚠️ انتهت صلاحية البطاقة (30 دقيقة من إصدارها). لم يُنشأ شيء.")
+            return
     try:
         candidate = from_reading(offer["reading"], original_published_at=published_dt, channel_info=offer.get("channel"), source_kind="FORWARD", source_text=offer.get("raw_text"))
     except CandidateError:

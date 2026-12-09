@@ -100,7 +100,7 @@ def _press(monkeypatch, s, life, tid, sig, candles, targets=None, reading=None, 
     rd = dict(reading or READING)
     rd["targets"] = targets or T50
     run = {"signal_id": sig.id, "replay_run_id": RUN_ID, "coverage_end": _end().isoformat(), "lifecycle_status": "ACTIVE_POSITION"}
-    offer = {"reading": rd, "published_at": (_end() - 10 * M).isoformat(), "channel": {"id": -100555, "title": "C"}, "raw_text": "t", "run": run}
+    offer = {"reading": rd, "published_at": (fa.NOW0 - 10 * M).isoformat(), "channel": {"id": -100555, "title": "C"}, "raw_text": "t", "run": run}   # published_at is young: these tests exercise the walk, not the 12h window (a long GAP would otherwise age the publish past it)
     b = batch or _batch(s, u, offer=offer)
     svc = _svc()
     svc.lifecycle_service = life
