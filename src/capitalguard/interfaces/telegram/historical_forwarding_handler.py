@@ -1912,7 +1912,7 @@ _GATE_REASON_AR = {
 _PERSONAL_LIFECYCLE = {"ACTIVE_POSITION": "ACTIVE", "PENDING_ORDER": "PENDING_ENTRY"}     # the engine's words -> the gate's words
 
 
-def watch_card_actions(offer: Dict[str, Any]) -> List[str]:
+def watch_card_actions(offer: dict) -> list:
     """Buttons for a card with a watch offer: PERSONAL only when the market is stated (never an assumed one)."""
     if (offer.get("reading") or {}).get("market"):
         return ["WATCH", "PERSONAL", "DISMISS"]
