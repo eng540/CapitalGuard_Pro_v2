@@ -72,7 +72,7 @@ def test_an_assumed_market_follow_creates_the_item_but_tracks_nothing(registry, 
     assert md["watch_deferred"]["trade_id"] == row.id and "watch_result" not in md and md["watch_offer"]["run"]["replay_run_id"] == 9
     kb = q.message.reply_text.await_args.kwargs["reply_markup"]
     data = [btn.callback_data for r in kb.inline_keyboard for btn in r]
-    assert data == [f"pos:mkt:F:{row.id}:{b.id}", f"pos:mkt:S:{row.id}:{b.id}"] and all(len(d.encode()) <= 64 for d in data)
+    assert data == [f"pos:mkt:F:{row.id}:{b.id}"] and all(len(d.encode()) <= 64 for d in data)     # Futures only (Spot hidden until 1c)
     assert "بانتظار تأكيد السوق" in q.message.reply_text.await_args.args[0]
 
 
@@ -104,7 +104,36 @@ def test_a_second_press_makes_no_second_row_and_still_offers_the_confirm_button(
     assert s.query(UserTrade).count() == 1
     assert "بانتظار تأكيد السوق" in q2.answer.await_args.args[0]
     kb = q2.message.reply_text.await_args.kwargs["reply_markup"]
-    assert f"pos:mkt:F:{row.id}:{b.id}" in [btn.callback_data for r in kb.inline_keyboard for btn in r]
+    assert [btn.callback_data for r in kb.inline_keyboard for btn in r] == [f"pos:mkt:F:{row.id}:{b.id}"]     # Futures only: no Spot button
+    assert "Spot" in q2.message.reply_text.await_args.args[0] and "قريبًا" in q2.message.reply_text.await_args.args[0]
+
+
+def test_the_follow_message_offers_no_spot_button_and_says_spot_is_coming_soon(registry, monkeypatch):
+    s, u, b, row, q = _deferred(registry, monkeypatch, 884010)
+    kb = q.message.reply_text.await_args.kwargs["reply_markup"]
+    data = [btn.callback_data for r in kb.inline_keyboard for btn in r]
+    assert data == [f"pos:mkt:F:{row.id}:{b.id}"] and not any(":S:" in d for d in data)
+    assert "Spot" in q.message.reply_text.await_args.args[0] and "قريبًا" in q.message.reply_text.await_args.args[0]
+    from capitalguard.interfaces.telegram.keyboards import build_user_trade_control_keyboard
+    personal = build_user_trade_control_keyboard(row.id, "WATCHLIST", market_assumed=True)     # a personal assumed row keeps both buttons
+    assert any(":S:" in btn.callback_data for r in personal.inline_keyboard for btn in r)
+
+
+def test_a_deferred_item_whose_run_ended_two_days_ago_confirms_as_partial_with_its_event(registry, monkeypatch):
+    s = registry()
+    u, _ = _analyst(s, 884011)
+    offer = _assumed_offer()
+    offer["run"]["coverage_end"] = (datetime.now(timezone.utc) - timedelta(days=2)).replace(second=0, microsecond=0).isoformat()
+    b = _batch(s, u, offer=offer)
+    _press(monkeypatch, s, u, b.id)
+    row = s.query(UserTrade).one()
+    q, alerts, _ = _confirm(monkeypatch, s, u, f"pos:mkt:F:{row.id}:{b.id}")           # same market (Futures): the only confirm offered
+    s.refresh(row); s.refresh(b)
+    assert row.market_assumed is False and row.market == "Futures" and row.replay_marker_at is None      # PARTIAL: no marker, live tracking from now
+    assert b.metadata_json["watch_result"]["gap"] == "PARTIAL" and b.metadata_json["watch_result"]["boundary"] is None
+    assert b.metadata_json["watch_result"]["trade_id"] == row.id
+    assert [e.event_type for e in s.query(UserTradeEvent).filter(UserTradeEvent.user_trade_id == row.id)].count("WATCH_REPLAY_PARTIAL") == 1
+    assert row.id in _ids(s)                                                            # it is in the index
 
 
 def test_confirm_starts_tracking_once_from_the_stored_run(registry, monkeypatch):

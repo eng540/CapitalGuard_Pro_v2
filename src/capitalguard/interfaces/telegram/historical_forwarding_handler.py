@@ -1725,7 +1725,7 @@ def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str
 
 
 def _follow_deferred_text(item_id: int) -> str:
-    return f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}\nبانتظار تأكيد السوق"
+    return f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}\nبانتظار تأكيد السوق\nالسوق الفوري (Spot): قريبًا"
 
 
 def _find_follow_batch(db_session, user_id: int, batch_id: int, trade_id: int):

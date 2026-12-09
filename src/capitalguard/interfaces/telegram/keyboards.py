@@ -532,7 +532,9 @@ def _market_confirm_row(trade_id: int, batch_id: Optional[int] = None) -> list:
 
 
 def build_watch_market_confirm_keyboard(trade_id: int, batch_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([_market_confirm_row(trade_id, batch_id)])
+    """A followed (WATCH) item offers Futures only until the Spot run exists (item 1c): the Spot button is hidden, never shown and refused
+    (v4.1 line 205). The message text says Spot is coming soon."""
+    return InlineKeyboardMarkup([_market_confirm_row(trade_id, batch_id)[:1]])
 
 
 def build_user_trade_control_keyboard(trade_id: int, orm_status_value: str, market_assumed: bool = False) -> InlineKeyboardMarkup:
