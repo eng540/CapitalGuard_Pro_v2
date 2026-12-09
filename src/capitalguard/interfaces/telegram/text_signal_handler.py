@@ -538,6 +538,15 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         _register_edit_prompt(query.message.chat_id, prompt.message_id, pid, field)
         return
+    if action == "skip":      # v4.1 4e-7: the optional edit reason is skipped; stored empty, never required
+        preview["edit_reason"] = ""
+        _unregister_edit_prompt(query.message.chat_id, query.message.message_id)
+        await query.answer()
+        try:
+            await query.message.delete()
+        except Exception as exc:
+            log.debug("text-signal edit-reason prompt delete failed: error_type=%s", type(exc).__name__)
+        return
     if action == "back":
         preview["awaiting_field"] = None
         _unregister_pid(pid)
@@ -585,6 +594,16 @@ async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, previe
     context.user_data[PREVIEW_KEY] = preview
     sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
     preview["card_message_id"] = getattr(sent, "message_id", None)
+
+
+async def send_edit_reason_prompt(message, preview: Dict[str, Any]) -> None:
+    """v4.1 4e-7 (owner item 4): after the draft card, ONE optional prompt. A reply is stored in preview['edit_reason'] (written to the
+    edit log by record_forward_edit); the skip button stores it empty. Nothing here blocks the edit."""
+    pid = preview["pid"]
+    prompt = await message.reply_html(
+        "اكتب سبب التعديل (اختياري) أو تجاوز",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تجاوز", callback_data=f"txtrec:skip:{pid}")]]))
+    _register_edit_prompt(message.chat_id, prompt.message_id, pid, "edit_reason")
 
 
 def forward_preview_from_reading(raw_text: str, reading: Dict[str, Any], message_id: Optional[int], published_at,
@@ -749,6 +768,8 @@ def validate_field_input(field: str, text: str):
         return (value, None) if value is not None else (None, "رافعة غير صالحة (عدد صحيح 1..125).")
     if field == "notes":
         return (raw, None) if raw else (None, "ملاحظة فارغة.")
+    if field == "edit_reason":
+        return (raw[:500], None) if raw else (None, "سبب فارغ.")
     return None, "حقل غير معروف."
 
 
@@ -800,7 +821,7 @@ def register_text_signal_handlers(app: Application) -> None:
     from capitalguard.infrastructure.db.uow import uow_transaction
     from capitalguard.interfaces.telegram.auth import require_active_user
     guarded = uow_transaction(require_active_user(text_signal_callback))
-    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|hist|no|fw|rr):"), group=1)
+    app.add_handler(CallbackQueryHandler(guarded, pattern=r"^txtrec:(ed|ot|mk|back|skip|hist|no|fw|rr):"), group=1)
     app.add_handler(
         MessageHandler(
             filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _PREVIEW_EDIT_REPLY,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import contextlib
 import contextvars
 import logging
 import json
@@ -147,6 +148,17 @@ class _FuturesUnavailable(BaseException):
 
 
 _SERIES_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("historical_replay_series_override", default=None)
+
+
+@contextlib.contextmanager
+def series_override(market: str):
+    """The existing ContextVar mechanism as a with-block (item 1c: a followed item's CONFIRMED market). Every _fetch_market caller inside it,
+    also inside asyncio.to_thread (the thread gets a copy of the context), sees `market`; outside it nothing changes."""
+    token = _SERIES_OVERRIDE.set(market)
+    try:
+        yield
+    finally:
+        _SERIES_OVERRIDE.reset(token)
 
 
 class _FuturesDetectorProvider:

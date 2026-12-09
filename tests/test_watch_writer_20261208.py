@@ -65,7 +65,7 @@ def test_the_hinge_dedup_runs_with_the_candidate_channel_and_a_duplicate_writes_
 def test_watch_row_reaches_the_tracking_index_marked_watch(registry):
     s = registry()
     analyst, _ = _analyst(s, 880805)
-    assert _watch(s, analyst, _cand()).get("success") is True
+    assert _watch(s, analyst, _cand(market="Spot")).get("success") is True     # a STATED market (owner item 1: an assumed one is not indexed until confirmed)
     rows = [d for d in RecommendationRepository().list_all_active_triggers_data(s) if d["item_type"] == "user_trade"]
     assert len(rows) == 1 and rows[0]["tracking_kind"] == "WATCH"
 

@@ -14,14 +14,23 @@ from tests.test_watch_first_caller_20261208 import _svc
 from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
 from tests.test_reconcile_independent_session import registry  # noqa: F401
 
-END = (datetime.now(timezone.utc) - timedelta(seconds=30)).replace(second=0, microsecond=0)   # a fresh card: inside the gap threshold
+NOW0 = datetime.now(timezone.utc)
+END = (NOW0 - timedelta(seconds=30)).replace(second=0, microsecond=0)   # a fresh card: inside the gap threshold
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW0 if tz is not None else NOW0.replace(tzinfo=None)
 
 
 @pytest.fixture(autouse=True)
-def _fresh_end():
-    # END is taken at execution time, so a slow collection can never push the press past the gap threshold
-    global END
-    END = (datetime.now(timezone.utc) - timedelta(seconds=30)).replace(second=0, microsecond=0)
+def _fresh_end(monkeypatch):
+    # The press clock is frozen together with END: a slow or loaded run can never push the press past the gap threshold.
+    global NOW0, END
+    NOW0 = datetime.now(timezone.utc)
+    END = (NOW0 - timedelta(seconds=30)).replace(second=0, microsecond=0)
+    monkeypatch.setattr(h, "datetime", _FrozenDatetime)
     yield
 
 
