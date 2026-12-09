@@ -1,5 +1,5 @@
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from decimal import Decimal
 from datetime import timezone
 from sqlalchemy.orm import Session
@@ -28,9 +28,15 @@ class PerformanceRepository:
             return {"total_logged": total_logged, "direct_input_logged": direct_logged, "forward_logged": max(total_logged - direct_logged, 0), "activated": activated, "closed_activated": closed_activated}
         except Exception as e:
             log.error(f"Error calculating funnel metrics for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
-    def get_activated_portfolio_summary(self, user_id: int) -> Dict[str, Any]:
+    def get_activated_portfolio_summary(self, user_id: int, watched_channel_id: Optional[int] = None) -> Dict[str, Any]:
+        """The one owner of the closed-activated performance selection (CLOSED, activated, priced, personal) and of
+        its cumulative sum and basis split. watched_channel_id scopes the SAME selection to one watched channel
+        («محافظ القنوات»); no caller re-implements any part of it."""
         try:
-            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None)).cte("activated_closed_trades")
+            conditions = [UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.isnot(None)]
+            if watched_channel_id is not None:
+                conditions.append(UserTrade.watched_channel_id == watched_channel_id)
+            cte = select(UserTrade.pnl_percentage, UserTrade.pnl_basis).where(*conditions).cte("activated_closed_trades")
             stmt = select(
                 func.count(cte.c.pnl_percentage).label("total_trades"),
                 func.sum(case((cte.c.pnl_percentage > 0, 1), else_=0)).label("winning_trades"),

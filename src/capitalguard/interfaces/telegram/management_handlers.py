@@ -772,6 +772,84 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
 async def portfolio_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     await PortfolioController.show_hub(update, context, db_session, db_user)
 
+def _channel_open_counts(trades):
+    """Group personal trades by their watched channel: per channel, the not-yet-closed counts only. Closed-trade
+    performance (selection, wins/losses, cumulative sum, basis split) is NEVER recomputed here — PerformanceService
+    is its one owner; this handler consumes get_trader_performance_report(watched_channel_id=...)."""
+    counts = {}
+    for t in trades:
+        ch = t.watched_channel      # never None here: the read excludes channel-less (direct) trades
+        c = counts.setdefault(ch.id, {"title": ch.channel_title or str(ch.telegram_channel_id), "pending": 0, "activated": 0})
+        if t.status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
+            c["pending"] += 1
+        elif t.status == UserTradeStatusEnum.ACTIVATED:
+            c["activated"] += 1
+    return counts
+
+@uow_transaction
+@require_active_user
+async def channel_portfolios_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
+    """«محافظ القنوات» (policy PR slice C, v4.1): one portfolio per channel. The trader opens this view and enters each
+    channel's portfolio through its button. Personal trades only; channel-less (direct) trades live in «صفقاتي»."""
+    trades = RecommendationRepository().get_personal_trades_for_channel_portfolios(db_session, db_user.id)
+    counts = _channel_open_counts(trades)
+    if not counts:
+        await update.message.reply_text("🗂 محافظ القنوات\nلا محافظ قنوات بعد.")
+        return
+    perf = get_service(context, "performance_service", PerformanceService)
+    lines = ["🗂 محافظ القنوات"]
+    buttons = []
+    for cid in sorted(counts, key=lambda i: counts[i]["title"] or ""):
+        c = counts[cid]
+        report = perf.get_trader_performance_report(db_session, db_user.id, watched_channel_id=cid)
+        closed = report.get("total_trades")
+        closed_txt = str(closed) if isinstance(closed, int) else "غير متاح"
+        lines.append(f"• {c['title']} — مفتوحة {c['pending'] + c['activated']} / مغلقة {closed_txt}")
+        buttons.append([InlineKeyboardButton(c["title"], callback_data=f"chpf:{cid}")])
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+
+@uow_transaction
+async def on_channel_portfolio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
+    """Enters one channel's portfolio. The read is scoped to the pressing user, so a button never shows someone else's."""
+    query = update.callback_query
+    try:
+        _, cid_txt = (query.data or "").split(":")
+        cid = int(cid_txt)
+    except (ValueError, AttributeError):
+        await query.answer()
+        return
+    if db_user is None:
+        await query.answer()
+        return
+    trades = RecommendationRepository().get_personal_trades_for_channel_portfolios(db_session, db_user.id)
+    a = _channel_open_counts(trades).get(cid)
+    if a is None:
+        await query.answer("لا محفظة لهذه القناة.", show_alert=True)
+        return
+    perf = get_service(context, "performance_service", PerformanceService)
+    report = perf.get_trader_performance_report(db_session, db_user.id, watched_channel_id=cid)
+    await query.answer()
+    if report.get("error"):
+        await query.edit_message_text(
+            f"🗂 محفظة قناة {a['title']}\n"
+            f"🟡 بانتظار التفعيل: {a['pending']}\n"
+            f"🟢 مفعّلة: {a['activated']}\n"
+            "⚫ مغلقة بعد التفعيل: تعذر حساب الأداء"
+        )
+        return
+    # D2 option A: the closed-trade sum mixes valuation bases; the mix is stated next to it, never hidden.
+    legacy = int(report.get("legacy_trades") or 0) + int(report.get("incomplete_trades") or 0)
+    weighted = int(report.get("weighted_trades") or 0)
+    basis_note = f"\n⚖️ يشمل المجموع {legacy} صفقة مقيّمة بآخر خروج فقط و{weighted} موزونة الحجم." if legacy > 0 else ""
+    await query.edit_message_text(
+        f"🗂 محفظة قناة {a['title']}\n"
+        f"🟡 بانتظار التفعيل: {a['pending']}\n"
+        f"🟢 مفعّلة: {a['activated']}\n"
+        f"⚫ مغلقة بعد التفعيل: {report['total_trades']} — رابحة {report['winning_trades']} / خاسرة {report['losing_trades']}\n"
+        f"📈 مجموع نسب الصفقات المغلقة: {report['aggregate_score']}"
+        f"{basis_note}"
+    )
+
 @uow_transaction
 @require_active_user
 async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
@@ -899,6 +977,9 @@ def register_management_handlers(app: Application):
 
     # A6: answers to the weekly PENDING awareness notice (Cancel / Continue monitoring).
     app.add_handler(CallbackQueryHandler(on_pending_reminder_callback, pattern=r"^pending_reminder:(cancel|continue):\d+$"), group=1)
+
+    # «محافظ القنوات» (policy PR slice C): entering one channel's portfolio from the /channelportfolios list.
+    app.add_handler(CallbackQueryHandler(on_channel_portfolio_callback, pattern=r"^chpf:\d+$"), group=1)
 
     # Standard Protected Handlers
     app.add_handler(CallbackQueryHandler(on_callback, pattern=rf"^(?:{CallbackNamespace.MGMT.value}|{CallbackNamespace.RECOMMENDATION.value}|{CallbackNamespace.POSITION.value}|{CallbackNamespace.EXIT_STRATEGY.value}|{CallbackNamespace.PUBLICATION.value}):"), group=1)

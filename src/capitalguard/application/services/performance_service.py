@@ -1,13 +1,13 @@
 import logging
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from sqlalchemy.orm import Session
 from capitalguard.infrastructure.db.performance_repository import PerformanceRepository
 log = logging.getLogger(__name__)
 class PerformanceService:
     def __init__(self, repo_class: type[PerformanceRepository]): self.repo_class = repo_class
-    def get_trader_performance_report(self, session: Session, user_id: int) -> Dict[str, Any]:
-        repo = self.repo_class(session); summary = repo.get_activated_portfolio_summary(user_id)
+    def get_trader_performance_report(self, session: Session, user_id: int, watched_channel_id: Optional[int] = None) -> Dict[str, Any]:
+        repo = self.repo_class(session); summary = repo.get_activated_portfolio_summary(user_id, watched_channel_id=watched_channel_id)
         if summary.get("error"):
             log.error(f"Failed to get performance report for user {user_id}: {summary.get('error')}"); return {"error": "Failed to calculate performance data."}
         total_trades = summary.get("total_trades", 0); winning_trades = summary.get("winning_trades", 0)
