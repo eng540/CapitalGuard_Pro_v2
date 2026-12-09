@@ -164,24 +164,40 @@ def _schedule_arrival_after_commit(db_session, trade_id, asset, market, post_tim
     event.listen(db_session, "after_commit", _fire, once=True)
 
 
-def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: Any) -> Dict[str, Any]:
+def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: Any, allow_watch: bool = False) -> Dict[str, Any]:
     """One-tap market confirm (M2): the owner of a personal trade whose market was ASSUMED says Futures or Spot.
     Same market: only market_assumed becomes False. A flip to Spot: the stored arrival was read from Futures candles, so it
     is dropped (the one declared exception to write-once, by a Core UPDATE) and re-captured on Spot candles at the SAME
-    post time (the stored arrival_at) after the commit. Anything else (unknown market, other user's row, not assumed,
-    watch row) changes nothing. Returns {ok, changed, recapture}; the caller commits."""
+    post time (the stored arrival_at) after the commit. A WATCH item (owner item 1b) is confirmed the same way but only to the market
+    it already has; a flip, an expired item or one no longer WATCHLIST is refused with a reason. Anything else (unknown market,
+    other user's row) changes nothing. Returns {ok, changed, recapture}; the caller commits."""
     chosen = _stored_market(market)
     if chosen is None:
         return {"ok": False, "reason": "bad_market"}
     from sqlalchemy import update
     row = db_session.execute(select(UserTrade).where(UserTrade.id == trade_id, UserTrade.user_id == user_id)).scalar_one_or_none()
-    if row is None or not row.is_personal:
+    if row is None:
         return {"ok": False, "reason": "not_found"}
+    watch = not row.is_personal
+    if watch and not allow_watch:   # the caller proves the follow batch (owner, trade, deferred) before a WATCH row may be confirmed
+        return {"ok": False, "reason": "not_found"}
+    if watch:   # owner item 1b: the owner of a WATCH item confirms its market (the only way an unconfirmed item starts to be tracked)
+        from capitalguard.application.services.alert_service import WATCH_MAX_AGE
+        from datetime import datetime, timezone
+        if row.status != UserTradeStatusEnum.WATCHLIST:
+            return {"ok": False, "reason": "not_watching", "watch": True}
+        published = row.original_published_at
+        if published is not None and published.tzinfo is None:
+            published = published.replace(tzinfo=timezone.utc)
+        if published is not None and datetime.now(timezone.utc) - published > WATCH_MAX_AGE:   # a stale button must not put an expired item in the index
+            return {"ok": False, "reason": "expired", "watch": True}
     if row.status == UserTradeStatusEnum.CLOSED:  # a stale button tapped after the trade closed must not rewrite its market
         return {"ok": False, "reason": "closed"}
     if row.market_assumed is not True:
-        return {"ok": True, "changed": False, "recapture": False}
+        return {"ok": True, "changed": False, "recapture": False, **({"watch": True} if watch else {})}
     current = _stored_market(row.market) or "Futures"
+    if watch and chosen != current:   # a flip to Spot needs its own run and marker (1c): not done here, nothing is written
+        return {"ok": False, "reason": "watch_flip_pending", "watch": True}
     values: Dict[str, Any] = {"market_assumed": False}
     post_time, recapture = row.original_published_at, False
     if chosen != current:
@@ -198,7 +214,8 @@ def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: A
         return {"ok": True, "changed": False, "recapture": False}
     if recapture:
         _schedule_arrival_after_commit(db_session, trade_id, asset, chosen, post_time)
-    return {"ok": True, "changed": chosen != current, "recapture": recapture, "asset": asset, "old_market": current}
+    return {"ok": True, "changed": chosen != current, "recapture": recapture, "asset": asset, "old_market": current,
+            **({"watch": True, "confirmed": True} if watch else {})}   # only a WATCH item needs the index refresh and the deferred start; personal results are unchanged
 
 
 def _arrival_fields(trade_data: Dict[str, Any]) -> Dict[str, Any]:

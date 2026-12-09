@@ -67,6 +67,8 @@ if False:
     from .lifecycle_service import LifecycleService
     from .price_service import PriceService
 
+from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
+
 log = logging.getLogger(__name__)
 WATCH_MAX_AGE = timedelta(days=30)   # M3: a WATCH item older than this (from the original post time) ends CANCELLED/EXPIRED
 
@@ -1176,6 +1178,8 @@ class AlertService:
 
             elif isinstance(item_orm, UserTrade):
                 trade = item_orm
+                if is_unconfirmed_watch(trade):   # owner item 1: an unconfirmed-market WATCH item is not tracked (no index entry, no subscription)
+                    return None
                 entry_dec = _to_decimal(trade.entry)
                 sl_dec    = _to_decimal(trade.stop_loss)
                 targets_list = [

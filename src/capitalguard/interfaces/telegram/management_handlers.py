@@ -201,6 +201,13 @@ def _list_header(list_type: str) -> str:
     return f"📋 <b>{title}</b>"
 
 
+_CONFIRM_MARKET_REFUSALS = {
+    "expired": "انتهت مدة المتابعة لهذا العنصر.",
+    "not_watching": "لم يعد العنصر قيد المراقبة.",
+    "watch_flip_pending": "تأكيد السوق الفوري لعناصر المتابعة غير متاح بعد.",
+}
+
+
 class PortfolioController:
     
     # --- HUB & LISTS ---
@@ -297,17 +304,28 @@ class PortfolioController:
         """One-tap market confirm (M2). pos:mkt:<F|S>:<trade id>. The service owns the rules (owner, assumed, flip drops and
         recaptures the arrival); this commits, then refreshes the price index for the OLD and the NEW market key."""
         from capitalguard.application.services.creation_service import confirm_user_trade_market
-        choice, trade_id = callback.get_str(0), callback.get_int(1)
+        choice, trade_id, batch_id = callback.get_str(0), callback.get_int(1), callback.get_int(2)
         market = {"F": "Futures", "S": "Spot"}.get(choice or "")
         if market is None or trade_id is None:
             await update.callback_query.answer("⚠️ Invalid.")
             return
-        res = confirm_user_trade_market(db_session, db_user.id, trade_id, market)
+        # A followed (WATCH) item: the button carries its batch id (option c). It is never trusted: the batch must be this user's and its
+        # watch_deferred must name this trade, else the WATCH row is refused as not found (nothing is written).
+        allow_watch = False
+        if batch_id is not None:
+            from capitalguard.interfaces.telegram.historical_forwarding_handler import verify_deferred_follow
+            allow_watch = verify_deferred_follow(db_session, db_user, trade_id, batch_id)
+        res = confirm_user_trade_market(db_session, db_user.id, trade_id, market, allow_watch=allow_watch)
         if not res.get("ok"):
-            await update.callback_query.answer("⚠️ Not found.")
+            await update.callback_query.answer(_CONFIRM_MARKET_REFUSALS.get(res.get("reason"), "⚠️ Not found."), show_alert=bool(res.get("watch")))
             return
+        follow = None
+        if res.get("watch") and res.get("confirmed"):
+            from capitalguard.interfaces.telegram.historical_forwarding_handler import confirm_deferred_follow
+            trade_service = get_service(context, "trade_service", TradeService)
+            follow = await confirm_deferred_follow(db_session, db_user, trade_id, batch_id, getattr(trade_service, "lifecycle_service", None))
         db_session.commit()
-        if res.get("changed"):
+        if res.get("changed") or res.get("confirmed"):    # the ONE index refresh after a confirm (also when a WATCH item keeps its market)
             alerts = (context.bot_data.get("services") or {}).get("alert_service")
             if alerts is not None:
                 try:
@@ -316,6 +334,11 @@ class PortfolioController:
                     alerts.schedule_rebuild_index()
                 except Exception as _exc: _log_swallowed(log, "management_handlers:confirm_market", _exc, level=logging.WARNING)
         await update.callback_query.answer("✅ تم تأكيد السوق")
+        if res.get("watch"):     # a followed item is not a portfolio position: no position card
+            if follow is not None:
+                from capitalguard.interfaces.telegram.historical_forwarding_handler import _follow_confirmation_text
+                await update.callback_query.message.reply_text(_follow_confirmation_text(trade_id, follow[0], follow[1]))
+            return
         return await PortfolioController.show_position(update, context, db_session, db_user, TypedCallback("pos", "sh", ["trade", str(trade_id)]))
 
     @staticmethod
