@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from collections import Counter
+from decimal import Decimal
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -51,6 +52,7 @@ from capitalguard.infrastructure.db.models import (
     HistoricalShadowChannel,
     HistoricalSignal,
     UserTrade,
+    UserTradeStatusEnum,
     UserType,
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
@@ -1690,7 +1692,7 @@ async def spot_flip_verdict(db_session, db_user, trade_id: int, batch_id: int, p
         return None
 
 
-async def _follow_gap_verdict(db_session, run, end, now, provider):
+async def _follow_gap_verdict(db_session, run, end, now, provider, run_id=None, personal=False):
     """Fetch the gap minutes [end, now) and give the one evaluator's verdict, or None when the data is not complete."""
     from datetime import timedelta
     from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
@@ -1710,7 +1712,7 @@ async def _follow_gap_verdict(db_session, run, end, now, provider):
                     for c in candles if end <= (c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)) < now})
     if len(opens) != expected or opens[0] != end:
         return None
-    return LifecycleService.evaluate_follow_gap(db_session, int(run["signal_id"]), candles, now)
+    return LifecycleService.evaluate_follow_gap(db_session, int(run["signal_id"]), candles, now, run_id=run_id, personal=personal)
 
 
 def _follow_gap_partial(db_session, item_id: int, end, why: str):
@@ -1926,9 +1928,12 @@ def personal_staleness(published_at, now) -> str | None:
     return "PUBLISH_TIME_MISSING" if published_at is None else None
 
 
-async def personal_gate_facts(db_session, offer: dict, now, provider=None):
-    """Fresh re-simulation at press time, then the gate's facts. The run behind the card ends at coverage_end; the minutes up to now are walked by
-    the SAME evaluator the Follow gap uses (no hole allowed). Returns (facts_inputs dict). Nothing is written."""
+async def personal_gate_facts(db_session, offer: dict, now, provider=None, close_percents=None):
+    """Fresh re-simulation at press time, then the gate's facts. The run behind the card ends at coverage_end; the minutes up to now_min are ALWAYS
+    walked by the SAME evaluator the Follow gap uses (no skip for a short gap; a hole or a failure means not verified). The state is assembled by the ONE
+    LifecycleService call personal_retro_plan (the adopted run's stored events + the gap). Nothing is written.
+    Returns {"replay_evidence_verified", "lifecycle_status", "plan", "now_min"}."""
+    from capitalguard.application.services.lifecycle_service import LifecycleService
     run = offer.get("run") or {}
     raw = run.get("coverage_end")
     try:
@@ -1936,21 +1941,54 @@ async def personal_gate_facts(db_session, offer: dict, now, provider=None):
     except ValueError:
         end = None
     lifecycle = _PERSONAL_LIFECYCLE.get(str(run.get("lifecycle_status") or "").upper(), str(run.get("lifecycle_status") or "").upper())
-    verified = end is not None and run.get("replay_run_id") is not None
+    verified = end is not None and run.get("replay_run_id") is not None and run.get("signal_id") is not None
+    plan = None
+    now_min = now.replace(second=0, microsecond=0)
     if verified:
         if end.tzinfo is None:
             end = end.replace(tzinfo=timezone.utc)
-        now_min = now.replace(second=0, microsecond=0)
-        if (now_min - end).total_seconds() > FOLLOW_GAP_THRESHOLD_SECONDS:
-            try:
-                verdict = await _follow_gap_verdict(db_session, run, end, now_min, provider)
-            except Exception:
-                verdict = None
-            if verdict is None:
-                verified = False               # a gap that could not be fully checked is not verified evidence
-            elif verdict.get("status") == "ENDED":
-                lifecycle = "CLOSED"           # the walk found the stop or the last target
-    return {"replay_evidence_verified": verified, "lifecycle_status": lifecycle}
+        verdict = None
+        try:
+            if now_min <= end:
+                verdict = {"status": "OPEN", "tp_events": [], "activated": None}
+            else:
+                verdict = await _follow_gap_verdict(db_session, run, end, now_min, provider, run_id=run.get("replay_run_id"), personal=True)
+            plan = LifecycleService.personal_retro_plan(db_session, int(run["signal_id"]), int(run["replay_run_id"]), end, verdict,
+                                                        [Decimal(str(c)) for c in (close_percents or [])])
+        except Exception:
+            verdict = None
+        if verdict is None:
+            verified = False               # a gap that could not be fully checked is not verified evidence
+        elif plan is not None and plan.get("reject") == "ENDED":
+            lifecycle = "CLOSED"           # the walk found the stop or the last target
+    return {"replay_evidence_verified": verified, "lifecycle_status": lifecycle, "plan": plan, "now_min": now_min}
+
+
+_PLAN_REFUSAL_AR = {
+    "ENDED": "انتهت التوصية (لُمس وقف أو هدف).", "STOP_BEFORE_ENTRY": "لُمس الوقف قبل الدخول.",
+    "WOULD_CLOSE": "الأهداف المضروبة تُغلق الصفقة.", "NO_VERDICT": "تعذر إكمال المحاكاة الطازجة.",
+}
+
+
+async def _apply_personal_retro(db_session, lifecycle, item_id: int, plan: dict, now_min) -> str:
+    """M3 retro: the entry and the targets the fresh simulation found are written by the ONE personal writer (LifecycleService) at their own candle
+    times under REPLAY, silently; the replay marker (= the end of the gap walk) is set LAST, so the retry of a half-done sequence is safe (unique keys).
+    Returns the row's state: ACTIVATED (entered) or PENDING_ACTIVATION (not entered yet; it takes the marker too)."""
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    state = "PENDING_ACTIVATION"
+    entry = plan.get("entry")
+    if entry is not None and lifecycle is not None:
+        await lifecycle.process_user_trade_activation_event(item_id, event_time=entry["at"], source="REPLAY", price=entry.get("price"))
+        db_session.expire_all()
+        row = db_session.get(UserTrade, item_id)        # a retry finds the entry already written: the state, not the return value, decides
+        if row is not None and row.status == UserTradeStatusEnum.ACTIVATED:
+            state = "ACTIVATED"
+            for tp in plan.get("tps") or []:
+                await lifecycle.process_user_trade_tp_hit_event(item_id, int(tp["index"]), tp["price"], event_time=tp["at"], source="REPLAY")
+    db_session.expire_all()
+    LifecycleService.adopt_historical_run_boundary(db_session, item_id, now_min, allow_personal=True)
+    db_session.commit()      # the marker is committed on its own, after the events
+    return state
 
 
 async def _personal_press(query, context, db_session, db_user, batch_id: int) -> None:
@@ -2000,7 +2038,7 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
         await query.answer()
         await query.message.reply_text("⚠️ السوق غير مذكور في النص؛ لا تُنشأ صفقة شخصية. لم يُنشأ شيء.")
         return
-    inputs = await personal_gate_facts(db_session, offer, now)
+    inputs = await personal_gate_facts(db_session, offer, now, close_percents=[t.close_percent for t in candidate.targets])
     facts = ContinuumHandoffFacts(
         parse_complete=True,
         source_trusted=True,                     # the batch is the owner's own (checked above)
@@ -2023,16 +2061,24 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
         "targets": [{"price": t.price, "close_percent": t.close_percent} for t in candidate.targets],
         "market": candidate.market, "market_source": "STATED",
     }
+    plan = inputs.get("plan") or {}
+    if plan.get("reject"):       # stop before the entry, would close the trade, no verdict: refused before anything is created
+        await query.message.reply_text(f"⚠️ {_PLAN_REFUSAL_AR.get(plan['reject'], 'لم تُنشأ صفقة شخصية')} لم يُنشأ شيء.")
+        return
     trade_service = get_service(context, "trade_service", TradeService)
     result = await trade_service.create_trade_from_forwarding_async(
         user_id=str(db_user.telegram_user_id), trade_data=trade_data, original_text=offer.get("raw_text"), db_session=db_session,
         status_to_set="PENDING_ACTIVATION", original_published_at=published_dt, channel_info=offer.get("channel"), source_type="FORWARD",
     )
     if result.get("success") and result.get("trade_id"):
-        metadata["personal_result"] = {"trade_id": int(result["trade_id"]), "at": now.isoformat(), "status": "PENDING_ACTIVATION"}
+        item_id = int(result["trade_id"])
+        state = await _apply_personal_retro(db_session, getattr(trade_service, "lifecycle_service", None), item_id, plan, inputs["now_min"])
+        metadata["personal_result"] = {"trade_id": item_id, "at": now.isoformat(), "status": state, "marker": inputs["now_min"].isoformat()}
         batch.metadata_json = metadata
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text(f"✅ أُنشئت صفقة شخصية بانتظار التفعيل. رقم: {result.get('display_ref') or result['trade_id']}")
+        await query.message.reply_text(
+            f"✅ أُنشئت صفقة شخصية ومفعّلة بأثر رجعي. رقم: {result.get('display_ref') or item_id}" if state == "ACTIVATED"
+            else f"✅ أُنشئت صفقة شخصية بانتظار الدخول. رقم: {result.get('display_ref') or item_id}")
         return
     if result.get("duplicate"):
         await query.message.reply_text("⚠️ هذه الإشارة متابَعة مسبقًا. لم يُنشأ شيء.")

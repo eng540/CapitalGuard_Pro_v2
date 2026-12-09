@@ -1,0 +1,299 @@
+"""M3 retro (owner ruling telegram 84812751, reviewer conditions 1-10): a personal press on an open card is retroactive, as if the trade had been
+built inside the system. Real evaluate_follow_gap (the ONE evaluator) on real candles, real HistoricalSignal and stored run events, real personal
+writers, real hinge. Stand-ins: the Telegram query, the candle provider, and the dispatch/commit hook. The clock is frozen with fa.END."""
+import asyncio
+from contextlib import nullcontext
+from datetime import timedelta, timezone
+from decimal import Decimal as D
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+import tests.test_follow_adopts_run_20261208 as fa
+from tests.test_follow_adopts_run_20261208 import _fresh_end  # noqa: F401
+from capitalguard.application.services import lifecycle_service as lifecycle_module
+from capitalguard.application.services.historical_market_replay_service import MarketCandle
+from capitalguard.application.services.historical_signal_service import HistoricalSignalService
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.infrastructure.db.models import HistoricalSignalEvent, UserTrade, UserTradeEvent, UserTradeStatus
+from capitalguard.infrastructure.db.repository import RecommendationRepository
+from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+from tests.test_watch_button_historical_card_20261208 import READING, _batch
+from tests.test_watch_first_caller_20261208 import _svc
+from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
+from tests.test_reconcile_independent_session import registry  # noqa: F401
+
+M = timedelta(minutes=1)
+RUN_ID = 9
+T50 = [{"price": "3100", "close_percent": 50}, {"price": "3200", "close_percent": 50}]
+
+
+def _end():
+    return fa.NOW0.replace(second=0, microsecond=0) - 5 * M        # the run's coverage end: a 5-minute gap to walk
+
+
+def _signal(s, n, activated, targets=("3100", "3200")):
+    end = _end()
+    pub = end - 10 * M
+    svc = HistoricalSignalService()
+    ev = svc.ingest_evidence(s, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=pub, raw_text=f"retro {n}")
+    sig = svc.create_signal(s, evidence_id=ev.id, decision_timestamp=pub, analyst_id=1, asset="ETHUSDT", side="LONG", entry=D("3000"),
+                            stop_loss=D("2900"), targets=[{"price": t, "close_percent": 50} for t in targets], market="Futures")
+    if activated:        # the stored run (before the coverage end) already filled the entry
+        svc.record_event(s, signal_id=sig.id, event_type="ACTIVATED", event_timestamp=pub + M, dedup_key=f"ract{n}", market_as_of=pub + M,
+                         data_source="t", price=D("3000"), replay_run_id=RUN_ID)
+    s.flush()
+    return sig, pub + M
+
+
+def _c(i, lo, hi):
+    return MarketCandle("ETHUSDT", "Futures", _end() + i * M, D(str(lo)), D(str(hi)), D(str(lo)), D(str(hi)), D(1), "t")
+
+
+def _quiet(n):
+    return [_c(i, 3010, 3050) for i in range(n)]
+
+
+class _Prov:
+    candles = []
+
+    def fetch_with_coverage(self, **kw):
+        return list(_Prov.candles), "ep", None
+
+
+@pytest.fixture
+def world(registry, monkeypatch):
+    s = registry()
+    monkeypatch.setattr(lifecycle_module, "session_scope", lambda: nullcontext(s))
+    life = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
+    life.alert_service = MagicMock()
+    life.alert_service.remove_single_trigger = AsyncMock()
+    life._commit_and_dispatch = AsyncMock(side_effect=lambda session, obj, rebuild_alerts=True: session.commit())
+    life._notify_trade_event = AsyncMock()
+    monkeypatch.setattr("capitalguard.infrastructure.market.historical_ohlcv_provider.BinanceHistoricalOhlcvProvider", _Prov)
+    return s, life
+
+
+def _press(monkeypatch, s, life, tid, sig, candles, targets=None, reading=None):
+    _Prov.candles = candles
+    u, _ = _analyst(s, tid)
+    rd = dict(reading or READING)
+    rd["targets"] = targets or T50
+    run = {"signal_id": sig.id, "replay_run_id": RUN_ID, "coverage_end": _end().isoformat(), "lifecycle_status": "ACTIVE_POSITION"}
+    offer = {"reading": rd, "published_at": (_end() - 10 * M).isoformat(), "channel": {"id": -100555, "title": "C"}, "raw_text": "t", "run": run}
+    b = _batch(s, u, offer=offer)
+    svc = _svc()
+    svc.lifecycle_service = life
+    monkeypatch.setattr("capitalguard.interfaces.telegram.helpers.get_service", lambda *a, **k: svc)
+    q = MagicMock()
+    q.answer, q.edit_message_reply_markup, q.message.reply_text = AsyncMock(), AsyncMock(), AsyncMock()
+    q.message.text_html = None
+    asyncio.run(h._personal_press(q, MagicMock(), s, u, b.id))
+    s.expire_all()
+    return q
+
+
+def _row(s):
+    s.expire_all()
+    rows = s.query(UserTrade).all()
+    return rows[0] if rows else None
+
+
+def _evs(s, row):
+    return [(e.event_type, e.event_timestamp.replace(tzinfo=timezone.utc) if e.event_timestamp else None)
+            for e in s.query(UserTradeEvent).filter_by(user_trade_id=row.id).order_by(UserTradeEvent.id)]
+
+
+def _utc(d):
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+# ---- the flipped probe: entered earlier, TP1 hit in the gap, price moved away -------------------------------------------------------------
+def test_entered_tp1_hit_price_moved_away_is_activated_with_real_times_one_tp_and_the_marker(world, monkeypatch):
+    s, life = world
+    sig, entry_at = _signal(s, 1, True)
+    _press(monkeypatch, s, life, 887001, sig, [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3090), _c(3, 3010, 3050), _c(4, 3000, 3040)])
+    row = _row(s)
+    assert row.status == UserTradeStatus.ACTIVATED and _utc(row.activated_at) == entry_at           # the REAL entry time, not now
+    evs = _evs(s, row)
+    assert [e for e, _ in evs if e.startswith("TP")] == ["TP1_HIT"] and dict(evs)["TP1_HIT"] == _end() + M
+    assert D(str(row.open_size_percent)) == D("50") and _utc(row.replay_marker_at) == fa.NOW0.replace(second=0, microsecond=0)
+    # a later LIVE touch of the same target and entry writes no duplicate (the live engine checks these exact event types)
+    asyncio.run(life.process_user_trade_tp_hit_event(row.id, 1, D("3100")))
+    asyncio.run(life.process_user_trade_activation_event(row.id))
+    s.expire_all()
+    assert sorted(e for e, _ in _evs(s, row)).count("TP1_HIT") == 1 and [e for e, _ in _evs(s, row)].count("ACTIVATED") == 1
+
+
+def test_the_entry_inside_the_gap_activates_at_the_candle_time_with_tp1_after_it(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 2, False)
+    _press(monkeypatch, s, life, 887002, sig, [_c(0, 3010, 3050), _c(1, 2990, 3050), _c(2, 3040, 3110), _c(3, 3020, 3050), _c(4, 3010, 3050)])
+    row = _row(s)
+    assert row.status == UserTradeStatus.ACTIVATED and _utc(row.activated_at) == _end() + M
+    assert dict(_evs(s, row))["ACTIVATED"] == _end() + M and dict(_evs(s, row))["TP1_HIT"] == _end() + 2 * M
+
+
+def test_not_entered_stays_pending_and_takes_the_marker_too(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 3, False)
+    _press(monkeypatch, s, life, 887003, sig, _quiet(5))
+    row = _row(s)
+    assert row.status == UserTradeStatus.PENDING_ACTIVATION and row.activated_at is None and _evs(s, row) == [("FORWARDED", None)] or \
+        [e for e, _ in _evs(s, row)] == ["FORWARDED"]
+    assert _utc(row.replay_marker_at) == fa.NOW0.replace(second=0, microsecond=0)
+
+
+# ---- rejections: no row at all -----------------------------------------------------------------------------------------------------------
+def test_a_stop_before_the_entry_inside_the_gap_is_rejected_no_row(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 4, False)
+    q = _press(monkeypatch, s, life, 887004, sig, [_c(0, 3010, 3050), _c(1, 2890, 3020), _c(2, 3010, 3050), _c(3, 3010, 3050), _c(4, 3010, 3050)])
+    assert _row(s) is None and "الوقف قبل الدخول" in str(q.message.reply_text.await_args_list)
+
+
+def test_entered_then_stop_or_final_target_or_both_in_one_candle_is_rejected_no_row(world, monkeypatch):
+    s, life = world
+    for n, cs in enumerate([
+        [_c(0, 3010, 3050), _c(1, 2890, 3050), _c(2, 3010, 3050), _c(3, 3010, 3050), _c(4, 3010, 3050)],           # stop
+        [_c(0, 3010, 3050), _c(1, 3010, 3250), _c(2, 3010, 3050), _c(3, 3010, 3050), _c(4, 3010, 3050)],           # last target
+        [_c(0, 3010, 3050), _c(1, 2890, 3250), _c(2, 3010, 3050), _c(3, 3010, 3050), _c(4, 3010, 3050)],           # stop and target, one candle
+    ]):
+        sig, _ = _signal(s, 40 + n, True)
+        _press(monkeypatch, s, life, 887040 + n, sig, cs)
+    assert s.query(UserTrade).count() == 0
+
+
+def test_replayed_targets_that_would_close_the_trade_reject_the_card(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 6, True, targets=("3100", "3200", "3300"))
+    big = [{"price": "3100", "close_percent": 100}, {"price": "3200", "close_percent": 0}, {"price": "3300", "close_percent": 0}]
+    _press(monkeypatch, s, life, 887006, sig, [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3090), _c(3, 3010, 3050), _c(4, 3010, 3050)], targets=big)
+    assert s.query(UserTrade).count() == 0
+
+
+def test_a_hole_in_the_gap_or_a_walk_that_cannot_run_creates_nothing(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 7, True)
+    _press(monkeypatch, s, life, 887007, sig, [_c(0, 3010, 3050), _c(1, 3010, 3050), _c(3, 3010, 3050), _c(4, 3010, 3050)])     # hole
+    assert s.query(UserTrade).count() == 0
+
+
+def test_even_a_one_minute_gap_is_walked_never_skipped(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 8, True)
+    calls = []
+    real = h._follow_gap_verdict
+
+    async def spy(*a, **k):
+        calls.append(1)
+        return await real(*a, **k)
+    monkeypatch.setattr(h, "_follow_gap_verdict", spy)
+    _Prov.candles = [_c(4, 3010, 3050)]
+    u, _ = _analyst(s, 887008)
+    offer = {"run": {"signal_id": sig.id, "replay_run_id": RUN_ID, "coverage_end": (_end() + 4 * M).isoformat(), "lifecycle_status": "ACTIVE_POSITION"}}
+    out = asyncio.run(h.personal_gate_facts(s, offer, fa.NOW0, close_percents=[50, 50]))
+    assert calls == [1] and out["replay_evidence_verified"] is True and out["plan"]["reject"] is None
+
+
+# ---- the one personal writer ------------------------------------------------------------------------------------------------------------
+def _pending(s, tid, marker=None):
+    u, _ = _analyst(s, tid)
+    t = UserTrade(user_id=u.id, asset="ETHUSDT", side="LONG", entry=D("3000"), stop_loss=D("2900"), targets=T50,
+                  status=UserTradeStatus.PENDING_ACTIVATION, tracking_kind=None, replay_marker_at=marker, open_size_percent=D("100"))
+    s.add(t)
+    s.commit()
+    return t
+
+
+def test_the_replay_boundary_on_the_personal_writers(world):
+    s, life = world
+    marker = fa.NOW0.replace(second=0, microsecond=0)
+    t = _pending(s, 887010, marker)
+    assert asyncio.run(life.process_user_trade_activation_event(t.id, event_time=marker, source="REPLAY", price=D("3000"))) is False   # replay ON the marker
+    assert asyncio.run(life.process_user_trade_activation_event(t.id, event_time=marker - M, source="REPLAY", price=D("3000"))) is True
+    assert asyncio.run(life.process_user_trade_tp_hit_event(t.id, 1, D("3100"), event_time=marker, source="REPLAY")) is False
+    assert asyncio.run(life.process_user_trade_tp_hit_event(t.id, 1, D("3100"), event_time=marker - M, source="REPLAY")) is True
+    assert asyncio.run(life.process_user_trade_tp_hit_event(t.id, 1, D("3100"), event_time=marker - M, source="REPLAY")) is False       # retry: no-op
+    far = _pending(s, 887011, fa.NOW0 + timedelta(hours=1))                       # LIVE before the marker is refused
+    asyncio.run(life.process_user_trade_activation_event(far.id))
+    s.expire_all()
+    assert s.get(UserTrade, far.id).status == UserTradeStatus.PENDING_ACTIVATION
+
+
+def test_replayed_events_send_no_notice_and_a_live_call_still_does(world):
+    s, life = world
+    marker = fa.NOW0.replace(second=0, microsecond=0)
+    t = _pending(s, 887012, marker)
+    asyncio.run(life.process_user_trade_activation_event(t.id, event_time=marker - 2 * M, source="REPLAY", price=D("3000")))
+    asyncio.run(life.process_user_trade_tp_hit_event(t.id, 1, D("3100"), event_time=marker - M, source="REPLAY"))
+    life._notify_trade_event.assert_not_awaited()
+    live = _pending(s, 887013)
+    asyncio.run(life.process_user_trade_activation_event(live.id))
+    life._notify_trade_event.assert_awaited()
+
+
+def test_a_replayed_trade_equals_the_live_trade_on_the_same_candles(world):
+    s, life = world
+    marker = fa.NOW0.replace(second=0, microsecond=0)
+    rp = _pending(s, 887014, marker)
+    asyncio.run(life.process_user_trade_activation_event(rp.id, event_time=marker - 3 * M, source="REPLAY", price=D("3000")))
+    asyncio.run(life.process_user_trade_tp_hit_event(rp.id, 1, D("3100"), event_time=marker - 2 * M, source="REPLAY"))
+    lv = _pending(s, 887015)
+    asyncio.run(life.process_user_trade_activation_event(lv.id))
+    asyncio.run(life.process_user_trade_tp_hit_event(lv.id, 1, D("3100")))
+    s.expire_all()
+    a, b = s.get(UserTrade, rp.id), s.get(UserTrade, lv.id)
+    assert (a.status, D(str(a.open_size_percent))) == (b.status, D(str(b.open_size_percent))) == (UserTradeStatus.ACTIVATED, D("50"))
+    assert [e for e, _ in _evs(s, a)] == [e for e, _ in _evs(s, b)] == ["ACTIVATED", "TP1_HIT"]
+
+
+def test_a_replayed_target_that_would_close_is_refused_by_the_writer_itself(world):
+    s, life = world
+    marker = fa.NOW0.replace(second=0, microsecond=0)
+    t = _pending(s, 887016, marker)
+    asyncio.run(life.process_user_trade_activation_event(t.id, event_time=marker - 3 * M, source="REPLAY", price=D("3000")))
+    assert asyncio.run(life.process_user_trade_tp_hit_event(t.id, 2, D("3200"), event_time=marker - M, source="REPLAY")) is False
+    s.expire_all()
+    assert s.get(UserTrade, t.id).status == UserTradeStatus.ACTIVATED
+
+
+def test_an_interrupted_sequence_is_safe_to_retry_and_the_marker_comes_last(world):
+    s, life = world
+    now_min = fa.NOW0.replace(second=0, microsecond=0)
+    t = _pending(s, 887017)
+    plan = {"reject": None, "entry": {"at": now_min - 3 * M, "price": D("3000")}, "tps": [{"index": 1, "price": D("3100"), "at": now_min - 2 * M}]}
+    asyncio.run(life.process_user_trade_activation_event(t.id, event_time=plan["entry"]["at"], source="REPLAY", price=D("3000")))   # interrupted here
+    s.expire_all()
+    assert s.get(UserTrade, t.id).replay_marker_at is None
+    state = asyncio.run(h._apply_personal_retro(s, life, t.id, plan, now_min))
+    s.expire_all()
+    row = s.get(UserTrade, t.id)
+    assert state in ("ACTIVATED", "PENDING_ACTIVATION") and _utc(row.replay_marker_at) == now_min
+    assert [e for e, _ in _evs(s, row)] == ["ACTIVATED", "TP1_HIT"]
+
+
+def test_the_stored_run_is_read_by_run_id_not_by_signal(world):
+    s, life = world
+    sig, _ = _signal(s, 9, False)
+    svc = HistoricalSignalService()
+    svc.record_event(s, signal_id=sig.id, event_type="ACTIVATED", event_timestamp=_end() - 9 * M, dedup_key="other-run", market_as_of=_end() - 9 * M,
+                     data_source="t", price=D("3000"), replay_run_id=77)           # a DIFFERENT run of the same signal
+    s.flush()
+    plan = LifecycleService.personal_retro_plan(s, sig.id, RUN_ID, _end(), {"status": "OPEN", "tp_events": []}, [D(50), D(50)])
+    assert plan == {"reject": None, "entry": None, "tps": []}
+
+
+def test_the_gap_walk_resumes_from_the_adopted_runs_events_only(world):
+    """Condition 7: an ACTIVATED stored under ANOTHER run of the same signal must not make the pending order look filled."""
+    s, life = world
+    sig, _ = _signal(s, 10, False)
+    HistoricalSignalService().record_event(s, signal_id=sig.id, event_type="ACTIVATED", event_timestamp=_end() - 9 * M, dedup_key="other-run-2",
+                                           market_as_of=_end() - 9 * M, data_source="t", price=D("3000"), replay_run_id=77)
+    s.flush()
+    quiet = _quiet(5)
+    by_run = LifecycleService.evaluate_follow_gap(s, sig.id, quiet, fa.NOW0.replace(second=0, microsecond=0), run_id=RUN_ID, personal=True)
+    mixed = LifecycleService.evaluate_follow_gap(s, sig.id, [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3010, 3050), _c(3, 3010, 3050), _c(4, 3010, 3050)],
+                                                 fa.NOW0.replace(second=0, microsecond=0), run_id=RUN_ID, personal=True)
+    assert by_run == {"status": "OPEN", "tp_events": []}
+    assert mixed.get("tp_events") == []        # not entered under run 9: the TP touch at 3110 is not a target of a trade that never filled
