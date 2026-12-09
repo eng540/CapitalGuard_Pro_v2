@@ -1975,7 +1975,17 @@ _PERSONAL_LIFECYCLE = {"ACTIVE_POSITION": "ACTIVE", "PENDING_ORDER": "PENDING_EN
 
 
 def watch_card_actions(offer: dict) -> list:
-    """Buttons for a card with a watch offer: PERSONAL only when the market is stated (never an assumed one)."""
+    """Buttons for a card with a watch offer: PERSONAL only when the market is stated (never an assumed one).
+    Policy (product item authorized by the owner 2026-12-10, no objection in his window): a card whose recommendation
+    passed the 12 h eligibility offers NO adoption buttons - a press would be refused anyway (slice A), so the buttons
+    are hidden up front. DISMISS always stays. A missing publish time hides nothing, exactly like the watch press."""
+    published_raw = offer.get("published_at")
+    try:
+        published_dt = datetime.fromisoformat(str(published_raw)) if published_raw else None
+    except ValueError:
+        published_dt = None
+    if eligibility_stale(published_dt, datetime.now(timezone.utc)) is not None:
+        return ["DISMISS"]
     if (offer.get("reading") or {}).get("market"):
         return ["WATCH", "PERSONAL", "DISMISS"]
     return ["WATCH", "DISMISS"]
