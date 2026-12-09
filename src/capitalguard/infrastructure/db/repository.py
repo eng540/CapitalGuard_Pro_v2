@@ -567,6 +567,14 @@ class RecommendationRepository:
             UserTrade.status.in_([UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.ACTIVATED]),
         ).order_by(UserTrade.created_at.desc()).all()
 
+    def get_personal_trades_for_channel_portfolios(self, session: Session, trader_user_id: int) -> List[UserTrade]:
+        """«محافظ القنوات» (policy PR slice C, v4.1): every personal trade of the trader that came from a channel, any state.
+        WATCH items are excluded by is_personal exactly like the portfolio reads; channel-less rows (direct input) belong
+        to «صفقاتي», not to a channel portfolio."""
+        return session.query(UserTrade).options(selectinload(UserTrade.watched_channel)).filter(
+            UserTrade.user_id == trader_user_id, UserTrade.is_personal, UserTrade.watched_channel_id.isnot(None),
+        ).order_by(UserTrade.created_at.desc()).all()
+
     def get_user_trade_by_id(self, session: Session, trade_id: int) -> Optional[UserTrade]:
         return session.query(UserTrade).options(selectinload(UserTrade.events)).filter(UserTrade.id == trade_id).first()
 

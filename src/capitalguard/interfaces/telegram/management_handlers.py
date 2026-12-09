@@ -772,6 +772,72 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
 async def portfolio_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     await PortfolioController.show_hub(update, context, db_session, db_user)
 
+def _channel_portfolio_aggregates(trades):
+    """Group personal trades by their watched channel. Per channel: pending/activated counts and the closed-activated
+    count with wins/losses and the additive sum of trade return percentages (never a portfolio return)."""
+    agg = {}
+    for t in trades:
+        ch = t.watched_channel      # never None here: the read excludes channel-less (direct) trades
+        a = agg.setdefault(ch.id, {"title": ch.channel_title or str(ch.telegram_channel_id), "pending": 0, "activated": 0,
+                                   "closed": 0, "wins": 0, "losses": 0, "score": Decimal("0")})
+        if t.status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
+            a["pending"] += 1
+        elif t.status == UserTradeStatusEnum.ACTIVATED:
+            a["activated"] += 1
+        elif t.status == UserTradeStatusEnum.CLOSED and t.activated_at is not None and t.pnl_percentage is not None:
+            a["closed"] += 1
+            if t.pnl_percentage > 0:
+                a["wins"] += 1
+            else:
+                a["losses"] += 1
+            a["score"] += t.pnl_percentage
+    return agg
+
+@uow_transaction
+@require_active_user
+async def channel_portfolios_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
+    """«محافظ القنوات» (policy PR slice C, v4.1): one portfolio per channel. The trader opens this view and enters each
+    channel's portfolio through its button. Personal trades only; channel-less (direct) trades live in «صفقاتي»."""
+    trades = RecommendationRepository().get_personal_trades_for_channel_portfolios(db_session, db_user.id)
+    agg = _channel_portfolio_aggregates(trades)
+    if not agg:
+        await update.message.reply_text("🗂 محافظ القنوات\nلا محافظ قنوات بعد.")
+        return
+    lines = ["🗂 محافظ القنوات"]
+    buttons = []
+    for cid in sorted(agg, key=lambda i: agg[i]["title"] or ""):
+        a = agg[cid]
+        lines.append(f"• {a['title']} — مفتوحة {a['pending'] + a['activated']} / مغلقة {a['closed']}")
+        buttons.append([InlineKeyboardButton(a["title"], callback_data=f"chpf:{cid}")])
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+
+@uow_transaction
+async def on_channel_portfolio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
+    """Enters one channel's portfolio. The read is scoped to the pressing user, so a button never shows someone else's."""
+    query = update.callback_query
+    try:
+        _, cid_txt = (query.data or "").split(":")
+        cid = int(cid_txt)
+    except (ValueError, AttributeError):
+        await query.answer()
+        return
+    if db_user is None:
+        await query.answer()
+        return
+    trades = RecommendationRepository().get_personal_trades_for_channel_portfolios(db_session, db_user.id)
+    a = _channel_portfolio_aggregates(trades).get(cid)
+    if a is None:
+        await query.answer("لا محفظة لهذه القناة.", show_alert=True)
+        return
+    await query.answer()
+    await query.edit_message_text(
+        f"🗂 محفظة قناة {a['title']}\n"
+        f"🟡 بانتظار التفعيل: {a['pending']}\n"
+        f"🟢 مفعّلة: {a['activated']}\n"
+        f"⚫ مغلقة بعد التفعيل: {a['closed']} — رابحة {a['wins']} / خاسرة {a['losses']}\n"
+        f"📈 مجموع نسب الصفقات المغلقة: {a['score']:.2f}%"
+    )
+
 @uow_transaction
 @require_active_user
 async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
@@ -899,6 +965,9 @@ def register_management_handlers(app: Application):
 
     # A6: answers to the weekly PENDING awareness notice (Cancel / Continue monitoring).
     app.add_handler(CallbackQueryHandler(on_pending_reminder_callback, pattern=r"^pending_reminder:(cancel|continue):\d+$"), group=1)
+
+    # «محافظ القنوات» (policy PR slice C): entering one channel's portfolio from the /channelportfolios list.
+    app.add_handler(CallbackQueryHandler(on_channel_portfolio_callback, pattern=r"^chpf:\d+$"), group=1)
 
     # Standard Protected Handlers
     app.add_handler(CallbackQueryHandler(on_callback, pattern=rf"^(?:{CallbackNamespace.MGMT.value}|{CallbackNamespace.RECOMMENDATION.value}|{CallbackNamespace.POSITION.value}|{CallbackNamespace.EXIT_STRATEGY.value}|{CallbackNamespace.PUBLICATION.value}):"), group=1)

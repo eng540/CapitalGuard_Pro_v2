@@ -33,7 +33,7 @@ from capitalguard.infrastructure.db.models import UserType
 from capitalguard.config import settings
 
 # ✅ IMPORT CLASSIC HANDLER
-from .management_handlers import portfolio_command_entry, my_trades_command_entry
+from .management_handlers import portfolio_command_entry, my_trades_command_entry, channel_portfolios_command_entry
 
 log = logging.getLogger(__name__)
 
@@ -237,6 +237,7 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         "/start — إعادة التشغيل والتحقق",
         "/myportfolio — المحفظة",
         "/mytrades — صفقاتي",
+        "/channelportfolios — محافظ القنوات",
         "/portfolio — Web Portfolio",
         "/export — تصدير CSV",
         "/help — مساعدة مختصرة",
@@ -778,6 +779,7 @@ def register_commands(app: Application):
     app.add_handler(CommandHandler("commands", commands_cmd))
     app.add_handler(CommandHandler("myportfolio", portfolio_command_entry))
     app.add_handler(CommandHandler("mytrades", my_trades_command_entry))
+    app.add_handler(CommandHandler("channelportfolios", channel_portfolios_command_entry))
     app.add_handler(CommandHandler("portfolio", portfolio_webapp_handler))
     app.add_handler(CommandHandler("channels", channels_cmd))
     app.add_handler(CommandHandler("events", events_cmd))
