@@ -169,7 +169,7 @@ def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: A
     Same market: only market_assumed becomes False. A flip to Spot: the stored arrival was read from Futures candles, so it
     is dropped (the one declared exception to write-once, by a Core UPDATE) and re-captured on Spot candles at the SAME
     post time (the stored arrival_at) after the commit. A WATCH item (owner item 1b) is confirmed the same way but only to the market
-    it already has; a flip, an expired item or one no longer WATCHLIST is refused with a reason. Anything else (unknown market,
+    it already has; a flip or one no longer WATCHLIST is refused with a reason. Anything else (unknown market,
     other user's row) changes nothing. Returns {ok, changed, recapture}; the caller commits."""
     chosen = _stored_market(market)
     if chosen is None:
@@ -182,15 +182,9 @@ def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: A
     if watch and not allow_watch:   # the caller proves the follow batch (owner, trade, deferred) before a WATCH row may be confirmed
         return {"ok": False, "reason": "not_found"}
     if watch:   # owner item 1b: the owner of a WATCH item confirms its market (the only way an unconfirmed item starts to be tracked)
-        from capitalguard.application.services.alert_service import WATCH_MAX_AGE
-        from datetime import datetime, timezone
+        # Owner 86489571: a WATCH item never expires by age — continuous tracking; only its status gates the confirmation.
         if row.status != UserTradeStatusEnum.WATCHLIST:
             return {"ok": False, "reason": "not_watching", "watch": True}
-        published = row.original_published_at
-        if published is not None and published.tzinfo is None:
-            published = published.replace(tzinfo=timezone.utc)
-        if published is not None and datetime.now(timezone.utc) - published > WATCH_MAX_AGE:   # a stale button must not put an expired item in the index
-            return {"ok": False, "reason": "expired", "watch": True}
     if row.status == UserTradeStatusEnum.CLOSED:  # a stale button tapped after the trade closed must not rewrite its market
         return {"ok": False, "reason": "closed"}
     if row.market_assumed is not True:

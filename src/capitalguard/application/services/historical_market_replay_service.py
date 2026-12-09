@@ -45,7 +45,6 @@ NO_EVIDENCE_REASON = "Historical candle provider returned no evidence"
 
 # Owner decision 63547638 (register D29): a pending order that is not filled within this time of the post expires: no trade,
 # no events, no P/L. One named constant, easy to change.
-from capitalguard.application.services.entry_zones import entry_has_expired  # noqa: E402  (one constant, D29)
 
 
 def entry_is_immediate(direction: str, entry, reference_price) -> bool:
@@ -846,9 +845,6 @@ class HistoricalMarketReplayService:
                 day = planner.day_start(day_candle.open_time)
                 if day < macro_start or day >= end_utc:
                     continue
-                if entry_has_expired(self._utc(signal.decision_timestamp), day, bool(state.activated)):
-                    self._entry_expired = True   # D29: the pending order expired unfilled; no later day may fill it
-                    break
                 is_day_zero = day == macro_start
                 if is_day_zero:
                     critical = True
@@ -961,8 +957,6 @@ class HistoricalMarketReplayService:
             run.status = "COMPLETED"; run.termination_reason = "STOP_BEFORE_ENTRY" if getattr(self, "_stop_before_entry", False) else "LIFECYCLE_COMPLETED"; run.exit_timestamp = getattr(terminal_event, "event_timestamp", None)
         elif state.activated:
             run.status = "COMPLETED"; run.termination_reason = "HORIZON_REACHED_ACTIVE"; run.exit_timestamp = end_utc
-        elif getattr(self, "_entry_expired", False):
-            run.status = "COMPLETED"; run.termination_reason = "ENTRY_EXPIRED"; run.exit_timestamp = None
         else:
             run.status = "COMPLETED"; run.termination_reason = "HORIZON_REACHED_UNTRIGGERED"; run.exit_timestamp = end_utc
 
@@ -1419,8 +1413,6 @@ class HistoricalMarketReplayService:
         for candle in eligible_candles:
             clock.advance_to(self._utc(candle.open_time)); candle_time=clock.current_time
             if closed: continue
-            if entry_has_expired(self._utc(signal.decision_timestamp), candle_time, bool(activated)):
-                closed=True; self._entry_expired = True; continue   # D29: expired unfilled
             _stop_gates_pending = stop is not None and (reference_price is None or (str(signal.side or "").upper()=="LONG" and reference_price > stop) or (str(signal.side or "").upper()=="SHORT" and reference_price < stop))
             if not activated and _stop_gates_pending and ((str(signal.side or "").upper()=="LONG" and candle.open<=stop) or (str(signal.side or "").upper()=="SHORT" and candle.open>=stop)):
                 closed=True; self._pre_fill_invalidated = True; continue  # opens beyond the stop before any fill: no entry, the stop wins (same rule as the zones model)

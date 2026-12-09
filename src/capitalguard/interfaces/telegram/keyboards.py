@@ -773,6 +773,18 @@ def build_partial_close_keyboard(rec_id: int) -> InlineKeyboardMarkup:
     ])
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/telegram/keyboards.py ---
 
+def tracked_reminder_keyboard(trade_ids) -> InlineKeyboardMarkup:
+    """Weekly tracked-items awareness notice (owner 86489571): exactly two actions per listed row — Cancel or
+    Continue monitoring. Accepts one id or a list of ids (aggregated notice); one row per tracked item."""
+    if isinstance(trade_ids, int):
+        trade_ids = [trade_ids]
+    rows = [[
+        InlineKeyboardButton(f"🚫 Cancel #{tid}", callback_data=f"tracked_reminder:cancel:{tid}"),
+        InlineKeyboardButton(f"👁 Continue #{tid}", callback_data=f"tracked_reminder:continue:{tid}"),
+    ] for tid in trade_ids]
+    return InlineKeyboardMarkup(rows)
+
+
 def pending_reminder_keyboard(rec_ids) -> InlineKeyboardMarkup:
     """A6: exactly two actions per listed PENDING recommendation — Cancel or Continue monitoring.
     Accepts one id or a list of ids (aggregated notice); one row per recommendation."""

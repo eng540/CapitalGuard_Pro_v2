@@ -169,18 +169,20 @@ def test_the_batch_id_in_the_button_is_never_trusted(registry, monkeypatch):
     assert row.market_assumed is True and row.replay_marker_at is None
 
 
-def test_an_expired_item_and_a_spot_flip_are_refused_and_write_nothing(registry, monkeypatch):
+def test_an_old_item_confirms_and_a_spot_flip_is_refused_and_writes_nothing(registry, monkeypatch):
     s, u, b, row, _q = _deferred(registry, monkeypatch, 884007)
     monkeypatch.setattr(h, "spot_flip_verdict", AsyncMock(return_value=None))      # the Spot walk could not be completed: nothing is written
     q, alerts, _ = _confirm(monkeypatch, s, u, f"pos:mkt:S:{row.id}:{b.id}")
     s.refresh(row)
     assert row.market_assumed is True and row.market == "Futures" and row.replay_marker_at is None and alerts.schedule_rebuild_index.call_count == 0
     assert "لم يُغيَّر شيء" in q.answer.await_args.args[0]
+    # Owner 86489571: age never expires a WATCH item — the same confirmation on a 31-day-old item now succeeds.
     row.original_published_at = datetime.now(timezone.utc) - timedelta(days=31)
     s.commit()
-    q, alerts, _ = _confirm(monkeypatch, s, u, f"pos:mkt:F:{row.id}:{b.id}")
+    q, alerts, show = _confirm(monkeypatch, s, u, f"pos:mkt:F:{row.id}:{b.id}")
     s.refresh(row)
-    assert row.market_assumed is True and row.replay_marker_at is None and row.id not in _ids(s) and "انتهت" in q.answer.await_args.args[0]
+    assert row.market_assumed is False      # confirmed: the age refusal is gone
+    assert not any("انتهت" in str(c) for c in q.answer.await_args_list)
 
 
 def test_the_condition_has_one_owner():

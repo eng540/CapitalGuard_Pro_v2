@@ -70,7 +70,6 @@ if False:
 from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
 
 log = logging.getLogger(__name__)
-WATCH_MAX_AGE = timedelta(days=30)   # M3: a WATCH item older than this (from the original post time) ends CANCELLED/EXPIRED
 
 # ── Constants ──────────────────────────────────────────────────────────────
 # حجم الـ routing queue (الطبقة 1)
@@ -1592,31 +1591,7 @@ class AlertService:
                 await self.build_triggers_index()
             except Exception as _e:
                 log.error("Index sync iteration failed. (%s)", type(_e).__name__)
-            await self._expire_stale_watch_items()
 
-    WATCH_EXPIRY_SWEEP_LIMIT = 50
-
-    async def _expire_stale_watch_items(self) -> int:
-        """Safety net for the declared gap "WATCH expiry is evaluated only when a price arrives": every index sync also ends the
-        WATCH items older than WATCH_MAX_AGE (from the ORIGINAL post time) through the one writer, process_watch_terminal_event
-        (reason EXPIRED, live source). Its own guards (status WATCHLIST, row lock, replay boundary) make a repeat or a race a no-op.
-        Never raises; returns how many items it ended."""
-        ended = 0
-        try:
-            cutoff = datetime.now(timezone.utc) - WATCH_MAX_AGE
-            with independent_read_session() as s:
-                ids = [r[0] for r in s.query(UserTrade.id).filter(
-                    UserTrade.tracking_kind == "WATCH", UserTrade.status == UserTradeStatusEnum.WATCHLIST,
-                    UserTrade.original_published_at < cutoff).order_by(UserTrade.id).limit(self.WATCH_EXPIRY_SWEEP_LIMIT).all()]
-            for item_id in ids:
-                try:
-                    await self.lifecycle_service.process_watch_terminal_event(item_id, "EXPIRED")
-                    ended += 1
-                except Exception as _e:
-                    log.error("WATCH expiry sweep failed for item %s (%s)", item_id, type(_e).__name__)
-        except Exception as _e:
-            log.error("WATCH expiry sweep failed. (%s)", type(_e).__name__)
-        return ended
 
     # ─────────────────────────────────────────────────────────────────────────
     # Core evaluation helpers (بدون تغيير)
@@ -1759,10 +1734,7 @@ class AlertService:
                         # same-candle tie with a target (the order inside a candle is unknown). P3 (the switch is removed:
                         # this is the one behaviour): every target touch before the last is its own WATCH_TP{i}_HIT event.
                         # Ascending order, so one wide candle that crosses several targets records them all before the ending.
-                        if published_at and datetime.now(timezone.utc) - published_at > WATCH_MAX_AGE:
-                            await self.lifecycle_service.process_watch_terminal_event(item_id, "EXPIRED")
-                            self._mark_mutated(trigger)
-                        elif self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
+                        if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
                             await self.lifecycle_service.process_watch_terminal_event(item_id, "STOP_TOUCHED", sl_price)
                             self._mark_mutated(trigger)
                         else:

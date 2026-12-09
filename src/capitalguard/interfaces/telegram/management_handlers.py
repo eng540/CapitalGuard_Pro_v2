@@ -203,7 +203,6 @@ def _list_header(list_type: str) -> str:
 
 
 _CONFIRM_MARKET_REFUSALS = {
-    "expired": "انتهت مدة المتابعة لهذا العنصر.",
     "not_watching": "لم يعد العنصر قيد المراقبة.",
     "watch_flip_pending": "تأكيد السوق الفوري لعناصر المتابعة غير متاح بعد.",     # only when no Spot walk was supplied (never from the button flow)
 }
@@ -963,6 +962,75 @@ async def on_pending_reminder_callback(update: Update, context: ContextTypes.DEF
         log.warning("pending reminder: could not edit notice message rec_id=%s error_type=%s", rec_id, type(_e).__name__)
 
 
+async def resolve_tracked_reminder_callback(
+    action: str, trade_id: int, db_user, db_session, lifecycle: LifecycleService,
+) -> str:
+    """Weekly tracked-items notice (owner 86489571; row-owner delivery is Waffar's declared applied
+    interpretation). "continue" changes nothing; the notice repeats next interval. "cancel" ends the
+    tracking with no entry and no market result: a personal pending row through the existing cancel path,
+    a WATCH item through the one terminal writer (CANCELLED). Nothing ever ends on its own."""
+    if action == "continue":
+        return "👁 Monitoring continues. The notice repeats while the item stays open."
+    from capitalguard.infrastructure.db.models import UserTrade as _UT, UserTradeStatusEnum as _UTS
+    row = db_session.get(_UT, trade_id)
+    if row is None or row.user_id != db_user.id:
+        raise PermissionError("This is not your tracked item.")
+    if row.is_personal:
+        if row.status not in (_UTS.WATCHLIST, _UTS.PENDING_ACTIVATION):
+            raise ValueError("the item is no longer pending")
+        await lifecycle.cancel_pending_user_trade_async(str(db_user.telegram_user_id), trade_id, db_session)
+        return "🚫 Cancelled — no entry, no result."
+    if row.status != _UTS.WATCHLIST:
+        raise ValueError("the item already ended")
+    await lifecycle.process_watch_terminal_event(trade_id, "CANCELLED")
+    return "🚫 Tracking ended — no market result."
+
+
+@uow_transaction
+async def on_tracked_reminder_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user=None, **kwargs):
+    """Answers to the weekly tracked-items awareness notice (Cancel / Continue monitoring)."""
+    query = update.callback_query
+    try:
+        _, action, trade_id_txt = (query.data or "").split(":")
+        trade_id = int(trade_id_txt)
+    except (ValueError, AttributeError):
+        await query.answer()
+        return
+    if db_user is None:
+        await query.answer()
+        return
+    lifecycle = get_service(context, "lifecycle_service", LifecycleService)
+    try:
+        outcome = await resolve_tracked_reminder_callback(action, trade_id, db_user, db_session, lifecycle)
+    except PermissionError as e:
+        await query.answer(str(e), show_alert=True)
+        return
+    except ValueError as e:
+        await query.answer(f"Cannot cancel here: {e}", show_alert=True)
+        return
+    await query.answer(outcome)
+    try:
+        from capitalguard.interfaces.telegram.keyboards import tracked_reminder_keyboard
+        remaining: list[int] = []
+        markup = getattr(query.message, "reply_markup", None)
+        for kb_row in (getattr(markup, "inline_keyboard", None) or []):
+            for btn in kb_row:
+                parts = (getattr(btn, "callback_data", "") or "").split(":")
+                if len(parts) == 3 and parts[0] == "tracked_reminder" and parts[2].isdigit() and int(parts[2]) != trade_id:
+                    remaining.append(int(parts[2]))
+        marker = "🚫" if action == "cancel" else "👁"
+        lines = (getattr(query.message, "text", "") or "").split("\n")
+        new_lines = [f"{marker} {line}" if line.startswith(f"#{trade_id} ") else line for line in lines]
+        if not any(line.startswith(f"{marker} #{trade_id} ") for line in new_lines):
+            new_lines.append(f"{marker} #{trade_id}: {outcome}")
+        await query.edit_message_text(
+            "\n".join(new_lines),
+            reply_markup=tracked_reminder_keyboard(remaining) if remaining else None,
+        )
+    except Exception as _e:
+        log.warning("tracked reminder: could not edit notice message trade_id=%s error_type=%s", trade_id, type(_e).__name__)
+
+
 def register_management_handlers(app: Application):
     app.add_handler(CommandHandler(["myportfolio", "open"], portfolio_command_entry))
     # /pending: on-demand list of the analyst's own PENDING recommendations (N separate messages).
@@ -980,6 +1048,9 @@ def register_management_handlers(app: Application):
 
     # «محافظ القنوات» (policy PR slice C): entering one channel's portfolio from the /channelportfolios list.
     app.add_handler(CallbackQueryHandler(on_channel_portfolio_callback, pattern=r"^chpf:\d+$"), group=1)
+
+    # Weekly tracked-items awareness notice (owner 86489571): answers for WATCH / personal pending rows.
+    app.add_handler(CallbackQueryHandler(on_tracked_reminder_callback, pattern=r"^tracked_reminder:(cancel|continue):\d+$"), group=1)
 
     # Standard Protected Handlers
     app.add_handler(CallbackQueryHandler(on_callback, pattern=rf"^(?:{CallbackNamespace.MGMT.value}|{CallbackNamespace.RECOMMENDATION.value}|{CallbackNamespace.POSITION.value}|{CallbackNamespace.EXIT_STRATEGY.value}|{CallbackNamespace.PUBLICATION.value}):"), group=1)

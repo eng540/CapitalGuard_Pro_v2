@@ -1,6 +1,6 @@
-"""M3 WATCH final state: a WATCH item ends CANCELLED (never CLOSED/ACTIVATED, no PnL) by a stop touch, the LAST target touch
-(P3: earlier targets are their own WATCH_TP events), or age, written only by lifecycle_service; the alert engine only reports
-which one happened."""
+"""M3 WATCH final state: a WATCH item ends CANCELLED (never CLOSED/ACTIVATED, no PnL) by a stop touch or the LAST target
+touch (P3: earlier targets are their own WATCH_TP events), written only by lifecycle_service; the alert engine only reports
+which one happened. Owner 86489571 (2026-12-09): age NEVER ends it — continuous tracking, the owner is asked weekly."""
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from capitalguard.application.services import lifecycle_service as lifecycle_module
-from capitalguard.application.services.alert_service import AlertService, WATCH_MAX_AGE
+from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatus
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
@@ -73,11 +73,12 @@ def test_stop_wins_a_same_candle_tie_with_a_target():
     assert _eval("WATCH", "115", "85").terminal == [(7, "STOP_TOUCHED", D("90"))]
 
 
-def test_age_expires_the_item_and_comes_before_price():
-    old = _now() - WATCH_MAX_AGE - timedelta(minutes=1)
-    assert _eval("WATCH", "95", "89", published=old).terminal == [(7, "EXPIRED", None)]
-    assert _eval("WATCH", "101", "99", published=old).terminal == [(7, "EXPIRED", None)]
-    assert _eval("WATCH", "101", "99", published=_now() - WATCH_MAX_AGE + timedelta(minutes=5)).terminal == []
+def test_age_never_ends_the_item():
+    """Owner 86489571: no automatic age ending — a 40-day-old WATCH item keeps tracking; only a stop or the last target ends it."""
+    old = _now() - timedelta(days=40)
+    assert _eval("WATCH", "101", "99", published=old).terminal == []                          # a quiet price: nothing
+    assert _eval("WATCH", "95", "89", published=old).terminal == [(7, "STOP_TOUCHED", D("90"))]   # a stop touch still ends it
+    assert _eval("WATCH", "120", "100", published=old).terminal == [(7, "TARGET_REACHED", D("120"))]  # and the last target
 
 
 def test_a_quiet_price_does_nothing():
@@ -88,7 +89,7 @@ def test_a_quiet_price_does_nothing():
 def test_a_personal_item_is_unchanged_by_this_path(kind):
     life_ = _eval(kind, "95", "89")
     assert life_.invalidated == [7] and life_.terminal == []
-    life_ = _eval(kind, "101", "99", published=_now() - WATCH_MAX_AGE - timedelta(days=5))
+    life_ = _eval(kind, "101", "99", published=_now() - timedelta(days=40))
     assert life_.terminal == []                                  # age never touches a personal item
 
 

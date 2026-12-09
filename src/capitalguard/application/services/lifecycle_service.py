@@ -1365,7 +1365,9 @@ class LifecycleService:
 
     # M3: a WATCH item has one terminal state, CANCELLED (no market exit, no PnL), reached by a stop touch, the first
     # target touch, or age. Written here only (the single state writer); the alert engine just reports which happened.
-    WATCH_TERMINAL_EVENTS = {"STOP_TOUCHED": "WATCH_STOP_TOUCHED", "TARGET_REACHED": "WATCH_TARGET_REACHED", "EXPIRED": "WATCH_EXPIRED"}
+    # CANCELLED: the row owner's own answer to the weekly tracked-items awareness notice (owner 86489571;
+    # Waffar's applied interpretation declared in the policy PR). Never produced automatically by anything.
+    WATCH_TERMINAL_EVENTS = {"STOP_TOUCHED": "WATCH_STOP_TOUCHED", "TARGET_REACHED": "WATCH_TARGET_REACHED", "EXPIRED": "WATCH_EXPIRED", "CANCELLED": "WATCH_CANCELLED"}
 
     @staticmethod
     def event_key(trade_id: int, event_type: str, event_time: datetime) -> str:
