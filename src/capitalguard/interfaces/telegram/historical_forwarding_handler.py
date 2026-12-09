@@ -775,7 +775,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 progression_item=(progression_items[0] if len(progression_items) == 1 else None),
             ) if _follow_allowed(progression_items) else None
             if watch_offer is not None:
-                allowed_actions = ["WATCH", "DISMISS"]
+                allowed_actions = watch_card_actions(watch_offer)   # M3: the explicit second choice (v4.1 4d-1); no default, nothing is created until one is pressed
                 if batch:
                     batch.metadata_json = {**dict(batch.metadata_json or {}), "watch_offer": watch_offer}
             source_label = metadata.get("source_title") or "المصدر"
@@ -1850,6 +1850,9 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     if done and done.get("trade_id"):
         await query.answer("سبقت إضافتها للمراقبة.", show_alert=True)
         return
+    if (metadata.get("personal_result") or {}).get("trade_id"):      # M3: one choice per card (v4.1 4d-1): already created as a personal trade
+        await query.answer("سبق إنشاؤها كصفقة شخصية؛ لا تُضاف للمراقبة.", show_alert=True)
+        return
     deferred = metadata.get("watch_deferred")
     if deferred and deferred.get("trade_id"):      # owner item 1b: created, tracking waits for the market; never a second row
         await query.answer("بانتظار تأكيد السوق.", show_alert=True)
@@ -1897,6 +1900,144 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     code = str(result.get("code") or "")
     text = _WATCH_REFUSAL_AR.get(code) or (f"تعذر إضافتها للمراقبة ({code})." if code else "تعذر إضافتها للمراقبة.")
     await query.message.reply_text(f"⚠️ {text}")
+
+
+# M3 (v4.1 4d-1, lines 254-259): the explicit PERSONAL choice on the result card. One press, one decision of the ONE gate, then the one creation hinge.
+_GATE_REASON_AR = {
+    "PARSE_INCOMPLETE": "القراءة غير مكتملة", "SOURCE_NOT_TRUSTED": "المصدر غير موثوق", "REPLAY_EVIDENCE_UNVERIFIED": "تعذر التحقق من المحاكاة حتى هذه اللحظة",
+    "LIFECYCLE_NOT_ACTIVE": "انتهت التوصية (لُمس وقف أو هدف) أو لم تعد مفتوحة", "LIVE_ENTITY_ALREADY_EXISTS": "موجودة مسبقًا",
+    "PROTECTION_POLICY_INVALID_OR_MISSING": "سياسة الحماية غير صالحة", "EXPLICIT_CONSENT_REQUIRED": "لم يُعطَ إذن صريح",
+    "IDEMPOTENCY_KEY_REQUIRED": "مفتاح التكرار مفقود", "AUDIT_CONTEXT_NOT_READY": "سجل التدقيق غير جاهز",
+}
+_PERSONAL_LIFECYCLE = {"ACTIVE_POSITION": "ACTIVE", "PENDING_ORDER": "PENDING_ENTRY"}     # the engine's words -> the gate's words
+
+
+def watch_card_actions(offer: dict) -> list:
+    """Buttons for a card with a watch offer: PERSONAL only when the market is stated (never an assumed one)."""
+    if (offer.get("reading") or {}).get("market"):
+        return ["WATCH", "PERSONAL", "DISMISS"]
+    return ["WATCH", "DISMISS"]
+
+
+def personal_staleness(published_at, now) -> str | None:
+    """The 180 s LIVE_STALE age rule is REMOVED (owner ruling, telegram 84812751: the criterion is a recommendation still open with a
+    fresh simulation, which the gate and the gap walk decide; the 12 h eligibility and 30-minute card validity arrive with the policy PR).
+    Only a missing publish time stays a refusal. Returns a refusal code or None."""
+    return "PUBLISH_TIME_MISSING" if published_at is None else None
+
+
+async def personal_gate_facts(db_session, offer: dict, now, provider=None):
+    """Fresh re-simulation at press time, then the gate's facts. The run behind the card ends at coverage_end; the minutes up to now are walked by
+    the SAME evaluator the Follow gap uses (no hole allowed). Returns (facts_inputs dict). Nothing is written."""
+    run = offer.get("run") or {}
+    raw = run.get("coverage_end")
+    try:
+        end = datetime.fromisoformat(str(raw)) if raw else None
+    except ValueError:
+        end = None
+    lifecycle = _PERSONAL_LIFECYCLE.get(str(run.get("lifecycle_status") or "").upper(), str(run.get("lifecycle_status") or "").upper())
+    verified = end is not None and run.get("replay_run_id") is not None
+    if verified:
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        now_min = now.replace(second=0, microsecond=0)
+        if (now_min - end).total_seconds() > FOLLOW_GAP_THRESHOLD_SECONDS:
+            try:
+                verdict = await _follow_gap_verdict(db_session, run, end, now_min, provider)
+            except Exception:
+                verdict = None
+            if verdict is None:
+                verified = False               # a gap that could not be fully checked is not verified evidence
+            elif verdict.get("status") == "ENDED":
+                lifecycle = "CLOSED"           # the walk found the stop or the last target
+    return {"replay_evidence_verified": verified, "lifecycle_status": lifecycle}
+
+
+async def _personal_press(query, context, db_session, db_user, batch_id: int) -> None:
+    """Creates a personal pending trade from the result card, only through ContinuumHandoffGate and create_trade_from_forwarding_async
+    (status PENDING_ACTIVATION, never ACTIVATED). One decision per batch: the batch row is locked and the outcome recorded on it, so a second press
+    answers from the record, and a card already followed (WATCH) or deferred never gets a second item. Nothing is created without this press."""
+    from capitalguard.application.services.continuum_handoff_gate import ContinuumHandoffFacts, ContinuumHandoffGate
+    from capitalguard.application.services.trade_service import TradeService
+    from capitalguard.domain.protection_policy import ProtectionPolicy
+    from capitalguard.domain.signal_candidate import CandidateError, from_reading
+    from capitalguard.interfaces.telegram.helpers import get_service
+    batch = db_session.execute(
+        select(HistoricalImportBatch).where(HistoricalImportBatch.id == batch_id).with_for_update()
+    ).scalar_one_or_none()
+    if batch is None or not db_user or batch.requested_by_user_id != db_user.id:
+        await query.answer("تعذر تطبيق القرار", show_alert=True)
+        return
+    metadata = dict(batch.metadata_json or {})
+    if (metadata.get("personal_result") or {}).get("trade_id"):
+        await query.answer("سبق إنشاؤها كصفقة شخصية.", show_alert=True)
+        return
+    if (metadata.get("watch_result") or {}).get("trade_id") or (metadata.get("watch_deferred") or {}).get("trade_id"):
+        await query.answer("سبقت إضافتها للمراقبة؛ لا تُنشأ مرة ثانية.", show_alert=True)
+        return
+    offer = metadata.get("watch_offer")
+    if not offer or not (offer.get("reading") or {}).get("market"):
+        await query.answer("لا يوجد خيار شخصي لهذه الرسالة.", show_alert=True)
+        return
+    try:
+        published_dt = datetime.fromisoformat(str(offer.get("published_at"))) if offer.get("published_at") else None
+    except ValueError:
+        published_dt = None
+    now = datetime.now(timezone.utc)
+    stale = personal_staleness(published_dt, now)
+    if stale:
+        await query.answer()
+        text = "انتهت صلاحيتها كإشارة حية؛ يمكنك مراقبتها فقط." if stale == "LIVE_STALE" else "وقت النشر مجهول؛ لا تُنشأ صفقة شخصية."
+        await query.message.reply_text(f"⚠️ {text} لم يُنشأ شيء.")
+        return
+    try:
+        candidate = from_reading(offer["reading"], original_published_at=published_dt, channel_info=offer.get("channel"), source_kind="FORWARD", source_text=offer.get("raw_text"))
+    except CandidateError:
+        await query.answer()
+        await query.message.reply_text("⚠️ القراءة غير مكتملة. لم يُنشأ شيء.")
+        return
+    if candidate.market_assumed:
+        await query.answer()
+        await query.message.reply_text("⚠️ السوق غير مذكور في النص؛ لا تُنشأ صفقة شخصية. لم يُنشأ شيء.")
+        return
+    inputs = await personal_gate_facts(db_session, offer, now)
+    facts = ContinuumHandoffFacts(
+        parse_complete=True,
+        source_trusted=True,                     # the batch is the owner's own (checked above)
+        replay_evidence_verified=inputs["replay_evidence_verified"],
+        lifecycle_status=inputs["lifecycle_status"],
+        duplicate_exists=False,                  # the hinge's dedup ledger answers; a duplicate result creates nothing
+        protection_policy=ProtectionPolicy(mode="NONE", active=False, side=("LONG" if str(candidate.side).upper() in ("LONG", "BUY") else "SHORT")),
+        consent_given=True,                      # this press is the explicit, undefaulted choice
+        idempotency_key=f"tg-personal-{batch_id}",
+        audit_ready=True,
+    )
+    decision = ContinuumHandoffGate().evaluate(facts)
+    await query.answer()
+    if not decision.approved:
+        why = "؛ ".join(_GATE_REASON_AR.get(code, code) for code in decision.reason_codes)
+        await query.message.reply_text(f"⚠️ لم تُنشأ صفقة شخصية: {why}.")
+        return
+    trade_data = {
+        "asset": candidate.asset, "side": candidate.side, "entry": candidate.entry, "stop_loss": candidate.stop_loss,
+        "targets": [{"price": t.price, "close_percent": t.close_percent} for t in candidate.targets],
+        "market": candidate.market, "market_source": "STATED",
+    }
+    trade_service = get_service(context, "trade_service", TradeService)
+    result = await trade_service.create_trade_from_forwarding_async(
+        user_id=str(db_user.telegram_user_id), trade_data=trade_data, original_text=offer.get("raw_text"), db_session=db_session,
+        status_to_set="PENDING_ACTIVATION", original_published_at=published_dt, channel_info=offer.get("channel"), source_type="FORWARD",
+    )
+    if result.get("success") and result.get("trade_id"):
+        metadata["personal_result"] = {"trade_id": int(result["trade_id"]), "at": now.isoformat(), "status": "PENDING_ACTIVATION"}
+        batch.metadata_json = metadata
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(f"✅ أُنشئت صفقة شخصية بانتظار التفعيل. رقم: {result.get('display_ref') or result['trade_id']}")
+        return
+    if result.get("duplicate"):
+        await query.message.reply_text("⚠️ هذه الإشارة متابَعة مسبقًا. لم يُنشأ شيء.")
+        return
+    await query.message.reply_text("⚠️ تعذر إنشاء الصفقة الشخصية. لم يُنشأ شيء.")
 
 
 def _plain(value):
@@ -1972,6 +2113,9 @@ async def historical_preview_decision_callback(update: Update, context: ContextT
         batch_id = int(batch_text)
         if action == "WATCH":
             await _watch_press(query, context, db_session, db_user, batch_id)
+            return
+        if action == "PERSONAL":
+            await _personal_press(query, context, db_session, db_user, batch_id)
             return
         if action == "EDIT":
             await _edit_press(query, context, db_session, db_user, batch_id)

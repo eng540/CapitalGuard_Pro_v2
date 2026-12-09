@@ -42,6 +42,7 @@ class CardAction(str, Enum):
     PROVIDE_SOURCE = "PROVIDE_SOURCE"
     DISMISS = "DISMISS"
     WATCH = "WATCH"
+    PERSONAL = "PERSONAL"
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ _ACTION_LABELS: dict[str, str] = {
     CardAction.PROVIDE_SOURCE.value: "إثبات المصدر",
     CardAction.DISMISS.value: "إلغاء",
     CardAction.WATCH.value: "مراقبة فقط (خارج محفظتي)",
+    CardAction.PERSONAL.value: "صفقة شخصية في محفظتي",
 }
 
 _INTERNAL_FIELDS = {
