@@ -35,3 +35,16 @@ def test_conflict_cannot_be_accepted_as_live():
     with pytest.raises(ValueError, match="not allowed"):
         service.apply(plan, "ACCEPT_LIVE_REVIEW")
     assert service.apply(plan, "REVIEW_CONFLICT").status == "CONFLICT_REVIEW_REQUIRED"
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.mark.parametrize("mode", ["LIVE_STALE", "HISTORICAL_RECONSTRUCTION", "CLOSED_EVENT", "CONFLICT_REVIEW"])
+def test_only_a_live_eligible_item_can_be_accepted_as_live(mode):
+    """v4.1 M3 acceptance 'LIVE_STALE is refused': a stale (or older/closed/conflicting) item can never be accepted as live."""
+    service = LiveReviewService()
+    plan = service.prepare({"mode": mode, "route": "HISTORICAL_CANDIDATE", "reason_codes": []})
+    assert "ACCEPT_LIVE_REVIEW" not in plan.allowed_actions
+    with _pytest.raises(ValueError):
+        service.apply(plan, "ACCEPT_LIVE_REVIEW")
