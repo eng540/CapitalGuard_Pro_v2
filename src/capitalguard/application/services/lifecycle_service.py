@@ -63,6 +63,18 @@ def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
     except (InvalidOperation, TypeError, ValueError):
         return default
 
+
+class _SettleEventView:
+    """A just-written settle event as the exits record (position_returns) sees it: add_keyed_event writes to the session, which
+    never lands in the already-loaded trade.events collection, so the settlement passes these views alongside the loaded events."""
+    __slots__ = ("event_type", "event_timestamp", "event_data", "id")
+
+    def __init__(self, event_type: str, event_timestamp: Any, event_data: Optional[Dict[str, Any]] = None):
+        self.event_type = event_type
+        self.event_timestamp = event_timestamp
+        self.event_data = event_data
+        self.id = 0
+
 def _format_price(price: Any) -> str:
     price_dec = _to_decimal(price)
     if not price_dec.is_finite():
@@ -1547,12 +1559,11 @@ class LifecycleService:
         (entry and targets, with their own times) plus the gap verdict of the same evaluator. Pure: nothing is written.
         Returns {"reject": code|None, "entry": {at, price}|None, "tps": [{index, price, at}]}. A card is REJECTED when the walk ended it (stop,
         last target, stop and target in one candle), when a stop was touched before the entry, when the replayed targets would close the
-        trade (last target, or the open size under 0.1), or when there is no verdict."""
+        trade (last target, or the open size under 0.1), or when there is no verdict. The ENDED and WOULD_CLOSE rejects still carry the
+        assembled entry and targets: the retry settlement writes what the interrupted sequence missed before it settles (85437728)."""
         from capitalguard.infrastructure.db.models import HistoricalSignalEvent
         if verdict is None:
             return {"reject": "NO_VERDICT", "entry": None, "tps": []}
-        if verdict.get("status") == "ENDED":
-            return {"reject": "ENDED", "entry": None, "tps": []}
         if verdict.get("stop_before_entry"):
             return {"reject": "STOP_BEFORE_ENTRY", "entry": None, "tps": []}
         end = coverage_end if coverage_end.tzinfo else coverage_end.replace(tzinfo=timezone.utc)
@@ -1577,13 +1588,16 @@ class LifecycleService:
             tps.setdefault(int(tp["index"]), {"index": int(tp["index"]), "price": tp.get("price"), "at": tp["at"]})
         if tps and entry is None:
             entry = {"at": min(t["at"] for t in tps.values()), "price": None}
+        tps_list = [tps[i] for i in sorted(tps, key=lambda i: (tps[i]["at"], i))]
+        if verdict.get("status") == "ENDED":   # the entry and the targets are carried too: the retry settlement needs them (85437728)
+            return {"reject": "ENDED", "entry": entry, "tps": tps_list}
         open_size = Decimal("100")
         for idx in sorted(tps):
             cp = close_percents[idx - 1] if 0 < idx <= len(close_percents) else Decimal("0")
             open_size -= cp
             if idx >= len(close_percents) or open_size < Decimal("0.1"):
-                return {"reject": "WOULD_CLOSE", "entry": None, "tps": []}
-        return {"reject": None, "entry": entry, "tps": [tps[i] for i in sorted(tps, key=lambda i: (tps[i]["at"], i))]}
+                return {"reject": "WOULD_CLOSE", "entry": entry, "tps": tps_list}
+        return {"reject": None, "entry": entry, "tps": tps_list}
 
     @staticmethod
     def adopt_historical_run_boundary(session, item_id: int, covered_until: datetime, allow_personal: bool = False) -> bool:
@@ -1735,11 +1749,16 @@ class LifecycleService:
                     mode="AUTO",
                 )
 
-    async def settle_retro_user_trade(self, item_id: int, settle_price, settle_at, reason: str, tps=None):
-        """M3 retro (owner ruling 85437728): a personal row created by a first press whose RETRY press reaches the ENDED verdict is
-        SETTLED by the ONE writer, never orphaned without a marker: the targets already written COUNT as realized PnL, the remaining
-        size closes at the price the walk ended at (the stop, or the last target), under an explicit keyed RETRO_SETTLED event.
-        A row NOTHING was written to (no ACTIVATED event) is cancelled outright instead (RETRO_CANCELLED, no exit price, no PnL).
+    async def settle_retro_user_trade(self, item_id: int, settle_price, settle_at, reason: str, tps=None, entry=None):
+        """M3 retro (owner ruling 85437728, reviewer demands on 1cdb20f9): a personal row created by a first press whose RETRY press
+        reaches a FINAL verdict is SETTLED by the ONE writer, never orphaned without a marker: an entry the simulation found but the
+        interrupted sequence never wrote is written first (keyed, at its own time — a row the simulation entered is never cancelled),
+        the targets the simulation found (the stored run's and the gap's) are written before the close, every written target COUNTs as
+        realized PnL, and the remaining size closes at the price the walk ended at (the stop, or the last target), under an explicit
+        keyed RETRO_SETTLED event. The realized-PnL fields come from the ONE owner, position_returns.close_fields (pnl_percentage,
+        last_exit_pnl_percentage, pnl_basis) — the same fields every close path writes; a trade the targets closed in full passes the
+        LAST target as the final exit, because close_fields never takes a zero final share (same math). A row the simulation NEVER
+        entered and nothing was written to is cancelled outright instead (RETRO_CANCELLED, no exit price, no PnL, the E-M2 rule).
         Idempotent under the row lock and the unique keys; silent, the press itself answers the user. Returns "CLOSED", "CANCELLED"
         or None (row missing, not personal, or in a state this writer never touches)."""
         from capitalguard.domain.financial_metrics import price_return_pct
@@ -1761,24 +1780,37 @@ class LifecycleService:
             if at.tzinfo is None:
                 at = at.replace(tzinfo=timezone.utc)
             if not any(e.event_type == "ACTIVATED" for e in events):
-                # pure cancel: nothing was written, so there is nothing to settle (no exit price, no PnL, the E-M2 rule)
-                if not self.add_keyed_event(s, trade, "RETRO_CANCELLED", at, {"mode": "REPLAY", "reason": reason, "at": at.isoformat()}):
+                if entry is None or entry.get("at") is None:
+                    # pure cancel: the simulation never entered and nothing was written (no exit price, no PnL, the E-M2 rule)
+                    if not self.add_keyed_event(s, trade, "RETRO_CANCELLED", at, {"mode": "REPLAY", "reason": reason, "at": at.isoformat()}):
+                        return None
+                    trade.status = UserTradeStatusEnum.CANCELLED
+                    trade.close_price = None
+                    trade.pnl_percentage = None
+                    trade.open_size_percent = Decimal("0")
+                    trade.closed_at = at
+                    await self._commit_and_dispatch(s, trade, rebuild_alerts=True)
+                    return "CANCELLED"
+                # the interrupted sequence never wrote the entry the simulation found: it is written first, at its own time (keyed),
+                # and the settlement prices everything from THAT entry — a row the simulation entered is settled, never cancelled
+                entry_at = entry["at"]
+                if entry_at.tzinfo is None:
+                    entry_at = entry_at.replace(tzinfo=timezone.utc)
+                if not self.add_keyed_event(s, trade, "ACTIVATED", entry_at, {"mode": "REPLAY", "at": entry_at.isoformat(), "settled": True,
+                                                                              "price": str(entry.get("price")) if entry.get("price") is not None else None}):
                     return None
-                trade.status = UserTradeStatusEnum.CANCELLED
-                trade.close_price = None
-                trade.pnl_percentage = None
-                trade.open_size_percent = Decimal("0")
-                trade.closed_at = at
-                await self._commit_and_dispatch(s, trade, rebuild_alerts=True)
-                return "CANCELLED"
+                if entry.get("price") is not None:
+                    trade.entry = _to_decimal(entry["price"])
+                trade.activated_at = entry_at
             price = _to_decimal(settle_price) if settle_price is not None else _to_decimal(trade.stop_loss)
             if price <= 0:
                 return None
-            # the targets the walk found but the failed sequence never wrote are written first (keyed, at their own times):
+            # the targets the simulation found but the failed sequence never wrote are written first (keyed, at their own times):
             # a proven target is never ignored by the settlement (ruling 85437728: recommendation math is never violated)
             written = {e.event_type for e in events}
             added_size = Decimal("0")
             added_realized = Decimal("0")
+            added_views = []
             for tp in tps or []:
                 idx = int(tp.get("index") or 0)
                 et = f"TP{idx}_HIT"
@@ -1793,10 +1825,12 @@ class LifecycleService:
                     continue
                 if tp_at.tzinfo is None:
                     tp_at = tp_at.replace(tzinfo=timezone.utc)
-                if self.add_keyed_event(s, trade, et, tp_at, {"price": str(tp.get("price")), "amount": float(cp), "mode": "REPLAY",
-                                                              "at": tp_at.isoformat(), "settled": True}):
+                tp_data = {"price": str(tp.get("price")), "amount": float(cp), "mode": "REPLAY",
+                           "at": tp_at.isoformat(), "settled": True}
+                if self.add_keyed_event(s, trade, et, tp_at, tp_data):
                     written.add(et)
                     added_size += cp
+                    added_views.append(_SettleEventView(et, tp_at, tp_data))
                     ret = price_return_pct(trade.entry, _to_decimal(tp.get("price")), trade.side) or Decimal("0")
                     added_realized += cp * ret / Decimal("100")
             # the balancing operation (عملية التوازن): every written target realizes its own share at its own price; the rest closes at the end price
@@ -1809,12 +1843,27 @@ class LifecycleService:
             remaining = max(Decimal("0"), _to_decimal(trade.open_size_percent) - added_size)
             end_ret = price_return_pct(trade.entry, price, trade.side) or Decimal("0")
             pnl = realized + remaining * end_ret / Decimal("100")
-            if not self.add_keyed_event(s, trade, "RETRO_SETTLED", at, {"mode": "REPLAY", "reason": reason, "price": str(price),
-                                                                        "realized": str(pnl), "at": at.isoformat()}):
+            # the ONE owner of the realized-PnL fields: the exits record is the written targets plus the final exit. A trade the
+            # targets closed in full passes the LAST target as the final exit (close_fields never takes a zero share; same math).
+            calc_events = list(events) + added_views
+            final_price, final_pct = price, remaining
+            if remaining <= 0:
+                tp_views = [e for e in calc_events if str(e.event_type).startswith("TP") and str(e.event_type).endswith("_HIT")
+                            and str(e.event_type)[2:-4].isdigit()]
+                if tp_views:
+                    last_tp = sorted(tp_views, key=lambda e: (str(e.event_timestamp), getattr(e, "id", 0) or 0))[-1]
+                    calc_events = [e for e in calc_events if e is not last_tp]
+                    last_data = last_tp.event_data or {}
+                    final_price = _to_decimal(last_data.get("price"))
+                    final_pct = _to_decimal(last_data.get("lifecycle_close_percent", last_data.get("amount")))
+            fields = _close_fields(trade.entry, trade.side, calc_events, final_price, final_pct, pnl)
+            if not self.add_keyed_event(s, trade, "RETRO_SETTLED", at, {"mode": "REPLAY", "reason": reason, "price": str(final_price),
+                                                                        "realized": str(fields.get("pnl_percentage")), "at": at.isoformat()}):
                 return None
             trade.status = UserTradeStatusEnum.CLOSED
-            trade.close_price = price
-            trade.pnl_percentage = pnl
+            trade.close_price = final_price
+            for _k, _v in fields.items():
+                setattr(trade, _k, _v)
             trade.open_size_percent = Decimal("0")
             trade.closed_at = at
             await self._commit_and_dispatch(s, trade, rebuild_alerts=True)
