@@ -31,6 +31,7 @@ from telegram.ext import (
 
 # --- INFRASTRUCTURE ---
 from capitalguard.infrastructure.db.uow import uow_transaction
+from capitalguard.infrastructure.db.repository import RecommendationRepository
 from capitalguard.infrastructure.core_engine import core_cache
 from capitalguard.interfaces.telegram.schemas import TypedCallback, ManagementAction
 from capitalguard.interfaces.telegram.session import SessionContext
@@ -45,7 +46,7 @@ from capitalguard.interfaces.telegram.keyboards import (
 )
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text, PortfolioViews
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
-from capitalguard.infrastructure.db.models import User
+from capitalguard.infrastructure.db.models import User, UserTradeStatusEnum
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.application.services.trade_service import TradeService
@@ -770,6 +771,30 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
 @require_active_user
 async def portfolio_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     await PortfolioController.show_hub(update, context, db_session, db_user)
+
+@uow_transaction
+@require_active_user
+async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
+    """«صفقاتي» (policy PR slice B, v4.1): the trader's OWN trades as a STANDALONE view - not inside a card's text and
+    not beside a channel name (Waffar binding 2026-12-09). Reads only: open personal trades (WATCH items are excluded
+    by UserTrade.is_personal) and the closed-activated performance summary. Nothing is written."""
+    open_trades = RecommendationRepository().get_open_trades_for_trader(db_session, db_user.id)
+    pending = sum(1 for t in open_trades if t.status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION))
+    active = sum(1 for t in open_trades if t.status == UserTradeStatusEnum.ACTIVATED)
+    report = get_service(context, "performance_service", PerformanceService).get_trader_performance_report(db_session, db_user.id)
+    closed = report.get("total_trades", 0)
+    if not open_trades and not closed:
+        await update.message.reply_text("📊 صفقاتي\nلا صفقات بعد.")
+        return
+    lines = ["📊 صفقاتي",
+             f"🟡 بانتظار التفعيل: {pending}",
+             f"🟢 مفعّلة: {active}"]
+    if report.get("error"):
+        lines.append("⚫ المغلقة: غير متاح الآن.")
+    else:
+        lines.append(f"⚫ مغلقة بعد التفعيل: {closed} — رابحة {report.get('winning_trades', 0)} / خاسرة {report.get('losing_trades', 0)}")
+        lines.append(f"📈 الأداء الإجمالي: {report.get('aggregate_score', '0%')}")
+    await update.message.reply_text("\n".join(lines))
 
 @uow_transaction
 @require_active_user
