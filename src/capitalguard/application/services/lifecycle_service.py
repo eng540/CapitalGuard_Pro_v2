@@ -1227,8 +1227,7 @@ class LifecycleService:
                     return False
                 if any(e.event_type == "ACTIVATED" for e in (trade.events or [])):
                     return False
-                if not self.add_keyed_event(s, trade, "ACTIVATED", at, {"mode": "REPLAY", "at": at.isoformat(),
-                                                                         "price": str(price) if price is not None else None}):
+                if not self._write_replay_activation(s, trade, at, price):
                     return False
                 trade.status = UserTradeStatusEnum.ACTIVATED
                 trade.activated_at = at
@@ -1390,6 +1389,21 @@ class LifecycleService:
         except IntegrityError:
             return False
         return True
+
+    def _write_replay_activation(self, s: Session, trade: UserTrade, at: datetime, price, settled: bool = False) -> bool:
+        """The ONE shape of a replayed personal entry (reviewer demand): the writer's REPLAY branch and the settlement share it, so
+        the event shape exists once. `settled` marks an entry the settlement itself wrote (the interrupted sequence never did)."""
+        return self.add_keyed_event(s, trade, "ACTIVATED", at, {"mode": "REPLAY", "at": at.isoformat(),
+                                                                "price": str(price) if price is not None else None,
+                                                                **({"settled": True} if settled else {})})
+
+    def _write_replay_tp(self, s: Session, trade: UserTrade, idx: int, price, at: datetime, close_percent,
+                         settled: bool = False) -> bool:
+        """The ONE shape of a replayed personal target touch (reviewer demand): the writer's REPLAY branch and the settlement share
+        it, so the event shape exists once. `settled` marks a target the settlement itself wrote (the interrupted sequence never did)."""
+        return self.add_keyed_event(s, trade, f"TP{idx}_HIT", at,
+                                    {"price": str(price), "amount": float(close_percent), "mode": "REPLAY", "at": at.isoformat(),
+                                     **({"settled": True} if settled else {})})
 
     async def process_watch_target_event(self, item_id: int, index: int, price: Decimal,
                                          event_time: Optional[datetime] = None, source: str = "LIVE") -> bool:
@@ -1691,7 +1705,7 @@ class LifecycleService:
                 # A replayed target never closes the trade: the card was refused before creation if it would. Defensive refusal here.
                 if target_index == len(trade.targets or []) or (_to_decimal(trade.open_size_percent) - close_percent) < Decimal("0.1"):
                     return False
-                if not self.add_keyed_event(s, trade, event_type, at, {"price": str(price), "amount": float(close_percent), "mode": "REPLAY", "at": at.isoformat()}):
+                if not self._write_replay_tp(s, trade, target_index, price, at, close_percent):
                     return False
                 trade.open_size_percent = max(Decimal("0"), _to_decimal(trade.open_size_percent) - close_percent)
                 await self._commit_and_dispatch(s, trade, rebuild_alerts=False)
@@ -1791,16 +1805,14 @@ class LifecycleService:
                     trade.closed_at = at
                     await self._commit_and_dispatch(s, trade, rebuild_alerts=True)
                     return "CANCELLED"
-                # the interrupted sequence never wrote the entry the simulation found: it is written first, at its own time (keyed),
-                # and the settlement prices everything from THAT entry — a row the simulation entered is settled, never cancelled
+                # the interrupted sequence never wrote the entry the simulation found: it is written first, at its own time (keyed,
+                # the simulated fill price lives in the EVENT only — UserTrade.entry stays the signal's written price, the PnL basis
+                # (owner decision أ) — a row the simulation entered is settled, never cancelled
                 entry_at = entry["at"]
                 if entry_at.tzinfo is None:
                     entry_at = entry_at.replace(tzinfo=timezone.utc)
-                if not self.add_keyed_event(s, trade, "ACTIVATED", entry_at, {"mode": "REPLAY", "at": entry_at.isoformat(), "settled": True,
-                                                                              "price": str(entry.get("price")) if entry.get("price") is not None else None}):
+                if not self._write_replay_activation(s, trade, entry_at, entry.get("price"), settled=True):
                     return None
-                if entry.get("price") is not None:
-                    trade.entry = _to_decimal(entry["price"])
                 trade.activated_at = entry_at
             price = _to_decimal(settle_price) if settle_price is not None else _to_decimal(trade.stop_loss)
             if price <= 0:
@@ -1826,8 +1838,8 @@ class LifecycleService:
                 if tp_at.tzinfo is None:
                     tp_at = tp_at.replace(tzinfo=timezone.utc)
                 tp_data = {"price": str(tp.get("price")), "amount": float(cp), "mode": "REPLAY",
-                           "at": tp_at.isoformat(), "settled": True}
-                if self.add_keyed_event(s, trade, et, tp_at, tp_data):
+                           "at": tp_at.isoformat(), "settled": True}      # the exits-record view of the write below (same shape)
+                if self._write_replay_tp(s, trade, idx, tp.get("price"), tp_at, cp, settled=True):
                     written.add(et)
                     added_size += cp
                     added_views.append(_SettleEventView(et, tp_at, tp_data))
