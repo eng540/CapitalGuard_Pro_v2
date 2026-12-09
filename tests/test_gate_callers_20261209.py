@@ -12,7 +12,10 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "capitalguard"
 GATE = "ContinuumHandoffGate"
 CONVERT = "convert_watch_to_personal_async"
 HINGE = "create_trade_from_forwarding_async"
-GATE_CALLERS = {"application/services/web_command_service.py": {"assess_continuum_handoff", "execute_continuum_handoff"}}
+GATE_CALLERS = {
+    "application/services/web_command_service.py": {"assess_continuum_handoff", "execute_continuum_handoff"},
+    "interfaces/telegram/historical_forwarding_handler.py": {"_personal_press"},       # M3: the explicit PERSONAL choice on the result card
+}
 
 
 def _funcs(tree):
@@ -74,6 +77,8 @@ def test_the_only_gate_callers_are_the_two_in_web_command_service():
     tree = ast.parse((SRC / "application/services/web_command_service.py").read_text(encoding="utf-8"))
     evaluates = [n for fn in _funcs(tree) for n in _calls(fn, "evaluate") if _evaluates_gate(fn)]
     assert len(evaluates) == 2          # the two ContinuumHandoffGate().evaluate calls (assess and execute)
+    handler = ast.parse((SRC / "interfaces/telegram/historical_forwarding_handler.py").read_text(encoding="utf-8"))
+    assert len([n for fn in _funcs(handler) for n in _calls(fn, "evaluate") if _evaluates_gate(fn)]) == 1     # and the one in _personal_press
 
 
 def test_execute_continuum_handoff_reaches_the_hinge_only_after_the_gate_refusal_return():
@@ -85,6 +90,19 @@ def test_execute_continuum_handoff_reaches_the_hinge_only_after_the_gate_refusal
                and any(isinstance(s, ast.Return) for s in n.body)]
     assert hinge_lines and refusal
     assert gate_line < refusal[0].lineno <= min(hinge_lines)          # decide, refuse with a return, only then create
+
+
+def test_personal_press_reaches_the_hinge_only_after_the_gate_refusal_return():
+    tree = ast.parse((SRC / "interfaces/telegram/historical_forwarding_handler.py").read_text(encoding="utf-8"))
+    fn = next(f for f in _funcs(tree) if f.name == "_personal_press")
+    gate_line = min(c.lineno for c in _calls(fn, "evaluate"))
+    hinge_lines = [c.lineno for c in _calls(fn, HINGE)]
+    refusal = [n for n in ast.walk(fn) if isinstance(n, ast.If) and "decision.approved" in ast.unparse(n.test) and "not" in ast.unparse(n.test)
+               and any(isinstance(s, ast.Return) for s in n.body)]
+    assert len(hinge_lines) == 1 and refusal
+    assert gate_line < refusal[0].lineno <= min(hinge_lines)
+    status = [k.value for c in _calls(fn, HINGE) for k in c.keywords if k.arg == "status_to_set"]
+    assert [ast.unparse(v) for v in status] == ["'PENDING_ACTIVATION'"]            # never ACTIVATED from the card
 
 
 def test_no_convert_to_personal_caller_exists_and_any_future_one_must_evaluate_the_gate():

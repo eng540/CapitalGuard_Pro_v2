@@ -11,6 +11,7 @@ APPROVED = {
     "interfaces/telegram/forward_parsing_handler.py": 1,
     "interfaces/telegram/log_handler.py": 1,
     "application/services/web_command_service.py": 1,
+    "interfaces/telegram/historical_forwarding_handler.py": 1,   # M3: _personal_press, behind the gate (tests/test_gate_callers_20261209.py)
     "application/services/trade_service.py": 1,   # delegate to creation_service
     "application/services/creation_service.py": 1,  # M3: create_watch_from_candidate, the first WATCH writer (status/kind are constants)
 }
