@@ -25,6 +25,7 @@ from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
 from tests.test_reconcile_independent_session import registry  # noqa: F401
 from tests.test_watch_button_historical_card_20261208 import READING, _batch
 import tests.test_follow_adopts_run_20261208 as fa
+from tests.test_follow_adopts_run_20261208 import _fresh_end  # noqa: F401  (autouse: fa.END and the press clock are frozen together)
 
 
 def _assumed_offer():
