@@ -55,3 +55,30 @@ async def test_a_personal_pending_trade_is_amended_and_cancelled_as_before(trade
     assert r.entry == Decimal("101")
     c = await trade_service_real_db.lifecycle_service.cancel_pending_user_trade_async(str(user.telegram_user_id), t.id, db_session)
     assert c.status == UserTradeStatus.CANCELLED
+
+
+# ---- the web layer: a WATCH ref is a WebCommandError (webapp.py turns it into a 409), never the lifecycle ValueError (a raw 500) ----
+async def test_the_web_command_service_refuses_a_watch_ref_as_a_command_error(trade_service_real_db, db_session):
+    from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService
+    user, t = _row(db_session, 96020, "WATCH")
+    t.public_ref = "WREF-96020"
+    db_session.commit()
+    lifecycle = trade_service_real_db.lifecycle_service
+    with pytest.raises(WebCommandError, match="WATCH"):
+        await WebCommandService().cancel_pending_user_trade(
+            db_session, actor_telegram_id=96020, public_ref="WREF-96020", idempotency_key="key-cancel-0001", lifecycle_service=lifecycle)
+    with pytest.raises(WebCommandError, match="WATCH"):
+        await WebCommandService().update_pending_user_trade_entry(
+            db_session, actor_telegram_id=96020, public_ref="WREF-96020", entry=Decimal("101"), idempotency_key="key-amend-0001", lifecycle_service=lifecycle)
+    db_session.refresh(t)
+    assert t.entry == Decimal("100") and t.status == UserTradeStatus.WATCHLIST
+
+
+async def test_the_web_command_service_still_cancels_a_personal_ref(trade_service_real_db, db_session):
+    from capitalguard.application.services.web_command_service import WebCommandService
+    user, t = _row(db_session, 96021, None, status=UserTradeStatus.PENDING_ACTIVATION)
+    t.public_ref = "PREF-96021"
+    db_session.commit()
+    r = await WebCommandService().cancel_pending_user_trade(
+        db_session, actor_telegram_id=96021, public_ref="PREF-96021", idempotency_key="key-ok-0001", lifecycle_service=trade_service_real_db.lifecycle_service)
+    assert r["ok"] is True and r["status"] == "CANCELLED"

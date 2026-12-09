@@ -838,6 +838,8 @@ class WebCommandService:
         ).with_for_update().first()
         if trade is None:
             raise WebCommandError("UserTrade was not found")
+        if not trade.is_personal:        # a followed (WATCH) item: refused here as a 409 instead of a raw 500 from the lifecycle
+            raise WebCommandError("A followed (WATCH) item cannot be cancelled manually")
         request_hash = self._fingerprint(
             self.CANCEL_USER_TRADE,
             actor_telegram_id,
@@ -1060,6 +1062,8 @@ class WebCommandService:
         ).with_for_update().first()
         if trade is None:
             raise WebCommandError("UserTrade was not found")
+        if not trade.is_personal:
+            raise WebCommandError("A followed (WATCH) item's entry cannot be amended")
         request_hash = self._fingerprint(
             self.UPDATE_PENDING_USER_TRADE_ENTRY,
             actor_telegram_id,
