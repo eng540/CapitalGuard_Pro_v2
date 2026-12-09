@@ -2660,7 +2660,7 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
             f"receipt_id={receipt.id}"
         )
     await message.reply_text(reply)
-    if (receipt.metadata_json or {}).get("mode") == "SINGLE":
+    if batch and (batch.metadata_json or {}).get("mode") == "SINGLE":   # the mode lives on the batch (start_batch), not on the receipt
         preview = HistoricalForwardingService().preview_batch(db_session, batch_id=batch_id)
         await message.reply_text(
             f"Dry-run ready: accepted={preview.accepted_records}, rejected={preview.rejected_records}. "
