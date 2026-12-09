@@ -228,3 +228,33 @@ def test_the_user_is_told_at_once_and_a_refused_walk_writes_nothing(registry, mo
     s.refresh(t)
     assert "جارٍ فحص" in q.message.reply_text.await_args_list[0].args[0] and "لم يُغيَّر شيء" in q.answer.await_args.args[0]
     assert t.market == "Futures" and t.market_assumed is True
+
+
+def test_one_slow_page_is_cut_at_the_walk_budget_not_at_the_page_timeout(registry, monkeypatch):
+    import time
+    s = registry()
+    u, sig, t, b, first = _setup(s, 885013)
+    prov = SpotProvider(first)
+    orig = prov.fetch_minute_day
+    def very_slow(**kw):
+        time.sleep(0.8)
+        return orig(**kw)
+    prov.fetch_minute_day = very_slow
+    monkeypatch.setattr(h, "FOLLOW_SPOT_WALK_BUDGET", 0.25)
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    async def timed():
+        t0 = time.monotonic()
+        out = await h.spot_flip_verdict(s, u, t.id, b.id, provider=prov, now=now)
+        return out, time.monotonic() - t0
+    out, elapsed = asyncio.run(timed())
+    assert out is None and elapsed < 0.6        # cut at the budget (0.25 s), not after the 0.8 s page (a 30 s page timeout would wait for it)
+
+
+def test_an_exhausted_budget_starts_no_fetch_at_all(registry, monkeypatch):
+    s = registry()
+    u, sig, t, b, first = _setup(s, 885014)
+    prov = SpotProvider(first)
+    monkeypatch.setattr(h, "FOLLOW_SPOT_WALK_BUDGET", -1)           # already spent before the first page
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    assert asyncio.run(h.spot_flip_verdict(s, u, t.id, b.id, provider=prov, now=now)) is None
+    assert prov.calls == []                                           # no page was requested
