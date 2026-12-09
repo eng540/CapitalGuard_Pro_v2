@@ -43,12 +43,14 @@ from capitalguard.application.services.historical_forwarding_service import (
     HistoricalForwardingService,
 )
 from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+from capitalguard.interfaces.telegram.keyboards import build_watch_market_confirm_keyboard
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
     HistoricalForwardReceipt,
     HistoricalImportBatch,
     HistoricalShadowChannel,
     HistoricalSignal,
+    UserTrade,
     UserType,
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
@@ -1722,6 +1724,44 @@ def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str
     return base + f"\nالتتبع الحي يكمل من {marker.strftime('%Y-%m-%d %H:%M UTC')} (فُحصت الدقائق حتى الآن بالمحرك نفسه)."
 
 
+def _follow_deferred_text(item_id: int) -> str:
+    return f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}\nبانتظار تأكيد السوق"
+
+
+def _find_follow_batch(db_session, user_id: int, batch_id: int, trade_id: int):
+    """The ONE place that finds the follow batch of a deferred WATCH item (owner item 1b, option c: the batch id rides in the button's
+    callback_data and is NEVER trusted). Returns the locked batch only when it is this user's and its watch_deferred names this trade;
+    otherwise None. Swapping this for a column later changes only this function."""
+    batch = db_session.execute(
+        select(HistoricalImportBatch).where(HistoricalImportBatch.id == batch_id).with_for_update()
+    ).scalar_one_or_none()
+    if batch is None or batch.requested_by_user_id != user_id:
+        return None
+    deferred = (batch.metadata_json or {}).get("watch_deferred")
+    if not deferred or deferred.get("trade_id") != trade_id:
+        return None
+    return batch
+
+
+def verify_deferred_follow(db_session, db_user, trade_id: int, batch_id: int) -> bool:
+    return bool(db_user) and _find_follow_batch(db_session, db_user.id, batch_id, trade_id) is not None
+
+
+async def confirm_deferred_follow(db_session, db_user, trade_id: int, batch_id: int, lifecycle=None, provider=None):
+    """After the market of a deferred WATCH item was confirmed: start tracking from the stored run (the same adoption the press used to
+    do). The stored marker plus the minutes between the run's coverage end and now (confirmed-market candles; no full re-simulation).
+    Returns (marker, state) or None when the batch does not match. Writes watch_result on the batch; nothing is removed from it."""
+    batch = _find_follow_batch(db_session, db_user.id, batch_id, trade_id) if db_user else None
+    if batch is None:
+        return None
+    metadata = dict(batch.metadata_json or {})
+    marker, state = await _adopt_run_boundary(db_session, trade_id, (metadata.get("watch_deferred") or {}).get("run"), lifecycle, provider)
+    metadata["watch_result"] = {"trade_id": trade_id, "at": datetime.now(timezone.utc).isoformat(),
+                                "boundary": marker.isoformat() if marker else None, "gap": state}
+    batch.metadata_json = metadata
+    return marker, state
+
+
 async def _watch_press(query, context, db_session, db_user, batch_id: int) -> None:
     """M3 caller of the WATCH adapter from the historical result card. One press creates at most one WATCH row per batch:
     the batch row is locked, and the outcome is recorded on it so a second press (or a double tap) answers from the record.
@@ -1740,6 +1780,12 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     if done and done.get("trade_id"):
         await query.answer("سبقت إضافتها للمراقبة.", show_alert=True)
         return
+    deferred = metadata.get("watch_deferred")
+    if deferred and deferred.get("trade_id"):      # owner item 1b: created, tracking waits for the market; never a second row
+        await query.answer("بانتظار تأكيد السوق.", show_alert=True)
+        await query.message.reply_text(_follow_deferred_text(int(deferred["trade_id"])),
+                                       reply_markup=build_watch_market_confirm_keyboard(int(deferred["trade_id"]), batch_id))
+        return
     offer = metadata.get("watch_offer")
     if not offer:
         await query.answer("لا يوجد خيار مراقبة لهذه الرسالة.", show_alert=True)
@@ -1757,6 +1803,16 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
     await query.answer()
     if result.get("success") and result.get("trade_id"):
         item_id = int(result["trade_id"])
+        from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
+        if is_unconfirmed_watch(db_session.get(UserTrade, item_id)):
+            # Owner item 1: the post did not state the market. The item exists but is NOT tracked: no marker, no gap, no events, no price
+            # subscription, until the owner confirms the market. The offer (with its run) stays on the batch; this key is separate from
+            # watch_result so the duplicate guard above never blocks a second press or the confirmation.
+            metadata["watch_deferred"] = {"trade_id": item_id, "at": datetime.now(timezone.utc).isoformat(), "run": offer.get("run")}
+            batch.metadata_json = metadata
+            await query.edit_message_reply_markup(reply_markup=None)
+            await query.message.reply_text(_follow_deferred_text(item_id), reply_markup=build_watch_market_confirm_keyboard(item_id, batch_id))
+            return
         marker, gap_state = await _adopt_run_boundary(db_session, item_id, offer.get("run"), getattr(trade_service, "lifecycle_service", None))
         log.info("Follow press: item=%s gap_state=%s marker=%s run_has_end=%s", item_id, gap_state,
                  marker.isoformat() if marker else None, bool((offer.get("run") or {}).get("coverage_end")))

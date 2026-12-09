@@ -23,6 +23,7 @@ from capitalguard.domain.entities import (
     UserType as UserTypeEntity
 )
 from capitalguard.domain.value_objects import Symbol, Price, Targets, Side
+from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
 from capitalguard.application.services.identity_service import IdentityService
 
 # Import ORM models
@@ -517,6 +518,8 @@ class RecommendationRepository:
         ).all()
 
         for trade in active_trades:
+            if is_unconfirmed_watch(trade):   # owner item 1: an unconfirmed-market WATCH item is not in the price index
+                continue
             try:
                 entry_dec = self._to_decimal(trade.entry)
                 sl_dec = self._to_decimal(trade.stop_loss)

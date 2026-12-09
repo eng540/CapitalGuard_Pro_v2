@@ -520,6 +520,21 @@ def analyst_control_panel_keyboard(rec: RecommendationEntity) -> InlineKeyboardM
     ]
     return InlineKeyboardMarkup(keyboard)
 
+def _market_confirm_row(trade_id: int, batch_id: Optional[int] = None) -> list:
+    """The one F/S market-confirm row. A followed (WATCH) item carries its batch id as a third param (owner item 1b, option c): the
+    handler never trusts it, it re-reads the batch and checks owner, watch_result.trade_id and watch_deferred before acting."""
+    extra = (batch_id,) if batch_id is not None else ()
+    ns_pos = CallbackNamespace.POSITION
+    return [
+        InlineKeyboardButton("✅ العقود الآجلة (Futures)", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.CONFIRM_MARKET, "F", trade_id, *extra)),
+        InlineKeyboardButton("🔁 السوق الفوري (Spot)", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.CONFIRM_MARKET, "S", trade_id, *extra)),
+    ]
+
+
+def build_watch_market_confirm_keyboard(trade_id: int, batch_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([_market_confirm_row(trade_id, batch_id)])
+
+
 def build_user_trade_control_keyboard(trade_id: int, orm_status_value: str, market_assumed: bool = False) -> InlineKeyboardMarkup:
     """
     Keyboard for managing a personal UserTrade.
@@ -556,10 +571,7 @@ def build_user_trade_control_keyboard(trade_id: int, orm_status_value: str, mark
     
     rows = [action_buttons] if action_buttons else []
     if market_assumed is True:  # the post did not state the market: Futures was pre-filled, one tap confirms or flips it
-        rows.append([
-            InlineKeyboardButton("✅ العقود الآجلة (Futures)", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.CONFIRM_MARKET, "F", trade_id)),
-            InlineKeyboardButton("🔁 السوق الفوري (Spot)", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.CONFIRM_MARKET, "S", trade_id)),
-        ])
+        rows.append(_market_confirm_row(trade_id))
     # (The "Back" button is added by the caller)
     return InlineKeyboardMarkup(rows) if rows else None
 
