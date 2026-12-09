@@ -492,6 +492,16 @@ def test_a_retry_press_settles_at_the_simulated_entry_when_the_interrupted_seque
     assert row.pnl_basis == "WEIGHTED_EXITS" and abs(float(row.last_exit_pnl_percentage) - (-3.3333)) < 0.001
     acts = [(e, t) for e, t in _evs(s, row) if e == "ACTIVATED"]
     assert len(acts) == 1 and acts[0][1] == _utc(act_at)                                  # the entry is written at its own time, once
+    assert _utc(row.activated_at) == _utc(act_at)          # (c): without it the settled row vanishes from the trader's stats
+    act_events = [e for e in s.query(UserTradeEvent).filter_by(user_trade_id=row.id) if e.event_type == "ACTIVATED"]
+    act_price = act_events[0].event_data.get("price")
+    assert act_price is not None and D(str(act_price)) == D("3000") and act_events[0].event_data.get("settled") is True   # (f): the simulated fill price stays in the event
+    from capitalguard.infrastructure.db.performance_repository import PerformanceRepository
+    perf = PerformanceRepository(s)
+    assert [t.id for t in perf.get_closed_activated_trades_for_user(row.user_id)] == [row.id]                       # the settled row is counted
+    assert perf.get_trader_funnel_metrics(row.user_id)["closed_activated"] == 1
+    summary = perf.get_activated_portfolio_summary(row.user_id)
+    assert summary["total_trades"] == 1 and summary["weighted_trades"] == 1 and summary["legacy_trades"] == 0
     assert [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 1 and [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 0
     assert "سُوّيت" in str(q2.message.reply_text.await_args_list)
     assert q2.batch.metadata_json["personal_result"]["status"] == "SETTLED"
