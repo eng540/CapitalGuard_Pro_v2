@@ -1806,6 +1806,7 @@ def record_forward_edit(db_session, db_user, preview: dict) -> bool:
         md["edit_log"] = log_rows
         batch.metadata_json = md
         db_session.flush()
+        preview.pop("edit_reason", None)   # the reason belongs to THIS edit only: the next edit of the same session starts without one
         return True
     except Exception as exc:
         log.warning("forward edit log failed: error_type=%s", type(exc).__name__)

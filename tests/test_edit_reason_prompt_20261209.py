@@ -79,3 +79,14 @@ def test_the_skip_action_is_routed_by_the_registered_callback_pattern():
     import inspect
     src = inspect.getsource(tsh.register_text_signal_handlers)
     assert "back|skip|hist" in src
+
+
+def test_a_reason_belongs_to_one_edit_only_the_next_edit_starts_without_one():
+    ctx, p, batch, session, sent = _press()
+    _reply(ctx, 102, "first reason")
+    p["entry"] = "47500"
+    assert hfh.record_forward_edit(session, SimpleNamespace(id=1), p) is True
+    p["entry"] = "47800"
+    assert hfh.record_forward_edit(session, SimpleNamespace(id=1), p) is True
+    first, second = batch.metadata_json["edit_log"]
+    assert first["reason"] == "first reason" and "reason" not in second
