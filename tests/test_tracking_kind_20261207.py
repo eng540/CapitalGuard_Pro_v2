@@ -211,4 +211,5 @@ def test_user_trade_creation_from_forwarding_has_exactly_the_approved_callers():
     # trade_service.py is the thin wrapper (it forwards to creation_service); the three real callers sit beside it, and (M3) the WATCH writer inside creation_service itself (status/kind are constants).
     assert callers == {"interfaces/telegram/forward_parsing_handler.py", "interfaces/telegram/log_handler.py",
                        "application/services/web_command_service.py", "application/services/trade_service.py",
-                       "application/services/creation_service.py"}
+                       "application/services/creation_service.py",
+                       "interfaces/telegram/historical_forwarding_handler.py"}   # M3 PR-1: _personal_press, only after the ContinuumHandoffGate refusal return (pinned in test_gate_callers_20261209)

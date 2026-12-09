@@ -775,7 +775,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 progression_item=(progression_items[0] if len(progression_items) == 1 else None),
             ) if _follow_allowed(progression_items) else None
             if watch_offer is not None:
-                allowed_actions = ["WATCH", "PERSONAL", "DISMISS"] if watch_offer["reading"].get("market") else ["WATCH", "DISMISS"]   # M3: the explicit second choice (v4.1 4d-1); no default, nothing is created until one is pressed
+                allowed_actions = watch_card_actions(watch_offer)   # M3: the explicit second choice (v4.1 4d-1); no default, nothing is created until one is pressed
                 if batch:
                     batch.metadata_json = {**dict(batch.metadata_json or {}), "watch_offer": watch_offer}
             source_label = metadata.get("source_title") or "المصدر"
@@ -1910,6 +1910,13 @@ _GATE_REASON_AR = {
     "IDEMPOTENCY_KEY_REQUIRED": "مفتاح التكرار مفقود", "AUDIT_CONTEXT_NOT_READY": "سجل التدقيق غير جاهز",
 }
 _PERSONAL_LIFECYCLE = {"ACTIVE_POSITION": "ACTIVE", "PENDING_ORDER": "PENDING_ENTRY"}     # the engine's words -> the gate's words
+
+
+def watch_card_actions(offer: Dict[str, Any]) -> List[str]:
+    """Buttons for a card with a watch offer: PERSONAL only when the market is stated (never an assumed one)."""
+    if (offer.get("reading") or {}).get("market"):
+        return ["WATCH", "PERSONAL", "DISMISS"]
+    return ["WATCH", "DISMISS"]
 
 
 def personal_staleness(published_at, now) -> str | None:

@@ -137,3 +137,12 @@ def test_the_card_offers_the_personal_button_beside_watch_with_no_default():
                                     allowed_actions=["WATCH", "PERSONAL", "DISMISS"], callback_data_factory=lambda a: f"hist:1:{a}")
     data = [b.callback_data for r in view.reply_markup.inline_keyboard for b in r]
     assert data == ["hist:1:WATCH", "hist:1:PERSONAL", "hist:1:DISMISS"]
+
+
+def test_the_personal_button_is_absent_on_a_card_with_an_assumed_market():
+    no_market = {k: v for k, v in READING.items() if k != "market"}
+    assert h.watch_card_actions(_offer(reading=no_market)) == ["WATCH", "DISMISS"]
+    assert h.watch_card_actions(_offer()) == ["WATCH", "PERSONAL", "DISMISS"]
+    view = build_single_result_card({}, temporal_route="LIVE_REVIEW", source_timestamp=None, source_title="S", internal_status="PARSED",
+                                    allowed_actions=h.watch_card_actions(_offer(reading=no_market)), callback_data_factory=lambda a: f"hist:1:{a}")
+    assert "hist:1:PERSONAL" not in [b.callback_data for r in view.reply_markup.inline_keyboard for b in r]
