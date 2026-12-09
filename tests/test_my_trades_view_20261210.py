@@ -21,10 +21,10 @@ def _mk(s, uid, ref, status, tracking=None, pnl=None):
                     activated_at=datetime.now(timezone.utc) if pnl is not None else None, pnl_percentage=pnl))
 
 
-def _press(s, u):
+def _press(s, u, perf=None):
     upd = MagicMock()
     upd.message.reply_text = AsyncMock()
-    real_perf = PerformanceService(PerformanceRepository)
+    real_perf = perf or PerformanceService(PerformanceRepository)
     fn = inspect.unwrap(mh.my_trades_command_entry)
     import capitalguard.interfaces.telegram.management_handlers as m
     orig = m.get_service
@@ -52,7 +52,7 @@ def test_counts_each_state_and_never_counts_watch_or_other_users(db_session):
     assert "بانتظار التفعيل: 2" in text
     assert "مفعّلة: 1" in text
     assert "مغلقة بعد التفعيل: 2" in text and "رابحة 1 / خاسرة 1" in text
-    assert "الأداء الإجمالي: 1.00%" in text                                     # 1.5 - 0.5 over the two closed-activated rows
+    assert "مجموع نسب الصفقات المغلقة: 1.00%" in text                                     # 1.5 - 0.5 over the two closed-activated rows
     assert "بانتظار التفعيل: 3" not in text and "مفعّلة: 2" not in text          # the WATCH item and the other user's row
 
 
@@ -68,3 +68,13 @@ def test_only_closed_still_shows_the_view_not_the_empty_state(db_session):
     db_session.flush()
     text = _press(db_session, u)
     assert "مغلقة بعد التفعيل: 1" in text and "لا صفقات بعد" not in text
+
+
+def test_performance_failure_with_no_open_trades_says_unavailable_not_empty(db_session):
+    u = UserRepository(db_session).find_or_create(telegram_id=9101005, user_type=UserType.TRADER, first_name="F")
+
+    class BadPerf:
+        def get_trader_performance_report(self, s, uid):
+            return {"error": "internal"}
+    text = _press(db_session, u, perf=BadPerf())
+    assert "غير متاحة الآن" in text and "لا صفقات بعد" not in text

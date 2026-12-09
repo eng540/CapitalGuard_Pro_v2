@@ -776,7 +776,7 @@ async def portfolio_command_entry(update: Update, context: ContextTypes.DEFAULT_
 @require_active_user
 async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     """«صفقاتي» (policy PR slice B, v4.1): the trader's OWN trades as a STANDALONE view - not inside a card's text and
-    not beside a channel name (Waffar binding 2026-12-09). Reads only: open personal trades (WATCH items are excluded
+    not beside a channel name. Reads only: open personal trades (WATCH items are excluded
     by UserTrade.is_personal) and the closed-activated performance summary. Nothing is written."""
     open_trades = RecommendationRepository().get_open_trades_for_trader(db_session, db_user.id)
     pending = sum(1 for t in open_trades if t.status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION))
@@ -784,7 +784,10 @@ async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_
     report = get_service(context, "performance_service", PerformanceService).get_trader_performance_report(db_session, db_user.id)
     closed = report.get("total_trades", 0)
     if not open_trades and not closed:
-        await update.message.reply_text("📊 صفقاتي\nلا صفقات بعد.")
+        if report.get("error"):
+            await update.message.reply_text("📊 صفقاتي\n⚠️ قراءة الأداء غير متاحة الآن.")
+        else:
+            await update.message.reply_text("📊 صفقاتي\nلا صفقات بعد.")
         return
     lines = ["📊 صفقاتي",
              f"🟡 بانتظار التفعيل: {pending}",
@@ -793,7 +796,7 @@ async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_
         lines.append("⚫ المغلقة: غير متاح الآن.")
     else:
         lines.append(f"⚫ مغلقة بعد التفعيل: {closed} — رابحة {report.get('winning_trades', 0)} / خاسرة {report.get('losing_trades', 0)}")
-        lines.append(f"📈 الأداء الإجمالي: {report.get('aggregate_score', '0%')}")
+        lines.append(f"📈 مجموع نسب الصفقات المغلقة: {report.get('aggregate_score', '0%')}")
     await update.message.reply_text("\n".join(lines))
 
 @uow_transaction
