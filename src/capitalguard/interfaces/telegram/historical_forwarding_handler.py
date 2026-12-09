@@ -1806,6 +1806,7 @@ def record_forward_edit(db_session, db_user, preview: dict) -> bool:
         md["edit_log"] = log_rows
         batch.metadata_json = md
         db_session.flush()
+        preview.pop("edit_reason", None)   # the reason belongs to THIS edit only: the next edit of the same session starts without one
         return True
     except Exception as exc:
         log.warning("forward edit log failed: error_type=%s", type(exc).__name__)
@@ -1831,6 +1832,7 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
     preview["edit_batch_id"] = batch_id
     preview["prior_values"] = _plain(offer.get("reading") or {})
     await tsh.show_forward_draft(query.message, context, preview)
+    await tsh.send_edit_reason_prompt(query.message, preview)
 
 
 @uow_transaction
