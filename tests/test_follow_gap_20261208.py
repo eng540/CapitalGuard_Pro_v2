@@ -60,7 +60,7 @@ def test_target_touched_in_the_gap_is_detected(registry):
 def test_quiet_gap_stays_open(registry):
     s = registry()
     sig = _signal(s, 3, True)
-    assert _gap(s, sig, [_c(0, 95, 105), _c(1, 96, 104)], COVER + 2 * M) == {"status": "OPEN"}
+    assert _gap(s, sig, [_c(0, 95, 105), _c(1, 96, 104)], COVER + 2 * M) == {"status": "OPEN", "tp_events": []}
 
 
 def test_pending_order_fills_in_the_gap_then_the_stop_ends_it(registry):
@@ -73,7 +73,7 @@ def test_pending_order_fills_in_the_gap_then_the_stop_ends_it(registry):
 def test_pending_order_stop_before_the_entry_is_not_a_trade(registry):
     s = registry()
     sig = _signal(s, 5, False)
-    assert _gap(s, sig, [_c(0, 101, 105), _c(1, 88, 95)], COVER + 2 * M) == {"status": "OPEN"}
+    assert _gap(s, sig, [_c(0, 101, 105), _c(1, 88, 95)], COVER + 2 * M) == {"status": "OPEN", "tp_events": []}
 
 
 class _Prov:
@@ -161,7 +161,7 @@ def test_the_stored_fill_is_what_makes_a_gap_stop_a_trade_stop(registry):
     filled, unfilled = _signal(s, 10, True), _signal(s, 11, False)
     gap = [_c(0, 91, 99), _c(1, 88, 95)]                              # the entry (100) is never touched in the gap; the stop is
     assert _gap(s, filled, gap, COVER + 2 * M)["reason"] == "STOP_TOUCHED"
-    assert _gap(s, unfilled, gap, COVER + 2 * M) == {"status": "OPEN"}
+    assert _gap(s, unfilled, gap, COVER + 2 * M) == {"status": "OPEN", "tp_events": []}
 
 
 def test_a_stop_and_target_in_one_gap_candle_is_the_conservative_stop(registry):
@@ -260,9 +260,121 @@ def test_a_press_without_a_run_end_warns_instead_of_staying_silent(registry):
     assert "⚠️" in text and "لم تُفحص" in text
 
 
+def test_the_ended_confirmation_names_the_last_target_not_the_first():
+    """P3: under the one behaviour a gap ENDED means the stop or the LAST target; the text must not say the first."""
+    text = h._follow_confirmation_text(1, COVER, "ENDED")
+    assert "الهدف الأخير" in text and "الهدف الأول" not in text
+
+
 def test_the_stored_offer_of_a_duplicate_shaped_item_carries_the_recovered_run(registry):
     s = registry()
     sig = _signal(s, 15, True)
     row = _run_row(s, sig, COVER)
     offer = _offer_item(s, {"replay_run_id": row.id, "lifecycle_status": "ACTIVE_POSITION"})
     assert offer["run"]["coverage_end"] == COVER.isoformat() and offer["run"]["signal_id"] == sig.id
+
+
+def _signal2(s, n):
+    svc = HistoricalSignalService()
+    ev = svc.ingest_evidence(s, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=PUB, raw_text=f"gap2 {n}")
+    sig = svc.create_signal(s, evidence_id=ev.id, decision_timestamp=PUB, analyst_id=1, asset="BTCUSDT", side="LONG", entry=D("100"),
+                            stop_loss=D("90"), targets=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}],
+                            market="Futures")
+    svc.record_event(s, signal_id=sig.id, event_type="ACTIVATED", event_timestamp=PUB + M, dedup_key=f"act2{n}",
+                     market_as_of=PUB + M, data_source="t", price=D("100"))
+    s.flush()
+    return sig
+
+
+def test_the_gap_ends_only_at_the_last_target_an_earlier_one_is_an_event(registry):
+    """P3: BEFORE this change the gap evaluator returned ENDED at the FIRST target; now TP1 is a returned event and the walk continues."""
+    s = registry()
+    sig = _signal2(s, 30)
+    out = _gap(s, sig, [_c(0, 95, 105), _c(1, 95, 111), _c(2, 95, 105)], COVER + 3 * M)
+    assert out["status"] == "OPEN"
+    assert [(t["index"], t["price"], t["at"]) for t in out["tp_events"]] == [(1, D("110"), COVER + M)]
+
+
+def test_the_last_target_in_the_gap_ends_it_and_lists_every_touch(registry):
+    s = registry()
+    sig = _signal2(s, 31)
+    out = _gap(s, sig, [_c(0, 95, 105), _c(1, 95, 111), _c(2, 95, 121)], COVER + 3 * M)
+    assert out["status"] == "ENDED" and out["reason"] == "TARGET_REACHED" and out["at"] == COVER + 2 * M
+    assert [t["index"] for t in out["tp_events"]] == [1, 2]
+
+
+def test_a_gap_stop_after_an_earlier_target_still_ends_as_a_stop_and_keeps_the_touch(registry):
+    s = registry()
+    sig = _signal2(s, 32)
+    out = _gap(s, sig, [_c(0, 95, 105), _c(1, 95, 111), _c(2, 89, 100)], COVER + 3 * M)
+    assert out["status"] == "ENDED" and out["reason"] == "STOP_TOUCHED" and out["at"] == COVER + 2 * M
+    assert [t["index"] for t in out["tp_events"]] == [1]
+
+
+def test_the_gap_target_events_are_written_after_the_commit_at_their_own_times(registry):
+    """An OPEN adoption whose gap crossed an earlier target records WATCH_TP1_HIT via the one target writer, REPLAY at the touch minute."""
+    s = registry()
+    u, _ = _analyst(s, 884030)
+    sig = _signal2(s, 33)
+    t = UserTrade(user_id=u.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"),
+                  targets=[{"price": "110"}, {"price": "120"}], status=UserTradeStatus.WATCHLIST, tracking_kind="WATCH",
+                  original_published_at=PUB)
+    s.add(t)
+    s.commit()
+    calls = []
+
+    class _L:
+        async def process_watch_target_event(self, *a, **k):
+            calls.append((a, k))
+
+    async def go():
+        run = {"signal_id": sig.id, "coverage_end": COVER.isoformat()}
+        now = COVER + 3 * M
+        marker, state = await h._adopt_run_boundary(s, t.id, run, _L(),
+                                                    provider=_Prov([_c(0, 95, 105), _c(1, 95, 111), _c(2, 95, 105)]), now=now)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert (marker, state) == (now, "OPEN") and calls == []          # not before the commit
+        s.commit()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    asyncio.run(go())
+    assert len(calls) == 1
+    a, k = calls[0]
+    assert a[:3] == (t.id, 1, D("110"))
+    assert k["event_time"] == COVER + M and k["source"] == "REPLAY"
+
+
+def test_an_ending_at_the_last_target_writes_no_target_event_for_it(registry):
+    """The last target is the ENDING (written by the terminal writer), never also a WATCH_TP event; only the earlier touches are."""
+    s = registry()
+    u, _ = _analyst(s, 884031)
+    sig = _signal2(s, 34)
+    t = UserTrade(user_id=u.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"),
+                  targets=[{"price": "110"}, {"price": "120"}], status=UserTradeStatus.WATCHLIST, tracking_kind="WATCH",
+                  original_published_at=PUB)
+    s.add(t)
+    s.commit()
+    tps, ends = [], []
+
+    class _L:
+        async def process_watch_target_event(self, *a, **k):
+            tps.append((a, k))
+
+        async def process_watch_terminal_event(self, *a, **k):
+            ends.append((a, k))
+
+    async def go():
+        run = {"signal_id": sig.id, "coverage_end": COVER.isoformat()}
+        now = COVER + 3 * M
+        marker, state = await h._adopt_run_boundary(s, t.id, run, _L(),
+                                                    provider=_Prov([_c(0, 95, 105), _c(1, 95, 111), _c(2, 95, 121)]), now=now)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert state == "ENDED" and tps == [] and ends == []                               # not before the commit
+        s.commit()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    asyncio.run(go())
+    assert [a[:2] for a, k in tps] == [(t.id, 1)] and tps[0][1]["event_time"] == COVER + M   # TP1 only, at its own minute
+    assert len(ends) == 1 and ends[0][0][1] == "TARGET_REACHED" and ends[0][1]["event_time"] == COVER + 2 * M

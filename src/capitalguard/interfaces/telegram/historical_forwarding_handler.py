@@ -1609,6 +1609,7 @@ async def _adopt_run_boundary(db_session, item_id: int, run, lifecycle=None, pro
             return _follow_gap_partial(db_session, item_id, end, "GAP_NOT_COVERED")
         if not LifecycleService.adopt_historical_run_boundary(db_session, item_id, now):
             return None, "NO_RUN"
+        _gap_targets_after_commit(db_session, lifecycle, item_id, verdict)
         if verdict["status"] == "ENDED" and lifecycle is not None:
             _end_after_commit(db_session, lifecycle, item_id, verdict)
         return now, verdict["status"]
@@ -1648,6 +1649,29 @@ def _follow_gap_partial(db_session, item_id: int, end, why: str):
     from capitalguard.application.services.lifecycle_service import LifecycleService
     LifecycleService.write_follow_gap_partial(db_session, item_id, end, why)
     return None, "PARTIAL"
+
+
+def _gap_targets_after_commit(db_session, lifecycle, item_id: int, verdict) -> None:
+    """P3: every target the gap fill crossed before its end (or all of them when the verdict is OPEN) is its own WATCH_TP{i}_HIT
+    event, written by the one target writer after the commit, under REPLAY at the touch's own minute (strictly before the marker)."""
+    tps = list(verdict.get("tp_events") or [])
+    if verdict.get("status") == "ENDED" and verdict.get("reason") == "TARGET_REACHED" and tps:
+        tps = tps[:-1]
+    if not tps or lifecycle is None:
+        return
+    from sqlalchemy import event as _sa_event
+
+    def _fire(_session):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for tp in tps:
+            task = loop.create_task(lifecycle.process_watch_target_event(
+                item_id, tp["index"], tp.get("price"), event_time=tp["at"], source="REPLAY"))
+            _FOLLOW_END_TASKS.add(task)
+            task.add_done_callback(_follow_end_done)
+    _sa_event.listen(db_session, "after_commit", _fire, once=True)
 
 
 def _end_after_commit(db_session, lifecycle, item_id: int, verdict) -> None:
@@ -1692,7 +1716,7 @@ def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str
     if state == "PARTIAL":
         return base + "\n⚠️ بيانات الدقائق بين المحاكاة واللحظة لم تكتمل، فلم تُفحص؛ التتبع الحي يبدأ من الآن."
     if state == "ENDED":
-        return base + "\nانتهت المتابعة: لُمس الوقف أو الهدف الأول بعد آخر نقطة غطتها المحاكاة وقبل ضغطك."
+        return base + "\nانتهت المتابعة: لُمس الوقف أو الهدف الأخير بعد آخر نقطة غطتها المحاكاة وقبل ضغطك."
     if marker is None:
         return base + "\n⚠️ تعذر تحديد نهاية تغطية المحاكاة، فلم تُفحص الدقائق بين المحاكاة واللحظة؛ التتبع الحي يبدأ من الآن."
     return base + f"\nالتتبع الحي يكمل من {marker.strftime('%Y-%m-%d %H:%M UTC')} (فُحصت الدقائق حتى الآن بالمحرك نفسه)."

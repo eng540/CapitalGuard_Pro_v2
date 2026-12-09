@@ -1751,18 +1751,30 @@ class AlertService:
 
                     if trigger.get("tracking_kind") == "WATCH":
                         # M3: a WATCH item is never invalidated, closed or activated (lifecycle refuses those too); it ends
-                        # CANCELLED by exactly one of: expiry by age, a stop touch, the first target touch. A stop wins a
-                        # same-candle tie with a target (the order inside a candle is unknown).
-                        _tp1 = (trigger.get("targets") or [None])[0]
+                        # CANCELLED by exactly one of: expiry by age, a stop touch, the LAST target touch. A stop wins a
+                        # same-candle tie with a target (the order inside a candle is unknown). P3 (the switch is removed:
+                        # this is the one behaviour): every target touch before the last is its own WATCH_TP{i}_HIT event.
+                        # Ascending order, so one wide candle that crosses several targets records them all before the ending.
                         if published_at and datetime.now(timezone.utc) - published_at > WATCH_MAX_AGE:
                             await self.lifecycle_service.process_watch_terminal_event(item_id, "EXPIRED")
                             self._mark_mutated(trigger)
                         elif self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
                             await self.lifecycle_service.process_watch_terminal_event(item_id, "STOP_TOUCHED", sl_price)
                             self._mark_mutated(trigger)
-                        elif _tp1 is not None and self._is_price_condition_met(side, low_price, high_price, Decimal(str(_tp1.get("price"))), "TP"):
-                            await self.lifecycle_service.process_watch_terminal_event(item_id, "TARGET_REACHED", Decimal(str(_tp1.get("price"))))
-                            self._mark_mutated(trigger)
+                        else:
+                            _tps = trigger.get("targets") or []
+                            for _i, _t in enumerate(_tps, 1):
+                                if f"WATCH_TP{_i}_HIT" in processed_events:
+                                    continue
+                                _price = Decimal(str(_t.get("price")))
+                                if not self._is_price_condition_met(side, low_price, high_price, _price, "TP"):
+                                    break
+                                if _i == len(_tps):
+                                    await self.lifecycle_service.process_watch_terminal_event(
+                                        item_id, "TARGET_REACHED", _price, detail={"tracking": "FULL", "targets_total": len(_tps)})
+                                else:
+                                    await self.lifecycle_service.process_watch_target_event(item_id, _i, _price)
+                                self._mark_mutated(trigger)
                     elif "INVALIDATED" not in processed_events and self._is_price_condition_met(
                         side, low_price, high_price, sl_price, "SL"
                     ):
