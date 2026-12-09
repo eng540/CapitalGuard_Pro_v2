@@ -95,7 +95,13 @@ def test_ingested_without_a_stored_summary_chain_ends_in_a_run_with_an_end(db_se
 def test_near_end_chain_through_the_real_hybrid_replay_is_adopted_and_fresh(db_session, monkeypatch):
     """A post a few minutes old, replayed to the current minute: the stored run has the last observed minute as its end, so the press
     adopts it as the marker (FRESH, open) instead of NO_RUN. Real replay service, real run row, nothing written by hand."""
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)          # a fixed clock: a wall clock near UTC midnight changes the day path
+    real_adopt = h._adopt_run_boundary
+
+    async def _adopt_at_fixed_now(*a, **k):
+        k.setdefault("now", now + timedelta(seconds=30))
+        return await real_adopt(*a, **k)
+    monkeypatch.setattr(h, "_adopt_run_boundary", _adopt_at_fixed_now)
     start = now - timedelta(minutes=5)
     svc, batch, _ = _progressed(db_session, source_time=start, end=now)
     dup = _duplicate(db_session, batch)
