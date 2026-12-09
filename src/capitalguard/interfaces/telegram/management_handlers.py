@@ -322,6 +322,7 @@ class PortfolioController:
             from capitalguard.interfaces.telegram.historical_forwarding_handler import spot_flip_verdict
             item = db_session.get(_UT, trade_id)
             if item is not None and is_unconfirmed_watch(item) and str(item.market or "").lower() != "spot":
+                await update.callback_query.message.reply_text("⏳ جارٍ فحص بيانات السوق الفوري منذ النشر…")   # at once: the walk can take seconds, never more than the FRESH budget
                 spot_flip = await spot_flip_verdict(db_session, db_user, trade_id, batch_id)
                 if spot_flip is None:
                     await update.callback_query.answer("تعذر فحص بيانات السوق الفوري كاملة منذ النشر؛ لم يُغيَّر شيء. حاول لاحقًا.", show_alert=True)

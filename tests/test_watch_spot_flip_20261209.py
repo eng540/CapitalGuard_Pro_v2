@@ -194,3 +194,37 @@ def test_the_service_refuses_a_watch_flip_unless_the_caller_supplied_the_spot_wa
     s.refresh(t)
     assert res == {"ok": False, "reason": "watch_flip_pending", "watch": True} and t.market == "Futures" and t.market_assumed is True
 
+
+
+def test_a_slow_walk_is_refused_inside_the_budget(registry, monkeypatch):
+    import time
+    s = registry()
+    u, sig, t, b, first = _setup(s, 885010)
+    prov = SpotProvider(first)
+    orig = prov.fetch_minute_day
+    def slow(**kw):
+        time.sleep(0.2)
+        return orig(**kw)
+    prov.fetch_minute_day = slow
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    assert asyncio.run(h.spot_flip_verdict(s, u, t.id, b.id, provider=prov, now=now)) is not None      # two or more pages, each 0.2 s: inside the budget
+    monkeypatch.setattr(h, "FOLLOW_SPOT_WALK_BUDGET", 0.25)                                              # the budget now fits one page only
+    assert asyncio.run(h.spot_flip_verdict(s, u, t.id, b.id, provider=prov, now=now)) is None
+
+
+def test_the_end_of_the_walk_is_judged_on_the_real_clock(registry):
+    s = registry()
+    u, sig, t, b, first = _setup(s, 885011)
+    prov = SpotProvider(first)
+    old = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=5)      # the walk ends 5 minutes ago by the real clock
+    assert asyncio.run(h.spot_flip_verdict(s, u, t.id, b.id, provider=prov, now=old)) is None
+
+
+def test_the_user_is_told_at_once_and_a_refused_walk_writes_nothing(registry, monkeypatch):
+    s = registry()
+    u, sig, t, b, first = _setup(s, 885012)
+    prov = SpotProvider(first, holes={50})
+    q, spy, end, alerts = _flip(monkeypatch, s, u, t, b, prov)
+    s.refresh(t)
+    assert "جارٍ فحص" in q.message.reply_text.await_args_list[0].args[0] and "لم يُغيَّر شيء" in q.answer.await_args.args[0]
+    assert t.market == "Futures" and t.market_assumed is True

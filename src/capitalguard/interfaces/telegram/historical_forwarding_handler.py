@@ -1582,6 +1582,7 @@ _WATCH_REFUSAL_AR = {
 #    A second press on the same batch waits that long, then answers from the recorded outcome (it never creates a second item).
 FOLLOW_GAP_THRESHOLD_SECONDS = 120
 FOLLOW_GAP_FETCH_TIMEOUT = 30.0
+FOLLOW_SPOT_WALK_BUDGET = 90.0      # seconds: the whole Spot walk of one click (item 1c); inside the FRESH threshold, so a finished walk is never stale
 
 
 async def _adopt_run_boundary(db_session, item_id: int, run, lifecycle=None, provider=None, now=None):
@@ -1656,21 +1657,25 @@ async def spot_flip_verdict(db_session, db_user, trade_id: int, batch_id: int, p
         if provider is None:
             from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
             provider = BinanceHistoricalOhlcvProvider()
+        deadline = _aio.get_running_loop().time() + FOLLOW_SPOT_WALK_BUDGET       # no click waits longer than this
         source, day, candles, walk_end = Planner.utc(signal.decision_timestamp), Planner.day_start(signal.decision_timestamp), [], None
         while day <= now:
             window = Planner.minute_window_for_day(day=day, signal_source_time=source, now=now)
             day += timedelta(days=1)
             if window is None:
                 continue
+            budget = min(FOLLOW_GAP_FETCH_TIMEOUT, deadline - _aio.get_running_loop().time())
+            if budget <= 0:
+                return None
             with series_override("SPOT"):
                 page, _ep, cov = await _aio.wait_for(_aio.to_thread(
                     provider.fetch_minute_day, asset=R._provider_symbol(signal), market=R._fetch_market(signal), start=window.start, end=window.end),
-                    timeout=FOLLOW_GAP_FETCH_TIMEOUT)
+                    timeout=budget)
             if not page:
                 return None
             candles.extend(page)
             walk_end = window.end
-        if walk_end is None or (now - walk_end).total_seconds() > FOLLOW_GAP_THRESHOLD_SECONDS:
+        if walk_end is None or (datetime.now(timezone.utc) - walk_end).total_seconds() > FOLLOW_GAP_THRESHOLD_SECONDS:
             return None
         opens = sorted({c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc) for c in candles})
         # every minute, across the day pages: the first minute within 5 minutes of the post (the adaptive day-0 rule), then no hole, and the
