@@ -255,3 +255,27 @@ def test_rerun_records_the_edit_before_it_replays(monkeypatch):
     upd, q = _upd()
     asyncio.run(tsh._handoff_to_historical(upd, _ctx(), MagicMock(), SimpleNamespace(id=1), _preview(edit_batch_id=11)))
     assert order == ["log", "replay"]
+
+
+def test_edit_log_entry_carries_the_outcome_before_and_an_optional_reason():
+    s, batch = _batch_session()
+    batch.status = "REVIEW_REQUIRED"
+    p = _preview(entry=Decimal("47500"), edit_batch_id=11, prior_values=dict(READING), edit_reason="  the analyst typo  ")
+    assert hfh.record_forward_edit(s, SimpleNamespace(id=1), p) is True
+    row = batch.metadata_json["edit_log"][0]
+    assert row["outcome_before"] == {"batch_status": "REVIEW_REQUIRED"} and row["reason"] == "the analyst typo"
+
+
+def test_a_missing_or_blank_reason_never_stops_the_edit_and_leaves_no_reason_key():
+    for reason in ({}, {"edit_reason": ""}, {"edit_reason": "   "}):
+        s, batch = _batch_session()
+        p = _preview(entry=Decimal("47500"), edit_batch_id=11, prior_values=dict(READING), **reason)
+        assert hfh.record_forward_edit(s, SimpleNamespace(id=1), p) is True
+        assert "reason" not in batch.metadata_json["edit_log"][0]
+
+
+def test_a_very_long_reason_is_cut_not_refused():
+    s, batch = _batch_session()
+    p = _preview(entry=Decimal("47500"), edit_batch_id=11, prior_values=dict(READING), edit_reason="x" * 900)
+    assert hfh.record_forward_edit(s, SimpleNamespace(id=1), p) is True
+    assert len(batch.metadata_json["edit_log"][0]["reason"]) == 500
