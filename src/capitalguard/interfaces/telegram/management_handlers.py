@@ -204,7 +204,7 @@ def _list_header(list_type: str) -> str:
 _CONFIRM_MARKET_REFUSALS = {
     "expired": "انتهت مدة المتابعة لهذا العنصر.",
     "not_watching": "لم يعد العنصر قيد المراقبة.",
-    "watch_flip_pending": "تأكيد السوق الفوري لعناصر المتابعة غير متاح بعد.",
+    "watch_flip_pending": "تأكيد السوق الفوري لعناصر المتابعة غير متاح بعد.",     # only when no Spot walk was supplied (never from the button flow)
 }
 
 
@@ -315,7 +315,19 @@ class PortfolioController:
         if batch_id is not None:
             from capitalguard.interfaces.telegram.historical_forwarding_handler import verify_deferred_follow
             allow_watch = verify_deferred_follow(db_session, db_user, trade_id, batch_id)
-        res = confirm_user_trade_market(db_session, db_user.id, trade_id, market, allow_watch=allow_watch)
+        spot_flip = None
+        if allow_watch and market == "Spot":   # item 1c: the Spot walk (publish time -> now) is read BEFORE anything is written; no full walk, no write
+            from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
+            from capitalguard.infrastructure.db.models import UserTrade as _UT
+            from capitalguard.interfaces.telegram.historical_forwarding_handler import spot_flip_verdict
+            item = db_session.get(_UT, trade_id)
+            if item is not None and is_unconfirmed_watch(item) and str(item.market or "").lower() != "spot":
+                await update.callback_query.message.reply_text("⏳ جارٍ فحص بيانات السوق الفوري منذ النشر…")   # at once: the walk can take seconds, never more than the FRESH budget
+                spot_flip = await spot_flip_verdict(db_session, db_user, trade_id, batch_id)
+                if spot_flip is None:
+                    await update.callback_query.answer("تعذر فحص بيانات السوق الفوري كاملة منذ النشر؛ لم يُغيَّر شيء. حاول لاحقًا.", show_alert=True)
+                    return
+        res = confirm_user_trade_market(db_session, db_user.id, trade_id, market, allow_watch=allow_watch, allow_watch_flip=spot_flip is not None)
         if not res.get("ok"):
             await update.callback_query.answer(_CONFIRM_MARKET_REFUSALS.get(res.get("reason"), "⚠️ Not found."), show_alert=bool(res.get("watch")))
             return
@@ -323,7 +335,7 @@ class PortfolioController:
         if res.get("watch") and res.get("confirmed"):
             from capitalguard.interfaces.telegram.historical_forwarding_handler import confirm_deferred_follow
             trade_service = get_service(context, "trade_service", TradeService)
-            follow = await confirm_deferred_follow(db_session, db_user, trade_id, batch_id, getattr(trade_service, "lifecycle_service", None))
+            follow = await confirm_deferred_follow(db_session, db_user, trade_id, batch_id, getattr(trade_service, "lifecycle_service", None), spot_flip=spot_flip)
         db_session.commit()
         if res.get("changed") or res.get("confirmed"):    # the ONE index refresh after a confirm (also when a WATCH item keeps its market)
             alerts = (context.bot_data.get("services") or {}).get("alert_service")
