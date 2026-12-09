@@ -119,3 +119,22 @@ def test_a_pending_entry_never_reaches_the_writer():
     with pytest.raises(CandidateError) as e:
         _cand(entry=None, entry_kind="MARKET")
     assert str(e.value) == "ENTRY_PENDING"
+
+
+def test_unknown_source_creates_a_watch_without_a_channel(registry):
+    """v4.1 M3 acceptance: an unknown source (no channel) still creates a WATCH, with no channel link."""
+    s = registry()
+    analyst, _ = _analyst(s, 880810)
+    cand = from_reading(dict(READING), original_published_at=T0, channel_info=None)
+    assert _watch(s, analyst, cand).get("success") is True
+    row = s.query(UserTrade).one()
+    assert (row.status, row.tracking_kind, row.is_personal) == (UserTradeStatusEnum.WATCHLIST, "WATCH", False)
+    assert row.watched_channel_id is None
+
+
+def test_a_known_source_links_its_channel_unlike_an_unknown_one(registry):
+    """Pairs with the unknown-source test: the same writer links the channel when one is given, so the null above is a real branch."""
+    s = registry()
+    analyst, _ = _analyst(s, 880811)
+    assert _watch(s, analyst, _cand()).get("success") is True
+    assert s.query(UserTrade).one().watched_channel_id is not None
