@@ -1700,6 +1700,14 @@ class _GapWalkIncomplete(Exception):
         self.code = code
 
 
+def _gap_minutes_complete(candles, start, end) -> bool:
+    """The ONE completeness rule of both gap walks (WATCH and personal): [start, end) holds exactly one open per minute, the first exactly at start."""
+    opens = sorted({c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)
+                    for c in candles if start <= (c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)) < end})
+    want = int((end - start).total_seconds() // 60)
+    return want >= 1 and len(opens) == want and opens[0] == start
+
+
 async def _personal_gap_candles(provider, R, signal, end, now):
     """M3 retro: the gap [end, now) in pages of at most 1000 minutes (the provider's own per-call limit), however old the card: NO cap on the age.
     Bounded only by a time budget (FOLLOW_SPOT_WALK_BUDGET, the Spot flip's) and by completeness: every page must hold exactly its minutes
@@ -1708,7 +1716,12 @@ async def _personal_gap_candles(provider, R, signal, end, now):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + FOLLOW_SPOT_WALK_BUDGET
     page_minutes, out, cursor = 1000, [], end
+    max_pages = int((now - end).total_seconds() // 60) // page_minutes + 2     # a page must advance a full page: more pages = a broken walk
+    pages = 0
     while cursor < now:
+        pages += 1
+        if pages > max_pages:
+            raise _GapWalkIncomplete("WALK_HOLE")
         stop = min(cursor + timedelta(minutes=page_minutes), now)
         want = int((stop - cursor).total_seconds() // 60)
         budget = min(FOLLOW_GAP_FETCH_TIMEOUT, deadline - loop.time())
@@ -1720,9 +1733,7 @@ async def _personal_gap_candles(provider, R, signal, end, now):
                 start=cursor, end=stop, limit=1000), timeout=budget)
         except asyncio.TimeoutError:
             raise _GapWalkIncomplete("WALK_TIMEOUT")
-        opens = sorted({c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)
-                        for c in page if cursor <= (c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)) < stop})
-        if len(opens) != want or opens[0] != cursor:
+        if not _gap_minutes_complete(page, cursor, stop):
             raise _GapWalkIncomplete("WALK_HOLE")
         out.extend(page)
         cursor = stop
@@ -1749,9 +1760,7 @@ async def _follow_gap_verdict(db_session, run, end, now, provider, run_id=None, 
     candles, _ep, _cov = await asyncio.wait_for(asyncio.to_thread(
         provider.fetch_with_coverage, asset=R._provider_symbol(signal), market=R._fetch_market(signal), interval="1m",
         start=end, end=now, limit=1000), timeout=FOLLOW_GAP_FETCH_TIMEOUT)
-    opens = sorted({c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)
-                    for c in candles if end <= (c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)) < now})
-    if len(opens) != expected or opens[0] != end:
+    if not _gap_minutes_complete(candles, end, now):
         return None
     return LifecycleService.evaluate_follow_gap(db_session, int(run["signal_id"]), candles, now, run_id=run_id, personal=personal)
 
@@ -2038,6 +2047,25 @@ async def _apply_personal_retro(db_session, lifecycle, item_id: int, plan: dict,
     return state
 
 
+async def _reject_personal_press(query, metadata, batch, trade_service, retry_item, reject, why, now) -> None:
+    """Answers a refused personal press. On a RETRY (the first press created the row): a FINAL verdict (ENDED / STOP_BEFORE_ENTRY /
+    WOULD_CLOSE) cancels that row by the ONE writer under an explicit RETRO_CANCELLED event (never orphaned without a marker, never
+    rewritten as a closed trade; lead's product call: cancel, so the personal record stays auditable). Anything inconclusive
+    (no verdict, a walk hole or timeout) keeps RETRO_PENDING for a later press. Without a retry nothing was created, and it says so."""
+    if retry_item is not None and reject in ("ENDED", "STOP_BEFORE_ENTRY", "WOULD_CLOSE"):
+        lifecycle = getattr(trade_service, "lifecycle_service", None)
+        if lifecycle is not None and await lifecycle.cancel_retro_user_trade(retry_item, reject):
+            metadata["personal_result"] = {"trade_id": retry_item, "at": now.isoformat(), "status": "CANCELLED", "reject": reject}
+            batch.metadata_json = metadata
+            await query.message.reply_text(f"⚠️ {why} أُلغيت الصفقة الشخصية المُنشأة سابقاً؛ لم يُترك شيء معلّقاً.")
+        else:
+            await query.message.reply_text(f"⚠️ {why} تعذّر إلغاء الصفقة المُنشأة سابقاً؛ الصف بحاجة لمراجعة.")
+    elif retry_item is not None:
+        await query.message.reply_text(f"⚠️ {why} الصفقة المُنشأة سابقاً ما تزال بانتظار اكتمال التتبع؛ اضغط «صفقة شخصية» مرة ثانية.")
+    else:
+        await query.message.reply_text(f"⚠️ {why} لم يُنشأ شيء.")
+
+
 async def _personal_press(query, context, db_session, db_user, batch_id: int) -> None:
     """Creates a personal pending trade from the result card, only through ContinuumHandoffGate and create_trade_from_forwarding_async
     (status PENDING_ACTIVATION, never ACTIVATED). One decision per batch: the batch row is locked and the outcome recorded on it, so a second press
@@ -2057,7 +2085,10 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
     _prev = metadata.get("personal_result") or {}
     retry_item = int(_prev["trade_id"]) if _prev.get("trade_id") and _prev.get("status") == "RETRO_PENDING" else None
     if _prev.get("trade_id") and retry_item is None:
-        await query.answer("سبق إنشاؤها كصفقة شخصية.", show_alert=True)
+        if _prev.get("status") == "CANCELLED":
+            await query.answer("أُلغيت صفقتها الشخصية: المحاكاة أظهرت انتهاء التوصية.", show_alert=True)
+        else:
+            await query.answer("سبق إنشاؤها كصفقة شخصية.", show_alert=True)
         return
     if (metadata.get("watch_result") or {}).get("trade_id") or (metadata.get("watch_deferred") or {}).get("trade_id"):
         await query.answer("سبقت إضافتها للمراقبة؛ لا تُنشأ مرة ثانية.", show_alert=True)
@@ -2100,10 +2131,14 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
         audit_ready=True,
     )
     decision = ContinuumHandoffGate().evaluate(facts)
+    trade_service = get_service(context, "trade_service", TradeService)
     await query.answer()
     if not decision.approved:
         why = _PLAN_REFUSAL_AR[inputs["walk_code"]] if inputs.get("walk_code") else "؛ ".join(_GATE_REASON_AR.get(code, code) for code in decision.reason_codes)
-        await query.message.reply_text(f"⚠️ لم تُنشأ صفقة شخصية: {why}.")
+        if retry_item is not None:      # the row exists: a final verdict cancels it, an inconclusive check keeps it pending
+            await _reject_personal_press(query, metadata, batch, trade_service, retry_item, (inputs.get("plan") or {}).get("reject"), why, now)
+        else:
+            await query.message.reply_text(f"⚠️ لم تُنشأ صفقة شخصية: {why}.")
         return
     trade_data = {
         "asset": candidate.asset, "side": candidate.side, "entry": candidate.entry, "stop_loss": candidate.stop_loss,
@@ -2112,9 +2147,9 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
     }
     plan = inputs.get("plan") or {}
     if plan.get("reject"):       # stop before the entry, would close the trade, no verdict: refused before anything is created
-        await query.message.reply_text(f"⚠️ {_PLAN_REFUSAL_AR.get(plan['reject'], 'لم تُنشأ صفقة شخصية')} لم يُنشأ شيء.")
+        await _reject_personal_press(query, metadata, batch, trade_service, retry_item, plan["reject"],
+                                     _PLAN_REFUSAL_AR.get(plan["reject"], "لم تُنشأ صفقة شخصية"), now)
         return
-    trade_service = get_service(context, "trade_service", TradeService)
     if retry_item is not None:       # the row exists (created by the first press); only its retroactive writes are retried (unique keys make that safe)
         result = {"success": True, "trade_id": retry_item}
     else:

@@ -59,9 +59,11 @@ def _quiet(n):
 
 class _Prov:
     candles = []
+    calls = []
     gen = None            # when set: (hole_minute_index or None): one quiet candle per minute in [start, end), like the real provider
 
     def fetch_with_coverage(self, **kw):
+        _Prov.calls.append((kw["start"], kw["end"]))
         if _Prov.gen is not None:
             out, cur, base = [], kw["start"], _end()
             while cur < kw["end"] and len(out) < kw["limit"]:      # the provider's own per-call limit
@@ -76,6 +78,7 @@ class _Prov:
 def world(registry, monkeypatch):
     s = registry()
     _Prov.gen = None
+    _Prov.calls = []
     GAP[0] = 5
     monkeypatch.setattr(lifecycle_module, "session_scope", lambda: nullcontext(s))
     life = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
@@ -332,6 +335,8 @@ def test_a_1500_minute_gap_is_walked_in_pages_with_no_age_cap(world):
     _Prov.gen = (None,)
     out = _facts(s, sig, 1500)
     assert out["replay_evidence_verified"] is True and out["plan"]["reject"] is None and out["walk_code"] is None
+    nm = fa.NOW0.replace(second=0, microsecond=0)          # the pages are consecutive, no overlap and no gap, so no candle repeats
+    assert _Prov.calls == [(_end(), _end() + 1000 * M), (_end() + 1000 * M, nm)]
 
 
 def test_a_hole_on_the_second_page_rejects_with_a_clear_code_and_message(world, monkeypatch):
@@ -361,7 +366,9 @@ def test_the_watch_walk_keeps_its_1000_minute_limit_unchanged(world):
     sig, _ = _signal(s, 23, True)
     _Prov.gen = (None,)
     run = {"signal_id": sig.id, "replay_run_id": RUN_ID}
-    assert asyncio.run(h._follow_gap_verdict(s, run, _end(), fa.NOW0.replace(second=0, microsecond=0), _Prov())) is None
+    nm = fa.NOW0.replace(second=0, microsecond=0)
+    assert asyncio.run(h._follow_gap_verdict(s, run, _end(), nm, _Prov(), personal=False)) is None
+    assert _Prov.calls == []                               # WATCH over 1000 minutes refuses BEFORE any fetch: the cap is unchanged
 
 
 def test_a_tp_writer_failure_after_the_entry_is_pending_then_the_second_press_completes_it(world, monkeypatch):
@@ -423,3 +430,57 @@ def test_a_fetch_that_runs_past_its_own_timeout_rejects_with_a_clear_code(world,
             return [], "ep", None
     monkeypatch.setattr("capitalguard.infrastructure.market.historical_ohlcv_provider.BinanceHistoricalOhlcvProvider", SlowProv)
     assert _facts(s, sig, 1500)["walk_code"] == "WALK_TIMEOUT"
+
+
+def test_a_retry_press_that_finds_the_stop_cancels_the_orphaned_row_with_an_explicit_event(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 27, True)
+    entry_candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3090), _c(3, 3010, 3050), _c(4, 3000, 3040)]
+    real = life.process_user_trade_tp_hit_event
+    boom = {"n": 0}
+
+    async def flaky(*a, **k):
+        boom["n"] += 1
+        if boom["n"] == 1:
+            raise RuntimeError("injected")
+        return await real(*a, **k)
+    life.process_user_trade_tp_hit_event = flaky
+    q1 = _press(monkeypatch, s, life, 887027, sig, entry_candles)          # entry written, then the failure: RETRO_PENDING
+    life.process_user_trade_tp_hit_event = real
+    row = _row(s)
+    assert row.status == UserTradeStatus.ACTIVATED and row.replay_marker_at is None
+    stop_candles = [_c(0, 3010, 3050), _c(1, 2960, 2990), _c(2, 2850, 2890), _c(3, 2860, 2880), _c(4, 2870, 2890)]  # the fresh walk finds the stop
+    q2 = _press(monkeypatch, s, life, 887027, sig, stop_candles, batch=q1.batch)
+    s.expire_all()
+    row = _row(s)
+    assert row.status == UserTradeStatus.CANCELLED and row.replay_marker_at is None   # cancelled, never orphaned, never closed
+    assert row.close_price is None and row.pnl_percentage is None and D(str(row.open_size_percent)) == D("0")
+    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 1 and [e for e, _ in _evs(s, row)].count("ACTIVATED") == 1
+    assert "أُلغيت" in str(q2.message.reply_text.await_args_list)
+    assert q2.batch.metadata_json["personal_result"]["status"] == "CANCELLED"
+    q3 = _press(monkeypatch, s, life, 887027, sig, stop_candles, batch=q2.batch)      # a third press answers from the record
+    assert "أُلغيت" in str(q3.answer.await_args_list) and s.query(UserTrade).count() == 1
+    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 1                  # and the cancel itself is idempotent
+    assert asyncio.run(life.cancel_retro_user_trade(row.id, "ENDED")) is True
+    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 1
+
+
+def test_a_retry_press_with_an_inconclusive_walk_keeps_the_row_pending_and_cancels_nothing(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 28, True)
+    entry_candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3090), _c(3, 3010, 3050), _c(4, 3000, 3040)]
+    real = life.process_user_trade_tp_hit_event
+
+    async def flaky(*a, **k):
+        life.process_user_trade_tp_hit_event = real
+        raise RuntimeError("injected")
+    life.process_user_trade_tp_hit_event = flaky
+    q1 = _press(monkeypatch, s, life, 887028, sig, entry_candles)
+    holed = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(3, 3010, 3050), _c(4, 3000, 3040)]   # minute 2 missing: WALK_HOLE
+    q2 = _press(monkeypatch, s, life, 887028, sig, holed, batch=q1.batch)
+    s.expire_all()
+    row = _row(s)
+    assert row.status == UserTradeStatus.ACTIVATED and row.replay_marker_at is None        # nothing cancelled on an inconclusive check
+    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 0
+    assert q2.batch.metadata_json["personal_result"]["status"] == "RETRO_PENDING"
+    assert "ما تزال بانتظار" in str(q2.message.reply_text.await_args_list)

@@ -1735,6 +1735,33 @@ class LifecycleService:
                     mode="AUTO",
                 )
 
+    async def cancel_retro_user_trade(self, item_id: int, reason: str) -> bool:
+        """M3 retro: a personal row created by a first press whose RETRY press reaches a final verdict (the recommendation ended,
+        the stop was before the entry, or the targets would close it) is CANCELLED by the ONE writer under an explicit keyed event
+        (RETRO_CANCELLED): never left orphaned without a marker, and never rewritten as a closed trade (no exit price, no PnL, the
+        E-M2 cancellation rule). Idempotent under the row lock and the unique key; silent, the press itself answers the user.
+        Only a personal row still open (PENDING_ACTIVATION or ACTIVATED) is touched; anything else returns False."""
+        with session_scope() as s:
+            trade = s.query(UserTrade).options(selectinload(UserTrade.events)).filter(
+                UserTrade.id == item_id
+            ).with_for_update().first()
+            if trade is None or not trade.is_personal:
+                return False
+            if trade.status == UserTradeStatusEnum.CANCELLED:
+                return True
+            if trade.status not in (UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.ACTIVATED):
+                return False
+            now = datetime.now(timezone.utc)
+            if not self.add_keyed_event(s, trade, "RETRO_CANCELLED", now, {"mode": "REPLAY", "reason": reason, "at": now.isoformat()}):
+                return False
+            trade.status = UserTradeStatusEnum.CANCELLED
+            trade.close_price = None
+            trade.pnl_percentage = None
+            trade.open_size_percent = Decimal("0")
+            trade.closed_at = now
+            await self._commit_and_dispatch(s, trade, rebuild_alerts=True)
+            return True
+
     async def close_user_trade_async(self, user_id: str, trade_id: int, exit_price: Decimal, 
                                      db_session: Session) -> Optional[UserTrade]:
         user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
