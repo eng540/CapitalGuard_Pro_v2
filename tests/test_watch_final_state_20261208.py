@@ -15,7 +15,10 @@ from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.infrastructure.db.models import UserTrade, UserTradeEvent, UserTradeStatus
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 
-NOW = datetime.now(timezone.utc)
+def _now():
+    """Read at test time, not import time: the code under test reads the wall clock when it runs, so an import-time constant drifts
+    from it (and is ahead of a frozen clock). Age checks are relative to this, never to a fixed date."""
+    return datetime.now(timezone.utc)
 
 
 class _Life:
@@ -71,10 +74,10 @@ def test_stop_wins_a_same_candle_tie_with_a_target():
 
 
 def test_age_expires_the_item_and_comes_before_price():
-    old = NOW - WATCH_MAX_AGE - timedelta(minutes=1)
+    old = _now() - WATCH_MAX_AGE - timedelta(minutes=1)
     assert _eval("WATCH", "95", "89", published=old).terminal == [(7, "EXPIRED", None)]
     assert _eval("WATCH", "101", "99", published=old).terminal == [(7, "EXPIRED", None)]
-    assert _eval("WATCH", "101", "99", published=NOW - WATCH_MAX_AGE + timedelta(minutes=5)).terminal == []
+    assert _eval("WATCH", "101", "99", published=_now() - WATCH_MAX_AGE + timedelta(minutes=5)).terminal == []
 
 
 def test_a_quiet_price_does_nothing():
@@ -85,7 +88,7 @@ def test_a_quiet_price_does_nothing():
 def test_a_personal_item_is_unchanged_by_this_path(kind):
     life_ = _eval(kind, "95", "89")
     assert life_.invalidated == [7] and life_.terminal == []
-    life_ = _eval(kind, "101", "99", published=NOW - WATCH_MAX_AGE - timedelta(days=5))
+    life_ = _eval(kind, "101", "99", published=_now() - WATCH_MAX_AGE - timedelta(days=5))
     assert life_.terminal == []                                  # age never touches a personal item
 
 
@@ -108,7 +111,7 @@ def _trade(db_session, tid, kind, status=UserTradeStatus.WATCHLIST):
     user = UserRepository(db_session).find_or_create(telegram_id=tid, first_name="W")
     user.is_active = True
     t = UserTrade(user_id=user.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"), targets=[{"price": "110", "close_percent": 100.0}],
-                  status=status, tracking_kind=kind, source_type="FORWARD", original_published_at=NOW)
+                  status=status, tracking_kind=kind, source_type="FORWARD", original_published_at=_now())
     db_session.add(t)
     db_session.commit()
     return t
