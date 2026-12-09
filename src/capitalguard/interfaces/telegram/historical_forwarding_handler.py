@@ -1920,17 +1920,10 @@ def watch_card_actions(offer: dict) -> list:
 
 
 def personal_staleness(published_at, now) -> str | None:
-    """LIVE_STALE rule (v4.1 M3 acceptance: «LIVE_STALE يُرفض»). The press is judged by the SAME window the temporal decision uses
-    (TemporalDecisionService.live_max_age_seconds): older than that, the post is no longer a live one and the personal choice is refused.
-    Returns a refusal code or None."""
-    from capitalguard.application.services.temporal_decision_service import TemporalDecisionService
-    if published_at is None:
-        return "PUBLISH_TIME_MISSING"
-    if published_at.tzinfo is None:
-        published_at = published_at.replace(tzinfo=timezone.utc)
-    if (now - published_at).total_seconds() > TemporalDecisionService().live_max_age_seconds:
-        return "LIVE_STALE"
-    return None
+    """The 180 s LIVE_STALE age rule is REMOVED (owner ruling, telegram 84812751: the criterion is a recommendation still open with a
+    fresh simulation, which the gate and the gap walk decide; the 12 h eligibility and 30-minute card validity arrive with the policy PR).
+    Only a missing publish time stays a refusal. Returns a refusal code or None."""
+    return "PUBLISH_TIME_MISSING" if published_at is None else None
 
 
 async def personal_gate_facts(db_session, offer: dict, now, provider=None):

@@ -59,13 +59,14 @@ def test_nothing_is_created_before_a_press_and_a_second_press_creates_nothing(re
     assert "سبق" in q2.answer.await_args.args[0]
 
 
-def test_a_stale_post_is_refused_with_live_stale_and_nothing_is_written(registry, monkeypatch):
+def test_the_180s_limit_is_gone_an_old_open_card_is_created_and_a_missing_publish_time_is_refused(registry, monkeypatch):
+    """Owner ruling (telegram 84812751): the criterion is a recommendation still open with a fresh simulation, not the post's age."""
     s = registry()
     u, _ = _analyst(s, 886003)
-    b = _batch(s, u, offer=_offer(age=181))
-    q = _call(monkeypatch, h._personal_press, s, u, b.id)
-    assert s.query(UserTrade).count() == 0 and "لم يُنشأ شيء" in _texts(q) and "مراقبتها" in _texts(q)
-    assert h.personal_staleness(fa.NOW0 - timedelta(seconds=180), fa.NOW0) is None and h.personal_staleness(None, fa.NOW0) == "PUBLISH_TIME_MISSING"
+    b = _batch(s, u, offer=_offer(age=3600))
+    _call(monkeypatch, h._personal_press, s, u, b.id)
+    assert s.query(UserTrade).one().status == UserTradeStatus.PENDING_ACTIVATION
+    assert h.personal_staleness(fa.NOW0 - timedelta(days=3), fa.NOW0) is None and h.personal_staleness(None, fa.NOW0) == "PUBLISH_TIME_MISSING"
 
 
 def test_the_gate_refuses_when_the_walk_finds_the_end_or_cannot_check_the_gap(registry, monkeypatch):
