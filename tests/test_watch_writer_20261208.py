@@ -138,3 +138,36 @@ def test_a_known_source_links_its_channel_unlike_an_unknown_one(registry):
     analyst, _ = _analyst(s, 880811)
     assert _watch(s, analyst, _cand()).get("success") is True
     assert s.query(UserTrade).one().watched_channel_id is not None
+
+
+def _real_dedup_service():
+    """The forward service with the REAL dedup ledger (the shared helper mocks it)."""
+    from capitalguard.application.services.dedup_service import DedupLedgerService
+    svc = _forward_service()
+    svc.dedup_service = DedupLedgerService(window_seconds=300)
+    return svc
+
+
+def test_two_presses_create_one_watch_with_the_real_ledger(registry):
+    """v4.1 M3 acceptance 'two presses do not duplicate', through the real dedup ledger (not a mock)."""
+    s = registry()
+    analyst, _ = _analyst(s, 880812)
+    svc = _real_dedup_service()
+    uid = str(analyst.telegram_user_id)
+    first = asyncio.run(svc.create_watch_from_candidate(uid, _cand(), "fwd", s))
+    second = asyncio.run(svc.create_watch_from_candidate(uid, _cand(), "fwd", s))
+    assert first.get("success") is True
+    assert second.get("duplicate") is True and second.get("success") is not True
+    assert s.query(UserTrade).count() == 1
+    assert s.query(UserTradeEvent).count() == 1
+
+
+def test_unknown_source_creates_no_watched_channel_row(registry):
+    """Waffar's note on the unknown-source test: no channel link AND no WatchedChannel row is written."""
+    from capitalguard.infrastructure.db.models import WatchedChannel
+    s = registry()
+    analyst, _ = _analyst(s, 880813)
+    before = s.query(WatchedChannel).count()
+    cand = from_reading(dict(READING), original_published_at=T0, channel_info=None)
+    assert _watch(s, analyst, cand).get("success") is True
+    assert s.query(WatchedChannel).count() == before
