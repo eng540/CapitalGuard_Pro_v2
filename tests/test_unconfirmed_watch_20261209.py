@@ -72,7 +72,7 @@ def test_an_assumed_market_follow_creates_the_item_but_tracks_nothing(registry, 
     assert md["watch_deferred"]["trade_id"] == row.id and "watch_result" not in md and md["watch_offer"]["run"]["replay_run_id"] == 9
     kb = q.message.reply_text.await_args.kwargs["reply_markup"]
     data = [btn.callback_data for r in kb.inline_keyboard for btn in r]
-    assert data == [f"pos:mkt:F:{row.id}:{b.id}"] and all(len(d.encode()) <= 64 for d in data)     # Futures only (Spot hidden until 1c)
+    assert data == [f"pos:mkt:F:{row.id}:{b.id}", f"pos:mkt:S:{row.id}:{b.id}"] and all(len(d.encode()) <= 64 for d in data)
     assert "بانتظار تأكيد السوق" in q.message.reply_text.await_args.args[0]
 
 
@@ -104,19 +104,7 @@ def test_a_second_press_makes_no_second_row_and_still_offers_the_confirm_button(
     assert s.query(UserTrade).count() == 1
     assert "بانتظار تأكيد السوق" in q2.answer.await_args.args[0]
     kb = q2.message.reply_text.await_args.kwargs["reply_markup"]
-    assert [btn.callback_data for r in kb.inline_keyboard for btn in r] == [f"pos:mkt:F:{row.id}:{b.id}"]     # Futures only: no Spot button
-    assert "Spot" in q2.message.reply_text.await_args.args[0] and "قريبًا" in q2.message.reply_text.await_args.args[0]
-
-
-def test_the_follow_message_offers_no_spot_button_and_says_spot_is_coming_soon(registry, monkeypatch):
-    s, u, b, row, q = _deferred(registry, monkeypatch, 884010)
-    kb = q.message.reply_text.await_args.kwargs["reply_markup"]
-    data = [btn.callback_data for r in kb.inline_keyboard for btn in r]
-    assert data == [f"pos:mkt:F:{row.id}:{b.id}"] and not any(":S:" in d for d in data)
-    assert "Spot" in q.message.reply_text.await_args.args[0] and "قريبًا" in q.message.reply_text.await_args.args[0]
-    from capitalguard.interfaces.telegram.keyboards import build_user_trade_control_keyboard
-    personal = build_user_trade_control_keyboard(row.id, "WATCHLIST", market_assumed=True)     # a personal assumed row keeps both buttons
-    assert any(":S:" in btn.callback_data for r in personal.inline_keyboard for btn in r)
+    assert f"pos:mkt:F:{row.id}:{b.id}" in [btn.callback_data for r in kb.inline_keyboard for btn in r]
 
 
 def test_a_deferred_item_whose_run_ended_two_days_ago_confirms_as_partial_with_its_event(registry, monkeypatch):
@@ -182,10 +170,11 @@ def test_the_batch_id_in_the_button_is_never_trusted(registry, monkeypatch):
 
 def test_an_expired_item_and_a_spot_flip_are_refused_and_write_nothing(registry, monkeypatch):
     s, u, b, row, _q = _deferred(registry, monkeypatch, 884007)
-    q, alerts, _ = _confirm(monkeypatch, s, u, f"pos:mkt:S:{row.id}:{b.id}")      # flip to Spot: needs its own run (1c), not here
+    monkeypatch.setattr(h, "spot_flip_verdict", AsyncMock(return_value=None))      # the Spot walk could not be completed: nothing is written
+    q, alerts, _ = _confirm(monkeypatch, s, u, f"pos:mkt:S:{row.id}:{b.id}")
     s.refresh(row)
     assert row.market_assumed is True and row.market == "Futures" and row.replay_marker_at is None and alerts.schedule_rebuild_index.call_count == 0
-    assert "غير متاح" in q.answer.await_args.args[0]
+    assert "لم يُغيَّر شيء" in q.answer.await_args.args[0]
     row.original_published_at = datetime.now(timezone.utc) - timedelta(days=31)
     s.commit()
     q, alerts, _ = _confirm(monkeypatch, s, u, f"pos:mkt:F:{row.id}:{b.id}")

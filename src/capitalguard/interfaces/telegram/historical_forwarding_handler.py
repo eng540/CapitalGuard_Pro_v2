@@ -1609,18 +1609,80 @@ async def _adopt_run_boundary(db_session, item_id: int, run, lifecycle=None, pro
         verdict = await _follow_gap_verdict(db_session, run, end, now, provider)
         if verdict is None:
             return _follow_gap_partial(db_session, item_id, end, "GAP_NOT_COVERED")
-        if not LifecycleService.adopt_historical_run_boundary(db_session, item_id, now):
-            return None, "NO_RUN"
-        _gap_targets_after_commit(db_session, lifecycle, item_id, verdict)
-        if verdict["status"] == "ENDED" and lifecycle is not None:
-            _end_after_commit(db_session, lifecycle, item_id, verdict)
-        return now, verdict["status"]
+        return _apply_gap_verdict(db_session, lifecycle, item_id, verdict, now)
     except Exception as exc:
         log.warning("Follow gap not filled: item=%s error_type=%s", item_id, type(exc).__name__)
         try:
             return _follow_gap_partial(db_session, item_id, end, "GAP_FAILED")
         except Exception:
             return None, "PARTIAL"
+
+
+def _apply_gap_verdict(db_session, lifecycle, item_id: int, verdict, now):
+    """The ONE place a walked gap becomes a marker (= now), target events and an ending. Shared by the older-card gap fill and the Spot flip."""
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    if not LifecycleService.adopt_historical_run_boundary(db_session, item_id, now):
+        return None, "NO_RUN"
+    _gap_targets_after_commit(db_session, lifecycle, item_id, verdict)
+    if verdict["status"] == "ENDED" and lifecycle is not None:
+        _end_after_commit(db_session, lifecycle, item_id, verdict)
+    return now, verdict["status"]
+
+
+async def spot_flip_verdict(db_session, db_user, trade_id: int, batch_id: int, provider=None, now=None):
+    """Owner item 1c: the post did not state the market, the owner says SPOT. Nothing stored for Futures is reused. The Spot series is
+    walked from the signal's decision time to now, one UTC day per page (the adaptive G6 planner's own window rule and the provider's own
+    critical-day fetch; the minutes joined across the days must have no hole), by the ONE evaluator (replay_candles from an initial state, under the
+    series override) inside a rolled-back savepoint: only the verdict is read. No cap on the age and no PARTIAL: a hole
+    gives None and the caller writes NOTHING. No Spot run is stored (v4.1 says «جولة جديدة»; departure declared).
+    Returns (verdict, walk_end) or None. walk_end is the end of the last evaluated minute, the marker the caller writes (the FRESH rule:
+    it must be within FOLLOW_GAP_THRESHOLD_SECONDS of the real now, else the flip is refused so no minute is left unchecked)."""
+    import asyncio as _aio
+    from datetime import timedelta
+    from capitalguard.application.services.adaptive_historical_replay import AdaptiveHistoricalReplayPlanner as Planner
+    from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService, series_override
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    batch = _find_follow_batch(db_session, db_user.id, batch_id, trade_id) if db_user else None
+    row = db_session.get(UserTrade, trade_id)
+    run = ((batch.metadata_json or {}).get("watch_deferred") or {}).get("run") if batch is not None else None
+    if row is None or not run or not run.get("signal_id") or row.market_assumed is not True:
+        return None
+    signal = db_session.get(HistoricalSignal, int(run["signal_id"]))
+    if signal is None or signal.decision_timestamp is None:
+        return None
+    now = (now or datetime.now(timezone.utc))
+    try:
+        R = HistoricalMarketReplayService()
+        if provider is None:
+            from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+            provider = BinanceHistoricalOhlcvProvider()
+        source, day, candles, walk_end = Planner.utc(signal.decision_timestamp), Planner.day_start(signal.decision_timestamp), [], None
+        while day <= now:
+            window = Planner.minute_window_for_day(day=day, signal_source_time=source, now=now)
+            day += timedelta(days=1)
+            if window is None:
+                continue
+            with series_override("SPOT"):
+                page, _ep, cov = await _aio.wait_for(_aio.to_thread(
+                    provider.fetch_minute_day, asset=R._provider_symbol(signal), market=R._fetch_market(signal), start=window.start, end=window.end),
+                    timeout=FOLLOW_GAP_FETCH_TIMEOUT)
+            if not page:
+                return None
+            candles.extend(page)
+            walk_end = window.end
+        if walk_end is None or (now - walk_end).total_seconds() > FOLLOW_GAP_THRESHOLD_SECONDS:
+            return None
+        opens = sorted({c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc) for c in candles})
+        # every minute, across the day pages: the first minute within 5 minutes of the post (the adaptive day-0 rule), then no hole, and the
+        # last evaluated minute is the one right before the marker
+        if (opens[0] - source).total_seconds() > 300 or any(b - a != timedelta(minutes=1) for a, b in zip(opens, opens[1:])) \
+                or opens[-1] != walk_end - timedelta(minutes=1):
+            return None
+        verdict = LifecycleService.evaluate_follow_gap(db_session, int(run["signal_id"]), candles, walk_end, from_publish=True)
+        return verdict, walk_end
+    except Exception as exc:
+        log.warning("Spot flip walk failed: item=%s error_type=%s", trade_id, type(exc).__name__)
+        return None
 
 
 async def _follow_gap_verdict(db_session, run, end, now, provider):
@@ -1725,7 +1787,7 @@ def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str
 
 
 def _follow_deferred_text(item_id: int) -> str:
-    return f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}\nبانتظار تأكيد السوق\nالسوق الفوري (Spot): قريبًا"
+    return f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}\nبانتظار تأكيد السوق"
 
 
 def _find_follow_batch(db_session, user_id: int, batch_id: int, trade_id: int):
@@ -1747,7 +1809,7 @@ def verify_deferred_follow(db_session, db_user, trade_id: int, batch_id: int) ->
     return bool(db_user) and _find_follow_batch(db_session, db_user.id, batch_id, trade_id) is not None
 
 
-async def confirm_deferred_follow(db_session, db_user, trade_id: int, batch_id: int, lifecycle=None, provider=None):
+async def confirm_deferred_follow(db_session, db_user, trade_id: int, batch_id: int, lifecycle=None, provider=None, spot_flip=None):
     """After the market of a deferred WATCH item was confirmed: start tracking from the stored run (the same adoption the press used to
     do). The stored marker plus the minutes between the run's coverage end and now (confirmed-market candles; no full re-simulation).
     Returns (marker, state) or None when the batch does not match. Writes watch_result on the batch; nothing is removed from it."""
@@ -1755,7 +1817,10 @@ async def confirm_deferred_follow(db_session, db_user, trade_id: int, batch_id: 
     if batch is None:
         return None
     metadata = dict(batch.metadata_json or {})
-    marker, state = await _adopt_run_boundary(db_session, trade_id, (metadata.get("watch_deferred") or {}).get("run"), lifecycle, provider)
+    if spot_flip is not None:       # item 1c: the verdict walked on Spot from the publish time; the marker is the walk's own end
+        marker, state = _apply_gap_verdict(db_session, lifecycle, trade_id, spot_flip[0], spot_flip[1])
+    else:
+        marker, state = await _adopt_run_boundary(db_session, trade_id, (metadata.get("watch_deferred") or {}).get("run"), lifecycle, provider)
     metadata["watch_result"] = {"trade_id": trade_id, "at": datetime.now(timezone.utc).isoformat(),
                                 "boundary": marker.isoformat() if marker else None, "gap": state}
     batch.metadata_json = metadata

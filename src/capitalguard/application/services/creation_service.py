@@ -164,7 +164,7 @@ def _schedule_arrival_after_commit(db_session, trade_id, asset, market, post_tim
     event.listen(db_session, "after_commit", _fire, once=True)
 
 
-def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: Any, allow_watch: bool = False) -> Dict[str, Any]:
+def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: Any, allow_watch: bool = False, allow_watch_flip: bool = False) -> Dict[str, Any]:
     """One-tap market confirm (M2): the owner of a personal trade whose market was ASSUMED says Futures or Spot.
     Same market: only market_assumed becomes False. A flip to Spot: the stored arrival was read from Futures candles, so it
     is dropped (the one declared exception to write-once, by a Core UPDATE) and re-captured on Spot candles at the SAME
@@ -196,7 +196,7 @@ def confirm_user_trade_market(db_session, user_id: int, trade_id: int, market: A
     if row.market_assumed is not True:
         return {"ok": True, "changed": False, "recapture": False, **({"watch": True} if watch else {})}
     current = _stored_market(row.market) or "Futures"
-    if watch and chosen != current:   # a flip to Spot needs its own run and marker (1c): not done here, nothing is written
+    if watch and chosen != current and not allow_watch_flip:   # a flip needs the caller's Spot walk (item 1c): without it nothing is written
         return {"ok": False, "reason": "watch_flip_pending", "watch": True}
     values: Dict[str, Any] = {"market_assumed": False}
     post_time, recapture = row.original_published_at, False
