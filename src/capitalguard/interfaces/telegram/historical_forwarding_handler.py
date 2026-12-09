@@ -1994,6 +1994,7 @@ async def personal_gate_facts(db_session, offer: dict, now, provider=None, close
     verified = end is not None and run.get("replay_run_id") is not None and run.get("signal_id") is not None
     plan = None
     walk_code = None
+    ended = None
     now_min = now.replace(second=0, microsecond=0)
     if verified:
         if end.tzinfo is None:
@@ -2014,7 +2015,11 @@ async def personal_gate_facts(db_session, offer: dict, now, provider=None, close
             verified = False               # a gap that could not be fully checked is not verified evidence
         elif plan is not None and plan.get("reject") == "ENDED":
             lifecycle = "CLOSED"           # the walk found the stop or the last target
-    return {"replay_evidence_verified": verified, "lifecycle_status": lifecycle, "plan": plan, "now_min": now_min, "walk_code": walk_code}
+            if isinstance(verdict, dict) and verdict.get("status") == "ENDED" and verdict.get("price") is not None:
+                ended = {"price": str(verdict["price"]), "at": verdict["at"].isoformat() if verdict.get("at") else None,
+                         "tps": [{"index": int(tp["index"]), "price": str(tp.get("price")),
+                                  "at": tp["at"].isoformat() if tp.get("at") else None} for tp in (verdict.get("tp_events") or [])]}
+    return {"replay_evidence_verified": verified, "lifecycle_status": lifecycle, "plan": plan, "now_min": now_min, "walk_code": walk_code, "ended": ended}
 
 
 _PLAN_REFUSAL_AR = {
@@ -2047,19 +2052,29 @@ async def _apply_personal_retro(db_session, lifecycle, item_id: int, plan: dict,
     return state
 
 
-async def _reject_personal_press(query, metadata, batch, trade_service, retry_item, reject, why, now) -> None:
-    """Answers a refused personal press. On a RETRY (the first press created the row): a FINAL verdict (ENDED / STOP_BEFORE_ENTRY /
-    WOULD_CLOSE) cancels that row by the ONE writer under an explicit RETRO_CANCELLED event (never orphaned without a marker, never
-    rewritten as a closed trade; lead's product call: cancel, so the personal record stays auditable). Anything inconclusive
-    (no verdict, a walk hole or timeout) keeps RETRO_PENDING for a later press. Without a retry nothing was created, and it says so."""
-    if retry_item is not None and reject in ("ENDED", "STOP_BEFORE_ENTRY", "WOULD_CLOSE"):
+async def _reject_personal_press(query, metadata, batch, trade_service, retry_item, reject, why, now, ended=None) -> None:
+    """Answers a refused personal press. On a RETRY (the first press created the row) with the ENDED verdict the row is SETTLED by the
+    ONE writer (owner ruling 85437728: the written targets count as realized PnL, the rest closes at the price the walk ended at,
+    under an explicit RETRO_SETTLED event); a row nothing was written to is cancelled outright (RETRO_CANCELLED). The other final
+    verdicts on a retry carry no settlement price here, and anything inconclusive (no verdict, a walk hole or timeout):
+    the row keeps RETRO_PENDING for a later press. Without a retry nothing was created, and it says so."""
+    if retry_item is not None and reject == "ENDED":
         lifecycle = getattr(trade_service, "lifecycle_service", None)
-        if lifecycle is not None and await lifecycle.cancel_retro_user_trade(retry_item, reject):
+        price = Decimal(str(ended["price"])) if ended and ended.get("price") else None
+        at = datetime.fromisoformat(str(ended["at"])) if ended and ended.get("at") else None
+        tps = [{"index": int(tp["index"]), "price": Decimal(str(tp["price"])),
+                "at": datetime.fromisoformat(str(tp["at"])) if tp.get("at") else None} for tp in (ended.get("tps") or [])] if ended else None
+        outcome = await lifecycle.settle_retro_user_trade(retry_item, price, at, reject, tps=tps) if lifecycle is not None else None
+        if outcome == "CLOSED":
+            metadata["personal_result"] = {"trade_id": retry_item, "at": now.isoformat(), "status": "SETTLED", "reject": reject}
+            batch.metadata_json = metadata
+            await query.message.reply_text(f"⚠️ {why} سُوّيت الصفقة المُنشأة سابقاً عند سعر الإنهاء باحتساب الأهداف المحققة؛ لم يُترك شيء معلّقاً.")
+        elif outcome == "CANCELLED":
             metadata["personal_result"] = {"trade_id": retry_item, "at": now.isoformat(), "status": "CANCELLED", "reject": reject}
             batch.metadata_json = metadata
-            await query.message.reply_text(f"⚠️ {why} أُلغيت الصفقة الشخصية المُنشأة سابقاً؛ لم يُترك شيء معلّقاً.")
+            await query.message.reply_text(f"⚠️ {why} أُلغيت الصفقة الشخصية المُنشأة سابقاً ولم يكن قد كُتب لها شيء؛ لم يُترك شيء معلّقاً.")
         else:
-            await query.message.reply_text(f"⚠️ {why} تعذّر إلغاء الصفقة المُنشأة سابقاً؛ الصف بحاجة لمراجعة.")
+            await query.message.reply_text(f"⚠️ {why} تعذّرت تسوية الصفقة المُنشأة سابقاً؛ الصف بحاجة لمراجعة.")
     elif retry_item is not None:
         await query.message.reply_text(f"⚠️ {why} الصفقة المُنشأة سابقاً ما تزال بانتظار اكتمال التتبع؛ اضغط «صفقة شخصية» مرة ثانية.")
     else:
@@ -2085,7 +2100,9 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
     _prev = metadata.get("personal_result") or {}
     retry_item = int(_prev["trade_id"]) if _prev.get("trade_id") and _prev.get("status") == "RETRO_PENDING" else None
     if _prev.get("trade_id") and retry_item is None:
-        if _prev.get("status") == "CANCELLED":
+        if _prev.get("status") == "SETTLED":
+            await query.answer("سُوّيت صفقتها عند سعر الإنهاء باحتساب الأهداف المحققة.", show_alert=True)
+        elif _prev.get("status") == "CANCELLED":
             await query.answer("أُلغيت صفقتها الشخصية: المحاكاة أظهرت انتهاء التوصية.", show_alert=True)
         else:
             await query.answer("سبق إنشاؤها كصفقة شخصية.", show_alert=True)
@@ -2136,7 +2153,7 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
     if not decision.approved:
         why = _PLAN_REFUSAL_AR[inputs["walk_code"]] if inputs.get("walk_code") else "؛ ".join(_GATE_REASON_AR.get(code, code) for code in decision.reason_codes)
         if retry_item is not None:      # the row exists: a final verdict cancels it, an inconclusive check keeps it pending
-            await _reject_personal_press(query, metadata, batch, trade_service, retry_item, (inputs.get("plan") or {}).get("reject"), why, now)
+            await _reject_personal_press(query, metadata, batch, trade_service, retry_item, (inputs.get("plan") or {}).get("reject"), why, now, ended=inputs.get("ended"))
         else:
             await query.message.reply_text(f"⚠️ لم تُنشأ صفقة شخصية: {why}.")
         return
@@ -2148,7 +2165,7 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
     plan = inputs.get("plan") or {}
     if plan.get("reject"):       # stop before the entry, would close the trade, no verdict: refused before anything is created
         await _reject_personal_press(query, metadata, batch, trade_service, retry_item, plan["reject"],
-                                     _PLAN_REFUSAL_AR.get(plan["reject"], "لم تُنشأ صفقة شخصية"), now)
+                                     _PLAN_REFUSAL_AR.get(plan["reject"], "لم تُنشأ صفقة شخصية"), now, ended=inputs.get("ended"))
         return
     if retry_item is not None:       # the row exists (created by the first press); only its retroactive writes are retried (unique keys make that safe)
         result = {"success": True, "trade_id": retry_item}

@@ -432,7 +432,7 @@ def test_a_fetch_that_runs_past_its_own_timeout_rejects_with_a_clear_code(world,
     assert _facts(s, sig, 1500)["walk_code"] == "WALK_TIMEOUT"
 
 
-def test_a_retry_press_that_finds_the_stop_cancels_the_orphaned_row_with_an_explicit_event(world, monkeypatch):
+def test_a_retry_press_that_finds_the_stop_settles_the_row_at_the_end_price(world, monkeypatch):
     s, life = world
     sig, _ = _signal(s, 27, True)
     entry_candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3090), _c(3, 3010, 3050), _c(4, 3000, 3040)]
@@ -453,16 +453,77 @@ def test_a_retry_press_that_finds_the_stop_cancels_the_orphaned_row_with_an_expl
     q2 = _press(monkeypatch, s, life, 887027, sig, stop_candles, batch=q1.batch)
     s.expire_all()
     row = _row(s)
-    assert row.status == UserTradeStatus.CANCELLED and row.replay_marker_at is None   # cancelled, never orphaned, never closed
-    assert row.close_price is None and row.pnl_percentage is None and D(str(row.open_size_percent)) == D("0")
-    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 1 and [e for e, _ in _evs(s, row)].count("ACTIVATED") == 1
+    assert row.status == UserTradeStatus.CLOSED and row.replay_marker_at is None    # settled at the end price, never orphaned, never cancelled
+    assert D(str(row.close_price)) == D("2900") and D(str(row.open_size_percent)) == D("0")
+    assert abs(float(row.pnl_percentage) - (-100 * (3000 - 2900) / 3000)) < 0.001    # entry only: the whole size closes at the stop
+    assert [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 1 and [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 0
+    assert [e for e, _ in _evs(s, row)].count("ACTIVATED") == 1
+    assert "سُوّيت" in str(q2.message.reply_text.await_args_list)
+    assert q2.batch.metadata_json["personal_result"]["status"] == "SETTLED"
+    q3 = _press(monkeypatch, s, life, 887027, sig, stop_candles, batch=q2.batch)      # a third press answers from the record
+    assert "سُوّيت" in str(q3.answer.await_args_list) and s.query(UserTrade).count() == 1
+    assert [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 1                    # and the settle itself is idempotent
+    assert asyncio.run(life.settle_retro_user_trade(row.id, None, None, "ENDED")) == "CLOSED"
+    assert [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 1
+
+
+def test_a_retry_press_cancels_only_a_row_nothing_was_written_to(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 29, True)
+    entry_candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3090), _c(3, 3010, 3050), _c(4, 3000, 3040)]
+    real = life.process_user_trade_activation_event
+
+    async def flaky(*a, **k):
+        life.process_user_trade_activation_event = real
+        raise RuntimeError("injected")                                               # the failure lands BEFORE the entry write
+    life.process_user_trade_activation_event = flaky
+    q1 = _press(monkeypatch, s, life, 887029, sig, entry_candles)
+    row = _row(s)
+    assert row.status == UserTradeStatus.PENDING_ACTIVATION and [e for e, _ in _evs(s, row) if e != "FORWARDED"] == []
+    stop_candles = [_c(0, 3010, 3050), _c(1, 2960, 2990), _c(2, 2850, 2890), _c(3, 2860, 2880), _c(4, 2870, 2890)]
+    q2 = _press(monkeypatch, s, life, 887029, sig, stop_candles, batch=q1.batch)
+    s.expire_all()
+    row = _row(s)
+    assert row.status == UserTradeStatus.CANCELLED and row.close_price is None and row.pnl_percentage is None  # nothing written: pure cancel
+    assert D(str(row.open_size_percent)) == D("0")
+    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 1 and [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 0
     assert "أُلغيت" in str(q2.message.reply_text.await_args_list)
     assert q2.batch.metadata_json["personal_result"]["status"] == "CANCELLED"
-    q3 = _press(monkeypatch, s, life, 887027, sig, stop_candles, batch=q2.batch)      # a third press answers from the record
+    q3 = _press(monkeypatch, s, life, 887029, sig, stop_candles, batch=q2.batch)
     assert "أُلغيت" in str(q3.answer.await_args_list) and s.query(UserTrade).count() == 1
-    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 1                  # and the cancel itself is idempotent
-    assert asyncio.run(life.cancel_retro_user_trade(row.id, "ENDED")) is True
-    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 1
+
+
+def test_partial_targets_then_the_stop_on_retry_settle_with_realized_pnl_and_no_cancel(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 30, True, targets=("3100", "3200", "3300"))
+    t30 = [{"price": "3100", "close_percent": 30}, {"price": "3200", "close_percent": 30}, {"price": "3300", "close_percent": 40}]
+    entry_candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3210), _c(3, 3010, 3050), _c(4, 3000, 3040)]  # entry, TP1, TP2
+    real = life.process_user_trade_tp_hit_event
+    boom = {"n": 0}
+
+    async def flaky(*a, **k):
+        boom["n"] += 1
+        if boom["n"] == 2:
+            raise RuntimeError("injected")          # TP1 lands (30%); TP2 never written
+        return await real(*a, **k)
+    life.process_user_trade_tp_hit_event = flaky
+    q1 = _press(monkeypatch, s, life, 887030, sig, entry_candles, targets=t30)
+    life.process_user_trade_tp_hit_event = real
+    row = _row(s)
+    assert row.status == UserTradeStatus.ACTIVATED and D(str(row.open_size_percent)) == D("70.0")
+    assert [e for e, _ in _evs(s, row)].count("TP1_HIT") == 1
+    stop_candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 2850, 2890), _c(3, 2860, 2880), _c(4, 2870, 2890)]  # the retry walk finds the stop
+    q2 = _press(monkeypatch, s, life, 887030, sig, stop_candles, batch=q1.batch, targets=t30)
+    s.expire_all()
+    row = _row(s)
+    assert row.status == UserTradeStatus.CLOSED and D(str(row.close_price)) == D("2900") and D(str(row.open_size_percent)) == D("0")
+    tp1 = 30 * (3100 - 3000) / 3000                  # the written target realizes its 30% share at its own price
+    rest = 70 * (2900 - 3000) / 3000                 # the remainder closes at the stop: the balancing operation (85437728)
+    assert abs(float(row.pnl_percentage) - (tp1 + rest)) < 0.001
+    assert [e for e, _ in _evs(s, row)].count("TP1_HIT") == 1 and [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 1
+    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 0
+    assert "سُوّيت" in str(q2.message.reply_text.await_args_list)
+    assert q2.batch.metadata_json["personal_result"]["status"] == "SETTLED"
 
 
 def test_a_retry_press_with_an_inconclusive_walk_keeps_the_row_pending_and_cancels_nothing(world, monkeypatch):
@@ -484,3 +545,30 @@ def test_a_retry_press_with_an_inconclusive_walk_keeps_the_row_pending_and_cance
     assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 0
     assert q2.batch.metadata_json["personal_result"]["status"] == "RETRO_PENDING"
     assert "ما تزال بانتظار" in str(q2.message.reply_text.await_args_list)
+
+
+def test_a_retry_press_that_reaches_the_last_target_settles_at_the_target_and_writes_the_missing_tp(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 31, True)                                        # two targets 3100/3200 at 50/50
+    entry_candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3090), _c(3, 3010, 3050), _c(4, 3000, 3040)]
+    real = life.process_user_trade_tp_hit_event
+
+    async def flaky(*a, **k):
+        life.process_user_trade_tp_hit_event = real
+        raise RuntimeError("injected")                                   # the failure lands before any TP write: entry only
+    life.process_user_trade_tp_hit_event = flaky
+    q1 = _press(monkeypatch, s, life, 887031, sig, entry_candles)
+    row = _row(s)
+    assert row.status == UserTradeStatus.ACTIVATED and [e for e, _ in _evs(s, row)].count("TP1_HIT") == 0
+    target_candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3210), _c(3, 3010, 3050), _c(4, 3000, 3040)]  # TP1 then the last target
+    q2 = _press(monkeypatch, s, life, 887031, sig, target_candles, batch=q1.batch)
+    s.expire_all()
+    row = _row(s)
+    assert row.status == UserTradeStatus.CLOSED and D(str(row.close_price)) == D("3200")   # settled at the ending price (the target), not the stop
+    tp1 = 50 * (3100 - 3000) / 3000                                      # the proven TP1 is written by the settle and realizes its 50%
+    rest = 50 * (3200 - 3000) / 3000
+    assert abs(float(row.pnl_percentage) - (tp1 + rest)) < 0.001
+    assert [e for e, _ in _evs(s, row)].count("TP1_HIT") == 1 and [e for e, _ in _evs(s, row)].count("RETRO_SETTLED") == 1
+    assert [e for e, _ in _evs(s, row)].count("RETRO_CANCELLED") == 0
+    assert "سُوّيت" in str(q2.message.reply_text.await_args_list)
+    assert q2.batch.metadata_json["personal_result"]["status"] == "SETTLED"
