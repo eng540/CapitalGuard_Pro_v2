@@ -17,6 +17,15 @@ from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
 from tests.test_reconcile_independent_session import registry  # noqa: F401
 
 
+@pytest.fixture(autouse=True)
+def _open_gap(monkeypatch):
+    """The gap is ALWAYS walked now (M3 retro). These tests are about the choice, not the walk (test_personal_retro_20261209 uses real candles):
+    the walk answers OPEN unless a test installs its own."""
+    async def open_(*a, **k):
+        return {"status": "OPEN", "tp_events": []}
+    monkeypatch.setattr(h, "_follow_gap_verdict", open_)
+
+
 def _offer(age=30, reading=None, run=None):
     published = fa.NOW0 - timedelta(seconds=age)
     return {"reading": dict(reading or READING), "published_at": published.isoformat(), "channel": {"id": -100555, "title": "C"}, "raw_text": "t",
