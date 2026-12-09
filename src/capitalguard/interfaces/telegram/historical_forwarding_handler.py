@@ -1797,7 +1797,12 @@ def record_forward_edit(db_session, db_user, preview: dict) -> bool:
         prior = _plain(preview.get("prior_values") or {})
         if log_rows:
             prior = log_rows[-1].get("after") or prior     # the previous edit's values are this edit's "before"
-        log_rows.append({"at": datetime.now(timezone.utc).isoformat(), "by_user_id": db_user.id, "before": prior, "after": after})
+        entry = {"at": datetime.now(timezone.utc).isoformat(), "by_user_id": db_user.id, "before": prior, "after": after,
+                 "outcome_before": {"batch_status": str(getattr(batch, "status", None)) if getattr(batch, "status", None) is not None else None}}   # v4.1 4e-7: the result before this edit
+        reason = str(preview.get("edit_reason") or "").strip()
+        if reason:                       # optional free text: never required, never stops the edit
+            entry["reason"] = reason[:500]
+        log_rows.append(entry)
         md["edit_log"] = log_rows
         batch.metadata_json = md
         db_session.flush()
