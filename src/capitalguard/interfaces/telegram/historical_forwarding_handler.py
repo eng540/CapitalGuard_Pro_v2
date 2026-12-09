@@ -1831,6 +1831,7 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
     preview["edit_batch_id"] = batch_id
     preview["prior_values"] = _plain(offer.get("reading") or {})
     await tsh.show_forward_draft(query.message, context, preview)
+    await tsh.send_edit_reason_prompt(query.message, preview)
 
 
 @uow_transaction

@@ -154,7 +154,7 @@ def test_edit_press_shows_the_draft_from_the_stored_reading(monkeypatch):
     offer = {"reading": READING, "published_at": PUB.isoformat(), "raw_text": "raw", "channel": CH}
     batch = SimpleNamespace(requested_by_user_id=1, metadata_json={"edit_offer": offer})
     session = MagicMock(); session.get.return_value = batch
-    q = SimpleNamespace(answer=AsyncMock(), message=SimpleNamespace(message_id=4))
+    q = SimpleNamespace(answer=AsyncMock(), message=SimpleNamespace(message_id=4, chat_id=5, reply_html=AsyncMock(return_value=SimpleNamespace(message_id=40))))
     asyncio.run(hfh._edit_press(q, SimpleNamespace(user_data={}), session, SimpleNamespace(id=1), 11))
     p = shown["preview"]
     assert tsh._is_forward(p) and p["asset"] == "BTCUSDT" and p["channel_info"] == CH and p["message_date"] == PUB.isoformat()
@@ -207,7 +207,7 @@ def test_edit_press_remembers_the_batch_and_the_prior_values():
         shown["p"] = preview
     offer = {"reading": READING, "published_at": PUB.isoformat(), "raw_text": "raw", "channel": CH}
     s, _ = _batch_session({"edit_offer": offer})
-    q = SimpleNamespace(answer=AsyncMock(), message=SimpleNamespace(message_id=4))
+    q = SimpleNamespace(answer=AsyncMock(), message=SimpleNamespace(message_id=4, chat_id=5, reply_html=AsyncMock(return_value=SimpleNamespace(message_id=40))))
     import pytest as _p
     mp = _p.MonkeyPatch(); mp.setattr(tsh, "show_forward_draft", fake_show)
     try:
