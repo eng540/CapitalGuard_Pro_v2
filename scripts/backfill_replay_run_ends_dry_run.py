@@ -7,7 +7,7 @@ Rule (Waffar's scope, owner item 5), null-only and idempotent:
                                                 live writer's coverage uses (domain/coverage._expected_market_grid: its last expected candle open
                                                 time, which can be up to one minute before window_end); it feeds the live tracking boundary
     result_json.termination_reason starts with HORIZON_REACHED and result_json.exit_timestamp is null
-                                             -> would set result_json.exit_timestamp = window_end
+                                             -> would set result_json.exit_timestamp = window_end as isoformat (the live writer stores run.exit_timestamp.isoformat())
 Rows already filled are never touched (second run reports 0). There is NO apply mode here: the migration is not in the repository.
 
 Usage: DATABASE_URL=... python scripts/backfill_replay_run_ends_dry_run.py [--ids 592,593] [--json]
@@ -24,9 +24,6 @@ from datetime import datetime, timezone
 from sqlalchemy import create_engine, text
 
 from capitalguard.domain.coverage import _expected_market_grid, interval_delta
-
-ELIGIBLE_STATUS = ("COMPLETED", "COMPLETED_UNVERIFIABLE")
-
 
 def _obj(value):
     if isinstance(value, str):
@@ -70,7 +67,7 @@ def plan(conn, ids=None) -> dict:
         if r["actual_end"] is None and r["window_end"] is not None:
             out["actual_end"].append({"id": r["id"], "to": str(grid_end(r["window_start"], r["window_end"]))}); filled = False
         if str(res.get("termination_reason") or "").startswith("HORIZON_REACHED") and res.get("exit_timestamp") is None and r["window_end"] is not None:
-            out["exit_timestamp"].append({"id": r["id"], "to": str(r["window_end"])}); filled = False
+            out["exit_timestamp"].append({"id": r["id"], "to": _dt(r["window_end"]).isoformat()}); filled = False
         if filled:
             out["skipped"]["already_filled"] += 1
     return out
