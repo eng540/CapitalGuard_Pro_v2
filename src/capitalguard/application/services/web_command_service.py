@@ -838,8 +838,6 @@ class WebCommandService:
         ).with_for_update().first()
         if trade is None:
             raise WebCommandError("UserTrade was not found")
-        if not trade.is_personal:        # a followed (WATCH) item: refused here as a 409 instead of a raw 500 from the lifecycle
-            raise WebCommandError("A followed (WATCH) item cannot be cancelled manually")
         request_hash = self._fingerprint(
             self.CANCEL_USER_TRADE,
             actor_telegram_id,
@@ -854,9 +852,12 @@ class WebCommandService:
             raise WebCommandError("UserTrade is already cancelled")
         if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
             raise WebCommandError("Only a pending UserTrade can be cancelled")
-        cancelled_trade = await lifecycle_service.cancel_pending_user_trade_async(
-            str(actor_telegram_id), trade.id, session,
-        )
+        try:
+            cancelled_trade = await lifecycle_service.cancel_pending_user_trade_async(
+                str(actor_telegram_id), trade.id, session,
+            )
+        except ValueError as exc:
+            raise _wrap_command_error(exc) from exc
         response = {
             "ok": True,
             "entity_type": "USER_TRADE",
@@ -1062,8 +1063,6 @@ class WebCommandService:
         ).with_for_update().first()
         if trade is None:
             raise WebCommandError("UserTrade was not found")
-        if not trade.is_personal:
-            raise WebCommandError("A followed (WATCH) item's entry cannot be amended")
         request_hash = self._fingerprint(
             self.UPDATE_PENDING_USER_TRADE_ENTRY,
             actor_telegram_id,
@@ -1076,9 +1075,12 @@ class WebCommandService:
             return existing
         if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
             raise WebCommandError("Only a non-activated UserTrade entry can be amended")
-        updated_trade = await lifecycle_service.update_pending_user_trade_entry_async(
-            str(actor_telegram_id), trade.id, requested_entry, session,
-        )
+        try:
+            updated_trade = await lifecycle_service.update_pending_user_trade_entry_async(
+                str(actor_telegram_id), trade.id, requested_entry, session,
+            )
+        except ValueError as exc:
+            raise _wrap_command_error(exc) from exc
         response = {
             "ok": True,
             "entity_type": "USER_TRADE",

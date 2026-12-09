@@ -26,6 +26,8 @@ ALLOWED = {
     (A + "lifecycle_service.py", "LifecycleService.move_user_trade_stop_to_breakeven_async"): "INVARIANT: ACTIVATED-only; WATCH is never ACTIVATED",
     (A + "lifecycle_service.py", "LifecycleService.user_trade_be_identity"): "BY_REF: identity read for a breakeven request",
     (A + "web_command_service.py", "WebCommandService.activate_continuum_user_trade"): "BY_REF: lifecycle refuses a non-personal row downstream",
+    (A + "web_command_service.py", "WebCommandService.cancel_pending_user_trade"): "BY_REF: the lifecycle refuses a WATCH row (is_personal guard); the web layer wraps its ValueError as a 409",
+    (A + "web_command_service.py", "WebCommandService.update_pending_user_trade_entry"): "BY_REF: the lifecycle refuses a WATCH row (is_personal guard); the web layer wraps its ValueError as a 409",
     (A + "web_command_service.py", "WebCommandService.close_user_trade"): "INVARIANT: lifecycle accepts ACTIVATED only",
     (A + "web_command_service.py", "WebCommandService.partial_close_user_trade"): "INVARIANT: lifecycle accepts ACTIVATED only",
     (A + "web_command_service.py", "WebCommandService.move_user_trade_stop_to_breakeven"): "INVARIANT: lifecycle accepts ACTIVATED only",

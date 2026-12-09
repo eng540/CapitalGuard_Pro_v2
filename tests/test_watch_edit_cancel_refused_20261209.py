@@ -57,17 +57,17 @@ async def test_a_personal_pending_trade_is_amended_and_cancelled_as_before(trade
     assert c.status == UserTradeStatus.CANCELLED
 
 
-# ---- the web layer: a WATCH ref is a WebCommandError (webapp.py turns it into a 409), never the lifecycle ValueError (a raw 500) ----
+# ---- the web layer: a WATCH ref is a WebCommandError (webapp.py:1457/:1539 turn it into a 409): the lifecycle ValueError is wrapped by _wrap_command_error, never a raw 500 ----
 async def test_the_web_command_service_refuses_a_watch_ref_as_a_command_error(trade_service_real_db, db_session):
     from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService
     user, t = _row(db_session, 96020, "WATCH")
     t.public_ref = "WREF-96020"
     db_session.commit()
     lifecycle = trade_service_real_db.lifecycle_service
-    with pytest.raises(WebCommandError, match="WATCH"):
+    with pytest.raises(WebCommandError, match="Command rejected"):
         await WebCommandService().cancel_pending_user_trade(
             db_session, actor_telegram_id=96020, public_ref="WREF-96020", idempotency_key="key-cancel-0001", lifecycle_service=lifecycle)
-    with pytest.raises(WebCommandError, match="WATCH"):
+    with pytest.raises(WebCommandError, match="Command rejected"):
         await WebCommandService().update_pending_user_trade_entry(
             db_session, actor_telegram_id=96020, public_ref="WREF-96020", entry=Decimal("101"), idempotency_key="key-amend-0001", lifecycle_service=lifecycle)
     db_session.refresh(t)
