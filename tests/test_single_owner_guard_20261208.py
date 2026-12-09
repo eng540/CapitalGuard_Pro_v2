@@ -109,3 +109,113 @@ def test_the_status_scanner_counts_attribute_writes_only(tmp_path):
 
 def test_the_owner_list_names_every_requested_owner():
     assert {"route_text_ai_first", "replay_candles", "build_single_result_card", "show_forward_draft"} <= set(OWNERS)
+
+
+# M3 (c): the attribute scan above misses three other ways to write a trade/recommendation status. Their approved baseline is EMPTY:
+# a Core/Query UPDATE on UserTrade or Recommendation that sets status, setattr(obj, "status", ...), and raw SQL text.
+import re  # noqa: E402
+
+_ENTITIES = ("UserTrade", "Recommendation")
+_RAW_SQL = re.compile(r"update\s+(user_trades|recommendations)\b[^;]*\bset\b[^;]*\bstatus\b", re.I | re.S)
+
+
+def _indirect_status_writes(root: Path) -> dict:
+    found = {}
+    for p in root.rglob("*.py"):
+        n = 0
+        for x in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
+            if isinstance(x, ast.Constant) and isinstance(x.value, str) and _RAW_SQL.search(x.value):
+                n += 1
+            if not isinstance(x, ast.Call):
+                continue
+            f = x.func
+            if isinstance(f, ast.Name) and f.id == "setattr" and len(x.args) >= 2 and isinstance(x.args[1], ast.Constant) and x.args[1].value == "status":
+                n += 1
+            if isinstance(f, ast.Attribute) and f.attr in ("values", "update") and any(e in ast.unparse(f.value) for e in _ENTITIES):
+                keys = {k.arg for k in x.keywords} | {k.value for a in x.args if isinstance(a, ast.Dict) for k in a.keys if isinstance(k, ast.Constant)}
+                if "status" in keys:
+                    n += 1
+        if n:
+            found[p.relative_to(root).as_posix()] = n
+    return found
+
+
+def test_no_indirect_status_write_on_a_trade_or_recommendation():
+    assert _indirect_status_writes(SRC) == {}, (
+        "A UserTrade/Recommendation status is written by UPDATE, setattr or raw SQL. Status changes go only through LifecycleService "
+        "(lifecycle_service.py); creation goes only through the single creation hinge create_trade_from_forwarding_async.")
+
+
+def test_the_indirect_scanner_sees_each_form_and_ignores_other_tables(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "def f(s, t):\n"
+        "    s.execute(update(UserTrade).where(UserTrade.id == 1).values(status='X'))\n"      # Core UPDATE
+        "    s.query(Recommendation).filter().update({'status': 'X'})\n"                      # Query UPDATE
+        "    setattr(t, 'status', 'X')\n"                                                     # setattr
+        "    s.execute(text(\"UPDATE user_trades SET status = 'X' WHERE id = 1\"))\n"          # raw SQL
+    )
+    (tmp_path / "b.py").write_text(
+        "def g(s, item):\n"
+        "    s.execute(update(AiRetryJob).where(AiRetryJob.id == 1).values(status='DONE'))\n"  # another table
+        "    s.execute(update(UserTrade).where(UserTrade.id == 1).values(arrival_price=1))\n"   # not status
+        "    item.update({'status': 'X'})\n"                                                    # a plain dict
+        "    setattr(t, 'orm_status_value', 'X')\n"                                             # not status
+    )
+    assert _indirect_status_writes(tmp_path) == {"a.py": 4}
+
+
+# INSERT sites: creating a row with an initial status is not a transition, but a new site is a new creator, so the list is exact.
+# creation_service.py: (1) the analyst Recommendation create: a DISCLOSED site (v4.1 does not list it; it creates the analyst's
+# published recommendation, not a user trade), (2) the single creation hinge (create_trade_from_forwarding_async), (3) the
+# analyst-recommendation UserTrade: the fourth user-trade creation, declared in v4.1 section 4هـ "نطاق M3" (line 214); whether
+# the exception stays is still an open [U] owner question.
+INSERTS_WITH_STATUS = {"application/services/creation_service.py": 3}
+
+
+def _inserts_with_status(root: Path) -> dict:
+    found = {}
+    for p in root.rglob("*.py"):
+        n = 0
+        for x in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
+            if isinstance(x, ast.Call) and getattr(x.func, "id", getattr(x.func, "attr", "")) in _ENTITIES and any(k.arg == "status" for k in x.keywords):
+                n += 1
+        if n:
+            found[p.relative_to(root).as_posix()] = n
+    return found
+
+
+def test_trade_and_recommendation_inserts_with_a_status_are_the_declared_sites():
+    assert _inserts_with_status(SRC) == INSERTS_WITH_STATUS, (
+        "A UserTrade/Recommendation is created with a status in a place that is not an allowed INSERT site. Allowed sites: "
+        + ", ".join(f"{k} x{v}" for k, v in INSERTS_WITH_STATUS.items())
+        + " (Recommendation create, the single creation hinge create_trade_from_forwarding_async, the analyst-recommendation UserTrade). "
+        "Create trades through the single creation hinge and change status only through LifecycleService.")
+
+
+def test_the_insert_scanner_counts_only_status_constructors(tmp_path):
+    (tmp_path / "a.py").write_text("def f():\n    UserTrade(status=1)\n    m.Recommendation(status=2)\n    UserTrade(asset='X')\n    Other(status=3)\n")
+    assert _inserts_with_status(tmp_path) == {"a.py": 2}
+
+
+# Alembic migrations are EXCLUDED by path from the src scans above: a migration is a one-off schema/data step, not a runtime writer.
+# The only two that set a trade/recommendation status are the 2025-11-19 historical enum repairs (status -> CLOSED). A third one
+# fails here so it is reviewed in the open.
+ALEMBIC = Path(__file__).resolve().parents[1] / "alembic" / "versions"
+_MIGRATION_SET = re.compile(r"update\s+(user_trades|recommendations)\s+set\b(.*?)(?:\bwhere\b|\"\"\"|;)", re.I | re.S)
+APPROVED_STATUS_MIGRATIONS = {"20251119_add_status_constraints.py", "20251119_fix_enum_statuses.py"}
+
+
+def _status_setting_migrations(root: Path) -> set:
+    return {p.name for p in root.glob("*.py")
+            if any(re.search(r"(?<![\w.])status\s*=", m.group(2), re.I) for m in _MIGRATION_SET.finditer(p.read_text(encoding="utf-8")))}
+
+
+def test_only_the_two_historical_enum_repairs_set_a_status_in_a_migration():
+    assert _status_setting_migrations(ALEMBIC) == APPROVED_STATUS_MIGRATIONS, (
+        "A migration sets user_trades/recommendations status. Status changes belong to LifecycleService; a data repair needs review here.")
+
+
+def test_the_migration_scanner_sees_a_status_set_and_ignores_a_status_filter(tmp_path):
+    (tmp_path / "a.py").write_text("op.execute(\"UPDATE user_trades SET status = 'CLOSED' WHERE x\")\n")
+    (tmp_path / "b.py").write_text("op.execute(\"UPDATE user_trades SET open_size_percent = 0 WHERE status = 'CLOSED'\")\n")
+    assert _status_setting_migrations(tmp_path) == {"a.py"}
