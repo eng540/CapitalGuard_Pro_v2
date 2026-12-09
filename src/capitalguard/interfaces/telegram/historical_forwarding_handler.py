@@ -1692,19 +1692,60 @@ async def spot_flip_verdict(db_session, db_user, trade_id: int, batch_id: int, p
         return None
 
 
+class _GapWalkIncomplete(Exception):
+    """Personal retro walk only: the gap could not be completed. `code` says why (WALK_TIMEOUT or WALK_HOLE), so the refusal is not a vague NO_VERDICT."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+async def _personal_gap_candles(provider, R, signal, end, now):
+    """M3 retro: the gap [end, now) in pages of at most 1000 minutes (the provider's own per-call limit), however old the card: NO cap on the age.
+    Bounded only by a time budget (FOLLOW_SPOT_WALK_BUDGET, the Spot flip's) and by completeness: every page must hold exactly its minutes
+    starting at its own start, else WALK_HOLE; the budget gone gives WALK_TIMEOUT. The WATCH Follow path keeps its single fetch (unchanged)."""
+    from datetime import timedelta
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + FOLLOW_SPOT_WALK_BUDGET
+    page_minutes, out, cursor = 1000, [], end
+    while cursor < now:
+        stop = min(cursor + timedelta(minutes=page_minutes), now)
+        want = int((stop - cursor).total_seconds() // 60)
+        budget = min(FOLLOW_GAP_FETCH_TIMEOUT, deadline - loop.time())
+        if budget <= 0:
+            raise _GapWalkIncomplete("WALK_TIMEOUT")
+        try:
+            page, _ep, _cov = await asyncio.wait_for(asyncio.to_thread(
+                provider.fetch_with_coverage, asset=R._provider_symbol(signal), market=R._fetch_market(signal), interval="1m",
+                start=cursor, end=stop, limit=1000), timeout=budget)
+        except asyncio.TimeoutError:
+            raise _GapWalkIncomplete("WALK_TIMEOUT")
+        opens = sorted({c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)
+                        for c in page if cursor <= (c.open_time if c.open_time.tzinfo else c.open_time.replace(tzinfo=timezone.utc)) < stop})
+        if len(opens) != want or opens[0] != cursor:
+            raise _GapWalkIncomplete("WALK_HOLE")
+        out.extend(page)
+        cursor = stop
+    return out
+
+
 async def _follow_gap_verdict(db_session, run, end, now, provider, run_id=None, personal=False):
-    """Fetch the gap minutes [end, now) and give the one evaluator's verdict, or None when the data is not complete."""
+    """Fetch the gap minutes [end, now) and give the one evaluator's verdict, or None when the data is not complete.
+    personal=True (M3 retro) pages the walk with no age cap and raises _GapWalkIncomplete with a code; WATCH is unchanged."""
     from datetime import timedelta
     from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
     from capitalguard.application.services.lifecycle_service import LifecycleService
     signal = db_session.get(HistoricalSignal, int(run["signal_id"]))
     expected = int((now - end).total_seconds() // 60)
-    if signal is None or expected < 1 or expected > 1000:
+    if signal is None or expected < 1 or (expected > 1000 and not personal):
         return None
     R = HistoricalMarketReplayService()
     if provider is None:
         from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
         provider = BinanceHistoricalOhlcvProvider()
+    if personal:
+        candles = await _personal_gap_candles(provider, R, signal, end, now)
+        return LifecycleService.evaluate_follow_gap(db_session, int(run["signal_id"]), candles, now, run_id=run_id, personal=True)
     candles, _ep, _cov = await asyncio.wait_for(asyncio.to_thread(
         provider.fetch_with_coverage, asset=R._provider_symbol(signal), market=R._fetch_market(signal), interval="1m",
         start=end, end=now, limit=1000), timeout=FOLLOW_GAP_FETCH_TIMEOUT)
@@ -1943,6 +1984,7 @@ async def personal_gate_facts(db_session, offer: dict, now, provider=None, close
     lifecycle = _PERSONAL_LIFECYCLE.get(str(run.get("lifecycle_status") or "").upper(), str(run.get("lifecycle_status") or "").upper())
     verified = end is not None and run.get("replay_run_id") is not None and run.get("signal_id") is not None
     plan = None
+    walk_code = None
     now_min = now.replace(second=0, microsecond=0)
     if verified:
         if end.tzinfo is None:
@@ -1955,18 +1997,21 @@ async def personal_gate_facts(db_session, offer: dict, now, provider=None, close
                 verdict = await _follow_gap_verdict(db_session, run, end, now_min, provider, run_id=run.get("replay_run_id"), personal=True)
             plan = LifecycleService.personal_retro_plan(db_session, int(run["signal_id"]), int(run["replay_run_id"]), end, verdict,
                                                         [Decimal(str(c)) for c in (close_percents or [])])
+        except _GapWalkIncomplete as exc:
+            verdict, walk_code = None, exc.code
         except Exception:
             verdict = None
         if verdict is None:
             verified = False               # a gap that could not be fully checked is not verified evidence
         elif plan is not None and plan.get("reject") == "ENDED":
             lifecycle = "CLOSED"           # the walk found the stop or the last target
-    return {"replay_evidence_verified": verified, "lifecycle_status": lifecycle, "plan": plan, "now_min": now_min}
+    return {"replay_evidence_verified": verified, "lifecycle_status": lifecycle, "plan": plan, "now_min": now_min, "walk_code": walk_code}
 
 
 _PLAN_REFUSAL_AR = {
     "ENDED": "انتهت التوصية (لُمس وقف أو هدف).", "STOP_BEFORE_ENTRY": "لُمس الوقف قبل الدخول.",
     "WOULD_CLOSE": "الأهداف المضروبة تُغلق الصفقة.", "NO_VERDICT": "تعذر إكمال المحاكاة الطازجة.",
+    "WALK_TIMEOUT": "لم يكتمل مشي الفجوة في الوقت المحدد.", "WALK_HOLE": "ثقب في بيانات الفجوة؛ لا يمكن إكمال المحاكاة.",
 }
 
 
@@ -1977,7 +2022,9 @@ async def _apply_personal_retro(db_session, lifecycle, item_id: int, plan: dict,
     from capitalguard.application.services.lifecycle_service import LifecycleService
     state = "PENDING_ACTIVATION"
     entry = plan.get("entry")
-    if entry is not None and lifecycle is not None:
+    if entry is not None and lifecycle is None:
+        raise RuntimeError("The personal writer (LifecycleService) is required to write a replayed entry.")
+    if entry is not None:
         await lifecycle.process_user_trade_activation_event(item_id, event_time=entry["at"], source="REPLAY", price=entry.get("price"))
         db_session.expire_all()
         row = db_session.get(UserTrade, item_id)        # a retry finds the entry already written: the state, not the return value, decides
@@ -2007,7 +2054,9 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
         await query.answer("تعذر تطبيق القرار", show_alert=True)
         return
     metadata = dict(batch.metadata_json or {})
-    if (metadata.get("personal_result") or {}).get("trade_id"):
+    _prev = metadata.get("personal_result") or {}
+    retry_item = int(_prev["trade_id"]) if _prev.get("trade_id") and _prev.get("status") == "RETRO_PENDING" else None
+    if _prev.get("trade_id") and retry_item is None:
         await query.answer("سبق إنشاؤها كصفقة شخصية.", show_alert=True)
         return
     if (metadata.get("watch_result") or {}).get("trade_id") or (metadata.get("watch_deferred") or {}).get("trade_id"):
@@ -2053,7 +2102,7 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
     decision = ContinuumHandoffGate().evaluate(facts)
     await query.answer()
     if not decision.approved:
-        why = "؛ ".join(_GATE_REASON_AR.get(code, code) for code in decision.reason_codes)
+        why = _PLAN_REFUSAL_AR[inputs["walk_code"]] if inputs.get("walk_code") else "؛ ".join(_GATE_REASON_AR.get(code, code) for code in decision.reason_codes)
         await query.message.reply_text(f"⚠️ لم تُنشأ صفقة شخصية: {why}.")
         return
     trade_data = {
@@ -2066,13 +2115,23 @@ async def _personal_press(query, context, db_session, db_user, batch_id: int) ->
         await query.message.reply_text(f"⚠️ {_PLAN_REFUSAL_AR.get(plan['reject'], 'لم تُنشأ صفقة شخصية')} لم يُنشأ شيء.")
         return
     trade_service = get_service(context, "trade_service", TradeService)
-    result = await trade_service.create_trade_from_forwarding_async(
-        user_id=str(db_user.telegram_user_id), trade_data=trade_data, original_text=offer.get("raw_text"), db_session=db_session,
-        status_to_set="PENDING_ACTIVATION", original_published_at=published_dt, channel_info=offer.get("channel"), source_type="FORWARD",
-    )
+    if retry_item is not None:       # the row exists (created by the first press); only its retroactive writes are retried (unique keys make that safe)
+        result = {"success": True, "trade_id": retry_item}
+    else:
+        result = await trade_service.create_trade_from_forwarding_async(
+            user_id=str(db_user.telegram_user_id), trade_data=trade_data, original_text=offer.get("raw_text"), db_session=db_session,
+            status_to_set="PENDING_ACTIVATION", original_published_at=published_dt, channel_info=offer.get("channel"), source_type="FORWARD",
+        )
     if result.get("success") and result.get("trade_id"):
         item_id = int(result["trade_id"])
-        state = await _apply_personal_retro(db_session, getattr(trade_service, "lifecycle_service", None), item_id, plan, inputs["now_min"])
+        try:
+            state = await _apply_personal_retro(db_session, getattr(trade_service, "lifecycle_service", None), item_id, plan, inputs["now_min"])
+        except Exception as exc:
+            log.warning("Personal retro writes not completed: item=%s error_type=%s", item_id, type(exc).__name__)
+            metadata["personal_result"] = {"trade_id": item_id, "at": now.isoformat(), "status": "RETRO_PENDING"}
+            batch.metadata_json = metadata
+            await query.message.reply_text("⚠️ أُنشئت الصفقة لكن لم يكتمل تتبعها الرجعي. اضغط «صفقة شخصية» مرة ثانية لإكماله.")
+            return
         metadata["personal_result"] = {"trade_id": item_id, "at": now.isoformat(), "status": state, "marker": inputs["now_min"].isoformat()}
         batch.metadata_json = metadata
         await query.edit_message_reply_markup(reply_markup=None)

@@ -28,8 +28,11 @@ RUN_ID = 9
 T50 = [{"price": "3100", "close_percent": 50}, {"price": "3200", "close_percent": 50}]
 
 
+GAP = [5]
+
+
 def _end():
-    return fa.NOW0.replace(second=0, microsecond=0) - 5 * M        # the run's coverage end: a 5-minute gap to walk
+    return fa.NOW0.replace(second=0, microsecond=0) - GAP[0] * M    # the run's coverage end: a 5-minute gap to walk (GAP) 
 
 
 def _signal(s, n, activated, targets=("3100", "3200")):
@@ -56,14 +59,24 @@ def _quiet(n):
 
 class _Prov:
     candles = []
+    gen = None            # when set: (hole_minute_index or None): one quiet candle per minute in [start, end), like the real provider
 
     def fetch_with_coverage(self, **kw):
+        if _Prov.gen is not None:
+            out, cur, base = [], kw["start"], _end()
+            while cur < kw["end"] and len(out) < kw["limit"]:      # the provider's own per-call limit
+                if int((cur - base).total_seconds() // 60) != _Prov.gen[0]:
+                    out.append(MarketCandle("ETHUSDT", "Futures", cur, D("3010"), D("3050"), D("3010"), D("3050"), D(1), "t"))
+                cur += M
+            return out, "ep", None
         return list(_Prov.candles), "ep", None
 
 
 @pytest.fixture
 def world(registry, monkeypatch):
     s = registry()
+    _Prov.gen = None
+    GAP[0] = 5
     monkeypatch.setattr(lifecycle_module, "session_scope", lambda: nullcontext(s))
     life = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
     life.alert_service = MagicMock()
@@ -74,14 +87,18 @@ def world(registry, monkeypatch):
     return s, life
 
 
-def _press(monkeypatch, s, life, tid, sig, candles, targets=None, reading=None):
+def _press(monkeypatch, s, life, tid, sig, candles, targets=None, reading=None, batch=None):
     _Prov.candles = candles
-    u, _ = _analyst(s, tid)
+    if batch is not None:
+        from capitalguard.infrastructure.db.models import User
+        u = s.get(User, batch.requested_by_user_id)
+    else:
+        u, _ = _analyst(s, tid)
     rd = dict(reading or READING)
     rd["targets"] = targets or T50
     run = {"signal_id": sig.id, "replay_run_id": RUN_ID, "coverage_end": _end().isoformat(), "lifecycle_status": "ACTIVE_POSITION"}
     offer = {"reading": rd, "published_at": (_end() - 10 * M).isoformat(), "channel": {"id": -100555, "title": "C"}, "raw_text": "t", "run": run}
-    b = _batch(s, u, offer=offer)
+    b = batch or _batch(s, u, offer=offer)
     svc = _svc()
     svc.lifecycle_service = life
     monkeypatch.setattr("capitalguard.interfaces.telegram.helpers.get_service", lambda *a, **k: svc)
@@ -89,7 +106,9 @@ def _press(monkeypatch, s, life, tid, sig, candles, targets=None, reading=None):
     q.answer, q.edit_message_reply_markup, q.message.reply_text = AsyncMock(), AsyncMock(), AsyncMock()
     q.message.text_html = None
     asyncio.run(h._personal_press(q, MagicMock(), s, u, b.id))
+    s.commit()                      # the handler wrapper commits after the press
     s.expire_all()
+    q.batch = b
     return q
 
 
@@ -297,3 +316,110 @@ def test_the_gap_walk_resumes_from_the_adopted_runs_events_only(world):
                                                  fa.NOW0.replace(second=0, microsecond=0), run_id=RUN_ID, personal=True)
     assert by_run == {"status": "OPEN", "tp_events": []}
     assert mixed.get("tp_events") == []        # not entered under run 9: the TP touch at 3110 is not a target of a trade that never filled
+
+
+# ---- review demands on #676: unbounded age, mid-sequence failure, no silent skip, stored stop ---------------------------------------------
+def _facts(s, sig, gap, **kw):
+    GAP[0] = gap
+    offer = {"run": {"signal_id": sig.id, "replay_run_id": RUN_ID, "coverage_end": _end().isoformat(), "lifecycle_status": "ACTIVE_POSITION"}}
+    return asyncio.run(h.personal_gate_facts(s, offer, fa.NOW0, close_percents=[50, 50], **kw))
+
+
+def test_a_1500_minute_gap_is_walked_in_pages_with_no_age_cap(world):
+    s, life = world
+    GAP[0] = 1500
+    sig, _ = _signal(s, 20, True)
+    _Prov.gen = (None,)
+    out = _facts(s, sig, 1500)
+    assert out["replay_evidence_verified"] is True and out["plan"]["reject"] is None and out["walk_code"] is None
+
+
+def test_a_hole_on_the_second_page_rejects_with_a_clear_code_and_message(world, monkeypatch):
+    s, life = world
+    GAP[0] = 1500
+    sig, _ = _signal(s, 21, True)
+    _Prov.gen = (1200,)                                  # minute 1200 = inside page 2 (minutes 1000-1499)
+    assert _facts(s, sig, 1500)["walk_code"] == "WALK_HOLE"
+    q = _press(monkeypatch, s, life, 887021, sig, [])
+    assert s.query(UserTrade).count() == 0 and "ثقب" in str(q.message.reply_text.await_args_list)
+
+
+def test_the_budget_exceeded_rejects_with_a_clear_code_and_message(world, monkeypatch):
+    s, life = world
+    GAP[0] = 1500
+    sig, _ = _signal(s, 22, True)
+    _Prov.gen = (None,)
+    monkeypatch.setattr(h, "FOLLOW_SPOT_WALK_BUDGET", 0)
+    assert _facts(s, sig, 1500)["walk_code"] == "WALK_TIMEOUT"
+    q = _press(monkeypatch, s, life, 887022, sig, [])
+    assert s.query(UserTrade).count() == 0 and "في الوقت المحدد" in str(q.message.reply_text.await_args_list)
+
+
+def test_the_watch_walk_keeps_its_1000_minute_limit_unchanged(world):
+    s, life = world
+    GAP[0] = 1500
+    sig, _ = _signal(s, 23, True)
+    _Prov.gen = (None,)
+    run = {"signal_id": sig.id, "replay_run_id": RUN_ID}
+    assert asyncio.run(h._follow_gap_verdict(s, run, _end(), fa.NOW0.replace(second=0, microsecond=0), _Prov())) is None
+
+
+def test_a_tp_writer_failure_after_the_entry_is_pending_then_the_second_press_completes_it(world, monkeypatch):
+    s, life = world
+    sig, entry_at = _signal(s, 24, True)
+    candles = [_c(0, 3010, 3050), _c(1, 3040, 3110), _c(2, 3020, 3090), _c(3, 3010, 3050), _c(4, 3000, 3040)]
+    real = life.process_user_trade_tp_hit_event
+    boom = {"n": 0}
+
+    async def flaky(*a, **k):
+        boom["n"] += 1
+        out = await real(*a, **k)          # the write AND its commit land first...
+        if boom["n"] == 1:
+            raise RuntimeError("injected") # ...then the failure escapes (the post-commit path from the SHADOW review)
+        return out
+    life.process_user_trade_tp_hit_event = flaky
+    q1 = _press(monkeypatch, s, life, 887024, sig, candles)
+    row = _row(s)
+    assert row.status == UserTradeStatus.ACTIVATED and row.replay_marker_at is None and [e for e, _ in _evs(s, row)].count("TP1_HIT") == 1
+    assert q1.batch.metadata_json["personal_result"]["status"] == "RETRO_PENDING" and "لم يكتمل" in str(q1.message.reply_text.await_args_list)
+    q2 = _press(monkeypatch, s, life, 887024, sig, candles, batch=q1.batch)
+    row = _row(s)
+    assert s.query(UserTrade).count() == 1 and [e for e, _ in _evs(s, row)].count("TP1_HIT") == 1 and [e for e, _ in _evs(s, row)].count("ACTIVATED") == 1
+    assert row.replay_marker_at is not None and D(str(row.open_size_percent)) == D("50")
+    assert q2.batch.metadata_json["personal_result"]["status"] == "ACTIVATED"
+
+
+def test_the_retro_writes_never_skip_silently_without_the_personal_writer(world):
+    s, life = world
+    now_min = fa.NOW0.replace(second=0, microsecond=0)
+    t = _pending(s, 887025)
+    plan = {"reject": None, "entry": {"at": now_min - 3 * M, "price": D("3000")}, "tps": []}
+    with pytest.raises(RuntimeError):
+        asyncio.run(h._apply_personal_retro(s, None, t.id, plan, now_min))
+    s.expire_all()
+    assert s.get(UserTrade, t.id).replay_marker_at is None               # no marker on a row nothing was written to
+    assert asyncio.run(h._apply_personal_retro(s, None, t.id, {"reject": None, "entry": None, "tps": []}, now_min)) == "PENDING_ACTIVATION"
+
+
+def test_a_stop_stored_in_the_same_run_before_the_coverage_end_rejects_the_card(world, monkeypatch):
+    s, life = world
+    sig, _ = _signal(s, 26, True)
+    HistoricalSignalService().record_event(s, signal_id=sig.id, event_type="SL", event_timestamp=_end() - 5 * M, dedup_key="stored-sl-26",
+                                           market_as_of=_end() - 5 * M, data_source="t", price=D("2900"), replay_run_id=RUN_ID)
+    s.flush()
+    q = _press(monkeypatch, s, life, 887026, sig, _quiet(5))
+    assert s.query(UserTrade).count() == 0 and "انتهت" in str(q.message.reply_text.await_args_list)
+
+
+def test_a_fetch_that_runs_past_its_own_timeout_rejects_with_a_clear_code(world, monkeypatch):
+    import time as _time
+    s, life = world
+    GAP[0] = 1500
+    sig, _ = _signal(s, 25, True)
+    monkeypatch.setattr(h, "FOLLOW_GAP_FETCH_TIMEOUT", 0.05)     # each page gets 50 ms; the provider needs a second
+    class SlowProv:
+        def fetch_with_coverage(self, **kw):
+            _time.sleep(1.0)
+            return [], "ep", None
+    monkeypatch.setattr("capitalguard.infrastructure.market.historical_ohlcv_provider.BinanceHistoricalOhlcvProvider", SlowProv)
+    assert _facts(s, sig, 1500)["walk_code"] == "WALK_TIMEOUT"

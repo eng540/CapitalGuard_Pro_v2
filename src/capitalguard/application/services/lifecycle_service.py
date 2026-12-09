@@ -451,10 +451,7 @@ class LifecycleService:
         title: str,
         detail: str,
         mode: str = "AUTO",
-        replay: bool = False,
     ):
-        if replay:   # M3 retro: an event replayed from the past is written silently, never sent as a live notice
-            return
         # Non-fatal by contract (same as _notify_user_trade_update): after the F-20 reorder this runs
         # after the commit, so a failure here (identity lookup, text build, send) must not surface as
         # an operation failure to a user whose change already committed - and must not make him retry.
@@ -1523,7 +1520,7 @@ class LifecycleService:
         # only ignores it, so this is read here from the same candles (the only extra read) and the personal path rejects on it.
         if personal and not from_publish and not state.activated and not any(k == "ACTIVATED" for k, _a, _p in seen) and stop is not None:
             side = str(signal.side or "").upper()
-            if any(R._candle_stop_hit(side, c, stop) for c in candles) or bool(getattr(R, "_pre_fill_invalidated", False)):
+            if any(R._candle_stop_hit(side, c, stop) for c in candles):
                 verdict["stop_before_entry"] = True
         return verdict
 
@@ -1664,7 +1661,7 @@ class LifecycleService:
                 raise ValueError("Unknown personal event source.")
             if source == "REPLAY" and event_time is None:
                 raise ValueError("A replayed personal event needs its own event time.")
-            replay = source == "REPLAY"
+            replay = source == "REPLAY"      # a replayed event returns before any notice below: it is written silently
             at = None
             if replay:
                 at = event_time if event_time.tzinfo else event_time.replace(tzinfo=timezone.utc)
