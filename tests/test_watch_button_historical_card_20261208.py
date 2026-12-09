@@ -1,7 +1,7 @@
 """M3: the WATCH button on the historical result card (the live forward path).
 Real writer, real dedup ledger, real batch row. Only the Telegram query object and the service getter are stand-ins."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,7 +14,9 @@ from tests.test_watch_first_caller_20261208 import _svc
 from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
 from tests.test_reconcile_independent_session import registry  # noqa: F401
 
-T0 = datetime(2026, 12, 8, 0, 25, 37, tzinfo=timezone.utc)
+# Young per run (policy slice A): the presses refuse a recommendation older than 12 h, so the shared publish time is fixed a few
+# minutes before the run, never a calendar date. Tests about age set their own.
+T0 = datetime.now(timezone.utc) - timedelta(minutes=10)
 READING = {"asset": "ETHUSDT", "side": "LONG", "entry": "3000", "stop_loss": "2900",
            "targets": [{"price": "3100", "close_percent": 0}, {"price": "3200", "close_percent": 0}], "market": "Futures"}
 
