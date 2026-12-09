@@ -23,13 +23,22 @@ from sqlalchemy.orm import Session
 from capitalguard.config import settings
 from capitalguard.infrastructure.db.base import SessionLocal
 from capitalguard.infrastructure.db.models import (
-    Recommendation, RecommendationEvent, RecommendationStatusEnum, User,
+    Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, UserTradeEvent, UserTradeStatusEnum,
 )
 
 log = logging.getLogger(__name__)
 
 CHECK_SECONDS = 3600.0
 EVENT_TYPE = "PENDING_REMINDER_SENT"
+
+# Weekly awareness notice for TRACKED rows (owner 86489571, replacing the deleted automatic endings):
+# a WATCH item older than the removed 30-day line, or a personal trade that never activated past the removed
+# 7-day line, is NEVER ended by the system — its owner gets one aggregated weekly notice (Cancel / Continue,
+# A6-style). Waffar's reading (the row owner is the only reachable party) is an applied interpretation declared
+# in the policy PR, not a recorded owner decision.
+TRACKED_EVENT_TYPE = "TRACKED_REMINDER_SENT"
+WATCH_LINGER_AGE = timedelta(days=30)
+PERSONAL_PENDING_LINGER_AGE = timedelta(days=7)
 
 
 def _utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -164,6 +173,116 @@ async def run_pending_reminders(notifier, session: Optional[Session] = None, now
             session.close()
 
 
+def due_tracked_by_owner(session: Session, now: datetime, interval: timedelta) -> Dict[int, List[UserTrade]]:
+    """Lingering tracked rows grouped by owner, for owners with at least one row whose last notice (or the row's
+    own anchor: the original post time for WATCH, creation for a personal pending) is at least `interval` old.
+    Read-only on trade state; the only record ever written is a TRACKED_REMINDER_SENT event per listed row."""
+    last_notice = (
+        session.query(
+            UserTradeEvent.user_trade_id.label("tid"),
+            func.max(UserTradeEvent.event_timestamp).label("last"),
+        )
+        .filter(UserTradeEvent.event_type == TRACKED_EVENT_TYPE)
+        .group_by(UserTradeEvent.user_trade_id)
+        .subquery()
+    )
+    rows = (
+        session.query(UserTrade, last_notice.c.last)
+        .outerjoin(last_notice, last_notice.c.tid == UserTrade.id)
+        .filter(
+            (UserTrade.tracking_kind == "WATCH")
+            & (UserTrade.status == UserTradeStatusEnum.WATCHLIST)
+            & (UserTrade.original_published_at.isnot(None))
+            & (UserTrade.original_published_at <= now - WATCH_LINGER_AGE)
+            |
+            (UserTrade.is_personal)
+            & (UserTrade.status.in_([UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION]))
+            & (UserTrade.created_at <= now - PERSONAL_PENDING_LINGER_AGE)
+        )
+        .order_by(UserTrade.created_at.asc())
+        .all()
+    )
+    grouped: Dict[int, List[UserTrade]] = {}
+    due_owners = set()
+    for trade, last in rows:
+        anchor_time = _utc(last) or _utc(trade.original_published_at) or _utc(trade.created_at) or now
+        if now - anchor_time >= interval:
+            due_owners.add(trade.user_id)
+        if last is not None and now - _utc(last) < interval:
+            # Noticed within this interval: a retry must not send it again this cycle.
+            continue
+        grouped.setdefault(trade.user_id, []).append(trade)
+    return {uid: grouped[uid] for uid in due_owners if uid in grouped}
+
+
+def _tracked_line(trade) -> str:
+    kind = "WATCH" if trade.tracking_kind == "WATCH" else "personal pending"
+    since = _utc(trade.original_published_at) or _utc(trade.created_at)
+    since_txt = since.strftime("%Y-%m-%d") if since else "unknown"
+    return f"#{trade.id} {trade.asset} {trade.side} · {kind} · waiting since {since_txt}"
+
+
+def tracked_reminder_text(trades: List[UserTrade], part: int = 1, parts: int = 1) -> str:
+    header = f"⏰ Awareness notice: you have {len(trades)} tracked item(s) still waiting for a decision:"
+    if parts > 1:
+        header = f"⏰ Awareness notice (part {part}/{parts}): tracked items waiting for a decision:"
+    lines = [header]
+    for trade in trades:
+        lines.append(_tracked_line(trade))
+    lines.append(
+        "For each: Cancel ends the tracking with no entry and no market result; Continue keeps tracking. "
+        "Nothing ends on its own — this notice repeats while any remain."
+    )
+    return "\n".join(lines)
+
+
+async def run_tracked_reminders(notifier, session: Optional[Session] = None, now: Optional[datetime] = None) -> int:
+    """Send one aggregated tracked-items notice per due owner. Returns how many notices were sent.
+    Same delivery rules as the A6 pending notice: a failed send records nothing, so the next sweep retries."""
+    from capitalguard.interfaces.telegram.keyboards import tracked_reminder_keyboard
+
+    now = now or datetime.now(timezone.utc)
+    interval = timedelta(hours=settings.PENDING_REMINDER_INTERVAL_HOURS)
+    own_session = session is None
+    if own_session:
+        session = SessionLocal()
+    sent = 0
+    try:
+        for owner_id, trades in due_tracked_by_owner(session, now, interval).items():
+            owner = session.get(User, owner_id)
+            chat_id = getattr(owner, "telegram_user_id", None)
+            if not chat_id:
+                log.warning("tracked reminder: no chat for user_id=%s", owner_id)
+                continue
+            chunks = [trades[i:i + MAX_RECS_PER_MESSAGE] for i in range(0, len(trades), MAX_RECS_PER_MESSAGE)]
+            delivered: List[UserTrade] = []
+            for part, chunk in enumerate(chunks, start=1):
+                result = await notifier.send_private_text(
+                    chat_id,
+                    tracked_reminder_text(chunk, part=part, parts=len(chunks)),
+                    keyboard=tracked_reminder_keyboard([t.id for t in chunk]),
+                )
+                if result is None:
+                    log.warning("tracked reminder send failed user=%s part=%s/%s; will retry next sweep", owner_id, part, len(chunks))
+                    break
+                delivered.extend(chunk)
+                await asyncio.sleep(0.5)
+            if not delivered:
+                continue
+            for trade in delivered:
+                session.add(UserTradeEvent(
+                    user_trade_id=trade.id, event_type=TRACKED_EVENT_TYPE,
+                    event_data={"asset": trade.asset, "side": trade.side, "tracking_kind": trade.tracking_kind},
+                ))
+            session.commit()
+            sent += 1
+            await asyncio.sleep(0.5)
+        return sent
+    finally:
+        if own_session:
+            session.close()
+
+
 async def pending_reminder_loop(notifier) -> None:
     """Periodic sweep; follows the same pattern as the other background loops in main.py."""
     while True:
@@ -173,6 +292,12 @@ async def pending_reminder_loop(notifier) -> None:
                 log.info("pending reminder sweep sent %s notice(s)", sent)
         except Exception:
             log.exception("pending reminder sweep failed")
+        try:
+            tracked_sent = await run_tracked_reminders(notifier)
+            if tracked_sent:
+                log.info("tracked reminder sweep sent %s notice(s)", tracked_sent)
+        except Exception:
+            log.exception("tracked reminder sweep failed")
         await asyncio.sleep(CHECK_SECONDS)
 
 

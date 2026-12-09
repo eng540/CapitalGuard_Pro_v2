@@ -77,7 +77,7 @@ STATUS_WRITES = {
     "application/services/historical_web_intake_service.py": 3,
     "application/services/historical_evidence_ingestion_service.py": 1,
     "application/services/publication_outbox_service.py": 4,
-    REPLAY: 13,
+    REPLAY: 12,   # 86489571: the ENTRY_EXPIRED termination branch (one COMPLETED write) removed with automatic expiry
     LIFE: 18,   # M3 retro: +1, the REPLAY branch of the personal activation writer (PENDING_ACTIVATION -> ACTIVATED at the real entry time);
     #           +2, settle_retro_user_trade (ruling 85437728: a rejected retry settles the row CLOSED at the end price with realized
     #           partials, or CANCELS it outright when nothing was written; both by the one writer under explicit keyed events)
