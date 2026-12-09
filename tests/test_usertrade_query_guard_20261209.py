@@ -6,8 +6,7 @@ one unguarded query passes. Queries built dynamically (variables, relationship l
 Every flagged function must be in ALLOWED with a stated reason, so a NEW unguarded UserTrade query fails here until someone
 declares it. An ALLOWED entry that no longer matches (function guarded, renamed or removed) also fails, so the list cannot rot.
 Categories: BY_REF (acts on one row found by id/public_ref; the row's own status rules apply), INDEX (price subscriptions: WATCH is
-wanted), ADMIN (diagnostic counts), INVARIANT (relies only on 'a WATCH row is never ACTIVATED'), GAP (KNOWN: lets a WATCH row through;
-owner decision pending, see the M3 morning list; do NOT read this entry as approval)."""
+wanted), ADMIN (diagnostic counts), INVARIANT (relies only on 'a WATCH row is never ACTIVATED'), (none now)."""
 import ast
 import re
 from pathlib import Path
@@ -22,15 +21,13 @@ ALLOWED = {
     (A + "historical_inspect_service.py", "active_user_counts"): "ADMIN: distinct user ids for a diagnostic report",
     (A + "historical_inspect_service.py", "ops_counters"): "ADMIN: global CLOSED count; a WATCH row never reaches CLOSED (terminal state is CANCELLED)",
     (A + "lifecycle_service.py", "LifecycleService._sync_tracked_trades_from_recommendation"): "BY_REF: followers of one TRACKED_RECOMMENDATION",
-    (A + "lifecycle_service.py", "LifecycleService.cancel_pending_user_trade_async"): "GAP: cancels a WATCH row with a plain CANCELLED event (owner decision pending)",
-    (A + "lifecycle_service.py", "LifecycleService.update_pending_user_trade_entry_async"): "GAP: amends a WATCH row's entry (owner decision pending)",
     (A + "lifecycle_service.py", "LifecycleService.close_user_trade_async"): "INVARIANT: ACTIVATED-only; WATCH is never ACTIVATED",
     (A + "lifecycle_service.py", "LifecycleService.partial_close_user_trade_async"): "INVARIANT: ACTIVATED-only; WATCH is never ACTIVATED",
     (A + "lifecycle_service.py", "LifecycleService.move_user_trade_stop_to_breakeven_async"): "INVARIANT: ACTIVATED-only; WATCH is never ACTIVATED",
     (A + "lifecycle_service.py", "LifecycleService.user_trade_be_identity"): "BY_REF: identity read for a breakeven request",
     (A + "web_command_service.py", "WebCommandService.activate_continuum_user_trade"): "BY_REF: lifecycle refuses a non-personal row downstream",
-    (A + "web_command_service.py", "WebCommandService.cancel_pending_user_trade"): "GAP: same as the lifecycle cancel (owner decision pending)",
-    (A + "web_command_service.py", "WebCommandService.update_pending_user_trade_entry"): "GAP: same as the lifecycle entry amend (owner decision pending)",
+    (A + "web_command_service.py", "WebCommandService.cancel_pending_user_trade"): "BY_REF: the lifecycle refuses a WATCH row (is_personal guard)",
+    (A + "web_command_service.py", "WebCommandService.update_pending_user_trade_entry"): "BY_REF: the lifecycle refuses a WATCH row (is_personal guard)",
     (A + "web_command_service.py", "WebCommandService.close_user_trade"): "INVARIANT: lifecycle accepts ACTIVATED only",
     (A + "web_command_service.py", "WebCommandService.partial_close_user_trade"): "INVARIANT: lifecycle accepts ACTIVATED only",
     (A + "web_command_service.py", "WebCommandService.move_user_trade_stop_to_breakeven"): "INVARIANT: lifecycle accepts ACTIVATED only",

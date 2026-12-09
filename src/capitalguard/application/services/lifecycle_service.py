@@ -1815,6 +1815,9 @@ class LifecycleService:
         ).with_for_update().first()
         if not trade:
             raise ValueError(f"Trade #{trade_id} not found")
+        if not trade.is_personal:
+            # A tracked (WATCH) item keeps the original signal's entry: the measured result is of what the publisher said.
+            raise ValueError("A tracked (WATCH) item's entry cannot be amended")
         if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
             raise ValueError("Only a non-activated UserTrade entry can be amended")
 
@@ -1869,6 +1872,9 @@ class LifecycleService:
         ).with_for_update().first()
         if not trade:
             raise ValueError(f"Trade #{trade_id} not found")
+        if not trade.is_personal:
+            # A tracked (WATCH) item ends only through its named WATCH_* terminal events, never by a manual cancel.
+            raise ValueError("A tracked (WATCH) item cannot be cancelled manually")
         if trade.status == UserTradeStatusEnum.CANCELLED:
             return trade
         if trade.status not in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
