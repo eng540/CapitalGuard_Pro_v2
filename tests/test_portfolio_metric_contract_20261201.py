@@ -8,7 +8,7 @@ from capitalguard.interfaces.telegram.ui_texts import PortfolioViews
 def report():
     class Repo:
         def __init__(self,session):pass
-        def get_activated_portfolio_summary(self,uid):
+        def get_activated_portfolio_summary(self,uid,watched_channel_id=None):
             assert uid==42
             return {'total_trades':2,'winning_trades':2,'aggregate_score':Decimal('4.90'),'total_profit':Decimal('4.90'),'total_loss':Decimal(0)}
     return PerformanceService(Repo).get_trader_performance_report(None,42)
