@@ -49,3 +49,16 @@ def test_a_tick_evaluates_each_item_once_and_a_spot_item_keeps_its_own_key(regis
     seen = [t["id"] for call in svc.core_eval_calls for t in ([call[0]] if isinstance(call[0], dict) else call[0])
             if t.get("item_type") == "user_trade"]
     assert sorted(seen) == sorted([a, b]) and c not in seen          # each Futures item once, the Spot item not touched by a Futures tick
+
+
+def test_a_spot_tick_reaches_only_the_spot_item_never_a_futures_item(registry):
+    """The mirror of the Futures-tick case: a Spot pulse must not be evaluated against Futures items (a different price series)."""
+    s = registry()
+    analyst, _ = _analyst(s, 880952)
+    a, b, c = (_item(s, analyst, "WATCH", "Futures"), _item(s, analyst, None, "Futures"), _item(s, analyst, "WATCH", "Spot"))
+    svc = _svc()
+    _built(svc)
+    asyncio.run(_run_router(svc, [{"symbol": "BTCUSDT", "market": "Spot", "low": 99, "high": 101, "close": 100}], key="BTCUSDT:Spot"))
+    seen = [t["id"] for call in svc.core_eval_calls for t in ([call[0]] if isinstance(call[0], dict) else call[0])
+            if t.get("item_type") == "user_trade"]
+    assert seen == [c] and a not in seen and b not in seen
