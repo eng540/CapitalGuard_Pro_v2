@@ -659,9 +659,12 @@ def readiness_check():
         # while PLAN_LIMITS_ENFORCED is false). Count only.
         "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
     }
+    # Build identity (unauthenticated-safe): the git commit Railway injected at build time, so the serving
+    # build is provable from the outside instead of inferred from deploy states. None when not running on Railway.
+    build_commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA")
     if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind or spot_red:
-        raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "checks": checks})
-    return {"status": "ok", "runtime_status": app.state.runtime_status, "checks": checks}
+        raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "build_commit": build_commit, "checks": checks})
+    return {"status": "ok", "runtime_status": app.state.runtime_status, "build_commit": build_commit, "checks": checks}
 
 _SEEN_UPDATES: "OrderedDict[int, float]" = OrderedDict()
 _SEEN_MAX = 2000
