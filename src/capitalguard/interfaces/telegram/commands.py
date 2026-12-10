@@ -458,13 +458,20 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_parameters=ReplyParameters(message_id=update.message.message_id, allow_sending_without_reply=True),
         )
 
+CHANNELS_EMPTY_TEXT = (
+    "📭 <b>لا توجد قنوات مرتبطة بحسابك.</b>\n\n"
+    "لربط قناة: أضف البوت مسؤولًا فيها بصلاحيتي نشر الرسائل وحذفها، ثم أرسل /link_channel "
+    "وأعد توجيه أي رسالة من القناة (دون إخفاء المصدر) إلى هذه المحادثة."
+)
+
+
 @uow_transaction
 @require_active_user
 @require_analyst_user
 async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
     if not channels:
-        await update.message.reply_html("📭 No channels linked.", reply_markup=get_main_menu_keyboard(True))
+        await update.message.reply_html(CHANNELS_EMPTY_TEXT, reply_markup=get_main_menu_keyboard(True))
         return
     lines = ["<b>📡 Linked Channels:</b>"]
     for ch in channels:
