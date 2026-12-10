@@ -1734,9 +1734,16 @@ async def _personal_gap_candles(provider, R, signal, end, now):
                 start=cursor, end=stop, limit=1000), timeout=budget)
         except asyncio.TimeoutError:
             raise _GapWalkIncomplete("WALK_TIMEOUT")
+        except Exception as exc:
+            raise _GapWalkIncomplete("WALK_UNAVAILABLE") from exc
         if not _gap_minutes_complete(page, cursor, stop):
             raise _GapWalkIncomplete("WALK_HOLE")
-        out.extend(page)
+        for candle in page:
+            opened = candle.open_time if candle.open_time.tzinfo else candle.open_time.replace(tzinfo=timezone.utc)
+            if cursor <= opened < stop:
+                if opened.second or opened.microsecond:
+                    raise _GapWalkIncomplete("WALK_HOLE")
+                out.append(candle)
         cursor = stop
     return out
 
@@ -1965,8 +1972,9 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
 
 
 # M3 (v4.1 4d-1, lines 254-259): the explicit PERSONAL choice on the result card. One press, one decision of the ONE gate, then the one creation hinge.
+REPLAY_UNVERIFIED_AR = "تعذر التحقق من نتيجة المحاكاة أو من شموع الدقيقة حتى وقت الضغط"
 _GATE_REASON_AR = {
-    "PARSE_INCOMPLETE": "القراءة غير مكتملة", "SOURCE_NOT_TRUSTED": "المصدر غير موثوق", "REPLAY_EVIDENCE_UNVERIFIED": "تعذر التحقق من المحاكاة حتى هذه اللحظة",
+    "PARSE_INCOMPLETE": "القراءة غير مكتملة", "SOURCE_NOT_TRUSTED": "المصدر غير موثوق", "REPLAY_EVIDENCE_UNVERIFIED": REPLAY_UNVERIFIED_AR,
     "LIFECYCLE_NOT_ACTIVE": "انتهت التوصية (لُمس وقف أو هدف) أو لم تعد مفتوحة", "LIVE_ENTITY_ALREADY_EXISTS": "موجودة مسبقًا",
     "PROTECTION_POLICY_INVALID_OR_MISSING": "سياسة الحماية غير صالحة", "EXPLICIT_CONSENT_REQUIRED": "لم يُعطَ إذن صريح",
     "IDEMPOTENCY_KEY_REQUIRED": "مفتاح التكرار مفقود", "AUDIT_CONTEXT_NOT_READY": "سجل التدقيق غير جاهز",
@@ -2033,11 +2041,44 @@ def personal_staleness(published_at, now) -> str | None:
     return eligibility_stale(published_at, now)
 
 
+def _fresh_personal_walk_start(db_session, run, published_at, now_min, lifecycle):
+    """Recover an empty run only if its first eligible candle could not have closed. Do not set stored coverage."""
+    from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+    from capitalguard.domain.coverage import interval_delta
+    from capitalguard.infrastructure.db.models import HistoricalReplayRun
+    try:
+        row = db_session.get(HistoricalReplayRun, int(run["replay_run_id"]))
+        published = datetime.fromisoformat(str(published_at))
+    except (KeyError, TypeError, ValueError):
+        return None, None
+    if row is None or str(row.signal_id) != str(run.get("signal_id")):
+        return None, None
+    if row.coverage_status in _NON_ADOPTING_COVERAGE:
+        return None, "COVERAGE_" + row.coverage_status
+    if not (lifecycle == "PENDING_ENTRY" and row.status == "COMPLETED" and row.interval == "1m" and row.coverage_status == "PARTIAL_WINDOW"
+            and row.coverage_ratio == 0 and row.actual_start is None and row.actual_end is None):
+        return None, "COVERAGE_INCOMPLETE"
+    # SQLite returns naive UTC; Telegram's timestamp and the persisted run must agree.
+    start = row.window_start.replace(tzinfo=timezone.utc) if row.window_start.tzinfo is None else row.window_start.astimezone(timezone.utc)
+    stop = row.window_end.replace(tzinfo=timezone.utc) if row.window_end.tzinfo is None else row.window_end
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    if start != published or stop <= start or row.events:
+        return None, "COVERAGE_INCOMPLETE"
+    step = interval_delta(row.interval)
+    first_open = start.replace(second=0, microsecond=0)
+    if first_open < start:
+        first_open += step  # no candle whose OHLC includes prices from before publication
+    if HistoricalMarketReplayService.candle_is_closed(first_open, step, stop):
+        return None, "COVERAGE_INCOMPLETE"  # a candle should have been present in the stored run
+    if not HistoricalMarketReplayService.candle_is_closed(first_open, step, now_min):
+        return None, "NO_CLOSED_MINUTE"
+    return first_open, None
+
+
 async def personal_gate_facts(db_session, offer: dict, now, provider=None, close_percents=None):
-    """Fresh re-simulation at press time, then the gate's facts. The run behind the card ends at coverage_end; the minutes up to now_min are ALWAYS
-    walked by the SAME evaluator the Follow gap uses (no skip for a short gap; a hole or a failure means not verified). The state is assembled by the ONE
-    LifecycleService call personal_retro_plan (the adopted run's stored events + the gap). Nothing is written.
-    Returns {"replay_evidence_verified", "lifecycle_status", "plan", "now_min"}."""
+    """Walk completed minutes to the press cutoff with the existing evaluator. Use stored coverage when present;
+    for a verified empty fresh run, start at the first minute open at or after publication. Nothing is written."""
     from capitalguard.application.services.lifecycle_service import LifecycleService
     run = offer.get("run") or {}
     raw = run.get("coverage_end")
@@ -2046,11 +2087,13 @@ async def personal_gate_facts(db_session, offer: dict, now, provider=None, close
     except ValueError:
         end = None
     lifecycle = _PERSONAL_LIFECYCLE.get(str(run.get("lifecycle_status") or "").upper(), str(run.get("lifecycle_status") or "").upper())
-    verified = end is not None and run.get("replay_run_id") is not None and run.get("signal_id") is not None
     plan = None
     walk_code = None
     ended = None
     now_min = now.replace(second=0, microsecond=0)
+    if end is None and not raw:
+        end, walk_code = _fresh_personal_walk_start(db_session, run, offer.get("published_at"), now_min, lifecycle)
+    verified = end is not None and run.get("replay_run_id") is not None and run.get("signal_id") is not None
     if verified:
         if end.tzinfo is None:
             end = end.replace(tzinfo=timezone.utc)
@@ -2100,6 +2143,10 @@ def _ended_detail(plan, verdict):
 _PLAN_REFUSAL_AR = {
     "ENDED": "انتهت التوصية (لُمس وقف أو هدف).", "STOP_BEFORE_ENTRY": "لُمس الوقف قبل الدخول.",
     "WOULD_CLOSE": "الأهداف المضروبة تُغلق الصفقة.", "NO_VERDICT": "تعذر إكمال المحاكاة الطازجة.",
+    "COVERAGE_GAPPED": "توجد فجوة في بيانات المحاكاة الأصلية", "COVERAGE_UNAVAILABLE": "بيانات المحاكاة الأصلية غير متاحة",
+    "COVERAGE_INCOMPLETE": "تغطية المحاكاة الأصلية غير مكتملة",
+    "NO_CLOSED_MINUTE": "لم تُغلق شمعة دقيقة مكتملة بعد نشر التوصية",
+    "WALK_UNAVAILABLE": "تعذر جلب بيانات شموع الدقيقة حتى وقت الضغط",
     "WALK_TIMEOUT": "لم يكتمل مشي الفجوة في الوقت المحدد.", "WALK_HOLE": "ثقب في بيانات الفجوة؛ لا يمكن إكمال المحاكاة.",
 }
 
