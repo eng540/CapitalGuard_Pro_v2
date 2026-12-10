@@ -2042,7 +2042,9 @@ def personal_staleness(published_at, now) -> str | None:
 
 
 def _fresh_personal_walk_start(db_session, run, published_at, now_min, lifecycle):
-    """Recover only a completed, empty 1m run issued within the first minute. The returned start is not stored coverage."""
+    """Recover an empty run only if its first eligible candle could not have closed. Do not set stored coverage."""
+    from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+    from capitalguard.domain.coverage import interval_delta
     from capitalguard.infrastructure.db.models import HistoricalReplayRun
     try:
         row = db_session.get(HistoricalReplayRun, int(run["replay_run_id"]))
@@ -2061,12 +2063,15 @@ def _fresh_personal_walk_start(db_session, run, published_at, now_min, lifecycle
     stop = row.window_end.replace(tzinfo=timezone.utc) if row.window_end.tzinfo is None else row.window_end
     if published.tzinfo is None:
         published = published.replace(tzinfo=timezone.utc)
-    if start != published or not timedelta(0) < stop - start < timedelta(minutes=1) or row.events:
+    if start != published or stop <= start or row.events:
         return None, "COVERAGE_INCOMPLETE"
+    step = interval_delta(row.interval)
     first_open = start.replace(second=0, microsecond=0)
     if first_open < start:
-        first_open += timedelta(minutes=1)  # no candle whose OHLC includes prices from before publication
-    if first_open >= now_min:
+        first_open += step  # no candle whose OHLC includes prices from before publication
+    if HistoricalMarketReplayService.candle_is_closed(first_open, step, stop):
+        return None, "COVERAGE_INCOMPLETE"  # a candle should have been present in the stored run
+    if not HistoricalMarketReplayService.candle_is_closed(first_open, step, now_min):
         return None, "NO_CLOSED_MINUTE"
     return first_open, None
 

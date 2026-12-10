@@ -22,7 +22,7 @@ FIRST = PUBLISHED.replace(second=0) + MIN
 PRESS = datetime(2025, 1, 1, 13, 11, 37, tzinfo=timezone.utc)
 
 
-def _exercise(world, monkeypatch, candles, press=PRESS, change=None, published=PUBLISHED, pending_state="PENDING_ORDER", offer_change=None, stored_event=False, foreign_signal=False):
+def _exercise(world, monkeypatch, candles, press=PRESS, change=None, published=PUBLISHED, pending_state="PENDING_ORDER", offer_change=None, stored_event=False, foreign_signal=False, initial_seconds=23):
     s, life = world
     signal, bridge = _setup(s)
     signal.decision_timestamp = published
@@ -30,7 +30,7 @@ def _exercise(world, monkeypatch, candles, press=PRESS, change=None, published=P
     signal.targets = [{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]
     result = HistoricalMarketReplayService().replay_g6(
         s, signal_id=signal.id, materialization_id=bridge.id, start=published,
-        replay_end=published + timedelta(seconds=23), provider=AdaptiveFakeProvider([], []))
+        replay_end=published + timedelta(seconds=initial_seconds), provider=AdaptiveFakeProvider([], []))
     row = result["run"]
     assert (row.status, row.coverage_status, row.coverage_ratio, row.actual_start, row.actual_end) == (
         "COMPLETED", "PARTIAL_WINDOW", 0, None, None)
@@ -139,3 +139,14 @@ def test_provider_failure_names_the_missing_data(world, monkeypatch):
 def test_fresh_fallback_requires_the_same_unstarted_run(world, monkeypatch, kw):
     s, _ = _exercise(world, monkeypatch, [c(FIRST), c(FIRST + MIN)], **kw)
     assert not s.query(UserTrade).count() and not _Prov.calls
+
+
+def test_empty_window_over_one_minute_can_still_be_rechecked(world, monkeypatch):
+    # 13:08:05 to 13:09:15 is 70 seconds but 13:09's first eligible candle closes at 13:10.
+    s, _ = _exercise(world, monkeypatch, [c(FIRST), c(FIRST + MIN)], initial_seconds=70)
+    assert s.query(UserTrade).one().activated_at.replace(tzinfo=timezone.utc) == FIRST
+
+
+def test_empty_window_at_first_eligible_close_is_missing_data(world, monkeypatch):
+    s, text = _exercise(world, monkeypatch, [c(FIRST), c(FIRST + MIN)], initial_seconds=115)
+    assert not s.query(UserTrade).count() and not _Prov.calls and "غير مكتملة" in text

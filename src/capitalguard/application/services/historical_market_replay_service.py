@@ -351,6 +351,11 @@ class HistoricalMarketReplayService:
         return evidence
 
     @staticmethod
+    def candle_is_closed(open_time: datetime, step: timedelta, as_of: datetime) -> bool:
+        """A candle is usable only once its entire OHLC interval has ended."""
+        return open_time + step <= as_of
+
+    @staticmethod
     def _utc(value: datetime) -> datetime:
         """Return a timezone-aware UTC datetime.
 
@@ -1382,7 +1387,7 @@ class HistoricalMarketReplayService:
         _gaps = [b - a for a, b in zip(_opens, _opens[1:]) if b > a]
         if _gaps:
             candle_step = min(_gaps)
-        normalized = [c for c in normalized if self._utc(c.open_time) + candle_step <= completion_ref]
+        normalized = [c for c in normalized if self.candle_is_closed(self._utc(c.open_time), candle_step, completion_ref)]
         events=[]; activated=bool(initial_state.activated) if initial_state is not None else False; closed=False; hit_targets=set(initial_state.hit_target_indices) if initial_state is not None else set(); dedup_prefix=f"g6:{replay_run_id}" if replay_run_id is not None else f"replay:{signal.id}"; decision_time=self._utc(signal.decision_timestamp); clock=SimulationClock(decision_time)
         eligible_source=[candle for candle in normalized if self._utc(candle.open_time)>=decision_time]
         _first = min(eligible_source, key=lambda item:self._utc(item.open_time)) if eligible_source else None
