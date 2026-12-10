@@ -28,11 +28,13 @@
 
 ## العدادات الحقيقية (قراءة فقط)
 
-تعذّرت هذه الليلة: لا مسار قاعدة بيانات من بيئة التنفيذ؛ طُلب مسار لوحة Railway ولم يكتمل قبل الحزمة.
-ستُلحق العدّادان التاليان بنفس العبارتين (معاملة BEGIN READ ONLY) ويُحدَّث هذا القسم:
-1) SELECT termination_reason, count(*) FROM historical_replay_runs GROUP BY 1 ORDER BY 2 DESC;
+نُفذت 2026-12-10 ~03:59 (معاملة BEGIN READ ONLY عبر وحدة Postgres في لوحة Railway، لا كتابة):
+1) العبارة الموثقة هنا صُححت: لا يوجد عمود termination_reason في historical_replay_runs؛ العدّاد يُخزَّن داخل result_json. المنفذ:
+   SELECT result_json->>'termination_reason', count(*) FROM historical_replay_runs GROUP BY 1 ORDER BY 2 DESC;
+   النتيجة (168 تشغيلة): LIFECYCLE_COMPLETED 110، HORIZON_REACHED_UNTRIGGERED 32، ENTRY_EXPIRED 12، STOP_BEFORE_ENTRY 9، HORIZON_REACHED_ACTIVE 5. ENTRY_EXPIRED = 12 = خط الأساس «قبل» (صفوف مخزنة تبقى وتُعرض؛ لا تُنشأ جديدة بعد الدمج).
 2) SELECT count(*) FROM user_trades WHERE tracking_kind='WATCH' AND status='WATCHLIST'
    AND original_published_at < now() - interval '30 days';
+   النتيجة: 0.
 
 ## تأويلات وقرارات معلنة
 

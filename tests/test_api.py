@@ -59,6 +59,7 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
     assert response.json()["detail"] == {
         "status": "not_ready",
         "runtime_status": "starting",
+        "build_commit": None,
         "checks": {
             "startup_complete": False,
             "telegram": False,
