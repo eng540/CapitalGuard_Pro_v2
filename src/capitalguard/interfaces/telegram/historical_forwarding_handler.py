@@ -1965,8 +1965,9 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
 
 
 # M3 (v4.1 4d-1, lines 254-259): the explicit PERSONAL choice on the result card. One press, one decision of the ONE gate, then the one creation hinge.
+REPLAY_UNVERIFIED_AR = "لم يكتمل التحقق من المحاكاة: لا توجد شموع دقيقة مكتملة تغطي الفترة منذ نشر التوصية (غالبًا لأنها حديثة جدًا) أو تعذر فحص الدقائق الأخيرة"
 _GATE_REASON_AR = {
-    "PARSE_INCOMPLETE": "القراءة غير مكتملة", "SOURCE_NOT_TRUSTED": "المصدر غير موثوق", "REPLAY_EVIDENCE_UNVERIFIED": "تعذر التحقق من المحاكاة حتى هذه اللحظة",
+    "PARSE_INCOMPLETE": "القراءة غير مكتملة", "SOURCE_NOT_TRUSTED": "المصدر غير موثوق", "REPLAY_EVIDENCE_UNVERIFIED": REPLAY_UNVERIFIED_AR,
     "LIFECYCLE_NOT_ACTIVE": "انتهت التوصية (لُمس وقف أو هدف) أو لم تعد مفتوحة", "LIVE_ENTITY_ALREADY_EXISTS": "موجودة مسبقًا",
     "PROTECTION_POLICY_INVALID_OR_MISSING": "سياسة الحماية غير صالحة", "EXPLICIT_CONSENT_REQUIRED": "لم يُعطَ إذن صريح",
     "IDEMPOTENCY_KEY_REQUIRED": "مفتاح التكرار مفقود", "AUDIT_CONTEXT_NOT_READY": "سجل التدقيق غير جاهز",
