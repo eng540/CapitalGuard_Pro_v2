@@ -1832,14 +1832,6 @@ def _follow_end_done(task) -> None:
         log.error("Follow end task failed: error_type=%s", type(exc).__name__)
 
 
-def _repeat_result_card_enabled() -> bool:
-    """The ONE switch for the post-Follow message (the owner's answer is still pending; this is an interim default, not a ruling).
-    FOLLOW_RESULT_MESSAGE=card (default): after the short confirmation, the one existing result card is sent once to the follower.
-    FOLLOW_RESULT_MESSAGE=confirm: the short confirmation only. Either choice is this one line."""
-    import os
-    return os.getenv("FOLLOW_RESULT_MESSAGE", "card").strip().lower() != "confirm"
-
-
 def _follow_confirmation_text(item_id: int, marker, state: str = "FRESH") -> str:
     base = f"✅ أُضيفت إلى المتابعة (خارج محفظتك). رقم العنصر: {item_id}"
     if state == "PARTIAL":
@@ -1963,8 +1955,6 @@ async def _watch_press(query, context, db_session, db_user, batch_id: int) -> No
         batch.metadata_json = metadata
         await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text(_follow_confirmation_text(item_id, marker, gap_state))
-        if _repeat_result_card_enabled() and getattr(query.message, "text_html", None):
-            await query.message.reply_text(query.message.text_html, parse_mode="HTML")
         return
     code = str(result.get("code") or "")
     text = _WATCH_REFUSAL_AR.get(code) or (f"تعذر إضافتها للمراقبة ({code})." if code else "تعذر إضافتها للمراقبة.")

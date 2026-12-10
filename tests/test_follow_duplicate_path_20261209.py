@@ -8,7 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 from tests.test_duplicate_card_keeps_stored_data_20261130 import _duplicate
 from tests.test_historical_forwarding_auto_progression import (FakeProvider, HistoricalForwardingService, SOURCE_TIME, _auto_batch, _candles)
-from tests.test_watch_button_historical_card_20261208 import READING, T0, _batch, _press
+from tests.test_watch_button_historical_card_20261208 import READING, T0, _batch
+from tests.test_follow_adopts_run_20261208 import _press
 from tests.test_p1_unified_activation_20261206 import _analyst  # noqa: F401
 from capitalguard.interfaces.telegram import historical_forwarding_handler as h
 from capitalguard.application.services.historical_market_replay_service import MarketCandle
@@ -47,7 +48,8 @@ def _chain(db_session, monkeypatch, item, uid):
     offer = h._watch_offer_for_single_card(db_session, [(data, {"metadata": {"source_message_timestamp": T0}}, "PARSED")], "Src", progression_item=item)
     assert offer is not None
     b = _batch(db_session, user, offer=offer)
-    q = _press(monkeypatch, db_session, user, b.id)
+    q = _press(monkeypatch, db_session, user, b.id, card_text="CARD")
+    assert q.message.reply_text.await_count == 1
     db_session.flush()
     db_session.refresh(b)
     out["text"] = q.message.reply_text.await_args_list[0].args[0]
