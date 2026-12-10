@@ -2,10 +2,10 @@
 from capitalguard.interfaces.telegram import historical_forwarding_handler as h
 
 
-def test_unverified_reason_names_cause_and_alternative():
+def test_unverified_reason_names_the_failed_checks_without_guessing():
     text = h._GATE_REASON_AR["REPLAY_EVIDENCE_UNVERIFIED"]
-    assert "شموع دقيقة" in text
-    assert "حديثة" in text
+    assert "شموع الدقيقة" in text
+    assert "وقت الضغط" in text and "حديثة" not in text
     assert "تعذر التحقق من المحاكاة حتى هذه اللحظة" not in text
 
 
