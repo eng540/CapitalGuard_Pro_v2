@@ -1046,10 +1046,13 @@ class AlertService:
         ]
         if not all_actions:
             return
-        close_action = next(
-            (a for a in all_actions if isinstance(a, CloseAction)), None
-        )
-        if close_action:
+        # Preserve close precedence over other action types and use the first close
+        # for each recommendation (strategy actions precede core), not one per batch.
+        close_ids = set()
+        for close_action in all_actions:
+            if not isinstance(close_action, CloseAction) or close_action.rec_id in close_ids:
+                continue
+            close_ids.add(close_action.rec_id)
             try:
                 await self.lifecycle_service.close_recommendation_async(
                     rec_id=close_action.rec_id,
@@ -1066,6 +1069,7 @@ class AlertService:
                 self.strategy_engine.clear_state(close_action.rec_id)
             except Exception as _exc:
                 _log_swallowed(log, "alert_service:430", _exc, level=logging.WARNING)
+        if close_ids:
             return
 
         for act in all_actions:
