@@ -14,6 +14,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import event
 
 from capitalguard.application.services import alert_service as als
 from capitalguard.application.services.alert_service import AlertService
@@ -362,6 +363,74 @@ async def test_activation_in_the_same_tick_as_another_trades_close_still_refresh
         assert e.types() == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
         e.s.expire_all()
         assert e.s.get(Recommendation, b.id).status == RecommendationStatusEnum.CLOSED
+    finally:
+        await e.stop()
+
+
+@pytest.mark.parametrize("fail_first", [False, True], ids=["both_commit", "first_commit_fails"])
+async def test_distinct_same_tick_closes_commit_independently(registry, fail_first):
+    e = await _env(registry, False)
+    try:
+        b = Recommendation(analyst_id=e.rec().analyst_id, asset="BTCUSDT", side="LONG", entry=D("100"),
+                           stop_loss=D("93"), targets=TP2, status=RecommendationStatusEnum.ACTIVE, market="Futures")
+        e.s.add(b)
+        e.s.commit()
+        b_id = b.id
+        e.s.add(PublishedMessage(recommendation_id=b_id, telegram_channel_id=CHANNEL, telegram_message_id=21))
+        e.s.commit()
+        assert await e.svc.build_triggers_index()
+        e.svc.active_triggers[KEY].sort(key=lambda t: t["id"] != e.rec_id)
+        assert [t["id"] for t in e.svc.active_triggers[KEY]] == [e.rec_id, b_id]
+        before_commit_failures = []
+        lock_rec = e.repo.get_for_update
+        notify_reply = e.life.notify_reply
+
+        def lock_with_transaction(session, rec_id):
+            # The shared SQLite fixture runs in pysqlite autocommit mode. Open a real
+            # transaction before the writer can flush rows so commit failure rolls them back.
+            if session.bind.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN")
+            return lock_rec(session, rec_id)
+
+        e.repo.get_for_update = lock_with_transaction
+
+        async def fail_a_once(rec_id, text, session, **kwargs):
+            if fail_first and rec_id == e.rec_id and not before_commit_failures:
+                def fail_commit(_session):
+                    before_commit_failures.append(rec_id)
+                    raise RuntimeError("synthetic close transaction failure before commit")
+                # The CLOSE outbox enqueue commits the recommendation and event in the real writer.
+                event.listen(session, "before_commit", fail_commit, once=True)
+            return await notify_reply(rec_id, text, session, **kwargs)
+
+        e.life.notify_reply = fail_a_once
+
+        def read_effect(rec_id):
+            e.s.expire_all()
+            rec = e.s.get(Recommendation, rec_id)
+            events = e.s.query(RecommendationEvent).filter_by(recommendation_id=rec_id).all()
+            deliveries = e.s.query(PublicationDelivery).filter_by(recommendation_id=rec_id).all()
+            return (rec.status, rec.exit_price,
+                    [(row.event_type, row.event_data["reason"], D(str(row.event_data["price"]))) for row in events],
+                    sorted((row.operation, row.status) for row in deliveries))
+
+        def closed(price):
+            return (RecommendationStatusEnum.CLOSED, D(price), [("FINAL_CLOSE", "SL_HIT", D(price))],
+                    [("CLOSE", "PENDING"), ("UPDATE", "PENDING")])
+
+        # Low=89 hits both stops. Existing pricing yields 90 for A (stop 90) and 91.5 for B (stop 93).
+        await e.feed("89", "94", close="91.5")
+        assert before_commit_failures == ([e.rec_id] if fail_first else [])
+        assert read_effect(b_id) == closed("91.5")
+        assert read_effect(e.rec_id) == ((RecommendationStatusEnum.ACTIVE, None, [], [])
+                                          if fail_first else closed("90.0"))
+
+        # Rebuild from committed rows, then redeliver the same update. B must not appear or close again.
+        assert await e.svc.build_triggers_index()
+        assert [t["id"] for t in e.svc.active_triggers.get(KEY, [])] == ([e.rec_id] if fail_first else [])
+        await e.feed("89", "94", close="91.5")
+        assert read_effect(e.rec_id) == closed("90.0")
+        assert read_effect(b_id) == closed("91.5")
     finally:
         await e.stop()
 

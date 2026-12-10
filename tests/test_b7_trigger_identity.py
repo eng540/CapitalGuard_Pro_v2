@@ -67,3 +67,23 @@ def test_recommendation_trigger_still_evaluated():
     tick = {"high": "120", "low": "118", "close": "119", "ts": 1}
     acts = asyncio.run(s._evaluate_strategy_actions("BTC:Futures", [rec], tick))
     assert len(acts) == 1 and isinstance(acts[0], MoveSLAction) and acts[0].rec_id == 5
+
+
+def test_dispatch_preserves_first_close_per_record_and_existing_close_priority():
+    s = _svc()
+    rec_b = dict(REC, id=6, user_id="333")
+    actions = [MoveSLAction(rec_id=5, new_sl=Decimal("2")),
+               CloseAction(rec_id=5, price=Decimal("1"), reason="FIRST"),
+               CloseAction(rec_id=5, price=Decimal("3"), reason="DUPLICATE"),
+               CloseAction(rec_id=6, price=Decimal("4"), reason="OTHER")]
+    applied = []
+    close = s.lifecycle_service.close_recommendation_async
+
+    async def record_close(**kwargs):
+        applied.append((kwargs["rec_id"], kwargs["exit_price"], kwargs["reason"]))
+        await close(**kwargs)
+
+    s.lifecycle_service.close_recommendation_async = record_close
+    asyncio.run(s._dispatch_actions(actions, [REC, rec_b]))
+    assert applied == [(5, Decimal("1"), "FIRST"), (6, Decimal("4"), "OTHER")]
+    assert s.lifecycle_service.calls == [("close", 5, "111"), ("close", 6, "333")]
