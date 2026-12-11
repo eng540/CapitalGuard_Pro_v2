@@ -24,12 +24,15 @@ import redis
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-from telegram import Update, BotCommand
+from telegram import Update
+from telegram import (BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
+                      BotCommandScopeAllChatAdministrators, BotCommandScopeDefault)
 from telegram.ext import Application, ContextTypes, BasePersistence
 
 from capitalguard.config import settings, validate_r5_noncommercial_controls
 from capitalguard.boot import bootstrap_app, build_services
 from capitalguard.interfaces.telegram.handlers import register_all_handlers
+from capitalguard.interfaces.telegram.role_menu import native_commands
 from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
@@ -369,14 +372,16 @@ async def on_startup():
     )
     _register_background_task(reminder_task)
 
-    private_commands = [
-        BotCommand("newrec", "📊 New Recommendation"),
-        BotCommand("myportfolio", "📂 View My Trades"),
-        BotCommand("pending", "⏳ My Pending Recommendations"),
-        BotCommand("help", "ℹ️ Show Help"),
-    ]
-    await ptb_app.bot.set_my_commands(private_commands)
-    log.info("Bot commands configured.")
+    try:
+        for scope in (BotCommandScopeDefault(), BotCommandScopeAllPrivateChats(),
+                      BotCommandScopeAllGroupChats(), BotCommandScopeAllChatAdministrators()):
+            await ptb_app.bot.set_my_commands(native_commands(), scope=scope)
+            for language in ('ar', 'en'):
+                if await ptb_app.bot.get_my_commands(scope=scope, language_code=language):
+                    await ptb_app.bot.set_my_commands(native_commands(), scope=scope, language_code=language)
+        log.info("Safe default bot menus configured.")
+    except Exception as exc:
+        log.warning("Bot menu configuration failed: %s", type(exc).__name__)
 
     if settings.TELEGRAM_WEBHOOK_URL:
         webhook_secret = validate_telegram_webhook_secret(settings.TELEGRAM_WEBHOOK_SECRET)

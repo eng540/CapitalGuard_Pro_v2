@@ -23,6 +23,7 @@ from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandl
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .helpers import get_service
 from .auth import require_active_user, require_analyst_user
+from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
@@ -50,21 +51,29 @@ def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False) -> 
 
     web_app_create_url = f"{base_url}/new"
     
-    keyboard = []
+    keyboard = [[KeyboardButton("/admin")]] if is_admin else []
     
     if is_analyst:
         keyboard.append([KeyboardButton("🚀 New Signal (Visual)", web_app=WebAppInfo(url=web_app_create_url))])
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("/channels")])
     else:
-        # Trader View
+        # Trader shortcuts (the handlers already exist).
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("📱 Web Portfolio")])
+        keyboard.append([KeyboardButton("/mytrades"), KeyboardButton("/log")])
         keyboard.append([KeyboardButton("💎 ترقية لمحلل (Upgrade)")])
     
     keyboard.append([KeyboardButton("📚 /commands"), KeyboardButton("/help")])
-    if is_admin:
-        keyboard.append([KeyboardButton("🛠️ /admin")])
 
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+async def _present_menu(update, context, account):
+    user = role_menu.private_user(update)
+    if user is None:
+        return None
+    menu = role_menu.menu_for(update, account)
+    await role_menu.sync_private_menu(context.bot, user.id, language=getattr(user, "language_code", None), account=account)
+    return get_main_menu_keyboard(menu.analyst, menu.owner) if menu.active else None
+
 
 def get_portfolio_inline_keyboard() -> InlineKeyboardMarkup:
     raw_url = settings.TELEGRAM_WEBHOOK_URL
@@ -185,6 +194,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         db_user.is_active = True
         db_session.commit()
 
+    markup = await _present_menu(update, context, db_user)
+
     # 4. Handle Deep Links
     if context.args and context.args[0].startswith("track_"):
         try:
@@ -192,7 +203,6 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
             trade_service = get_service(context, "trade_service", TradeService)
             result = await trade_service.create_trade_from_recommendation(str(user.id), rec_id, db_session=db_session)
             
-            is_analyst = (db_user.user_type == UserType.ANALYST)
             if result.get('success'):
                 source_ref = result.get('source_public_ref') or f"REC-{result.get('source_recommendation_id', rec_id)}"
                 source_label = result.get('source_analyst_code') or "Analyst Signal"
@@ -205,16 +215,18 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
                     f"🔗 <b>Recommendation:</b> <code>{_h(source_ref)}</code>\n"
                     f"📌 <b>Asset:</b> #{_h(result['asset'])} · <b>Status:</b> {_h(status_label)}"
                 )
-                await update.message.reply_html(confirmation, reply_markup=get_main_menu_keyboard(is_analyst))
+                await update.message.reply_html(confirmation, reply_markup=markup)
             else:
-                await update.message.reply_html(f"⚠️ {_h(result.get('error'))}", reply_markup=get_main_menu_keyboard(is_analyst))
+                await update.message.reply_html(f"⚠️ {_h(result.get('error'))}", reply_markup=markup)
         except Exception:
-            await update.message.reply_html("❌ Invalid link.", reply_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
+            await update.message.reply_html("❌ Invalid link.", reply_markup=markup)
         return
 
     # 5. Welcome Message
     is_analyst = (db_user.user_type == UserType.ANALYST)
-    is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
+    if role_menu.private_user(update) is None:
+        await update.message.reply_text(role_menu.GROUP_GUIDE)
+        return
     role_title = "محلل 🎓" if is_analyst else "متداول 💼"
     welcome = (
         f"✅ <b>تم تفعيل الوصول</b>\n"
@@ -222,73 +234,22 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         f"🔰 الدور: <b>{role_title}</b>\n\n"
         "جاهز لإدارة محفظتك."
     )
-    await update.message.reply_html(welcome, reply_markup=get_main_menu_keyboard(is_analyst, is_admin))
+    await update.message.reply_html(welcome, reply_markup=markup)
 
 @uow_transaction
 @require_active_user
-async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    """Discoverable role-based command directory; users do not need to memorize commands."""
-    is_analyst = db_user.user_type == UserType.ANALYST
-    is_admin = str(db_user.telegram_user_id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
-    lines = [
-        "<b>📚 CapitalGuard Command Directory</b>",
-        "",
-        "<b>Common</b>",
-        "/start — إعادة التشغيل والتحقق",
-        "/myportfolio — المحفظة",
-        "/mytrades — صفقاتي",
-        "/channelportfolios — محافظ القنوات",
-        "/portfolio — Web Portfolio",
-        "/export — تصدير CSV",
-        "/help — مساعدة مختصرة",
-        "/find_analysts — اكتشاف المحللين ومقارنة المؤهلين",
-        "/compare_analyst CODE — مقارنة المحلل حسب القناة",
-        "أرسل أي رسالة قناة معاد توجيهها هنا — تدقيق تاريخي تلقائي",
-        "/historical_channels — عرض القنوات canonical والظلية المكتشفة",
-        "/historical_forward_status — حالة الدفعة اليدوية الحالية",
-        "/historical_forward_start CODE — مسار مراجعة تاريخية مضبوط",
-        "/historical_forward_review BATCH approve|reject — قرار المالك قبل الإدخال",
-        "/historical_forward_ingest BATCH — إدخال Evidence بعد الاعتماد",
+async def _private_commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
+    markup = await _present_menu(update, context, db_user)
+    await update.message.reply_html(role_menu.directory(role_menu.menu_for(update, db_user)), reply_markup=markup)
 
-    ]
-    if is_analyst:
-        lines.extend([
-            "",
-            "<b>Analyst</b>",
-            "/newrec — إنشاء توصية محلل",
-            "/channels — إدارة القنوات",
-            "/events &lt;id&gt; — أحداث توصية محددة",
-            "/analyst_profile — عرض/تعديل ملف المحلل",
-            "أرسل أي Forward من قناة — Historical Candidate تلقائيًا",
-            "/historical_forward_start CODE — بدء دفعة مراجعة تاريخية مضبوط",
-            "/historical_forward_one CODE — استقبال رسالة واحدة مضبوط",
-            "/historical_forward_finish — إنشاء Dry-Run",
-            "/historical_forward_status — حالة الدفعة الحالية",
-            "/historical_forward_cancel — إلغاء staging دون إدخال بيانات",
-            "/historical_forward_review BATCH approve|reject — اعتماد/رفض Dry-Run للإدارة",
-            "/historical_forward_ingest BATCH — إدخال Evidence المعتمدة فقط",
-        ])
-    else:
-        lines.extend([
-            "",
-            "<b>Trader</b>",
-            "/log — تسجيل صفقة شخصية",
-            "My Logs — صفقات الإدخال المباشر",
-            "Tracked Signals — توصيات المحللين المتابعة",
-            "/events &lt;UserTrade ID&gt; — سجل أحداث صفقة المتداول",
-        ])
-    if is_admin:
-        lines.extend([
-            "",
-            "<b>Administration</b>",
-            "/admin — لوحة الإدارة",
-            "/grantaccess &lt;user_id&gt;",
-            "/revokeaccess &lt;user_id&gt;",
-            "/makeanalyst &lt;user_id&gt;",
-            "/backup — نسخة احتياطية",
-            "إرسال ملف SQL — استرجاع بعد تأكيد مزدوج",
-        ])
-    await update.message.reply_html("\n".join(lines))
+
+async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not role_menu.private_user(update):
+        if update.effective_message:
+            await update.effective_message.reply_text(role_menu.GROUP_GUIDE)
+        return
+    await _private_commands_cmd(update, context)
+
 
 @uow_transaction
 async def verify_subscription_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, **kwargs):
@@ -309,7 +270,7 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
             chat_id=user.id,
             text="🎉 <b>Verified!</b> Welcome to CapitalGuard.",
             parse_mode="HTML",
-            reply_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST)
+            reply_markup=(await _present_menu(update, context, db_user))
         )
     else:
         await query.edit_message_text(
@@ -411,6 +372,7 @@ async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAUL
                 u.user_type = UserType.ANALYST.value
                 result = "✅ تمت الترقية."
         if result.startswith("✅"):
+            await role_menu.sync_private_menu(context.bot, target, reload_account=role_menu.read_committed_account)
             try:
                 await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR)
             except Exception as exc:
@@ -445,7 +407,7 @@ HELP_TEXT = (
     "اذكر الأصل والاتجاه والدخول ووقف الخسارة والأهداف.\n"
     "إذا ظهرت رسالة جارٍ المعالجة، لا تعِد الإرسال؛ ستصلك النتيجة عند الانتهاء.\n\n"
     "/start - البداية\n/portfolio - المحفظة\n/export - تصدير CSV\n"
-    "للمحللين: /newrec - توصية جديدة، /channels - إدارة القنوات"
+    "أرسل /commands في الخاص لعرض الأوامر المتاحة لحسابك."
 )
 
 
@@ -470,13 +432,14 @@ CHANNELS_EMPTY_TEXT = (
 @require_analyst_user
 async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
+    markup = await _present_menu(update, context, db_user)
     if not channels:
-        await update.message.reply_html(CHANNELS_EMPTY_TEXT, reply_markup=get_main_menu_keyboard(True))
+        await update.message.reply_html(CHANNELS_EMPTY_TEXT, reply_markup=markup)
         return
     lines = ["<b>📡 Linked Channels:</b>"]
     for ch in channels:
         lines.append(f"• {_h(ch.title)} ({'Active' if ch.is_active else 'Inactive'})")
-    await update.message.reply_html("\n".join(lines), reply_markup=get_main_menu_keyboard(True))
+    await update.message.reply_html("\n".join(lines), reply_markup=markup)
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
     """Parse `key=value | key=value` profile edits without accepting unknown fields."""

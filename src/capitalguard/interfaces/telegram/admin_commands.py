@@ -41,6 +41,7 @@ from capitalguard.infrastructure.db.models import UserType
 from capitalguard.application.services.entitlement_service import EntitlementService
 from capitalguard.infrastructure.db.backup_service import BackupError, BackupService
 from capitalguard.config import settings
+from . import role_menu
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +103,24 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<b>Audit</b>\n"
         "راجع Railway Deploy Logs وHealth وMetrics بعد أي عملية حساسة."
     )
+    # The existing registered numeric/private guard remains the authorization boundary.
+    menu = role_menu.menu_for(update, None)
+    if menu.owner:
+        try:
+            account = role_menu.read_committed_account(update.effective_user.id)
+            menu = role_menu.menu_for(update, account)
+        except Exception as exc:
+            log.warning('Owner menu read failed: %s', type(exc).__name__)
+        if not menu.active:
+            text = '\n'.join(line for line in text.splitlines() if 'historical_' not in line and 'أي Forward' not in line)
+        elif menu.analyst:
+            text += '\n\n<b>دور الحساب: محلل</b>\n' + '\n'.join(role_menu.lines(role_menu.ANALYST))
+        else:
+            text += '\n\n<b>دور الحساب: متداول</b>\n' + '\n'.join(role_menu.lines(role_menu.PERSONAL))
+    operations = {key: text for key, text in role_menu.ADMIN.items() if key not in {
+        "admin", "grantaccess", "revokeaccess", "makeanalyst", "grantalpha", "setplan", "planusage", "backup"
+    }}
+    text += '\n\n<b>أدوات التشغيل</b>\n' + '\n'.join(role_menu.lines(operations))
     await update.message.reply_html(text)
 
 # ─────────────────────────────────────────────────────────────────
@@ -133,6 +152,7 @@ async def grant_access_cmd(
             await update.message.reply_text(f"User {target_user_id} already active.")
             return
         target_user.is_active = True
+        role_menu.queue_after_commit(db_session, getattr(context, "bot", None), target_user_id)
         await update.message.reply_text(f"✅ Access granted to {target_user_id}.")
         log.info(f"Admin granted access to {target_user_id}.")
     except (ValueError, IndexError):
@@ -167,6 +187,7 @@ async def make_analyst_cmd(
             await update.message.reply_text(f"User {target_user_id} is already analyst.")
             return
         target_user.user_type = UserType.ANALYST.value
+        role_menu.queue_after_commit(db_session, getattr(context, "bot", None), target_user_id)
         await update.message.reply_text(f"✅ User {target_user_id} promoted to Analyst.")
         log.info(f"Admin promoted {target_user_id} to Analyst.")
     except (ValueError, IndexError):
@@ -201,6 +222,7 @@ async def revoke_access_cmd(
             await update.message.reply_text(f"User {target_user_id} already inactive.")
             return
         target_user.is_active = False
+        role_menu.queue_after_commit(db_session, getattr(context, "bot", None), target_user_id)
         await update.message.reply_text(f"❌ Access revoked for {target_user_id}.")
         log.info(f"Admin revoked access for {target_user_id}.")
     except (ValueError, IndexError):
