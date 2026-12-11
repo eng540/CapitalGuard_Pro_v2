@@ -1,0 +1,66 @@
+"""Shared typed Stage B test path. Fixtures supply attestations, never runtime inputs."""
+from dataclasses import dataclass
+from decimal import Decimal
+
+Series = tuple[str, str, str, str, int]
+
+
+@dataclass(frozen=True)
+class EmptyInterval:
+    series: Series
+    original_cut: int
+    covered_after: int
+    covered_through: int
+    verified: bool
+    eligible_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class Point:
+    series: Series
+    sequence: int
+    price: Decimal
+
+
+@dataclass(frozen=True)
+class Request:
+    series: Series
+    original: int
+    original_proven: bool
+    requested: int
+    through: int
+    points: tuple[Point, ...] = ()
+    committed_cut: int | None = None
+    certificate: EmptyInterval | None = None
+
+
+@dataclass(frozen=True)
+class Verified:
+    cut: int
+    points: tuple[Point, ...]
+
+
+def verify(request: Request) -> Verified | None:
+    r = request
+    if (r.original_proven is not True or not 0 <= r.original <= r.requested <= r.through
+            or (r.committed_cut is not None and r.requested != r.committed_cut)):
+        return None
+    if r.requested > r.original:
+        c = r.certificate
+        if (c is None or c.verified is not True or c.series != r.series
+                or c.original_cut != r.original or c.covered_after != r.original
+                or c.covered_through != r.requested or c.eligible_ids):
+            return None
+    points: dict[int, Point] = {}
+    for p in r.points:
+        if (p.series != r.series or not r.requested < p.sequence <= r.through
+                or not p.price.is_finite() or p.price <= 0
+                or (p.sequence in points and points[p.sequence] != p)):
+            return None
+        points[p.sequence] = p
+    ordered = tuple(points[k] for k in sorted(points))
+    if len(ordered) != r.through - r.requested or any(
+        p.sequence != r.requested + i for i, p in enumerate(ordered, 1)
+    ):
+        return None
+    return Verified(r.requested, ordered)

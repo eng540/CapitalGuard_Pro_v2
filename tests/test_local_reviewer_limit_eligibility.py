@@ -7,6 +7,9 @@ from capitalguard.application.services.native_stage_b_evidence import (
 )
 
 
+from tests.stage_b_typed_verifier import Point, Request, verify
+
+
 SERIES = ('binance-spot-aggtrade', 'Spot', 'BTCUSDT', 'TRADE', 1)
 OBS = [(101, '105'), (102, '95'), (103, '100')]
 PENDING = ('PENDING', (), (), ())
@@ -14,15 +17,16 @@ PENDING = ('PENDING', (), (), ())
 
 def _rebuild(path):
     journal = json.loads(path.read_text())
-    if journal['original_cut'] != 100 or not journal['boundary_proven']:
+    if journal['original_cut'] != 100:
         return PENDING
-    prices = {}
-    for series, seq, price in journal['points']:
-        if tuple(series) != SERIES or (seq in prices and prices[seq] != price):
-            return PENDING
-        prices[seq] = price
-    if sorted(prices) != [101, 102, 103]:
+    verified = verify(Request(
+        series=SERIES, original=journal['original_cut'], original_proven=journal['boundary_proven'],
+        requested=journal['original_cut'], through=103,
+        points=tuple(Point(tuple(series), seq, Decimal(price)) for series, seq, price in journal['points']),
+    ))
+    if verified is None:
         return PENDING
+    prices = {p.sequence: p.price for p in verified.points}
     stop = next((seq for seq in sorted(prices) if Decimal(prices[seq]) == Decimal('95')), None)
     entry = next((seq for seq in sorted(prices) if Decimal(prices[seq]) == Decimal('100')), None)
     proof = _ProvenEventOrder(stop, entry)
