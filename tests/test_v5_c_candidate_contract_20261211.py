@@ -38,3 +38,32 @@ def test_identical_display_reference_does_not_merge_different_record_types():
     record = Exit('HISTORICAL','same-display','first',1,D('120'),D('25'))
     with pytest.raises(InvalidEvidence,match='mixed identity'):
         calculate(pos,(record,))
+
+
+@pytest.mark.parametrize('entry,side', [(D('0'),'LONG'), (D('NaN'),'LONG'), (D('100'),'UNKNOWN')])
+def test_candidate_financial_basis_must_be_positive_finite_and_supported(entry, side):
+    with pytest.raises(InvalidEvidence, match='invalid basis'):
+        calculate(Position('NATIVE','fixture-a',side,entry), ())
+
+
+@pytest.mark.parametrize('extra,reason', [
+    (Exit('NATIVE','fixture-a','other',1,D('115'),D('10')), 'ambiguous order'),
+    (Exit('NATIVE','fixture-a','other',3,D('95'),D('1')), 'invalid or late exit'),
+])
+def test_stage_c_candidate_does_not_guess_simultaneous_or_post_terminal_effects(extra, reason):
+    position = Position('NATIVE','fixture-a','LONG',D('100'))
+    first = Exit('NATIVE','fixture-a','first',1,D('120'),D('25'))
+    terminal = Exit('NATIVE','fixture-a','last',2,D('90'),D('75'),True)
+    with pytest.raises(InvalidEvidence, match=reason):
+        calculate(position, (terminal, extra, first))
+
+
+@pytest.mark.parametrize('part,outcome', [('0', None), ('10', D('1')), ('25', D('2.5')), ('37.5', D('3.75'))])
+def test_candidate_decimal_partial_is_a_share_of_original_not_remaining(part,outcome):
+    position = Position('NATIVE','fixture-a','LONG',D('100'))
+    effect = Exit('NATIVE','fixture-a','only',1,D('110'),D(part))
+    if outcome is None:
+        with pytest.raises(InvalidEvidence):
+            calculate(position, (effect,))
+    else:
+        assert calculate(position, (effect,)) == Result(D(part), outcome, D('10'), ('only',))
