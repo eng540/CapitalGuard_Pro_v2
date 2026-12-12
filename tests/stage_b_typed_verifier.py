@@ -39,6 +39,7 @@ class Request:
 class Verified:
     cut: int
     points: tuple[Point, ...]
+    predecessor: Point | None = None
 
 
 def verify(request: Request) -> Verified | None:
@@ -65,8 +66,10 @@ def verify(request: Request) -> Verified | None:
     ):
         return None
     # Resume changes the output suffix only after original continuity was checked.
+    predecessor = None
     if r.checkpoint is not None:
         if type(r.checkpoint) is not int or not r.requested <= r.checkpoint <= r.through:
             return None
+        predecessor = points.get(r.checkpoint) if r.checkpoint > r.requested else None
         ordered = tuple(p for p in ordered if p.sequence > r.checkpoint)
-    return Verified(r.requested, ordered)
+    return Verified(r.requested, ordered, predecessor)
