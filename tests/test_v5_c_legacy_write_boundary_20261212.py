@@ -112,3 +112,31 @@ async def test_old_editor_cannot_change_terms_on_the_held_cohort(gates):
         await life.update_sl_for_user_async(ordinary, None, Decimal(95), s)
         assert s.get(Recommendation, ordinary).stop_loss == 95
         outbox.enqueue_operation.assert_called_once()
+
+
+def test_cohort_admission_rechecks_status_after_an_inflight_legacy_transaction(gates, factory):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    legacy, _, (_, ordinary) = gates
+    entered = Event()
+
+    def admit():
+        with factory.begin() as s:
+            s.execute(text("set local lock_timeout='5s'"))
+            entered.set()
+            row = s.query(Recommendation).filter_by(id=ordinary).with_for_update().one()
+            if row.status is not RecommendationStatusEnum.ACTIVE:
+                return False
+            s.execute(text('insert into fixture_v5c_cohort values (:id)'), {'id':ordinary})
+            return True
+
+    with ThreadPoolExecutor(1) as workers:
+        with legacy.begin() as s:
+            row = s.query(Recommendation).filter_by(id=ordinary).with_for_update().one()
+            row.status = RecommendationStatusEnum.CLOSED
+            s.flush()
+            future = workers.submit(admit)
+            assert entered.wait(4) and not future.done()
+        assert future.result(6) is False
+    with factory() as s:
+        assert s.scalar(text('select count(*) from fixture_v5c_cohort where id=:id'), {'id':ordinary}) == 0
