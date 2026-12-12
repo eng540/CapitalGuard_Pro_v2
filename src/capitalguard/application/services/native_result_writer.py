@@ -11,6 +11,8 @@ import json
 
 from sqlalchemy import select
 
+from capitalguard.application.services.lifecycle_service import LifecycleService
+
 from capitalguard.domain.native_result_intake import (
     IntakeResult, ExitIntent, RecommendationIdentity, Status, decide,
 )
@@ -122,12 +124,10 @@ def _stage(session, *, contract, intent, evidence, closed_at=None, record_notice
         last = sign * (intent.price - contract.entry) / contract.entry * 100
         contribution = last * intent.original_share / 100
         cumulative = accumulated + contribution
-    row.open_size_percent -= intent.original_share
-    if closed_at is not None:
-        row.status = RecommendationStatusEnum.CLOSED
-        row.exit_price = intent.price
-        row.closed_at = closed_at
-        row.profit_stop_active = False
+    if closed_at is None:
+        row.open_size_percent -= intent.original_share
+    else:
+        LifecycleService._apply_terminal_recommendation_fields(row, intent.price, closed_at=closed_at)
     session.add(RecommendationEvent(recommendation_id=row.id, event_type=_FINAL if closed_at is not None else _EVENT, event_data={
         'key': intent.key, 'price': str(intent.price), 'share': str(intent.original_share),
         'policy': 'V5C_CANDIDATE',

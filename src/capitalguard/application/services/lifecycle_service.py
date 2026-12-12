@@ -605,6 +605,16 @@ class LifecycleService:
 
     # --- Recommendation Lifecycle Actions ---
 
+    @staticmethod
+    def _apply_terminal_recommendation_fields(rec: Recommendation, exit_price: Decimal,
+                                               *, closed_at: Optional[datetime] = None) -> None:
+        """Apply an already validated closure under the caller's row lock. No I/O."""
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.exit_price = exit_price
+        rec.closed_at = datetime.now(timezone.utc) if closed_at is None else closed_at
+        rec.open_size_percent = Decimal(0)
+        rec.profit_stop_active = False
+
     async def close_recommendation_async(self, rec_id: int, user_id: Optional[str], exit_price: Decimal, 
                                          db_session: Optional[Session] = None, reason: str = "MANUAL_CLOSE", 
                                          rebuild_alerts: bool = True):
@@ -665,11 +675,7 @@ class LifecycleService:
             await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
             return self.repo._to_entity(rec)
 
-        rec.status = RecommendationStatusEnum.CLOSED
-        rec.exit_price = exit_price
-        rec.closed_at = datetime.now(timezone.utc)
-        rec.open_size_percent = Decimal(0)
-        rec.profit_stop_active = False
+        self._apply_terminal_recommendation_fields(rec, exit_price)
 
         close_event_data = {
             "price": float(exit_price),

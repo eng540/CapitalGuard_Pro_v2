@@ -1,5 +1,6 @@
 """Fake source only, real PostgreSQL atomicity with the isolated native writer."""
 from dataclasses import replace
+from datetime import datetime, timezone
 from decimal import Decimal
 import multiprocessing as mp
 
@@ -10,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from capitalguard.application.services.qualified_native_result import stage_qualified_exit
 from capitalguard.domain.native_coverage_checkpoint import Advance, CoverageBasis, CoverageCheckpoint, VerifiedPoint, propose
 from capitalguard.domain.native_result_intake import Status
-from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent, RecommendationStatusEnum
+from capitalguard.infrastructure.db.models import PublicationDelivery, Recommendation, RecommendationEvent, RecommendationStatusEnum
 from capitalguard.infrastructure.db.repository import UserRepository
 from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
 from tests.test_v5_c_qualified_native_writer_20261212 import CLAIM, EVIDENCE, SCOPE
@@ -36,7 +37,7 @@ def state(factory):
     return factory
 
 
-def _step(s, point, *, expected=BASIS):
+def _step(s, point, *, expected=BASIS, terminal=False):
     row = s.execute(text('select revision,original_cut,seq,price from native_checkpoint_fixture where id=1 for update')).one_or_none()
     cp = CoverageCheckpoint(replace(BASIS, revision=row.revision, original_cut=row.original_cut),
                             _point(row.seq, row.price) if row.seq is not None else None) if row else None
@@ -46,10 +47,12 @@ def _step(s, point, *, expected=BASIS):
     p = pending.last_point
     # Fixture rule: the first point at or above the target generates the named effect.
     if p.price >= E.price:
-        intent = replace(E, price=p.price)
+        intent = replace(E, price=p.price, original_share=Decimal(100) if terminal else E.original_share)
         claim = replace(CLAIM, intent=intent, evidence=replace(EVIDENCE, covered_through=p.sequence,
                                                               effect_sequence=p.sequence))
-        effect = stage_qualified_exit(s, scope=SCOPE, intent=intent, claim=claim)
+        when = datetime(2026, 12, 12, tzinfo=timezone.utc) if terminal else None
+        effect = stage_qualified_exit(s, scope=SCOPE, intent=intent, claim=claim, closed_at=when,
+                                      record_notice_intent=terminal)
         if effect.status is not Status.READY:
             return effect.status  # no checkpoint may outrun an unresolved effect
     s.execute(text('update native_checkpoint_fixture set seq=:seq,price=:price where id=1'),
@@ -145,3 +148,24 @@ def test_missing_origin_and_range_cannot_become_checkpoints(state):
         s.execute(text('delete from native_checkpoint_fixture'))
     assert _submit(state, _point(101)) is Advance.MISSING_ORIGIN
     assert _read(state) == (None, 100, 0)
+
+
+def test_terminal_fields_event_intent_and_checkpoint_roll_back_together(state):
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    with state() as s:
+        assert _step(s, _point(102), terminal=True) is Advance.NEXT
+        assert s.query(Recommendation).one().status is RecommendationStatusEnum.CLOSED
+        assert s.query(RecommendationEvent).one().event_data['notice_intent']['state'] == 'AWAITING_ROUTING'
+        assert _read(state) == ((100, 101), 100, 0)
+        s.rollback()
+    assert _read(state) == ((100, 101), 100, 0)
+    with state() as s:
+        assert s.query(Recommendation).one().status is RecommendationStatusEnum.ACTIVE
+    assert _submit(state, _point(102), terminal=True) is Advance.NEXT
+    assert _submit(state, _point(102), terminal=True) is Advance.DUPLICATE
+    assert _read(state) == ((100, 102), 0, 1)
+    with state() as s:
+        row = s.query(Recommendation).one()
+        assert row.status is RecommendationStatusEnum.CLOSED and row.exit_price == Decimal(120)
+        assert s.query(RecommendationEvent).one().event_type == 'NATIVE_RESULT_FINAL_V5C'
+        assert s.query(PublicationDelivery).count() == 0
