@@ -339,9 +339,10 @@ def test_revision_rule_tracks_all_terms_independently_and_ignores_bookkeeping(pr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation,expected_revision', [
-    ('manual-stop',2), ('engine-stop',2), ('targets',2), ('pending-entry',2),
+    ('manual-stop',2), ('engine-trailing-stop',2), ('engine-breakeven-stop',2), ('targets',2), ('pending-entry',2),
     ('fixed-protection',2), ('trailing-protection',2), ('cancel-protection',2), ('breakeven',2),
     ('notes',1), ('partial-derived-size',1), ('h2-activation',2), ('plain-activation',1),
+    ('invalid-stop',1), ('rollback-stop',1),
 ])
 async def test_real_editor_writes_fixture_revision_before_outbox_commit(state, monkeypatch, operation, expected_revision):
     from contextlib import contextmanager
@@ -387,8 +388,10 @@ async def test_real_editor_writes_fixture_revision_before_outbox_commit(state, m
                 def inspect_before_first_commit(db, *args, **kwargs):
                     pinned = db.execute(text('select evaluation_revision, notes, open_size_percent, status '
                                              'from pg_temp.recommendations')).one()
-                    assert pinned.evaluation_revision == expected_revision
+                    assert pinned.evaluation_revision == (2 if operation == 'rollback-stop' else expected_revision)
                     seen.append(pinned)
+                    if operation == 'rollback-stop':
+                        raise RuntimeError('fixture outbox refused before commit')
 
                 async def inspect_after_first_commit(db, *args, **kwargs):
                     assert len(seen) == 1
@@ -405,8 +408,22 @@ async def test_real_editor_writes_fixture_revision_before_outbox_commit(state, m
                     yield editable
 
                 monkeypatch.setattr(lifecycle_service, 'session_scope', fixture_scope)
-                if operation in {'manual-stop', 'engine-stop'}:
-                    mode = 'TRAILING' if operation == 'engine-stop' else None
+                if operation == 'invalid-stop':
+                    with pytest.raises(ValueError, match='Invalid SL'):
+                        await life.update_sl_for_user_async(ref, None, Decimal(115), editable)
+                    assert not seen
+                    assert editable.scalar(text('select evaluation_revision from pg_temp.recommendations')) == 1
+                    return
+                if operation == 'rollback-stop':
+                    with pytest.raises(RuntimeError, match='fixture outbox refused'):
+                        await life.update_sl_for_user_async(ref, None, Decimal(95), editable)
+                    editable.rollback()
+                    assert len(seen) == 1
+                    rolled = editable.execute(text('select evaluation_revision,stop_loss from pg_temp.recommendations')).one()
+                    assert rolled == (1, Decimal(90))
+                    return
+                if operation in {'manual-stop', 'engine-trailing-stop', 'engine-breakeven-stop'}:
+                    mode = {'engine-trailing-stop': 'TRAILING', 'engine-breakeven-stop': 'BREAK_EVEN'}.get(operation)
                     await life.update_sl_for_user_async(ref, None, Decimal(95 if mode is None else 105), editable,
                                                        engine_mode=mode)
                 elif operation == 'targets':
