@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import logging
 import re
 
+from sqlalchemy.ext.asyncio import AsyncConnection
 from telegram import BotCommand, BotCommandScopeChat
 
 from capitalguard.config import settings
@@ -182,7 +183,10 @@ async def refresh_display(bot, uid, *, language=None, notify=False, dispatch=Non
     async def current(key):
         return persisted_menu(key)
 
-    async with _display_order(uid):
+    async with _display_order(uid) as connection:
+        if isinstance(connection, AsyncConnection):
+            return await refresh_display_on_connection(connection, bot, uid, language=language,
+                                                       notify=notify, dispatch=dispatch)
         return await _refresh_on_lease(bot, uid, language, notify, dispatch, current)
 
 

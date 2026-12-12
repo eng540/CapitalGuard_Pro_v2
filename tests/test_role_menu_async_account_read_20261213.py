@@ -55,3 +55,74 @@ async def test_async_role_read_reuses_lease_and_uses_newly_committed_state(facto
             assert len(natives)==1 and not end.active and isinstance(markup,ReplyKeyboardRemove)
     finally:
         await pg.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('entry', ['subscription-success','subscription-denied','post-commit-refresh'])
+async def test_current_role_read_from_command_entry_with_injected_async_lease(factory, monkeypatch, entry):
+    import asyncio
+    from contextlib import asynccontextmanager
+    import inspect
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock, Mock
+
+    from capitalguard.interfaces.telegram import commands, role_menu
+    from capitalguard.interfaces.telegram.shared_display_lease import display_lease
+
+    with factory.begin() as s:
+        UserRepository(s).find_or_create(telegram_id=777, first_name='Fixture', is_active=True, user_type='ANALYST')
+    sync = factory.kw['bind']
+    pg = create_async_engine(sync.url.set(drivername='postgresql+psycopg'),pool_size=1,max_overflow=0)
+    order = []
+    event_read = asyncio.Event()
+    sent = []
+    account = NS(is_active=False)
+
+    @asynccontextmanager
+    async def orderer(user):
+        async with display_lease(pg,user,seconds=1.5) as c:
+            order.append(user)
+            yield c
+
+    async def fake_send(*,chat_id,text,reply_markup,**kwargs):
+        assert chat_id == 777 and pg.pool.checkedout() == 1
+        sent.append(reply_markup)
+        event_read.set()
+
+    async def fake_native(*a):
+        assert pg.pool.checkedout() == 1
+        return True
+
+    bot = NS(send_message=fake_send)
+    monkeypatch.setattr(role_menu,'_display_order',orderer)
+    monkeypatch.setattr(role_menu,'persisted_menu',lambda *a: pytest.fail('unexpected synchronous account read'))
+    monkeypatch.setattr(role_menu,'_set_native',fake_native)
+    try:
+        if entry == 'post-commit-refresh':
+            with factory.begin() as s:
+                s.execute(text("update users set user_type='TRADER' where telegram_user_id=777"))
+                role_menu.queue_after_commit(s,bot,777)
+                assert not sent
+            await asyncio.wait_for(event_read.wait(), timeout=2)
+            await asyncio.gather(*list(role_menu._MENU_TASKS))
+            labels = {b.text for line in sent[0].keyboard for b in line}
+            assert '/mytrades' in labels and '/channels' not in labels
+        else:
+            monkeypatch.setattr(commands,'_check_channel_membership',AsyncMock(return_value=entry=='subscription-success'))
+            monkeypatch.setattr(commands,'UserRepository',lambda s:NS(find_or_create=lambda **kw: account))
+            u=NS(id=777,first_name='Fixture')
+            q=NS(from_user=u,answer=AsyncMock(),delete_message=AsyncMock(), edit_message_text=AsyncMock(),
+                 message=NS(reply_markup=None))
+            update=NS(effective_user=u,effective_chat=NS(type='private',id=777),callback_query=q)
+            session=Mock()
+            await inspect.unwrap(commands.verify_subscription_callback)(update,NS(bot=bot),db_session=session)
+            if entry == 'subscription-success':
+                labels = {b.text for line in sent[0].keyboard for b in line}
+                assert '/channels' in labels and '/mytrades' not in labels
+                session.commit.assert_called_once()
+            else:
+                assert isinstance(sent[0],ReplyKeyboardRemove) and not session.commit.called
+                q.edit_message_text.assert_awaited_once()
+        assert len(sent)==1 and order==[777] and pg.pool.checkedout()==0
+    finally:
+        await pg.dispose()
