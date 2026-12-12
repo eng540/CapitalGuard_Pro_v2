@@ -335,3 +335,111 @@ def test_revision_rule_tracks_all_terms_independently_and_ignores_bookkeeping(pr
                          'returning evaluation_revision')) == 1
     assert s.scalar(text('update revision_projection set stop_loss=95,entry=101 returning evaluation_revision')) == 2
     assert s.scalar(text('update revision_projection set stop_loss=90,entry=100 returning evaluation_revision')) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation,expected_revision', [
+    ('manual-stop',2), ('engine-stop',2), ('targets',2), ('pending-entry',2),
+    ('fixed-protection',2), ('trailing-protection',2), ('cancel-protection',2), ('breakeven',2),
+    ('notes',1), ('partial-derived-size',1), ('h2-activation',2), ('plain-activation',1),
+])
+async def test_real_editor_writes_fixture_revision_before_outbox_commit(state, monkeypatch, operation, expected_revision):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from capitalguard.application.services import lifecycle_service
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    with state.begin() as setup:
+        row = setup.query(Recommendation).one()
+        ref = row.id
+        row.targets = [{"price":"130", "close_percent":100}]
+        if operation in {'pending-entry','h2-activation','plain-activation'}:
+            row.status = RecommendationStatusEnum.PENDING
+        if operation == 'cancel-protection':
+            row.profit_stop_active = True
+            row.profit_stop_mode = 'FIXED'
+            row.profit_stop_price = Decimal('103')
+
+    seen = []
+    with state.kw['bind'].connect() as connection:
+        # Shadow by name on this isolated connection only. ORM SQL remains
+        # unchanged, and the real fixture table does not acquire a new column.
+        connection.execute(text('create temp table recommendations as select * from public.recommendations'))
+        connection.execute(text('alter table recommendations add evaluation_revision bigint not null default 1'))
+        fields = tuple(field for field, _ in REVISION_MUTATIONS)
+        old = ','.join(f'old.{column}' for column in fields)
+        new = ','.join(f'new.{column}' for column in fields)
+        connection.execute(text(f"""create function pg_temp.revise_editor_fixture() returns trigger language plpgsql as $$
+            begin
+              new.evaluation_revision := old.evaluation_revision +
+                   case when row({old}) is distinct from row({new}) then 1 else 0 end;
+              return new;
+            end
+        $$"""))
+        connection.execute(text('create trigger fixture_revision before update on pg_temp.recommendations '
+                                'for each row execute function pg_temp.revise_editor_fixture()'))
+        connection.commit()
+        try:
+            with sessionmaker(bind=connection, expire_on_commit=False)() as editable:
+                # This is a real notify_reply outbox path and its own commit,
+                # but the outbox callback only reads state in this fixture.
+                def inspect_before_first_commit(db, *args, **kwargs):
+                    pinned = db.execute(text('select evaluation_revision, notes, open_size_percent, status '
+                                             'from pg_temp.recommendations')).one()
+                    assert pinned.evaluation_revision == expected_revision
+                    seen.append(pinned)
+
+                async def inspect_after_first_commit(db, *args, **kwargs):
+                    assert len(seen) == 1
+                    assert db.scalar(text('select evaluation_revision from pg_temp.recommendations')) == expected_revision
+
+                life = lifecycle_service.LifecycleService(RecommendationRepository(), Mock(),
+                            outbox_service=SimpleNamespace(enqueue_operation=inspect_before_first_commit))
+                monkeypatch.setattr(life, '_commit_and_dispatch', inspect_after_first_commit)
+                monkeypatch.setattr(life, '_sync_tracked_trades_from_recommendation', AsyncMock())
+                monkeypatch.setattr(life, '_fetch_breakeven_price', AsyncMock(return_value=Decimal(110)))
+
+                @contextmanager
+                def fixture_scope():
+                    yield editable
+
+                monkeypatch.setattr(lifecycle_service, 'session_scope', fixture_scope)
+                if operation in {'manual-stop', 'engine-stop'}:
+                    mode = 'TRAILING' if operation == 'engine-stop' else None
+                    await life.update_sl_for_user_async(ref, None, Decimal(95 if mode is None else 105), editable,
+                                                       engine_mode=mode)
+                elif operation == 'targets':
+                    await life.update_targets_for_user_async(ref, None, [{'price':'120', 'close_percent':25}], editable)
+                elif operation in {'pending-entry','notes'}:
+                    await life.update_entry_and_notes_async(ref, None, Decimal(101) if operation == 'pending-entry' else None,
+                                                       'fixture notes' if operation == 'notes' else None, editable)
+                elif operation in {'fixed-protection','trailing-protection','cancel-protection'}:
+                    await life.set_exit_strategy_async(ref, None,
+                         {'fixed-protection':'FIXED','trailing-protection':'TRAILING','cancel-protection':'NONE'}[operation],
+                         price=Decimal(103) if operation == 'fixed-protection' else None,
+                         trailing_value=Decimal(2) if operation == 'trailing-protection' else None,
+                         trailing_unit='percentage' if operation == 'trailing-protection' else None,
+                         active=operation != 'cancel-protection', session=editable)
+                elif operation == 'breakeven':
+                    await life.move_sl_to_breakeven_async(ref, editable)
+                elif operation == 'partial-derived-size':
+                    await life.partial_close_async(ref, None, Decimal(25), Decimal(110), editable)
+                else:
+                    price = Decimal(103) if operation == 'h2-activation' else None
+                    await life.process_activation_event(ref, activation_price=price)
+                assert len(seen) == 1
+                persisted = editable.execute(text('select evaluation_revision, notes, open_size_percent, status '
+                                                  'from pg_temp.recommendations')).one()
+                assert persisted == seen[0]
+                if operation == 'notes':
+                    assert persisted.notes == 'fixture notes'
+                if operation == 'partial-derived-size':
+                    assert persisted.open_size_percent == 75
+                if operation.endswith('activation'):
+                    assert persisted.status == RecommendationStatusEnum.ACTIVE.name
+        finally:
+            connection.rollback()
+            connection.execute(text('drop table pg_temp.recommendations'))
+            connection.execute(text('drop function pg_temp.revise_editor_fixture()'))
+            connection.commit()
