@@ -186,6 +186,30 @@ async def clear_display(bot, uid, *, language=None):
             log.warning('Menu keyboard removal failed: %s', type(exc).__name__)
 
 
+_CANCEL_DISPLAY_TIMEOUT_SECONDS = 3.0
+
+
+async def send_cancellation_reply(update, text):
+    """Order the chat keyboard removal, not cancellation or slash command changes."""
+    from telegram import ReplyKeyboardRemove
+
+    recipient = private_user(update)
+
+    async def reply():
+        if recipient is not None:
+            async with _LOCKS[recipient.id % len(_LOCKS)]:
+                await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove())
+        else:
+            await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove())
+
+    try:
+        await asyncio.wait_for(reply(), timeout=_CANCEL_DISPLAY_TIMEOUT_SECONDS)
+    except Exception as exc:
+        # Timeout before acquiring the lock or after a submission is ambiguous.
+        # The prompt was already cleaned. Never dispatch a second reply here.
+        log.warning('Cancellation display not confirmed: %s', type(exc).__name__)
+
+
 def read_committed_account(telegram_id):
     from capitalguard.infrastructure.db.repository import UserRepository
     from capitalguard.infrastructure.db.uow import independent_read_session

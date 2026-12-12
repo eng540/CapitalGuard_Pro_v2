@@ -16,7 +16,7 @@ import asyncio
 from decimal import Decimal, InvalidOperation
 from typing import List, Optional, Any
 
-from telegram import CallbackQuery, Update, ReplyKeyboardRemove, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import CallbackQuery, Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, ContextTypes, ConversationHandler, CommandHandler,
     CallbackQueryHandler, MessageHandler, filters
@@ -29,7 +29,7 @@ from capitalguard.infrastructure.db.uow import uow_transaction
 
 # --- Helpers & UI ---
 from .helpers import get_service, _get_attr, _format_price
-from . import management_handlers as _mh
+from . import management_handlers as _mh, role_menu
 from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from .ui_texts import build_review_text_with_price
@@ -848,7 +848,7 @@ async def cancel_creation_handler(update: Update, context: ContextTypes.DEFAULT_
     """معالجة الإلغاء (لإنشاء توصية)."""
     clean_creation_state(context)
     clear_stray_input_state(context)
-    await update.message.reply_text("❌ تم إلغاء العملية.", reply_markup=ReplyKeyboardRemove())
+    await role_menu.send_cancellation_reply(update, "❌ تم إلغاء العملية.")
     return ConversationHandler.END
 
 
@@ -1201,7 +1201,7 @@ async def cancel_management_conversation(update: Update, context: ContextTypes.D
         except Exception as _exc:
             _log_swallowed(log, "conversation_handlers:976", _exc, level=logging.DEBUG)
     elif update.message:
-        await update.message.reply_text("❌ Operation cancelled.", reply_markup=ReplyKeyboardRemove())
+        await role_menu.send_cancellation_reply(update, "❌ Operation cancelled.")
     
     return ConversationHandler.END
 
