@@ -46,3 +46,38 @@ def test_matching_committed_effect_is_inert_on_retry(evidence):
 def test_invalid_input_is_rejected_as_distinct_from_unproved_evidence(updates):
     result = decision(**({'evidence': Evidence.AMBIGUOUS} | updates))
     assert result.status is Status.REJECTED and result.reason == 'INVALID_INPUT' and result.proposal is None
+
+
+def test_fixture_writer_retries_only_after_commit_and_never_books_pending(tmp_path):
+    import sqlite3
+    path = tmp_path / 'native-intake.sqlite'
+    with sqlite3.connect(path) as conn:
+        conn.execute('create table effect (rec text, effect_key text, price text, share text, primary key(rec,effect_key))')
+        conn.execute('create table intent (rec text, effect_key text, primary key(rec,effect_key))')
+
+    def consume(intent, evidence, interrupt=False):
+        with sqlite3.connect(path) as conn:
+            conn.execute('begin immediate')
+            k = (REC.reference, intent.key)
+            saved = conn.execute('select price,share from effect where rec=? and effect_key=?', k).fetchone()
+            existing = ExitIntent(REC, intent.key, Decimal(saved[0]), Decimal(saved[1])) if saved else None
+            result = decision(intent=intent, evidence=evidence, committed=existing)
+            if result.proposal is not None:
+                conn.execute('insert into effect values (?,?,?,?)', (*k,str(intent.price),str(intent.original_share)))
+                conn.execute('insert into intent values (?,?)', k)
+                if interrupt:
+                    raise RuntimeError('fixture rollback')
+            return result.status
+
+    assert consume(EXIT, Evidence.AMBIGUOUS) is Status.PENDING
+    with pytest.raises(RuntimeError, match='fixture rollback'):
+        consume(EXIT, Evidence.PROVEN, interrupt=True)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('select count(*) from effect').fetchone() == (0,)
+        assert conn.execute('select count(*) from intent').fetchone() == (0,)
+    assert consume(EXIT, Evidence.PROVEN) is Status.READY
+    assert consume(EXIT, Evidence.PROVEN) is Status.DUPLICATE
+    assert consume(replace(EXIT, price=Decimal('121')), Evidence.PROVEN) is Status.REJECTED
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('select price,share from effect').fetchall() == [('120', '25')]
+        assert conn.execute('select rec,effect_key from intent').fetchall() == [(REC.reference, EXIT.key)]
