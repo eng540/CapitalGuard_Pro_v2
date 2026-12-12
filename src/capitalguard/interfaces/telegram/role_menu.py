@@ -142,17 +142,30 @@ async def _set_native(bot, telegram_id, menu, language):
     return True
 
 
-async def refresh_display(bot, uid, *, language=None, notify=False):
+async def refresh_display(bot, uid, *, language=None, notify=False, dispatch=None):
     """The same committed snapshot drives slash settings and the replacement keyboard."""
     if type(uid) is not int or uid <= 0:
+        if dispatch is not None:
+            await dispatch(Menu(), None)
         return Menu(), None
     from .commands import keyboard_for_menu
 
     async with _LOCKS[uid % len(_LOCKS)]:
         menu, _ = persisted_menu(uid)
         await _set_native(bot, uid, menu, language)
+        latest, _ = persisted_menu(uid)
+        if latest != menu:
+            await _set_native(bot, uid, latest, language)
+            final, _ = persisted_menu(uid)
+            # Continuous churn: show only safe defaults until the next refresh.
+            if final != latest:
+                latest = Menu()
+                await _set_native(bot, uid, latest, language)
+        menu = latest
         markup = keyboard_for_menu(menu)
-        if notify:
+        if dispatch is not None:
+            await dispatch(menu, markup)
+        elif notify:
             try:
                 await bot.send_message(chat_id=uid, text='تحديث قائمة CapitalGuard.', reply_markup=markup)
             except Exception as exc:

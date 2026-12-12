@@ -267,7 +267,8 @@ async def test_committed_display_replaces_or_clears_both_surfaces(monkeypatch, a
     monkeypatch.setattr(settings,'TELEGRAM_ADMIN_CHAT_ID','777')
     bot = NS(set_my_commands=AsyncMock(),get_my_commands=AsyncMock(return_value=[1]),send_message=AsyncMock())
     display, markup = await menu.refresh_display(bot,777,language='en',notify=True)
-    read.assert_called_once_with(777)
+    assert read.call_count == 2
+    assert all(call.args == (777,) for call in read.call_args_list)
     for call in bot.set_my_commands.await_args_list:
         offered = {x.command for x in call.args[0]}
         assert call.kwargs['scope'].chat_id == 777
@@ -306,3 +307,57 @@ async def test_inactive_menu_clears_keyboard_without_bypassing_existing_handler(
     await cmd.commands_cmd(update,NS(bot=bot))
     assert isinstance(update.message.reply_text.await_args.kwargs['reply_markup'],ReplyKeyboardRemove)
     handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('next_active', [False, True])
+async def test_ordinary_reply_before_update_and_after_update_use_serial_display(monkeypatch, next_active):
+    from telegram import ReplyKeyboardRemove
+    account = NS(is_active=True, user_type='ANALYST')
+    monkeypatch.setattr(menu, 'read_committed_account', lambda _: account)
+    monkeypatch.setattr(menu, '_LOCKS', tuple(asyncio.Lock() for _ in menu._LOCKS))
+    bot = NS(set_my_commands=AsyncMock(), get_my_commands=AsyncMock(return_value=[]))
+    update = _update(uid=888)
+    at_dispatch, finish_dispatch = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def reply(text, *, reply_markup):
+        if text == 'before':
+            at_dispatch.set()
+            await finish_dispatch.wait()
+        calls.append((text, reply_markup))
+    update.message.reply_html = reply
+
+    ctx = NS(bot=bot)
+    before = asyncio.create_task(cmd._reply_with_menu(update, ctx, 'before'))
+    await at_dispatch.wait()
+    account.is_active, account.user_type = next_active, 'TRADER'
+    async def dispatch(_menu, markup):
+        calls.append(('update', markup))
+    change = asyncio.create_task(menu.refresh_display(bot, 888, dispatch=dispatch))
+    await asyncio.sleep(0)
+    assert calls == [] and not change.done()
+    finish_dispatch.set()
+    await asyncio.gather(before, change)
+    await cmd._reply_with_menu(update, ctx, 'after')
+    assert [label for label, _ in calls] == ['before', 'update', 'after']
+    assert '/channels' in _keys(calls[0][1])
+    for _, markup in calls[1:]:
+        if next_active:
+            assert '/mytrades' in _keys(markup) and '/channels' not in _keys(markup)
+        else:
+            assert isinstance(markup, ReplyKeyboardRemove)
+
+
+@pytest.mark.asyncio
+async def test_reply_uses_committed_display_after_intervening_menu_settings_await(monkeypatch):
+    from telegram import ReplyKeyboardRemove
+    account = NS(is_active=True, user_type='ANALYST')
+    monkeypatch.setattr(menu, 'read_committed_account', lambda _: account)
+    async def change_on_settings(*_, **__):
+        account.is_active = False
+    bot = NS(set_my_commands=AsyncMock(side_effect=change_on_settings), get_my_commands=AsyncMock(return_value=[]))
+    update = _update(uid=888)
+    await cmd._reply_with_menu(update, NS(bot=bot), 'ordinary reply')
+    assert isinstance(update.message.reply_html.await_args.kwargs['reply_markup'], ReplyKeyboardRemove)
+    assert {x.command for x in bot.set_my_commands.await_args.args[0]} == {'start','help'}
