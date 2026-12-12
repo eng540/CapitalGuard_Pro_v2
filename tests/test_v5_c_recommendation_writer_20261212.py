@@ -79,3 +79,46 @@ def test_candidate_terminal_matches_remaining_and_keeps_partial_key(db_session, 
     assert snapshot(db_session, rec) == (D('0'), 2)
     row = db_session.get(Recommendation, rec)
     assert row.exit_price == D('90') and row.status is RecommendationStatusEnum.CLOSED
+
+
+@pytest.mark.parametrize('side,first,last', [('LONG','120','90'),('SHORT','80','110')])
+def test_result_and_exit_commit_together_with_original_size_weights(db_session, rec, side, first, last):
+    from datetime import datetime, timezone
+    from capitalguard.application.services.native_result_writer import stage_final
+
+    row = db_session.get(Recommendation, rec)
+    row.side = side
+    db_session.commit()
+    contract = replace(C, side=side)
+    assert stage_partial(db_session, contract=contract, intent=replace(E, price=D(first)),
+                         evidence=Evidence.PROVEN).status is Status.READY
+    db_session.commit()
+    partial = db_session.query(RecommendationEvent).one().event_data.copy()
+    assert D(partial['weighted_contribution_pct']) == D('5')
+    terminal = replace(E, key='finish', price=D(last), original_share=D('75'))
+    def close():
+        return stage_final(db_session, contract=contract, intent=terminal, evidence=Evidence.PROVEN,
+                           closed_at=datetime(2026,12,12,tzinfo=timezone.utc))
+    assert close().status is Status.READY
+    db_session.rollback()
+    assert snapshot(db_session, rec) == (D('75'), 1)
+    assert close().status is Status.READY
+    db_session.commit()
+    events = db_session.query(RecommendationEvent).order_by(RecommendationEvent.id).all()
+    assert events[0].event_data == partial
+    assert D(events[1].event_data['last_exit_price_return_pct']) == D('-10')
+    assert D(events[1].event_data['weighted_closed_original_size_return_pct']) == D('-2.5')
+    assert close().status is Status.DUPLICATE
+    assert snapshot(db_session, rec) == (D('0'), 2)
+
+
+def test_incomplete_legacy_exit_history_is_neither_overwritten_nor_repriced(db_session, rec):
+    row = db_session.get(Recommendation, rec)
+    row.open_size_percent = D('75')
+    old = RecommendationEvent(recommendation_id=rec,event_type='PARTIAL',event_data={'old_result':'3.14'})
+    db_session.add(old)
+    db_session.commit()
+    rejected = stage_partial(db_session, contract=C, intent=E, evidence=Evidence.PROVEN)
+    assert rejected.reason == 'INCOMPLETE_RETURN_HISTORY'
+    assert snapshot(db_session, rec) == (D('75'), 1)
+    assert db_session.query(RecommendationEvent).one().event_data == {'old_result':'3.14'}

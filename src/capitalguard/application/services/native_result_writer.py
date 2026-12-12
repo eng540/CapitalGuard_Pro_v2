@@ -4,7 +4,7 @@ Only an independently validated new-policy contract may call this writer. The
 caller owns commit, delivery and any publication authorization. No schema change.
 """
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -81,6 +81,37 @@ def _stage(session, *, contract, intent, evidence, closed_at=None):
         return IntakeResult(Status.REJECTED, 'NOT_PARTIAL')
     if intent.original_share != intent.original_share.quantize(Decimal('.01')):
         return IntakeResult(Status.REJECTED, 'UNSUPPORTED_SHARE_PRECISION')
+    # This policy cannot adopt a partially closed legacy row with no native trail.
+    # Read committed contributions verbatim; never reconstruct them from edited terms.
+    with localcontext() as ctx:
+        ctx.prec = 48
+        consumed, accumulated = Decimal(0), Decimal(0)
+        keys = set()
+        for event in row.events:
+            if event.event_type == _FINAL:
+                return IntakeResult(Status.REJECTED, 'INVALID_RETURN_HISTORY')
+            if event.event_type != _EVENT:
+                continue
+            try:
+                data = event.event_data
+                key = data['key']
+                part = Decimal(data['share'])
+                contribution = Decimal(data['weighted_contribution_pct'])
+                if (not isinstance(key, str) or not key or key in keys or not part.is_finite()
+                        or not 0 < part < 100 or not contribution.is_finite()
+                        or Decimal(data['entry_basis']) != contract.entry or data['side'] != contract.side):
+                    raise ValueError
+                keys.add(key)
+                consumed += part
+                accumulated += contribution
+            except (InvalidOperation, KeyError, TypeError, ValueError):
+                return IntakeResult(Status.REJECTED, 'INVALID_RETURN_HISTORY')
+        if consumed + row.open_size_percent != 100:
+            return IntakeResult(Status.REJECTED, 'INCOMPLETE_RETURN_HISTORY')
+        sign = 1 if contract.side == 'LONG' else -1
+        last = sign * (intent.price - contract.entry) / contract.entry * 100
+        contribution = last * intent.original_share / 100
+        cumulative = accumulated + contribution
     row.open_size_percent -= intent.original_share
     if closed_at is not None:
         row.status = RecommendationStatusEnum.CLOSED
@@ -90,6 +121,10 @@ def _stage(session, *, contract, intent, evidence, closed_at=None):
     session.add(RecommendationEvent(recommendation_id=row.id, event_type=_FINAL if closed_at is not None else _EVENT, event_data={
         'key': intent.key, 'price': str(intent.price), 'share': str(intent.original_share),
         'policy': 'V5C_CANDIDATE',
+        'entry_basis': str(contract.entry), 'side': contract.side,
+        'last_exit_price_return_pct': str(last),
+        'weighted_contribution_pct': str(contribution),
+        'weighted_closed_original_size_return_pct': str(cumulative),
         **({'closed_at': closed_at.isoformat()} if closed_at is not None else {}),
     }))
     return result
