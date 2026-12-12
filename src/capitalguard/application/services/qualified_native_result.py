@@ -1,0 +1,43 @@
+"""Candidate handoff from trusted evidence claims to the isolated native writer.
+
+Neither this module nor its types attest venue observations. A future caller
+must independently establish the accepted policy and verified claim.
+"""
+from dataclasses import dataclass
+
+from capitalguard.application.services.native_result_writer import AcceptedNativeContract, stage_final, stage_partial
+from capitalguard.domain.native_result_evidence import EvidenceClaim, qualify
+from capitalguard.domain.native_result_intake import ExitIntent, IntakeResult, Status
+
+
+@dataclass(frozen=True)
+class AcceptedEvidenceScope:
+    contract: AcceptedNativeContract
+    revision: str
+    series: tuple[str, str, str, str, int]
+    original_cut: int
+
+
+@dataclass(frozen=True)
+class QualifiedEffectClaim:
+    evidence: EvidenceClaim
+    intent: ExitIntent
+
+
+def stage_qualified_exit(session, *, scope, intent, claim=None, closed_at=None, record_notice_intent=False):
+    if (type(scope) is not AcceptedEvidenceScope or type(scope.contract) is not AcceptedNativeContract
+            or not isinstance(scope.revision, str) or not scope.revision.strip()
+            or type(scope.original_cut) is not int or scope.original_cut < 0):
+        return IntakeResult(Status.REJECTED, 'INVALID_EVIDENCE_SCOPE')
+    if claim is not None and (type(claim) is not QualifiedEffectClaim or claim.intent != intent or claim.evidence is None):
+        return IntakeResult(Status.REJECTED, 'EVIDENCE_EFFECT_MISMATCH')
+    evidence = qualify(identity=scope.contract.identity, revision=scope.revision, series=scope.series,
+                       original_cut=scope.original_cut, claim=claim.evidence if claim is not None else None)
+    if evidence is None:
+        return IntakeResult(Status.REJECTED, 'CONFLICTING_EVIDENCE_SCOPE')
+    if closed_at is None:
+        if record_notice_intent is not False:
+            return IntakeResult(Status.REJECTED, 'INVALID_NOTICE_POLICY')
+        return stage_partial(session, contract=scope.contract, intent=intent, evidence=evidence)
+    return stage_final(session, contract=scope.contract, intent=intent, evidence=evidence,
+                       closed_at=closed_at, record_notice_intent=record_notice_intent)
