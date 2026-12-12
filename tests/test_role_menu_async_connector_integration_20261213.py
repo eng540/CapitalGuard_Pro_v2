@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from telegram import ReplyKeyboardRemove
 from telegram.ext import ConversationHandler
 
-from capitalguard.interfaces.telegram.shared_display_lease import display_lease
+from capitalguard.interfaces.telegram.shared_display_lease import display_lease, display_lock_key
 from tests.test_pg_locking import engine, pytestmark  # noqa: F401
 
 
@@ -33,7 +33,7 @@ async def test_identified_keyboard_paths_and_slash_sync_use_injected_connector(e
     async def lock_is_held():
         async with pg.begin() as observer:
             assert await observer.scalar(text('select pg_backend_pid()')) != entered[-1][1]
-            assert await observer.scalar(text('select pg_try_advisory_xact_lock(-777::bigint)')) is False
+            assert await observer.scalar(text('select pg_try_advisory_xact_lock(cast(:key as bigint))'), {'key':display_lock_key(777)}) is False
 
     async def fake_native(bot, uid, menu, language):
         await lock_is_held()
@@ -77,6 +77,6 @@ async def test_identified_keyboard_paths_and_slash_sync_use_injected_connector(e
         bot.edit_message_text.assert_awaited_once()
         assert len(entered)==6 and len(sends)==5
         async with pg.begin() as observer:
-            assert await observer.scalar(text('select pg_try_advisory_xact_lock(-777::bigint)')) is True
+            assert await observer.scalar(text('select pg_try_advisory_xact_lock(cast(:key as bigint))'), {'key':display_lock_key(777)}) is True
     finally:
         await pg.dispose()

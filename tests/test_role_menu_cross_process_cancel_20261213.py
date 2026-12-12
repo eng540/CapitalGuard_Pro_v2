@@ -3,6 +3,8 @@ import asyncio
 from contextlib import asynccontextmanager
 import multiprocessing as mp
 import os
+from sqlalchemy.ext.asyncio import create_async_engine
+from capitalguard.interfaces.telegram.shared_display_lease import display_lease
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -29,20 +31,16 @@ def _run(url, operation, style, pipe):
     from capitalguard.interfaces.telegram import conversation_handlers as conv, role_menu
 
     pg = create_engine(url)
+    async_pg = create_async_engine(url.set(drivername="postgresql+psycopg"))
 
     @asynccontextmanager
     async def shared_order(uid):
-        with pg.begin() as db:
-            backend = db.scalar(text('select pg_backend_pid()'))
-            first = True
-            while True:
-                acquired = db.scalar(text('select pg_try_advisory_xact_lock(551902,:uid)'), {'uid':uid})
-                if first:
-                    pipe.send(('attempt', os.getpid(),backend,acquired))
-                    first = False
-                if acquired:
-                    break
-                await asyncio.sleep(.01)
+        # Signal the actual lease attempt; report the pinned backend only when
+        # acquired. Pre-seeding a server-side lock is done by a different worker.
+        pipe.send(('attempt', os.getpid()))
+        async with display_lease(async_pg,uid,seconds=cap) as lease:
+            backend = await lease.scalar(text('select pg_backend_pid()'))
+            pipe.send(('held', backend))
             yield
 
     def log(label):
@@ -65,8 +63,9 @@ def _run(url, operation, style, pipe):
     async def fake_slash(*args):
         return True
 
+    cap = .4 if style in ('uncertain','wait-timeout') else 6
+
     async def execute():
-        cap = .4 if style in ('uncertain','wait-timeout') else 6
         with (patch.object(role_menu, '_display_order', shared_order),
               patch.object(role_menu, '_set_native', fake_slash),
               patch.object(role_menu, 'persisted_menu', lambda uid: (role_menu.Menu(), True)),
@@ -82,8 +81,14 @@ def _run(url, operation, style, pipe):
             ended = await func(update,ctx)
             pipe.send((ended == ConversationHandler.END, ctx.user_data))
 
+    async def run():
+        try:
+            await execute()
+        finally:
+            await async_pg.dispose()
+
     try:
-        asyncio.run(execute())
+        asyncio.run(run())
     finally:
         pg.dispose(); pipe.close()
 
@@ -121,16 +126,21 @@ def _logs(sink):
 @pytest.mark.parametrize('operation', ['creation','management'])
 def test_text_cancel_and_refresh_follow_shared_order_in_different_processes(sink,launch,operation):
     earlier = launch('refresh','hold')
-    tag, p1, b1, got = _next(earlier)
-    assert tag == 'attempt' and got is True and _next(earlier) == 'refresh-entered'
+    tag, p1 = _next(earlier)
+    assert tag == 'attempt'
+    held,b1 = _next(earlier)
+    assert held == 'held' and _next(earlier) == 'refresh-entered'
     wait = launch(operation)
-    tag, p2, b2, got = _next(wait)
-    assert tag == 'attempt' and p1 != p2 and b1 != b2 and got is False
+    tag,p2 = _next(wait)
+    assert tag == 'attempt' and p1 != p2
+    assert not wait.poll(.08)  # held until the earlier worker releases
     assert _logs(sink) == []
     earlier.send('release')
-    assert _next(earlier) == 'done' and _next(wait) == (True,{'unrelated':'keep'})
+    assert _next(earlier) == 'done'
+    held,b2 = _next(wait)
+    assert held == 'held' and b1 != b2 and _next(wait) == (True,{'unrelated':'keep'})
     later = launch('refresh')
-    assert _next(later)[3] is True and _next(later) == 'done'
+    assert _next(later)[0] == 'attempt' and _next(later)[0] == 'held' and _next(later) == 'done'
     assert _logs(sink) == ['refresh',operation,'refresh']
 
 
@@ -139,9 +149,12 @@ def test_text_cancel_and_refresh_follow_shared_order_in_different_processes(sink
 def test_bounded_cancel_leaves_clean_state_and_never_retries(sink,launch,operation,style):
     if style == 'wait-timeout':
         earlier = launch('refresh','hold')
-        assert _next(earlier)[3] is True and _next(earlier) == 'refresh-entered'
+        assert _next(earlier)[0] == 'attempt' and _next(earlier)[0] == 'held'
+        assert _next(earlier) == 'refresh-entered'
     cancel = launch(operation,style)
-    assert _next(cancel)[3] is (style == 'uncertain')
+    assert _next(cancel)[0] == 'attempt'
+    if style == 'uncertain':
+        assert _next(cancel)[0] == 'held'
     assert _next(cancel) == (True,{'unrelated':'keep'})
     if style == 'wait-timeout':
         assert _logs(sink) == []
@@ -151,6 +164,6 @@ def test_bounded_cancel_leaves_clean_state_and_never_retries(sink,launch,operati
     else:
         assert _logs(sink) == [operation]
     later = launch('refresh')
-    assert _next(later)[3] is True and _next(later) == 'done'
+    assert _next(later)[0] == 'attempt' and _next(later)[0] == 'held' and _next(later) == 'done'
     assert _logs(sink)[-1] == 'refresh'
     assert _logs(sink).count(operation) == int(style == 'uncertain')
