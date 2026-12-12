@@ -273,3 +273,65 @@ def test_failed_edit_rolls_back_terms_and_revision_and_matching_effect_can_commi
     assert _read(state) == ((100, 101), 100, 0)
     assert _submit(state, _point(102), enforce_revision=True, claim_revision=before[0]) is Advance.NEXT
     assert _read(state) == ((100, 102), 75, 1)
+
+
+# Deliberately explicit inventory, separate from the candidate digest list.
+REVISION_MUTATIONS = [
+    ('asset', 'ETHUSDT'), ('market', 'Spot'), ('side', 'SHORT'), ('entry', Decimal('101')),
+    ('order_type', 'MARKET'), ('stop_loss', Decimal('95')),
+    ('targets', [{'price': '125', 'close_percent': 25}]), ('exit_strategy', 'never-close-fixture'),
+    ('leverage_x', 2), ('entry_activation_price', Decimal('101')), ('entry_activation_late', True),
+    ('profit_stop_mode', 'TRAILING'), ('profit_stop_price', Decimal('109')),
+    ('profit_stop_trailing_value', Decimal('2')), ('profit_stop_trailing_unit', 'percentage'),
+    ('profit_stop_active', True), ('break_even_after_profit_pct', Decimal('3')),
+    ('break_even_buffer', Decimal('1')),
+]
+
+
+@pytest.fixture
+def projected_revisions(state):
+    # Never modify the Recommendation model/table in this experiment. Copy its
+    # synthetic row shape into a temp table and compare named columns in PG.
+    fields = tuple(field for field, _ in REVISION_MUTATIONS)
+    old = ','.join(f'old.{column}' for column in fields)
+    new = ','.join(f'new.{column}' for column in fields)
+    with state() as s:
+        s.execute(text('create temp table revision_projection as select * from recommendations'))
+        s.execute(text('alter table revision_projection add column evaluation_revision bigint not null default 1'))
+        s.execute(text(f"""create function pg_temp.fixture_edit_revision() returns trigger language plpgsql as $$
+            begin
+                if row({old}) is distinct from row({new}) then
+                    new.evaluation_revision := old.evaluation_revision + 1;
+                else
+                    new.evaluation_revision := old.evaluation_revision;
+                end if;
+                return new;
+            end
+        $$"""))
+        s.execute(text('create trigger fixture_edit_revision before update on revision_projection '
+                       'for each row execute function pg_temp.fixture_edit_revision()'))
+        yield s
+        s.rollback()
+
+
+def test_revision_rule_tracks_all_terms_independently_and_ignores_bookkeeping(projected_revisions):
+    from json import dumps
+    s = projected_revisions
+    for field, val in REVISION_MUTATIONS:
+        with s.begin_nested() as sp:
+            if field in ('order_type', 'exit_strategy'):
+                # Changing one existing enum to another also exercises DB comparisons.
+                args = s.execute(text(f"select unnest(enum_range(null::{ 'ordertypeenum' if field == 'order_type' else 'exitstrategyenum' }))::text")).scalars()
+                current = s.scalar(text(f'select {field}::text from revision_projection'))
+                val = next(v for v in args if v != current)
+            elif field == 'targets':
+                val = dumps(val)
+            assert s.scalar(text(f'update revision_projection set {field}=:value returning evaluation_revision'),
+                            {'value': val}) == 2, field
+            assert s.scalar(text(f'update revision_projection set {field}={field} returning evaluation_revision')) == 2
+            sp.rollback()
+        assert s.scalar(text('select evaluation_revision from revision_projection')) == 1
+    assert s.scalar(text("update revision_projection set notes='fixture only',open_size_percent=75 "
+                         'returning evaluation_revision')) == 1
+    assert s.scalar(text('update revision_projection set stop_loss=95,entry=101 returning evaluation_revision')) == 2
+    assert s.scalar(text('update revision_projection set stop_loss=90,entry=100 returning evaluation_revision')) == 3
