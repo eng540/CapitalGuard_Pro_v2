@@ -41,3 +41,17 @@ def stage_qualified_exit(session, *, scope, intent, claim=None, closed_at=None, 
         return stage_partial(session, contract=scope.contract, intent=intent, evidence=evidence)
     return stage_final(session, contract=scope.contract, intent=intent, evidence=evidence,
                        closed_at=closed_at, record_notice_intent=record_notice_intent)
+
+
+def stage_from_current_market_queue(session, *, scope, intent, observation, closed_at=None,
+                                    record_notice_intent=False):
+    """Current queue envelopes are observations, never native eligibility claims.
+
+    Intentionally do not derive a claim from price points, windows, sequence
+    IDs or extra keys in this envelope. A future verified producer belongs on
+    a separate entry point, not a heuristic inside this compatibility path.
+    """
+    if not isinstance(observation, dict):
+        return IntakeResult(Status.REJECTED, 'INVALID_MARKET_ENVELOPE')
+    return stage_qualified_exit(session, scope=scope, intent=intent, closed_at=closed_at,
+                               record_notice_intent=record_notice_intent)

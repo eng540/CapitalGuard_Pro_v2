@@ -43,3 +43,33 @@ def test_qualified_terminal_commits_one_result_and_unrouted_intent(db_session, r
     assert Decimal(event['weighted_closed_original_size_return_pct']) == Decimal('-10')
     assert event['notice_intent']['state'] == 'AWAITING_ROUTING'
     assert db_session.query(PublicationDelivery).count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('series', ['Spot', 'Futures'])
+async def test_real_unattached_streamer_queue_cannot_qualify_original_eligibility(db_session, rec, series):
+    from asyncio import Queue
+    from types import SimpleNamespace
+    from capitalguard.application.services.qualified_native_result import stage_from_current_market_queue
+    from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
+
+    queue = Queue()
+    source = SimpleNamespace(price_queue=queue)
+    await PriceStreamer._handle_price(source, {'symbol':'BTCUSDT', 'market':series, 'price':120,
+                                                'agg_id':105, 'venue_ts':1000})
+    observation = queue.get_nowait()
+    assert observation['market'] == series and observation['agg_id'] == 105
+    result = stage_from_current_market_queue(db_session, scope=SCOPE, intent=E, observation=observation)
+    assert result.status is Status.PENDING
+    assert snapshot(db_session, rec) == (100, 0)
+
+
+@pytest.mark.parametrize('observation', [
+    {'control':'resync_done'}, {'symbol':'BTCUSDT','replay':True,'window':500,'agg_id':105},
+    {'symbol':'BTCUSDT','revision':'fixture-revision','original_cut':100,'evidence':CLAIM},
+])
+def test_existing_unattested_market_envelopes_never_upgrade_to_verified(db_session, rec, observation):
+    from capitalguard.application.services.qualified_native_result import stage_from_current_market_queue
+
+    result = stage_from_current_market_queue(db_session, scope=SCOPE, intent=E, observation=observation)
+    assert result.status is Status.PENDING and snapshot(db_session, rec) == (100, 0)
