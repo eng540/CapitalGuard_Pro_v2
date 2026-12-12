@@ -78,3 +78,40 @@ def test_partial_and_terminal_cannot_both_spend_same_original_share(factory):
             assert partial[2] == 'NOT_ACTIVE'
             assert row.open_size_percent == 0 and row.status is RecommendationStatusEnum.CLOSED
             assert event.event_data['key'] == final.key and row.exit_price == 90
+
+
+def test_matching_final_requests_stage_one_unrouted_notice_under_concurrency(factory):
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from capitalguard.application.services.native_result_writer import stage_final
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+
+    with factory.begin() as session:
+        owner = UserRepository(session).find_or_create(telegram_id=7982111, first_name='Fixture')
+        session.add(Recommendation(public_ref=C.identity.reference, analyst_id=owner.id,
+                                   asset='BTCUSDT', side='LONG', entry=100, stop_loss=90,
+                                   targets=[], status=RecommendationStatusEnum.ACTIVE))
+    barrier = Barrier(2)
+    final = replace(E, key='finish-notice', price=Decimal('90'), original_share=Decimal('100'))
+    when = datetime(2026, 12, 12, tzinfo=timezone.utc)
+
+    def submit():
+        with factory.begin() as session:
+            session.execute(text("set local lock_timeout='6s'"))
+            pid = session.scalar(text('select pg_backend_pid()'))
+            barrier.wait(6)
+            return pid, stage_final(session, contract=C, intent=final, evidence=Evidence.PROVEN,
+                                    closed_at=when, record_notice_intent=True).status
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(submit) for _ in range(2)]
+        first, second = [f.result(10) for f in futures]
+    assert first[0] != second[0] and {first[1], second[1]} == {Status.READY, Status.DUPLICATE}
+    with factory() as session:
+        event = session.query(RecommendationEvent).one().event_data
+        assert event['notice_intent']['state'] == 'AWAITING_ROUTING'
+        assert len(event['notice_intent']['key']) == 64
+        assert Decimal(event['weighted_closed_original_size_return_pct']) == Decimal('-10')
+        assert session.query(Recommendation).one().status is RecommendationStatusEnum.CLOSED
+        assert session.query(PublicationDelivery).count() == 0
