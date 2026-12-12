@@ -37,7 +37,7 @@ def test_candidate_partial_uses_actual_row_lock_for_concurrent_retry(factory):
         assert session.query(RecommendationEvent).one().event_data['price'] == '120'
 
 
-def test_partial_and_terminal_cannot_both_spend_same_original_share(factory):
+def test_partial_and_held_terminal_cannot_both_spend_original_share(factory):
     from dataclasses import replace
     from datetime import datetime, timezone
     from capitalguard.application.services.native_result_writer import stage_final
@@ -66,21 +66,16 @@ def test_partial_and_terminal_cannot_both_spend_same_original_share(factory):
         partial_future, final_future = pool.submit(submit, False), pool.submit(submit, True)
         partial, terminal = partial_future.result(10), final_future.result(10)
     assert partial[0] != terminal[0]
-    assert {partial[1], terminal[1]} == {Status.READY, Status.REJECTED}
+    assert partial[1] is Status.READY
+    assert terminal[2] in ('LIFECYCLE_CLOSE_NOT_WIRED', 'NOT_REMAINING_SHARE')
     with factory() as session:
         row = session.query(Recommendation).one()
         event = session.query(RecommendationEvent).one()
-        if partial[1] is Status.READY:
-            assert terminal[2] == 'NOT_REMAINING_SHARE'
-            assert row.open_size_percent == 75 and row.status is RecommendationStatusEnum.ACTIVE
-            assert event.event_data['key'] == E.key
-        else:
-            assert partial[2] == 'NOT_ACTIVE'
-            assert row.open_size_percent == 0 and row.status is RecommendationStatusEnum.CLOSED
-            assert event.event_data['key'] == final.key and row.exit_price == 90
+        assert row.open_size_percent == 75 and row.status is RecommendationStatusEnum.ACTIVE
+        assert event.event_data['key'] == E.key
 
 
-def test_matching_final_requests_stage_one_unrouted_notice_under_concurrency(factory):
+def test_matching_final_requests_both_hold_without_notification(factory):
     from dataclasses import replace
     from datetime import datetime, timezone
     from decimal import Decimal
@@ -107,11 +102,8 @@ def test_matching_final_requests_stage_one_unrouted_notice_under_concurrency(fac
     with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(submit) for _ in range(2)]
         first, second = [f.result(10) for f in futures]
-    assert first[0] != second[0] and {first[1], second[1]} == {Status.READY, Status.DUPLICATE}
+    assert first[0] != second[0] and first[1] is second[1] is Status.PENDING
     with factory() as session:
-        event = session.query(RecommendationEvent).one().event_data
-        assert event['notice_intent']['state'] == 'AWAITING_ROUTING'
-        assert len(event['notice_intent']['key']) == 64
-        assert Decimal(event['weighted_closed_original_size_return_pct']) == Decimal('-10')
-        assert session.query(Recommendation).one().status is RecommendationStatusEnum.CLOSED
+        assert session.query(RecommendationEvent).count() == 0
+        assert session.query(Recommendation).one().status is RecommendationStatusEnum.ACTIVE
         assert session.query(PublicationDelivery).count() == 0

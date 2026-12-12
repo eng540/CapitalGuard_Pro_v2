@@ -69,20 +69,15 @@ def test_candidate_terminal_matches_remaining_and_keeps_partial_key(db_session, 
         return stage_final(db_session, contract=C, intent=intent, evidence=Evidence.PROVEN, closed_at=when)
     assert close(replace(final, original_share=D('74'))).reason == 'NOT_REMAINING_SHARE'
     assert close(replace(final, key=E.key)).reason == 'CONFLICTING_EFFECT'
-    assert close().status is Status.READY
-    db_session.rollback()
-    assert snapshot(db_session, rec) == (D('75'), 1)
-    assert close().status is Status.READY
+    assert close().reason == 'LIFECYCLE_CLOSE_NOT_WIRED'
     db_session.commit()
-    assert close().status is Status.DUPLICATE
-    assert close(when=close_time.replace(day=13)).reason == 'CONFLICTING_EFFECT'
-    assert snapshot(db_session, rec) == (D('0'), 2)
+    assert snapshot(db_session, rec) == (D('75'), 1)
     row = db_session.get(Recommendation, rec)
-    assert row.exit_price == D('90') and row.status is RecommendationStatusEnum.CLOSED
+    assert row.exit_price is None and row.status is RecommendationStatusEnum.ACTIVE
 
 
 @pytest.mark.parametrize('side,first,last', [('LONG','120','90'),('SHORT','80','110')])
-def test_result_and_exit_commit_together_with_original_size_weights(db_session, rec, side, first, last):
+def test_deferred_terminal_preserves_partial_original_size_weights(db_session, rec, side, first, last):
     from datetime import datetime, timezone
     from capitalguard.application.services.native_result_writer import stage_final
 
@@ -99,17 +94,10 @@ def test_result_and_exit_commit_together_with_original_size_weights(db_session, 
     def close():
         return stage_final(db_session, contract=contract, intent=terminal, evidence=Evidence.PROVEN,
                            closed_at=datetime(2026,12,12,tzinfo=timezone.utc))
-    assert close().status is Status.READY
-    db_session.rollback()
-    assert snapshot(db_session, rec) == (D('75'), 1)
-    assert close().status is Status.READY
+    assert close().status is Status.PENDING
     db_session.commit()
-    events = db_session.query(RecommendationEvent).order_by(RecommendationEvent.id).all()
-    assert events[0].event_data == partial
-    assert D(events[1].event_data['last_exit_price_return_pct']) == D('-10')
-    assert D(events[1].event_data['weighted_closed_original_size_return_pct']) == D('-2.5')
-    assert close().status is Status.DUPLICATE
-    assert snapshot(db_session, rec) == (D('0'), 2)
+    assert db_session.query(RecommendationEvent).one().event_data == partial
+    assert snapshot(db_session, rec) == (D('75'), 1)
 
 
 def test_incomplete_legacy_exit_history_is_neither_overwritten_nor_repriced(db_session, rec):
@@ -124,7 +112,7 @@ def test_incomplete_legacy_exit_history_is_neither_overwritten_nor_repriced(db_s
     assert db_session.query(RecommendationEvent).one().event_data == {'old_result':'3.14'}
 
 
-def test_notice_intent_is_an_atomic_journal_record_not_a_send(db_session, rec):
+def test_held_terminal_does_not_create_notice_intent(db_session, rec):
     from datetime import datetime, timezone
     from capitalguard.application.services.native_result_writer import stage_final
     from capitalguard.infrastructure.db.models import PublicationDelivery
@@ -135,15 +123,7 @@ def test_notice_intent_is_an_atomic_journal_record_not_a_send(db_session, rec):
                            closed_at=datetime(2026,12,12,tzinfo=timezone.utc), record_notice_intent=requested)
     assert close(True, Evidence.INSUFFICIENT).status is Status.PENDING
     assert snapshot(db_session, rec) == (D('100'), 0)
-    assert close(True).status is Status.READY
-    db_session.rollback()
-    assert snapshot(db_session, rec) == (D('100'), 0)
-    assert close(True).status is Status.READY
+    assert close(True).reason == 'LIFECYCLE_CLOSE_NOT_WIRED'
     db_session.commit()
-    assert close(True).status is Status.DUPLICATE
-    assert close(False).reason == 'CONFLICTING_EFFECT'
-    row = db_session.query(RecommendationEvent).one().event_data
-    assert row['notice_intent']['state'] == 'AWAITING_ROUTING'
-    assert len(row['notice_intent']['key']) == 64
-    assert D(row['weighted_closed_original_size_return_pct']) == D('-10')
+    assert snapshot(db_session, rec) == (D('100'), 0)
     assert db_session.query(PublicationDelivery).count() == 0

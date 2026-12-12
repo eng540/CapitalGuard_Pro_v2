@@ -7,7 +7,7 @@ import pytest
 from capitalguard.application.services.qualified_native_result import AcceptedEvidenceScope, QualifiedEffectClaim, stage_qualified_exit
 from capitalguard.domain.native_result_evidence import EvidenceClaim
 from capitalguard.domain.native_result_intake import Status
-from capitalguard.infrastructure.db.models import PublicationDelivery, RecommendationEvent
+from capitalguard.infrastructure.db.models import PublicationDelivery
 from tests.test_v5_c_recommendation_writer_20261212 import C, E, rec, snapshot  # noqa: F401
 
 SERIES = ('fixture-feed', 'Spot', 'BTCUSDT', 'TRADE', 4)
@@ -30,18 +30,15 @@ def test_unqualified_claim_never_reaches_persisted_effect(db_session, rec, claim
     assert snapshot(db_session, rec) == (100, 0)
 
 
-def test_qualified_terminal_commits_one_result_and_unrouted_intent(db_session, rec):
+def test_qualified_terminal_stays_pending_at_lifecycle_boundary(db_session, rec):
     intent = replace(E, price=Decimal('90'), original_share=Decimal('100'))
     def apply():
         return stage_qualified_exit(db_session, scope=SCOPE, intent=intent, claim=replace(CLAIM, intent=intent),
                                     closed_at=datetime(2026,12,12,tzinfo=timezone.utc), record_notice_intent=True)
-    assert apply().status is Status.READY
+    assert apply().reason == 'LIFECYCLE_CLOSE_NOT_WIRED'
     db_session.commit()
-    assert apply().status is Status.DUPLICATE
-    assert snapshot(db_session, rec) == (0, 1)
-    event = db_session.query(RecommendationEvent).one().event_data
-    assert Decimal(event['weighted_closed_original_size_return_pct']) == Decimal('-10')
-    assert event['notice_intent']['state'] == 'AWAITING_ROUTING'
+    assert apply().status is Status.PENDING
+    assert snapshot(db_session, rec) == (100, 0)
     assert db_session.query(PublicationDelivery).count() == 0
 
 

@@ -6,8 +6,6 @@ caller owns commit, delivery and any publication authorization. No schema change
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from datetime import datetime, timezone
-from hashlib import sha256
-import json
 
 from sqlalchemy import select
 
@@ -35,16 +33,16 @@ def stage_partial(session, *, contract, intent, evidence):
 
 
 def stage_final(session, *, contract, intent, evidence, closed_at, record_notice_intent=False):
-    """Stage a terminal close of exactly the remaining original size."""
+    """Validate a terminal request but do not close without the lifecycle owner."""
     if type(record_notice_intent) is not bool:
         return IntakeResult(Status.REJECTED, 'INVALID_NOTICE_POLICY')
     if not isinstance(closed_at, datetime) or closed_at.utcoffset() is None:
         return IntakeResult(Status.REJECTED, 'INVALID_CLOSE_TIME')
     return _stage(session, contract=contract, intent=intent, evidence=evidence,
-                  closed_at=closed_at.astimezone(timezone.utc), record_notice_intent=record_notice_intent)
+                  closed_at=closed_at.astimezone(timezone.utc))
 
 
-def _stage(session, *, contract, intent, evidence, closed_at=None, record_notice_intent=False):
+def _stage(session, *, contract, intent, evidence, closed_at=None):
     if (type(contract) is not AcceptedNativeContract or type(contract.identity) is not RecommendationIdentity
             or not isinstance(contract.identity.reference, str) or not contract.identity.reference.strip()
             or not isinstance(contract.entry, Decimal) or not contract.entry.is_finite()
@@ -58,18 +56,11 @@ def _stage(session, *, contract, intent, evidence, closed_at=None, record_notice
     ).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if row is None or row.entry != contract.entry or row.side != contract.side:
         return IntakeResult(Status.REJECTED, 'IDENTITY_OR_BASIS_CHANGED')
-    # Journal intent only: no destination, runnable outbox row, or remote delivery.
-    notice = None
-    if record_notice_intent:
-        identity_data = json.dumps([contract.identity.reference, intent.key, 'V5C_RESULT_READY'], separators=(',', ':'))
-        notice = {'key': sha256(identity_data.encode()).hexdigest(), 'state': 'AWAITING_ROUTING'}
     prior = []
     for event in row.events:
         data = event.event_data or {}
         if event.event_type in (_EVENT, _FINAL) and data.get('key') == intent.key:
-            want = _FINAL if closed_at is not None else _EVENT
-            if (event.event_type != want or data.get('notice_intent') != notice
-                    or (closed_at is not None and data.get('closed_at') != closed_at.isoformat())):
+            if event.event_type != _EVENT or closed_at is not None:
                 return IntakeResult(Status.REJECTED, 'CONFLICTING_EFFECT')
             try:
                 saved = ExitIntent(contract.identity, intent.key, Decimal(data['price']), Decimal(data['share']))
@@ -122,20 +113,16 @@ def _stage(session, *, contract, intent, evidence, closed_at=None, record_notice
         last = sign * (intent.price - contract.entry) / contract.entry * 100
         contribution = last * intent.original_share / 100
         cumulative = accumulated + contribution
-    row.open_size_percent -= intent.original_share
     if closed_at is not None:
-        row.status = RecommendationStatusEnum.CLOSED
-        row.exit_price = intent.price
-        row.closed_at = closed_at
-        row.profit_stop_active = False
-    session.add(RecommendationEvent(recommendation_id=row.id, event_type=_FINAL if closed_at is not None else _EVENT, event_data={
+        # No transaction-only close operation from the lifecycle owner exists.
+        return IntakeResult(Status.PENDING, 'LIFECYCLE_CLOSE_NOT_WIRED')
+    row.open_size_percent -= intent.original_share
+    session.add(RecommendationEvent(recommendation_id=row.id, event_type=_EVENT, event_data={
         'key': intent.key, 'price': str(intent.price), 'share': str(intent.original_share),
         'policy': 'V5C_CANDIDATE',
         'entry_basis': str(contract.entry), 'side': contract.side,
         'last_exit_price_return_pct': str(last),
         'weighted_contribution_pct': str(contribution),
         'weighted_closed_original_size_return_pct': str(cumulative),
-        **({'closed_at': closed_at.isoformat()} if closed_at is not None else {}),
-        **({'notice_intent': notice} if notice is not None else {}),
     }))
     return result
