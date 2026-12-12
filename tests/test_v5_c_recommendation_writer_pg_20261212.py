@@ -35,3 +35,46 @@ def test_candidate_partial_uses_actual_row_lock_for_concurrent_retry(factory):
     with factory() as session:
         assert session.query(Recommendation).one().open_size_percent == 75
         assert session.query(RecommendationEvent).one().event_data['price'] == '120'
+
+
+def test_partial_and_terminal_cannot_both_spend_same_original_share(factory):
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from capitalguard.application.services.native_result_writer import stage_final
+
+    with factory.begin() as session:
+        owner = UserRepository(session).find_or_create(telegram_id=7982111, first_name='Fixture')
+        session.add(Recommendation(public_ref=C.identity.reference, analyst_id=owner.id,
+                                   asset='BTCUSDT', side='LONG', entry=100, stop_loss=90,
+                                   targets=[], status=RecommendationStatusEnum.ACTIVE))
+    barrier = Barrier(2)
+    final = replace(E, key='finish', price=type(E.price)(90), original_share=4 * E.original_share)
+    when = datetime(2026, 12, 12, tzinfo=timezone.utc)
+
+    def submit(terminal):
+        with factory.begin() as session:
+            session.execute(text("set local lock_timeout='6s'"))
+            pid = session.scalar(text('select pg_backend_pid()'))
+            barrier.wait(6)
+            if terminal:
+                result = stage_final(session, contract=C, intent=final, evidence=Evidence.PROVEN, closed_at=when)
+            else:
+                result = stage_partial(session, contract=C, intent=E, evidence=Evidence.PROVEN)
+            return pid, result.status, result.reason
+
+    with ThreadPoolExecutor(2) as pool:
+        partial_future, final_future = pool.submit(submit, False), pool.submit(submit, True)
+        partial, terminal = partial_future.result(10), final_future.result(10)
+    assert partial[0] != terminal[0]
+    assert {partial[1], terminal[1]} == {Status.READY, Status.REJECTED}
+    with factory() as session:
+        row = session.query(Recommendation).one()
+        event = session.query(RecommendationEvent).one()
+        if partial[1] is Status.READY:
+            assert terminal[2] == 'NOT_REMAINING_SHARE'
+            assert row.open_size_percent == 75 and row.status is RecommendationStatusEnum.ACTIVE
+            assert event.event_data['key'] == E.key
+        else:
+            assert partial[2] == 'NOT_ACTIVE'
+            assert row.open_size_percent == 0 and row.status is RecommendationStatusEnum.CLOSED
+            assert event.event_data['key'] == final.key and row.exit_price == 90
