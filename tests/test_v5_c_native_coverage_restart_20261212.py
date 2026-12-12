@@ -182,3 +182,40 @@ def test_committed_target_edit_holds_old_evidence_and_checkpoint(state):
         rec.targets = [{'price': '125', 'close_percent': 25}]
     assert _submit(state, _point(102)) is Status.PENDING
     assert _read(state) == ((100, 101), 100, 0)
+
+
+def test_terms_compare_observes_edit_committed_under_recommendation_lock(state):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    entered = Event()
+
+    def consume():
+        with state.begin() as s:
+            s.execute(text("set local lock_timeout='5s'"))
+            # The prepared checkpoint path locks its fixture row first. Report
+            # entry into SELECT FOR UPDATE on the Recommendation itself.
+            from sqlalchemy import event
+
+            def before_cursor(conn, cursor, sql, parameters, context, many):
+                statement = sql.lower()
+                if 'from recommendations' in statement and 'for update' in statement:
+                    entered.set()
+
+            connection = s.connection()
+            event.listen(connection, 'before_cursor_execute', before_cursor)
+            try:
+                return _step(s, _point(102))
+            finally:
+                event.remove(connection, 'before_cursor_execute', before_cursor)
+
+    with ThreadPoolExecutor(1) as executor:
+        with state.begin() as editing:
+            row = editing.query(Recommendation).with_for_update().one()
+            row.stop_loss = Decimal('95')
+            future = executor.submit(consume)
+            assert entered.wait(4)
+            assert not future.done()
+        assert future.result(6) is Status.PENDING
+    assert _read(state) == ((100, 101), 100, 0)
