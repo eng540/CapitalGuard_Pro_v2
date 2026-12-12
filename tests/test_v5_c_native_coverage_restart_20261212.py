@@ -1,0 +1,147 @@
+"""Fake source only, real PostgreSQL atomicity with the isolated native writer."""
+from dataclasses import replace
+from decimal import Decimal
+import multiprocessing as mp
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from capitalguard.application.services.qualified_native_result import stage_qualified_exit
+from capitalguard.domain.native_coverage_checkpoint import Advance, CoverageBasis, CoverageCheckpoint, VerifiedPoint, propose
+from capitalguard.domain.native_result_intake import Status
+from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent, RecommendationStatusEnum
+from capitalguard.infrastructure.db.repository import UserRepository
+from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
+from tests.test_v5_c_qualified_native_writer_20261212 import CLAIM, EVIDENCE, SCOPE
+from tests.test_v5_c_recommendation_writer_20261212 import C, E
+
+BASIS = CoverageBasis(C.identity, SCOPE.revision, SCOPE.series, 100)
+
+
+def _point(seq, price='120'):
+    return VerifiedPoint(BASIS.series, seq, Decimal(price))
+
+
+@pytest.fixture
+def state(factory):
+    with factory.begin() as s:
+        owner = UserRepository(s).find_or_create(telegram_id=7982112, first_name='Fixture')
+        s.add(Recommendation(public_ref=C.identity.reference, analyst_id=owner.id, asset='BTCUSDT', side='LONG',
+                             entry=100, stop_loss=90, targets=[], status=RecommendationStatusEnum.ACTIVE))
+        s.execute(text('create table if not exists native_checkpoint_fixture '
+                       '(id int primary key, revision text, original_cut int, seq int, price numeric)'))
+        s.execute(text('truncate native_checkpoint_fixture'))
+        s.execute(text('insert into native_checkpoint_fixture values (1,:rev,100,null,null)'), {'rev': BASIS.revision})
+    return factory
+
+
+def _step(s, point, *, expected=BASIS):
+    row = s.execute(text('select revision,original_cut,seq,price from native_checkpoint_fixture where id=1 for update')).one_or_none()
+    cp = CoverageCheckpoint(replace(BASIS, revision=row.revision, original_cut=row.original_cut),
+                            _point(row.seq, row.price) if row.seq is not None else None) if row else None
+    decision, pending = propose(cp, expected_basis=expected, point=point)
+    if decision is not Advance.NEXT:
+        return decision
+    p = pending.last_point
+    # Fixture rule: the first point at or above the target generates the named effect.
+    if p.price >= E.price:
+        intent = replace(E, price=p.price)
+        claim = replace(CLAIM, intent=intent, evidence=replace(EVIDENCE, covered_through=p.sequence,
+                                                              effect_sequence=p.sequence))
+        effect = stage_qualified_exit(s, scope=SCOPE, intent=intent, claim=claim)
+        if effect.status is not Status.READY:
+            return effect.status  # no checkpoint may outrun an unresolved effect
+    s.execute(text('update native_checkpoint_fixture set seq=:seq,price=:price where id=1'),
+              {'seq': p.sequence, 'price': p.price})
+    return Advance.NEXT
+
+
+def _submit(factory, p, **kwargs):
+    with factory.begin() as s:
+        return _step(s, p, **kwargs)
+
+
+def _read(factory):
+    with factory() as s:
+        ck = s.execute(text('select original_cut,seq from native_checkpoint_fixture where id=1')).one_or_none()
+        return ck, s.query(Recommendation).one().open_size_percent, s.query(RecommendationEvent).count()
+
+
+def test_gap_restart_duplicate_conflict_and_revision(state):
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    # Fresh connections force the test to rely on committed state, not process memory.
+    state.kw['bind'].dispose()
+    for n in (103, 104):
+        assert _submit(state, _point(n)) is Advance.GAP
+    assert _submit(state, _point(101, '110')) is Advance.DUPLICATE
+    assert _submit(state, _point(101, '111')) is Advance.CONFLICT
+    assert _submit(state, _point(102), expected=replace(BASIS, revision='stale')) is Advance.CONFLICT
+    assert _submit(state, replace(_point(102), series=BASIS.series[:-1] + (5,))) is Advance.CONFLICT
+    assert _read(state) == ((100, 101), 100, 0)
+    assert _submit(state, _point(102)) is Advance.NEXT
+    assert _submit(state, _point(102)) is Advance.DUPLICATE
+    assert _submit(state, _point(101, '110')) is Advance.UNVERIFIED_HISTORY
+    assert _submit(state, _point(103, '115')) is Advance.NEXT
+    assert _submit(state, _point(104, '116')) is Advance.NEXT
+    assert _read(state) == ((100, 104), 75, 1)
+
+
+def test_checkpoint_and_writer_effect_rollback_and_retry_together(state):
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    with state() as s:
+        assert _step(s, _point(102)) is Advance.NEXT
+        assert _read(state) == ((100, 101), 100, 0)
+        s.rollback()
+    assert _read(state) == ((100, 101), 100, 0)
+    assert _submit(state, _point(102)) is Advance.NEXT
+    assert _read(state) == ((100, 102), 75, 1)
+
+
+def _stop_barrier_worker(url, pipe):
+    engine = create_engine(url)
+    try:
+        with sessionmaker(bind=engine)() as session:
+            result = _step(session, _point(102))
+            pipe.send((result, session.query(RecommendationEvent).count()))
+            pipe.recv()
+    finally:
+        engine.dispose()
+
+
+def test_hard_worker_stop_cannot_commit_staged_checkpoint_or_effect(state):
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    process_context = mp.get_context('spawn')
+    observer, child_end = process_context.Pipe()
+    p = process_context.Process(target=_stop_barrier_worker, args=(state.kw['bind'].url, child_end))
+    p.start()
+    child_end.close()
+    try:
+        assert observer.poll(8) and observer.recv() == (Advance.NEXT, 1)
+        assert _read(state) == ((100, 101), 100, 0)
+    finally:
+        if p.is_alive():
+            p.kill()
+        p.join(8)
+        observer.close()
+    assert p.exitcode == -9
+    assert _read(state) == ((100, 101), 100, 0)
+    assert _submit(state, _point(102)) is Advance.NEXT
+    assert _read(state) == ((100, 102), 75, 1)
+
+
+def test_writer_rejection_prevents_checkpoint_advance(state):
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    with state.begin() as session:
+        session.query(Recommendation).one().entry = Decimal('99')
+    assert _submit(state, _point(102)) is Status.REJECTED
+    assert _read(state) == ((100, 101), 100, 0)
+
+
+def test_missing_origin_and_range_cannot_become_checkpoints(state):
+    assert _submit(state, {'first':99, 'last':101}) is Advance.CONFLICT
+    assert _read(state) == ((100, None), 100, 0)
+    with state.begin() as s:
+        s.execute(text('delete from native_checkpoint_fixture'))
+    assert _submit(state, _point(101)) is Advance.MISSING_ORIGIN
+    assert _read(state) == (None, 100, 0)
