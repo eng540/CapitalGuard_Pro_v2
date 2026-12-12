@@ -147,35 +147,57 @@ async def _set_native(bot, telegram_id, menu, language):
     return True
 
 
+async def _refresh_on_lease(bot, uid, language, notify, dispatch, read_menu):
+    from .commands import keyboard_for_menu
+
+    menu, _ = await read_menu(uid)
+    await _set_native(bot, uid, menu, language)
+    latest, _ = await read_menu(uid)
+    if latest != menu:
+        await _set_native(bot, uid, latest, language)
+        final, _ = await read_menu(uid)
+        # Continuous churn: show only safe defaults until the next refresh.
+        if final != latest:
+            latest = Menu()
+            await _set_native(bot, uid, latest, language)
+    menu = latest
+    markup = keyboard_for_menu(menu)
+    if dispatch is not None:
+        await dispatch(menu, markup)
+    elif notify:
+        try:
+            await bot.send_message(chat_id=uid, text='تحديث قائمة CapitalGuard.', reply_markup=markup)
+        except Exception as exc:
+            log.warning('Menu keyboard refresh failed: %s', type(exc).__name__)
+    return menu, markup
+
+
 async def refresh_display(bot, uid, *, language=None, notify=False, dispatch=None):
     """The same committed snapshot drives slash settings and the replacement keyboard."""
     if type(uid) is not int or uid <= 0:
         if dispatch is not None:
             await dispatch(Menu(), None)
         return Menu(), None
-    from .commands import keyboard_for_menu
+
+    async def current(key):
+        return persisted_menu(key)
 
     async with _display_order(uid):
-        menu, _ = persisted_menu(uid)
-        await _set_native(bot, uid, menu, language)
-        latest, _ = persisted_menu(uid)
-        if latest != menu:
-            await _set_native(bot, uid, latest, language)
-            final, _ = persisted_menu(uid)
-            # Continuous churn: show only safe defaults until the next refresh.
-            if final != latest:
-                latest = Menu()
-                await _set_native(bot, uid, latest, language)
-        menu = latest
-        markup = keyboard_for_menu(menu)
-        if dispatch is not None:
-            await dispatch(menu, markup)
-        elif notify:
-            try:
-                await bot.send_message(chat_id=uid, text='تحديث قائمة CapitalGuard.', reply_markup=markup)
-            except Exception as exc:
-                log.warning('Menu keyboard refresh failed: %s', type(exc).__name__)
-        return menu, markup
+        return await _refresh_on_lease(bot, uid, language, notify, dispatch, current)
+
+
+async def refresh_display_on_connection(connection, bot, uid, *, language=None, notify=False, dispatch=None):
+    """Unwired candidate: caller owns the shared lease and total deadline."""
+    from sqlalchemy import select
+    from capitalguard.infrastructure.db.models import User
+
+    async def current(key):
+        # Same two role/display values as read_committed_account. No checkout
+        # and no ORM identity-map refresh; each statement reads on the lease.
+        result = await connection.execute(select(User.is_active, User.user_type).where(User.telegram_user_id == key))
+        return menu_for_id(key, result.one_or_none()), True
+
+    return await _refresh_on_lease(bot, uid, language, notify, dispatch, current)
 
 
 async def clear_display(bot, uid, *, language=None):
