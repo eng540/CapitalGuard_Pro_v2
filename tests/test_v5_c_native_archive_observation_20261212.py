@@ -60,3 +60,20 @@ def test_normalizer_checks_the_exact_utc_midnight_boundary():
     assert decode_aggregate_row(midnight, market=ArchiveMarket.SPOT, utc_day=next_day).time_us == 1796774400000000
     with pytest.raises(ValueError, match='declared UTC day'):
         decode_aggregate_row(midnight, market=ArchiveMarket.SPOT, utc_day=DAY)
+
+
+def test_bounded_archive_partition_keeps_midnight_endpoint_exclusive():
+    from capitalguard.domain.native_archive_observation import partition_utc_days
+
+    midnight = 1796774400000000
+    assert partition_utc_days(midnight - 1_000_000, midnight) == (DAY,)
+    assert partition_utc_days(midnight - 1_000_000, midnight + 1) == (DAY, date(2026, 12, 9))
+    assert partition_utc_days(midnight, midnight + 5000) == (date(2026, 12, 9),)
+
+
+@pytest.mark.parametrize('start,end', [(8,8), (9,8), (-1,9), (0,60_000_001), (0,10.0)])
+def test_unbounded_or_ambiguous_archive_query_does_not_plan_files(start,end):
+    from capitalguard.domain.native_archive_observation import partition_utc_days
+
+    with pytest.raises(ValueError):
+        partition_utc_days(start,end)
