@@ -4,6 +4,7 @@ Neither this module nor its types attest venue observations. A future caller
 must independently establish the accepted policy and verified claim.
 """
 from dataclasses import dataclass
+import re
 
 from capitalguard.application.services.native_result_writer import AcceptedNativeContract, stage_final, stage_partial
 from capitalguard.domain.native_result_evidence import EvidenceClaim, qualify
@@ -16,12 +17,14 @@ class AcceptedEvidenceScope:
     revision: str
     series: tuple[str, str, str, str, int]
     original_cut: int
+    accepted_terms: str | None = None
 
 
 @dataclass(frozen=True)
 class QualifiedEffectClaim:
     evidence: EvidenceClaim
     intent: ExitIntent
+    evaluated_terms: str | None = None
 
 
 def stage_qualified_exit(session, *, scope, intent, claim=None, closed_at=None, record_notice_intent=False):
@@ -35,12 +38,17 @@ def stage_qualified_exit(session, *, scope, intent, claim=None, closed_at=None, 
                        original_cut=scope.original_cut, claim=claim.evidence if claim is not None else None)
     if evidence is None:
         return IntakeResult(Status.REJECTED, 'CONFLICTING_EVIDENCE_SCOPE')
+    if not isinstance(scope.accepted_terms, str) or re.fullmatch(r'[0-9a-f]{64}', scope.accepted_terms) is None:
+        return IntakeResult(Status.PENDING, 'ACCEPTED_EVALUATION_TERMS_MISSING')
+    if claim is not None and claim.evaluated_terms != scope.accepted_terms:
+        return IntakeResult(Status.PENDING, 'EVIDENCE_EVALUATION_TERMS_MISMATCH')
     if closed_at is None:
         if record_notice_intent is not False:
             return IntakeResult(Status.REJECTED, 'INVALID_NOTICE_POLICY')
-        return stage_partial(session, contract=scope.contract, intent=intent, evidence=evidence)
+        return stage_partial(session, contract=scope.contract, intent=intent, evidence=evidence,
+                             accepted_terms=scope.accepted_terms)
     return stage_final(session, contract=scope.contract, intent=intent, evidence=evidence,
-                       closed_at=closed_at, record_notice_intent=record_notice_intent)
+                       closed_at=closed_at, record_notice_intent=record_notice_intent, accepted_terms=scope.accepted_terms)
 
 
 def stage_from_current_market_queue(session, *, scope, intent, observation, closed_at=None,

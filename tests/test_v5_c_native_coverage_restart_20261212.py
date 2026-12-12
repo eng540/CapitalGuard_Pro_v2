@@ -15,6 +15,7 @@ from capitalguard.infrastructure.db.models import PublicationDelivery, Recommend
 from capitalguard.infrastructure.db.repository import UserRepository
 from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
 from tests.test_v5_c_qualified_native_writer_20261212 import CLAIM, EVIDENCE, SCOPE
+from capitalguard.application.services.native_result_writer import evaluation_terms_digest
 from tests.test_v5_c_recommendation_writer_20261212 import C, E
 
 BASIS = CoverageBasis(C.identity, SCOPE.revision, SCOPE.series, 100)
@@ -31,14 +32,16 @@ def state(factory):
         s.add(Recommendation(public_ref=C.identity.reference, analyst_id=owner.id, asset='BTCUSDT', side='LONG',
                              entry=100, stop_loss=90, targets=[], status=RecommendationStatusEnum.ACTIVE))
         s.execute(text('create table if not exists native_checkpoint_fixture '
-                       '(id int primary key, revision text, original_cut int, seq int, price numeric)'))
+                       '(id int primary key, revision text, original_cut int, seq int, price numeric, terms text)'))
         s.execute(text('truncate native_checkpoint_fixture'))
-        s.execute(text('insert into native_checkpoint_fixture values (1,:rev,100,null,null)'), {'rev': BASIS.revision})
+        digest = evaluation_terms_digest(s.query(Recommendation).one())
+        s.execute(text('insert into native_checkpoint_fixture values (1,:rev,100,null,null,:terms)'),
+                  {'rev': BASIS.revision, 'terms': digest})
     return factory
 
 
 def _step(s, point, *, expected=BASIS, terminal=False):
-    row = s.execute(text('select revision,original_cut,seq,price from native_checkpoint_fixture where id=1 for update')).one_or_none()
+    row = s.execute(text('select revision,original_cut,seq,price,terms from native_checkpoint_fixture where id=1 for update')).one_or_none()
     cp = CoverageCheckpoint(replace(BASIS, revision=row.revision, original_cut=row.original_cut),
                             _point(row.seq, row.price) if row.seq is not None else None) if row else None
     decision, pending = propose(cp, expected_basis=expected, point=point)
@@ -48,10 +51,10 @@ def _step(s, point, *, expected=BASIS, terminal=False):
     # Fixture rule: the first point at or above the target generates the named effect.
     if p.price >= E.price:
         intent = replace(E, price=p.price, original_share=Decimal(100) if terminal else E.original_share)
-        claim = replace(CLAIM, intent=intent, evidence=replace(EVIDENCE, covered_through=p.sequence,
+        claim = replace(CLAIM, intent=intent, evaluated_terms=row.terms, evidence=replace(EVIDENCE, covered_through=p.sequence,
                                                               effect_sequence=p.sequence))
         when = datetime(2026, 12, 12, tzinfo=timezone.utc) if terminal else None
-        effect = stage_qualified_exit(s, scope=SCOPE, intent=intent, claim=claim, closed_at=when,
+        effect = stage_qualified_exit(s, scope=replace(SCOPE, accepted_terms=row.terms), intent=intent, claim=claim, closed_at=when,
                                       record_notice_intent=terminal)
         if effect.status is not Status.READY:
             return effect.status  # no checkpoint may outrun an unresolved effect
@@ -169,3 +172,13 @@ def test_terminal_fields_event_intent_and_checkpoint_roll_back_together(state):
         assert row.status is RecommendationStatusEnum.CLOSED and row.exit_price == Decimal(120)
         assert s.query(RecommendationEvent).one().event_type == 'NATIVE_RESULT_FINAL_V5C'
         assert s.query(PublicationDelivery).count() == 0
+
+
+
+def test_committed_target_edit_holds_old_evidence_and_checkpoint(state):
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    with state.begin() as s:
+        rec = s.query(Recommendation).with_for_update().one()
+        rec.targets = [{'price': '125', 'close_percent': 25}]
+    assert _submit(state, _point(102)) is Status.PENDING
+    assert _read(state) == ((100, 101), 100, 0)

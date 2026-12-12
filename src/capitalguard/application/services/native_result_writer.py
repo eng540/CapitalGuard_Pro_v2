@@ -6,6 +6,7 @@ caller owns commit, delivery and any publication authorization. No schema change
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from datetime import datetime, timezone
+from enum import Enum
 from hashlib import sha256
 import json
 
@@ -31,22 +32,45 @@ class AcceptedNativeContract:
     side: str
 
 
-def stage_partial(session, *, contract, intent, evidence):
+# Conservative snapshot of the fields affecting candidate evaluation. This is
+# not a durable revision, provenance attestation or an acceptance operation.
+_TERMS = ('asset', 'market', 'side', 'entry', 'order_type', 'stop_loss', 'targets', 'exit_strategy',
+          'leverage_x', 'entry_activation_price', 'entry_activation_late', 'profit_stop_mode',
+          'profit_stop_price', 'profit_stop_trailing_value', 'profit_stop_trailing_unit',
+          'profit_stop_active', 'break_even_after_profit_pct', 'break_even_buffer')
+
+
+def evaluation_terms_digest(row):
+    def encode(value):
+        if isinstance(value, Decimal) and value.is_finite():
+            return {'decimal': str(value)}
+        if isinstance(value, Enum):
+            return {'enum': value.value}
+        raise TypeError('unsupported evaluation value')
+
+    values = {name: getattr(row, name) for name in _TERMS}
+    canonical = json.dumps(values, default=encode, sort_keys=True, allow_nan=False, separators=(',', ':'))
+    return sha256(('V5C_TERMS_1:' + canonical).encode('utf-8')).hexdigest()
+
+
+def stage_partial(session, *, contract, intent, evidence, accepted_terms=None):
     """Under the canonical row lock, stage one partial effect without committing."""
-    return _stage(session, contract=contract, intent=intent, evidence=evidence)
+    return _stage(session, contract=contract, intent=intent, evidence=evidence, accepted_terms=accepted_terms)
 
 
-def stage_final(session, *, contract, intent, evidence, closed_at, record_notice_intent=False):
+def stage_final(session, *, contract, intent, evidence, closed_at, record_notice_intent=False, accepted_terms=None):
     """Stage a terminal close of exactly the remaining original size."""
     if type(record_notice_intent) is not bool:
         return IntakeResult(Status.REJECTED, 'INVALID_NOTICE_POLICY')
     if not isinstance(closed_at, datetime) or closed_at.utcoffset() is None:
         return IntakeResult(Status.REJECTED, 'INVALID_CLOSE_TIME')
     return _stage(session, contract=contract, intent=intent, evidence=evidence,
-                  closed_at=closed_at.astimezone(timezone.utc), record_notice_intent=record_notice_intent)
+                  closed_at=closed_at.astimezone(timezone.utc), record_notice_intent=record_notice_intent,
+                  accepted_terms=accepted_terms)
 
 
-def _stage(session, *, contract, intent, evidence, closed_at=None, record_notice_intent=False):
+def _stage(session, *, contract, intent, evidence, closed_at=None, record_notice_intent=False,
+           accepted_terms=None):
     if (type(contract) is not AcceptedNativeContract or type(contract.identity) is not RecommendationIdentity
             or not isinstance(contract.identity.reference, str) or not contract.identity.reference.strip()
             or not isinstance(contract.entry, Decimal) or not contract.entry.is_finite()
@@ -60,6 +84,13 @@ def _stage(session, *, contract, intent, evidence, closed_at=None, record_notice
     ).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if row is None or row.entry != contract.entry or row.side != contract.side:
         return IntakeResult(Status.REJECTED, 'IDENTITY_OR_BASIS_CHANGED')
+    if accepted_terms is not None:
+        try:
+            current_terms = evaluation_terms_digest(row)
+        except (ValueError, TypeError):
+            return IntakeResult(Status.PENDING, 'CURRENT_EVALUATION_TERMS_UNAVAILABLE')
+        if current_terms != accepted_terms:
+            return IntakeResult(Status.PENDING, 'EVALUATION_TERMS_CHANGED')
     # Journal intent only: no destination, runnable outbox row, or remote delivery.
     notice = None
     if record_notice_intent:
