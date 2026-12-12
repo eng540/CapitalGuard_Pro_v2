@@ -5,6 +5,7 @@ caller owns commit, delivery and any publication authorization. No schema change
 """
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 
@@ -15,6 +16,7 @@ from capitalguard.infrastructure.db.models import Recommendation, Recommendation
 
 
 _EVENT = 'NATIVE_RESULT_PARTIAL_V5C'
+_FINAL = 'NATIVE_RESULT_FINAL_V5C'
 
 
 @dataclass(frozen=True)
@@ -26,11 +28,19 @@ class AcceptedNativeContract:
 
 
 def stage_partial(session, *, contract, intent, evidence):
-    """Under the canonical row lock, stage one partial effect without committing.
+    """Under the canonical row lock, stage one partial effect without committing."""
+    return _stage(session, contract=contract, intent=intent, evidence=evidence)
 
-    Terminal outcomes, live event handoff and delivery routing are out of scope.
-    This function is not an attestation that a caller can qualify a real record.
-    """
+
+def stage_final(session, *, contract, intent, evidence, closed_at):
+    """Stage a terminal close of exactly the remaining original size."""
+    if not isinstance(closed_at, datetime) or closed_at.utcoffset() is None:
+        return IntakeResult(Status.REJECTED, 'INVALID_CLOSE_TIME')
+    return _stage(session, contract=contract, intent=intent, evidence=evidence,
+                  closed_at=closed_at.astimezone(timezone.utc))
+
+
+def _stage(session, *, contract, intent, evidence, closed_at=None):
     if (type(contract) is not AcceptedNativeContract or type(contract.identity) is not RecommendationIdentity
             or not isinstance(contract.identity.reference, str) or not contract.identity.reference.strip()
             or not isinstance(contract.entry, Decimal) or not contract.entry.is_finite()
@@ -47,7 +57,10 @@ def stage_partial(session, *, contract, intent, evidence):
     prior = []
     for event in row.events:
         data = event.event_data or {}
-        if event.event_type == _EVENT and data.get('key') == intent.key:
+        if event.event_type in (_EVENT, _FINAL) and data.get('key') == intent.key:
+            want = _FINAL if closed_at is not None else _EVENT
+            if event.event_type != want or (closed_at is not None and data.get('closed_at') != closed_at.isoformat()):
+                return IntakeResult(Status.REJECTED, 'CONFLICTING_EFFECT')
             try:
                 saved = ExitIntent(contract.identity, intent.key, Decimal(data['price']), Decimal(data['share']))
                 if not saved.price.is_finite() or not saved.original_share.is_finite():
@@ -62,13 +75,21 @@ def stage_partial(session, *, contract, intent, evidence):
         return result
     if row.is_shadow or row.status is not RecommendationStatusEnum.ACTIVE:
         return IntakeResult(Status.REJECTED, 'NOT_ACTIVE')
-    if intent.original_share >= row.open_size_percent:
+    if closed_at is not None and intent.original_share != row.open_size_percent:
+        return IntakeResult(Status.REJECTED, 'NOT_REMAINING_SHARE')
+    if closed_at is None and intent.original_share >= row.open_size_percent:
         return IntakeResult(Status.REJECTED, 'NOT_PARTIAL')
     if intent.original_share != intent.original_share.quantize(Decimal('.01')):
         return IntakeResult(Status.REJECTED, 'UNSUPPORTED_SHARE_PRECISION')
     row.open_size_percent -= intent.original_share
-    session.add(RecommendationEvent(recommendation_id=row.id, event_type=_EVENT, event_data={
+    if closed_at is not None:
+        row.status = RecommendationStatusEnum.CLOSED
+        row.exit_price = intent.price
+        row.closed_at = closed_at
+        row.profit_stop_active = False
+    session.add(RecommendationEvent(recommendation_id=row.id, event_type=_FINAL if closed_at is not None else _EVENT, event_data={
         'key': intent.key, 'price': str(intent.price), 'share': str(intent.original_share),
         'policy': 'V5C_CANDIDATE',
+        **({'closed_at': closed_at.isoformat()} if closed_at is not None else {}),
     }))
     return result
