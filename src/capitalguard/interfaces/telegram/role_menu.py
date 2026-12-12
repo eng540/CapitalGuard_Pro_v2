@@ -106,13 +106,18 @@ _LOCKS = tuple(asyncio.Lock() for _ in range(64))
 _MENU_TASKS: set[asyncio.Task] = set()
 
 
+def _display_order(telegram_id):
+    """Common ordering seam. Default remains local; no shared lease is installed."""
+    return _LOCKS[telegram_id % len(_LOCKS)]
+
+
 async def sync_private_menu(bot, telegram_id, *, language=None, reload_account=None):
     """Best-effort display sync. Never change account state or send a message."""
     if type(telegram_id) is not int or telegram_id <= 0:
         return False
     if reload_account is None:
         reload_account = read_committed_account
-    async with _LOCKS[telegram_id % len(_LOCKS)]:
+    async with _display_order(telegram_id):
         menu, read_ok = persisted_menu(telegram_id, reload_account)
         return await _set_native(bot, telegram_id, menu, language) and read_ok
 
@@ -150,7 +155,7 @@ async def refresh_display(bot, uid, *, language=None, notify=False, dispatch=Non
         return Menu(), None
     from .commands import keyboard_for_menu
 
-    async with _LOCKS[uid % len(_LOCKS)]:
+    async with _display_order(uid):
         menu, _ = persisted_menu(uid)
         await _set_native(bot, uid, menu, language)
         latest, _ = persisted_menu(uid)
@@ -178,7 +183,7 @@ async def clear_display(bot, uid, *, language=None):
 
     if type(uid) is not int or uid <= 0:
         return
-    async with _LOCKS[uid % len(_LOCKS)]:
+    async with _display_order(uid):
         await _set_native(bot, uid, Menu(), language)
         try:
             await bot.send_message(chat_id=uid, text='تحديث قائمة CapitalGuard.', reply_markup=ReplyKeyboardRemove())
@@ -197,7 +202,7 @@ async def send_cancellation_reply(update, text):
 
     async def reply():
         if recipient is not None:
-            async with _LOCKS[recipient.id % len(_LOCKS)]:
+            async with _display_order(recipient.id):
                 await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove())
         else:
             await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove())
