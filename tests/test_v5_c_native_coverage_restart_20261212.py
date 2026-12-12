@@ -32,10 +32,10 @@ def state(factory):
         s.add(Recommendation(public_ref=C.identity.reference, analyst_id=owner.id, asset='BTCUSDT', side='LONG',
                              entry=100, stop_loss=90, targets=[], status=RecommendationStatusEnum.ACTIVE))
         s.execute(text('create table if not exists native_checkpoint_fixture '
-                       '(id int primary key, revision text, original_cut int, seq int, price numeric, terms text)'))
+                       '(id int primary key, revision text, original_cut int, seq int, price numeric, terms text, accepted_revision bigint)'))
         s.execute(text('truncate native_checkpoint_fixture'))
         digest = evaluation_terms_digest(s.query(Recommendation).one())
-        s.execute(text('insert into native_checkpoint_fixture values (1,:rev,100,null,null,:terms)'),
+        s.execute(text('insert into native_checkpoint_fixture values (1,:rev,100,null,null,:terms,1)'),
                   {'rev': BASIS.revision, 'terms': digest})
         s.execute(text('create table if not exists native_revision_fixture (id int primary key, revision bigint not null)'))
         s.execute(text('truncate native_revision_fixture'))
@@ -43,8 +43,15 @@ def state(factory):
     return factory
 
 
-def _step(s, point, *, expected=BASIS, terminal=False, accepted_revision=None):
-    row = s.execute(text('select revision,original_cut,seq,price,terms from native_checkpoint_fixture where id=1 for update')).one_or_none()
+def _step(s, point, *, expected=BASIS, terminal=False, claim_revision=None, enforce_revision=False):
+    row = s.execute(text('select revision,original_cut,seq,price,terms,accepted_revision from native_checkpoint_fixture where id=1 for update')).one_or_none()
+    if enforce_revision:
+        # Bound before *any* progress, even a point that produces no effect.
+        s.query(Recommendation).with_for_update().one()
+        revision = s.scalar(text('select revision from native_revision_fixture where id=1 for update'))
+        if (row is None or type(claim_revision) is not int or type(revision) is not int
+                or claim_revision != row.accepted_revision or revision != row.accepted_revision):
+            return Status.PENDING
     cp = CoverageCheckpoint(replace(BASIS, revision=row.revision, original_cut=row.original_cut),
                             _point(row.seq, row.price) if row.seq is not None else None) if row else None
     decision, pending = propose(cp, expected_basis=expected, point=point)
@@ -53,13 +60,6 @@ def _step(s, point, *, expected=BASIS, terminal=False, accepted_revision=None):
     p = pending.last_point
     # Fixture rule: the first point at or above the target generates the named effect.
     if p.price >= E.price:
-        if accepted_revision is not None:
-            # Fixture admission/edits use checkpoint -> Recommendation -> revision.
-            s.query(Recommendation).with_for_update().one()
-            revision = s.scalar(text('select revision from native_revision_fixture where id=1 for update'))
-            if (type(accepted_revision) is not int or type(revision) is not int
-                    or revision != accepted_revision):
-                return Status.PENDING
         intent = replace(E, price=p.price, original_share=Decimal(100) if terminal else E.original_share)
         claim = replace(CLAIM, intent=intent, evaluated_terms=row.terms, evidence=replace(EVIDENCE, covered_through=p.sequence,
                                                               effect_sequence=p.sequence))
@@ -255,7 +255,9 @@ def test_edit_then_restore_same_terms_has_distinct_durable_revision(state):
     # Discard connections. The tuple on reread is not an application-local counter.
     state.kw['bind'].dispose()
     assert _revision_snapshot(state) == (3, before_terms)
-    assert _submit(state, _point(102), accepted_revision=before_rev) is Status.PENDING
+    assert _submit(state, _point(102), enforce_revision=True, claim_revision=before_rev) is Status.PENDING
+    assert _submit(state, _point(102, '110'), enforce_revision=True, claim_revision=before_rev) is Status.PENDING
+    assert _submit(state, _point(102), enforce_revision=True, claim_revision=3) is Status.PENDING
     assert _read(state) == ((100, 101), 100, 0)
 
 
@@ -267,5 +269,7 @@ def test_failed_edit_rolls_back_terms_and_revision_and_matching_effect_can_commi
         assert _revision_snapshot(state) == before
         s.rollback()
     assert _revision_snapshot(state) == before
-    assert _submit(state, _point(102), accepted_revision=before[0]) is Advance.NEXT
+    assert _submit(state, _point(102, '110'), enforce_revision=True) is Status.PENDING
+    assert _read(state) == ((100, 101), 100, 0)
+    assert _submit(state, _point(102), enforce_revision=True, claim_revision=before[0]) is Advance.NEXT
     assert _read(state) == ((100, 102), 75, 1)
