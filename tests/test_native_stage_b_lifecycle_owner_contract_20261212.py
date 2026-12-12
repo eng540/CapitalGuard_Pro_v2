@@ -1,0 +1,125 @@
+"""Executable contract for a future LifecycleService seam. Test-only, no live caller."""
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from decimal import Decimal
+from unittest.mock import Mock
+
+import pytest
+from sqlalchemy import text
+
+from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent, RecommendationStatusEnum
+from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+from tests.test_native_stage_b_breakout_restart_context_20261212 import _crosses
+from tests.test_native_stage_b_persisted_resume_20261212 import REQUEST
+from tests.stage_b_typed_verifier import Request, verify
+from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
+
+
+@dataclass(frozen=True)
+class OwnerInput:
+    recommendation_id: int
+    revision: str
+    accepted_kind: str
+    source: Request
+    accepted_price: Decimal
+    effect_sequence: int
+    observed_price: Decimal
+    at: datetime
+
+
+class OwnerContract:
+    """Models the proposed owner seam using real ORM; never opens a session or handles notices."""
+
+    def __init__(self, repository):
+        self.repository = repository
+
+    def stage(self, session, command: OwnerInput):
+        row = self.repository.get_for_update(session, command.recommendation_id)
+        if row is None or row.is_shadow or command.accepted_kind != 'BREAKOUT':
+            return 'HELD'
+        prior = session.execute(text('select revision,kind,original_cut,checkpoint from b_owner_fixture where id=:id'),
+                                {'id':row.id}).one_or_none()
+        if (prior is None or (prior.revision, prior.kind, prior.original_cut) !=
+                (command.revision, command.accepted_kind, command.source.original)
+                or row.entry != command.accepted_price):
+            return 'HELD'
+        verified = verify(replace(command.source, checkpoint=prior.checkpoint))
+        if verified is None:
+            return 'HELD'
+        payload = {'revision':command.revision, 'kind':command.accepted_kind,
+                   'sequence':command.effect_sequence, 'contract_price':str(command.accepted_price),
+                   'observation_price':str(command.observed_price), 'time':command.at.isoformat()}
+        events = [event for event in row.events if event.event_type == 'FIXTURE_B_ENTRY']
+        if events:
+            observed = [p for p in command.source.points if p.sequence == command.effect_sequence]
+            return ('DUPLICATE' if len(events) == 1 and events[0].event_data == payload
+                    and observed and observed[0].price == command.observed_price else 'HELD')
+        if row.status is not RecommendationStatusEnum.PENDING or _crosses(verified, row.side) != (command.effect_sequence,):
+            return 'HELD'
+        if verified.points[-1].sequence != command.effect_sequence or verified.points[-1].price != command.observed_price:
+            return 'HELD'
+        row.status = RecommendationStatusEnum.ACTIVE
+        row.activated_at = command.at
+        session.add(RecommendationEvent(recommendation_id=row.id, event_type='FIXTURE_B_ENTRY', event_data=payload))
+        session.execute(text('update b_owner_fixture set checkpoint=:seq where id=:id'),
+                        {'id':row.id,'seq':command.effect_sequence})
+        return 'STAGED'
+
+
+@pytest.fixture
+def owner_case(factory):
+    with factory.begin() as s:
+        owner = UserRepository(s).find_or_create(telegram_id=3696011, first_name='Fixture')
+        row = Recommendation(public_ref='FIXTURE-B-OWNER', analyst_id=owner.id, asset='BTCUSDT', side='LONG',
+                             entry=100, stop_loss=90, targets=[], status=RecommendationStatusEnum.PENDING)
+        s.add(row); s.flush()
+        s.execute(text('create table if not exists b_owner_fixture(id int primary key, revision text, kind text, '
+                       'original_cut int, checkpoint int)'))
+        s.execute(text('truncate b_owner_fixture'))
+        s.execute(text("insert into b_owner_fixture values (:id,'rev1','BREAKOUT',100,101)"), {'id':row.id})
+        command = OwnerInput(row.id,'rev1','BREAKOUT',REQUEST,Decimal(100),102,Decimal(103),
+                             datetime(2026,12,12,12,tzinfo=timezone.utc))
+    return factory, command
+
+
+def _state(factory, command):
+    with factory() as s:
+        row = s.get(Recommendation, command.recommendation_id)
+        return (row.status, row.entry_activation_price, row.entry_activation_late,
+                s.scalar(text('select checkpoint from b_owner_fixture')), tuple(e.event_data for e in row.events))
+
+
+def test_lifecycle_owner_uses_caller_transaction_and_written_contract_price(owner_case, monkeypatch):
+    from capitalguard.application.services import lifecycle_service
+
+    factory, command = owner_case
+    api = OwnerContract(RecommendationRepository())
+    notifier = Mock(side_effect=AssertionError('owner stage has no dispatch'))
+    monkeypatch.setattr(lifecycle_service.LifecycleService, 'notify_reply', notifier)
+    pending = (RecommendationStatusEnum.PENDING, None, None, 101, ())
+    with factory() as s:
+        commit = Mock(side_effect=AssertionError('internal commit'))
+        with monkeypatch.context() as m:
+            m.setattr(s, 'commit', commit)
+            assert api.stage(s, command) == 'STAGED'
+        assert not commit.called and not notifier.called
+        assert _state(factory, command) == pending
+        s.rollback()
+    assert _state(factory, command) == pending
+    with factory.begin() as s:
+        assert api.stage(s, command) == 'STAGED'
+    with factory.begin() as s:
+        assert api.stage(s, command) == 'DUPLICATE'
+    status, h2_price, h2_late, checkpoint, events = _state(factory, command)
+    assert (status,h2_price,h2_late,checkpoint) == (RecommendationStatusEnum.ACTIVE,None,None,102)
+    assert len(events) == 1 and events[0]['contract_price'] == '100' and events[0]['observation_price'] == '103'
+
+
+@pytest.mark.parametrize('changed', [dict(accepted_kind='STOP_MARKET'), dict(accepted_kind='MARKET'),
+                                     dict(accepted_kind='LIMIT'), dict(accepted_kind=None), dict(revision='rev2'),
+                                     dict(accepted_price=Decimal(103)), dict(observed_price=Decimal(104))])
+def test_unsupported_type_or_unbound_terms_do_not_stage(owner_case, changed):
+    factory, command = owner_case
+    with factory.begin() as s:
+        assert OwnerContract(RecommendationRepository()).stage(s, replace(command, **changed)) == 'HELD'
+    assert _state(factory,command) == (RecommendationStatusEnum.PENDING,None,None,101,())
