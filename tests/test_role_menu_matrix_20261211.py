@@ -99,6 +99,7 @@ async def test_track_preserves_outcome_and_renders_owner_role(monkeypatch, entry
     monkeypatch.setattr(settings,'TELEGRAM_ADMIN_CHAT_ID','777')
     monkeypatch.setattr(cmd,'_check_channel_membership',AsyncMock(return_value=True))
     monkeypatch.setattr(cmd,'UserRepository',lambda _:NS(find_or_create=lambda **__:NS(is_active=True,user_type='TRADER')))
+    monkeypatch.setattr(menu,'read_committed_account',lambda _:NS(is_active=True,user_type='TRADER'))
     track = AsyncMock(return_value=result)
     monkeypatch.setattr(cmd,'get_service',lambda *_:NS(create_trade_from_recommendation=track))
     update = _update()
@@ -128,7 +129,7 @@ async def test_sync_targets_existing_language_override_and_fails_safe_on_read():
 @pytest.mark.parametrize('commit',[False,True])
 async def test_post_commit_refresh_only_for_target(monkeypatch, commit):
     sync = AsyncMock()
-    monkeypatch.setattr(menu,'sync_private_menu',sync)
+    monkeypatch.setattr(menu,'refresh_display',sync)
     bot = Mock()
     with Session() as session:
         session.begin()
@@ -137,7 +138,7 @@ async def test_post_commit_refresh_only_for_target(monkeypatch, commit):
         session.commit() if commit else session.rollback()
         await asyncio.sleep(0)
     if commit:
-        sync.assert_awaited_once_with(bot,222,reload_account=menu.read_committed_account)
+        sync.assert_awaited_once_with(bot,222,notify=True)
     else:
         sync.assert_not_awaited()
 
@@ -204,6 +205,7 @@ async def test_onboarding_displays_current_role_only_after_success(monkeypatch, 
     monkeypatch.setattr(settings,'TELEGRAM_ADMIN_CHAT_ID','777')
     monkeypatch.setattr(cmd,'_check_channel_membership',AsyncMock(return_value=verified))
     account = NS(is_active=False, user_type='ANALYST')
+    monkeypatch.setattr(menu,'read_committed_account',lambda _:account)
     monkeypatch.setattr(cmd,'UserRepository',lambda _:NS(find_or_create=lambda **__:account))
     bot = NS(set_my_commands=AsyncMock(),get_my_commands=AsyncMock(return_value=[]),send_message=AsyncMock())
     update = _update()
@@ -217,8 +219,9 @@ async def test_onboarding_displays_current_role_only_after_success(monkeypatch, 
         session.commit.assert_called_once()
     else:
         assert not account.is_active
-        bot.set_my_commands.assert_not_awaited()
-        bot.send_message.assert_not_awaited()
+        from telegram import ReplyKeyboardRemove
+        assert {x.command for x in bot.set_my_commands.await_args.args[0]} == {'start','help'}
+        assert isinstance(bot.send_message.await_args.kwargs['reply_markup'], ReplyKeyboardRemove)
         session.commit.assert_not_called()
 
 
@@ -226,6 +229,7 @@ async def test_onboarding_displays_current_role_only_after_success(monkeypatch, 
 @pytest.mark.parametrize('channels',[[], [NS(title='Fixture channel',is_active=True)]])
 async def test_empty_and_populated_channels_keep_same_owner_analyst_menu(monkeypatch, channels):
     monkeypatch.setattr(settings,'TELEGRAM_ADMIN_CHAT_ID','777')
+    monkeypatch.setattr(menu,'read_committed_account',lambda _:NS(is_active=True,user_type='ANALYST'))
     monkeypatch.setattr(cmd,'ChannelRepository',lambda _:NS(list_by_analyst=lambda *_,**__:channels))
     bot = NS(set_my_commands=AsyncMock(),get_my_commands=AsyncMock(return_value=[]))
     update = _update()
@@ -249,3 +253,56 @@ async def test_refresh_rechecks_committed_role_after_waiting_for_earlier_refresh
         bot.set_my_commands.assert_not_awaited()
     assert await task
     assert {cmd.command for cmd in bot.set_my_commands.await_args.args[0]} == {'start','help'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('active,role,expected,removed', [
+    (True,'ANALYST','newrec',False), (True,'TRADER','mytrades',False),
+    (False,'ANALYST',None,True), (True,'UNKNOWN',None,True),
+])
+async def test_committed_display_replaces_or_clears_both_surfaces(monkeypatch, active, role, expected, removed):
+    from telegram import ReplyKeyboardRemove
+    read = Mock(return_value=NS(is_active=active,user_type=role))
+    monkeypatch.setattr(menu,'read_committed_account',read)
+    monkeypatch.setattr(settings,'TELEGRAM_ADMIN_CHAT_ID','777')
+    bot = NS(set_my_commands=AsyncMock(),get_my_commands=AsyncMock(return_value=[1]),send_message=AsyncMock())
+    display, markup = await menu.refresh_display(bot,777,language='en',notify=True)
+    read.assert_called_once_with(777)
+    for call in bot.set_my_commands.await_args_list:
+        offered = {x.command for x in call.args[0]}
+        assert call.kwargs['scope'].chat_id == 777
+        assert ('newrec' in offered) is (expected == 'newrec')
+        assert ('mytrades' in offered) is (expected == 'mytrades')
+    assert isinstance(markup, ReplyKeyboardRemove) is removed
+    assert bot.send_message.await_args.kwargs['reply_markup'] is markup
+    if not removed:
+        assert '/admin' in _keys(markup)
+    else:
+        assert not display.analyst and not display.trader
+        view = menu.directory(display)
+        assert '<b>Analyst</b>' not in view and '<b>Trader</b>' not in view
+
+
+@pytest.mark.asyncio
+async def test_display_revalidates_persisted_role_before_rendering_instead_of_handler_snapshot(monkeypatch):
+    monkeypatch.setattr(menu,'read_committed_account',lambda _:NS(is_active=True,user_type='TRADER'))
+    update = _update()
+    bot = NS(set_my_commands=AsyncMock(),get_my_commands=AsyncMock(return_value=[]))
+    await inspect.unwrap(cmd._private_commands_cmd)(update,NS(bot=bot),None,NS(is_active=True,user_type='ANALYST'))
+    args = update.message.reply_html.await_args
+    assert '<b>Trader</b>' in args.args[0] and '/newrec' not in args.args[0]
+    assert '/channels' not in _keys(args.kwargs['reply_markup'])
+    assert 'mytrades' in {x.command for x in bot.set_my_commands.await_args.args[0]}
+
+
+@pytest.mark.asyncio
+async def test_inactive_menu_clears_keyboard_without_bypassing_existing_handler(monkeypatch):
+    from telegram import ReplyKeyboardRemove
+    monkeypatch.setattr(menu,'read_committed_account',lambda _:NS(is_active=False,user_type='ANALYST'))
+    handler = AsyncMock()
+    monkeypatch.setattr(cmd,'_private_commands_cmd',handler)
+    update = _update(uid=888)
+    bot = NS(set_my_commands=AsyncMock(), get_my_commands=AsyncMock(return_value=[]))
+    await cmd.commands_cmd(update,NS(bot=bot))
+    assert isinstance(update.message.reply_text.await_args.kwargs['reply_markup'],ReplyKeyboardRemove)
+    handler.assert_awaited_once()

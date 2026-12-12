@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse
 
-from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
+from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
 from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandler, filters, CallbackQueryHandler
 
 from capitalguard.infrastructure.db.uow import uow_transaction
@@ -66,13 +66,17 @@ def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False) -> 
 
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
-async def _present_menu(update, context, account):
+def keyboard_for_menu(menu):
+    if not menu.active or not (menu.analyst or menu.trader):
+        return ReplyKeyboardRemove()
+    return get_main_menu_keyboard(menu.analyst, menu.owner)
+
+
+async def _present_menu(update, context):
     user = role_menu.private_user(update)
     if user is None:
-        return None
-    menu = role_menu.menu_for(update, account)
-    await role_menu.sync_private_menu(context.bot, user.id, language=getattr(user, "language_code", None), account=account)
-    return get_main_menu_keyboard(menu.analyst, menu.owner) if menu.active else None
+        return role_menu.Menu(), None
+    return await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None))
 
 
 def get_portfolio_inline_keyboard() -> InlineKeyboardMarkup:
@@ -186,6 +190,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
             [InlineKeyboardButton("📢 Join Channel", url=invite_link)],
             [InlineKeyboardButton("🔄 Verify & Start", callback_data="verify_sub")]
         ])
+        if (private_user := role_menu.private_user(update)) is not None:
+            await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
         await update.message.reply_html(msg, reply_markup=kb)
         return
 
@@ -194,7 +200,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         db_user.is_active = True
         db_session.commit()
 
-    markup = await _present_menu(update, context, db_user)
+    menu, markup = await _present_menu(update, context)
 
     # 4. Handle Deep Links
     if context.args and context.args[0].startswith("track_"):
@@ -223,11 +229,10 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         return
 
     # 5. Welcome Message
-    is_analyst = (db_user.user_type == UserType.ANALYST)
     if role_menu.private_user(update) is None:
         await update.message.reply_text(role_menu.GROUP_GUIDE)
         return
-    role_title = "محلل 🎓" if is_analyst else "متداول 💼"
+    role_title = "محلل 🎓" if menu.analyst else "متداول 💼" if menu.trader else "غير محدد"
     welcome = (
         f"✅ <b>تم تفعيل الوصول</b>\n"
         f"👤 الحساب: <b>{_h(user.first_name)}</b>\n"
@@ -239,8 +244,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
 @uow_transaction
 @require_active_user
 async def _private_commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    markup = await _present_menu(update, context, db_user)
-    await update.message.reply_html(role_menu.directory(role_menu.menu_for(update, db_user)), reply_markup=markup)
+    menu, markup = kwargs['menu_display'] if 'menu_display' in kwargs else await _present_menu(update, context)
+    await update.message.reply_html(role_menu.directory(menu), reply_markup=markup)
 
 
 async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -248,7 +253,10 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.effective_message:
             await update.effective_message.reply_text(role_menu.GROUP_GUIDE)
         return
-    await _private_commands_cmd(update, context)
+    display = await _present_menu(update, context)
+    if not display[0].active:
+        await update.effective_message.reply_text('تحديث قائمة CapitalGuard.', reply_markup=display[1])
+    await _private_commands_cmd(update, context, menu_display=display)
 
 
 @uow_transaction
@@ -270,9 +278,11 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
             chat_id=user.id,
             text="🎉 <b>Verified!</b> Welcome to CapitalGuard.",
             parse_mode="HTML",
-            reply_markup=(await _present_menu(update, context, db_user))
+            reply_markup=(await _present_menu(update, context))[1]
         )
     else:
+        if (private_user := role_menu.private_user(update)) is not None:
+            await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
         await query.edit_message_text(
             text="❌ <b>Verification Failed.</b>\nPlease join the channel first.",
             reply_markup=query.message.reply_markup,
@@ -372,9 +382,9 @@ async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAUL
                 u.user_type = UserType.ANALYST.value
                 result = "✅ تمت الترقية."
         if result.startswith("✅"):
-            await role_menu.sync_private_menu(context.bot, target, reload_account=role_menu.read_committed_account)
+            _, markup = await role_menu.refresh_display(context.bot, target)
             try:
-                await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR)
+                await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR, reply_markup=markup)
             except Exception as exc:
                 log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
     else:
@@ -432,7 +442,7 @@ CHANNELS_EMPTY_TEXT = (
 @require_analyst_user
 async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
-    markup = await _present_menu(update, context, db_user)
+    _, markup = await _present_menu(update, context)
     if not channels:
         await update.message.reply_html(CHANNELS_EMPTY_TEXT, reply_markup=markup)
         return

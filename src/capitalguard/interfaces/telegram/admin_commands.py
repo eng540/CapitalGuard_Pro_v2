@@ -115,7 +115,7 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             text = '\n'.join(line for line in text.splitlines() if 'historical_' not in line and 'أي Forward' not in line)
         elif menu.analyst:
             text += '\n\n<b>دور الحساب: محلل</b>\n' + '\n'.join(role_menu.lines(role_menu.ANALYST))
-        else:
+        elif menu.trader:
             text += '\n\n<b>دور الحساب: متداول</b>\n' + '\n'.join(role_menu.lines(role_menu.PERSONAL))
     operations = {key: text for key, text in role_menu.ADMIN.items() if key not in {
         "admin", "grantaccess", "revokeaccess", "makeanalyst", "grantalpha", "setplan", "planusage", "backup"

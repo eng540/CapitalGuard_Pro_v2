@@ -41,6 +41,7 @@ class Menu:
     active: bool = False
     analyst: bool = False
     owner: bool = False
+    trader: bool = False
 
 
 def private_user(update):
@@ -57,7 +58,8 @@ def menu_for_id(telegram_id, account):
     owner = type(telegram_id) is int and telegram_id > 0 and configured == str(telegram_id)
     active = bool(getattr(account, 'is_active', False))
     role = getattr(account, 'user_type', None)
-    return Menu(True, active, active and getattr(role, 'value', role) == 'ANALYST', owner)
+    role = getattr(role, 'value', role)
+    return Menu(True, active, active and role == 'ANALYST', owner, active and role == 'TRADER')
 
 
 def menu_for(update, account):
@@ -70,7 +72,7 @@ def native_commands(menu=Menu()):
     if menu.private and menu.active:
         for key in ('commands', 'myportfolio', 'portfolio'):
             commands[key] = (COMMON | PERSONAL)[key]
-        keys = ('channels', 'newrec', 'pending') if menu.analyst else ('mytrades', 'channelportfolios', 'log', 'find_analysts')
+        keys = ('channels', 'newrec', 'pending') if menu.analyst else (('mytrades', 'channelportfolios', 'log', 'find_analysts') if menu.trader else ())
         for key in keys:
             commands[key] = (ANALYST | PERSONAL | COMMON)[key]
     if menu.private and menu.owner:
@@ -90,7 +92,7 @@ def directory(menu):
         result += ['', '<b>المشترك والشخصي</b>', *lines(COMMON | PERSONAL), 'My Logs · Tracked Signals']
         if menu.analyst:
             result += ['', '<b>Analyst</b>', *lines(ANALYST)]
-        else:
+        elif menu.trader:
             result += ['', '<b>Trader</b>', '/mytrades · صفقاتي', '/log · تسجيل صفقة شخصية']
         if menu.analyst or menu.owner:
             result += ['', '<b>المسار التاريخي</b>', *lines(HISTORICAL)]
@@ -104,34 +106,71 @@ _LOCKS = tuple(asyncio.Lock() for _ in range(64))
 _MENU_TASKS: set[asyncio.Task] = set()
 
 
-async def sync_private_menu(bot, telegram_id, *, language=None, account=None, reload_account=None):
+async def sync_private_menu(bot, telegram_id, *, language=None, reload_account=None):
     """Best-effort display sync. Never change account state or send a message."""
     if type(telegram_id) is not int or telegram_id <= 0:
         return False
+    if reload_account is None:
+        reload_account = read_committed_account
     async with _LOCKS[telegram_id % len(_LOCKS)]:
-        failed_read = False
-        if reload_account is not None:
+        menu, read_ok = persisted_menu(telegram_id, reload_account)
+        return await _set_native(bot, telegram_id, menu, language) and read_ok
+
+
+def persisted_menu(telegram_id, read=None):
+    try:
+        return menu_for_id(telegram_id, (read or read_committed_account)(telegram_id)), True
+    except Exception as exc:
+        log.warning('Menu account read failed: %s', type(exc).__name__)
+        return Menu(), False
+
+
+async def _set_native(bot, telegram_id, menu, language):
+    scope = BotCommandScopeChat(telegram_id)
+    language = str(language or '').split('-', 1)[0].lower()
+    languages = {'ar', 'en'}
+    if re.fullmatch('[a-z]{2}', language):
+        languages.add(language)
+    try:
+        await bot.set_my_commands(native_commands(menu), scope=scope)
+        for code in sorted(languages):
+            if await bot.get_my_commands(scope=scope, language_code=code):
+                await bot.set_my_commands(native_commands(menu), scope=scope, language_code=code)
+    except Exception as exc:
+        log.warning('Menu sync failed: %s', type(exc).__name__)
+        return False
+    return True
+
+
+async def refresh_display(bot, uid, *, language=None, notify=False):
+    """The same committed snapshot drives slash settings and the replacement keyboard."""
+    if type(uid) is not int or uid <= 0:
+        return Menu(), None
+    from .commands import keyboard_for_menu
+
+    async with _LOCKS[uid % len(_LOCKS)]:
+        menu, _ = persisted_menu(uid)
+        await _set_native(bot, uid, menu, language)
+        markup = keyboard_for_menu(menu)
+        if notify:
             try:
-                account = reload_account(telegram_id)
+                await bot.send_message(chat_id=uid, text='تحديث قائمة CapitalGuard.', reply_markup=markup)
             except Exception as exc:
-                log.warning('Menu account read failed: %s', type(exc).__name__)
-                failed_read = True
-        menu = Menu() if failed_read else menu_for_id(telegram_id, account)
-        scope = BotCommandScopeChat(telegram_id)
-        language = str(language or '').split('-', 1)[0].lower()
-        languages = {'ar', 'en'}
-        if re.fullmatch('[a-z]{2}', language):
-            languages.add(language)
+                log.warning('Menu keyboard refresh failed: %s', type(exc).__name__)
+        return menu, markup
+
+
+async def clear_display(bot, uid, *, language=None):
+    from telegram import ReplyKeyboardRemove
+
+    if type(uid) is not int or uid <= 0:
+        return
+    async with _LOCKS[uid % len(_LOCKS)]:
+        await _set_native(bot, uid, Menu(), language)
         try:
-            # Pin default first. Refresh known old language-specific overrides only if they exist.
-            await bot.set_my_commands(native_commands(menu), scope=scope)
-            for code in sorted(languages):
-                if await bot.get_my_commands(scope=scope, language_code=code):
-                    await bot.set_my_commands(native_commands(menu), scope=scope, language_code=code)
+            await bot.send_message(chat_id=uid, text='تحديث قائمة CapitalGuard.', reply_markup=ReplyKeyboardRemove())
         except Exception as exc:
-            log.warning('Menu sync failed: %s', type(exc).__name__)
-            return False
-        return not failed_read
+            log.warning('Menu keyboard removal failed: %s', type(exc).__name__)
 
 
 def read_committed_account(telegram_id):
@@ -162,7 +201,7 @@ def queue_after_commit(session, bot, target):
         if not state['cancelled'] and not _session.in_nested_transaction():
             state['cancelled'] = True
             task = asyncio.get_running_loop().create_task(
-                sync_private_menu(bot, target, reload_account=read_committed_account)
+                refresh_display(bot, target, notify=True)
             )
             _MENU_TASKS.add(task)
             task.add_done_callback(_MENU_TASKS.discard)
