@@ -6,6 +6,8 @@ caller owns commit, delivery and any publication authorization. No schema change
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 
 from sqlalchemy import select
 
@@ -32,15 +34,17 @@ def stage_partial(session, *, contract, intent, evidence):
     return _stage(session, contract=contract, intent=intent, evidence=evidence)
 
 
-def stage_final(session, *, contract, intent, evidence, closed_at):
+def stage_final(session, *, contract, intent, evidence, closed_at, record_notice_intent=False):
     """Stage a terminal close of exactly the remaining original size."""
+    if type(record_notice_intent) is not bool:
+        return IntakeResult(Status.REJECTED, 'INVALID_NOTICE_POLICY')
     if not isinstance(closed_at, datetime) or closed_at.utcoffset() is None:
         return IntakeResult(Status.REJECTED, 'INVALID_CLOSE_TIME')
     return _stage(session, contract=contract, intent=intent, evidence=evidence,
-                  closed_at=closed_at.astimezone(timezone.utc))
+                  closed_at=closed_at.astimezone(timezone.utc), record_notice_intent=record_notice_intent)
 
 
-def _stage(session, *, contract, intent, evidence, closed_at=None):
+def _stage(session, *, contract, intent, evidence, closed_at=None, record_notice_intent=False):
     if (type(contract) is not AcceptedNativeContract or type(contract.identity) is not RecommendationIdentity
             or not isinstance(contract.identity.reference, str) or not contract.identity.reference.strip()
             or not isinstance(contract.entry, Decimal) or not contract.entry.is_finite()
@@ -54,12 +58,18 @@ def _stage(session, *, contract, intent, evidence, closed_at=None):
     ).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if row is None or row.entry != contract.entry or row.side != contract.side:
         return IntakeResult(Status.REJECTED, 'IDENTITY_OR_BASIS_CHANGED')
+    # Journal intent only: no destination, runnable outbox row, or remote delivery.
+    notice = None
+    if record_notice_intent:
+        identity_data = json.dumps([contract.identity.reference, intent.key, 'V5C_RESULT_READY'], separators=(',', ':'))
+        notice = {'key': sha256(identity_data.encode()).hexdigest(), 'state': 'AWAITING_ROUTING'}
     prior = []
     for event in row.events:
         data = event.event_data or {}
         if event.event_type in (_EVENT, _FINAL) and data.get('key') == intent.key:
             want = _FINAL if closed_at is not None else _EVENT
-            if event.event_type != want or (closed_at is not None and data.get('closed_at') != closed_at.isoformat()):
+            if (event.event_type != want or data.get('notice_intent') != notice
+                    or (closed_at is not None and data.get('closed_at') != closed_at.isoformat())):
                 return IntakeResult(Status.REJECTED, 'CONFLICTING_EFFECT')
             try:
                 saved = ExitIntent(contract.identity, intent.key, Decimal(data['price']), Decimal(data['share']))
@@ -126,5 +136,6 @@ def _stage(session, *, contract, intent, evidence, closed_at=None):
         'weighted_contribution_pct': str(contribution),
         'weighted_closed_original_size_return_pct': str(cumulative),
         **({'closed_at': closed_at.isoformat()} if closed_at is not None else {}),
+        **({'notice_intent': notice} if notice is not None else {}),
     }))
     return result

@@ -122,3 +122,28 @@ def test_incomplete_legacy_exit_history_is_neither_overwritten_nor_repriced(db_s
     assert rejected.reason == 'INCOMPLETE_RETURN_HISTORY'
     assert snapshot(db_session, rec) == (D('75'), 1)
     assert db_session.query(RecommendationEvent).one().event_data == {'old_result':'3.14'}
+
+
+def test_notice_intent_is_an_atomic_journal_record_not_a_send(db_session, rec):
+    from datetime import datetime, timezone
+    from capitalguard.application.services.native_result_writer import stage_final
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+
+    final = replace(E, key='close', price=D('90'), original_share=D('100'))
+    def close(requested, evidence=Evidence.PROVEN):
+        return stage_final(db_session, contract=C, intent=final, evidence=evidence,
+                           closed_at=datetime(2026,12,12,tzinfo=timezone.utc), record_notice_intent=requested)
+    assert close(True, Evidence.INSUFFICIENT).status is Status.PENDING
+    assert snapshot(db_session, rec) == (D('100'), 0)
+    assert close(True).status is Status.READY
+    db_session.rollback()
+    assert snapshot(db_session, rec) == (D('100'), 0)
+    assert close(True).status is Status.READY
+    db_session.commit()
+    assert close(True).status is Status.DUPLICATE
+    assert close(False).reason == 'CONFLICTING_EFFECT'
+    row = db_session.query(RecommendationEvent).one().event_data
+    assert row['notice_intent']['state'] == 'AWAITING_ROUTING'
+    assert len(row['notice_intent']['key']) == 64
+    assert D(row['weighted_closed_original_size_return_pct']) == D('-10')
+    assert db_session.query(PublicationDelivery).count() == 0
