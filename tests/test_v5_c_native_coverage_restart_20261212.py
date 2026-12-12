@@ -37,10 +37,13 @@ def state(factory):
         digest = evaluation_terms_digest(s.query(Recommendation).one())
         s.execute(text('insert into native_checkpoint_fixture values (1,:rev,100,null,null,:terms)'),
                   {'rev': BASIS.revision, 'terms': digest})
+        s.execute(text('create table if not exists native_revision_fixture (id int primary key, revision bigint not null)'))
+        s.execute(text('truncate native_revision_fixture'))
+        s.execute(text('insert into native_revision_fixture values (1,1)'))
     return factory
 
 
-def _step(s, point, *, expected=BASIS, terminal=False):
+def _step(s, point, *, expected=BASIS, terminal=False, accepted_revision=None):
     row = s.execute(text('select revision,original_cut,seq,price,terms from native_checkpoint_fixture where id=1 for update')).one_or_none()
     cp = CoverageCheckpoint(replace(BASIS, revision=row.revision, original_cut=row.original_cut),
                             _point(row.seq, row.price) if row.seq is not None else None) if row else None
@@ -50,6 +53,13 @@ def _step(s, point, *, expected=BASIS, terminal=False):
     p = pending.last_point
     # Fixture rule: the first point at or above the target generates the named effect.
     if p.price >= E.price:
+        if accepted_revision is not None:
+            # Fixture admission/edits use checkpoint -> Recommendation -> revision.
+            s.query(Recommendation).with_for_update().one()
+            revision = s.scalar(text('select revision from native_revision_fixture where id=1 for update'))
+            if (type(accepted_revision) is not int or type(revision) is not int
+                    or revision != accepted_revision):
+                return Status.PENDING
         intent = replace(E, price=p.price, original_share=Decimal(100) if terminal else E.original_share)
         claim = replace(CLAIM, intent=intent, evaluated_terms=row.terms, evidence=replace(EVIDENCE, covered_through=p.sequence,
                                                               effect_sequence=p.sequence))
@@ -219,3 +229,43 @@ def test_terms_compare_observes_edit_committed_under_recommendation_lock(state):
             assert not future.done()
         assert future.result(6) is Status.PENDING
     assert _read(state) == ((100, 101), 100, 0)
+
+
+
+def _edit_stop_and_increment_revision(s, price):
+    s.execute(text('select id from native_checkpoint_fixture where id=1 for update')).one()
+    s.query(Recommendation).with_for_update().one().stop_loss = Decimal(price)
+    return s.scalar(text('update native_revision_fixture set revision=revision + 1 where id=1 returning revision'))
+
+
+def _revision_snapshot(factory):
+    with factory() as s:
+        return (s.scalar(text('select revision from native_revision_fixture where id=1')),
+                evaluation_terms_digest(s.query(Recommendation).one()))
+
+
+def test_edit_then_restore_same_terms_has_distinct_durable_revision(state):
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    before_rev, before_terms = _revision_snapshot(state)
+    assert before_rev == 1
+    with state.begin() as s:
+        assert _edit_stop_and_increment_revision(s, '95') == 2
+    with state.begin() as s:
+        assert _edit_stop_and_increment_revision(s, '90') == 3
+    # Discard connections. The tuple on reread is not an application-local counter.
+    state.kw['bind'].dispose()
+    assert _revision_snapshot(state) == (3, before_terms)
+    assert _submit(state, _point(102), accepted_revision=before_rev) is Status.PENDING
+    assert _read(state) == ((100, 101), 100, 0)
+
+
+def test_failed_edit_rolls_back_terms_and_revision_and_matching_effect_can_commit(state):
+    assert _submit(state, _point(101, '110')) is Advance.NEXT
+    before = _revision_snapshot(state)
+    with state() as s:
+        assert _edit_stop_and_increment_revision(s, '95') == 2
+        assert _revision_snapshot(state) == before
+        s.rollback()
+    assert _revision_snapshot(state) == before
+    assert _submit(state, _point(102), accepted_revision=before[0]) is Advance.NEXT
+    assert _read(state) == ((100, 102), 75, 1)
