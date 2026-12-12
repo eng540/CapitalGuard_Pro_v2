@@ -20,6 +20,7 @@ class Point:
     series: Series
     sequence: int
     price: Decimal
+    venue_ts_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class Request:
     committed_cut: int | None = None
     certificate: EmptyInterval | None = None
     checkpoint: int | None = None
+    eligible_at_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -53,16 +55,23 @@ def verify(request: Request) -> Verified | None:
                 or c.original_cut != r.original or c.covered_after != r.original
                 or c.covered_through != r.requested or c.eligible_ids):
             return None
+    if r.eligible_at_ms is not None and (type(r.eligible_at_ms) is not int or r.eligible_at_ms <= 0):
+        return None
     points: dict[int, Point] = {}
     for p in r.points:
         if (p.series != r.series or not r.requested < p.sequence <= r.through
                 or not p.price.is_finite() or p.price <= 0
+                or (r.eligible_at_ms is not None and (type(p.venue_ts_ms) is not int or p.venue_ts_ms < r.eligible_at_ms))
                 or (p.sequence in points and points[p.sequence] != p)):
             return None
         points[p.sequence] = p
     ordered = tuple(points[k] for k in sorted(points))
     if len(ordered) != r.through - r.requested or any(
         p.sequence != r.requested + i for i, p in enumerate(ordered, 1)
+    ):
+        return None
+    if r.eligible_at_ms is not None and any(
+        a.venue_ts_ms > b.venue_ts_ms for a, b in zip(ordered, ordered[1:])
     ):
         return None
     # Resume changes the output suffix only after original continuity was checked.
