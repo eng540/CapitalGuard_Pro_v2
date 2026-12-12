@@ -43,7 +43,7 @@ def state(factory):
     return factory
 
 
-def _step(s, point, *, expected=BASIS, terminal=False, claim_revision=None, enforce_revision=False):
+def _step(s, point, *, expected=BASIS, terminal=False, claim_revision=None, enforce_revision=False, share=None):
     row = s.execute(text('select revision,original_cut,seq,price,terms,accepted_revision from native_checkpoint_fixture where id=1 for update')).one_or_none()
     if enforce_revision:
         # Bound before *any* progress, even a point that produces no effect.
@@ -60,7 +60,9 @@ def _step(s, point, *, expected=BASIS, terminal=False, claim_revision=None, enfo
     p = pending.last_point
     # Fixture rule: the first point at or above the target generates the named effect.
     if p.price >= E.price:
-        intent = replace(E, price=p.price, original_share=Decimal(100) if terminal else E.original_share)
+        original_share = share if share is not None else (Decimal(100) if terminal else E.original_share)
+        intent = replace(E, key=f'fixture-terminal-{p.sequence}' if terminal else E.key,
+                         price=p.price, original_share=original_share)
         claim = replace(CLAIM, intent=intent, evaluated_terms=row.terms, evidence=replace(EVIDENCE, covered_through=p.sequence,
                                                               effect_sequence=p.sequence))
         when = datetime(2026, 12, 12, tzinfo=timezone.utc) if terminal else None
@@ -460,3 +462,27 @@ async def test_real_editor_writes_fixture_revision_before_outbox_commit(state, m
             connection.execute(text('drop table pg_temp.recommendations'))
             connection.execute(text('drop function pg_temp.revise_editor_fixture()'))
             connection.commit()
+
+
+def test_terminal_remainder_after_partial_is_weighted_and_retried_atomically(state):
+    revision = dict(enforce_revision=True, claim_revision=1)
+    assert _submit(state, _point(101), **revision) is Advance.NEXT  # +20% on 25% of original size
+    assert _read(state) == ((100, 101), 75, 1)
+    # The source point would qualify under the fixture rule; only its share is wrong.
+    assert _submit(state, _point(102, '130'), terminal=True, share=Decimal(74), **revision) is Status.REJECTED
+    assert _read(state) == ((100, 101), 75, 1)
+    with state() as s:
+        assert _step(s, _point(102, '130'), terminal=True, share=Decimal(75), **revision) is Advance.NEXT
+        assert _read(state) == ((100, 101), 75, 1)
+        s.rollback()
+    assert _read(state) == ((100, 101), 75, 1)
+    assert _submit(state, _point(102, '130'), terminal=True, share=Decimal(75), **revision) is Advance.NEXT
+    assert _submit(state, _point(102, '130'), terminal=True, share=Decimal(75), **revision) is Advance.DUPLICATE
+    assert _read(state) == ((100, 102), 0, 2)
+    with state() as s:
+        partial, final = s.query(RecommendationEvent).order_by(RecommendationEvent.id).all()
+        assert Decimal(partial.event_data['weighted_contribution_pct']) == Decimal(5)
+        assert Decimal(final.event_data['weighted_contribution_pct']) == Decimal('22.5')
+        assert Decimal(final.event_data['weighted_closed_original_size_return_pct']) == Decimal('27.5')
+        assert final.event_data['notice_intent']['state'] == 'AWAITING_ROUTING'
+        assert s.query(PublicationDelivery).count() == 0
