@@ -31,6 +31,14 @@ class StageBContinuity:
     predecessor: StageBPoint | None = None
 
 
+def _point_matches_series(point: StageBPoint, series: StageBSeries) -> bool:
+    return (isinstance(point, StageBPoint) and isinstance(point.series, StageBSeries)
+            and type(point.series.generation) is int and point.series == series
+            and type(point.sequence) is int and point.sequence >= 0
+            and type(point.venue_ts_ms) is int and point.venue_ts_ms > 0
+            and isinstance(point.price, Decimal) and point.price.is_finite() and point.price > 0)
+
+
 def verify_stage_b_continuity(
     *,
     series: StageBSeries,
@@ -57,11 +65,8 @@ def verify_stage_b_continuity(
         return None
 
     def in_scope(point: StageBPoint) -> bool:
-        return (isinstance(point, StageBPoint) and isinstance(point.series, StageBSeries)
-                and type(point.series.generation) is int and point.series == series
-                and type(point.sequence) is int and after < point.sequence <= through
-                and type(point.venue_ts_ms) is int and point.venue_ts_ms >= eligible_at_ms
-                and isinstance(point.price, Decimal) and point.price.is_finite() and point.price > 0)
+        return (_point_matches_series(point, series) and after < point.sequence <= through
+                and point.venue_ts_ms >= eligible_at_ms)
 
     if checkpoint is not None and not in_scope(checkpoint):
         return None
@@ -85,3 +90,44 @@ def verify_stage_b_continuity(
     if by_sequence.get(checkpoint.sequence) != checkpoint:
         return None
     return StageBContinuity(ordered[checkpoint.sequence - after:], checkpoint)
+
+
+@dataclass(frozen=True)
+class StageBEligibilityBoundary:
+    """A structurally verified cut, not proof that the series is authoritative."""
+
+    prior: StageBPoint
+    first_eligible: StageBPoint
+
+    @property
+    def exclusive_cut(self) -> int:
+        return self.prior.sequence
+
+
+def verify_stage_b_eligibility_boundary(
+    *,
+    series: StageBSeries,
+    eligible_at_ms: int,
+    prior: StageBPoint,
+    first_eligible: StageBPoint,
+) -> StageBEligibilityBoundary | None:
+    """Bracket the original time bound with adjacent points of one bound series.
+
+    Caller must provide the original durable time and an authoritative series
+    whose timestamps and sequence semantics support this check. A missing prior
+    point, time tie at the boundary, or skipped point proves no cut. This never
+    substitutes a restart checkpoint for the original eligibility evidence.
+    """
+    if (type(eligible_at_ms) is not int or eligible_at_ms <= 0
+            or not isinstance(prior, StageBPoint) or not isinstance(first_eligible, StageBPoint)
+            or type(prior.sequence) is not int or type(first_eligible.sequence) is not int
+            or type(prior.venue_ts_ms) is not int or type(first_eligible.venue_ts_ms) is not int
+            or not 0 < prior.venue_ts_ms < eligible_at_ms <= first_eligible.venue_ts_ms
+            or first_eligible.sequence != prior.sequence + 1):
+        return None
+    if (not _point_matches_series(prior, series)
+            or verify_stage_b_continuity(series=series, eligible_at_ms=eligible_at_ms,
+                                         after=prior.sequence, through=first_eligible.sequence,
+                                         points=(first_eligible,)) is None):
+        return None
+    return StageBEligibilityBoundary(prior, first_eligible)
