@@ -51,7 +51,7 @@ def _accept(factory, side='LONG', enabled=True):
 def _fixture(factory, rec_id, side, observed):
     with factory() as session:
         rec = session.get(Recommendation, rec_id)
-        assert rec.native_order_kind == 'BREAKOUT'
+        assert rec.native_order_kind in ('BREAKOUT', 'LIMIT')
         t = 1797182130123
         rev = rec.native_acceptance_revision
         source = 'binance-spot-individual-trade' if rec.market == 'Spot' else 'binance-um-individual-trade'
@@ -144,7 +144,7 @@ def test_single_native_writer_commits_status_and_evidence_once_after_rollback(fa
     with factory.begin() as session:
         session.get(Recommendation, rid).is_shadow = False
     def stage(session):
-        return life.stage_native_breakout_activation(session, rid, revision=stored.revision, evidence_item_id=rid,
+        return life.stage_native_stage_b_pending(session, rid, revision=stored.revision, evidence_item_id=rid,
                                                      stored=stored, window=window, points=points)
     with factory.begin() as session:
         assert not stage(session)  # Commit the original cut, with no effect.
@@ -175,21 +175,21 @@ def test_native_entry_checkpoints_only_consumed_point_not_unprocessed_horizon(fa
                 window=replace(window, through=13), points=points + (later,))
     repo = RecommendationRepository()
     with factory.begin() as session:
-        assert not LifecycleService(repo, None).stage_native_breakout_activation(session, rid, **args)
+        assert not LifecycleService(repo, None).stage_native_stage_b_pending(session, rid, **args)
     with factory() as session:
-        assert LifecycleService(repo, None).stage_native_breakout_activation(session, rid, **args)
+        assert LifecycleService(repo, None).stage_native_stage_b_pending(session, rid, **args)
         session.rollback()
     with factory() as session:
         assert session.get(Recommendation, rid).native_entry_progress['checkpoint'] is None
     with factory.begin() as session:
-        assert LifecycleService(repo, None).stage_native_breakout_activation(session, rid, **args)
+        assert LifecycleService(repo, None).stage_native_stage_b_pending(session, rid, **args)
     with factory.begin() as session:
         row = session.get(Recommendation, rid)
         saved = row.native_entry_progress
         assert saved['cut']['recommendation_id'] == rid and saved['verified_through'] == 13
         assert saved['checkpoint'] == {'sequence': 12, 'venue_ts_ms': points[-1].venue_ts_ms, 'price': '103'}
         assert saved['cut']['first_eligible']['sequence'] == 11 and saved['cut']['revision'] == stored.revision
-        assert not LifecycleService(repo, None).stage_native_breakout_activation(session, rid, **args)
+        assert not LifecycleService(repo, None).stage_native_stage_b_pending(session, rid, **args)
         assert row.native_entry_progress == saved
     assert len(_events(factory, rid)[2]) == 1
 
@@ -204,7 +204,7 @@ def test_mid_bucket_acceptance_never_skips_or_actuates_ambiguous_point(factory):
     life = LifecycleService(RecommendationRepository(), notifier=None)
 
     def stage(session, accepted, horizon, batch):
-        return life.stage_native_breakout_activation(session, rid, revision=stored.revision,
+        return life.stage_native_stage_b_pending(session, rid, revision=stored.revision,
                                                      evidence_item_id=rid, stored=accepted,
                                                      window=horizon, points=batch)
 
@@ -237,7 +237,7 @@ def test_persisted_bound_reloads_after_restart_and_rejects_replacement(factory):
     cut, horizon, (first, second) = _fixture(factory, rid, 'LONG', '103')
 
     def apply(session, stored=cut, window=horizon, batch=(first, second)):
-        return LifecycleService(RecommendationRepository(), notifier=None).stage_native_breakout_activation(
+        return LifecycleService(RecommendationRepository(), notifier=None).stage_native_stage_b_pending(
             session, rid, revision=cut.revision, evidence_item_id=rid, stored=stored, window=window, points=batch)
 
     with factory() as session:
@@ -290,3 +290,51 @@ def test_persisted_bound_reloads_after_restart_and_rejects_replacement(factory):
         assert progress['cut'] == saved['cut'] and progress['bound_prefix_sha256'] == saved['bound_prefix_sha256']
         assert progress['checkpoint']['sequence'] == 12 and progress['verified_through'] == 13
     assert len(_events(factory, rid)[2]) == 1
+
+
+@pytest.mark.parametrize('side,stop_price,first,second,expected', [
+    ('LONG', '90', '89', '100', 'INVALIDATED'),
+    ('SHORT', '110', '111', '100', 'INVALIDATED'),
+    ('LONG', '90', '100', '89', 'ACTIVATED'),
+    ('SHORT', '110', '100', '111', 'ACTIVATED'),
+    ('LONG', '90', '89', '102', None),
+])
+def test_native_limit_requires_strictly_proven_stop_before_exact_entry(factory, side, stop_price, first, second, expected):
+    rid = _accept(factory, side)
+    with factory.begin() as session:
+        row = session.get(Recommendation, rid)
+        # An explicitly marked fixture, not a legacy LIMIT and not a new intake route.
+        row.native_order_kind = 'LIMIT'
+        row.is_shadow = False
+        assert row.stop_loss == Decimal(stop_price)
+    stored, window, (a, b) = _fixture(factory, rid, side, second)
+    a = replace(a, price=Decimal(first))
+    stored = replace(stored, original=replace(stored.original, first_eligible=a))
+    life = LifecycleService(RecommendationRepository(), notifier=None)
+
+    def stage(session, pts=(a, b)):
+        return life.stage_native_stage_b_pending(session, rid, revision=stored.revision,
+                                                evidence_item_id=rid, stored=stored, window=window, points=pts)
+
+    with factory.begin() as session:
+        assert not stage(session, (b,))
+        assert session.get(Recommendation, rid).native_entry_progress is None
+        assert not stage(session)
+    with factory() as session:
+        assert stage(session) is (expected is not None)
+        session.rollback()
+    with factory.begin() as session:
+        assert stage(session) is (expected is not None)
+    with factory.begin() as session:
+        assert not stage(session)
+        row = session.get(Recommendation, rid)
+        events = [e for e in row.events if e.event_type in ('ACTIVATED', 'INVALIDATED', 'FINAL_CLOSE')]
+        assert [event.event_type for event in events] == ([expected] if expected is not None else [])
+        assert row.exit_price is None
+        if expected == 'INVALIDATED':
+            assert row.status is RecommendationStatusEnum.CLOSED and row.activated_at is None
+            assert events[0].event_data['later_entry_sequence'] == 12
+        elif expected == 'ACTIVATED':
+            assert row.status is RecommendationStatusEnum.ACTIVE and row.native_entry_progress['checkpoint']['sequence'] == 11
+        else:
+            assert row.status is RecommendationStatusEnum.PENDING and row.native_entry_progress['checkpoint'] is None

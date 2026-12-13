@@ -126,3 +126,56 @@ def _native_pre_entry_stop_invalidates(*, new_policy: bool, order_kind: str, pro
     return (new_policy is True and order_kind == "LIMIT" and proof is not None
             and type(proof.stop_sequence) is int and type(proof.entry_sequence) is int
             and 0 <= proof.stop_sequence < proof.entry_sequence)
+
+
+
+def find_stage_b_pre_entry_stop(*, points: tuple[StageBPoint, ...], side: str,
+                                  entry: StageBEntryEvidence, stop: Decimal) -> StageBPoint | None:
+    """Choose the first proved stop strictly before LIMIT entry in a verified full prefix."""
+    for point in points:
+        if point.sequence >= entry.observation.sequence:
+            break
+        if _stop_reached(side, point.price, stop):
+            return point
+    return None
+
+
+def _stop_reached(side: str, price: Decimal, stop: Decimal) -> bool:
+    return (side == 'LONG' and price <= stop) or (side == 'SHORT' and price >= stop)
+
+
+@dataclass(frozen=True)
+class StageBExitEvidence:
+    kind: str
+    observation: StageBPoint
+    written_price: Decimal
+    target_index: int | None = None
+
+
+def find_stage_b_exit_evidence(*, points: tuple[StageBPoint, ...], side: str, stop: Decimal,
+                               pending_targets: tuple[tuple[int, Decimal], ...]) -> tuple[StageBExitEvidence, ...] | None:
+    """Plan written-price milestones over a recovered suffix, with no DB side effects.
+
+    The caller must verify the original cut, coverage and exact consumed predecessor.
+    Conflicting levels have no safe ordering at one observation. A stop terminates
+    the plan; the writer owns share accounting and may terminate it earlier.
+    """
+    if (side not in ('LONG', 'SHORT') or not isinstance(stop, Decimal) or not stop.is_finite() or stop <= 0
+            or any(type(idx) is not int or idx < 1 or not isinstance(price, Decimal) or not price.is_finite()
+                   or price <= 0 or _stop_reached(side, price, stop) for idx, price in pending_targets)
+            or any(aidx >= bidx or (ap >= bp if side == 'LONG' else ap <= bp)
+                   for (aidx, ap), (bidx, bp) in zip(pending_targets, pending_targets[1:]))):
+        return None
+    result = []
+    next_target = 0
+    for point in points:
+        if _stop_reached(side, point.price, stop):
+            result.append(StageBExitEvidence('STOP', point, stop))
+            break
+        while next_target < len(pending_targets):
+            idx, price = pending_targets[next_target]
+            if (side == 'LONG' and point.price < price) or (side == 'SHORT' and point.price > price):
+                break
+            result.append(StageBExitEvidence('TARGET', point, price, idx))
+            next_target += 1
+    return tuple(result)

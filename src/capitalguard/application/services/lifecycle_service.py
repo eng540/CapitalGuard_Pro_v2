@@ -1144,14 +1144,16 @@ class LifecycleService:
                      rec.id, None, price, s, "SL_HIT", rebuild_alerts=False
                  )
 
-    def stage_native_breakout_activation(self, session: Session, item_id: int, *, revision: str,
+    def stage_native_stage_b_pending(self, session: Session, item_id: int, *, revision: str,
                                         evidence_item_id: int, stored, window, points) -> bool:
         """Bind the original cut without effect, then stage entry on a later committed read.
 
-        `True` means activation staged; `False` may have staged a no-effect bind.
+        `True` means a pending transition was staged; `False` may have staged a no-effect bind.
         The caller commits the bind before the next evaluation, as for other writes.
         """
-        from capitalguard.application.services.native_stage_b_evidence import find_stage_b_entry_evidence
+        from capitalguard.application.services.native_stage_b_evidence import (
+            find_stage_b_entry_evidence, find_stage_b_pre_entry_stop,
+        )
         from capitalguard.application.services.native_stage_b_recovery import (
             recover_stage_b_acceptance, StageBStoredAcceptance, stage_b_eligibility_limits,
         )
@@ -1165,9 +1167,9 @@ class LifecycleService:
         # the winning bind or activate a row another transaction has advanced.
         session.refresh(rec, attribute_names=['status', 'is_shadow', 'native_order_kind', 'native_price_policy',
                                               'native_entry_progress', 'native_acceptance_revision',
-                                              'native_eligible_at', 'market', 'asset', 'side', 'entry'])
+                                              'native_eligible_at', 'market', 'asset', 'side', 'entry', 'stop_loss'])
         if (rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
-                or rec.native_order_kind != 'BREAKOUT' or rec.native_price_policy != 'WRITTEN_FIXED'
+                or rec.native_order_kind not in ('BREAKOUT', 'LIMIT') or rec.native_price_policy != 'WRITTEN_FIXED'
                 or not isinstance(stored, StageBStoredAcceptance)
                 or not revision or rec.native_acceptance_revision != revision or stored.revision != revision):
             return False
@@ -1225,19 +1227,36 @@ class LifecycleService:
         if item_id in bound_here:
             return False
         cut = previous['cut']
+        kind = rec.native_order_kind
+        if kind == 'LIMIT' and (not isinstance(rec.entry, Decimal) or not rec.entry.is_finite()
+                               or not isinstance(rec.stop_loss, Decimal) or not rec.stop_loss.is_finite()
+                               or rec.stop_loss <= 0 or rec.side not in ('LONG', 'SHORT')
+                               or (rec.stop_loss >= rec.entry if rec.side == 'LONG' else rec.stop_loss <= rec.entry)):
+            return False
         evidence = find_stage_b_entry_evidence(
             series=stored.series, eligible_at_ms=cut['eligible_at_ms'], after=cut['prior']['sequence'],
-            through=window.through, points=recovered.points, side=rec.side, entry=rec.entry, order_kind='BREAKOUT',
+            through=window.through, points=recovered.points, side=rec.side, entry=rec.entry, order_kind=kind,
         )
         if evidence is None:
             return False
 
+        stop = (find_stage_b_pre_entry_stop(points=recovered.points, side=rec.side,
+                                            entry=evidence, stop=rec.stop_loss) if kind == 'LIMIT' else None)
+        terminal_point = stop if stop is not None else evidence.observation
+        rec.native_entry_progress = {**previous, 'verified_through': window.through,
+                                     'checkpoint': point_record(terminal_point)}
+        if stop is not None:
+            self._stage_pending_recommendation_invalidation(session, rec, {
+                'mode': 'NATIVE_LIMIT', 'revision': revision, 'sequence': stop.sequence,
+                'venue_ts_ms': stop.venue_ts_ms, 'observation_price': str(stop.price),
+                'later_entry_sequence': evidence.observation.sequence,
+            })
+            return True
+
         # The horizon was verified, but points after the entry decision have
         # not been consumed by a target/stop evaluator. Do not checkpoint them.
-        rec.native_entry_progress = {**previous, 'verified_through': window.through,
-                                     'checkpoint': point_record(evidence.observation)}
         self._stage_pending_recommendation_activation(session, rec, {
-            'mode': 'NATIVE_BREAKOUT', 'revision': revision, 'contract_price': str(evidence.written_price),
+            'mode': f'NATIVE_{kind}', 'revision': revision, 'contract_price': str(evidence.written_price),
             'observation_price': str(evidence.observation.price), 'sequence': evidence.observation.sequence,
             'venue_ts_ms': evidence.observation.venue_ts_ms, 'exact_touch': evidence.exact_touch,
             'verified_through': window.through,
@@ -1270,17 +1289,17 @@ class LifecycleService:
             await self.notify_reply(rec.id, "▶️ ACTIVE!", db_session=s)
             await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
 
+    @staticmethod
+    def _stage_pending_recommendation_invalidation(session: Session, rec: Recommendation, event_data: dict) -> None:
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.closed_at = datetime.now(timezone.utc)
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='INVALIDATED', event_data=event_data))
+
     async def process_invalidation_event(self, item_id: int):
          with session_scope() as s:
              rec = self.repo.get_for_update(s, item_id)
              if rec and rec.status == RecommendationStatusEnum.PENDING and getattr(rec, 'native_order_kind', None) is None:
-                 rec.status = RecommendationStatusEnum.CLOSED
-                 rec.closed_at = datetime.now(timezone.utc)
-                 s.add(RecommendationEvent(
-                     recommendation_id=rec.id, 
-                     event_type="INVALIDATED",
-                     event_data={"mode": "AUTO"},
-                 ))
+                 self._stage_pending_recommendation_invalidation(s, rec, {"mode": "AUTO"})
                  
                  # ✅ FIXED: Added await (from v106)
                  await self.notify_reply(rec.id, f"❌ Invalidated", db_session=s)

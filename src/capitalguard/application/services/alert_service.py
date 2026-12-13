@@ -1697,7 +1697,7 @@ class AlertService:
                         if evidence is not None:
                             evidence_item_id, stored, window, points = evidence
                             with session_scope() as session:
-                                applied = self.lifecycle_service.stage_native_breakout_activation(
+                                applied = self.lifecycle_service.stage_native_stage_b_pending(
                                     session, item_id, revision=revision, evidence_item_id=evidence_item_id,
                                     stored=stored, window=window, points=points)
                             if applied:
