@@ -164,6 +164,27 @@ jobs:
           if skipped or tests < 20:
               sys.exit(f"PG step 1 must run every test (tests={tests}, skipped={skipped})")
           PY
+      - name: Run Stage B PostgreSQL contract models (no live integration)
+        timeout-minutes: 4
+        run: |
+          pytest -q -rsx -p no:cacheprovider --junitxml=pg_stage_b.xml \
+            tests/test_native_stage_b_lifecycle_owner_contract_20261212.py \
+            tests/test_native_stage_b_persisted_resume_20261212.py
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse("pg_stage_b.xml").getroot()
+          cases = root.findall(".//testcase")
+          expected = {
+              "tests.test_native_stage_b_lifecycle_owner_contract_20261212": 20,
+              "tests.test_native_stage_b_persisted_resume_20261212": 6,
+          }
+          for module, minimum in expected.items():
+              found = [case for case in cases if case.get("classname") == module]
+              skipped = sum(case.find("skipped") is not None for case in found)
+              print(f"{module}: {len(found)} tests, {skipped} skipped")
+              if skipped or len(found) < minimum:
+                  sys.exit(f"Stage B contract did not execute: {module}")
+          PY
       - name: Run PostgreSQL tests (migrations, dump/restore)
         # Diagnosis of an intermittent hang seen twice in this step (never in 30+ earlier runs): bound it, and dump
         # what the server was doing if it is cancelled or fails. Nothing about the tests themselves changes.
