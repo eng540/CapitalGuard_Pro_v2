@@ -1253,13 +1253,17 @@ class AlertService:
         except Exception as _e:
             log.error("reseed_engine_state_for_recommendation failed for rec %s (%s)", getattr(rec, "id", None), type(_e).__name__)
 
-    async def add_trigger_data(self, item_data: Dict[str, Any]) -> None:
+    async def add_trigger_data(self, item_data: Dict[str, Any], *, required: bool = False) -> None:
         if not item_data:
+            if required:
+                raise ValueError("Missing native trigger data")
             return
         item_id   = item_data.get("id")
         item_type = item_data.get("item_type")
         asset     = item_data.get("asset")
         if not asset:
+            if required:
+                raise ValueError("Missing native trigger asset")
             log.error("add_trigger_data: missing asset for item %s", item_id)
             return
         key = f"{asset.upper()}:{index_market(item_data.get('market', 'Futures'))}"
@@ -1272,6 +1276,8 @@ class AlertService:
                 with self._sync_lock:
                     self._add_trigger_unsafe(key, item_data, item_id, item_type)
         except Exception as _e:
+            if required:
+                raise
             log.error("add_trigger_data failed for %s (%s)", item_id, type(_e).__name__)
 
     def _add_trigger_unsafe(self, key, item_data, item_id, item_type):

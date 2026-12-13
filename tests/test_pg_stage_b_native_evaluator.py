@@ -10,7 +10,7 @@ import asyncio
 import pytest
 from sqlalchemy import text
 
-from capitalguard.application.services import alert_service
+from capitalguard.application.services import alert_service, creation_service
 from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.creation_service import CreationService, RecommendationValidationError
 from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -43,7 +43,7 @@ def _accept(factory, side='LONG', enabled=True):
 def _fixture(factory, rec_id, side, observed):
     with factory() as session:
         rec = session.get(Recommendation, rec_id)
-        assert not rec.is_shadow and rec.native_order_kind == 'BREAKOUT'
+        assert rec.native_order_kind == 'BREAKOUT'
         t = int(rec.native_eligible_at.timestamp() * 1000)
         rev = rec.native_acceptance_revision
         series = StageBSeries('fixture', rec.market, rec.asset, 'TRADE', 1)
@@ -69,7 +69,8 @@ def test_real_creation_and_core_evaluator_apply_native_entry_at_written_price(fa
     life = LifecycleService(RecommendationRepository(), notifier=None)
     alerts = AlertService(life, None, life.repo, None)
     with factory() as session:
-        trigger = life.repo.list_all_active_triggers_data(session)[0]
+        assert life.repo.list_all_active_triggers_data(session) == []
+        trigger = alerts.build_trigger_data_from_orm(life.repo.get(session, rid))
     assert trigger['native_acceptance_revision'] == stored.revision
 
     @contextmanager
@@ -89,6 +90,21 @@ def test_real_creation_and_core_evaluator_apply_native_entry_at_written_price(fa
         assert asyncio.run(evaluate()) == []
         assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
     owner.return_value = (rid, stored, window, points)
+    asyncio.run(evaluate())
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+    user_id = trigger['user_db_id']
+    service = CreationService(life.repo, None, None, None)
+    service.alert_service = alerts
+    service._notify_user_trade_update = AsyncMock()
+    announce = AsyncMock(side_effect=RuntimeError('fixture handoff failure'))
+    monkeypatch.setattr(creation_service, 'session_scope', db)
+    monkeypatch.setattr(creation_service, '_publish_symbol_event', announce)
+    alerts.add_trigger_data = AsyncMock()
+    assert asyncio.run(service._activate_once(rid, user_id)) is False
+    asyncio.run(evaluate())
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+    announce.side_effect = None
+    assert asyncio.run(service._activate_once(rid, user_id)) is True
     asyncio.run(evaluate()); asyncio.run(evaluate())
     status, h2, events = _events(factory, rid)
     assert status == RecommendationStatusEnum.ACTIVE and h2 is None and len(events) == 1
@@ -106,6 +122,9 @@ def test_single_native_writer_commits_status_and_evidence_once_after_rollback(fa
     rid = _accept(factory)
     stored, window, points = _fixture(factory, rid, 'LONG', '103')
     life = LifecycleService(RecommendationRepository(), notifier=None)
+    # The separate native evaluator tests execute the actual follow-up. Here only the writer is under test.
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
     def stage(session):
         return life.stage_native_breakout_activation(session, rid, revision=stored.revision, evidence_item_id=rid,
                                                      stored=stored, window=window, points=points)
