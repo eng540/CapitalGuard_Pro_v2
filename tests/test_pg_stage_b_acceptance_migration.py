@@ -58,3 +58,37 @@ def test_downgrade_refuses_to_erase_even_one_populated_field(cfg, field, value):
     assert _rows(eng) == before
     with eng.connect() as conn:
         assert conn.scalar(text('SELECT version_num FROM alembic_version')) == NEW
+
+
+def test_compatible_bootstrap_retains_revision_and_native_values(cfg, tmp_path):
+    from pathlib import Path
+    from shutil import copytree
+
+    from alembic.config import Config
+    from alembic.util.exc import CommandError
+
+    c, eng = cfg
+    command.upgrade(c, NEW)
+    _seed(eng)
+    with eng.begin() as conn:
+        conn.execute(text("UPDATE recommendations SET native_order_kind='BREAKOUT', "
+                          "native_price_policy='WRITTEN_FIXED', native_acceptance_revision='fixture', "
+                          "native_eligible_at='2026-12-13T10:00:00Z' WHERE id=1"))
+    before = _rows(eng)
+
+    # Reconstruct the pre-#715 Alembic graph; the review head makes no other graph changes.
+    old_path = tmp_path / 'base_alembic'
+    copytree(Path(c.get_main_option('script_location')), old_path,
+             ignore=lambda _path, names: {'20261213_add_stage_b_acceptance.py', '__pycache__'} & set(names))
+    old_boot = Config(c.config_file_name)
+    old_boot.set_main_option('script_location', str(old_path))
+    with pytest.raises(CommandError, match='Can.t locate revision identified by'):
+        command.upgrade(old_boot, 'head')  # Same Alembic command as the old entrypoint.
+    assert _rows(eng) == before
+
+    # A schema-compatible rollback candidate retains the migration on the old
+    # behavior baseline. Its startup command is a no-op on the migrated database.
+    command.upgrade(c, 'head')
+    assert _rows(eng) == before
+    with eng.connect() as conn:
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == NEW
