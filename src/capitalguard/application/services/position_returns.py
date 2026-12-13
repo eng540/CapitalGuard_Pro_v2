@@ -6,6 +6,8 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Optional, Sequence
 
+from capitalguard.domain.financial_metrics import price_return_pct as _canonical_price_return_pct
+
 LEGACY = "LEGACY_NO_EXITS"
 WEIGHTED = "WEIGHTED_EXITS"
 INCOMPLETE = "EXITS_INCOMPLETE"
@@ -20,11 +22,8 @@ def _d(v: Any) -> Optional[Decimal]:
 
 
 def price_return_pct(entry: Any, exit_price: Any, side: str) -> Optional[Decimal]:
-    e, x = _d(entry), _d(exit_price)
-    if not e or e <= 0 or x is None or x <= 0:
-        return None
-    r = (x - e) / e * 100
-    return -r if str(side).upper() == "SHORT" else r
+    """Ledger prices use the canonical strict price-return contract."""
+    return _canonical_price_return_pct(entry, exit_price, side, strict=True)
 
 
 def position_result(entry: Any, side: str, exits: Optional[Sequence[dict]], leverage: Any = None) -> dict:

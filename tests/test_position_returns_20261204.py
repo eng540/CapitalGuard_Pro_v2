@@ -62,3 +62,19 @@ def test_close_fields_no_partial_equals_old_value_and_gaps_keep_old_pnl():
     assert g["pnl_basis"] == INCOMPLETE and g["pnl_percentage"] == D(20)
     h = close_fields(D(100), "LONG", [NS(event_type="TP1_HIT", event_data={}, event_timestamp=None, id=1)], D(120), D(100), current_pnl=D(20))
     assert h["pnl_basis"] == INCOMPLETE and h["pnl_percentage"] == D(20)
+
+
+
+def test_weighted_exit_rejects_unknown_side_instead_of_treating_it_as_long():
+    r = pr('100', 'UNKNOWN', [{'price': '110', 'pct': 100}])
+    assert r['basis'] == INCOMPLETE
+    assert r['weighted_price_return_pct'] is None and r['last_exit_price_return_pct'] is None
+
+
+def test_strict_ledger_does_not_change_the_legacy_price_fallback():
+    from capitalguard.application.services.position_returns import price_return_pct as ledger_return
+    from capitalguard.domain.financial_metrics import price_return_pct as legacy_return
+
+    assert ledger_return('100', '0', 'LONG') is None
+    assert legacy_return('100', '0', 'LONG') == D('-100')
+    assert ledger_return('100', '111', 'SHORT') == D('-11')
