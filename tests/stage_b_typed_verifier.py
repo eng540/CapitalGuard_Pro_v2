@@ -2,6 +2,10 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
+from capitalguard.application.services.native_stage_b_recovery import (
+    StageBPoint, StageBSeries, verify_stage_b_continuity,
+)
+
 Series = tuple[str, str, str, str, int]
 
 
@@ -58,13 +62,29 @@ def verify(request: Request) -> Verified | None:
                 or c.original_cut != r.original or c.covered_after != r.original
                 or c.covered_through != r.requested or c.eligible_ids):
             return None
-    if r.eligible_at_ms is not None and (type(r.eligible_at_ms) is not int or r.eligible_at_ms <= 0):
+    if r.checkpoint is not None and (type(r.checkpoint) is not int or not r.requested <= r.checkpoint <= r.through):
         return None
+    if r.eligible_at_ms is not None:
+        # Timed fixtures, including the PostgreSQL model, exercise the real
+        # continuity primitive after checking synthetic attestations here.
+        recovered = verify_stage_b_continuity(
+            series=StageBSeries(*r.series), eligible_at_ms=r.eligible_at_ms,
+            after=r.requested, through=r.through,
+            points=tuple(StageBPoint(StageBSeries(*p.series), p.sequence, p.price, p.venue_ts_ms) for p in r.points),
+        )
+        if recovered is None:
+            return None
+        ordered = tuple(Point(r.series, p.sequence, p.price, p.venue_ts_ms) for p in recovered.points)
+        if r.checkpoint is None or r.checkpoint == r.requested:
+            return Verified(r.requested, ordered)
+        count = r.checkpoint - r.requested
+        return Verified(r.requested, ordered[count:], ordered[count - 1])
+    # Earlier abstract fixtures intentionally have no source times and cannot
+    # exercise the timed primitive or describe a usable live input.
     points: dict[int, Point] = {}
     for p in r.points:
         if (p.series != r.series or type(p.sequence) is not int or not r.requested < p.sequence <= r.through
                 or not isinstance(p.price, Decimal) or not p.price.is_finite() or p.price <= 0
-                or (r.eligible_at_ms is not None and (type(p.venue_ts_ms) is not int or p.venue_ts_ms < r.eligible_at_ms))
                 or (p.sequence in points and points[p.sequence] != p)):
             return None
         points[p.sequence] = p
@@ -73,15 +93,9 @@ def verify(request: Request) -> Verified | None:
         p.sequence != r.requested + i for i, p in enumerate(ordered, 1)
     ):
         return None
-    if r.eligible_at_ms is not None and any(
-        a.venue_ts_ms > b.venue_ts_ms for a, b in zip(ordered, ordered[1:])
-    ):
-        return None
     # Resume changes the output suffix only after original continuity was checked.
     predecessor = None
     if r.checkpoint is not None:
-        if type(r.checkpoint) is not int or not r.requested <= r.checkpoint <= r.through:
-            return None
         predecessor = points.get(r.checkpoint) if r.checkpoint > r.requested else None
         ordered = tuple(p for p in ordered if p.sequence > r.checkpoint)
     return Verified(r.requested, ordered, predecessor)
