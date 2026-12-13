@@ -3,6 +3,10 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional
 
+from capitalguard.application.services.native_stage_b_recovery import (
+    StageBPoint, StageBSeries, verify_stage_b_continuity,
+)
+
 
 @dataclass(frozen=True)
 class _BreakoutTradePoint:
@@ -49,9 +53,56 @@ def _has_native_breakout_cross_without_touch(
             return False
     if after.sequence != before.sequence + 1 or after.venue_ts_ms < before.venue_ts_ms:
         return False
-    if side == "LONG":
-        return before.price < entry < after.price
-    return before.price > entry > after.price
+    return _strict_cross(before.price, after.price, entry, side)
+
+
+def _strict_cross(before: Decimal, after: Decimal, entry: Decimal, side: str) -> bool:
+    return (side == "LONG" and before < entry < after) or (side == "SHORT" and before > entry > after)
+
+
+@dataclass(frozen=True)
+class StageBEntryEvidence:
+    observation: StageBPoint
+    written_price: Decimal
+    exact_touch: bool
+
+
+def find_stage_b_entry_evidence(
+    *,
+    series: StageBSeries,
+    eligible_at_ms: int,
+    after: int,
+    through: int,
+    points: tuple[StageBPoint, ...],
+    side: str,
+    entry: Decimal,
+    order_kind: str,
+) -> StageBEntryEvidence | None:
+    """Find the first entry evidence in a complete, already bound interval.
+
+    `after` must be the original validated cut or an independently attested
+    empty-prefix boundary. Never pass a progress checkpoint as the cut. The
+    caller must separately approve the market source and point representation.
+    This result is not an activation decision: in particular, LIMIT can still
+    be invalidated by separately proven pre-entry stop order. No effects here.
+    """
+    if (order_kind not in ("BREAKOUT", "LIMIT") or side not in ("LONG", "SHORT")
+            or not isinstance(series, StageBSeries) or series.price_type != "TRADE"
+            or not isinstance(entry, Decimal) or not entry.is_finite() or entry <= 0):
+        return None
+    ordered = verify_stage_b_continuity(
+        series=series, eligible_at_ms=eligible_at_ms, after=after, through=through, points=points,
+    )
+    if ordered is None:
+        return None
+    previous = None
+    for point in ordered.points:
+        if point.price == entry:
+            return StageBEntryEvidence(point, entry, exact_touch=True)
+        if order_kind == "BREAKOUT" and previous is not None and _strict_cross(previous.price, point.price, entry, side):
+            return StageBEntryEvidence(point, entry, exact_touch=False)
+        previous = point
+    return None
 
 
 @dataclass(frozen=True)
