@@ -1,0 +1,147 @@
+{
+  "btc_linear_4h": {
+    "expect": "ok",
+    "asset": "BTCUSDT",
+    "timeframe": "4h",
+    "title_bar": "BTCUSDT \u00b7 4h \u00b7 Binance Futures",
+    "watermarks": [],
+    "yscale": "linear",
+    "ticks": [
+      {
+        "pixel_y": 288.27,
+        "price": "59000"
+      },
+      {
+        "pixel_y": 225.04,
+        "price": "59500"
+      },
+      {
+        "pixel_y": 161.8,
+        "price": "60000"
+      },
+      {
+        "pixel_y": 98.57,
+        "price": "60500"
+      },
+      {
+        "pixel_y": 35.33,
+        "price": "61000"
+      }
+    ],
+    "zones": [
+      {
+        "pixel_y": 152.95,
+        "price": "60070"
+      },
+      {
+        "pixel_y": 178.24,
+        "price": "59870"
+      },
+      {
+        "pixel_y": 96.04,
+        "price": "60520"
+      }
+    ]
+  },
+  "eth_log_1d": {
+    "expect": "ok",
+    "asset": "ETHUSDT",
+    "timeframe": "1d",
+    "title_bar": "ETHUSDT \u00b7 1D \u00b7 Binance Futures",
+    "watermarks": [],
+    "yscale": "log",
+    "ticks": [
+      {
+        "pixel_y": 448.97,
+        "price": "2500"
+      },
+      {
+        "pixel_y": 320.41,
+        "price": "2800"
+      },
+      {
+        "pixel_y": 168.94,
+        "price": "3200"
+      },
+      {
+        "pixel_y": 35.33,
+        "price": "3600"
+      }
+    ],
+    "zones": [
+      {
+        "pixel_y": 204.95,
+        "price": "3100"
+      },
+      {
+        "pixel_y": 261.21,
+        "price": "2950"
+      }
+    ]
+  },
+  "cropped_axis": {
+    "expect": "rejected",
+    "rejected_prefix": "calibration_too_few_ticks",
+    "asset": "BTCUSDT",
+    "timeframe": "4h",
+    "title_bar": "BTCUSDT \u00b7 4h \u00b7 Binance Futures",
+    "watermarks": [],
+    "yscale": "linear",
+    "ticks": [
+      {
+        "pixel_y": 451.9,
+        "price": "59000"
+      },
+      {
+        "pixel_y": 243.61,
+        "price": "60000"
+      }
+    ],
+    "zones": [
+      {
+        "pixel_y": 229.03,
+        "price": "60070"
+      }
+    ]
+  },
+  "watermark_conflict": {
+    "expect": "rejected",
+    "rejected_prefix": "conflicting_watermark",
+    "asset": null,
+    "timeframe": null,
+    "title_bar": "BTCUSDT \u00b7 4h \u00b7 Binance Futures",
+    "watermarks": [
+      "ETHUSDT"
+    ],
+    "yscale": "linear",
+    "ticks": [
+      {
+        "pixel_y": 461.28,
+        "price": "59000"
+      },
+      {
+        "pixel_y": 305.81,
+        "price": "60000"
+      },
+      {
+        "pixel_y": 150.34,
+        "price": "61000"
+      }
+    ],
+    "zones": [
+      {
+        "pixel_y": 294.93,
+        "price": "60070"
+      }
+    ]
+  },
+  "collage_two_charts": {
+    "expect": "rejected",
+    "rejected_prefix": "gate_",
+    "title_bar": null,
+    "watermarks": [],
+    "yscale": "linear",
+    "ticks": [],
+    "zones": []
+  }
+}
