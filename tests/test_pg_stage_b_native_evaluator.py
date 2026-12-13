@@ -15,18 +15,26 @@ from capitalguard.application.services import alert_service, creation_service
 from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.creation_service import CreationService, RecommendationValidationError
 from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
 from capitalguard.application.services.native_stage_b_input import admit_stage_b_trade_interval, parse_stage_b_trade
 from capitalguard.application.services.native_stage_b_recovery import (
     StageBEligibilityBoundary, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
 )
 from capitalguard.application.strategy.engine import StrategyEngine
 from capitalguard.domain.entities import UserType
-from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
+from capitalguard.infrastructure.db.models import (
+    PublishedMessage, PublicationDelivery, Recommendation, RecommendationStatusEnum, UserTrade, UserTradeEvent,
+    UserTradeStatusEnum,
+)
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
 
 
-def _accept(factory, side='LONG', enabled=True):
+def _run_stage(life, session, rid, **kwargs):
+    return asyncio.run(life.stage_native_stage_b(session, rid, **kwargs))
+
+
+def _accept(factory, side='LONG', enabled=True, targets=None):
     class FixtureDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -42,7 +50,7 @@ def _accept(factory, side='LONG', enabled=True):
             entity, report = asyncio.run(service.create_and_publish_recommendation_async(
                 str(user.telegram_user_id), session, order_type='BREAKOUT', asset='BTCUSDT', market='Spot' if side == 'LONG' else 'Futures', side=side,
                 entry='100', stop_loss='90' if side == 'LONG' else '110',
-                targets=[{'price': '120' if side == 'LONG' else '80', 'close_percent': 100}],
+                targets=targets or [{'price': '120' if side == 'LONG' else '80', 'close_percent': 100}],
             ))
         assert report['success'] == []
         return entity.id
@@ -144,7 +152,7 @@ def test_single_native_writer_commits_status_and_evidence_once_after_rollback(fa
     with factory.begin() as session:
         session.get(Recommendation, rid).is_shadow = False
     def stage(session):
-        return life.stage_native_stage_b_pending(session, rid, revision=stored.revision, evidence_item_id=rid,
+        return _run_stage(life, session, rid, revision=stored.revision, evidence_item_id=rid,
                                                      stored=stored, window=window, points=points)
     with factory.begin() as session:
         assert not stage(session)  # Commit the original cut, with no effect.
@@ -170,26 +178,26 @@ def test_native_entry_checkpoints_only_consumed_point_not_unprocessed_horizon(fa
     with factory.begin() as session:
         session.get(Recommendation, rid).is_shadow = False
     stored, window, points = _fixture(factory, rid, 'LONG', '103')
-    later = replace(points[-1], sequence=13, venue_ts_ms=points[-1].venue_ts_ms + 1, price=Decimal(120))
+    later = replace(points[-1], sequence=13, venue_ts_ms=points[-1].venue_ts_ms + 1, price=Decimal(119))
     args = dict(revision=stored.revision, evidence_item_id=rid, stored=stored,
                 window=replace(window, through=13), points=points + (later,))
     repo = RecommendationRepository()
     with factory.begin() as session:
-        assert not LifecycleService(repo, None).stage_native_stage_b_pending(session, rid, **args)
+        assert not _run_stage(LifecycleService(repo, None), session, rid, **args)
     with factory() as session:
-        assert LifecycleService(repo, None).stage_native_stage_b_pending(session, rid, **args)
+        assert _run_stage(LifecycleService(repo, None), session, rid, **args)
         session.rollback()
     with factory() as session:
         assert session.get(Recommendation, rid).native_entry_progress['checkpoint'] is None
     with factory.begin() as session:
-        assert LifecycleService(repo, None).stage_native_stage_b_pending(session, rid, **args)
+        assert _run_stage(LifecycleService(repo, None), session, rid, **args)
     with factory.begin() as session:
         row = session.get(Recommendation, rid)
         saved = row.native_entry_progress
         assert saved['cut']['recommendation_id'] == rid and saved['verified_through'] == 13
         assert saved['checkpoint'] == {'sequence': 12, 'venue_ts_ms': points[-1].venue_ts_ms, 'price': '103'}
         assert saved['cut']['first_eligible']['sequence'] == 11 and saved['cut']['revision'] == stored.revision
-        assert not LifecycleService(repo, None).stage_native_stage_b_pending(session, rid, **args)
+        assert not _run_stage(LifecycleService(repo, None), session, rid, **args)
         assert row.native_entry_progress == saved
     assert len(_events(factory, rid)[2]) == 1
 
@@ -204,7 +212,7 @@ def test_mid_bucket_acceptance_never_skips_or_actuates_ambiguous_point(factory):
     life = LifecycleService(RecommendationRepository(), notifier=None)
 
     def stage(session, accepted, horizon, batch):
-        return life.stage_native_stage_b_pending(session, rid, revision=stored.revision,
+        return _run_stage(life, session, rid, revision=stored.revision,
                                                      evidence_item_id=rid, stored=accepted,
                                                      window=horizon, points=batch)
 
@@ -237,8 +245,7 @@ def test_persisted_bound_reloads_after_restart_and_rejects_replacement(factory):
     cut, horizon, (first, second) = _fixture(factory, rid, 'LONG', '103')
 
     def apply(session, stored=cut, window=horizon, batch=(first, second)):
-        return LifecycleService(RecommendationRepository(), notifier=None).stage_native_stage_b_pending(
-            session, rid, revision=cut.revision, evidence_item_id=rid, stored=stored, window=window, points=batch)
+        return _run_stage(LifecycleService(RecommendationRepository(), notifier=None), session, rid, revision=cut.revision, evidence_item_id=rid, stored=stored, window=window, points=batch)
 
     with factory() as session:
         assert not apply(session)
@@ -281,7 +288,7 @@ def test_persisted_bound_reloads_after_restart_and_rejects_replacement(factory):
         assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
         with factory() as session:
             assert session.get(Recommendation, rid).native_entry_progress == saved
-    third = replace(second, sequence=13, price=Decimal(120))
+    third = replace(second, sequence=13, price=Decimal(119))
     with factory.begin() as session:
         assert apply(session, window=replace(horizon, through=13), batch=(first, second, third))
     with factory.begin() as session:
@@ -313,7 +320,7 @@ def test_native_limit_requires_strictly_proven_stop_before_exact_entry(factory, 
     life = LifecycleService(RecommendationRepository(), notifier=None)
 
     def stage(session, pts=(a, b)):
-        return life.stage_native_stage_b_pending(session, rid, revision=stored.revision,
+        return _run_stage(life, session, rid, revision=stored.revision,
                                                 evidence_item_id=rid, stored=stored, window=window, points=pts)
 
     with factory.begin() as session:
@@ -326,7 +333,8 @@ def test_native_limit_requires_strictly_proven_stop_before_exact_entry(factory, 
     with factory.begin() as session:
         assert stage(session) is (expected is not None)
     with factory.begin() as session:
-        assert not stage(session)
+        if expected != 'ACTIVATED':
+            assert not stage(session)
         row = session.get(Recommendation, rid)
         events = [e for e in row.events if e.event_type in ('ACTIVATED', 'INVALIDATED', 'FINAL_CLOSE')]
         assert [event.event_type for event in events] == ([expected] if expected is not None else [])
@@ -338,3 +346,78 @@ def test_native_limit_requires_strictly_proven_stop_before_exact_entry(factory, 
             assert row.status is RecommendationStatusEnum.ACTIVE and row.native_entry_progress['checkpoint']['sequence'] == 11
         else:
             assert row.status is RecommendationStatusEnum.PENDING and row.native_entry_progress['checkpoint'] is None
+
+
+@pytest.mark.parametrize('side,target,second,through_stop,written_stop', [
+    ('LONG', '120', '130', '88', '90'), ('SHORT', '80', '70', '112', '110'),
+])
+def test_native_exit_restart_is_atomic_with_follower_and_outbox(factory, side, target, second, through_stop, written_stop):
+    rid = _accept(factory, side, targets=[{'price': target, 'close_percent': 35},
+                                         {'price': second, 'close_percent': 65}])
+    repo = RecommendationRepository()
+    stored, entry_window, points = _fixture(factory, rid, side, '100')
+    with factory.begin() as session:
+        row = session.get(Recommendation, rid)
+        row.is_shadow = False
+        session.add(PublishedMessage(recommendation_id=rid, telegram_channel_id=-1006543210, telegram_message_id=43))
+        follower = UserTrade(user_id=row.analyst_id, source_recommendation_id=rid, source_type='TRACKED_RECOMMENDATION',
+                             asset=row.asset, market=row.market, side=side, entry=row.entry, stop_loss=row.stop_loss,
+                             targets=row.targets, status=UserTradeStatusEnum.ACTIVATED,
+                             activated_at=datetime(2026, 12, 13, 17, 16, tzinfo=timezone.utc))
+        session.add(follower)
+        session.flush()
+        fid = follower.id
+
+    def stage(session, window=entry_window, pts=points, outbox=None):
+        life = LifecycleService(repo, notifier=None, outbox_service=outbox or PublicationOutboxService(repo, None))
+        return _run_stage(life, session, rid, revision=stored.revision,
+                          evidence_item_id=rid, stored=stored, window=window, points=pts)
+
+    with factory.begin() as session:
+        assert not stage(session)
+    with factory.begin() as session:
+        assert stage(session)
+    tp = replace(points[-1], sequence=13, price=Decimal(target))
+    sl = replace(points[-1], sequence=14, price=Decimal(through_stop))
+    later = replace(points[-1], sequence=15, price=Decimal(second))
+    post = replace(entry_window, through=15)
+    complete = points + (tp, sl, later)
+    with factory.begin() as session:
+        assert not stage(session, post, points + (sl, later))
+        assert not stage(session, post, (points[0], replace(points[1], price=Decimal('100.01')), tp, sl, later))
+    with factory() as session:
+        assert stage(session, post, complete)
+        session.flush()
+        session.rollback()
+    class BrokenSecondEnqueue(PublicationOutboxService):
+        def enqueue_operation(self, session, recommendation_id, channel_ids, operation, event_key, payload=None):
+            result = super().enqueue_operation(session, recommendation_id, channel_ids, operation, event_key, payload)
+            if operation == 'CLOSE':
+                raise RuntimeError('fixture failure after staging final close')
+            return result
+
+    with pytest.raises(RuntimeError, match='fixture failure after staging final close'):
+        with factory.begin() as session:
+            stage(session, post, complete, outbox=BrokenSecondEnqueue(repo, None))
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress['checkpoint']['sequence'] == 12
+        assert session.get(UserTrade, fid).open_size_percent == Decimal(100)
+        assert session.query(PublicationDelivery).filter_by(recommendation_id=rid).count() == 0
+    with factory.begin() as session:
+        assert stage(session, post, complete)
+    with factory.begin() as session:
+        assert not stage(session, post, complete)
+        row = session.get(Recommendation, rid)
+        assert row.status is RecommendationStatusEnum.CLOSED and row.exit_price == Decimal(written_stop)
+        assert row.native_entry_progress['checkpoint']['sequence'] == 14
+        assert row.native_entry_progress['verified_through'] == 15
+        evidence = {e.event_type: e.event_data for e in row.events if e.event_type != 'CREATED_PENDING'}
+        assert set(evidence) == {'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE'}
+        assert evidence['PARTIAL']['lifecycle_close_percent'] == 35
+        assert Decimal(evidence['FINAL_CLOSE']['remaining_close_percent']) == 65
+        assert evidence['TP1_HIT']['sequence'] == 13 and evidence['FINAL_CLOSE']['sequence'] == 14
+        assert session.get(UserTrade, fid).close_price == Decimal(written_stop)
+        assert [e.event_type for e in session.query(UserTradeEvent).filter_by(user_trade_id=fid).order_by(UserTradeEvent.id)] == [
+            'SOURCE_PARTIAL', 'SOURCE_CLOSED',
+        ]
+        assert sorted(d.operation for d in session.query(PublicationDelivery).filter_by(recommendation_id=rid)) == ['CLOSE', 'REPLY']

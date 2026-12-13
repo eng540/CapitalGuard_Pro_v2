@@ -1691,13 +1691,13 @@ class AlertService:
                     # Native records never fall back to OHLC/legacy H2 or LIMIT.
                     # Keep all other native effects held until their evidence path is reviewed.
                     owner = getattr(self, "native_stage_b_evidence_owner", None)
-                    if status == RecommendationStatusEnum.PENDING and owner is not None:
+                    if status in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) and owner is not None:
                         revision = trigger.get("native_acceptance_revision")
                         evidence = await owner.recover(item_id, revision)
                         if evidence is not None:
                             evidence_item_id, stored, window, points = evidence
                             with session_scope() as session:
-                                applied = self.lifecycle_service.stage_native_stage_b_pending(
+                                applied = await self.lifecycle_service.stage_native_stage_b(
                                     session, item_id, revision=revision, evidence_item_id=evidence_item_id,
                                     stored=stored, window=window, points=points)
                             if applied:
