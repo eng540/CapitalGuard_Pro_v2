@@ -80,3 +80,15 @@ def test_rest_cannot_replace_any_observed_stream_trade_with_matching_head(change
     assert evaluate(source, (RAW[0], {**RAW[1], **change}, RAW[2])) is None
     result = evaluate(source)
     assert result[2].through == 12 and [p.sequence for p in result[3]] == [11, 12]
+
+
+def test_post_acceptance_receipt_does_not_supply_a_clock_bound():
+    # This after-commit receipt could equally be a timely post-acceptance trade
+    # or a delayed earlier execution. Same IDs and venue timestamps in both.
+    source = BoundedSpotEvidenceSource('BTCUSDT', 2)
+    assert source.observe_stream_trade(ws(RAW[0]), generation=2, time_unit='us')
+    assert source.observe_stream_trade(ws(RAW[1]), generation=2, time_unit='us')
+    assert source.observe_stream_trade(ws(RAW[2]), generation=2, time_unit='us')
+    assert evaluate(source, clock=None) is None
+    assert evaluate(source, clock=replace(CLOCK, latest_us=RAW[1]['time'])) is None
+    assert evaluate(source, clock=CLOCK)[2].through == 12
