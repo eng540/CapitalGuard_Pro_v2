@@ -508,7 +508,11 @@ class LifecycleService:
             # Notices left by an earlier attempt that failed before reaching the commit are stale: that change
             # never committed, so nobody may be told about it.
             _info0.pop(FOLLOWER_NOTICES_KEY, None)
-        followers = session.query(UserTrade).options(
+        if defer_index:
+            # Native targets and close may share one transaction. Reload the
+            # follower's ledger after flushing, not its cached pre-partial list.
+            session.flush()
+        follower_query = session.query(UserTrade).options(
             selectinload(UserTrade.events),
             selectinload(UserTrade.user),
             selectinload(UserTrade.watched_channel),
@@ -516,7 +520,8 @@ class LifecycleService:
             UserTrade.source_recommendation_id == recommendation.id,
             UserTrade.source_type == "TRACKED_RECOMMENDATION",
             UserTrade.status != UserTradeStatusEnum.CLOSED,
-        ).with_for_update().all()
+        ).with_for_update()
+        followers = (follower_query.populate_existing() if defer_index else follower_query).all()
         for trade in followers:
             if event_type == "SOURCE_CANCELLED":
                 # E-M2: cancel only followers that never activated. An ACTIVATED follower is a live
@@ -1351,20 +1356,27 @@ class LifecycleService:
             mode = f'NATIVE_{rec.native_order_kind}'
             if item.kind == 'TARGET':
                 self._stage_recommendation_target(session, rec, item.target_index, written, mode, detail)
-                _, _, partial = self._stage_recommendation_partial(
-                    session, rec, shares[item.target_index], written, mode=mode, evidence=detail,
-                )
-                await self._sync_tracked_trades_from_recommendation(
-                    session, rec, 'SOURCE_PARTIAL', partial, mode=mode, defer_index=True,
-                )
-                self._enqueue_native_exit_notice(session, rec, channels, item, 'REPLY')
-                if rec.open_size_percent >= Decimal('0.1') and not (
-                        rec.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and item.target_index == len(levels)):
+                share = shares[item.target_index]
+                terminal_target = (rec.open_size_percent - share < Decimal('0.1') or (
+                    rec.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and item.target_index == len(levels)
+                ))
+                if not terminal_target:
+                    _, _, partial = self._stage_recommendation_partial(
+                        session, rec, share, written, mode=mode, evidence={**detail, 'price': str(written)},
+                    )
+                    await self._sync_tracked_trades_from_recommendation(
+                        session, rec, 'SOURCE_PARTIAL', partial, mode=mode, defer_index=True,
+                    )
+                    self._enqueue_native_exit_notice(session, rec, channels, item, 'REPLY')
                     continue
+                # The terminal target milestone records no allocation itself.
+                # FINAL_CLOSE owns the full remaining share, including for
+                # followers, so weighted accounting sees a nonzero final exit.
                 reason = 'AUTO_FINAL'
             else:
                 reason = 'SL_HIT'
             detail['remaining_close_percent'] = str(rec.open_size_percent)
+            detail['price'] = str(written)
             terminal = self._stage_recommendation_close(session, rec, written, reason=reason, mode=mode, evidence=detail)
             await self._sync_tracked_trades_from_recommendation(
                 session, rec, 'SOURCE_CLOSED', terminal, mode=mode, defer_index=True,

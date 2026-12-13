@@ -416,8 +416,68 @@ def test_native_exit_restart_is_atomic_with_follower_and_outbox(factory, side, t
         assert evidence['PARTIAL']['lifecycle_close_percent'] == 35
         assert Decimal(evidence['FINAL_CLOSE']['remaining_close_percent']) == 65
         assert evidence['TP1_HIT']['sequence'] == 13 and evidence['FINAL_CLOSE']['sequence'] == 14
-        assert session.get(UserTrade, fid).close_price == Decimal(written_stop)
+        follow = session.get(UserTrade, fid)
+        assert follow.close_price == Decimal(written_stop)
+        assert follow.pnl_basis == 'WEIGHTED_EXITS' and follow.pnl_percentage == Decimal('0.5000')
         assert [e.event_type for e in session.query(UserTradeEvent).filter_by(user_trade_id=fid).order_by(UserTradeEvent.id)] == [
             'SOURCE_PARTIAL', 'SOURCE_CLOSED',
         ]
         assert sorted(d.operation for d in session.query(PublicationDelivery).filter_by(recommendation_id=rid)) == ['CLOSE', 'REPLY']
+
+
+@pytest.mark.parametrize('side,targets,expected_weighted,expected_last', [
+    ('LONG', ('120', '130'), '26.5000', '30.0000'),
+    ('SHORT', ('80', '65'), '29.7500', '35.0000'),
+])
+def test_native_terminal_target_allocates_remaining_share_once(factory, side, targets, expected_weighted, expected_last):
+    rid = _accept(factory, side, targets=[{'price': targets[0], 'close_percent': 35},
+                                         {'price': targets[1], 'close_percent': 65}])
+    stored, window, points = _fixture(factory, rid, side, '100')
+    with factory.begin() as session:
+        row = session.get(Recommendation, rid)
+        row.is_shadow = False
+        follower = UserTrade(user_id=row.analyst_id, source_recommendation_id=rid, source_type='TRACKED_RECOMMENDATION',
+                             asset=row.asset, market=row.market, side=side, entry=row.entry, stop_loss=row.stop_loss,
+                             targets=row.targets, status=UserTradeStatusEnum.ACTIVATED,
+                             activated_at=datetime(2026, 12, 13, 17, 16, tzinfo=timezone.utc))
+        session.add(follower)
+        session.flush()
+        fid = follower.id
+
+    def stage(session, through=window, batch=points):
+        life = LifecycleService(RecommendationRepository(), notifier=None)
+        return _run_stage(life, session, rid, revision=stored.revision, evidence_item_id=rid,
+                          stored=stored, window=through, points=batch)
+
+    with factory.begin() as session:
+        assert not stage(session)
+    with factory.begin() as session:
+        assert stage(session)
+    first = replace(points[-1], sequence=13, price=Decimal(targets[0]))
+    final = replace(points[-1], sequence=14, price=Decimal(targets[1]))
+    later = replace(points[-1], sequence=15, price=Decimal('88' if side == 'LONG' else '112'))
+    complete = points + (first, final, later)
+    through = replace(window, through=15)
+    with factory() as session:
+        assert stage(session, through, complete)
+        session.flush()
+        session.rollback()
+    with factory.begin() as session:
+        assert stage(session, through, complete)
+    with factory.begin() as session:
+        assert not stage(session, through, complete)
+        row = session.get(Recommendation, rid)
+        assert row.status is RecommendationStatusEnum.CLOSED and row.exit_price == Decimal(targets[1])
+        assert row.native_entry_progress['checkpoint']['sequence'] == 14
+        events = [e for e in row.events if e.event_type in ('TP1_HIT', 'TP2_HIT', 'PARTIAL', 'FINAL_CLOSE')]
+        assert [e.event_type for e in sorted(events, key=lambda e: e.id)] == ['TP1_HIT', 'PARTIAL', 'TP2_HIT', 'FINAL_CLOSE']
+        allocations = [e.event_data['lifecycle_close_percent'] for e in events if e.event_type == 'PARTIAL']
+        allocations += [e.event_data['remaining_close_percent'] for e in events if e.event_type == 'FINAL_CLOSE']
+        assert list(map(lambda v: Decimal(str(v)), allocations)) == [Decimal(35), Decimal(65)]
+        follow = session.get(UserTrade, fid)
+        assert follow.pnl_basis == 'WEIGHTED_EXITS'
+        assert follow.pnl_percentage == Decimal(expected_weighted)
+        assert follow.last_exit_pnl_percentage == Decimal(expected_last)
+        assert [e.event_type for e in session.query(UserTradeEvent).filter_by(user_trade_id=fid).order_by(UserTradeEvent.id)] == [
+            'SOURCE_PARTIAL', 'SOURCE_CLOSED',
+        ]
