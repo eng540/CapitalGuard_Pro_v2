@@ -123,3 +123,46 @@ def test_unsupported_type_or_unbound_terms_do_not_stage(owner_case, changed):
     with factory.begin() as s:
         assert OwnerContract(RecommendationRepository()).stage(s, replace(command, **changed)) == 'HELD'
     assert _state(factory,command) == (RecommendationStatusEnum.PENDING,None,None,101,())
+
+
+@pytest.mark.parametrize('first_commits', [False, True])
+def test_competing_owner_apply_rechecks_after_lock(owner_case, first_commits):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sqlalchemy import event
+
+    factory, command = owner_case
+    api = OwnerContract(RecommendationRepository())
+    waiting = Event()
+
+    def second_writer():
+        with factory.begin() as s:
+            s.execute(text("set local lock_timeout='5s'"))
+            conn = s.connection()
+
+            def before_cursor(conn, cursor, statement, parameters, context, executemany):
+                if 'for update' in statement.lower():
+                    waiting.set()
+
+            event.listen(conn, 'before_cursor_execute', before_cursor)
+            try:
+                return api.stage(s, command)
+            finally:
+                event.remove(conn, 'before_cursor_execute', before_cursor)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with factory() as first:
+            assert api.stage(first, command) == 'STAGED'
+            first.flush()
+            retry = workers.submit(second_writer)
+            assert waiting.wait(3) and not retry.done()
+            if first_commits:
+                first.commit()
+            else:
+                first.rollback()
+        assert retry.result(6) == ('DUPLICATE' if first_commits else 'STAGED')
+    status, h2_price, h2_late, checkpoint, events = _state(factory, command)
+    assert (status, h2_price, h2_late, checkpoint) == (RecommendationStatusEnum.ACTIVE, None, None, 102)
+    assert len(events) == 1
+    assert (events[0]['contract_price'], events[0]['observation_price']) == ('100', '103')
