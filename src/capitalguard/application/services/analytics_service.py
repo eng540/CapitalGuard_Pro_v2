@@ -1,9 +1,11 @@
 from __future__ import annotations
 from dataclasses import dataclass
+from datetime import timezone
 from typing import List, Tuple, Dict, Any, Union
 from decimal import Decimal, InvalidOperation
 import logging
 from sqlalchemy.orm import Session
+from capitalguard.application.services.position_returns import recorded_recommendation_result
 from capitalguard.domain.entities import RecommendationStatus
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.db.repository import RecommendationRepository
@@ -23,32 +25,41 @@ class AnalyticsService:
     def _val(x: Any, attr: str, default: Any = None) -> Any:
         if x is None: return default
         return getattr(x, attr, x)
+    @classmethod
+    def _closed_result(cls, rec) -> float | None:
+        native, stored = recorded_recommendation_result(rec)
+        if native:
+            return None if stored is None else float(stored)
+        if rec.exit_price is None:
+            return None
+        return float(price_return_pct(_to_decimal(cls._val(effective_entry(rec), 'value', 0)),
+                                      _to_decimal(rec.exit_price or 0), cls._val(rec.side, 'value')))
+
     def win_rate_for_user(self, session: Session, user_id: Union[int, str]) -> float:
-        uid = self._to_int_user_id(user_id); items = self.repo.list_all_for_user(session, user_telegram_id=uid)
-        closed = [r for r in items if r.status == RecommendationStatus.CLOSED and r.exit_price is not None]
-        if not closed: return 0.0
-        wins = sum(1 for r in closed if float(price_return_pct(_to_decimal(self._val(effective_entry(r), 'value', 0)), _to_decimal(r.exit_price or 0), self._val(r.side, 'value'))) > 0)
-        return wins * 100.0 / len(closed)
+        items = self.repo.list_all_for_user(session, user_telegram_id=self._to_int_user_id(user_id))
+        results = [pnl for rec in items if rec.status == RecommendationStatus.CLOSED
+                   and (pnl := self._closed_result(rec)) is not None]
+        return sum(pnl > 0 for pnl in results) * 100.0 / len(results) if results else 0.0
+
     def pnl_curve_for_user(self, session: Session, user_id: Union[int, str]) -> List[Tuple[str, float]]:
-        uid = self._to_int_user_id(user_id); items = self.repo.list_all_for_user(session, user_telegram_id=uid)
-        closed = [r for r in items if r.status == RecommendationStatus.CLOSED and r.exit_price is not None and r.closed_at]; closed.sort(key=lambda r: r.closed_at)
+        items = self.repo.list_all_for_user(session, user_telegram_id=self._to_int_user_id(user_id))
+        closed = sorted((rec for rec in items if rec.status == RecommendationStatus.CLOSED and rec.closed_at),
+                        key=lambda rec: rec.closed_at if rec.closed_at.utcoffset() is not None
+                        else rec.closed_at.replace(tzinfo=timezone.utc))
         curve, cumulative_pnl = [], 0.0
-        for r in closed:
-            pnl = float(price_return_pct(_to_decimal(self._val(effective_entry(r), 'value', 0)), _to_decimal(r.exit_price or 0), self._val(r.side, 'value')))
-            cumulative_pnl += pnl; curve.append((r.closed_at.strftime('%Y-%m-%d'), cumulative_pnl))
+        for rec in closed:
+            pnl = self._closed_result(rec)
+            if pnl is not None:
+                cumulative_pnl += pnl
+                curve.append((rec.closed_at.strftime('%Y-%m-%d'), cumulative_pnl))
         return curve
+
     def performance_summary_for_user(self, session: Session, user_id: Union[int, str]) -> Dict[str, Any]:
-        uid = self._to_int_user_id(user_id); all_items = self.repo.list_all_for_user(session, user_telegram_id=uid)
-        closed_items = [r for r in all_items if r.status == RecommendationStatus.CLOSED and r.exit_price is not None]
-        open_items = [r for r in all_items if r.status != RecommendationStatus.CLOSED]
-        total_pnl = sum(
-            float(price_return_pct(_to_decimal(self._val(effective_entry(r), 'value', 0)), _to_decimal(r.exit_price or 0), self._val(r.side, 'value')))
-            for r in closed_items
-        )
-        wins = sum(
-            1
-            for r in closed_items
-            if float(price_return_pct(_to_decimal(self._val(effective_entry(r), 'value', 0)), _to_decimal(r.exit_price or 0), self._val(r.side, 'value'))) > 0
-        )
-        win_rate = wins * 100.0 / len(closed_items) if closed_items else 0.0
-        return {'total_recommendations': len(all_items), 'open_recommendations': len(open_items), 'closed_recommendations': len(closed_items), 'overall_win_rate': f'{win_rate:.2f}%', 'aggregate_score': f'{total_pnl:.2f}%'}
+        items = self.repo.list_all_for_user(session, user_telegram_id=self._to_int_user_id(user_id))
+        closed = [rec for rec in items if rec.status == RecommendationStatus.CLOSED and rec.exit_price is not None]
+        results = [pnl for rec in closed if (pnl := self._closed_result(rec)) is not None]
+        open_count = sum(rec.status != RecommendationStatus.CLOSED for rec in items)
+        win_rate = sum(pnl > 0 for pnl in results) * 100.0 / len(results) if results else 0.0
+        return {'total_recommendations': len(items), 'open_recommendations': open_count,
+                'closed_recommendations': len(closed), 'overall_win_rate': f'{win_rate:.2f}%',
+                'aggregate_score': f'{sum(results):.2f}%'}

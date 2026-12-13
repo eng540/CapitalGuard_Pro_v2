@@ -111,5 +111,15 @@ def test_mixed_catalog_only_ranks_legacy_and_valid_native_returns(db_session):
     assert discovery['signal_health']['most_profitable_pairs'] == [{'asset': 'BTCUSDT', 'pnl_pct': Decimal('10.5')}]
     assert not discovery['eligible_for_ranking']
     repo = RecommendationRepository()
+    from capitalguard.application.services.analytics_service import AnalyticsService
+    from datetime import datetime, timezone
+    for rid in records:
+        repo.get(db_session, rid).closed_at = datetime(2026, 12, 13, tzinfo=timezone.utc)
+    db_session.flush()
+    analytics = AnalyticsService(repo)
+    assert analytics.win_rate_for_user(db_session, 5102) == 100.0
+    assert analytics.performance_summary_for_user(db_session, 5102)['aggregate_score'] == '10.50%'
+    curve = analytics.pnl_curve_for_user(db_session, 5102)
+    assert len(curve) == 2 and curve[-1][1] == 10.5
     for rid, expected in zip(records[1:], [0.5] + [None] * len(bad)):
         assert calculate_real_pnl(repo._to_entity(repo.get(db_session, rid)))['total_pnl'] == expected

@@ -471,6 +471,15 @@ class RecommendationRepository:
             logger.error("Error translating ORM UserTrade ID %s: error_type=%s", getattr(trade, 'id', 'N/A'), type(e).__name__)
             return None
 
+    def list_all_for_user(self, session: Session, user_telegram_id: int) -> List[RecommendationEntity]:
+        """Recommendation analytics read only the analyst's own published lifecycle."""
+        rows = (session.query(Recommendation)
+                .join(Recommendation.analyst)
+                .options(joinedload(Recommendation.analyst), selectinload(Recommendation.events))
+                .filter(User.telegram_user_id == user_telegram_id, Recommendation.is_shadow.is_(False))
+                .order_by(Recommendation.id).all())
+        return [entity for row in rows if (entity := self._to_entity(row)) is not None]
+
     def get(self, session: Session, rec_id: int) -> Optional[Recommendation]:
         return session.query(Recommendation).options(joinedload(Recommendation.analyst), selectinload(Recommendation.events)).filter(Recommendation.id == rec_id).first()
 
