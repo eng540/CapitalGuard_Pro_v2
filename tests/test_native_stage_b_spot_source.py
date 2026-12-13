@@ -92,3 +92,28 @@ def test_post_acceptance_receipt_does_not_supply_a_clock_bound():
     assert evaluate(source, clock=None) is None
     assert evaluate(source, clock=replace(CLOCK, latest_us=RAW[1]['time'])) is None
     assert evaluate(source, clock=CLOCK)[2].through == 12
+
+
+def test_recovery_at_exact_retention_boundary_after_reconnect():
+    # After a reconnect the stream keeps only the last 500 observed IDs. The
+    # provable window is exactly that retained range; once a cut is committed,
+    # the durable checkpoint, not memory, binds anything older.
+    source = BoundedSpotEvidenceSource('BTCUSDT', 2)
+    streamed = [dict(id=seq, time=(BASE - 302 + seq) if seq <= 250 else (BASE + 51 + seq - 251), price='97')
+                for seq in range(1, 503)]
+    for row in streamed:
+        assert source.observe_stream_trade(ws(row), generation=2, time_unit='us')
+    retained = streamed[2:]  # ids 3..502, exactly MAX_PAGE_ROWS
+    result = evaluate(source, page=retained)
+    assert result[2].through == 502
+    assert [p.sequence for p in result[3]][0] == 251
+    assert result[1].original.prior.venue_ts_us == BASE - 52
+    # A page reaching past the retained window is over the one-page limit.
+    assert evaluate(source, page=streamed[1:]) is None
+    # Contradiction at the oldest retained row is still caught after eviction.
+    altered = [dict(retained[0], price='98'), *retained[1:]]
+    assert evaluate(source, page=altered) is None
+    # A trade inside the acceptance uncertainty bucket still refuses the batch.
+    ambiguous = [dict(row) for row in retained]
+    ambiguous[248] = dict(ambiguous[248], time=BASE + 10)  # id 251 into the bracket
+    assert evaluate(source, page=ambiguous) is None
