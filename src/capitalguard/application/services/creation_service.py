@@ -12,6 +12,7 @@ import logging
 import json
 import asyncio
 import inspect
+from uuid import uuid4
 from typing import TYPE_CHECKING, List, Optional, Tuple, Dict, Any, Set
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -247,7 +248,7 @@ def _validate_leverage_x(value: Any, market: str) -> Optional[int]:
 
 # --- Service Class ---
 
-async def _publish_symbol_event(asset: str, market: str, action: str = "ADD") -> None:
+async def _publish_symbol_event(asset: str, market: str, action: str = "ADD", *, required: bool = False) -> None:
     """
     ✅ P1-FIX: يُرسل حدث رمز جديد لـ PriceStreamer عبر Redis Pub/Sub.
     PriceStreamer يستيقظ فوراً ويُشترك بالرمز دون أي polling.
@@ -257,6 +258,8 @@ async def _publish_symbol_event(asset: str, market: str, action: str = "ADD") ->
         import os
         url = os.getenv("REDIS_URL")
         if not url:
+            if required:
+                raise RuntimeError("Native follow-up requires symbol notification transport")
             return
         import redis.asyncio as aioredis
         client = aioredis.from_url(url, decode_responses=True)
@@ -265,9 +268,15 @@ async def _publish_symbol_event(asset: str, market: str, action: str = "ADD") ->
             "symbol": (asset or "").upper(),
             "market": market or "Futures",
         })
-        await client.publish("cg:symbol_update", message)
-        await client.aclose()
+        try:
+            subscribers = await client.publish("cg:symbol_update", message)
+            if required and not subscribers:
+                raise RuntimeError("No listener for native symbol follow-up")
+        finally:
+            await client.aclose()
     except Exception as _exc:
+        if required:
+            raise
         _log_swallowed(logger, "creation_service:104", _exc, level=logging.WARNING)
 
 
@@ -294,6 +303,8 @@ class CreationService:
         # remains the source of truth for already published channel messages.
         self._publication_lock = asyncio.Lock()
         self.outbox_service = outbox_service
+        # Explicit BREAKOUT is unavailable until the real evidence owner and the writer fence are approved.
+        self.native_stage_b_acceptance_enabled = False
         # Circular dependencies injected later via boot.py
         self.alert_service: Optional["AlertService"] = None
         self.lifecycle_service: Optional["LifecycleService"] = None
@@ -454,7 +465,10 @@ class CreationService:
         ]
         asset = kwargs["asset"].strip().upper()
         market, side = _validate_market_and_side(kwargs.get("market", "Futures"), kwargs["side"])
-        order_type = OrderTypeEnum[kwargs["order_type"].upper()]
+        explicit_order = kwargs["order_type"].upper()
+        if explicit_order == 'BREAKOUT' and not getattr(self, 'native_stage_b_acceptance_enabled', False):
+            raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
+        order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
 
         effective_entry = entry
         live_price = None
@@ -482,7 +496,7 @@ class CreationService:
             "asset": asset,
             "side": side,
             "market": market,
-            "order_type": order_type.value,
+            "order_type": explicit_order,
             "entry": str(effective_entry),
             "stop_loss": str(stop_loss),
             "targets": [{"price": str(target["price"]), "close_percent": target["close_percent"]} for target in targets],
@@ -506,7 +520,13 @@ class CreationService:
         targets = [{'price': _to_decimal(t['price']), 'close_percent': t.get('close_percent', 0.0)} for t in kwargs['targets']]
         asset = kwargs['asset'].strip().upper()
         market, side = _validate_market_and_side(kwargs.get('market', 'Futures'), kwargs['side'])
-        order_type = OrderTypeEnum[kwargs['order_type'].upper()]
+        explicit_order = kwargs['order_type'].upper()
+        native = explicit_order == 'BREAKOUT'
+        if native and not getattr(self, 'native_stage_b_acceptance_enabled', False):
+            raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
+        # The new explicit kind lives in native_order_kind; never reinterpret
+        # STOP_MARKET or an existing LIMIT as BREAKOUT.
+        order_type = OrderTypeEnum.LIMIT if native else OrderTypeEnum[explicit_order]
         leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
         if target_channel_ids:
@@ -549,7 +569,10 @@ class CreationService:
             targets=targets_db, order_type=order_type, status=status, market=market,
             notes=kwargs.get('notes'), leverage_x=leverage_x, exit_strategy=ExitStrategyEnum.CLOSE_AT_FINAL_TP,
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
-            is_shadow=True # ✅ Start as Shadow (الحفظ كظل)
+            is_shadow=True,  # Existing no-effect handoff latch, not a separate evaluator or rollout.
+            **({'native_order_kind': 'BREAKOUT', 'native_price_policy': 'WRITTEN_FIXED',
+                'native_acceptance_revision': uuid4().hex, 'native_eligible_at': datetime.now(timezone.utc)}
+               if native else {}),
         )
         
         db_session.add(rec)
@@ -561,6 +584,7 @@ class CreationService:
             event_type="CREATED_ACTIVE" if status == RecommendationStatusEnum.ACTIVE else "CREATED_PENDING",
             event_data={
                 'entry': str(final_entry),
+                **({'explicit_order_kind': explicit_order} if native else {}),
                 **({'mode': 'MARKET', 'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry), 'execution_evidence': False} if order_type == OrderTypeEnum.MARKET else {}),
             },
         ))
@@ -668,22 +692,30 @@ class CreationService:
                         rec_id,
                     )
 
-                # 3. التثبيت وإزالة الظل (Atomic Commit) - الخطوة الأهم
-                try:
-                    # حفظ الحالة الحالية للعرض
+                # The native path does not clear the existing no-effect latch
+                # until this same follow-up has indexed and announced the symbol.
+                # Delivery stays independent and outside the latch.
+                native_handoff = getattr(rec_orm, "native_order_kind", None) is not None
+                if native_handoff and not self.alert_service:
+                    return False
+                if native_handoff:
                     status_str = rec_orm.status.value
+                else:
+                    try:
+                        # حفظ الحالة الحالية للعرض
+                        status_str = rec_orm.status.value
 
-                    # فرض التحديث المباشر باستخدام SQL الخام لتجاوز أي مشاكل في الـ ORM Session Cache
-                    session.execute(
-                        text("UPDATE recommendations SET is_shadow = :val WHERE id = :rid"),
-                        {"val": False, "rid": rec_id}
-                    )
-                    session.commit() # ✅ تثبيت إجباري (Force Commit)
-                    logger.info(f"[BG Rec {rec_id}]: FORCE COMMITTED (is_shadow=False).")
+                        # فرض التحديث المباشر باستخدام SQL الخام لتجاوز أي مشاكل في الـ ORM Session Cache
+                        session.execute(
+                            text("UPDATE recommendations SET is_shadow = :val WHERE id = :rid"),
+                            {"val": False, "rid": rec_id}
+                        )
+                        session.commit() # ✅ تثبيت إجباري (Force Commit)
+                        logger.info(f"[BG Rec {rec_id}]: FORCE COMMITTED (is_shadow=False).")
                 
-                except Exception as e:
-                    logger.critical(f"[BG Rec {rec_id}]: FATAL DB ERROR during commit ({type(e).__name__})")
-                    return False # لا نرسل رسالة نجاح إذا فشل التثبيت
+                    except Exception as e:
+                        logger.critical(f"[BG Rec {rec_id}]: FATAL DB ERROR during commit ({type(e).__name__})")
+                        return False # لا نرسل رسالة نجاح إذا فشل التثبيت
 
                 # 4. الفهرسة (Indexing) - بعد التأكد من التثبيت
                 # هذه الخطوة تعيد قراءة البيانات النظيفة من قاعدة البيانات
@@ -697,19 +729,27 @@ class CreationService:
                             indexed = False
                             logger.error(f"[BG Rec {rec_id}]: No trigger data built; the trade would not be tracked.")
                         else:
-                            await self.alert_service.add_trigger_data(trigger_data)
+                            if native_handoff:
+                                await self.alert_service.add_trigger_data(trigger_data, required=True)
+                                await _publish_symbol_event(trigger_data["asset"], trigger_data["market"], required=True)
+                            else:
+                                await self.alert_service.add_trigger_data(trigger_data)
+                                await _publish_symbol_event(trigger_data.get("asset", ""),
+                                                            trigger_data.get("market", "Futures"))
                             logger.info(f"[BG Rec {rec_id}]: Added to Monitoring Index.")
-                            # ✅ P1-FIX: إخبار PriceStreamer بالرمز الجديد فوراً
-                            await _publish_symbol_event(
-                                trigger_data.get("asset", ""),
-                                trigger_data.get("market", "Futures"),
-                            )
                     except Exception as e:
                         indexed = False
                         logger.error(f"[BG Rec {rec_id}]: Indexing failed (Non-fatal) ({type(e).__name__})")
 
                 if not indexed:
                     return False  # live row without a trigger index must be retried, not announced as success
+
+                if native_handoff:
+                    session.execute(
+                        text("UPDATE recommendations SET is_shadow = :val WHERE id = :rid"),
+                        {"val": False, "rid": rec_id},
+                    )
+                    session.commit()
 
                 # 5. إشعار المحلل (فقط إذا نجح التثبيت)
                 try:
