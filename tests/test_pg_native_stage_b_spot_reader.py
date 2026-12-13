@@ -182,3 +182,31 @@ def test_bounded_raw_transport_gap_after_restart_never_moves_committed_cursor(pa
     evaluate()
     assert progress()['checkpoint']['sequence'] == 12
     assert len(_events(factory, rid)[2]) == 1
+
+
+def test_full_page_restart_cannot_advance_after_original_predecessor_is_evicted(path, factory):
+    rid, state, evaluate, progress, handoff = path
+    handoff()
+    original = list(state['rows'])
+    end = original[-1]
+    full_page = [*original, *(dict(end, id=seq, venue_time=end['venue_time'] + seq - 12)
+                              for seq in range(13, 510))]
+    assert len(full_page) == BoundedSpotEvidenceSource.MAX_PAGE_ROWS
+
+    def reconnect(page):
+        source = state['bounded_transport'] = BoundedSpotEvidenceSource('BTCUSDT', 1)
+        state['rows'] = page
+        head = page[-1]
+        assert source.observe_stream_trade(dict(e='trade', s='BTCUSDT', t=head['id'], T=head['venue_time'],
+                                                p=head['price']), generation=1, time_unit='us')
+
+    reconnect(full_page)
+    evaluate()
+    bound = progress()
+    assert bound['bound_through'] == 509 and bound['checkpoint'] is None
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+    next_row = dict(end, id=510, venue_time=end['venue_time'] + 510 - 12)
+    reconnect([*full_page[1:], next_row])  # head is fresh and exact, but prior ID 10 has rolled out
+    evaluate()
+    assert progress() == bound
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
