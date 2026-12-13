@@ -175,7 +175,8 @@ jobs:
           pytest -q -rsx -p no:cacheprovider --junitxml=pg_stage_b.xml \
             tests/test_native_stage_b_lifecycle_owner_contract_20261212.py \
             tests/test_native_stage_b_persisted_resume_20261212.py \
-            tests/test_pg_stage_b_native_evaluator.py tests/test_native_stage_b_exact_input.py tests/test_native_stage_b_exit_evidence.py
+            tests/test_pg_stage_b_native_evaluator.py tests/test_native_stage_b_exact_input.py tests/test_native_stage_b_exit_evidence.py \
+            tests/test_pg_native_stage_b_spot_reader.py
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse("pg_stage_b.xml").getroot()
@@ -184,6 +185,7 @@ jobs:
               "tests.test_native_stage_b_lifecycle_owner_contract_20261212": 20,
               "tests.test_native_stage_b_persisted_resume_20261212": 6,
               "tests.test_pg_stage_b_native_evaluator": 18,
+              "tests.test_pg_native_stage_b_spot_reader": 12,
               "tests.test_native_stage_b_exact_input": 22,
               "tests.test_native_stage_b_exit_evidence": 3,
           }
