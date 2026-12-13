@@ -414,6 +414,9 @@ def test_native_exit_restart_is_atomic_with_follower_and_outbox(factory, side, t
         evidence = {e.event_type: e.event_data for e in row.events if e.event_type != 'CREATED_PENDING'}
         assert set(evidence) == {'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE'}
         assert evidence['PARTIAL']['lifecycle_close_percent'] == 35
+        assert Decimal(evidence['PARTIAL']['weighted_price_return_pct']) == Decimal('7')
+        assert Decimal(evidence['FINAL_CLOSE']['weighted_price_return_pct']) == Decimal('0.5')
+        assert Decimal(evidence['FINAL_CLOSE']['last_exit_price_return_pct']) == Decimal('-10')
         assert Decimal(evidence['FINAL_CLOSE']['remaining_close_percent']) == 65
         assert evidence['TP1_HIT']['sequence'] == 13 and evidence['FINAL_CLOSE']['sequence'] == 14
         follow = session.get(UserTrade, fid)
@@ -429,7 +432,8 @@ def test_native_exit_restart_is_atomic_with_follower_and_outbox(factory, side, t
     ('LONG', ('120', '130'), '26.5000', '30.0000'),
     ('SHORT', ('80', '65'), '29.7500', '35.0000'),
 ])
-def test_native_terminal_target_allocates_remaining_share_once(factory, side, targets, expected_weighted, expected_last):
+@pytest.mark.parametrize('restart_after_partial', [False, True])
+def test_native_terminal_target_allocates_remaining_share_once(factory, side, targets, expected_weighted, expected_last, restart_after_partial):
     rid = _accept(factory, side, targets=[{'price': targets[0], 'close_percent': 35},
                                          {'price': targets[1], 'close_percent': 65}])
     stored, window, points = _fixture(factory, rid, side, '100')
@@ -458,6 +462,13 @@ def test_native_terminal_target_allocates_remaining_share_once(factory, side, ta
     later = replace(points[-1], sequence=15, price=Decimal('88' if side == 'LONG' else '112'))
     complete = points + (first, final, later)
     through = replace(window, through=15)
+    if restart_after_partial:
+        with factory.begin() as session:
+            assert stage(session, replace(window, through=13), points + (first,))
+        with factory() as session:
+            row = session.get(Recommendation, rid)
+            assert row.open_size_percent == Decimal(65)
+            assert row.native_entry_progress['checkpoint']['sequence'] == 13
     with factory() as session:
         assert stage(session, through, complete)
         session.flush()
@@ -474,6 +485,10 @@ def test_native_terminal_target_allocates_remaining_share_once(factory, side, ta
         allocations = [e.event_data['lifecycle_close_percent'] for e in events if e.event_type == 'PARTIAL']
         allocations += [e.event_data['remaining_close_percent'] for e in events if e.event_type == 'FINAL_CLOSE']
         assert list(map(lambda v: Decimal(str(v)), allocations)) == [Decimal(35), Decimal(65)]
+        final_event = next(e for e in events if e.event_type == 'FINAL_CLOSE')
+        assert final_event.event_data['result_basis'] == 'WEIGHTED_EXITS'
+        assert Decimal(final_event.event_data['weighted_price_return_pct']) == Decimal(expected_weighted)
+        assert Decimal(final_event.event_data['last_exit_price_return_pct']) == Decimal(expected_last)
         follow = session.get(UserTrade, fid)
         assert follow.pnl_basis == 'WEIGHTED_EXITS'
         assert follow.pnl_percentage == Decimal(expected_weighted)
