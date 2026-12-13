@@ -14,3 +14,5 @@ The baseline from #687 starts with `alembic upgrade head`. That image does not r
 ## Isolated PostgreSQL proof in this PR
 
 The test migrates a synthetic database and records exact rows including populated native fields. It reconstructs the old Alembic graph and runs the same migration command as the entrypoint, which rejects the unknown revision without changing those rows. The candidate graph then accepts `upgrade head` and leaves the version and rows unchanged. This is database-bootstrap evidence, not an image-level startup or live safety test.
+
+The new revision sets a PostgreSQL transaction-local two-second DDL lock timeout. A busy table causes the migration to fail closed rather than waiting indefinitely. The isolated contention test holds a table lock, checks PostgreSQL `55P03`, verifies the prior revision and rows are intact, then succeeds after lock release. This is a lock-wait bound, not an uptime or retry guarantee.

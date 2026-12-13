@@ -92,3 +92,25 @@ def test_compatible_bootstrap_retains_revision_and_native_values(cfg, tmp_path):
     assert _rows(eng) == before
     with eng.connect() as conn:
         assert conn.scalar(text('SELECT version_num FROM alembic_version')) == NEW
+
+
+
+def test_upgrade_lock_contention_aborts_without_partial_columns_then_retries(cfg):
+    from sqlalchemy.exc import DBAPIError
+
+    c, eng = cfg
+    command.upgrade(c, OLD)
+    _seed(eng)
+    before = _rows(eng)
+    with eng.begin() as holder:
+        holder.execute(text('LOCK TABLE recommendations IN ACCESS SHARE MODE'))
+        with pytest.raises(DBAPIError) as error:
+            command.upgrade(c, NEW)
+        assert error.value.orig.sqlstate == '55P03'  # lock_not_available
+        assert 'lock timeout' in str(error.value.orig)
+        with eng.connect() as check:
+            assert check.scalar(text('SELECT version_num FROM alembic_version')) == OLD
+        assert FIELDS.isdisjoint(col['name'] for col in inspect(eng).get_columns('recommendations'))
+        assert _rows(eng) == before
+    command.upgrade(c, NEW)
+    assert _rows(eng, without_native=True) == before

@@ -20,7 +20,15 @@ _FIELDS = (
 )
 
 
+def _bound_lock_wait() -> None:
+    # Transaction-local; emits SQL in offline plans as well. Abort on contention
+    # rather than queue an exclusive table lock indefinitely during startup.
+    if op.get_context().dialect.name == 'postgresql':
+        op.execute(sa.text("SET LOCAL lock_timeout = '2000ms'"))
+
+
 def upgrade() -> None:
+    _bound_lock_wait()
     for name, kind in _FIELDS:
         op.add_column(_TABLE, sa.Column(name, kind, nullable=True))
 
@@ -32,6 +40,7 @@ def downgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name != 'postgresql':
         raise RuntimeError('Stage B acceptance downgrade requires PostgreSQL')
+    _bound_lock_wait()
     bind.execute(sa.text('LOCK TABLE recommendations IN ACCESS EXCLUSIVE MODE'))
     populated = bind.execute(sa.text(
         'SELECT EXISTS (SELECT 1 FROM recommendations WHERE '
