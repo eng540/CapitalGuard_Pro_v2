@@ -46,12 +46,15 @@ class Verified:
 
 def verify(request: Request) -> Verified | None:
     r = request
-    if (r.original_proven is not True or not 0 <= r.original <= r.requested <= r.through
-            or (r.committed_cut is not None and r.requested != r.committed_cut)):
+    if (r.original_proven is not True
+            or any(type(value) is not int for value in (r.original, r.requested, r.through))
+            or not 0 <= r.original <= r.requested <= r.through
+            or (r.committed_cut is not None and (type(r.committed_cut) is not int or r.requested != r.committed_cut))):
         return None
     if r.requested > r.original:
         c = r.certificate
         if (c is None or c.verified is not True or c.series != r.series
+                or any(type(value) is not int for value in (c.original_cut, c.covered_after, c.covered_through))
                 or c.original_cut != r.original or c.covered_after != r.original
                 or c.covered_through != r.requested or c.eligible_ids):
             return None
@@ -59,8 +62,8 @@ def verify(request: Request) -> Verified | None:
         return None
     points: dict[int, Point] = {}
     for p in r.points:
-        if (p.series != r.series or not r.requested < p.sequence <= r.through
-                or not p.price.is_finite() or p.price <= 0
+        if (p.series != r.series or type(p.sequence) is not int or not r.requested < p.sequence <= r.through
+                or not isinstance(p.price, Decimal) or not p.price.is_finite() or p.price <= 0
                 or (r.eligible_at_ms is not None and (type(p.venue_ts_ms) is not int or p.venue_ts_ms < r.eligible_at_ms))
                 or (p.sequence in points and points[p.sequence] != p)):
             return None

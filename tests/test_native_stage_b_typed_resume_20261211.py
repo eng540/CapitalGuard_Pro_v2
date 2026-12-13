@@ -40,3 +40,15 @@ def test_verified_resume_returns_only_suffix_and_does_not_move_floor():
     verified = verify(replace(REQUEST, points=(POINTS[2], POINTS[0], POINTS[1])))
     assert verified.cut == 100
     assert verified.points == POINTS[2:]
+
+
+@pytest.mark.parametrize('field,value', [('original', False), ('original', Decimal(100)),
+                                         ('requested', Decimal(100)), ('through', 103.0),
+                                         ('committed_cut', Decimal(100)), ('requested', '100')])
+def test_fixture_rejects_coerced_boundaries(field, value):
+    assert verify(replace(REQUEST, **{field: value})) is None
+
+
+@pytest.mark.parametrize('field,value', [('sequence', Decimal(101)), ('sequence', 101.0), ('price', 100)])
+def test_fixture_rejects_coerced_observations_even_before_checkpoint(field, value):
+    assert verify(replace(REQUEST, points=(replace(POINTS[0], **{field: value}), *POINTS[1:]))) is None
