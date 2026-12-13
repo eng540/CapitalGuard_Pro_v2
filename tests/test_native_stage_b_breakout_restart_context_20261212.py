@@ -14,15 +14,17 @@ SOURCE = 'binance-spot-aggtrade'
 SERIES = (SOURCE, 'Spot', 'BTCUSDT', 'TRADE', 1)
 
 
-def _crosses(verified, side):
+def _crosses(verified, side, *, eligible_at_ms=1000):
     if verified is None:
         return ()
     context = (verified.predecessor,) if verified.predecessor is not None else ()
     candidates = context + verified.points
     parsed = tuple(_BreakoutTradePoint(*p.series[:4], p.sequence, p.venue_ts_ms, p.price) for p in candidates)
     return tuple(right.sequence for left, right in zip(parsed, parsed[1:])
-                 if _has_native_breakout_cross_without_touch(left, right, symbol='BTCUSDT', market='Spot',
-                       source=SOURCE, eligible_at_ms=1000, side=side, entry=Decimal(100), order_kind='BREAKOUT'))
+                 if _has_native_breakout_cross_without_touch(
+                     left, right, symbol=left.symbol, market=left.market, source=left.source,
+                     eligible_at_ms=eligible_at_ms, side=side, entry=Decimal(100), order_kind='BREAKOUT',
+                 ))
 
 
 @pytest.mark.parametrize('side,prices', [('LONG', ('97','103','104')), ('SHORT', ('103','97','96'))])
