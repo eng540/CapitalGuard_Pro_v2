@@ -101,4 +101,12 @@ def recorded_recommendation_result(recommendation: Any) -> tuple[bool, Optional[
     if (close.get('mode') != f'NATIVE_{kind}' or close.get('revision') != revision
             or close.get('result_basis') != WEIGHTED):
         return True, None
-    return True, _d(close.get('weighted_price_return_pct'))
+    raw = close.get('weighted_price_return_pct')
+    # This writer serializes exact decimal text. Recommendation entry/exit
+    # are numeric(20,8), so even min entry to max exit at a full allocation
+    # is below 1e22 percent. Reject values outside that domain before UI
+    # floats, leveraged display, summation, or ranking can consume them.
+    weighted = _d(raw) if isinstance(raw, str) else None
+    if weighted is None or weighted.copy_abs() >= Decimal('1e22'):
+        return True, None
+    return True, weighted
