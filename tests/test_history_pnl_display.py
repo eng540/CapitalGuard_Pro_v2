@@ -32,6 +32,12 @@ def test_native_card_uses_stored_weighted_return_and_margin_not_last_exit():
                              native_order_kind='BREAKOUT', native_acceptance_revision='r1')
     assert calculate_real_pnl(native)['total_pnl'] == 0.5
     assert '+5.00%' in _margin_return_line(native)
+    close.event_data['weighted_price_return_pct'] = '1e-400'
+    assert calculate_real_pnl(native)['total_pnl'] is None
+    assert _margin_return_line(native) == ''
+    close.event_data['weighted_price_return_pct'] = '0.0001'
+    native.leverage_x = 125
+    assert '+0.01%' in _margin_return_line(native)
     del close.event_data['weighted_price_return_pct']
     assert calculate_real_pnl(native)['total_pnl'] is None
     assert _margin_return_line(native) == ''

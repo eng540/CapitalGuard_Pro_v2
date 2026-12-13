@@ -104,3 +104,19 @@ def test_analyst_views_use_saved_native_weighted_return_and_do_not_reprice_old_n
         assert service._pnl_pct(row) is None
         row.native_order_kind = row.native_acceptance_revision = None
         assert service._pnl_pct(row) == D('-10')
+
+
+def test_native_result_writer_and_reader_use_the_same_rounding_and_sign():
+    from capitalguard.application.services.position_returns import quantize_native_return, recorded_recommendation_result
+
+    native = NS(native_order_kind='LIMIT', native_acceptance_revision='r1', events=[NS(event_type='FINAL_CLOSE', event_data={
+        'mode': 'NATIVE_LIMIT', 'revision': 'r1', 'result_basis': WEIGHTED,
+    })])
+    data = native.events[0].event_data
+    for raw, expected in [('0.00005', '0.0000'), ('0.00015', '0.0002'), ('-0.00015', '-0.0002')]:
+        written = quantize_native_return(D(raw))
+        assert str(written) == expected
+        data['weighted_price_return_pct'] = str(written)
+        assert recorded_recommendation_result(native) == (True, D(expected))
+    data['weighted_price_return_pct'] = '0.50000'
+    assert recorded_recommendation_result(native) == (True, D('0.5'))

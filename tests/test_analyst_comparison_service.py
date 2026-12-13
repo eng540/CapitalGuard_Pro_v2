@@ -84,7 +84,8 @@ def test_mixed_catalog_only_ranks_legacy_and_valid_native_returns(db_session):
     bad = [[], ['unexpected'], 'text', True, 42, None,
            dict(valid, weighted_price_return_pct='1e309'), dict(valid, weighted_price_return_pct='-1e999999999'),
            dict(valid, weighted_price_return_pct='NaN'), dict(valid, weighted_price_return_pct='Infinity'),
-           dict(valid, weighted_price_return_pct=0.5)]
+           dict(valid, weighted_price_return_pct=0.5), dict(valid, weighted_price_return_pct='1e-400'),
+           dict(valid, weighted_price_return_pct='-1e-400'), dict(valid, weighted_price_return_pct='0.00001')]
     pairs = [(False, None), (True, valid)] + [(True, payload) for payload in bad]
     records = []
     for is_native, payload in pairs:

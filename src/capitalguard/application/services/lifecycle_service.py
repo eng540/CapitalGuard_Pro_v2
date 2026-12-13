@@ -181,7 +181,7 @@ def _drop_follower_notices_on_rollback(session, previous_transaction) -> None:
 # --- Main Service Class ---
 
 from capitalguard.application.services.position_returns import close_fields as _close_fields
-from capitalguard.application.services.position_returns import position_result, WEIGHTED
+from capitalguard.application.services.position_returns import position_result, quantize_native_return, WEIGHTED
 
 
 _ENGINE_SL_MODES = frozenset({"TRAILING", "BREAK_EVEN"})  # the only stop moves the strategy engine makes
@@ -1395,8 +1395,8 @@ class LifecycleService:
                       'contract_price': str(written), 'observation_price': str(observed.price)}
             accounting = {'result_basis': result['basis'], 'entry_basis': str(basis_entry),
                           'original_close_percent': str(allocated),
-                          'weighted_price_return_pct': str(result['weighted_price_return_pct']),
-                          'last_exit_price_return_pct': str(result['last_exit_price_return_pct'])}
+                          'weighted_price_return_pct': str(quantize_native_return(result['weighted_price_return_pct'])),
+                          'last_exit_price_return_pct': str(quantize_native_return(result['last_exit_price_return_pct']))}
             last = observed
             if item.kind == 'TARGET':
                 self._stage_recommendation_target(session, rec, item.target_index, written, mode, detail)

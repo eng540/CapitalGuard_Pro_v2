@@ -3,7 +3,7 @@ price return apart from margin return. Pure functions, no I/O. A position withou
 its stored percentage is never relabelled as weighted."""
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Any, Optional, Sequence
 
 from capitalguard.domain.financial_metrics import price_return_pct as _canonical_price_return_pct
@@ -11,6 +11,15 @@ from capitalguard.domain.financial_metrics import price_return_pct as _canonical
 LEGACY = "LEGACY_NO_EXITS"
 WEIGHTED = "WEIGHTED_EXITS"
 INCOMPLETE = "EXITS_INCOMPLETE"
+NATIVE_RETURN_QUANTUM = Decimal('0.0001')  # same persisted precision as follower price returns
+
+
+def quantize_native_return(value: Decimal) -> Decimal:
+    """Fixed native ledger scale; use the same rounding at write and read."""
+    with localcontext() as ctx:
+        ctx.prec = 32  # numeric(20,8) price pairs plus four result decimals
+        return value.quantize(NATIVE_RETURN_QUANTUM, rounding=ROUND_HALF_EVEN)
+
 
 
 def _d(v: Any) -> Optional[Decimal]:
@@ -107,6 +116,7 @@ def recorded_recommendation_result(recommendation: Any) -> tuple[bool, Optional[
     # is below 1e22 percent. Reject values outside that domain before UI
     # floats, leveraged display, summation, or ranking can consume them.
     weighted = _d(raw) if isinstance(raw, str) else None
-    if weighted is None or weighted.copy_abs() >= Decimal('1e22'):
+    if (weighted is None or weighted.copy_abs() >= Decimal('1e22')
+            or weighted != quantize_native_return(weighted)):
         return True, None
     return True, weighted
