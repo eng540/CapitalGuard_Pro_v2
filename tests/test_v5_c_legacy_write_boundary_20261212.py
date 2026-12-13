@@ -140,3 +140,67 @@ def test_cohort_admission_rechecks_status_after_an_inflight_legacy_transaction(g
         assert future.result(6) is False
     with factory() as s:
         assert s.scalar(text('select count(*) from fixture_v5c_cohort where id=:id'), {'id':ordinary}) == 0
+
+
+@pytest.mark.asyncio
+async def test_real_native_close_coexists_with_held_legacy_close(gates, factory, monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from datetime import datetime, timezone
+
+    from capitalguard.application.services import publication_outbox_service
+    from capitalguard.application.services.native_result_writer import evaluation_terms_digest
+    from capitalguard.application.services.qualified_native_result import stage_qualified_exit
+    from capitalguard.domain.native_result_intake import Status
+    from capitalguard.infrastructure.db.models import PublicationDelivery, RecommendationEvent
+    from tests.test_v5_c_qualified_native_writer_20261212 import CLAIM, SCOPE
+    from tests.test_v5_c_recommendation_writer_20261212 import E
+
+    old, new, (held, ordinary) = gates
+    old_outbox = Mock()
+    life = LifecycleService(RecommendationRepository(), Mock(), outbox_service=old_outbox)
+    life._sync_tracked_trades_from_recommendation = AsyncMock()
+    life._commit_and_dispatch = AsyncMock()
+    life.alert_service = None
+    with old() as s:
+        with pytest.raises(DBAPIError, match='fixture policy excludes this writer'):
+            await life.close_recommendation_async(held, None, Decimal(90), s, reason='SL_HIT')
+        s.rollback()
+    old_outbox.enqueue_operation.assert_not_called()
+
+    with factory() as s:
+        row = s.get(Recommendation, held)
+        identity = replace(SCOPE.contract.identity, reference=row.public_ref)
+        scope = replace(SCOPE, contract=replace(SCOPE.contract, identity=identity),
+                        accepted_terms=evaluation_terms_digest(row))
+    intent = replace(E, recommendation=identity, price=Decimal(90), original_share=Decimal(100))
+    claim = replace(CLAIM, evidence=replace(CLAIM.evidence, identity=identity), intent=intent,
+                    evaluated_terms=scope.accepted_terms)
+
+    def stage(s):
+        return stage_qualified_exit(s, scope=scope, intent=intent, claim=claim,
+                                    closed_at=datetime(2026, 12, 13, tzinfo=timezone.utc),
+                                    record_notice_intent=True)
+
+    with new() as s:
+        assert stage(s).status is Status.READY
+        s.rollback()
+    with factory() as s:
+        assert s.get(Recommendation, held).status is RecommendationStatusEnum.ACTIVE
+        assert s.query(RecommendationEvent).count() == 0
+    with new.begin() as s:
+        assert stage(s).status is Status.READY
+    with new.begin() as s:
+        assert stage(s).status is Status.DUPLICATE
+    with factory() as s:
+        assert s.get(Recommendation, ordinary).status is RecommendationStatusEnum.ACTIVE
+        assert s.get(Recommendation, held).status is RecommendationStatusEnum.CLOSED
+        event = s.query(RecommendationEvent).one()
+        assert event.recommendation_id == held
+        assert event.event_data['notice_intent']['state'] == 'AWAITING_ROUTING'
+        assert s.query(PublicationDelivery).count() == 0
+        notifier = Mock()
+        monkeypatch.setattr(publication_outbox_service, 'session_scope', lambda: nullcontext(s))
+        outbox = publication_outbox_service.PublicationOutboxService(RecommendationRepository(), notifier)
+        assert await outbox.process_due_once() == 0
+        assert notifier.mock_calls == []
