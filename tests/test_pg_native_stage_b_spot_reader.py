@@ -1,0 +1,139 @@
+"""Sanitized Spot transport fixtures through the original alert and lifecycle path."""
+import asyncio
+from contextlib import contextmanager
+from dataclasses import replace
+from decimal import Decimal
+from unittest.mock import AsyncMock
+
+import pytest
+
+from capitalguard.application.services import alert_service, creation_service
+from capitalguard.application.services.alert_service import AlertService
+from capitalguard.application.services.creation_service import CreationService
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.native_stage_b_recovery import StageBSeries
+from capitalguard.application.services.native_stage_b_spot import (
+    OfflineSpotEvidenceReader, SpotEvidenceAnchor, SpotObservedHorizon,
+)
+from capitalguard.application.strategy.engine import StrategyEngine
+from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
+from capitalguard.infrastructure.db.repository import RecommendationRepository
+from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
+from tests.test_pg_stage_b_native_evaluator import _accept, _events
+
+
+@pytest.fixture
+def path(factory, monkeypatch):
+    rid = _accept(factory)
+    series = StageBSeries('binance-spot-individual-trade', 'Spot', 'BTCUSDT', 'TRADE', 1)
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        rev = rec.native_acceptance_revision
+    base_us = 1797182130123000
+    state = {'market': 'Spot', 'generation': 1,
+             'horizon': SpotObservedHorizon(series, 12, base_us - 100, base_us + 100)}
+    state['rows'] = [dict(kind='INDIVIDUAL_TRADE', source=series.source, market='Spot', symbol=series.symbol,
+                          id=seq, venue_time=base_us+delta, time_unit='us', price=price)
+                     for seq, delta, price in [(10, -1001, '97'), (11, 101, '97'), (12, 102, '103')]]
+
+    @contextmanager
+    def db():
+        with factory.begin() as session:
+            yield session
+    monkeypatch.setattr(alert_service, 'session_scope', db)
+    monkeypatch.setattr(creation_service, 'session_scope', db)
+
+    def load_anchor(item_id):
+        with factory() as session:
+            row = session.get(Recommendation, item_id)
+            return SpotEvidenceAnchor(row.id, row.native_acceptance_revision, row.native_eligible_at,
+                                      row.asset, state['market'], state['generation'], not row.is_shadow)
+
+    def evaluate():
+        # A fresh reader and evaluator each call simulates restart, with the
+        # persisted writer state doing the binding, not a cache in this reader.
+        life = LifecycleService(RecommendationRepository(), notifier=None)
+        alert = AlertService(life, None, life.repo, StrategyEngine(life))
+        alert.native_stage_b_evidence_owner = OfflineSpotEvidenceReader(
+            load_anchor=load_anchor, load_horizon=lambda _a, _s: state['horizon'],
+            load_trade_rows=lambda _a, _s, _h: state['rows'],
+        )
+        with factory() as session:
+            trigger = alert.build_trigger_data_from_orm(session.get(Recommendation, rid))
+        assert trigger['native_acceptance_revision'] == rev
+        assert asyncio.run(alert._evaluate_core_triggers(trigger, Decimal(999), Decimal(1))) == []
+
+    def handoff(announce_ok=True):
+        life = LifecycleService(RecommendationRepository(), notifier=None)
+        service = CreationService(life.repo, None, None, None)
+        service.alert_service = AlertService(life, None, life.repo, StrategyEngine(life))
+        service.alert_service.add_trigger_data = AsyncMock()
+        service._notify_user_trade_update = AsyncMock()
+        announce = AsyncMock(side_effect=None if announce_ok else RuntimeError('offline handoff unavailable'))
+        monkeypatch.setattr(creation_service, '_publish_symbol_event', announce)
+        with factory() as session:
+            analyst_id = session.get(Recommendation, rid).analyst_id
+        assert asyncio.run(service._activate_once(rid, analyst_id)) is announce_ok
+
+    def progress():
+        with factory() as session:
+            return session.get(Recommendation, rid).native_entry_progress
+
+    return rid, state, evaluate, progress, handoff
+
+
+def test_spot_reader_handoff_and_restart_bind_exact_microsecond_cut(path, factory):
+    rid, state, evaluate, progress, handoff = path
+    evaluate()
+    assert progress() is None
+    handoff(False)
+    evaluate()
+    assert progress() is None
+    handoff()
+    state['rows'].reverse()  # arrival order cannot choose the crossing
+    evaluate()
+    saved = progress()
+    assert saved['checkpoint'] is None
+    assert saved['cut']['first_eligible']['venue_ts_us'] == 1797182130123101
+    original = state['rows'][1]
+    state['rows'][1] = dict(original, venue_time=original['venue_time'] - 1)
+    state['horizon'] = replace(state['horizon'], latest_acceptance_us=original['venue_time'] - 2)
+    evaluate()  # same ms and same price, different original microsecond
+    assert progress() == saved and not _events(factory, rid)[2]
+    state['rows'][1] = original
+    evaluate()
+    assert progress()['checkpoint']['venue_ts_us'] == 1797182130123102
+    evaluate()
+    assert len(_events(factory, rid)[2]) == 1
+
+
+@pytest.mark.parametrize('failure', ['gap', 'horizon_missing', 'horizon_short', 'generation', 'market',
+                                     'clock_ambiguous', 'bad_unit', 'order_reversed', 'no_clock', 'duplicate_conflict'])
+def test_spot_reader_uncertain_evidence_leaves_no_effect_or_cursor(path, factory, failure):
+    rid, state, evaluate, progress, handoff = path
+    handoff()
+    batch = state['rows']
+    horizon = state['horizon']
+    if failure == 'gap':
+        del batch[1]
+    elif failure == 'horizon_missing':
+        state['horizon'] = replace(horizon, through=13)
+    elif failure == 'horizon_short':
+        state['horizon'] = replace(horizon, through=11)
+    elif failure == 'generation':
+        state['generation'] = 2
+    elif failure == 'market':
+        state['market'] = 'Futures'
+    elif failure == 'clock_ambiguous':
+        state['horizon'] = replace(horizon, latest_acceptance_us=batch[1]['venue_time'])
+    elif failure == 'bad_unit':
+        batch[1]['time_unit'] = 'ms'
+    elif failure == 'order_reversed':
+        batch[2]['venue_time'] = batch[1]['venue_time'] - 1
+    elif failure == 'no_clock':
+        state['horizon'] = None
+    else:
+        batch.append(dict(batch[1], price='98'))
+    evaluate(); evaluate()
+    assert progress() is None
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])

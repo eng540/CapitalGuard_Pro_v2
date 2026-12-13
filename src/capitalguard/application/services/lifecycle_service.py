@@ -1210,7 +1210,8 @@ class LifecycleService:
             price = format(point.price, 'f')
             if '.' in price:
                 price = price.rstrip('0').rstrip('.')
-            return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': price}
+            return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': price,
+                    **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {})}
 
         def prefix_digest(through):
             digest = hashlib.sha256()

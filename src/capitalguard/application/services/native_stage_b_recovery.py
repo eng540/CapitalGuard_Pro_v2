@@ -41,6 +41,7 @@ class StageBPoint:
     sequence: int
     price: Decimal
     venue_ts_ms: int
+    venue_ts_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,8 @@ def _point_matches_series(point: StageBPoint, series: StageBSeries) -> bool:
             and type(point.series.generation) is int and point.series == series
             and type(point.sequence) is int and point.sequence >= 0
             and type(point.venue_ts_ms) is int and point.venue_ts_ms > 0
+            and (point.venue_ts_us is None or (type(point.venue_ts_us) is int
+                 and point.venue_ts_us // 1000 == point.venue_ts_ms))
             and isinstance(point.price, Decimal) and point.price.is_finite() and point.price > 0)
 
 
@@ -101,7 +104,9 @@ def verify_stage_b_continuity(
     if len(by_sequence) != through - after:
         return None
     ordered = tuple(by_sequence[key] for key in sorted(by_sequence))
-    if any(left.venue_ts_ms > right.venue_ts_ms for left, right in zip(ordered, ordered[1:])):
+    if any((left.venue_ts_ms, left.venue_ts_us or 0) > (right.venue_ts_ms, right.venue_ts_us or 0)
+           or (left.venue_ts_us is None) != (right.venue_ts_us is None)
+           for left, right in zip(ordered, ordered[1:])):
         return None
     if checkpoint is None:
         return StageBContinuity(ordered)
@@ -141,6 +146,7 @@ def verify_stage_b_eligibility_boundary(
             or type(prior.sequence) is not int or type(first_eligible.sequence) is not int
             or type(prior.venue_ts_ms) is not int or type(first_eligible.venue_ts_ms) is not int
             or not 0 < prior.venue_ts_ms < eligible_at_ms <= first_eligible.venue_ts_ms
+            or (prior.venue_ts_us is None) != (first_eligible.venue_ts_us is None)
             or first_eligible.sequence != prior.sequence + 1):
         return None
     if (not _point_matches_series(prior, series)
