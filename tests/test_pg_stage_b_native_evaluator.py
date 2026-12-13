@@ -17,6 +17,7 @@ from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services.native_stage_b_recovery import (
     StageBEligibilityBoundary, StageBPoint, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
 )
+from capitalguard.application.strategy.engine import StrategyEngine
 from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
@@ -67,7 +68,7 @@ def test_real_creation_and_core_evaluator_apply_native_entry_at_written_price(fa
     rid = _accept(factory, side)
     stored, window, points = _fixture(factory, rid, side, observed)
     life = LifecycleService(RecommendationRepository(), notifier=None)
-    alerts = AlertService(life, None, life.repo, None)
+    alerts = AlertService(life, None, life.repo, StrategyEngine(life))
     with factory() as session:
         assert life.repo.list_all_active_triggers_data(session) == []
         trigger = alerts.build_trigger_data_from_orm(life.repo.get(session, rid))
@@ -78,6 +79,8 @@ def test_real_creation_and_core_evaluator_apply_native_entry_at_written_price(fa
         with factory.begin() as session:
             yield session
     monkeypatch.setattr(alert_service, 'session_scope', db)
+    assert asyncio.run(alerts.build_triggers_index()) is True
+    assert alerts.active_triggers == {}
     async def evaluate():
         return await alerts._evaluate_core_triggers(trigger, Decimal(999), Decimal(1))
     assert asyncio.run(evaluate()) == []  # OHLC cannot choose a new policy action.
@@ -101,6 +104,8 @@ def test_real_creation_and_core_evaluator_apply_native_entry_at_written_price(fa
     monkeypatch.setattr(creation_service, '_publish_symbol_event', announce)
     alerts.add_trigger_data = AsyncMock()
     assert asyncio.run(service._activate_once(rid, user_id)) is False
+    assert asyncio.run(alerts.build_triggers_index()) is True
+    assert alerts.active_triggers == {}
     asyncio.run(evaluate())
     assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
     announce.side_effect = None
