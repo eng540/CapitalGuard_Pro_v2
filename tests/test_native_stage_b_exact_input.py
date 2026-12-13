@@ -49,3 +49,23 @@ def test_horizon_gap_reverse_time_and_conflicting_duplicate_do_not_become_comple
     assert admit(dict(BASE, venue_time=T+1), dict(BASE, id=A+1)) is None
     assert admit(BASE, dict(BASE, price='100'), dict(BASE, id=A+1)) is None
     assert len(admit(BASE, BASE, dict(BASE, id=A+1))) == 2
+
+
+@pytest.mark.parametrize('bad_series', [
+    replace(SERIES, market='Unsupported', source='unapproved'),
+    replace(SERIES, market='Unsupported', source=None),
+    replace(SERIES, market=[], source='unapproved'),
+    replace(SERIES, source='binance-um-individual-trade'),
+    replace(SERIES, source='binance-spot-aggtrade'),
+])
+def test_unsupported_series_fails_before_parsing_rows_even_for_empty_interval(bad_series):
+    assert parse_stage_b_trade(series=bad_series, row=BASE) is None
+    assert admit_stage_b_trade_interval(series=bad_series, eligible_at_ms=T, after=A, through=A, rows=()) is None
+    checked = []
+
+    def rows():
+        checked.append(True)
+        yield BASE
+
+    assert admit_stage_b_trade_interval(series=bad_series, eligible_at_ms=T, after=A-1, through=A, rows=rows()) is None
+    assert checked == []

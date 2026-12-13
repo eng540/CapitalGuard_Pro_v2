@@ -26,15 +26,22 @@ def _unsigned_token(value: object) -> int | None:
     return None
 
 
+def _supports_exact_individual_series(series: StageBSeries) -> bool:
+    if (not isinstance(series, StageBSeries) or type(series.market) is not str
+            or type(series.source) is not str or type(series.symbol) is not str or not series.symbol.strip()
+            or series.price_type != 'TRADE' or type(series.generation) is not int or series.generation < 0):
+        return False
+    source = _TRADE_SOURCES.get(series.market)
+    return source is not None and series.source == source
+
+
 def parse_stage_b_trade(*, series: StageBSeries, row: Mapping) -> StageBPoint | None:
     """Accept only the individual-fill envelope, with original decimal text and ms.
 
     No normalization can convert a compressed/window packet or silently coerce
     a timestamp in another unit. The adapter is intentionally not wired.
     """
-    if (not isinstance(row, Mapping) or not isinstance(series, StageBSeries)
-            or _TRADE_SOURCES.get(series.market) != series.source or series.price_type != 'TRADE'
-            or type(series.generation) is not int or series.generation < 0
+    if (not _supports_exact_individual_series(series) or not isinstance(row, Mapping)
             or set(row) != {'kind', 'source', 'market', 'symbol', 'id', 'venue_time', 'time_unit', 'price'}
             or row['kind'] != 'INDIVIDUAL_TRADE' or row['time_unit'] != 'ms'
             or (row['source'], row['market'], row['symbol']) != (series.source, series.market, series.symbol)):
@@ -51,7 +58,12 @@ def parse_stage_b_trade(*, series: StageBSeries, row: Mapping) -> StageBPoint | 
 
 def admit_stage_b_trade_interval(*, series: StageBSeries, eligible_at_ms: int, after: int,
                                  through: int, rows: Iterable[Mapping]) -> tuple[StageBPoint, ...] | None:
-    """Require the requested end independently of the returned rows, with no filling gaps."""
+    """Check the caller's interval without filling gaps or attesting coverage.
+
+    Even a structurally empty interval cannot prove provider coverage.
+    """
+    if not _supports_exact_individual_series(series):
+        return None
     parsed = []
     for row in rows:
         point = parse_stage_b_trade(series=series, row=row)
