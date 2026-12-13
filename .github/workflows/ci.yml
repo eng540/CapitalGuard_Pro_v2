@@ -166,7 +166,12 @@ jobs:
           PY
       - name: Run Stage B PostgreSQL contract models (no live integration)
         timeout-minutes: 4
+        env:
+          CG_TEST_PG_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/cg_test_ci_stage_b
         run: |
+          # The preceding outbox tests leave channel catalog rows. Stage B
+          # resets fixture counters, so use a separate database on the same CI cluster.
+          createdb -h 127.0.0.1 -U postgres cg_test_ci_stage_b
           pytest -q -rsx -p no:cacheprovider --junitxml=pg_stage_b.xml \
             tests/test_native_stage_b_lifecycle_owner_contract_20261212.py \
             tests/test_native_stage_b_persisted_resume_20261212.py \
