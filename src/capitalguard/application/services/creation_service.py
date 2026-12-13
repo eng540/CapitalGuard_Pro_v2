@@ -12,6 +12,7 @@ import logging
 import json
 import asyncio
 import inspect
+from uuid import uuid4
 from typing import TYPE_CHECKING, List, Optional, Tuple, Dict, Any, Set
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -294,6 +295,8 @@ class CreationService:
         # remains the source of truth for already published channel messages.
         self._publication_lock = asyncio.Lock()
         self.outbox_service = outbox_service
+        # Explicit BREAKOUT is unavailable until the real evidence owner and the writer fence are approved.
+        self.native_stage_b_acceptance_enabled = False
         # Circular dependencies injected later via boot.py
         self.alert_service: Optional["AlertService"] = None
         self.lifecycle_service: Optional["LifecycleService"] = None
@@ -454,7 +457,10 @@ class CreationService:
         ]
         asset = kwargs["asset"].strip().upper()
         market, side = _validate_market_and_side(kwargs.get("market", "Futures"), kwargs["side"])
-        order_type = OrderTypeEnum[kwargs["order_type"].upper()]
+        explicit_order = kwargs["order_type"].upper()
+        if explicit_order == 'BREAKOUT' and not getattr(self, 'native_stage_b_acceptance_enabled', False):
+            raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
+        order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
 
         effective_entry = entry
         live_price = None
@@ -482,7 +488,7 @@ class CreationService:
             "asset": asset,
             "side": side,
             "market": market,
-            "order_type": order_type.value,
+            "order_type": explicit_order,
             "entry": str(effective_entry),
             "stop_loss": str(stop_loss),
             "targets": [{"price": str(target["price"]), "close_percent": target["close_percent"]} for target in targets],
@@ -506,7 +512,13 @@ class CreationService:
         targets = [{'price': _to_decimal(t['price']), 'close_percent': t.get('close_percent', 0.0)} for t in kwargs['targets']]
         asset = kwargs['asset'].strip().upper()
         market, side = _validate_market_and_side(kwargs.get('market', 'Futures'), kwargs['side'])
-        order_type = OrderTypeEnum[kwargs['order_type'].upper()]
+        explicit_order = kwargs['order_type'].upper()
+        native = explicit_order == 'BREAKOUT'
+        if native and not getattr(self, 'native_stage_b_acceptance_enabled', False):
+            raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
+        # The new explicit kind lives in native_order_kind; never reinterpret
+        # STOP_MARKET or an existing LIMIT as BREAKOUT.
+        order_type = OrderTypeEnum.LIMIT if native else OrderTypeEnum[explicit_order]
         leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
         if target_channel_ids:
@@ -549,7 +561,10 @@ class CreationService:
             targets=targets_db, order_type=order_type, status=status, market=market,
             notes=kwargs.get('notes'), leverage_x=leverage_x, exit_strategy=ExitStrategyEnum.CLOSE_AT_FINAL_TP,
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
-            is_shadow=True # ✅ Start as Shadow (الحفظ كظل)
+            is_shadow=not native,  # Existing publication handoff is unchanged for legacy acceptance.
+            **({'native_order_kind': 'BREAKOUT', 'native_price_policy': 'WRITTEN_FIXED',
+                'native_acceptance_revision': uuid4().hex, 'native_eligible_at': datetime.now(timezone.utc)}
+               if native else {}),
         )
         
         db_session.add(rec)
@@ -561,6 +576,7 @@ class CreationService:
             event_type="CREATED_ACTIVE" if status == RecommendationStatusEnum.ACTIVE else "CREATED_PENDING",
             event_data={
                 'entry': str(final_entry),
+                **({'explicit_order_kind': explicit_order} if native else {}),
                 **({'mode': 'MARKET', 'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry), 'execution_evidence': False} if order_type == OrderTypeEnum.MARKET else {}),
             },
         ))

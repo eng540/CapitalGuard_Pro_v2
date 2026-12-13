@@ -93,3 +93,15 @@ D29 (owner 63547638, 2026-12-05): "no pending order stays pending" = YES. A pend
 expires: status "انتهت الصلاحية", no trade, no events, no P/L. The duration was not stated by the owner; 7 days was proposed by main and
 not objected to. One constant: `entry_zones.ENTRY_EXPIRY` (shared by the replay engine, the daily/minute adaptive path and the zone model).
 Guard tests: tests/test_entry_expiry_d29_20261205.py.
+
+## CapitalGuard v5 decisions, approved 2026-12-13
+
+Append-only addition. These entries do not replace the earlier decisions. Approval covers design and review preparation, not merge, live deployment, or activation.
+
+| ID | Approved rule | Delivery status |
+|---|---|---|
+| V5-01 | Store the explicitly accepted native recommendation type, written-price policy, acceptance revision, and original eligibility in added fields for new recommendations. Creation events are audit records, not a second source of truth. No legacy backfill or reinterpretation; never infer BREAKOUT from STOP_MARKET or a missing type. | Storage migration in review; no writer or activation. |
+| V5-02 | Aggregate evidence may establish ordering only when its own facts suffice. Require ordered individual executions when their order changes an effect. Without proof, hold without moving the checkpoint or writing an effect. | Approved design; per-market provenance, coverage and native caller remain open. |
+| V5-03 | Q-9: pending-only scans require measured capacity. Initial limits: at most one worker, every 60 minutes, up to 25 items and 60 seconds per round, no more than one attempt per item per round and three in 24 hours; no overlap or immediate retry on provider throttling. Without evidence for these bounds, retry on new evidence or authorized request only. | No scheduler or scan activation. |
+| V5-04 | When ordered reconstruction proves a target then an ordinary stop, retain the target effect on its original share and apply the written stop to the remaining share exactly once. If order is unproved, hold without a new effect; no silent rewrite of historical results. | No live writer or reprice. |
+| V5-05 | Q-10/Q-11: collect only minimal descriptive mismatch metadata and measure differences before relaxing descriptive-only blocking. Identity, market, instrument, and insufficient-evidence blockers remain. | No block relaxation or new live logging. |

@@ -185,6 +185,8 @@ class AlertService:
         self.strategy_engine = strategy_engine
 
         self._streamer_arg = streamer
+        # Candidate seam: no provider is registered until provenance and fencing are proven.
+        self.native_stage_b_evidence_owner = None
 
         # ── Tier 1: Router Queue ───────────────────────────────────────────
         # تستقبل كل التيكات — PriceStreamer يكتب هنا (interface بدون تغيير)
@@ -1102,7 +1104,8 @@ class AlertService:
         actions are applied through recommendation-only lifecycle methods, so only
         recommendation triggers are evaluated here. UserTrade protection stays
         unevaluated until B8/D7 defines its own action path (F-54)."""
-        rec_triggers = [t for t in triggers_for_key if t.get("item_type") == "recommendation"]
+        rec_triggers = [t for t in triggers_for_key
+                        if t.get("item_type") == "recommendation" and t.get("native_order_kind") is None]
         strategy_actions: List[BaseAction] = []
         if rec_triggers:
             try:
@@ -1161,6 +1164,8 @@ class AlertService:
                     "targets": targets_list,
                     "status": rec.status,
                     "order_type": rec.order_type,
+                    "native_order_kind": getattr(rec, "native_order_kind", None),
+                    "native_acceptance_revision": getattr(rec, "native_acceptance_revision", None),
                     "market": index_market(rec.market),
                     "processed_events": {
                         e.event_type for e in (getattr(rec, "events", []) or [])
@@ -1676,6 +1681,22 @@ class AlertService:
 
         try:
             if item_type == "recommendation":
+                if trigger.get("native_order_kind") is not None:
+                    # Native records never fall back to OHLC/legacy H2 or LIMIT.
+                    # Keep all other native effects held until their evidence path is reviewed.
+                    owner = getattr(self, "native_stage_b_evidence_owner", None)
+                    if status == RecommendationStatusEnum.PENDING and owner is not None:
+                        revision = trigger.get("native_acceptance_revision")
+                        evidence = await owner.recover(item_id, revision)
+                        if evidence is not None:
+                            evidence_item_id, stored, window, points = evidence
+                            with session_scope() as session:
+                                applied = self.lifecycle_service.stage_native_breakout_activation(
+                                    session, item_id, revision=revision, evidence_item_id=evidence_item_id,
+                                    stored=stored, window=window, points=points)
+                            if applied:
+                                self._mark_mutated(trigger)
+                    return actions
                 if status == RecommendationStatusEnum.PENDING and self._is_stop_order(trigger.get("order_type")):
                     # H2: STOP activates first; an SL/TP reached in the same tick is then processed in the same pass.
                     entry_price = trigger.get("entry")

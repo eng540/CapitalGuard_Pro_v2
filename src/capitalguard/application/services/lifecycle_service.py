@@ -1143,10 +1143,45 @@ class LifecycleService:
                      rec.id, None, price, s, "SL_HIT", rebuild_alerts=False
                  )
 
+    def stage_native_breakout_activation(self, session: Session, item_id: int, *, revision: str,
+                                        evidence_item_id: int, stored, window, points) -> bool:
+        """Single Recommendation owner; caller commits status, evidence and checkpoint together."""
+        from capitalguard.application.services.native_stage_b_evidence import find_stage_b_entry_evidence
+        from capitalguard.application.services.native_stage_b_recovery import recover_stage_b_acceptance
+
+        if type(evidence_item_id) is not int or evidence_item_id != item_id:
+            return False
+        rec = self.repo.get_for_update(session, item_id)
+        if (rec is None or rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
+                or rec.native_order_kind != 'BREAKOUT' or rec.native_price_policy != 'WRITTEN_FIXED'
+                or not revision or rec.native_acceptance_revision != revision or stored.revision != revision
+                or rec.native_eligible_at is None or rec.native_eligible_at.tzinfo is None
+                or stored.eligible_at_ms != int(rec.native_eligible_at.timestamp() * 1000)
+                or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset)):
+            return False
+        recovered = recover_stage_b_acceptance(stored=stored, window=window, points=points)
+        if recovered is None:
+            return False
+        evidence = find_stage_b_entry_evidence(
+            series=stored.series, eligible_at_ms=stored.eligible_at_ms, after=stored.original.exclusive_cut,
+            through=window.through, points=recovered.points, side=rec.side, entry=rec.entry, order_kind='BREAKOUT',
+        )
+        if evidence is None:
+            return False
+        rec.status = RecommendationStatusEnum.ACTIVE
+        rec.activated_at = datetime.now(timezone.utc)
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ACTIVATED', event_data={
+            'mode': 'NATIVE_BREAKOUT', 'revision': revision, 'contract_price': str(evidence.written_price),
+            'observation_price': str(evidence.observation.price), 'sequence': evidence.observation.sequence,
+            'venue_ts_ms': evidence.observation.venue_ts_ms, 'exact_touch': evidence.exact_touch,
+            'verified_through': window.through,
+        }))
+        return True
+
     async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False):
         with session_scope() as s:
              rec = self.repo.get_for_update(s, item_id)
-             if rec and rec.status == RecommendationStatusEnum.PENDING:
+             if rec and rec.status == RecommendationStatusEnum.PENDING and getattr(rec, 'native_order_kind', None) is None:
                  rec.status = RecommendationStatusEnum.ACTIVE
                  rec.activated_at = datetime.now(timezone.utc)
                  event_data = {"mode": "AUTO"}
@@ -1173,7 +1208,7 @@ class LifecycleService:
     async def process_invalidation_event(self, item_id: int):
          with session_scope() as s:
              rec = self.repo.get_for_update(s, item_id)
-             if rec and rec.status == RecommendationStatusEnum.PENDING:
+             if rec and rec.status == RecommendationStatusEnum.PENDING and getattr(rec, 'native_order_kind', None) is None:
                  rec.status = RecommendationStatusEnum.CLOSED
                  rec.closed_at = datetime.now(timezone.utc)
                  s.add(RecommendationEvent(
