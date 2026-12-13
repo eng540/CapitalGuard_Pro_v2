@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent, RecommendationStatusEnum
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
-from tests.test_native_stage_b_breakout_restart_context_20261212 import _crosses
+from tests.test_native_stage_b_breakout_restart_context_20261212 import SERIES, _crosses
 from tests.test_native_stage_b_persisted_resume_20261212 import REQUEST
 from tests.stage_b_typed_verifier import Request, verify
 from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
@@ -37,14 +37,19 @@ class OwnerContract:
         row = self.repository.get_for_update(session, command.recommendation_id)
         if row is None or row.is_shadow or command.accepted_kind != 'BREAKOUT':
             return 'HELD'
-        prior = session.execute(text('select revision,kind,original_cut,checkpoint from b_owner_fixture where id=:id'),
+        prior = session.execute(text('select revision,kind,original_cut,checkpoint,point_price,point_time from b_owner_fixture where id=:id'),
                                 {'id':row.id}).one_or_none()
         if (prior is None or (prior.revision, prior.kind, prior.original_cut) !=
                 (command.revision, command.accepted_kind, command.source.original)
+                or command.source.series != SERIES or row.asset != SERIES[2]
                 or row.entry != command.accepted_price):
             return 'HELD'
         verified = verify(replace(command.source, checkpoint=prior.checkpoint))
-        if verified is None:
+        if verified is None or verified.predecessor is None:
+            return 'HELD'
+        predecessor = verified.predecessor
+        if (predecessor.sequence, predecessor.price, predecessor.venue_ts_ms) != (
+                prior.checkpoint, prior.point_price, prior.point_time):
             return 'HELD'
         payload = {'revision':command.revision, 'kind':command.accepted_kind,
                    'sequence':command.effect_sequence, 'contract_price':str(command.accepted_price),
@@ -61,8 +66,9 @@ class OwnerContract:
         row.status = RecommendationStatusEnum.ACTIVE
         row.activated_at = command.at
         session.add(RecommendationEvent(recommendation_id=row.id, event_type='FIXTURE_B_ENTRY', event_data=payload))
-        session.execute(text('update b_owner_fixture set checkpoint=:seq where id=:id'),
-                        {'id':row.id,'seq':command.effect_sequence})
+        session.execute(text('update b_owner_fixture set checkpoint=:seq,point_price=:price,point_time=:at where id=:id'),
+                        {'id':row.id,'seq':command.effect_sequence,
+                         'price':verified.points[-1].price,'at':verified.points[-1].venue_ts_ms})
         return 'STAGED'
 
 
@@ -74,9 +80,9 @@ def owner_case(factory):
                              entry=100, stop_loss=90, targets=[], status=RecommendationStatusEnum.PENDING)
         s.add(row); s.flush()
         s.execute(text('create table if not exists b_owner_fixture(id int primary key, revision text, kind text, '
-                       'original_cut int, checkpoint int)'))
+                       'original_cut int, checkpoint int, point_price numeric, point_time bigint)'))
         s.execute(text('truncate b_owner_fixture'))
-        s.execute(text("insert into b_owner_fixture values (:id,'rev1','BREAKOUT',100,101)"), {'id':row.id})
+        s.execute(text("insert into b_owner_fixture values (:id,'rev1','BREAKOUT',100,101,97,1000)"), {'id':row.id})
         command = OwnerInput(row.id,'rev1','BREAKOUT',REQUEST,Decimal(100),102,Decimal(103),
                              datetime(2026,12,12,12,tzinfo=timezone.utc))
     return factory, command
@@ -166,3 +172,22 @@ def test_competing_owner_apply_rechecks_after_lock(owner_case, first_commits):
     assert (status, h2_price, h2_late, checkpoint) == (RecommendationStatusEnum.ACTIVE, None, None, 102)
     assert len(events) == 1
     assert (events[0]['contract_price'], events[0]['observation_price']) == ('100', '103')
+
+
+@pytest.mark.parametrize('patch', [dict(price=Decimal(96)), dict(venue_ts_ms=1001)])
+def test_crossing_with_different_persisted_predecessor_does_not_activate(owner_case, patch):
+    factory, command = owner_case
+    old, new = command.source.points
+    altered = replace(command, source=replace(command.source, points=(replace(old, **patch), new)))
+    with factory.begin() as s:
+        assert OwnerContract(RecommendationRepository()).stage(s, altered) == 'HELD'
+    assert _state(factory, command) == (RecommendationStatusEnum.PENDING, None, None, 101, ())
+
+
+def test_complete_but_different_generation_does_not_activate(owner_case):
+    factory, command = owner_case
+    series = SERIES[:-1] + (2,)
+    source = replace(command.source, series=series, points=tuple(replace(p, series=series) for p in command.source.points))
+    with factory.begin() as s:
+        assert OwnerContract(RecommendationRepository()).stage(s, replace(command, source=source)) == 'HELD'
+    assert _state(factory, command) == (RecommendationStatusEnum.PENDING, None, None, 101, ())
