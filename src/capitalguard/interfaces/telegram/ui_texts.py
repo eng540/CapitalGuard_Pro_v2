@@ -103,21 +103,16 @@ def _margin_return_line(rec: Any) -> str:
         side = _get_attr(rec, 'side', 'LONG')
         if not entry or entry <= 0:
             return ""
-        from capitalguard.application.services.position_returns import exits_from_events
+        from capitalguard.application.services.position_returns import exits_from_events, recorded_recommendation_result
         from capitalguard.application.services.result_views import margin_view
         events = getattr(rec, 'events', None) or []
-        closed_pct = Decimal('0')
-        for event in events:
-            event_data = getattr(event, 'event_data', None) or {}
-            if "PARTIAL" in str(getattr(event, 'event_type', '')):
-                pct = event_data.get('amount', 0) or event_data.get('closed_percent', 0)
-                if pct:
-                    closed_pct += _to_decimal(pct)
-        remaining = max(Decimal('0'), Decimal('100') - closed_pct)
-        if remaining <= 0:
-            return ""
-        view = margin_view(entry, side, exits_from_events(events, exit_price, remaining), stored)
-        margin_pct = view.get("margin_return_pct_before_costs")
+        native, weighted = recorded_recommendation_result(events)
+        if native:
+            if weighted is None:
+                return ""
+            margin_pct = weighted * Decimal(stored)
+        else:
+            margin_pct = _legacy_recommendation_margin(events, entry, side, exit_price, stored, exits_from_events, margin_view)
         if margin_pct is None:
             return ""
         # A margined position cannot lose beyond its margin: liquidation hits near -100%, so the
@@ -130,6 +125,21 @@ def _margin_return_line(rec: Any) -> str:
     except Exception as _exc:
         _log_swallowed(log, "ui_texts:_margin_return_line", _exc, level=logging.DEBUG)
         return ""
+
+
+def _legacy_recommendation_margin(events, entry, side, exit_price, stored, exits_from_events, margin_view):
+    closed_pct = Decimal('0')
+    for event in events:
+        event_data = getattr(event, 'event_data', None) or {}
+        if "PARTIAL" in str(getattr(event, 'event_type', '')):
+            pct = event_data.get('amount', 0) or event_data.get('closed_percent', 0)
+            if pct:
+                closed_pct += _to_decimal(pct)
+    remaining = max(Decimal('0'), Decimal('100') - closed_pct)
+    if remaining <= 0:
+        return None
+    view = margin_view(entry, side, exits_from_events(events, exit_price, remaining), stored)
+    return view.get("margin_return_pct_before_costs")
 
 
 def _record_identity(rec: Any) -> tuple[str, str]:
@@ -189,6 +199,13 @@ async def get_live_price(symbol: str, market: str = "Futures") -> Optional[float
 # --- CORE: Real PnL Calculator ---
 def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
     try:
+        from capitalguard.application.services.position_returns import recorded_recommendation_result
+
+        native, weighted = recorded_recommendation_result(rec.events)
+        if native:
+            return {'total_pnl': None if weighted is None else round(float(weighted), 2),
+                    'realized_pnl': None if weighted is None else round(float(weighted), 2),
+                    'closed_percentage': 100.0 if weighted is not None else None, 'weighted_exit_price': None}
         entry = _to_decimal(effective_entry(rec) or 0)
         side = _get_attr(rec.side, 'value', 'LONG')
         status = _get_attr(rec, 'status')

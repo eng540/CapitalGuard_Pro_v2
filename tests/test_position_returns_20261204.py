@@ -78,3 +78,21 @@ def test_strict_ledger_does_not_change_the_legacy_price_fallback():
     assert ledger_return('100', '0', 'LONG') is None
     assert legacy_return('100', '0', 'LONG') == D('-100')
     assert ledger_return('100', '111', 'SHORT') == D('-11')
+
+
+def test_analyst_views_use_saved_native_weighted_return_and_do_not_reprice_old_native_rows():
+    from capitalguard.application.services.analyst_comparison_service import AnalystComparisonService
+    from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
+
+    old_native = NS(event_type='FINAL_CLOSE', event_data={'mode': 'NATIVE_BREAKOUT', 'price': '90'})
+    new_native = NS(event_type='FINAL_CLOSE', event_data={**old_native.event_data, 'result_basis': WEIGHTED,
+                                                           'weighted_price_return_pct': '0.5'})
+    for service in (AnalystComparisonService, AnalystDiscoveryService):
+        row = NS(entry=D(100), side='LONG', exit_price=D(90), events=[new_native])
+        assert service._pnl_pct(row) == D('0.5')
+        row.events = [old_native]
+        assert service._pnl_pct(row) is None
+        row.events = [new_native, old_native]
+        assert service._pnl_pct(row) is None
+        row.events = []
+        assert service._pnl_pct(row) == D('-10')

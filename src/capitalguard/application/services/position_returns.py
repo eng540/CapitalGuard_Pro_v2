@@ -79,3 +79,19 @@ def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any,
     if ok:
         return {"pnl_percentage": q(res["weighted_price_return_pct"]), "last_exit_pnl_percentage": q(last), "pnl_basis": WEIGHTED}
     return {"pnl_percentage": None if current_pnl is None else current_pnl, "last_exit_pnl_percentage": q(last), "pnl_basis": INCOMPLETE}
+
+
+def recorded_recommendation_result(events: Sequence[Any]) -> tuple[bool, Optional[Decimal]]:
+    """Read a native terminal result, never reprice it as a legacy last exit.
+
+    The flag distinguishes absence of a native close (legacy behavior unchanged)
+    from a native result with missing or discordant accounting (unavailable).
+    """
+    native = [event.event_data or {} for event in events or []
+              if getattr(event, 'event_type', None) == 'FINAL_CLOSE'
+              and (getattr(event, 'event_data', None) or {}).get('mode') in ('NATIVE_BREAKOUT', 'NATIVE_LIMIT')]
+    if not native:
+        return False, None
+    if len(native) != 1 or native[0].get('result_basis') != WEIGHTED:
+        return True, None
+    return True, _d(native[0].get('weighted_price_return_pct'))
