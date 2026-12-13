@@ -35,10 +35,11 @@ class SpotObservedHorizon:
 
 
 class OfflineSpotEvidenceReader:
-    def __init__(self, *, load_anchor, load_horizon, load_trade_rows):
+    def __init__(self, *, load_anchor, load_horizon=None, load_trade_rows=None, load_batch=None):
         self.load_anchor = load_anchor
         self.load_horizon = load_horizon
         self.load_trade_rows = load_trade_rows
+        self.load_batch = load_batch
 
     async def recover(self, item_id, revision):
         anchor = self.load_anchor(item_id)
@@ -52,7 +53,13 @@ class OfflineSpotEvidenceReader:
         if limits is None:
             return None
         series = StageBSeries('binance-spot-individual-trade', 'Spot', anchor.symbol, 'TRADE', anchor.generation)
-        horizon = self.load_horizon(anchor, series)
+        if self.load_batch is not None:
+            batch = self.load_batch(anchor, series)
+            if batch is None:
+                return None
+            horizon, rows = batch
+        else:
+            horizon, rows = self.load_horizon(anchor, series), None
         if (not isinstance(horizon, SpotObservedHorizon) or horizon.series != series or type(horizon.through) is not int
                 or type(horizon.earliest_acceptance_us) is not int or type(horizon.latest_acceptance_us) is not int):
             return None
@@ -61,7 +68,9 @@ class OfflineSpotEvidenceReader:
         if not 0 < horizon.earliest_acceptance_us <= original_us <= horizon.latest_acceptance_us:
             return None
         points = {}
-        for row in self.load_trade_rows(anchor, series, horizon.through):
+        if rows is None:
+            rows = self.load_trade_rows(anchor, series, horizon.through)
+        for row in rows:
             if not isinstance(row, dict) or row.get('time_unit') != 'us':
                 return None
             us = row.get('venue_time')

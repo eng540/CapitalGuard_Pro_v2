@@ -15,6 +15,7 @@ from capitalguard.application.services.native_stage_b_recovery import StageBSeri
 from capitalguard.application.services.native_stage_b_spot import (
     OfflineSpotEvidenceReader, SpotEvidenceAnchor, SpotObservedHorizon,
 )
+from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource, SpotClockBound
 from capitalguard.application.strategy.engine import StrategyEngine
 from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
 from capitalguard.infrastructure.db.repository import RecommendationRepository
@@ -54,10 +55,20 @@ def path(factory, monkeypatch):
         # persisted writer state doing the binding, not a cache in this reader.
         life = LifecycleService(RecommendationRepository(), notifier=None)
         alert = AlertService(life, None, life.repo, StrategyEngine(life))
-        alert.native_stage_b_evidence_owner = OfflineSpotEvidenceReader(
-            load_anchor=load_anchor, load_horizon=lambda _a, _s: state['horizon'],
-            load_trade_rows=lambda _a, _s, _h: state['rows'],
-        )
+        if state.get('bounded_transport'):
+            source = state['bounded_transport']
+            clock = SpotClockBound(rid, rev, 1, base_us-100, base_us+100)
+            alert.native_stage_b_evidence_owner = OfflineSpotEvidenceReader(
+                load_anchor=load_anchor,
+                load_batch=lambda a, _s: source.snapshot(anchor=a, clock=clock, fetch_recent=lambda _sym, _lim: [
+                    dict(id=r['id'], time=r['venue_time'], price=r['price']) for r in state['rows']
+                ]),
+            )
+        else:
+            alert.native_stage_b_evidence_owner = OfflineSpotEvidenceReader(
+                load_anchor=load_anchor, load_horizon=lambda _a, _s: state['horizon'],
+                load_trade_rows=lambda _a, _s, _h: state['rows'],
+            )
         with factory() as session:
             trigger = alert.build_trigger_data_from_orm(session.get(Recommendation, rid))
         assert trigger['native_acceptance_revision'] == rev
@@ -137,3 +148,26 @@ def test_spot_reader_uncertain_evidence_leaves_no_effect_or_cursor(path, factory
     evaluate(); evaluate()
     assert progress() is None
     assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+
+
+def test_bounded_raw_transport_gap_after_restart_never_moves_committed_cursor(path, factory):
+    rid, state, evaluate, progress, handoff = path
+    handoff()
+    transport = BoundedSpotEvidenceSource('BTCUSDT', 1)
+    state['bounded_transport'] = transport
+    last = state['rows'][-1]
+    raw = dict(e='trade', s='BTCUSDT', t=last['id'], T=last['venue_time'], p=last['price'])
+    assert transport.observe_stream_trade(raw, generation=1, time_unit='us')
+    evaluate()
+    saved = progress()
+    assert saved['checkpoint'] is None
+    # Reconnect, the latest page no longer contains the original pre-acceptance point.
+    transport = state['bounded_transport'] = BoundedSpotEvidenceSource('BTCUSDT', 1)
+    assert transport.observe_stream_trade(raw, generation=1, time_unit='us')
+    original = state['rows'].pop(0)
+    evaluate()
+    assert progress() == saved and not _events(factory, rid)[2]
+    state['rows'].insert(0, original)
+    evaluate()
+    assert progress()['checkpoint']['sequence'] == 12
+    assert len(_events(factory, rid)[2]) == 1
