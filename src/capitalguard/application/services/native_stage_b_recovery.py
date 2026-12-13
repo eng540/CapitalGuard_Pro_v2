@@ -5,7 +5,25 @@ and the choice of aggregate versus individual evidence are external to this
 module. A contiguous result alone does not authorize a lifecycle effect.
 """
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
+
+
+def stage_b_eligibility_limits(accepted_at: datetime) -> tuple[int, int] | None:
+    """Bounds for floor-quantized venue milliseconds; no claim of clock/source authority.
+
+    Points strictly below the earlier bound can be before acceptance; points
+    at or above the later bound can be after it. A point in the intervening
+    bucket cannot be ordered from these timestamps and is not a valid bracket.
+    """
+    if not isinstance(accepted_at, datetime) or accepted_at.utcoffset() is None:
+        return None
+    delta = accepted_at - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    micros = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+    if micros < 1000:
+        return None
+    millis, rem = divmod(micros, 1000)
+    return millis, millis + bool(rem)
 
 
 @dataclass(frozen=True)

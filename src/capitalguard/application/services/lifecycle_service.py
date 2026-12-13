@@ -17,6 +17,7 @@ import hashlib
 import logging
 import asyncio
 import inspect
+import json
 from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
@@ -1145,37 +1146,53 @@ class LifecycleService:
 
     def stage_native_breakout_activation(self, session: Session, item_id: int, *, revision: str,
                                         evidence_item_id: int, stored, window, points) -> bool:
-        """Atomically stage the first native entry, its event, and the exact consumed point."""
+        """Bind the original cut without effect, then stage entry on a later committed read.
+
+        `True` means activation staged; `False` may have staged a no-effect bind.
+        The caller commits the bind before the next evaluation, as for other writes.
+        """
         from capitalguard.application.services.native_stage_b_evidence import find_stage_b_entry_evidence
-        from capitalguard.application.services.native_stage_b_recovery import recover_stage_b_acceptance
+        from capitalguard.application.services.native_stage_b_recovery import (
+            recover_stage_b_acceptance, StageBStoredAcceptance, stage_b_eligibility_limits,
+        )
 
         if type(evidence_item_id) is not int or evidence_item_id != item_id:
             return False
         rec = self.repo.get_for_update(session, item_id)
-        if (rec is None or rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
+        if rec is None:
+            return False
+        # A prior read in this Session must not let its identity map overwrite
+        # the winning bind or activate a row another transaction has advanced.
+        session.refresh(rec, attribute_names=['status', 'is_shadow', 'native_order_kind', 'native_price_policy',
+                                              'native_entry_progress', 'native_acceptance_revision',
+                                              'native_eligible_at', 'market', 'asset', 'side', 'entry'])
+        if (rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
                 or rec.native_order_kind != 'BREAKOUT' or rec.native_price_policy != 'WRITTEN_FIXED'
-                or rec.native_entry_progress is not None
-                or not revision or rec.native_acceptance_revision != revision or stored.revision != revision
-                or rec.native_eligible_at is None or rec.native_eligible_at.tzinfo is None
-                or stored.eligible_at_ms != int(rec.native_eligible_at.timestamp() * 1000)
-                or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset)):
+                or not isinstance(stored, StageBStoredAcceptance)
+                or not revision or rec.native_acceptance_revision != revision or stored.revision != revision):
+            return False
+        limits = stage_b_eligibility_limits(rec.native_eligible_at)
+        if limits is None or stored.eligible_at_ms != limits[1]:
             return False
         recovered = recover_stage_b_acceptance(stored=stored, window=window, points=points)
-        if recovered is None:
-            return False
-        evidence = find_stage_b_entry_evidence(
-            series=stored.series, eligible_at_ms=stored.eligible_at_ms, after=stored.original.exclusive_cut,
-            through=window.through, points=recovered.points, side=rec.side, entry=rec.entry, order_kind='BREAKOUT',
-        )
-        if evidence is None:
+        if (recovered is None or stored.original.prior.venue_ts_ms >= limits[0]
+                or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset)):
             return False
 
         def point_record(point):
-            return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': str(point.price)}
+            # Canonical numeric value, including redundant venue trailing zeros.
+            price = format(point.price, 'f')
+            if '.' in price:
+                price = price.rstrip('0').rstrip('.')
+            return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': price}
 
-        # The horizon was verified, but points after the entry decision have
-        # not been consumed by a target/stop evaluator. Do not checkpoint them.
-        rec.native_entry_progress = {
+        def prefix_digest(through):
+            digest = hashlib.sha256()
+            for point in recovered.points[:through - stored.original.exclusive_cut]:
+                digest.update(json.dumps(point_record(point), sort_keys=True, separators=(',', ':')).encode())
+            return digest.hexdigest()
+
+        supplied_cut = {
             'version': 1, 'recommendation_id': item_id, 'revision': revision,
             'eligible_at_ms': stored.eligible_at_ms,
             'series': {'source': stored.series.source, 'market': stored.series.market,
@@ -1183,9 +1200,42 @@ class LifecycleService:
                        'generation': stored.series.generation},
             'prior': point_record(stored.original.prior),
             'first_eligible': point_record(stored.original.first_eligible),
-            'verified_through': window.through,
-            'checkpoint': point_record(evidence.observation),
         }
+        transaction = session.get_transaction()
+        bind_tx, bound_here = session.info.get('stage_b_binding', (None, None))
+        if bind_tx is not transaction:
+            bound_here = set()
+            session.info['stage_b_binding'] = (transaction, bound_here)
+        previous = rec.native_entry_progress
+        if previous is None:
+            # This is a structural bind from the configured owner, not proof that
+            # a production owner/source/horizon has been approved.
+            rec.native_entry_progress = {'cut': supplied_cut, 'bound_through': window.through,
+                                         'bound_prefix_sha256': prefix_digest(window.through), 'checkpoint': None}
+            bound_here.add(item_id)
+            return False
+        if (not isinstance(previous, dict) or previous.get('cut') != supplied_cut
+                or 'checkpoint' not in previous or previous['checkpoint'] is not None
+                or type(previous.get('bound_through')) is not int
+                or not stored.original.first_eligible.sequence <= previous['bound_through'] <= window.through
+                or previous.get('bound_prefix_sha256') != prefix_digest(previous['bound_through'])):
+            return False
+        # Do not let a flush in this transaction make the initial bind count as
+        # committed. A retry may only enter after observing it in a new unit of work.
+        if item_id in bound_here:
+            return False
+        cut = previous['cut']
+        evidence = find_stage_b_entry_evidence(
+            series=stored.series, eligible_at_ms=cut['eligible_at_ms'], after=cut['prior']['sequence'],
+            through=window.through, points=recovered.points, side=rec.side, entry=rec.entry, order_kind='BREAKOUT',
+        )
+        if evidence is None:
+            return False
+
+        # The horizon was verified, but points after the entry decision have
+        # not been consumed by a target/stop evaluator. Do not checkpoint them.
+        rec.native_entry_progress = {**previous, 'verified_through': window.through,
+                                     'checkpoint': point_record(evidence.observation)}
         self._stage_pending_recommendation_activation(session, rec, {
             'mode': 'NATIVE_BREAKOUT', 'revision': revision, 'contract_price': str(evidence.written_price),
             'observation_price': str(evidence.observation.price), 'sequence': evidence.observation.sequence,
