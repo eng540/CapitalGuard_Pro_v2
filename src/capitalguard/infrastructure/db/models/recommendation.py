@@ -91,6 +91,7 @@ class Recommendation(Base):
     native_price_policy = deferred(Column(String(24), nullable=True))
     native_acceptance_revision = deferred(Column(String(64), nullable=True))
     native_eligible_at = deferred(Column(DateTime(timezone=True), nullable=True))
+    native_entry_progress = deferred(Column(JSON_TYPE, nullable=True))
     closed_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 

@@ -78,7 +78,7 @@ def test_compatible_bootstrap_retains_revision_and_native_values(cfg, tmp_path):
     from alembic.util.exc import CommandError
 
     c, eng = cfg
-    command.upgrade(c, NEW)
+    command.upgrade(c, 'head')
     _seed(eng)
     with eng.begin() as conn:
         conn.execute(text("UPDATE recommendations SET native_order_kind='BREAKOUT', "
@@ -89,7 +89,7 @@ def test_compatible_bootstrap_retains_revision_and_native_values(cfg, tmp_path):
     # Reconstruct the pre-#715 Alembic graph; the review head makes no other graph changes.
     old_path = tmp_path / 'base_alembic'
     copytree(Path(c.get_main_option('script_location')), old_path,
-             ignore=lambda _path, names: {'20261213_add_stage_b_acceptance.py', '__pycache__'} & set(names))
+             ignore=lambda _path, names: {'20261213_add_stage_b_acceptance.py', '20261213b_add_stage_b_progress.py', '__pycache__'} & set(names))
     old_boot = Config(c.config_file_name)
     old_boot.set_main_option('script_location', str(old_path))
     with pytest.raises(CommandError, match='Can.t locate revision identified by'):
@@ -101,7 +101,7 @@ def test_compatible_bootstrap_retains_revision_and_native_values(cfg, tmp_path):
     command.upgrade(c, 'head')
     assert _rows(eng) == before
     with eng.connect() as conn:
-        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == NEW
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '20261213b_add_stage_b_progress'
 
 
 
@@ -124,3 +124,17 @@ def test_upgrade_lock_contention_aborts_without_partial_columns_then_retries(cfg
         assert _rows(eng) == before
     command.upgrade(c, NEW)
     assert _rows(eng, without_native=True) == before
+
+
+def test_progress_migration_is_empty_on_old_rows_and_will_not_drop_a_checkpoint(cfg):
+    c, eng = cfg
+    command.upgrade(c, NEW)
+    _seed(eng)
+    command.upgrade(c, 'head')
+    with eng.begin() as conn:
+        assert conn.scalar(text('SELECT count(*) FROM recommendations WHERE native_entry_progress IS NOT NULL')) == 0
+        conn.execute(text("UPDATE recommendations SET native_entry_progress='{}' WHERE id=1"))
+    with pytest.raises(RuntimeError, match='populated Stage B entry progress'):
+        command.downgrade(c, NEW)
+    with eng.connect() as conn:
+        assert conn.scalar(text('SELECT native_entry_progress FROM recommendations WHERE id=1')) == {}

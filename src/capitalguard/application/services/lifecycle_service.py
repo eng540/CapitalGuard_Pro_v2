@@ -1145,7 +1145,7 @@ class LifecycleService:
 
     def stage_native_breakout_activation(self, session: Session, item_id: int, *, revision: str,
                                         evidence_item_id: int, stored, window, points) -> bool:
-        """Stage status and entry evidence together; absence of a durable resume cursor stays unresolved."""
+        """Atomically stage the first native entry, its event, and the exact consumed point."""
         from capitalguard.application.services.native_stage_b_evidence import find_stage_b_entry_evidence
         from capitalguard.application.services.native_stage_b_recovery import recover_stage_b_acceptance
 
@@ -1154,6 +1154,7 @@ class LifecycleService:
         rec = self.repo.get_for_update(session, item_id)
         if (rec is None or rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
                 or rec.native_order_kind != 'BREAKOUT' or rec.native_price_policy != 'WRITTEN_FIXED'
+                or rec.native_entry_progress is not None
                 or not revision or rec.native_acceptance_revision != revision or stored.revision != revision
                 or rec.native_eligible_at is None or rec.native_eligible_at.tzinfo is None
                 or stored.eligible_at_ms != int(rec.native_eligible_at.timestamp() * 1000)
@@ -1168,6 +1169,23 @@ class LifecycleService:
         )
         if evidence is None:
             return False
+
+        def point_record(point):
+            return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': str(point.price)}
+
+        # The horizon was verified, but points after the entry decision have
+        # not been consumed by a target/stop evaluator. Do not checkpoint them.
+        rec.native_entry_progress = {
+            'version': 1, 'recommendation_id': item_id, 'revision': revision,
+            'eligible_at_ms': stored.eligible_at_ms,
+            'series': {'source': stored.series.source, 'market': stored.series.market,
+                       'symbol': stored.series.symbol, 'price_type': stored.series.price_type,
+                       'generation': stored.series.generation},
+            'prior': point_record(stored.original.prior),
+            'first_eligible': point_record(stored.original.first_eligible),
+            'verified_through': window.through,
+            'checkpoint': point_record(evidence.observation),
+        }
         self._stage_pending_recommendation_activation(session, rec, {
             'mode': 'NATIVE_BREAKOUT', 'revision': revision, 'contract_price': str(evidence.written_price),
             'observation_price': str(evidence.observation.price), 'sequence': evidence.observation.sequence,

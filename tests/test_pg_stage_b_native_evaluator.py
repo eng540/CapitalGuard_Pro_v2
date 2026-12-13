@@ -148,3 +148,30 @@ def test_single_native_writer_commits_status_and_evidence_once_after_rollback(fa
         assert sorted(task.result(8) for task in tasks) == [False, True]
     status, h2, events = _events(factory, rid)
     assert status == RecommendationStatusEnum.ACTIVE and h2 is None and len(events) == 1
+
+
+def test_native_entry_checkpoints_only_consumed_point_not_unprocessed_horizon(factory):
+    rid = _accept(factory)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    stored, window, points = _fixture(factory, rid, 'LONG', '103')
+    later = replace(points[-1], sequence=13, venue_ts_ms=points[-1].venue_ts_ms + 1, price=Decimal(120))
+    args = dict(revision=stored.revision, evidence_item_id=rid, stored=stored,
+                window=replace(window, through=13), points=points + (later,))
+    repo = RecommendationRepository()
+    with factory() as session:
+        assert LifecycleService(repo, None).stage_native_breakout_activation(session, rid, **args)
+        session.rollback()
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress is None
+    with factory.begin() as session:
+        assert LifecycleService(repo, None).stage_native_breakout_activation(session, rid, **args)
+    with factory.begin() as session:
+        row = session.get(Recommendation, rid)
+        saved = row.native_entry_progress
+        assert saved['recommendation_id'] == rid and saved['verified_through'] == 13
+        assert saved['checkpoint'] == {'sequence': 12, 'venue_ts_ms': points[-1].venue_ts_ms, 'price': '103'}
+        assert saved['first_eligible']['sequence'] == 11 and saved['revision'] == stored.revision
+        assert not LifecycleService(repo, None).stage_native_breakout_activation(session, rid, **args)
+        assert row.native_entry_progress == saved
+    assert len(_events(factory, rid)[2]) == 1
