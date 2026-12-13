@@ -30,6 +30,7 @@ from capitalguard.application.services import (
     PublicationOutboxService,
 )
 from capitalguard.application.services.parsing_service import ParsingService
+from capitalguard.application.services.native_stage_b_spot import OfflineSpotEvidenceReader
 
 # R3 Strategy engine v4.0
 from capitalguard.application.strategy.engine import StrategyEngine
@@ -50,7 +51,8 @@ from capitalguard.infrastructure.execution.binance_exec import BinanceExec, Bina
 log = logging.getLogger(__name__)
 
 
-def build_services(ptb_app: Optional[Application] = None) -> Dict[str, Any]:
+def build_services(ptb_app: Optional[Application] = None, *,
+                   offline_spot_evidence: Optional[OfflineSpotEvidenceReader] = None) -> Dict[str, Any]:
     """
     R3 — Full Dependency Tree Construction
     Unified DI Container:
@@ -131,6 +133,11 @@ def build_services(ptb_app: Optional[Application] = None) -> Dict[str, Any]:
             repo=recommendation_repo,
             strategy_engine=strategy_engine,
         )
+
+        if offline_spot_evidence is not None:
+            if type(offline_spot_evidence) is not OfflineSpotEvidenceReader:
+                raise TypeError('Expected an offline Spot evidence reader')
+            alert_service.native_stage_b_evidence_owner = offline_spot_evidence
 
         # --- Trade Facade (wraps creation + lifecycle) ---
         trade_service_facade = TradeService(

@@ -168,6 +168,17 @@ def test_bounded_raw_transport_gap_after_restart_never_moves_committed_cursor(pa
     evaluate()
     assert progress() == saved and not _events(factory, rid)[2]
     state['rows'].insert(0, original)
+    # Head matches, but the earlier observed point may not be replaced by
+    # REST with a price that changes where the breakout is found.
+    earlier = state['rows'][1]
+    transport = state['bounded_transport'] = BoundedSpotEvidenceSource('BTCUSDT', 1)
+    assert transport.observe_stream_trade(dict(e='trade', s='BTCUSDT', t=earlier['id'], T=earlier['venue_time'],
+                                              p=earlier['price']), generation=1, time_unit='us')
+    assert transport.observe_stream_trade(raw, generation=1, time_unit='us')
+    state['rows'][1] = dict(earlier, price='100')
+    evaluate()
+    assert progress() == saved and not _events(factory, rid)[2]
+    state['rows'][1] = earlier
     evaluate()
     assert progress()['checkpoint']['sequence'] == 12
     assert len(_events(factory, rid)[2]) == 1

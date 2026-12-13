@@ -26,6 +26,7 @@ class BoundedSpotEvidenceSource:
     def __init__(self, symbol: str, generation: int):
         self.series = StageBSeries('binance-spot-individual-trade', 'Spot', symbol, 'TRADE', generation)
         self._head = None
+        self._observed = {}
         self._invalid = False
 
     def _normalize(self, *, sequence, micros, price):
@@ -47,6 +48,11 @@ class BoundedSpotEvidenceSource:
         row = self._normalize(sequence=payload.get('t'), micros=payload.get('T'), price=payload.get('p'))
         if row is None:
             return False
+        previous = self._observed.get(row['id'])
+        if previous is not None and previous != row:
+            self._head = None
+            self._invalid = True
+            return False
         if self._head is not None:
             if (row['id'] < self._head['id'] or row['venue_time'] < self._head['venue_time']
                     or (row['id'] == self._head['id'] and row != self._head)):
@@ -57,6 +63,9 @@ class BoundedSpotEvidenceSource:
         if self._invalid:
             return False
         self._head = row
+        self._observed[row['id']] = row
+        cutoff = row['id'] - self.MAX_PAGE_ROWS + 1
+        self._observed = {key: value for key, value in self._observed.items() if key >= cutoff}
         return True
 
     def snapshot(self, *, anchor, clock, fetch_recent):
@@ -67,6 +76,7 @@ class BoundedSpotEvidenceSource:
         outside itself. A new source instance needs a new observed horizon.
         """
         head = self._head
+        observed = self._observed.copy()
         if (head is None or not isinstance(anchor, SpotEvidenceAnchor) or not isinstance(clock, SpotClockBound)
                 or anchor.market != 'Spot'
                 or anchor.symbol != self.series.symbol or anchor.generation != self.series.generation
@@ -89,6 +99,10 @@ class BoundedSpotEvidenceSource:
             if rows.setdefault(row['id'], row) != row:
                 return None
         if rows.get(head['id']) != head or self._invalid:
+            return None
+        first = min(rows)
+        if any(first <= key <= head['id'] and rows.get(key) != reference
+               for key, reference in observed.items()):
             return None
         ordered = tuple(rows[i] for i in sorted(rows))
         if any(new['id'] != old['id'] + 1 or new['venue_time'] < old['venue_time']

@@ -70,3 +70,13 @@ def test_unsupported_transport_proof_never_returns_a_batch(fault):
     else:
         page = RAW * 126
     assert evaluate(source, page, anchor, clock) is None
+
+
+@pytest.mark.parametrize('change', [dict(price='100'), dict(time=BASE+79)])
+def test_rest_cannot_replace_any_observed_stream_trade_with_matching_head(change):
+    source = BoundedSpotEvidenceSource('BTCUSDT', 2)
+    assert source.observe_stream_trade(ws(RAW[1]), generation=2, time_unit='us')
+    assert source.observe_stream_trade(ws(RAW[2]), generation=2, time_unit='us')
+    assert evaluate(source, (RAW[0], {**RAW[1], **change}, RAW[2])) is None
+    result = evaluate(source)
+    assert result[2].through == 12 and [p.sequence for p in result[3]] == [11, 12]
