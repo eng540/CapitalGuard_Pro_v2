@@ -77,3 +77,63 @@ def test_unbounded_or_ambiguous_archive_query_does_not_plan_files(start,end):
 
     with pytest.raises(ValueError):
         partition_utc_days(start,end)
+
+
+MIDNIGHT = 1796774400000000
+NEXT_DAY = date(2026, 12, 9)
+
+
+def _row(seq, stamp, *, market, price='100'):
+    row = [str(seq), price, '1', str(seq * 2), str(seq * 2), str(stamp), 'True']
+    return row + ['True'] if market is ArchiveMarket.SPOT else row
+
+
+@pytest.mark.parametrize('market,unit', [(ArchiveMarket.SPOT, 1), (ArchiveMarket.USD_M, 1000)])
+def test_window_preserves_exact_boundaries_and_does_not_fill_missing_ids(market, unit):
+    from capitalguard.domain.native_archive_observation import select_archive_window
+
+    def row(seq, stamp):
+        return _row(seq, stamp // unit, market=market)
+
+    before, first, midnight, after, excluded = (row(i, MIDNIGHT + offset * unit) for i, offset in
+                                                [(1, -2), (2, -1), (4, 0), (7, 1), (8, 2)])
+    points = select_archive_window({NEXT_DAY: iter((excluded, after, midnight, after)), DAY: iter((first, before))},
+                                   market=market, start_us=MIDNIGHT - unit, end_us_exclusive=MIDNIGHT + 2 * unit)
+    assert [(p.aggregate_id, p.time_us) for p in points] == [(2, MIDNIGHT - unit), (4, MIDNIGHT), (7, MIDNIGHT + unit)]
+
+
+@pytest.mark.parametrize('provided', [{}, {NEXT_DAY: []}, {DAY: []}])
+def test_window_requires_inputs_for_both_planned_days_without_claiming_coverage(provided):
+    from capitalguard.domain.native_archive_observation import select_archive_window
+
+    args = dict(market=ArchiveMarket.SPOT, start_us=MIDNIGHT - 1, end_us_exclusive=MIDNIGHT + 1)
+    with pytest.raises(ValueError, match='exactly the planned'):
+        select_archive_window(provided, **args)
+    assert select_archive_window({DAY: [], NEXT_DAY: []}, **args) == ()
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_conflicting_aggregate_inside_window_never_selects_one_by_arrival(reverse):
+    from capitalguard.domain.native_archive_observation import select_archive_window
+
+    market = ArchiveMarket.SPOT
+    rows = [_row(1, MIDNIGHT, market=market), _row(1, MIDNIGHT, market=market, price='101')]
+    with pytest.raises(ValueError, match='Conflicting aggregate'):
+        select_archive_window({NEXT_DAY: iter(rows[::-1] if reverse else rows)}, market=market,
+                              start_us=MIDNIGHT, end_us_exclusive=MIDNIGHT + 1)
+
+
+def test_bounded_but_unrepresentable_archive_window_fails_cleanly():
+    from capitalguard.domain.native_archive_observation import partition_utc_days
+
+    with pytest.raises(ValueError, match='representable UTC days'):
+        partition_utc_days(10**40, 10**40 + 1)
+
+
+@pytest.mark.parametrize('index,value', [(0, True), (3, 2.5), (5, MIDNIGHT), (1, Decimal('100'))])
+def test_decoder_does_not_coerce_non_text_fields(index, value):
+    market = ArchiveMarket.SPOT
+    row = _row(1, MIDNIGHT, market=market)
+    row[index] = value
+    with pytest.raises(ValueError):
+        decode_aggregate_row(row, market=market, utc_day=NEXT_DAY)
