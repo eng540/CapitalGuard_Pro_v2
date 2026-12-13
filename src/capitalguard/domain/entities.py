@@ -93,6 +93,8 @@ class Recommendation:
 
     # This relationship is populated by the repository, not part of the core domain.
     events: Optional[List[Any]] = field(default_factory=list, repr=False)
+    native_order_kind: Optional[str] = None
+    native_acceptance_revision: Optional[str] = None
 
     def activate(self) -> None:
         """

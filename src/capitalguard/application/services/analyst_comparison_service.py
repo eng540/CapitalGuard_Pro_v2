@@ -27,7 +27,7 @@ class AnalystComparisonService:
 
     @staticmethod
     def _pnl_pct(recommendation: Recommendation) -> Decimal | None:
-        native, weighted = recorded_recommendation_result(getattr(recommendation, 'events', ()))
+        native, weighted = recorded_recommendation_result(recommendation)
         if native:
             return weighted
         base = effective_entry(recommendation)

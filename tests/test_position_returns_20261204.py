@@ -84,15 +84,23 @@ def test_analyst_views_use_saved_native_weighted_return_and_do_not_reprice_old_n
     from capitalguard.application.services.analyst_comparison_service import AnalystComparisonService
     from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
 
-    old_native = NS(event_type='FINAL_CLOSE', event_data={'mode': 'NATIVE_BREAKOUT', 'price': '90'})
+    old_native = NS(event_type='FINAL_CLOSE', event_data={'mode': 'NATIVE_BREAKOUT', 'revision': 'r1', 'price': '90'})
     new_native = NS(event_type='FINAL_CLOSE', event_data={**old_native.event_data, 'result_basis': WEIGHTED,
                                                            'weighted_price_return_pct': '0.5'})
     for service in (AnalystComparisonService, AnalystDiscoveryService):
-        row = NS(entry=D(100), side='LONG', exit_price=D(90), events=[new_native])
+        row = NS(entry=D(100), side='LONG', exit_price=D(90), events=[new_native],
+                 native_order_kind='BREAKOUT', native_acceptance_revision='r1')
         assert service._pnl_pct(row) == D('0.5')
         row.events = [old_native]
         assert service._pnl_pct(row) is None
         row.events = [new_native, old_native]
         assert service._pnl_pct(row) is None
+        row.events = [NS(event_type='FINAL_CLOSE', event_data={'price': '90'})]
+        assert service._pnl_pct(row) is None
         row.events = []
+        assert service._pnl_pct(row) is None
+        row.events = [new_native]
+        row.native_acceptance_revision = 'r2'
+        assert service._pnl_pct(row) is None
+        row.native_order_kind = row.native_acceptance_revision = None
         assert service._pnl_pct(row) == D('-10')

@@ -81,17 +81,24 @@ def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any,
     return {"pnl_percentage": None if current_pnl is None else current_pnl, "last_exit_pnl_percentage": q(last), "pnl_basis": INCOMPLETE}
 
 
-def recorded_recommendation_result(events: Sequence[Any]) -> tuple[bool, Optional[Decimal]]:
-    """Read a native terminal result, never reprice it as a legacy last exit.
+def recorded_recommendation_result(recommendation: Any) -> tuple[bool, Optional[Decimal]]:
+    """Read the result of the persisted cohort, not the mode of a possibly missing event.
 
-    The flag distinguishes absence of a native close (legacy behavior unchanged)
-    from a native result with missing or discordant accounting (unavailable).
+    The flag distinguishes a legacy row from a native row with incomplete
+    accounting. Only the former may use the existing legacy result path.
     """
-    native = [event.event_data or {} for event in events or []
-              if getattr(event, 'event_type', None) == 'FINAL_CLOSE'
-              and (getattr(event, 'event_data', None) or {}).get('mode') in ('NATIVE_BREAKOUT', 'NATIVE_LIMIT')]
-    if not native:
+    kind = getattr(recommendation, 'native_order_kind', None)
+    revision = getattr(recommendation, 'native_acceptance_revision', None)
+    if kind is None and revision is None:
         return False, None
-    if len(native) != 1 or native[0].get('result_basis') != WEIGHTED:
+    if kind not in ('BREAKOUT', 'LIMIT') or not isinstance(revision, str) or not revision:
         return True, None
-    return True, _d(native[0].get('weighted_price_return_pct'))
+    events = getattr(recommendation, 'events', None) or ()
+    closes = [getattr(e, 'event_data', None) for e in events if getattr(e, 'event_type', None) == 'FINAL_CLOSE']
+    if len(closes) != 1 or not isinstance(closes[0], dict):
+        return True, None
+    close = closes[0]
+    if (close.get('mode') != f'NATIVE_{kind}' or close.get('revision') != revision
+            or close.get('result_basis') != WEIGHTED):
+        return True, None
+    return True, _d(close.get('weighted_price_return_pct'))

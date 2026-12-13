@@ -496,3 +496,20 @@ def test_native_terminal_target_allocates_remaining_share_once(factory, side, ta
         assert [e.event_type for e in session.query(UserTradeEvent).filter_by(user_trade_id=fid).order_by(UserTradeEvent.id)] == [
             'SOURCE_PARTIAL', 'SOURCE_CLOSED',
         ]
+
+
+def test_native_identity_survives_projection_even_without_terminal_result(factory):
+    from capitalguard.interfaces.telegram.ui_texts import calculate_real_pnl
+
+    rid = _accept(factory)
+    with factory.begin() as session:
+        row = session.get(Recommendation, rid)
+        row.status = RecommendationStatusEnum.CLOSED
+        row.exit_price = Decimal(90)
+    with factory() as session:
+        repo = RecommendationRepository()
+        row = repo.get(session, rid)
+        entity = repo._to_entity(row)
+        assert entity.native_order_kind == row.native_order_kind == 'BREAKOUT'
+        assert entity.native_acceptance_revision == row.native_acceptance_revision
+        assert calculate_real_pnl(entity)['total_pnl'] is None

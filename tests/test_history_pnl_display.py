@@ -25,12 +25,17 @@ def test_native_card_uses_stored_weighted_return_and_margin_not_last_exit():
     from capitalguard.interfaces.telegram.ui_texts import _margin_return_line
 
     close = SimpleNamespace(event_type='FINAL_CLOSE', event_data={
-        'mode': 'NATIVE_BREAKOUT', 'result_basis': 'WEIGHTED_EXITS', 'weighted_price_return_pct': '0.5',
+        'mode': 'NATIVE_BREAKOUT', 'revision': 'r1', 'result_basis': 'WEIGHTED_EXITS', 'weighted_price_return_pct': '0.5',
     })
     native = SimpleNamespace(entry=Decimal(100), exit_price=Decimal(90), side='LONG', leverage_x=10,
-                             status=RecommendationStatus.CLOSED, events=[close])
+                             status=RecommendationStatus.CLOSED, events=[close],
+                             native_order_kind='BREAKOUT', native_acceptance_revision='r1')
     assert calculate_real_pnl(native)['total_pnl'] == 0.5
     assert '+5.00%' in _margin_return_line(native)
     del close.event_data['weighted_price_return_pct']
+    assert calculate_real_pnl(native)['total_pnl'] is None
+    assert _margin_return_line(native) == ''
+
+    native.events = []
     assert calculate_real_pnl(native)['total_pnl'] is None
     assert _margin_return_line(native) == ''

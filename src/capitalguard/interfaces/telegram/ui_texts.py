@@ -106,7 +106,7 @@ def _margin_return_line(rec: Any) -> str:
         from capitalguard.application.services.position_returns import exits_from_events, recorded_recommendation_result
         from capitalguard.application.services.result_views import margin_view
         events = getattr(rec, 'events', None) or []
-        native, weighted = recorded_recommendation_result(events)
+        native, weighted = recorded_recommendation_result(rec)
         if native:
             if weighted is None:
                 return ""
@@ -201,7 +201,7 @@ def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
     try:
         from capitalguard.application.services.position_returns import recorded_recommendation_result
 
-        native, weighted = recorded_recommendation_result(rec.events)
+        native, weighted = recorded_recommendation_result(rec)
         if native:
             return {'total_pnl': None if weighted is None else round(float(weighted), 2),
                     'realized_pnl': None if weighted is None else round(float(weighted), 2),

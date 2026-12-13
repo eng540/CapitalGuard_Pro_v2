@@ -351,6 +351,8 @@ class RecommendationRepository:
                 is_shadow=row.is_shadow,
                 entry_activation_price=getattr(row, "entry_activation_price", None),
                 entry_activation_late=getattr(row, "entry_activation_late", None),
+                native_order_kind=getattr(row, "native_order_kind", None),
+                native_acceptance_revision=getattr(row, "native_acceptance_revision", None),
                 events=list(row.events or []),
                 exit_strategy=ExitStrategyEntity(row.exit_strategy.value),
             )
