@@ -15,8 +15,9 @@ from capitalguard.application.services import alert_service, creation_service
 from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.creation_service import CreationService, RecommendationValidationError
 from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.native_stage_b_input import admit_stage_b_trade_interval, parse_stage_b_trade
 from capitalguard.application.services.native_stage_b_recovery import (
-    StageBEligibilityBoundary, StageBPoint, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
+    StageBEligibilityBoundary, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
 )
 from capitalguard.application.strategy.engine import StrategyEngine
 from capitalguard.domain.entities import UserType
@@ -53,13 +54,17 @@ def _fixture(factory, rec_id, side, observed):
         assert rec.native_order_kind == 'BREAKOUT'
         t = 1797182130123
         rev = rec.native_acceptance_revision
-        series = StageBSeries('fixture', rec.market, rec.asset, 'TRADE', 1)
+        source = 'binance-spot-individual-trade' if rec.market == 'Spot' else 'binance-um-individual-trade'
+        series = StageBSeries(source, rec.market, rec.asset, 'TRADE', 1)
     start = '97' if side == 'LONG' else '103'
-    prior, first, end = (StageBPoint(series, seq, Decimal(price), t+offset) for seq, price, offset in (
-        (10, start, -1), (11, start, 0), (12, observed, 1),
-    ))
-    return StageBStoredAcceptance(rev, t, series, StageBEligibilityBoundary(prior, first)), \
-        StageBRecoveryWindow(rev, t, series, 12), (first, end)
+    rows = tuple(dict(kind='INDIVIDUAL_TRADE', source=series.source, market=series.market, symbol=series.symbol,
+                      id=str(seq), venue_time=str(t+offset), time_unit='ms', price=price)
+                 for seq, price, offset in ((10, start, -1), (11, start, 0), (12, observed, 1)))
+    prior = parse_stage_b_trade(series=series, row=rows[0])
+    points = admit_stage_b_trade_interval(series=series, eligible_at_ms=t, after=10, through=12, rows=rows[1:])
+    assert prior is not None and points is not None
+    return StageBStoredAcceptance(rev, t, series, StageBEligibilityBoundary(prior, points[0])), \
+        StageBRecoveryWindow(rev, t, series, 12), points
 
 
 def _events(factory, id):
