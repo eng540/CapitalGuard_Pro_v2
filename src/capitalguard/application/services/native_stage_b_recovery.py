@@ -131,3 +131,69 @@ def verify_stage_b_eligibility_boundary(
                                          points=(first_eligible,)) is None):
         return None
     return StageBEligibilityBoundary(prior, first_eligible)
+
+
+@dataclass(frozen=True)
+class StageBStoredAcceptance:
+    """Snapshot the caller reads from durable acceptance, not from a retry request."""
+
+    revision: str
+    eligible_at_ms: int
+    series: StageBSeries
+    original: StageBEligibilityBoundary
+
+
+@dataclass(frozen=True)
+class StageBRecoveryWindow:
+    """Series horizon supplied by the designated evidence owner, not by the batch."""
+
+    revision: str
+    eligible_at_ms: int
+    series: StageBSeries
+    through: int
+
+
+def recover_stage_b_acceptance(
+    *,
+    stored: StageBStoredAcceptance,
+    window: StageBRecoveryWindow,
+    points: tuple[StageBPoint, ...],
+    checkpoint: StageBPoint | None = None,
+) -> StageBContinuity | None:
+    """Check the entire original window before emitting a resumed suffix.
+
+    The caller still owns fetching the persisted acceptance under its write
+    invariant, authenticating the series/horizon, and choosing its granularity.
+    These input dataclasses grant no authority and do not stage any effect.
+    """
+    if (not isinstance(stored, StageBStoredAcceptance)
+            or not isinstance(window, StageBRecoveryWindow)
+            or not isinstance(stored.original, StageBEligibilityBoundary)
+            or type(stored.revision) is not str or not stored.revision.strip()
+            or type(window.revision) is not str or window.revision != stored.revision
+            or type(window.eligible_at_ms) is not int or window.eligible_at_ms != stored.eligible_at_ms
+            or not isinstance(window.series, StageBSeries) or type(window.series.generation) is not int
+            or window.series != stored.series or type(window.through) is not int):
+        return None
+    bound = verify_stage_b_eligibility_boundary(
+        series=stored.series, eligible_at_ms=stored.eligible_at_ms,
+        prior=stored.original.prior, first_eligible=stored.original.first_eligible,
+    )
+    if bound is None or window.through < bound.first_eligible.sequence:
+        return None
+    ordered = verify_stage_b_continuity(
+        series=stored.series, eligible_at_ms=stored.eligible_at_ms, after=bound.exclusive_cut,
+        through=window.through, points=points,
+    )
+    if ordered is None or not ordered.points or ordered.points[0] != bound.first_eligible:
+        return None
+    if checkpoint is None:
+        return ordered
+    # Do not let an in-range checkpoint stand in for the first verified point.
+    # Full continuity and the exact first point were established above.
+    if not _point_matches_series(checkpoint, stored.series):
+        return None
+    offset = checkpoint.sequence - bound.first_eligible.sequence
+    if not 0 <= offset < len(ordered.points) or checkpoint != ordered.points[offset]:
+        return None
+    return StageBContinuity(ordered.points[offset + 1:], checkpoint)
