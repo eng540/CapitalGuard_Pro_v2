@@ -1145,7 +1145,7 @@ class LifecycleService:
 
     def stage_native_breakout_activation(self, session: Session, item_id: int, *, revision: str,
                                         evidence_item_id: int, stored, window, points) -> bool:
-        """Single Recommendation owner; caller commits status, evidence and checkpoint together."""
+        """Stage status and entry evidence together; absence of a durable resume cursor stays unresolved."""
         from capitalguard.application.services.native_stage_b_evidence import find_stage_b_entry_evidence
         from capitalguard.application.services.native_stage_b_recovery import recover_stage_b_acceptance
 
@@ -1168,42 +1168,39 @@ class LifecycleService:
         )
         if evidence is None:
             return False
-        rec.status = RecommendationStatusEnum.ACTIVE
-        rec.activated_at = datetime.now(timezone.utc)
-        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ACTIVATED', event_data={
+        self._stage_pending_recommendation_activation(session, rec, {
             'mode': 'NATIVE_BREAKOUT', 'revision': revision, 'contract_price': str(evidence.written_price),
             'observation_price': str(evidence.observation.price), 'sequence': evidence.observation.sequence,
             'venue_ts_ms': evidence.observation.venue_ts_ms, 'exact_touch': evidence.exact_touch,
             'verified_through': window.through,
-        }))
+        })
         return True
+
+    @staticmethod
+    def _stage_pending_recommendation_activation(session: Session, rec: Recommendation, event_data: dict) -> None:
+        """The sole activation transition; callers already hold the locked pending row."""
+        rec.status = RecommendationStatusEnum.ACTIVE
+        rec.activated_at = datetime.now(timezone.utc)
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ACTIVATED', event_data=event_data))
 
     async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False):
         with session_scope() as s:
-             rec = self.repo.get_for_update(s, item_id)
-             if rec and rec.status == RecommendationStatusEnum.PENDING and getattr(rec, 'native_order_kind', None) is None:
-                 rec.status = RecommendationStatusEnum.ACTIVE
-                 rec.activated_at = datetime.now(timezone.utc)
-                 event_data = {"mode": "AUTO"}
-                 if activation_price is not None:
-                     rec.entry_activation_price = _to_decimal(activation_price)
-                     rec.entry_activation_late = bool(late)
-                     event_data.update({"activation_price": str(activation_price), "late": bool(late)})
-                 s.add(RecommendationEvent(
-                     recommendation_id=rec.id, 
-                         event_type="ACTIVATED",
-                         event_data=event_data,
-                     ))
+            rec = self.repo.get_for_update(s, item_id)
+            if rec is None or rec.status != RecommendationStatusEnum.PENDING or getattr(rec, 'native_order_kind', None) is not None:
+                return
+            event_data = {"mode": "AUTO"}
+            if activation_price is not None:
+                rec.entry_activation_price = _to_decimal(activation_price)
+                rec.entry_activation_late = bool(late)
+                event_data.update({"activation_price": str(activation_price), "late": bool(late)})
+            self._stage_pending_recommendation_activation(s, rec, event_data)
 
-                 # H2: the engine state was seeded while PENDING (raw entry basis); re-seed it
-                 # from the recorded activation price so highest/lowest start from the real basis.
-                 _alerts = getattr(self, "alert_service", None)
-                 if _alerts:
-                     _alerts.reseed_engine_state_for_recommendation(rec)
-
-                 # ✅ FIXED: Added await (from v106)
-                 await self.notify_reply(rec.id, f"▶️ ACTIVE!", db_session=s)
-                 await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
+            # H2 keeps its existing re-seed and notification behavior.
+            _alerts = getattr(self, "alert_service", None)
+            if _alerts:
+                _alerts.reseed_engine_state_for_recommendation(rec)
+            await self.notify_reply(rec.id, "▶️ ACTIVE!", db_session=s)
+            await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
 
     async def process_invalidation_event(self, item_id: int):
          with session_scope() as s:
