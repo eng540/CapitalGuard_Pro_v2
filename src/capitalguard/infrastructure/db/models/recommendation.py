@@ -10,7 +10,7 @@ from sqlalchemy import (
     Column, Integer, String, DateTime, Boolean,
     ForeignKey, Enum, Text, BigInteger, Numeric, func
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 from sqlalchemy.ext.hybrid import hybrid_property
 from .base import Base, JSON_TYPE
 from capitalguard.domain.entities import (
@@ -85,6 +85,12 @@ class Recommendation(Base):
     # it) and whether the activation was late (gap, or first evaluation after a restart). NULL for LIMIT/MARKET.
     entry_activation_price = Column(Numeric(20, 8), nullable=True)
     entry_activation_late = Column(Boolean, nullable=True)
+    # V5-01 storage only; do not select these fields in ordinary legacy row reads.
+    # No current lifecycle or application writer supplies these values.
+    native_order_kind = deferred(Column(String(24), nullable=True))
+    native_price_policy = deferred(Column(String(24), nullable=True))
+    native_acceptance_revision = deferred(Column(String(64), nullable=True))
+    native_eligible_at = deferred(Column(DateTime(timezone=True), nullable=True))
     closed_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 

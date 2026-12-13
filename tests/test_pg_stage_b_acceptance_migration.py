@@ -36,6 +36,16 @@ def test_stage_b_adds_nullable_fields_without_reinterpreting_existing_records(cf
     assert columns['native_eligible_at']['type'].timezone is True
     assert _rows(eng, without_native=True) == before
     assert all(row[field] is None for row in _rows(eng) for field in FIELDS)
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    with Session(eng) as session:
+        stmt = select(Recommendation).order_by(Recommendation.id)
+        assert all(field not in str(stmt) for field in FIELDS)
+        legacy = session.scalars(stmt).all()
+        assert len(legacy) == 2 and all(FIELDS <= inspect(row).unloaded for row in legacy)
+        assert all(getattr(row, field) is None for row in legacy for field in FIELDS)
     command.downgrade(c, OLD)
     assert _rows(eng) == before
     command.upgrade(c, NEW)
