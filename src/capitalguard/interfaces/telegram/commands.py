@@ -247,8 +247,6 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         "/historical_channels — عرض القنوات canonical والظلية المكتشفة",
         "/historical_forward_status — حالة الدفعة اليدوية الحالية",
         "/historical_forward_start CODE — مسار مراجعة تاريخية مضبوط",
-        "/historical_forward_review BATCH approve|reject — قرار المالك قبل الإدخال",
-        "/historical_forward_ingest BATCH — إدخال Evidence بعد الاعتماد",
 
     ]
     if is_analyst:
@@ -265,8 +263,6 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
             "/historical_forward_finish — إنشاء Dry-Run",
             "/historical_forward_status — حالة الدفعة الحالية",
             "/historical_forward_cancel — إلغاء staging دون إدخال بيانات",
-            "/historical_forward_review BATCH approve|reject — اعتماد/رفض Dry-Run للإدارة",
-            "/historical_forward_ingest BATCH — إدخال Evidence المعتمدة فقط",
         ])
     else:
         lines.extend([
@@ -287,6 +283,15 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
             "/makeanalyst &lt;user_id&gt;",
             "/backup — نسخة احتياطية",
             "إرسال ملف SQL — استرجاع بعد تأكيد مزدوج",
+        ])
+    from .admin_commands import _is_admin_private_user
+
+    if _is_admin_private_user(update):
+        lines.extend([
+            "",
+            "<b>Historical owner actions</b>",
+            "/historical_forward_review BATCH approve|reject: قرار المالك قبل الإدخال",
+            "/historical_forward_ingest BATCH: إدخال الأدلة المعتمدة فقط",
         ])
     await update.message.reply_html("\n".join(lines))
 
