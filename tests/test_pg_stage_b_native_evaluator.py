@@ -513,3 +513,59 @@ def test_native_identity_survives_projection_even_without_terminal_result(factor
         assert entity.native_order_kind == row.native_order_kind == 'BREAKOUT'
         assert entity.native_acceptance_revision == row.native_acceptance_revision
         assert calculate_real_pnl(entity)['total_pnl'] is None
+
+
+@pytest.mark.parametrize('terminal_price,follower_entry,accepted', [
+    ('100.00999999', '0.01', True),
+    ('100.01000000', '0.01', False),  # only last exit exceeds Numeric(10,4)
+    ('100.01000000', '0.00999980', False),  # weighted and last exit both exceed it
+])
+def test_existing_follower_decimal_columns_guard_native_terminal_batch(factory, terminal_price, follower_entry, accepted):
+    from sqlalchemy import inspect
+
+    rid = _accept(factory, targets=[{'price': '100.005', 'close_percent': 35},
+                                    {'price': terminal_price, 'close_percent': 65}])
+    stored, window, points = _fixture(factory, rid, 'LONG', '100')
+    with factory.begin() as session:
+        cols = {c['name']: c['type'] for c in inspect(session.get_bind()).get_columns('user_trades')}
+        assert all((cols[k].precision, cols[k].scale) == (10, 4) for k in ('pnl_percentage', 'last_exit_pnl_percentage'))
+        row = session.get(Recommendation, rid)
+        row.is_shadow = False
+        session.add(PublishedMessage(recommendation_id=rid, telegram_channel_id=-1006543210, telegram_message_id=43))
+        follower = UserTrade(user_id=row.analyst_id, source_recommendation_id=rid, source_type='TRACKED_RECOMMENDATION',
+                             asset=row.asset, market=row.market, side=row.side, entry=Decimal(follower_entry), stop_loss=row.stop_loss,
+                             targets=row.targets, status=UserTradeStatusEnum.ACTIVATED,
+                             activated_at=datetime(2026, 12, 13, 17, 16, tzinfo=timezone.utc))
+        session.add(follower)
+        session.flush()
+        fid = follower.id
+
+    def stage(session, horizon=window, batch=points):
+        repo = RecommendationRepository()
+        return _run_stage(LifecycleService(repo, notifier=None, outbox_service=PublicationOutboxService(repo, None)),
+                          session, rid, revision=stored.revision, evidence_item_id=rid, stored=stored, window=horizon, points=batch)
+
+    with factory.begin() as session:
+        assert not stage(session)
+    with factory.begin() as session:
+        assert stage(session)
+    first = replace(points[-1], sequence=13, price=Decimal('100.005'))
+    last = replace(first, sequence=14, price=Decimal(terminal_price))
+    with factory.begin() as session:
+        assert stage(session, replace(window, through=14), points+(first,last)) is accepted
+        assert session.execute(text('SELECT 1')).scalar() == 1  # no poisoned outer transaction
+    with factory() as session:
+        row = session.get(Recommendation, rid)
+        follower = session.get(UserTrade, fid)
+        operations = sorted(d.operation for d in session.query(PublicationDelivery).filter_by(recommendation_id=rid))
+        assert operations == (['CLOSE', 'REPLY'] if accepted else [])
+        if accepted:
+            assert row.native_entry_progress['checkpoint']['sequence'] == 14
+            assert follower.last_exit_pnl_percentage == Decimal('999999.9999')
+            assert follower.pnl_percentage == Decimal('999982.4999')
+        else:
+            assert row.status is RecommendationStatusEnum.ACTIVE and row.open_size_percent == Decimal(100)
+            assert row.native_entry_progress['checkpoint']['sequence'] == 12
+            assert not any(e.event_type in ('TP1_HIT', 'PARTIAL', 'FINAL_CLOSE') for e in row.events)
+            assert follower.status is UserTradeStatusEnum.ACTIVATED and follower.open_size_percent == Decimal(100)
+            assert follower.pnl_percentage is None and not follower.events

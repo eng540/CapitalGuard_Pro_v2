@@ -186,6 +186,10 @@ from capitalguard.application.services.position_returns import position_result, 
 
 _ENGINE_SL_MODES = frozenset({"TRAILING", "BREAK_EVEN"})  # the only stop moves the strategy engine makes
 
+class _NativeFollowerResultOutOfRange(ValueError):
+    """A native batch cannot be persisted without changing a follower result."""
+
+
 class LifecycleService:
     def __init__(
         self,
@@ -557,14 +561,23 @@ class LifecycleService:
                 continue  # F-36: already terminal and never entered; closing the source must not rewrite it
             elif event_type == "SOURCE_CLOSED":
                 pnl = float(price_return_pct(trade.entry, event_data.get("price"), trade.side)) if trade.activated_at else 0.0
+                fields = (_close_fields(trade.entry, trade.side, trade.events, event_data.get("price"),
+                                        trade.open_size_percent, Decimal(str(pnl))) if trade.activated_at
+                          else {'pnl_percentage': Decimal(str(pnl))})
+                if defer_index:
+                    # NUMERIC(10,4) has six integer digits, for either result.
+                    # Compare after rounding to the stored scale, before writing.
+                    for key in ('pnl_percentage', 'last_exit_pnl_percentage'):
+                        value = fields.get(key)
+                        if value is not None and (not value.is_finite()
+                                                  or value.copy_abs() >= Decimal('1000000')
+                                                  or quantize_native_return(value).copy_abs() >= Decimal('1000000')):
+                            raise _NativeFollowerResultOutOfRange(key)
                 trade.status = UserTradeStatusEnum.CLOSED
                 trade.close_price = _to_decimal(event_data.get("price"))
-                if trade.activated_at:
-                    for _k, _v in _close_fields(trade.entry, trade.side, trade.events, event_data.get("price"), trade.open_size_percent, Decimal(str(pnl))).items():
-                        setattr(trade, _k, _v)
-                    pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
-                else:
-                    trade.pnl_percentage = Decimal(str(pnl))
+                for key, value in fields.items():
+                    setattr(trade, key, value)
+                pnl = float(trade.pnl_percentage) if trade.pnl_percentage is not None else pnl
                 trade.open_size_percent = Decimal("0")
                 trade.closed_at = datetime.now(timezone.utc)
                 notification_title = "🏁 Source Recommendation Closed"
@@ -1268,10 +1281,19 @@ class LifecycleService:
             suffix = recover_stage_b_acceptance(stored=stored, window=window, points=points, checkpoint=checkpoint)
             if suffix is None or not suffix.points:
                 return False
-            return await self._stage_native_ordinary_exits(
-                session, rec, revision, previous, window.through, prefix_digest(window.through),
-                suffix.points, checkpoint, point_record, find_stage_b_exit_evidence,
-            )
+            try:
+                # Savepoint only: the caller still owns the one durable commit.
+                # A late follower range refusal must also discard any staged TP,
+                # outbox row and source close from this same candidate batch.
+                with session.begin_nested():
+                    return await self._stage_native_ordinary_exits(
+                        session, rec, revision, previous, window.through, prefix_digest(window.through),
+                        suffix.points, checkpoint, point_record, find_stage_b_exit_evidence,
+                    )
+            except _NativeFollowerResultOutOfRange as exc:
+                session.info.pop(FOLLOWER_NOTICES_KEY, None)
+                logger.warning('Native Stage B exit batch held: follower result outside stored range (%s)', exc)
+                return False
         if previous['checkpoint'] is not None:
             return False
         kind = rec.native_order_kind
