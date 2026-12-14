@@ -164,6 +164,7 @@ export const capitalguardRouter = router({
     idempotencyKey: randomUUID(),
   })),
   historicalIntake: protectedProcedure.input(z.object({
+    idempotencyKey: z.string().uuid().optional(),
     sourceKind: z.enum(["TELEGRAM_EXPORT", "MANUAL_ADMIN_IMPORT"]),
     inputMode: z.enum(["PASTE", "UPLOAD", "TELEGRAM_EXPORT"]),
     items: z.array(z.object({

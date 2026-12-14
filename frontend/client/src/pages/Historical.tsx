@@ -96,8 +96,9 @@ export default function Historical() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
   const intakeList = trpc.capitalguard.historicalIntakeList.useQuery(undefined, { refetchInterval: 10_000 });
+  const intakeAttempt = React.useRef<{ body: string; key: string } | null>(null);
   const createIntake = trpc.capitalguard.historicalIntake.useMutation({
-    onSuccess: result => {
+    onSuccess: (result, request) => { if (intakeAttempt.current?.key === request.idempotencyKey) intakeAttempt.current = null;
       selectBatch(result.batch.id);
       void intakeList.refetch();
       const message = result.batch.result_status === "NO_CHANGE"
@@ -125,7 +126,10 @@ export default function Historical() {
     event.preventDefault();
     try {
       const { sourceKind, items } = parseIntakeText(rawInput, inputMode);
-      createIntake.mutate({ sourceKind, inputMode, items, isPartial, batchLabel: batchLabel.trim() || undefined });
+      const payload = { sourceKind, inputMode, items, isPartial, batchLabel: batchLabel.trim() || undefined };
+      const body = JSON.stringify(payload);
+      if (intakeAttempt.current?.body !== body) intakeAttempt.current = { body, key: crypto.randomUUID() };
+      createIntake.mutate({ ...payload, idempotencyKey: intakeAttempt.current.key });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "صيغة الإدخال غير صالحة.");
     }

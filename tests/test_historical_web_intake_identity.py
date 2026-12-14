@@ -14,7 +14,7 @@ BODY = {'actor_telegram_id': 8020101, 'input_mode': 'UPLOAD', 'source_kind': 'TE
 
 def _identity(body=None, actor=41, key=KEY):
     payload = HistoricalWebIntakeCommand.model_validate(BODY if body is None else body).model_dump(
-        mode='json', exclude={'actor_telegram_id'},
+        mode='json', exclude={'actor_telegram_id', 'idempotency_key'},
     )
     return historical_web_intake_identity(authenticated_actor_id=actor, idempotency_key=key, validated_payload=payload)
 

@@ -205,3 +205,57 @@ def test_opaque_receiver_slot_takes_precedence_over_a_valid_source_retry(factory
             service.stage_message(session, batch_id=batch_id, message=replace(msg, receiver_message_id=31))
         assert service.stage_message(session, batch_id=batch_id, message=replace(msg, receiver_message_id=33)).id == known_id
         assert _rows(session, HistoricalForwardReceipt) == 2
+
+
+def test_web_operation_races_once_and_denies_same_key_new_payload(factory):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+
+    with factory.begin() as session:
+        actor = _actor(session).id
+    payload = {'source_kind': 'MANUAL_ADMIN_IMPORT', 'input_mode': 'PASTE', 'items': [{'raw_text': 'synthetic'}]}
+    key = 'web-history-operation-001'
+    barrier = Barrier(2)
+
+    def import_once(idx):
+        with factory.begin() as session:
+            session.add(User(telegram_user_id=3100801 + idx, user_type=UserType.ANALYST))
+            barrier.wait(5)
+            return HistoricalWebIntakeService().create_batch_once(session, actor_id=actor, operation_key=key, payload=payload)['batch']['id']
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = list(pool.map(import_once, range(2)))
+    assert result[0] == result[1]
+    with factory.begin() as session:
+        assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == 1
+        assert _rows(session, WebCommandAudit) == 1 and _rows(session, User) == 3
+        assert session.scalar(select(WebCommandAudit)).response_json == {}
+        service = HistoricalWebIntakeService()
+        with pytest.raises(HistoricalWebIntakeError, match='identity could not be verified'):
+            service.create_batch_once(session, actor_id=actor, operation_key=key, payload={**payload, 'is_partial': True})
+        second_id = service.create_batch_once(session, actor_id=actor, operation_key=key + '-new', payload=payload)['batch']['id']
+        assert second_id != result[0]
+
+
+def test_web_command_and_batch_rollback_together_even_when_caller_catches(factory, monkeypatch):
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+
+    service = HistoricalWebIntakeService()
+    original = service.create_batch
+
+    def fail_after_import(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError('synthetic post-import abort')
+
+    monkeypatch.setattr(service, 'create_batch', fail_after_import)
+    with factory.begin() as session:
+        actor = _actor(session).id
+        with pytest.raises(RuntimeError, match='synthetic post-import abort'):
+            service.create_batch_once(session, actor_id=actor, operation_key='web-history-rollback-001', payload={
+                'source_kind': 'MANUAL_ADMIN_IMPORT', 'input_mode': 'PASTE', 'items': [{'raw_text': 'synthetic'}],
+            })
+    with factory() as session:
+        assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == _rows(session, WebCommandAudit) == 0
+        assert _rows(session, User) == 1

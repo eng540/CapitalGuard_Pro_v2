@@ -19,7 +19,8 @@ export default function SmartDropzone() {
   const [batchId, setBatchId] = useState<number | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const analyzer = trpc.capitalguard.smartAnalyze.useMutation();
-  const historicalIntake = trpc.capitalguard.historicalIntake.useMutation({ onSuccess: result => { setBatchId(result.batch.id); setBatchNotice(`تم استقبال الدفعة ${result.batch.ref} — جارٍ عرض ما استخرجه Core.`); } });
+  const intakeAttempt = useRef<{ body: string; key: string } | null>(null);
+  const historicalIntake = trpc.capitalguard.historicalIntake.useMutation({ onSuccess: (result, request) => { if (intakeAttempt.current?.key === request.idempotencyKey) intakeAttempt.current = null; setBatchId(result.batch.id); setBatchNotice(`تم استقبال الدفعة ${result.batch.ref} — جارٍ عرض ما استخرجه Core.`); } });
   const result = analyzer.data;
   const intake = trpc.capitalguard.historicalIntakeDetail.useQuery({ batchId: batchId ?? 1 }, { enabled: batchId !== null, refetchInterval: batchId !== null ? 5_000 : false });
   const intakeReport = trpc.capitalguard.historicalIntakeReport.useQuery({ batchId: batchId ?? 1 }, { enabled: batchId !== null, refetchInterval: batchId !== null ? 5_000 : false });
@@ -34,7 +35,10 @@ export default function SmartDropzone() {
     try {
       const parsed = parseIntakeText(text, inputMode);
       const items = parsed.items.map(item => ({ ...item, sourceUri: sourceUri.trim() || item.sourceUri, sourceOriginType: sourceUri.trim() ? "WEB_LINK" : item.sourceOriginType }));
-      historicalIntake.mutate({ sourceKind: parsed.sourceKind, inputMode, items, isPartial: false, batchLabel: batchLabel.trim() || undefined });
+      const payload = { sourceKind: parsed.sourceKind, inputMode, items, isPartial: false, batchLabel: batchLabel.trim() || undefined };
+      const body = JSON.stringify(payload);
+      if (intakeAttempt.current?.body !== body) intakeAttempt.current = { body, key: crypto.randomUUID() };
+      historicalIntake.mutate({ ...payload, idempotencyKey: intakeAttempt.current.key });
     } catch (error) {
       setBatchNotice(error instanceof Error ? error.message : "صيغة الدفعة غير صالحة.");
     }

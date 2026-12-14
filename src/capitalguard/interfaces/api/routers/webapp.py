@@ -189,6 +189,7 @@ class HistoricalWebIntakeCommand(BaseModel):
     items: List[HistoricalWebIntakeItem]
     is_partial: bool = False
     batch_label: Optional[str] = None
+    idempotency_key: Optional[str] = None
 
 
 class HistoricalItemCorrectionCommand(BaseModel):
@@ -939,7 +940,14 @@ async def create_historical_web_intake(command: HistoricalWebIntakeCommand, requ
             user = UserRepository(session).find_by_telegram_id(command.actor_telegram_id)
             if not user:
                 raise HTTPException(status_code=404, detail="Historical intake actor was not found")
-            result = HistoricalWebIntakeService().create_batch(
+            service = HistoricalWebIntakeService()
+            if command.idempotency_key is not None:
+                return service.create_batch_once(
+                    session, actor_id=user.id, operation_key=command.idempotency_key,
+                    payload=command.model_dump(mode="json", exclude={"actor_telegram_id", "idempotency_key"}),
+                )
+            # Compatibility during Core/Web rollout: an old client has no retry identity.
+            result = service.create_batch(
                 session,
                 requested_by_user_id=user.id,
                 source_kind=command.source_kind,

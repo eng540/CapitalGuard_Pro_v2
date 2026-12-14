@@ -7,11 +7,13 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from capitalguard.infrastructure.db.models import HistoricalContentInterpretation, HistoricalFinancialCandidate, HistoricalForwardReceipt, HistoricalImportBatch, HistoricalMessageRevision, HistoricalRecommendationDraft, HistoricalSignal, HistoricalSignalEvent, HistoricalReplayRun, HistoricalSignalEvidence
+from capitalguard.infrastructure.db.models import HistoricalContentInterpretation, HistoricalFinancialCandidate, HistoricalForwardReceipt, HistoricalImportBatch, HistoricalMessageRevision, HistoricalRecommendationDraft, HistoricalSignal, HistoricalSignalEvent, HistoricalReplayRun, HistoricalSignalEvidence, WebCommandAudit
 from capitalguard.application.services.financial_consistency_service import FinancialConsistencyService
 from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
+from capitalguard.application.services.historical_web_intake_identity import historical_web_intake_identity
 from capitalguard.application.services.historical_message_foundation_service import HistoricalMessageFoundationService
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
@@ -221,6 +223,52 @@ class HistoricalWebIntakeService:
                 "items": items,
             },
         }
+
+    def create_batch_once(self, session: Session, *, actor_id: int, operation_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Own the durable command and its one batch, but never commit the caller's transaction."""
+        try:
+            identity = historical_web_intake_identity(
+                authenticated_actor_id=actor_id, idempotency_key=operation_key, validated_payload=payload,
+            )
+        except ValueError as exc:
+            raise HistoricalWebIntakeError(str(exc)) from None
+        command_type, target_type = "HISTORICAL_WEB_INTAKE", "HISTORICAL_IMPORT_BATCH"
+
+        def existing():
+            row = session.execute(select(WebCommandAudit).where(
+                WebCommandAudit.actor_user_id == actor_id,
+                WebCommandAudit.idempotency_key == identity.storage_key,
+                WebCommandAudit.command_type == command_type,
+                WebCommandAudit.target_type == target_type,
+            )).scalar_one_or_none()
+            if row is None:
+                return None
+            if row.request_hash != identity.payload_fingerprint or row.status != "COMPLETED" or row.target_id <= 0:
+                raise HistoricalWebIntakeError("Historical intake operation identity could not be verified")
+            return self.get_batch(session, batch_id=row.target_id, requested_by_user_id=actor_id)
+
+        result = existing()
+        if result is not None:
+            return result
+        try:
+            with session.begin_nested():
+                row = WebCommandAudit(idempotency_key=identity.storage_key, command_type=command_type,
+                                      target_type=target_type, actor_user_id=actor_id, target_id=0,
+                                      request_hash=identity.payload_fingerprint, status="PENDING", response_json={})
+                session.add(row)
+                session.flush()
+                result = self.create_batch(session, requested_by_user_id=actor_id, **payload)
+                row.target_id = result["batch"]["id"]
+                row.status = "COMPLETED"
+                session.flush()
+        except IntegrityError as exc:
+            name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+            if name not in {"uq_web_command_audit_idempotency_key", "ix_web_command_audit_idempotency_key"}:
+                raise
+            result = existing()
+            if result is None:
+                raise HistoricalWebIntakeError("Historical intake operation identity could not be verified") from None
+        return result
 
     def create_batch(
         self,
@@ -738,7 +786,10 @@ class HistoricalWebIntakeService:
         }
 
     def get_batch(self, session: Session, *, batch_id: int, requested_by_user_id: int) -> dict[str, Any]:
-        batch = session.get(HistoricalImportBatch, batch_id)
-        if batch is None or batch.requested_by_user_id != requested_by_user_id:
+        batch = session.execute(select(HistoricalImportBatch).where(
+            HistoricalImportBatch.id == batch_id,
+            HistoricalImportBatch.requested_by_user_id == requested_by_user_id,
+        )).scalar_one_or_none() if requested_by_user_id else None
+        if batch is None:
             raise HistoricalWebIntakeError("Historical batch not found")
         return self._batch_response(session, batch)
