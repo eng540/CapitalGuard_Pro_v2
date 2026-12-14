@@ -371,7 +371,12 @@ def _build_targets_block(rec: Recommendation) -> str:
             if i in hit_targets: p_fmt = f"<s>{p_fmt}</s>"
             
             close_pct = t.get('close_percent', 0) if isinstance(t, dict) else getattr(t, 'close_percent', 0)
-            tag = f" ({int(close_pct)}%)" if close_pct > 0 else ""
+            tag = ""
+            if 0 <= close_pct <= 100:
+                pct_label = format(Decimal(str(close_pct)), "f")
+                if "." in pct_label:
+                    pct_label = pct_label.rstrip("0").rstrip(".")
+                tag = f" ({pct_label}% allocated)"
             
             lines.append(f"{icon} TP{i}: {p_fmt}{tag}")
             

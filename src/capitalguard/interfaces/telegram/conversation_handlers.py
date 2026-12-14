@@ -212,6 +212,12 @@ def update_management_activity(context: ContextTypes.DEFAULT_TYPE):
     """Updates the last activity timestamp (for management)."""
     context.user_data[LAST_ACTIVITY_KEY_MGMT] = time.time()
 
+_QUICK_TARGET_ALLOCATION_HINT = (
+    "استخدم <code>السعر@النسبة</code> لتوزيع الإغلاق. "
+    "إذا لم تحدد أي نسبة، يُخصص 100% للهدف الأخير."
+)
+
+
 async def handle_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE, timeout_seconds: int, last_activity_key: str, state_cleaner: callable) -> bool:
     """معالج انتهاء مدة موحد."""
     last_activity = context.user_data.get(last_activity_key, 0)
@@ -335,7 +341,8 @@ async def start_text_input_entrypoint(update: Update, context: ContextTypes.DEFA
             "أدخل التوصية في سطر واحد بالترتيب التالي:\n"
             "<code>الرمز الاتجاه الدخول الوقف الأهداف...</code>\n\n"
             "<b>مثال (انسخ وعدل):</b>\n"
-            "<code>BTCUSDT LONG 90000 89000 91000 92000</code>"
+            "<code>BTCUSDT LONG 90000 89000 91000@50 92000@50</code>\n"
+            + _QUICK_TARGET_ALLOCATION_HINT
         )
     else:
         prompt = (
@@ -380,7 +387,8 @@ async def method_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
         prompt = (
             "⚡️ <b>وضع الأمر السريع</b>\n\n"
             "التنسيق: <code>الرمز الاتجاه الدخول الوقف الأهداف</code>\n"
-            "مثال: <code>SOLUSDT LONG 150 140 160 170</code>"
+            "مثال: <code>SOLUSDT LONG 150 140 160@50 170@50</code>\n"
+            + _QUICK_TARGET_ALLOCATION_HINT
         )
     else:
         prompt = (
