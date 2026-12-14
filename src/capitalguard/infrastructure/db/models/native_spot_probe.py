@@ -14,3 +14,4 @@ class NativeSpotProbeGate(Base):
     id = Column(Integer, primary_key=True)
     claim = Column(String(32), nullable=True)
     not_before = Column(DateTime(timezone=True), nullable=True)
+    claim_expires_at = Column(DateTime(timezone=True), nullable=True)

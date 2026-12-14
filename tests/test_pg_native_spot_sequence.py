@@ -166,6 +166,9 @@ def test_core_shutdown_drains_cancelled_writer_already_blocked_on_postgres(facto
             claims.append(True)
             return 'owned-token'
 
+        def begin_observation(self, claim):
+            return True
+
         def finish(self, claim, delay):
             finished.append((claim, delay))
             return True

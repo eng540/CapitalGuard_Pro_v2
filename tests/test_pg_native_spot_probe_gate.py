@@ -15,10 +15,12 @@ from tests.test_pg_locking import engine, pytestmark  # noqa: F401
 def gate(engine):
     import runpy
     upgrade = runpy.run_path('alembic/versions/20261214c_spot_probe_gate.py')['upgrade']
+    add_expiry = runpy.run_path('alembic/versions/20261214d_spot_claim_expiry.py')['upgrade']
     with engine.begin() as conn:
         conn.execute(text('DROP TABLE IF EXISTS native_spot_probe_gate'))
         with Operations.context(MigrationContext.configure(conn)):
             upgrade()
+            add_expiry()
     try:
         yield PostgresSpotProbeGate(engine)
     finally:
@@ -101,3 +103,55 @@ async def test_missing_gate_never_attempts_network(engine, monkeypatch):
 
     monkeypatch.setattr(LiveSpotEvidenceOwner, '_observe', unreachable)
     assert not await LiveSpotEvidenceOwner(PostgresSpotProbeGate(engine)).probe_once(None)
+
+
+def test_preflight_expiry_fences_stale_worker_and_finalizer(gate):
+    from sqlalchemy.orm import Session
+
+    old = gate.claim()
+    assert old and gate.claim() is None
+    with gate.engine.begin() as conn:
+        conn.execute(text("UPDATE native_spot_probe_gate SET claim_expires_at=clock_timestamp()-interval '1 second'"))
+    assert not gate.begin_observation(old)
+    assert not gate.finish(old, 60)
+    new = PostgresSpotProbeGate(gate.engine).claim()
+    assert new and new != old and gate.begin_observation(new)
+    with Session(gate.engine) as session, session.begin():
+        assert not gate.fences_writer(session, old)
+        assert gate.fences_writer(session, new)
+    assert not gate.finish(old, 60)
+    assert gate.finish(new, 60)
+    assert gate.claim() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('response', ['timeout', 'indefinite_throttle', 'failed_finalize'])
+async def test_in_flight_or_ambiguous_provider_hold_never_expires(gate, monkeypatch, response):
+    async def observe(owner, client):
+        with gate.engine.connect() as conn:
+            assert conn.execute(text('SELECT claim_expires_at IS NULL FROM native_spot_probe_gate')).scalar_one()
+        assert PostgresSpotProbeGate(gate.engine).claim() is None
+        if response == 'timeout':
+            raise TimeoutError
+        if response == 'indefinite_throttle':
+            req = httpx.Request('GET', 'https://example.invalid')
+            raise httpx.HTTPStatusError('throttled', request=req, response=httpx.Response(429, request=req))
+        return True
+
+    monkeypatch.setattr(LiveSpotEvidenceOwner, '_observe', observe)
+    if response == 'failed_finalize':
+        monkeypatch.setattr(gate, 'finish', lambda *args: False)
+    assert not await LiveSpotEvidenceOwner(gate).probe_once(None)
+    assert PostgresSpotProbeGate(gate.engine).claim() is None
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_observation_handoff_never_contacts_provider(gate, monkeypatch):
+    async def forbidden(*args):
+        pytest.fail('outbound I/O cannot precede committed handoff')
+
+    monkeypatch.setattr(LiveSpotEvidenceOwner, '_observe', forbidden)
+    monkeypatch.setattr(gate, 'begin_observation', lambda token: False)
+    owner = LiveSpotEvidenceOwner(gate)
+    assert not await owner.probe_once(None)
+    assert owner.diagnostics()['native_spot_probe_attempts'] == 0

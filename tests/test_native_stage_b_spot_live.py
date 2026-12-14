@@ -58,6 +58,9 @@ async def test_public_spot_probe_has_no_execution_authority(monkeypatch, fault):
         def claim(self):
             return 'fixture-claim'
 
+        def begin_observation(self, claim):
+            return True
+
         def finish(self, claim, delay):
             assert claim == 'fixture-claim' and delay >= 60
             return True
@@ -121,6 +124,9 @@ async def test_only_confirmed_pre_network_claim_can_finalize_on_db_failure(monke
     class Gate:
         def claim(self):
             return 'owned-token'
+
+        def begin_observation(self, claim):
+            return True
 
         def finish(self, claim, delay):
             finished.append((claim, delay))

@@ -52,11 +52,12 @@ def recover_after_sequence(item_id, revision, points, marker, point_record):
 class NativeSpotSequenceDispatch:
     """Adapt verified native Spot pages to the same Lifecycle writer."""
 
-    def __init__(self, lifecycle, read_scope, write_scope, *, paper_analyst):
+    def __init__(self, lifecycle, read_scope, write_scope, *, paper_analyst, writer_fence=None):
         self.lifecycle = lifecycle
         self.read_scope = read_scope
         self.write_scope = write_scope
         self.paper_analyst = paper_analyst
+        self.writer_fence = writer_fence
         self._closing = False
         self._writer = None
 
@@ -101,7 +102,7 @@ class NativeSpotSequenceDispatch:
                        Recommendation.status.in_((RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE)))
                 .order_by(Recommendation.id)).tuples().all())
 
-    async def apply(self, committed, points):
+    async def apply(self, committed, points, *, claim=None):
         if not points:
             return
         loop = asyncio.get_running_loop()
@@ -110,17 +111,19 @@ class NativeSpotSequenceDispatch:
                 return
             # One independently committed writer at a time. Timing out the
             # network/probe await does not give another page ownership of it.
-            self._writer = loop.run_in_executor(None, self._apply_sync, item_id, revision, points)
+            self._writer = loop.run_in_executor(None, self._apply_sync, item_id, revision, points, claim)
             self._writer.add_done_callback(self._observe_writer_result)
             await asyncio.shield(self._writer)
 
-    def _apply_sync(self, item_id, revision, points):
-        asyncio.run(self._apply_one(item_id, revision, points))
+    def _apply_sync(self, item_id, revision, points, claim):
+        asyncio.run(self._apply_one(item_id, revision, points, claim=claim))
 
-    async def _apply_one(self, item_id, revision, points):
+    async def _apply_one(self, item_id, revision, points, *, claim=None):
         try:
             with self.write_scope() as session:
                 self._bound_transaction(session)
+                if self.writer_fence is not None and not self.writer_fence(session, claim):
+                    return
                 rec = self.lifecycle.repo.get(session, item_id)
                 if rec is None or rec.native_acceptance_revision != revision:
                     return
