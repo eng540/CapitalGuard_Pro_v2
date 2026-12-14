@@ -32,8 +32,8 @@ async def test_owner_actions_use_existing_private_gate_without_persistent_markup
     rendered = reply.await_args.args[0]
     assert ("/newrec" in rendered) is (role is UserType.ANALYST)
     assert ("/log" in rendered) is (role is UserType.TRADER)
-    assert "/historical_forward_status" in rendered
-    assert "/historical_forward_start" in rendered
+    assert rendered.count("/historical_forward_status") == 1
+    assert rendered.count("/historical_forward_start") == 1
     assert rendered.count("/historical_forward_review") == int(owner_actions)
     assert rendered.count("/historical_forward_ingest") == int(owner_actions)
     bot.set_my_commands.assert_not_awaited()
