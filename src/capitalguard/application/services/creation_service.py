@@ -353,7 +353,7 @@ class CreationService:
         report = {"success": [], "failed": [], "skipped": []}
         async with self._publication_lock:
             row = self.repo.get(session, rec_entity.id)
-            if row is not None and is_native_spot_paper_revision(row.native_acceptance_revision):
+            if row is not None and is_native_spot_paper_revision(getattr(row, 'native_acceptance_revision', None)):
                 return rec_entity, report
             channels = ChannelRepository(session).list_by_analyst(user_db_id, only_active=True)
             if target_channel_ids:
@@ -682,6 +682,16 @@ class CreationService:
                 return True
             logger.error("[BG Rec %s]: activation attempt %s/%s failed", rec_id, n + 1, attempts)
         try:
+            # Do not turn an exhausted paper handoff into a Telegram disclosure.
+            # If the durable row cannot be classified, fail closed for notices.
+            with independent_read_session() as session:
+                stored = self.repo.get(session, rec_id)
+                if stored is None or is_native_spot_paper_revision(getattr(stored, 'native_acceptance_revision', None)):
+                    return False
+        except Exception as _exc:
+            _log_swallowed(logger, 'creation_service:activation_notice_scope', _exc, level=logging.WARNING)
+            return False
+        try:
             await self._notify_user_trade_update(
                 user_id=user_db_id,
                 text=f"⚠️ تعذّر تفعيل التوصية #{rec_id} بعد {attempts} محاولات. التوصية محفوظة لكنها غير مفعّلة بعد. تواصل مع الدعم.",
@@ -721,7 +731,7 @@ class CreationService:
                 # The native path does not clear the existing no-effect latch
                 # until this same follow-up has indexed and announced the symbol.
                 # Delivery stays independent and outside the latch.
-                if is_native_spot_paper_revision(rec_orm.native_acceptance_revision):
+                if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
                     # The native Spot polling owner independently reads committed paper rows.
                     # Do not announce the symbol or notify Telegram for this dedicated case.
                     paper_analyst = getattr(self, 'native_spot_paper_analyst', None)
@@ -1040,7 +1050,7 @@ class CreationService:
         
         rec_orm = self.repo.get(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
-        if is_native_spot_paper_revision(rec_orm.native_acceptance_revision):
+        if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
             return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
         existing_trade = self.repo.find_user_trade_by_source_id(db_session, trader_user.id, rec_id)

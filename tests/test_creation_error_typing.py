@@ -191,6 +191,7 @@ def _bg_svc(monkeypatch):
     svc._notify_user_trade_update = lambda *a, **k: _noop_async()
     svc.ACTIVATION_RETRY_DELAYS = (0, 0, 0)
     monkeypatch.setattr(creation_service, "_publish_symbol_event", lambda *a, **k: _noop_async())
+    monkeypatch.setattr(creation_service, "independent_read_session", lambda: _FakeSessionCtx(None))
     return svc
 
 

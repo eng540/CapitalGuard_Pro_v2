@@ -378,3 +378,23 @@ def test_ordinary_core_post_commit_handoff_for_marked_case_skips_telegram_and_le
         assert creation.outbox_service.mock_calls == creation.alert_service.mock_calls == []
 
     asyncio.run(scenario())
+
+
+
+def test_exhausted_marked_handoff_never_notifies_but_ordinary_failure_does(factory, monkeypatch):
+    from unittest.mock import AsyncMock
+    from capitalguard.application.services import creation_service
+    from capitalguard.application.services.creation_service import CreationService
+
+    paper = _accept(factory, paper=True)
+    ordinary = _accept(factory)
+    creator = CreationService(RecommendationRepository(), None, None, None)
+    creator.ACTIVATION_RETRY_DELAYS = (0, 0)
+    creator._activate_once = AsyncMock(return_value=False)
+    creator._notify_user_trade_update = AsyncMock()
+    monkeypatch.setattr(creation_service, 'independent_read_session', factory)
+    assert not asyncio.run(creator.background_publish_and_index(paper, 42))
+    creator._notify_user_trade_update.assert_not_awaited()
+    assert not asyncio.run(creator.background_publish_and_index(ordinary, 42))
+    creator._notify_user_trade_update.assert_awaited_once()
+    assert creator._activate_once.await_count == 6
