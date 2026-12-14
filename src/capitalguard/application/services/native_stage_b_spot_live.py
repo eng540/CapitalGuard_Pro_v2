@@ -1,5 +1,6 @@
 """Credential-free native Spot transport. Receipt is not execution authority."""
 import asyncio
+from contextvars import ContextVar
 import json
 import time
 
@@ -14,6 +15,7 @@ from capitalguard.application.services.native_stage_b_spot_sequence import verif
 WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
 REST = 'https://data-api.binance.vision/api/v3/trades'
 _MAX_PAYLOAD = 262144
+_PROBE_CLAIM = ContextVar("native_spot_probe_claim", default=None)
 
 
 class LiveSpotEvidenceOwner:
@@ -93,9 +95,16 @@ class LiveSpotEvidenceOwner:
             if eligible:
                 points = verified_sequence_points('BTCUSDT', checked)
                 if points:
-                    await self._on_verified_page.apply(eligible, points)
+                    await self._apply_verified(eligible, points)
                     await self._continue_verified_stream(ws, source, eligible, points)
             return checked
+
+    async def _apply_verified(self, eligible, points):
+        claim = _PROBE_CLAIM.get()
+        if claim is None:
+            await self._on_verified_page.apply(eligible, points)
+        else:
+            await self._on_verified_page.apply(eligible, points, claim=claim)
 
     async def _continue_verified_stream(self, ws, source, eligible, points):
         # Stay on the same WS already corroborated by REST. Never use the
@@ -121,10 +130,10 @@ class LiveSpotEvidenceOwner:
             appended = verified_sequence_points('BTCUSDT', (rows[-1]['id'], rows))
             if appended:
                 verified = points + appended
-                await self._on_verified_page.apply(eligible, verified)
+                await self._apply_verified(eligible, verified)
                 # A newly bound no-effect prefix must be committed before the
                 # same writer is allowed to consume it, even on this socket.
-                await self._on_verified_page.apply(eligible, verified)
+                await self._apply_verified(eligible, verified)
 
     async def probe_once(self, client):
         if self._closing or time.monotonic() < self._retry_not_before:
@@ -146,6 +155,10 @@ class LiveSpotEvidenceOwner:
                 # uncertain finalization leaves the persistent gate in charge.
                 await asyncio.to_thread(self._gate.finish, claim, 60)
                 return False
+        # Transition from expiring preflight to a durable no-takeover hold before I/O.
+        if not await asyncio.to_thread(self._gate.begin_observation, claim):
+            return False
+        claim_context = _PROBE_CLAIM.set(claim)
         try:
             observe = self._observe(client, eligible) if eligible else self._observe(client)
             page = await asyncio.wait_for(observe, timeout=12)
@@ -159,9 +172,11 @@ class LiveSpotEvidenceOwner:
                 delay = self._back_off(exc.response.headers)
             ok = False
         except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException):
-            # Network outcome is ambiguous. Leave the durable claim held.
+            # Network outcome is ambiguous. Leave the durable observation hold in place.
             delay = None
             ok = False
+        finally:
+            _PROBE_CLAIM.reset(claim_context)
         if delay is not None and not await asyncio.to_thread(self._gate.finish, claim, delay):
             ok = False
         self._checks = (attempts + 1, successes + int(ok), ok, time.monotonic() if ok else last_success)

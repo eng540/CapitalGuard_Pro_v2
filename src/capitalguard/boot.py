@@ -152,6 +152,7 @@ def build_services(ptb_app: Optional[Application] = None, *,
                     raise RuntimeError('Native Spot sequence requires a dedicated paper analyst')
                 sequence_dispatch = NativeSpotSequenceDispatch(
                     lifecycle_service, independent_read_session, session_scope, paper_analyst=paper_analyst,
+                    writer_fence=PostgresSpotProbeGate.fences_writer,
                 )
                 creation_service.native_stage_b_acceptance_enabled = True
                 creation_service.native_spot_sequence_only = True

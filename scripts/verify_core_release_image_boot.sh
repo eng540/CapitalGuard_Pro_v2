@@ -60,6 +60,6 @@ for _ in $(seq 1 85); do if probe >"${RUNNER_TEMP:-/tmp}/cg-image-readiness-$$.l
 probe || { image_log; exit 1; }
 docker exec "$app" sh -c 'test -f /tmp/cg-telegram-stub-getMe && test -f /tmp/cg-telegram-stub-setMyCommands && test ! -e /tmp/cg-unexpected-telegram'
 test "$before" = "$(snapshot)"
-test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = 20261214c_spot_probe_gate
-test "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL')" = 1
+test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = 20261214d_spot_claim_expiry
+test "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL AND claim_expires_at IS NULL')" = 1
 printf 'Exact Dockerfile image %s: entrypoint, migrated rows, /health, /ready; internal Docker network; Telegram stub only.\n' "$head"
