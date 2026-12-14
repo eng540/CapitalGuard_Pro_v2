@@ -105,10 +105,14 @@ def test_activation_retry_delays_constant_is_pinned():
 @pytest.mark.asyncio
 async def test_activation_makes_exactly_four_attempts_with_the_pinned_delays(monkeypatch):
     svc = CreationService(
-        repo=SimpleNamespace(), notifier=SimpleNamespace(), market_data_service=SimpleNamespace(),
+        repo=SimpleNamespace(get=lambda *_: SimpleNamespace(native_acceptance_revision=None)),
+        notifier=SimpleNamespace(), market_data_service=SimpleNamespace(),
         price_service=SimpleNamespace(), dedup_service=SimpleNamespace(),
     )
     svc._activate_once = AsyncMock(return_value=False)
+    from capitalguard.application.services import creation_service
+    from contextlib import nullcontext
+    monkeypatch.setattr(creation_service, "independent_read_session", nullcontext)
     notes = []
 
     async def notify(user_id, text, **k):

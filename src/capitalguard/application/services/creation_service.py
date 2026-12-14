@@ -13,6 +13,7 @@ import json
 import asyncio
 import inspect
 from uuid import uuid4
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 from typing import TYPE_CHECKING, List, Optional, Tuple, Dict, Any, Set
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -351,6 +352,9 @@ class CreationService:
         """Publish once per channel; retries skip channels with a saved message row."""
         report = {"success": [], "failed": [], "skipped": []}
         async with self._publication_lock:
+            row = self.repo.get(session, rec_entity.id)
+            if row is not None and is_native_spot_paper_revision(getattr(row, 'native_acceptance_revision', None)):
+                return rec_entity, report
             channels = ChannelRepository(session).list_by_analyst(user_db_id, only_active=True)
             if target_channel_ids:
                 channels = [c for c in channels if c.telegram_channel_id in target_channel_ids]
@@ -468,8 +472,11 @@ class CreationService:
         explicit_order = kwargs["order_type"].upper()
         if explicit_order == 'BREAKOUT' and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
-        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False) and (market, asset) != ('Spot', 'BTCUSDT'):
-            raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
+        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False):
+            if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
+                raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
+            if (market, asset) != ('Spot', 'BTCUSDT'):
+                raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
 
         effective_entry = entry
@@ -526,8 +533,11 @@ class CreationService:
         native = explicit_order == 'BREAKOUT'
         if native and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
-        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False) and (market, asset) != ('Spot', 'BTCUSDT'):
-            raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
+        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False):
+            if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
+                raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
+            if (market, asset) != ('Spot', 'BTCUSDT'):
+                raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         # The new explicit kind lives in native_order_kind; never reinterpret
         # STOP_MARKET or an existing LIMIT as BREAKOUT.
         order_type = OrderTypeEnum.LIMIT if native else OrderTypeEnum[explicit_order]
@@ -577,7 +587,9 @@ class CreationService:
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
             is_shadow=True,  # Existing no-effect handoff latch, not a separate evaluator or rollout.
             **({'native_order_kind': 'BREAKOUT', 'native_price_policy': 'WRITTEN_FIXED',
-                'native_acceptance_revision': uuid4().hex, 'native_eligible_at': datetime.now(timezone.utc)}
+                'native_acceptance_revision': (PAPER_REVISION_PREFIX
+                    if getattr(self, 'native_spot_sequence_only', False) else '') + uuid4().hex,
+                'native_eligible_at': datetime.now(timezone.utc)}
                if native else {}),
         )
         
@@ -670,6 +682,16 @@ class CreationService:
                 return True
             logger.error("[BG Rec %s]: activation attempt %s/%s failed", rec_id, n + 1, attempts)
         try:
+            # Do not turn an exhausted paper handoff into a Telegram disclosure.
+            # If the durable row cannot be classified, fail closed for notices.
+            with independent_read_session() as session:
+                stored = self.repo.get(session, rec_id)
+                if stored is None or is_native_spot_paper_revision(getattr(stored, 'native_acceptance_revision', None)):
+                    return False
+        except Exception as _exc:
+            _log_swallowed(logger, 'creation_service:activation_notice_scope', _exc, level=logging.WARNING)
+            return False
+        try:
             await self._notify_user_trade_update(
                 user_id=user_db_id,
                 text=f"⚠️ تعذّر تفعيل التوصية #{rec_id} بعد {attempts} محاولات. التوصية محفوظة لكنها غير مفعّلة بعد. تواصل مع الدعم.",
@@ -709,6 +731,17 @@ class CreationService:
                 # The native path does not clear the existing no-effect latch
                 # until this same follow-up has indexed and announced the symbol.
                 # Delivery stays independent and outside the latch.
+                if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
+                    # The native Spot polling owner independently reads committed paper rows.
+                    # Do not announce the symbol or notify Telegram for this dedicated case.
+                    paper_analyst = getattr(self, 'native_spot_paper_analyst', None)
+                    current = self.repo.get_for_update(session, rec_id)
+                    author = UserRepository(session).find_by_id(current.analyst_id) if current else None
+                    if (not getattr(self, 'native_spot_sequence_only', False) or not author or author.user_type != UserTypeEntity.ANALYST
+                            or author.telegram_user_id != paper_analyst or target_channel_ids):
+                        return False
+                    current.is_shadow = False
+                    return True
                 native_handoff = getattr(rec_orm, "native_order_kind", None) is not None
                 if native_handoff and not self.alert_service:
                     return False
@@ -1017,6 +1050,8 @@ class CreationService:
         
         rec_orm = self.repo.get(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
+        if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
+            return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
         existing_trade = self.repo.find_user_trade_by_source_id(db_session, trader_user.id, rec_id)
         if existing_trade:

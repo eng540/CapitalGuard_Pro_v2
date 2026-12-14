@@ -5,6 +5,9 @@ from dataclasses import replace
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from capitalguard.domain.entities import UserType
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+
 from capitalguard.application.services.native_stage_b_input import parse_stage_b_trade
 from capitalguard.application.services.native_stage_b_recovery import (
     StageBEligibilityBoundary, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
@@ -49,10 +52,11 @@ def recover_after_sequence(item_id, revision, points, marker, point_record):
 class NativeSpotSequenceDispatch:
     """Adapt verified native Spot pages to the same Lifecycle writer."""
 
-    def __init__(self, lifecycle, read_scope, write_scope):
+    def __init__(self, lifecycle, read_scope, write_scope, *, paper_analyst):
         self.lifecycle = lifecycle
         self.read_scope = read_scope
         self.write_scope = write_scope
+        self.paper_analyst = paper_analyst
         self._closing = False
         self._writer = None
 
@@ -85,12 +89,14 @@ class NativeSpotSequenceDispatch:
 
     def snapshot(self):
         from sqlalchemy import select
-        from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
+        from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum, User
 
         with self.read_scope() as session:
             self._bound_transaction(session)
             return tuple(session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision)
-                .where(Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
+                .join(User, User.id == Recommendation.analyst_id)
+                .where(User.telegram_user_id == self.paper_analyst, User.user_type == UserType.ANALYST,
+                       Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX), Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
                        Recommendation.native_order_kind == 'BREAKOUT', Recommendation.is_shadow.is_(False),
                        Recommendation.status.in_((RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE)))
                 .order_by(Recommendation.id)).tuples().all())
@@ -120,7 +126,8 @@ class NativeSpotSequenceDispatch:
                     return
                 progress = rec.native_entry_progress
                 if progress is None:
-                    await self.lifecycle.bind_native_spot_sequence(session, item_id, revision=revision, fence=points[-1])
+                    await self.lifecycle.bind_native_spot_sequence(session, item_id, revision=revision, fence=points[-1],
+                                                                  paper_analyst=self.paper_analyst)
                     return
                 if not isinstance(progress, dict):
                     return
@@ -131,7 +138,8 @@ class NativeSpotSequenceDispatch:
                 _, stored, window, suffix = evidence
                 await self.lifecycle.stage_native_stage_b(session, item_id, revision=revision,
                                                          evidence_item_id=item_id, stored=stored,
-                                                         window=window, points=suffix)
+                                                         window=window, points=suffix,
+                                                         paper_analyst=self.paper_analyst)
         except SQLAlchemyError:
             # A conflicting or unavailable row must not stop another acceptance.
             return

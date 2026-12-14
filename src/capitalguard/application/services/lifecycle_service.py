@@ -1166,7 +1166,7 @@ class LifecycleService:
                      rec.id, None, price, s, "SL_HIT", rebuild_alerts=False
                  )
 
-    async def bind_native_spot_sequence(self, session, item_id, *, revision, fence):
+    async def bind_native_spot_sequence(self, session, item_id, *, revision, fence, paper_analyst):
         """Persist the exclusive venue horizon, never a lifecycle effect."""
         from capitalguard.application.services.native_stage_b_recovery import is_native_spot_sequence_fence
 
@@ -1174,22 +1174,29 @@ class LifecycleService:
         if rec is None:
             return False
         session.refresh(rec, attribute_names=['status', 'is_shadow', 'native_order_kind', 'native_price_policy',
-                                              'native_acceptance_revision', 'native_entry_progress', 'market', 'asset'])
+                                              'native_acceptance_revision', 'native_entry_progress', 'market', 'asset', 'analyst_id'])
         if (rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
                 or rec.native_order_kind != 'BREAKOUT' or rec.native_price_policy != 'WRITTEN_FIXED'
                 or rec.market != 'Spot' or not revision or rec.native_acceptance_revision != revision
                 or rec.native_entry_progress is not None or not is_native_spot_sequence_fence(fence, rec.asset)
-                or self._native_spot_has_external_publication(session, item_id)):
+                or not self._native_spot_in_paper_scope(session, rec, paper_analyst)):
             return False
         rec.native_entry_progress = {'sequence_fence': {'revision': revision, 'point': self._native_stage_b_point_record(fence)}}
         session.info.setdefault('stage_b_sequence_binds', {})[item_id] = session.get_transaction()
         return True
 
-    def _native_spot_has_external_publication(self, session, item_id):
-        from capitalguard.infrastructure.db.models import PublicationDelivery
+    def _native_spot_in_paper_scope(self, session, rec, paper_analyst):
+        from capitalguard.domain.entities import UserType
+        from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+        from capitalguard.infrastructure.db.models import PublicationDelivery, User
 
-        return bool(self.repo.get_published_messages(session, item_id) or session.query(PublicationDelivery.id)
-                    .filter_by(recommendation_id=item_id).first())
+        return bool(paper_analyst is not None
+                    and is_native_spot_paper_revision(rec.native_acceptance_revision)
+                    and session.query(User.id).filter_by(id=rec.analyst_id, telegram_user_id=paper_analyst,
+                                                        user_type=UserType.ANALYST).with_for_update(read=True).first()
+                    and not self.repo.get_published_messages(session, rec.id)
+                    and not session.query(PublicationDelivery.id).filter_by(recommendation_id=rec.id).first()
+                    and not session.query(UserTrade.id).filter_by(source_recommendation_id=rec.id).first())
 
     @staticmethod
     def _native_stage_b_point_record(point):
@@ -1200,7 +1207,7 @@ class LifecycleService:
                 **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {})}
 
     async def stage_native_stage_b(self, session: Session, item_id: int, *, revision: str,
-                                        evidence_item_id: int, stored, window, points) -> bool:
+                                        evidence_item_id: int, stored, window, points, paper_analyst=None) -> bool:
         """Bind the cut first, then stage ordered effects on a later committed read.
 
         `True` means a lifecycle transition was staged; `False` may have staged a no-effect bind.
@@ -1224,7 +1231,7 @@ class LifecycleService:
         session.refresh(rec, attribute_names=['status', 'is_shadow', 'native_order_kind', 'native_price_policy',
                                               'native_entry_progress', 'native_acceptance_revision',
                                               'native_eligible_at', 'market', 'asset', 'side', 'entry', 'stop_loss',
-                                              'targets', 'open_size_percent', 'exit_strategy', 'profit_stop_mode',
+                                              'targets', 'open_size_percent', 'exit_strategy', 'profit_stop_mode', 'analyst_id',
                                               'profit_stop_active'])
         if (rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) or rec.is_shadow
                 or rec.native_order_kind not in ('BREAKOUT', 'LIMIT') or rec.native_price_policy != 'WRITTEN_FIXED'
@@ -1241,7 +1248,7 @@ class LifecycleService:
             if (rec.market != 'Spot' or rec.native_order_kind != 'BREAKOUT'
                     or not is_native_spot_sequence_fence(stored.original.prior, rec.asset)
                     or not isinstance(previous, dict)
-                    or self._native_spot_has_external_publication(session, item_id)
+                    or not self._native_spot_in_paper_scope(session, rec, paper_analyst)
                     or session.info.get('stage_b_sequence_binds', {}).get(item_id) is session.get_transaction()):
                 return False
             fence_marker = {'revision': revision, 'point': point_record(stored.original.prior)}

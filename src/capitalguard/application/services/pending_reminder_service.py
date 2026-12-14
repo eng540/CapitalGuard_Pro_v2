@@ -17,6 +17,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -61,7 +62,9 @@ def due_pending_by_analyst(session: Session, now: datetime, interval: timedelta)
     rows = (
         session.query(Recommendation, last_notice.c.last)
         .outerjoin(last_notice, last_notice.c.rid == Recommendation.id)
-        .filter(Recommendation.status == RecommendationStatusEnum.PENDING)
+        .filter(Recommendation.status == RecommendationStatusEnum.PENDING,
+                Recommendation.native_acceptance_revision.is_(None)
+                | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX))
         .order_by(Recommendation.created_at.asc())
         .all()
     )
@@ -309,6 +312,8 @@ def pending_for_analyst(session: Session, analyst_user_id: int) -> List[Recommen
         .filter(
             Recommendation.status == RecommendationStatusEnum.PENDING,
             Recommendation.analyst_id == analyst_user_id,
+            Recommendation.native_acceptance_revision.is_(None)
+            | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
         )
         .order_by(Recommendation.created_at.asc())
         .all()

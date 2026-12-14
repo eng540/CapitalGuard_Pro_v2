@@ -34,7 +34,7 @@ def _run_stage(life, session, rid, **kwargs):
     return asyncio.run(life.stage_native_stage_b(session, rid, **kwargs))
 
 
-def _accept(factory, side='LONG', enabled=True, targets=None):
+def _accept(factory, side='LONG', enabled=True, targets=None, *, paper=False):
     class FixtureDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -42,6 +42,8 @@ def _accept(factory, side='LONG', enabled=True, targets=None):
     repo = RecommendationRepository()
     service = CreationService(repo, None, None, None)
     service.native_stage_b_acceptance_enabled = enabled
+    service.native_spot_sequence_only = paper
+    service.native_spot_paper_analyst = 3696045 if paper else None
     with factory.begin() as session:
         user = UserRepository(session).find_or_create(telegram_id=3696045, first_name='Fixture')
         user.user_type = UserType.ANALYST
