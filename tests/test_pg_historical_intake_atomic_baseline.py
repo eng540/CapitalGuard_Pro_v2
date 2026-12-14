@@ -178,3 +178,30 @@ def test_telegram_success_still_rolls_back_with_caller_transaction(factory):
             raise RuntimeError('synthetic operation abort')
     with factory() as session:
         assert _rows(session, HistoricalForwardReceipt) == _rows(session, HistoricalMessageRevision) == 0
+
+
+def test_opaque_receiver_slot_takes_precedence_over_a_valid_source_retry(factory):
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+
+    service = HistoricalForwardingService()
+    with factory.begin() as session:
+        actor = _actor(session)
+        channel = ChannelCatalog(telegram_channel_id=-10031005, title='Fixture', public_ref='D-SLOT', channel_code='CH-D-SLOT')
+        session.add(channel)
+        session.flush()
+        batch_id = service.start_batch(session, channel_catalog_id=channel.id, requested_by_user_id=actor.id,
+                                       expected_source_chat_id=channel.telegram_channel_id, mode='BATCH').id
+        msg = ForwardedMessageInput(receiver_chat_id=actor.telegram_user_id, receiver_message_id=29,
+                                    forwarding_user_id=actor.id, source_chat_id=channel.telegram_channel_id,
+                                    source_message_id=30, source_origin_type='CHANNEL',
+                                    source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                                    raw_text='synthetic', metadata={})
+        known = service.stage_message(session, batch_id=batch_id, message=msg)
+        opaque = service.stage_message(session, batch_id=batch_id, message=replace(msg, receiver_message_id=31, source_message_id=32))
+        opaque.forwarding_user_id = None
+        known_id = known.id
+    with factory.begin() as session:
+        with pytest.raises(HistoricalSignalValidationError, match='identity could not be verified'):
+            service.stage_message(session, batch_id=batch_id, message=replace(msg, receiver_message_id=31))
+        assert service.stage_message(session, batch_id=batch_id, message=replace(msg, receiver_message_id=33)).id == known_id
+        assert _rows(session, HistoricalForwardReceipt) == 2

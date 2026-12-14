@@ -8,7 +8,7 @@ from typing import Any, Iterable, Mapping
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
@@ -521,8 +521,16 @@ class HistoricalForwardingService:
             return receiver
         if source_chat_id is None or message.source_message_id is None:
             return None
+        # Receiver identity has precedence over source deduplication. Check only
+        # index occupancy, never select another actor's row or owner. If occupied,
+        # the named constraint path is the same fixed failure as an opaque race.
+        slot = aliased(HistoricalForwardReceipt)
+        receiver_occupied = select(slot.id).where(
+            slot.receiver_chat_id == message.receiver_chat_id,
+            slot.receiver_message_id == message.receiver_message_id,
+        ).exists()
         source = session.execute(select(HistoricalForwardReceipt).where(
-            owner, HistoricalForwardReceipt.batch_id == batch.id,
+            ~receiver_occupied, owner, HistoricalForwardReceipt.batch_id == batch.id,
             HistoricalForwardReceipt.source_chat_id == source_chat_id,
             HistoricalForwardReceipt.source_message_id == message.source_message_id,
             HistoricalForwardReceipt.source_message_revision == revision,
