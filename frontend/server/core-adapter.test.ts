@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, probeCoreHealth } from "./core-adapter";
+import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreCreateHistoricalIntake, coreGetAnalystAssets, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, probeCoreHealth } from "./core-adapter";
 
 describe("CapitalGuard Core adapter", () => {
   it("rejects a missing or insecure Core configuration", () => {
@@ -20,6 +20,25 @@ describe("CapitalGuard Core adapter", () => {
     expect(health.status).toBe("ok");
     expect(health.baseUrl).toBe("https://core.example");
     expect(authorization).toBe("Bearer private-service-key");
+  });
+
+  it("forwards a supplied intake key unchanged and does not invent one for a legacy caller", async () => {
+    const requests: Array<{url: string; body: Record<string, unknown>}> = [];
+    const fakeFetch = async (url: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      return new Response(JSON.stringify({ ok: true, batch: { id: 7, items: [] } }), { status: 200 });
+    };
+    const input = { actorTelegramId: 123456, sourceKind: "MANUAL_ADMIN_IMPORT" as const,
+      inputMode: "PASTE" as const, items: [{ rawText: "fixture" }] };
+    const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "fixture-service-key" };
+    const key = "1a000000-0000-4000-8000-000000000001";
+    await coreCreateHistoricalIntake({ ...input, idempotencyKey: key }, fakeFetch as typeof fetch, env);
+    await coreCreateHistoricalIntake(input, fakeFetch as typeof fetch, env);
+    expect(requests).toHaveLength(2);
+    expect(requests[0].url).toBe("https://core.example/api/webapp/historical/intake");
+    expect(requests[1].url).toBe(requests[0].url);
+    expect(requests[0].body).toEqual({ ...requests[1].body, idempotency_key: key });
+    expect(requests[1].body).not.toHaveProperty("idempotency_key");
   });
 
   it("proxies a historical correction only to the Core command boundary", async () => {
