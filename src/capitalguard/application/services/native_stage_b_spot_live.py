@@ -42,6 +42,15 @@ class LiveSpotEvidenceOwner:
             'native_spot_acceptance_order_verified': False,
         }
 
+    def _back_off(self, headers):
+        # Duplicate, missing or invalid guidance is not permission to retry.
+        try:
+            retry = headers.get('Retry-After', '')
+        except (LookupError, ValueError):
+            retry = ''
+        delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 10 else float('inf')
+        self._retry_not_before = time.monotonic() + max(60, delay)
+
     async def _observe(self, client):
         self._generation += 1
         source = BoundedSpotEvidenceSource('BTCUSDT', self._generation)
@@ -56,11 +65,7 @@ class LiveSpotEvidenceOwner:
             async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': source.MAX_PAGE_ROWS},
                                      headers={'X-MBX-TIME-UNIT': 'MICROSECOND'}) as response:
                 if response.status_code in (418, 429):
-                    retry = response.headers.get('retry-after', '')
-                    # Binance publishes delta-seconds. Missing or invalid guidance
-                    # stops further requests until the process is deliberately restarted.
-                    delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 10 else float('inf')
-                    self._retry_not_before = time.monotonic() + max(60, delay)
+                    self._back_off(response.headers)
                     return False
                 response.raise_for_status()
                 raw = bytearray()
@@ -77,6 +82,10 @@ class LiveSpotEvidenceOwner:
         attempts, successes, _, last_success = self._checks
         try:
             ok = await asyncio.wait_for(self._observe(client), timeout=12)
+        except websockets.InvalidStatusCode as exc:
+            if exc.status_code in (418, 429):
+                self._back_off(exc.headers)
+            ok = False
         except (OSError, ValueError, TimeoutError, httpx.HTTPError, websockets.WebSocketException):
             ok = False
         self._checks = (attempts + 1, successes + int(ok), ok, time.monotonic() if ok else last_success)
