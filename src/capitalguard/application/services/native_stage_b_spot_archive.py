@@ -13,11 +13,15 @@ Decimal normalization, so venue rendering differences (trailing zeros) are not
 a contradiction, while any numeric difference is.
 """
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import date
 from decimal import Decimal, InvalidOperation
 import hashlib
+import io
 import json
 import re
+import tempfile
+import zipfile
+import zlib
 
 from capitalguard.application.services.native_stage_b_input import parse_stage_b_trade
 from capitalguard.application.services.native_stage_b_recovery import (
@@ -132,56 +136,8 @@ def parse_archive_row(series: StageBSeries, columns) -> StageBPoint | None:
     return None if point is None else replace(point, venue_ts_us=us)
 
 
-def _parse_archive_content(series: StageBSeries, content: bytes) -> tuple[StageBPoint, ...] | None:
-    """Digest and parse the actual bytes; the caller can never supply untethered rows."""
-    try:
-        text = content.decode('utf-8')  # strict: undecodable bytes are a HOLD, never an exception
-    except UnicodeDecodeError:
-        return None
-    points = []
-    for line in text.splitlines():
-        point = parse_archive_row(series, line.split(','))
-        if point is None:
-            return None
-        points.append(point)
-    return tuple(points)
-
-
-def verify_spot_archive_replay(*, anchor: SpotEvidenceAnchor, progress, archive: SpotArchiveIdentity,
-                               expected_sha256: str, content: bytes) -> SpotArchiveVerification | None:
-    """Re-check committed evidence against the digested archive; never advance the writer."""
-    if (not isinstance(anchor, SpotEvidenceAnchor) or anchor.market != 'Spot'
-            or anchor.handoff_complete is not True or type(anchor.generation) is not int
-            or type(anchor.symbol) is not str or not anchor.symbol.strip()):
-        return None
-    series = StageBSeries('binance-spot-individual-trade', 'Spot', anchor.symbol, 'TRADE', anchor.generation)
-    if (not isinstance(archive, SpotArchiveIdentity) or archive.symbol != anchor.symbol
-            or type(archive.day) is not date or type(archive.sha256) is not str
-            or not _SHA256.fullmatch(archive.sha256) or type(expected_sha256) is not str
-            or archive.sha256 != expected_sha256
-            or type(content) is not bytes or hashlib.sha256(content).hexdigest() != archive.sha256):
-        return None
-    committed = committed_points_from_progress(series, anchor, progress)
-    if committed is None:
-        return None
-    day_start = int(datetime(archive.day.year, archive.day.month, archive.day.day,
-                             tzinfo=timezone.utc).timestamp()) * 1_000_000
-    if any(not day_start <= point.venue_ts_us < day_start + 86_400_000_000 for point, _text in committed):
-        return None
-    points = _parse_archive_content(series, content)
-    if points is None:
-        return None
-    by_id = {}
-    last = None
-    for point in points:
-        previous = by_id.setdefault(point.sequence, point)
-        if previous != point or (last is not None and point.venue_ts_us < last.venue_ts_us):
-            return None
-        by_id[point.sequence] = point
-        last = point
+def _validate_horizons(progress, committed) -> dict | None:
     endpoints = {p.sequence: (p, text) for p, text in committed}
-    first_seq, last_seq = min(endpoints), max(endpoints)
-    exclusive_cut = committed[0][0].sequence
     horizons = {}
     for name, through_key, digest_key in (('bound', 'bound_through', 'bound_prefix_sha256'),
                                           ('verified', 'verified_through', 'verified_prefix_sha256')):
@@ -202,15 +158,118 @@ def verify_spot_archive_replay(*, anchor: SpotEvidenceAnchor, progress, archive:
         consumed = committed[-1][0].sequence
         if not committed[1][0].sequence <= consumed <= horizons['verified'][0]:
             return None
-    need_until = max([last_seq, *(through for through, _d in horizons.values())])
-    if any(seq not in by_id for seq in range(first_seq, need_until + 1)):
-        return None
-    for _name, (through, digest) in horizons.items():
-        prefix = tuple(by_id[seq] for seq in range(exclusive_cut + 1, through + 1))
-        if _prefix_digest(prefix) != digest:
+    return {'endpoints': endpoints, 'horizons': horizons, 'exclusive_cut': committed[0][0].sequence,
+            'first_seq': min(endpoints), 'last_seq': max(endpoints)}
+
+
+_MAX_LINE_BYTES = 4096
+_CHUNK_BYTES = 65536
+
+
+def _verify_rows(rows, series, archive, progress, plan, start_us):
+    endpoints, horizons = plan['endpoints'], plan['horizons']
+    lo = plan['first_seq']
+    hi = max([plan['last_seq'], *(through for through, _ in horizons.values())])
+    hashes = {name: hashlib.sha256() for name in horizons}
+    next_id = lo
+    prev_id, prev_us = -1, -1
+    while True:
+        raw = rows.readline(_MAX_LINE_BYTES + 1)
+        if not raw:
+            break
+        if len(raw) > _MAX_LINE_BYTES:
             return None
-    if any(by_id[p.sequence].venue_ts_us != p.venue_ts_us or by_id[p.sequence].venue_ts_ms != p.venue_ts_ms
-           or _canonical_price(by_id[p.sequence].price) != text for p, text in endpoints.values()):
+        point = parse_archive_row(series, raw.decode('utf-8').rstrip('\r\n').split(','))
+        if point is None:
+            return None
+        seq, us = point.sequence, point.venue_ts_us
+        if seq <= prev_id or us < prev_us or not start_us <= us < start_us + 86_400_000_000:
+            return None
+        prev_id, prev_us = seq, us
+        if not lo <= seq <= hi:
+            continue
+        if seq != next_id:
+            return None
+        next_id += 1
+        record = _point_record(point)
+        if seq in endpoints and record != _point_record(endpoints[seq][0]):
+            return None
+        if seq > plan['exclusive_cut']:
+            token = json.dumps(record, sort_keys=True, separators=(',', ':')).encode()
+            for name, (through, _) in horizons.items():
+                if seq <= through:
+                    hashes[name].update(token)
+    if next_id != hi + 1 or any(hashes[name].hexdigest() != value for name, (_, value) in horizons.items()):
         return None
-    scope = 'prefix-digests' if 'bound' in horizons and (progress['checkpoint'] is None or 'verified' in horizons) else 'endpoints'
-    return SpotArchiveVerification(archive, scope, len(endpoints), first_seq, last_seq)
+    scope = ('prefix-digests' if 'bound' in horizons
+             and (progress['checkpoint'] is None or 'verified' in horizons) else 'endpoints')
+    return SpotArchiveVerification(archive, scope, len(endpoints), lo, plan['last_seq'])
+
+
+def _context(anchor, progress, archive, expected_sha256):
+    if (not isinstance(anchor, SpotEvidenceAnchor) or anchor.market != 'Spot'
+            or anchor.handoff_complete is not True or type(anchor.generation) is not int
+            or type(anchor.symbol) is not str or not re.fullmatch(r'[A-Z0-9]+', anchor.symbol)
+            or not isinstance(archive, SpotArchiveIdentity) or archive.symbol != anchor.symbol
+            or type(archive.day) is not date or type(archive.sha256) is not str
+            or not _SHA256.fullmatch(archive.sha256) or type(expected_sha256) is not str
+            or archive.sha256 != expected_sha256):
+        return None
+    series = StageBSeries('binance-spot-individual-trade', 'Spot', anchor.symbol, 'TRADE', anchor.generation)
+    committed = committed_points_from_progress(series, anchor, progress)
+    if committed is None:
+        return None
+    start_us = (archive.day - date(1970, 1, 1)).days * 86_400_000_000
+    if any(not start_us <= point.venue_ts_us < start_us + 86_400_000_000 for point, _text in committed):
+        return None
+    plan = _validate_horizons(progress, committed)
+    return (series, plan, start_us) if plan is not None else None
+
+
+def verify_spot_archive_stream(*, anchor: SpotEvidenceAnchor, progress, archive: SpotArchiveIdentity,
+                               expected_sha256: str, stream) -> SpotArchiveVerification | None:
+    """Offline verification pinned to the venue's original daily ZIP SHA-256.
+
+    Hash the full compressed file into a private disk snapshot, then read only
+    its expected member. Parsing and prefix hashing retain no trade history.
+    Even a mutable input cannot change the bytes between hashing and parsing.
+    """
+    ctx = _context(anchor, progress, archive, expected_sha256)
+    if ctx is None:
+        return None
+    series, plan, start_us = ctx
+    try:
+        with tempfile.TemporaryFile() as snapshot:
+            digest = hashlib.sha256()
+            while True:
+                chunk = stream.read(_CHUNK_BYTES)
+                if type(chunk) is not bytes or len(chunk) > _CHUNK_BYTES:
+                    return None
+                if not chunk:
+                    break
+                digest.update(chunk)
+                snapshot.write(chunk)
+            if digest.hexdigest() != archive.sha256:
+                return None
+            snapshot.seek(0)
+            with zipfile.ZipFile(snapshot) as z:
+                member = f'{archive.symbol}-trades-{archive.day.isoformat()}.csv'
+                if z.namelist() != [member]:
+                    return None
+                with z.open(member) as rows:
+                    return _verify_rows(rows, series, archive, progress, plan, start_us)
+    except (AttributeError, ValueError, OSError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error):
+        return None
+
+
+def verify_spot_archive_replay(*, anchor: SpotEvidenceAnchor, progress, archive: SpotArchiveIdentity,
+                               expected_sha256: str, content: bytes) -> SpotArchiveVerification | None:
+    """Check a CSV byte fixture; this cannot attest the original venue ZIP."""
+    ctx = _context(anchor, progress, archive, expected_sha256)
+    if ctx is None or type(content) is not bytes or hashlib.sha256(content).hexdigest() != archive.sha256:
+        return None
+    series, plan, start_us = ctx
+    try:
+        return _verify_rows(io.BytesIO(content), series, archive, progress, plan, start_us)
+    except UnicodeDecodeError:
+        return None

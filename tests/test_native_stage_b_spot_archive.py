@@ -203,3 +203,57 @@ def test_invalid_utf8_holds_even_with_matching_checksum():
     digest = hashlib.sha256(bad).hexdigest()
     archive = SpotArchiveIdentity('BTCUSDT', date(2026, 12, 13), digest)
     assert verify(content=bad, archive=archive, expected=digest) is None
+
+
+def _zip_content(content, name='BTCUSDT-trades-2026-12-13.csv'):
+    import io
+    import zipfile
+
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr(name, content)
+    return output.getvalue()
+
+
+def test_full_zip_stream_matches_publisher_pin_and_requires_the_entire_file():
+    import io
+
+    from capitalguard.application.services.native_stage_b_spot_archive import verify_spot_archive_stream
+
+    class Chunked(io.BytesIO):
+        def read(self, size=-1):
+            assert 0 < size <= 65536
+            return super().read(min(size, 7))
+
+    original = _zip_content(CONTENT.rstrip(b'\n'))
+    pinned = hashlib.sha256(original).hexdigest()
+    archive = replace(ARCHIVE, sha256=pinned)
+
+    def check(data):
+        return verify_spot_archive_stream(anchor=ANCHOR, progress=PROGRESS, archive=archive,
+                                          expected_sha256=pinned, stream=Chunked(data))
+
+    result = check(original)
+    assert (result.scope, result.verified_committed) == ('prefix-digests', 3)
+    assert check(original[:-1]) is None
+    assert check(original + b'changed outside all rows') is None
+    assert check(CONTENT) is None
+    changed_tail = _zip_content(CONTENT.replace(b'13,97,', b'13,98,'))
+    assert check(changed_tail) is None  # endpoints and prefix unchanged, ZIP pin is not
+
+
+@pytest.mark.parametrize('content,member', [
+    (CONTENT, 'ETHUSDT-trades-2026-12-13.csv'),
+    (CONTENT + b'\xff', 'BTCUSDT-trades-2026-12-13.csv'),
+    (CONTENT + b'x' * 4097, 'BTCUSDT-trades-2026-12-13.csv'),
+    (CONTENT + b'13,97,0.001,0.097,1797120000002003,True,True\n', 'BTCUSDT-trades-2026-12-13.csv'),
+])
+def test_pinned_zip_still_requires_expected_member_and_valid_ordered_rows(content, member):
+    import io
+
+    from capitalguard.application.services.native_stage_b_spot_archive import verify_spot_archive_stream
+
+    blob = _zip_content(content, name=member)
+    pinned = hashlib.sha256(blob).hexdigest()
+    assert verify_spot_archive_stream(anchor=ANCHOR, progress=PROGRESS, archive=replace(ARCHIVE, sha256=pinned),
+                                      expected_sha256=pinned, stream=io.BytesIO(blob)) is None
