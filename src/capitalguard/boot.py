@@ -140,7 +140,9 @@ def build_services(ptb_app: Optional[Application] = None, *,
                 raise TypeError('Expected an offline Spot evidence reader')
             alert_service.native_stage_b_evidence_owner = offline_spot_evidence
         elif settings.NATIVE_SPOT_SOURCE_PROBE_ENABLED:
-            live_spot = LiveSpotEvidenceOwner()
+            from capitalguard.infrastructure.db.native_spot_probe_gate import PostgresSpotProbeGate
+            from capitalguard.infrastructure.db.uow import engine
+            live_spot = LiveSpotEvidenceOwner(PostgresSpotProbeGate(engine))
             alert_service.native_stage_b_evidence_owner = live_spot
             services['native_spot_evidence_owner'] = live_spot
 

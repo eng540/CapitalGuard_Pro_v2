@@ -22,7 +22,8 @@ class LiveSpotEvidenceOwner:
     calls recover; this owner never invokes a writer, order API or notifier.
     """
 
-    def __init__(self):
+    def __init__(self, gate):
+        self._gate = gate
         self._generation = 0
         self._checks = (0, 0, False, None)
         self._retry_not_before = 0.0
@@ -50,6 +51,7 @@ class LiveSpotEvidenceOwner:
             retry = ''
         delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 10 else float('inf')
         self._retry_not_before = time.monotonic() + max(60, delay)
+        return None if delay == float('inf') else max(60, delay)
 
     async def _observe(self, client):
         self._generation += 1
@@ -65,8 +67,7 @@ class LiveSpotEvidenceOwner:
             async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': source.MAX_PAGE_ROWS},
                                      headers={'X-MBX-TIME-UNIT': 'MICROSECOND'}) as response:
                 if response.status_code in (418, 429):
-                    self._back_off(response.headers)
-                    return False
+                    raise httpx.HTTPStatusError('Provider throttle', request=response.request, response=response)
                 response.raise_for_status()
                 raw = bytearray()
                 async for chunk in response.aiter_bytes(8192):
@@ -79,14 +80,26 @@ class LiveSpotEvidenceOwner:
     async def probe_once(self, client):
         if time.monotonic() < self._retry_not_before:
             return False
+        claim = await asyncio.to_thread(self._gate.claim)
+        if claim is None:
+            return False
         attempts, successes, _, last_success = self._checks
+        delay = 60
         try:
             ok = await asyncio.wait_for(self._observe(client), timeout=12)
         except websockets.InvalidStatusCode as exc:
             if exc.status_code in (418, 429):
-                self._back_off(exc.headers)
+                delay = self._back_off(exc.headers)
+            ok = False
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (418, 429):
+                delay = self._back_off(exc.response.headers)
             ok = False
         except (OSError, ValueError, TimeoutError, httpx.HTTPError, websockets.WebSocketException):
+            # Network outcome is ambiguous. Leave the durable claim held.
+            delay = None
+            ok = False
+        if delay is not None and not await asyncio.to_thread(self._gate.finish, claim, delay):
             ok = False
         self._checks = (attempts + 1, successes + int(ok), ok, time.monotonic() if ok else last_success)
         return ok

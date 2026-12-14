@@ -54,6 +54,15 @@ async def test_public_spot_probe_has_no_execution_authority(monkeypatch, fault):
     assert services['alert_service'].native_stage_b_evidence_owner is owner
     assert services['alert_service'].lifecycle_service is services['lifecycle_service']
     assert not services['creation_service'].native_stage_b_acceptance_enabled
+    class FixtureGate:
+        def claim(self):
+            return 'fixture-claim'
+
+        def finish(self, claim, delay):
+            assert claim == 'fixture-claim' and delay >= 60
+            return True
+
+    owner._gate = FixtureGate()
     async with httpx.AsyncClient(transport=httpx.MockTransport(response), trust_env=False) as client:
         assert await owner.probe_once(client) is (fault is None)
         if fault in ('throttled', 'ban_no_retry', 'ws_throttled', 'ws_ban_no_retry', 'ws_duplicate'):
