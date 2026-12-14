@@ -4,6 +4,7 @@ import { SectionTitle, StatusPill } from "@/components/finance-ui";
 import { IntakeBatchView } from "@/components/ForwardResultsInspector";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
+import { historicalIntakeAttempts } from "@/lib/historical-intake-attempt";
 import { CheckCheck, ClipboardPaste, FileClock, Layers3, ShieldAlert, Upload, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { historicalSessionPath, readBatchIdFromLocation } from "@/lib/historical-session";
@@ -96,20 +97,12 @@ export default function Historical() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
   const intakeList = trpc.capitalguard.historicalIntakeList.useQuery(undefined, { refetchInterval: 10_000 });
-  const intakeAttempt = React.useRef<{ body: string; key: string } | null>(null);
-  const createIntake = trpc.capitalguard.historicalIntake.useMutation({
-    onSuccess: (result, request) => { if (intakeAttempt.current?.key === request.idempotencyKey) intakeAttempt.current = null;
-      selectBatch(result.batch.id);
-      void intakeList.refetch();
-      const message = result.batch.result_status === "NO_CHANGE"
-        ? `تمت معالجة ${result.batch.ref} دون تغييرات جديدة؛ كل العناصر مكررة أو مستبعدة.`
-        : result.batch.result_status === "PARTIAL_CHANGE"
-          ? `تمت معالجة ${result.batch.ref}: ${result.batch.changed_count} تغييرات و${result.batch.rejected_records} مكرر/مرفوض.`
-          : `تم استقبال ${result.batch.ref}: ${result.batch.changed_count} عنصرًا جديدًا من ${result.batch.processed_count}.`;
-      toast.success(message);
-    },
-    onError: error => toast.error(error.message || "تعذر استقبال المحتوى التاريخي."),
-  });
+  const account = trpc.auth.me.useQuery(undefined, { retry: false }).data?.openId;
+  const [intakeAttempts] = React.useState(() => historicalIntakeAttempts("historical"));
+  const accountNow = React.useRef(account);
+  accountNow.current = account;
+  const pending = React.useRef(false);
+  const createIntake = trpc.capitalguard.historicalIntake.useMutation();
   const intake = trpc.capitalguard.historicalIntakeDetail.useQuery({ batchId: batchId ?? 1 }, { enabled: batchId !== null, refetchInterval: batchId !== null ? 5_000 : false });
   const intakeReport = trpc.capitalguard.historicalIntakeReport.useQuery({ batchId: batchId ?? 1 }, { enabled: batchId !== null, refetchInterval: batchId !== null ? 5_000 : false });
   const rows = historical.data?.items ?? [];
@@ -122,16 +115,31 @@ export default function Historical() {
     setInputMode(file.name.toLowerCase().endsWith(".json") ? "TELEGRAM_EXPORT" : "UPLOAD");
   };
 
-  const submitIntake = (event: React.FormEvent) => {
+  const submitIntake = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (!account || pending.current) return;
+    pending.current = true;
     try {
       const { sourceKind, items } = parseIntakeText(rawInput, inputMode);
       const payload = { sourceKind, inputMode, items, isPartial, batchLabel: batchLabel.trim() || undefined };
-      const body = JSON.stringify(payload);
-      if (intakeAttempt.current?.body !== body) intakeAttempt.current = { body, key: crypto.randomUUID() };
-      createIntake.mutate({ ...payload, idempotencyKey: intakeAttempt.current.key });
+      const { slot, key } = await intakeAttempts.prepare(account, payload);
+      if (accountNow.current !== account) return;
+      const result = await createIntake.mutateAsync({ ...payload, idempotencyKey: key });
+      intakeAttempts.confirm(slot, key);
+      if (accountNow.current !== account) return;
+      selectBatch(result.batch.id);
+      void intakeList.refetch();
+      const message = result.batch.result_status === "NO_CHANGE"
+        ? `تمت معالجة ${result.batch.ref} دون تغييرات جديدة؛ كل العناصر مكررة أو مستبعدة.`
+        : result.batch.result_status === "PARTIAL_CHANGE"
+          ? `تمت معالجة ${result.batch.ref}: ${result.batch.changed_count} تغييرات و${result.batch.rejected_records} مكرر/مرفوض.`
+          : `تم استقبال ${result.batch.ref}: ${result.batch.changed_count} عنصرًا جديدًا من ${result.batch.processed_count}.`;
+      toast.success(message);
     } catch (error) {
+      if (accountNow.current !== account) return;
       toast.error(error instanceof Error ? error.message : "صيغة الإدخال غير صالحة.");
+    } finally {
+      pending.current = false;
     }
   };
 
@@ -149,7 +157,7 @@ export default function Historical() {
         </div>
         <div className="flex flex-wrap gap-2"><label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground hover:border-cyan-300/40"><Upload className="h-4 w-4"/> اختيار ملف<input type="file" accept=".txt,.json,.csv" onChange={handleFile} className="hidden"/></label><span className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground"><ClipboardPaste className="h-4 w-4"/> للرسائل المتعددة استخدم فاصلًا مستقلًا: ---</span></div>
         <textarea value={rawInput} onChange={event => setRawInput(event.target.value)} rows={9} placeholder={'ألصق رسالة واحدة، أو افصل الرسائل المتعددة بسطر --- مستقل.\n\nمثال:\n#BTCUSDT LONG\nEntry: 100\nSL: 95\nTP1: 105\n---\nUpdate: move stop to entry 100'} className="w-full rounded-2xl border border-white/10 bg-slate-950/80 p-4 font-mono text-sm leading-6 text-foreground outline-none ring-cyan-300/40 focus:ring-2"/>
-        <div className="flex flex-wrap items-center gap-3"><Button type="submit" disabled={createIntake.isPending || !rawInput.trim()} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : "استقبال وتحليل المحتوى"}</Button><span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
+        <div className="flex flex-wrap items-center gap-3"><Button type="submit" disabled={!account || createIntake.isPending || !rawInput.trim()} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : "استقبال وتحليل المحتوى"}</Button><span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
       </form>
       {batchId !== null && intake.isLoading ? <p className="mt-5 rounded-2xl border border-cyan-400/15 bg-cyan-400/[.035] p-4 text-sm text-cyan-100">جارٍ تحميل جلسة الدفعة من Core…</p> : null}
       {batchId !== null && intake.isError ? <p className="mt-5 rounded-2xl border border-rose-400/20 bg-rose-400/[.05] p-4 text-sm text-rose-100">تعذر تحميل هذه الجلسة من Core؛ لم تُعرض بيانات قديمة أو بديلة.</p> : null}
