@@ -83,10 +83,9 @@ def test_web_identical_retry_currently_creates_distinct_unverified_batches(facto
         assert first['items'][0]['source_verification'] == second['items'][0]['source_verification'] == 'UNVERIFIED'
 
 
-def test_concurrent_telegram_duplicate_is_unique_but_not_an_idempotent_return(factory, monkeypatch):
+def test_concurrent_telegram_duplicate_returns_one_receipt_and_preserves_both_uows(factory, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
-    from sqlalchemy.exc import IntegrityError
 
     service = HistoricalForwardingService()
     with factory.begin() as session:
@@ -112,15 +111,70 @@ def test_concurrent_telegram_duplicate_is_unique_but_not_an_idempotent_return(fa
     monkeypatch.setattr(service, '_duplicate_resolution', join_before_insert)
 
     def stage(i):
-        try:
-            with factory.begin() as session:
-                return ('committed', service.stage_message(session, batch_id=batch_id, message=msg).id)
-        except IntegrityError as exc:
-            return ('integrity_error', exc.orig.diag.constraint_name)
+        with factory.begin() as session:
+            session.add(User(telegram_user_id=3100701 + i, user_type=UserType.ANALYST))
+            return service.stage_message(session, batch_id=batch_id, message=msg).id
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = sorted(pool.map(stage, range(2)))
-    assert [case[0] for case in results] == ['committed', 'integrity_error']
-    assert results[1][1] in ('uq_hist_forward_receiver_message', 'uq_hist_forward_source_revision')
+        results = list(pool.map(stage, range(2)))
+    assert results[0] == results[1]
     with factory() as session:
         assert _rows(session, HistoricalForwardReceipt) == _rows(session, HistoricalMessageRevision) == 1
+        assert _rows(session, User) == 3
+
+
+def test_telegram_mismatched_and_other_or_opaque_owner_keys_never_return_receipt(factory):
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+
+    service = HistoricalForwardingService()
+    with factory.begin() as session:
+        user = _actor(session)
+        second = User(telegram_user_id=3100602, user_type=UserType.ANALYST, is_active=True)
+        channel = ChannelCatalog(telegram_channel_id=-10031003, title='Fixture', public_ref='D-PRIV', channel_code='CH-D-PRIV')
+        session.add_all([second, channel])
+        session.flush()
+        first_batch, second_batch = [service.start_batch(
+            session, channel_catalog_id=channel.id, requested_by_user_id=owner.id,
+            expected_source_chat_id=channel.telegram_channel_id, mode='BATCH',
+        ).id for owner in (user, second)]
+        msg = ForwardedMessageInput(receiver_chat_id=user.telegram_user_id, receiver_message_id=23,
+                                    forwarding_user_id=user.id, source_chat_id=None,
+                                    source_message_id=None, source_origin_type='UNKNOWN',
+                                    source_message_timestamp=None, raw_text='synthetic', metadata={})
+        receipt_id = service.stage_message(session, batch_id=first_batch, message=msg).id
+        second_id = second.id
+    for batch_id, attempt in [(first_batch, replace(msg, raw_text='changed')),
+                              (first_batch, replace(msg, forwarding_user_id=second_id)),
+                              (second_batch, replace(msg, forwarding_user_id=second_id))]:
+        with factory.begin() as session:
+            with pytest.raises(HistoricalSignalValidationError, match='identity could not be verified'):
+                service.stage_message(session, batch_id=batch_id, message=attempt)
+            assert _rows(session, HistoricalForwardReceipt) == 1
+    with factory.begin() as session:
+        session.get(HistoricalForwardReceipt, receipt_id).forwarding_user_id = None
+    with factory.begin() as session:
+        with pytest.raises(HistoricalSignalValidationError, match='identity could not be verified'):
+            service.stage_message(session, batch_id=first_batch, message=msg)
+        assert _rows(session, HistoricalForwardReceipt) == 1
+
+
+def test_telegram_success_still_rolls_back_with_caller_transaction(factory):
+    service = HistoricalForwardingService()
+    with pytest.raises(RuntimeError, match='synthetic operation abort'):
+        with factory.begin() as session:
+            actor = _actor(session)
+            channel = ChannelCatalog(telegram_channel_id=-10031004, title='Fixture', public_ref='D-ABORT', channel_code='CH-D-ABORT')
+            session.add(channel)
+            session.flush()
+            batch = service.start_batch(session, channel_catalog_id=channel.id, requested_by_user_id=actor.id,
+                                        expected_source_chat_id=channel.telegram_channel_id, mode='BATCH')
+            msg = ForwardedMessageInput(receiver_chat_id=actor.telegram_user_id, receiver_message_id=25,
+                                        forwarding_user_id=actor.id, source_chat_id=channel.telegram_channel_id,
+                                        source_message_id=26, source_origin_type='CHANNEL',
+                                        source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                                        raw_text='synthetic', metadata={})
+            service.stage_message(session, batch_id=batch.id, message=msg)
+            assert _rows(session, HistoricalForwardReceipt) == _rows(session, HistoricalMessageRevision) == 1
+            raise RuntimeError('synthetic operation abort')
+    with factory() as session:
+        assert _rows(session, HistoricalForwardReceipt) == _rows(session, HistoricalMessageRevision) == 0

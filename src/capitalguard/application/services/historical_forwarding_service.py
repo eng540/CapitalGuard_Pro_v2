@@ -7,6 +7,7 @@ import logging
 from typing import Any, Iterable, Mapping
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
@@ -499,6 +500,40 @@ class HistoricalForwardingService:
             logger.warning("plan cap shadow check skipped: error_type=%s", type(exc).__name__)
             return None
 
+    def _existing_stage_receipt(self, session, *, batch, message, source_chat_id, revision, content_hash, origin_type):
+        """Read only this actor's candidates; an opaque collision never returns another receipt."""
+        owner = HistoricalForwardReceipt.forwarding_user_id == message.forwarding_user_id
+        receiver = session.execute(select(HistoricalForwardReceipt).where(
+            owner,
+            HistoricalForwardReceipt.receiver_chat_id == message.receiver_chat_id,
+            HistoricalForwardReceipt.receiver_message_id == message.receiver_message_id,
+        )).scalar_one_or_none()
+        if receiver is not None:
+            if (receiver.batch_id != batch.id or receiver.content_hash != content_hash
+                    or receiver.source_chat_id != source_chat_id
+                    or receiver.source_message_id != message.source_message_id
+                    or receiver.source_message_revision != revision
+                    or receiver.source_origin_type != origin_type
+                    or receiver.source_reply_to_message_id != message.source_reply_to_message_id
+                    or self._utc(receiver.source_message_timestamp) != self._utc(message.source_message_timestamp)
+                    or self._utc(receiver.source_edit_date) != self._utc(message.source_edit_date)):
+                raise HistoricalSignalValidationError("Forwarding receipt identity could not be verified")
+            return receiver
+        if source_chat_id is None or message.source_message_id is None:
+            return None
+        source = session.execute(select(HistoricalForwardReceipt).where(
+            owner, HistoricalForwardReceipt.batch_id == batch.id,
+            HistoricalForwardReceipt.source_chat_id == source_chat_id,
+            HistoricalForwardReceipt.source_message_id == message.source_message_id,
+            HistoricalForwardReceipt.source_message_revision == revision,
+        )).scalar_one_or_none()
+        if source is not None and (source.content_hash != content_hash or source.source_origin_type != origin_type
+                                   or source.source_reply_to_message_id != message.source_reply_to_message_id
+                                   or self._utc(source.source_message_timestamp) != self._utc(message.source_message_timestamp)
+                                   or self._utc(source.source_edit_date) != self._utc(message.source_edit_date)):
+            raise HistoricalSignalValidationError("Forwarding receipt identity could not be verified")
+        return source
+
     def stage_message(
         self,
         session: Session,
@@ -506,9 +541,12 @@ class HistoricalForwardingService:
         batch_id: int,
         message: ForwardedMessageInput,
     ) -> HistoricalForwardReceipt:
-        batch = session.get(HistoricalImportBatch, batch_id)
+        batch = session.execute(select(HistoricalImportBatch).where(
+            HistoricalImportBatch.id == batch_id,
+            HistoricalImportBatch.requested_by_user_id == message.forwarding_user_id,
+        )).scalar_one_or_none() if message.forwarding_user_id else None
         if batch is None:
-            raise HistoricalSignalValidationError("Forwarding batch does not exist")
+            raise HistoricalSignalValidationError("Forwarding receipt identity could not be verified")
         if batch.status != "STAGING":
             raise HistoricalSignalValidationError("Forwarding batch is not open for staging")
         self._validate_positive(message.receiver_chat_id, "receiver_chat_id")
@@ -520,23 +558,19 @@ class HistoricalForwardingService:
         source_chat_id = self._normalize_chat_id(message.source_chat_id)
         max_records = int((batch.metadata_json or {}).get("max_records") or 500)
 
-        existing_receiver = session.execute(
-            select(HistoricalForwardReceipt).where(
-                HistoricalForwardReceipt.receiver_chat_id == message.receiver_chat_id,
-                HistoricalForwardReceipt.receiver_message_id == message.receiver_message_id,
-            )
-        ).scalar_one_or_none()
-        if existing_receiver is not None:
-            self._log_receipt_decision(existing_receiver, item={}, decision="RECEIVER_IDEMPOTENT")
-            return existing_receiver
-
         source_timestamp = self._utc(message.source_message_timestamp)
         edit_date = self._utc(message.source_edit_date)
         source_revision = max(0, int(message.source_message_revision or 0))
         content_hash = self._source_content_hash(message.raw_text, metadata)
+        origin_type = str(message.source_origin_type or "UNKNOWN").upper()
+        lookup = dict(batch=batch, message=message, source_chat_id=source_chat_id,
+                      revision=source_revision, content_hash=content_hash, origin_type=origin_type)
+        existing = self._existing_stage_receipt(session, **lookup)
+        if existing is not None:
+            self._log_receipt_decision(existing, item={}, decision="STAGE_IDEMPOTENT")
+            return existing
         rejection_reason = None
         validation_status = "STAGED"
-        origin_type = str(message.source_origin_type or "UNKNOWN").upper()
         if len([item for item in session.execute(
             select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.batch_id == batch_id)
         ).scalars().all()]) >= max_records:
@@ -553,22 +587,6 @@ class HistoricalForwardingService:
         elif source_timestamp > datetime.now(timezone.utc):
             validation_status = "REJECTED_TIMESTAMP"
             rejection_reason = "Source message timestamp is in the future"
-
-        existing_source = None
-        if source_chat_id is not None and message.source_message_id is not None:
-            # Batch-local duplicates are still idempotent, but the historical
-            # identity contract is global: (source_chat_id, source_message_id).
-            existing_source = session.execute(
-                select(HistoricalForwardReceipt).where(
-                    HistoricalForwardReceipt.batch_id == batch_id,
-                    HistoricalForwardReceipt.source_chat_id == source_chat_id,
-                    HistoricalForwardReceipt.source_message_id == message.source_message_id,
-                    HistoricalForwardReceipt.source_message_revision == source_revision,
-                )
-            ).scalar_one_or_none()
-        if existing_source is not None:
-            self._log_receipt_decision(existing_source, item={}, decision="SOURCE_IDEMPOTENT")
-            return existing_source
 
         duplicate_resolution = None
         if validation_status == "STAGED" and source_chat_id is not None and message.source_message_id is not None:
@@ -602,8 +620,19 @@ class HistoricalForwardingService:
             rejection_reason=rejection_reason,
             metadata_json=metadata,
         )
-        session.add(receipt)
-        session.flush()
+        try:
+            with session.begin_nested():
+                session.add(receipt)
+                session.flush()
+        except IntegrityError as exc:
+            constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+            if constraint not in {"uq_hist_forward_receiver_message", "uq_hist_forward_source_revision"}:
+                raise
+            recovered = self._existing_stage_receipt(session, **lookup)
+            if recovered is None:
+                raise HistoricalSignalValidationError("Forwarding receipt identity could not be verified") from None
+            self._log_receipt_decision(recovered, item={}, decision="STAGE_IDEMPOTENT")
+            return recovered
         if receipt.validation_status == "STAGED":
             cap = self._shadow_plan_cap(session, receipt)
             from capitalguard.config import settings as _flag_settings
