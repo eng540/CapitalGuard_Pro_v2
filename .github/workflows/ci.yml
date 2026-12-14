@@ -203,8 +203,8 @@ jobs:
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           cases = ET.parse("pg_stage_b_migration.xml").getroot().findall(".//testcase")
-          if len(cases) < 8 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Stage B migration must run all eight cases on PostgreSQL")
+          if len(cases) < 9 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Stage B migration must run all nine cases on PostgreSQL")
           PY
       - name: Run PostgreSQL tests (migrations, dump/restore)
         # Diagnosis of an intermittent hang seen twice in this step (never in 30+ earlier runs): bound it, and dump

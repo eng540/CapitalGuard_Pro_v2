@@ -16,6 +16,7 @@ def gate(engine):
     import runpy
     upgrade = runpy.run_path('alembic/versions/20261214c_spot_probe_gate.py')['upgrade']
     with engine.begin() as conn:
+        conn.execute(text('DROP TABLE IF EXISTS native_spot_probe_gate'))
         with Operations.context(MigrationContext.configure(conn)):
             upgrade()
     try:
@@ -92,6 +93,9 @@ async def test_uncertainty_keeps_another_worker_from_network(gate, monkeypatch, 
 
 @pytest.mark.asyncio
 async def test_missing_gate_never_attempts_network(engine, monkeypatch):
+    with engine.begin() as conn:
+        conn.execute(text('DROP TABLE IF EXISTS native_spot_probe_gate'))
+
     async def unreachable(self, client):
         pytest.fail('no committed claim means no provider request')
 

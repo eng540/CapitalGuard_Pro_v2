@@ -53,6 +53,7 @@ from .historical_replay_run import HistoricalReplayRun
 from .historical_shadow_channel import HistoricalShadowChannel
 from .temporal_forward_decision import TemporalForwardDecision
 from .web_command_audit import WebCommandAudit
+from .native_spot_probe import NativeSpotProbeGate
 
 # Backward-compatible export used by existing service tests and integrations.
 UserTradeStatus = UserTradeStatusEnum
@@ -113,5 +114,6 @@ __all__ = [
     "HistoricalShadowChannel",
     "TemporalForwardDecision",
     "WebCommandAudit",
+    "NativeSpotProbeGate",
 ]
 # --- END of models init ---
