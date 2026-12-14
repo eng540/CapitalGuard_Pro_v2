@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     TELEGRAM_WEBHOOK_SECRET: str | None = None
     TELEGRAM_CHANNEL_INVITE_LINK: str | None = None
     TELEGRAM_ADMIN_CHAT_ID: str | None = None
+    TELEGRAM_ROLE_MENU_TEST_CHAT_ID: int | None = Field(default=None, gt=0)
 
     # Plans and caps: refuse over-limit historical forwards only when true. Default false = shadow (log only).
     PLAN_LIMITS_ENFORCED: bool = False

@@ -224,10 +224,11 @@ class PortfolioController:
         user_id = str(db_user.id)
         tg_id = str(db_user.telegram_user_id)
         cache_key = f"portfolio_view:{user_id}"
+        is_analyst = getattr(db_user, "user_type", None) == UserTypeEntity.ANALYST
         try:
             cached_view = await core_cache.get(cache_key)
             if cached_view:
-                await PortfolioViews.render_hub(update, **cached_view)
+                await PortfolioViews.render_hub(update, **{**cached_view, "is_analyst": is_analyst})
                 return
         except Exception as _exc: _log_swallowed(log, "management_handlers:96", _exc, level=logging.WARNING)
         perf = get_service(context, "performance_service", PerformanceService)
@@ -248,9 +249,8 @@ class PortfolioController:
                 "direct_watchlist_count": sum(1 for i in direct_items if getattr(i, 'unified_status', None) == 'WATCHLIST'),
                 "tracked_active_count": sum(1 for i in tracked_items if getattr(i, 'unified_status', None) == 'ACTIVE'),
                 "tracked_watchlist_count": sum(1 for i in tracked_items if getattr(i, 'unified_status', None) == 'WATCHLIST'),
-                "is_analyst": db_user.user_type == UserTypeEntity.ANALYST,
             }
-            await PortfolioViews.render_hub(update, **data)
+            await PortfolioViews.render_hub(update, **data, is_analyst=is_analyst)
             await core_cache.set(cache_key, data, ttl=30)
         except Exception as e:
             _log_swallowed(log, "management_handlers:hub", e, level=logging.ERROR)
