@@ -294,3 +294,52 @@ def test_spot_batch_rechecks_persisted_authority_after_reader_snapshot(path, fac
             assert row.native_acceptance_revision == 'replacement-revision'
         else:
             assert row.is_shadow is True
+
+
+def test_native_handoff_waits_for_outer_postgres_commit(factory, monkeypatch):
+    from capitalguard.domain.entities import UserType
+    from capitalguard.infrastructure.db.repository import UserRepository
+
+    @contextmanager
+    def db():
+        with factory.begin() as session:
+            yield session
+
+    monkeypatch.setattr(creation_service, 'session_scope', db)
+    announced = AsyncMock()
+    monkeypatch.setattr(creation_service, '_publish_symbol_event', announced)
+    repo = RecommendationRepository()
+    life = LifecycleService(repo, notifier=None)
+    svc = CreationService(repo, None, None, None)
+    svc.native_stage_b_acceptance_enabled = True  # isolated fixture only
+    svc.alert_service = AlertService(life, None, repo, StrategyEngine(life))
+    svc.alert_service.add_trigger_data = AsyncMock()
+    svc._notify_user_trade_update = AsyncMock()
+
+    async def exercise():
+        with factory() as session:
+            user = UserRepository(session).find_or_create(telegram_id=880010, first_name='Fixture')
+            user.user_type = UserType.ANALYST
+            session.flush()
+            with session.begin_nested():
+                entity, _ = await svc.create_and_publish_recommendation_async(
+                    str(user.telegram_user_id), session, order_type='BREAKOUT', asset='BTCUSDT', market='Spot',
+                    side='LONG', entry='100', stop_loss='90', targets=[{'price': '120', 'close_percent': 100}],
+                )
+                rid = entity.id
+                svc.schedule_activation_after_commit(session, rid, user.id)
+            assert not svc.__dict__.get('_activation_tasks')
+            with factory() as independent:
+                assert independent.get(Recommendation, rid) is None
+            announced.assert_not_awaited()
+            session.commit()
+            tasks = tuple(svc._activation_tasks)
+            assert len(tasks) == 1 and await asyncio.gather(*tasks) == [True]
+        with factory() as independent:
+            saved = independent.get(Recommendation, rid)
+            assert saved.native_order_kind == 'BREAKOUT' and saved.is_shadow is False
+            assert saved.status is RecommendationStatusEnum.PENDING and saved.native_entry_progress is None
+        announced.assert_awaited_once_with('BTCUSDT', 'Spot', required=True)
+        svc.alert_service.add_trigger_data.assert_awaited_once()
+
+    asyncio.run(exercise())
