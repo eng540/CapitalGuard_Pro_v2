@@ -74,7 +74,7 @@ STATUS_WRITES = {
     "application/services/historical_owner_review_service.py": 1,
     "application/services/frictionless_ingestion_service.py": 1,
     "application/services/historical_import_service.py": 1,
-    "application/services/historical_web_intake_service.py": 3,
+    "application/services/historical_web_intake_service.py": 4,  # +1: WebCommandAudit completion; no trade write
     "application/services/historical_evidence_ingestion_service.py": 1,
     "application/services/publication_outbox_service.py": 4,
     REPLAY: 12,   # 86489571: the ENTRY_EXPIRED termination branch (one COMPLETED write) removed with automatic expiry
