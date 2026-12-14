@@ -454,3 +454,51 @@ def test_authenticated_web_route_requires_key_before_writing_and_replays_same_ke
             assert _rows(session, model) == 2
         audits = session.execute(select(WebCommandAudit).order_by(WebCommandAudit.id)).scalars().all()
         assert (audits[0].target_id, audits[0].status) == (first, 'COMPLETED')
+
+
+def test_direct_telegram_batch_is_recoverable_from_owned_web_reads_without_a_reply(factory, monkeypatch):
+    from fastapi.testclient import TestClient
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
+    from capitalguard.config import settings
+    from capitalguard.infrastructure.db.models import TemporalForwardDecision, WebCommandAudit
+    from capitalguard.interfaces.api.main import app
+    from capitalguard.interfaces.api.routers import webapp
+
+    with factory.begin() as session:
+        actor = _actor(session)
+        other = User(telegram_user_id=3100999, user_type=UserType.ANALYST, is_active=True)
+        session.add(other)
+        owner, stranger = actor.telegram_user_id, other.telegram_user_id
+        batch, _, created = FrictionlessIngestionService().stage_owned_direct_intake(session, message=ForwardedMessageInput(
+            receiver_chat_id=owner, receiver_message_id=41, forwarding_user_id=actor.id,
+            source_chat_id=-10031009, source_message_id=42, source_origin_type='CHANNEL',
+            source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            raw_text='synthetic Direct intake', metadata={'source_title': 'Fixture'},
+        ))
+        assert created
+        batch_id, trace_ref = batch.id, batch.batch_ref
+    # The stored intake exists without a Telegram reply or live handler context.
+    monkeypatch.setattr(webapp, 'session_scope', factory.begin)
+    monkeypatch.setattr(settings, 'API_KEY', 'stage-d-http-fixture-key')
+    client = TestClient(app)
+    route = '/api/webapp/historical/intake'
+    headers = {'Authorization': 'Bearer stage-d-http-fixture-key'}
+
+    def get(path, who):
+        return client.get(path, headers=headers, params={'actor_telegram_id': who})
+
+    listed = get(route, owner)
+    assert listed.status_code == 200
+    assert [(row['id'], row['ref']) for row in listed.json()['batches']] == [(batch_id, trace_ref)]
+    detail = get(f'{route}/{batch_id}', owner)
+    assert detail.status_code == 200
+    assert detail.json()['batch']['items'][0]['raw_text'] == 'synthetic Direct intake'
+    report = get(f'{route}/{batch_id}/report', owner)
+    assert report.status_code == 200 and report.json()['report']['batch_ref'] == trace_ref
+    assert get(route, stranger).json()['batches'] == []
+    assert get(f'{route}/{batch_id}', stranger).status_code == 404
+    assert get(f'{route}/{batch_id}/report', stranger).status_code == 404
+    with factory() as session:
+        for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, TemporalForwardDecision):
+            assert _rows(session, model) == 1
+        assert _rows(session, WebCommandAudit) == 0
