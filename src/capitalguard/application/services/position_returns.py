@@ -72,6 +72,8 @@ def exits_from_events(events: Sequence[Any], final_price: Any, final_pct: Any) -
             continue
         data = getattr(e, "event_data", None) or {}
         pct = data.get("lifecycle_close_percent", data.get("amount"))
+        if data.get("mode") in ("NATIVE_BREAKOUT", "NATIVE_LIMIT"):
+            pct = data.get("original_close_percent", pct)
         rows.append({"price": data.get("price"), "pct": pct})
     rows.append({"price": final_price, "pct": final_pct})
     return rows

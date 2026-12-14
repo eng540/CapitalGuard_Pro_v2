@@ -500,6 +500,64 @@ def test_native_terminal_target_allocates_remaining_share_once(factory, side, ta
         ]
 
 
+
+@pytest.mark.parametrize('part,legacy,mismatch', [('35.123', False, False), ('35.125', False, False),
+    ('35.120', True, False), ('35.123', False, 'recommendation'), ('35.123', False, 'follower')])
+def test_native_fractional_allocation_reloads_without_repricing(factory, part, legacy, mismatch):
+    remaining = Decimal(100) - Decimal(part)
+    rid = _accept(factory, 'LONG', targets=[{'price': '120', 'close_percent': float(part)},
+                                           {'price': '130', 'close_percent': float(remaining)}])
+    stored, window, points = _fixture(factory, rid, 'LONG', '100')
+    with factory.begin() as session:
+        row = session.get(Recommendation, rid)
+        row.is_shadow = False
+        follower = UserTrade(user_id=row.analyst_id, source_recommendation_id=rid, source_type='TRACKED_RECOMMENDATION',
+                             asset=row.asset, market=row.market, side='LONG', entry=row.entry, stop_loss=row.stop_loss,
+                             targets=row.targets, status=UserTradeStatusEnum.ACTIVATED,
+                             activated_at=datetime(2026, 12, 13, 17, 16, tzinfo=timezone.utc))
+        session.add(follower)
+        session.flush()
+        fid = follower.id
+
+    def stage(s, w=window, p=points):
+        return _run_stage(LifecycleService(RecommendationRepository(), notifier=None), s, rid,
+                          revision=stored.revision, evidence_item_id=rid, stored=stored, window=w, points=p)
+
+    with factory.begin() as s:
+        assert not stage(s)
+    with factory.begin() as s:
+        assert stage(s)
+    tp = replace(points[-1], sequence=13, price=Decimal('120'))
+    sl = replace(points[-1], sequence=14, price=Decimal('88'))
+    with factory.begin() as s:
+        assert stage(s, replace(window, through=13), points + (tp,))
+    with factory.begin() as s:
+        row, trade = s.get(Recommendation, rid), s.get(UserTrade, fid)
+        assert row.open_size_percent == trade.open_size_percent == Decimal('64.88')
+        if mismatch == 'recommendation':
+            row.open_size_percent = Decimal('64.87')
+        elif mismatch == 'follower':
+            trade.open_size_percent = Decimal('64.87')
+        if legacy:
+            rec_event = next(e for e in row.events if e.event_type == 'PARTIAL')
+            follow_event = next(e for e in trade.events if e.event_type == 'SOURCE_PARTIAL')
+            for event in (rec_event, follow_event):
+                event.event_data = {k: v for k, v in event.event_data.items() if k != 'original_close_percent'}
+    with factory.begin() as s:
+        assert stage(s, replace(window, through=14), points + (tp, sl)) is (not mismatch)
+    with factory() as s:
+        row, trade = s.get(Recommendation, rid), s.get(UserTrade, fid)
+        assert row.native_entry_progress['checkpoint']['sequence'] == (13 if mismatch else 14)
+        if mismatch:
+            assert row.status is RecommendationStatusEnum.ACTIVE and trade.status is UserTradeStatusEnum.ACTIVATED
+        else:
+            event = next(e for e in row.events if e.event_type == 'FINAL_CLOSE')
+            expected = (Decimal(part) * Decimal('0.2') - remaining * Decimal('0.1')).quantize(Decimal('0.0001'))
+            assert Decimal(event.event_data['remaining_close_percent']) == remaining
+            assert Decimal(event.event_data['weighted_price_return_pct']) == expected
+            assert trade.pnl_basis == 'WEIGHTED_EXITS' and trade.pnl_percentage == expected
+
+
 def test_native_identity_survives_projection_even_without_terminal_result(factory):
     from capitalguard.interfaces.telegram.ui_texts import calculate_real_pnl
 

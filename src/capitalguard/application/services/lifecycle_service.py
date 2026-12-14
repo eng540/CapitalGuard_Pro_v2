@@ -21,7 +21,7 @@ import json
 from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from sqlalchemy import event as _sa_event
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
@@ -181,10 +181,18 @@ def _drop_follower_notices_on_rollback(session, previous_transaction) -> None:
 # --- Main Service Class ---
 
 from capitalguard.application.services.position_returns import close_fields as _close_fields
-from capitalguard.application.services.position_returns import position_result, quantize_native_return, WEIGHTED
+from capitalguard.application.services.position_returns import exits_from_events, position_result, quantize_native_return, WEIGHTED
 
 
 _ENGINE_SL_MODES = frozenset({"TRAILING", "BREAK_EVEN"})  # the only stop moves the strategy engine makes
+
+_OPEN_SIZE_STORAGE_QUANTUM = Decimal('0.01')  # recommendations and user_trades NUMERIC(5,2)
+
+
+def _stored_open_size(value):
+    # PostgreSQL numeric rounds a tie away from zero. The event ledger stays exact.
+    return value.quantize(_OPEN_SIZE_STORAGE_QUANTUM, rounding=ROUND_HALF_UP)
+
 
 class _NativeFollowerResultOutOfRange(ValueError):
     """A native batch cannot be persisted without changing a follower result."""
@@ -496,6 +504,17 @@ class LifecycleService:
             except Exception:
                 logger.error("Session rollback after notification failure also failed")
 
+    @staticmethod
+    def _native_follower_remaining(trade):
+        stored = _to_decimal(trade.open_size_percent)
+        exits = exits_from_events(trade.events, None, None)[:-1]
+        if not exits:
+            return stored
+        prior = position_result(trade.entry, trade.side, exits)
+        if prior['basis'] != WEIGHTED or _stored_open_size(prior['open_pct']) != stored:
+            raise _NativeFollowerResultOutOfRange('open amount does not match the committed exits ledger')
+        return prior['open_pct']
+
     async def _sync_tracked_trades_from_recommendation(
         self,
         session: Session,
@@ -561,8 +580,9 @@ class LifecycleService:
                 continue  # F-36: already terminal and never entered; closing the source must not rewrite it
             elif event_type == "SOURCE_CLOSED":
                 pnl = float(price_return_pct(trade.entry, event_data.get("price"), trade.side)) if trade.activated_at else 0.0
+                remaining = self._native_follower_remaining(trade) if defer_index and trade.activated_at else trade.open_size_percent
                 fields = (_close_fields(trade.entry, trade.side, trade.events, event_data.get("price"),
-                                        trade.open_size_percent, Decimal(str(pnl))) if trade.activated_at
+                                        remaining, Decimal(str(pnl))) if trade.activated_at
                           else {'pnl_percentage': Decimal(str(pnl))})
                 if defer_index:
                     # NUMERIC(10,4) has six integer digits, for either result.
@@ -595,8 +615,13 @@ class LifecycleService:
                 if "entry" in event_data and trade.status != UserTradeStatusEnum.ACTIVATED:
                     trade.entry = event_data["entry"]
                 if event_type == "SOURCE_PARTIAL":
-                    amount = _to_decimal(event_data.get("lifecycle_close_percent", event_data.get("amount")))
-                    trade.open_size_percent = max(Decimal("0"), _to_decimal(trade.open_size_percent) - amount)
+                    if defer_index:
+                        amount = _to_decimal(event_data.get("original_close_percent", event_data.get("lifecycle_close_percent")))
+                        remaining = self._native_follower_remaining(trade)
+                    else:
+                        amount = _to_decimal(event_data.get("lifecycle_close_percent", event_data.get("amount")))
+                        remaining = _to_decimal(trade.open_size_percent)
+                    trade.open_size_percent = max(Decimal("0"), remaining - amount)
                     notification_title = "💰 Source Partial Close"
                     detail = f"Source reported close: <b>{amount:g}%</b> at <code>{_format_price(event_data.get('price'))}</code>"
                 else:
@@ -1342,7 +1367,7 @@ class LifecycleService:
                     )
             except _NativeFollowerResultOutOfRange as exc:
                 session.info.pop(FOLLOWER_NOTICES_KEY, None)
-                logger.warning('Native Stage B exit batch held: follower result outside stored range (%s)', exc)
+                logger.warning('Native Stage B exit batch held: follower accounting cannot be persisted (%s)', exc)
                 return False
         if previous['checkpoint'] is not None:
             return False
@@ -1435,13 +1460,13 @@ class LifecycleService:
             exits.append({'price': data.get('contract_price', data.get('price')),
                           'pct': data.get('original_close_percent', data.get('lifecycle_close_percent'))})
         prior = position_result(basis_entry, rec.side, exits)
-        if exits and (prior['basis'] != WEIGHTED or prior['open_pct'] != rec.open_size_percent):
+        if exits and (prior['basis'] != WEIGHTED or _stored_open_size(prior['open_pct']) != rec.open_size_percent):
             return False
         if not exits and rec.open_size_percent != Decimal(100):
             return False
         # Compute the complete batch before writes: a malformed allocation must
         # not let a valid-looking prefix advance the checkpoint.
-        remaining = rec.open_size_percent
+        remaining = prior['open_pct'] if exits else rec.open_size_percent
         staged = []
         for item in plan:
             terminal = item.kind == 'STOP' or (remaining - shares[item.target_index] < Decimal('0.1') or (
@@ -1473,6 +1498,7 @@ class LifecycleService:
             if item.kind == 'TARGET':
                 self._stage_recommendation_target(session, rec, item.target_index, written, mode, detail)
                 if not terminal_target:
+                    rec.open_size_percent = result['open_pct'] + allocated
                     _, _, partial = self._stage_recommendation_partial(
                         session, rec, allocated, written, mode=mode, evidence={**detail, **accounting, 'price': str(written)},
                     )
@@ -1488,7 +1514,7 @@ class LifecycleService:
             else:
                 reason = 'SL_HIT'
             detail.update(accounting)
-            detail['remaining_close_percent'] = str(rec.open_size_percent)
+            detail['remaining_close_percent'] = str(allocated)
             detail['price'] = str(written)
             terminal = self._stage_recommendation_close(session, rec, written, reason=reason, mode=mode, evidence=detail)
             await self._sync_tracked_trades_from_recommendation(
