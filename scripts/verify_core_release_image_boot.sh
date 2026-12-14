@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Only ephemeral CI containers, no published ports or real credentials.
+set -euo pipefail
+head=$(git rev-parse HEAD)
+tag=cg-core-release-proof:$head
+name=cg-release-proof-$$
+net=$name-net
+pg=$name-pg
+redis=$name-redis
+app=$name-app
+base=20261213b_add_stage_b_progress
+image_log() { docker logs "$app" --tail 80 || true; }
+cleanup() { docker rm -f "$app" "$pg" "$redis"; docker network rm "$net"; }
+trap cleanup EXIT
+test -z "$(git status --porcelain)"
+docker build --label "org.opencontainers.image.revision=$head" -t "$tag" -f Dockerfile .
+test "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$head"
+docker network create --internal "$net"
+test "$(docker network inspect "$net" --format '{{.Internal}}')" = true
+# No alternate/default external network is attached and no port is published.
+docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot postgres:16
+docker run -d --name "$redis" --network "$net" --network-alias redis redis:7-alpine
+for _ in $(seq 1 30); do
+  if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d cg_image_boot; then break; fi
+  sleep 1
+done
+docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d cg_image_boot
+psql() { docker exec -i "$pg" psql -h 127.0.0.1 -U postgres -d cg_image_boot -X -v ON_ERROR_STOP=1 "$@"; }
+db=postgresql+psycopg://postgres@db/cg_image_boot
+docker run --rm --network "$net" -e DATABASE_URL="$db" --entrypoint alembic "$tag" upgrade "$base"
+psql <<'SQL'
+INSERT INTO users (id, telegram_user_id, user_type, is_active) VALUES (1, 982301, 'ANALYST', true);
+INSERT INTO recommendations (id,analyst_id,asset,side,entry,stop_loss,targets,status,order_type,exit_strategy)
+VALUES (1,1,'BTCUSDT','LONG',100,95,'[]','PENDING','STOP_MARKET','CLOSE_AT_FINAL_TP'),
+       (2,1,'ETHUSDT','SHORT',100,105,'[]','PENDING','LIMIT','CLOSE_AT_FINAL_TP');
+UPDATE recommendations SET native_order_kind='BREAKOUT', native_price_policy='WRITTEN_FIXED',
+ native_acceptance_revision='fixture', native_eligible_at='2026-12-13T10:00:00Z',
+ native_entry_progress='{"fixture":"preserve me"}', is_shadow=true WHERE id=2;
+SQL
+snapshot() { psql -Atc 'SELECT to_jsonb(r) FROM recommendations AS r ORDER BY id'; }
+before=$(snapshot)
+# Mount the test adapter outside /app; it is not part of the tagged image.
+docker run -d --name "$app" --network "$net" \
+  --mount "type=bind,source=$PWD/scripts/core_image_boot_stub.py,target=/ci-stub/sitecustomize.py,readonly" \
+  -e PYTHONPATH=/ci-stub:/app/src -e DATABASE_URL="$db" -e REDIS_URL=redis://redis:6379/0 \
+  -e TELEGRAM_BOT_TOKEN=123456:ci_fixture_token -e TELEGRAM_WEBHOOK_URL= \
+  -e JWT_SECRET=ci-only-no-credentials-synthetic-boot-proof \
+  -e BILLING_ENABLED=false -e COPY_TRADING_ENABLED=false -e AUTO_TRADE_ENABLED=false -e TRADE_LIVE_ENABLED=false \
+  -e NATIVE_SPOT_SOURCE_PROBE_ENABLED=false -e RAILWAY_GIT_COMMIT_SHA="$head" "$tag"
+test "$(docker inspect "$app" --format '{{len .NetworkSettings.Networks}}')" = 1
+probe() {
+  docker exec "$app" python -c 'import sys,json,urllib.request
+out=[json.load(urllib.request.urlopen(f"http://127.0.0.1:8000/{p}", timeout=2)) for p in ("health","ready")]
+assert all(x["status"]=="ok" for x in out)
+assert out[1]["build_commit"]==sys.argv[1] and out[1]["checks"]["alert_service_thread"]
+assert not any(k.startswith("native_spot_") for k in out[1]["checks"])
+' "$head"
+}
+for _ in $(seq 1 85); do if probe >"${RUNNER_TEMP:-/tmp}/cg-image-readiness-$$.log" 2>&1; then break; fi; sleep 2; done
+probe || { image_log; exit 1; }
+docker exec "$app" sh -c 'test -f /tmp/cg-telegram-stub-getMe && test -f /tmp/cg-telegram-stub-setMyCommands && test ! -e /tmp/cg-unexpected-telegram'
+test "$before" = "$(snapshot)"
+test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = 20261214c_spot_probe_gate
+test "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL')" = 1
+printf 'Exact Dockerfile image %s: entrypoint, migrated rows, /health, /ready; internal Docker network; Telegram stub only.\n' "$head"

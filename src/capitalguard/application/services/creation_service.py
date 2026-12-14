@@ -617,8 +617,18 @@ class CreationService:
         loop = asyncio.get_running_loop()
         state = {"done": False}  # listeners cannot be removed while the commit event is dispatching; they just go inert
 
-        def _on_commit(_sess) -> None:
-            if state["done"]:
+        # A rollback of any enclosing SAVEPOINT discards the creation, but
+        # rollback of an unrelated nested unit opened later does not.
+        enclosing = set()
+        transaction = session.get_nested_transaction()
+        while transaction is not None:
+            enclosing.add(transaction)
+            transaction = transaction.parent
+
+        def _on_commit(committed_session) -> None:
+            # SQLAlchemy emits after_commit on RELEASE SAVEPOINT too. Only
+            # the outer commit makes the row visible to the background task.
+            if state["done"] or committed_session.in_nested_transaction():
                 return
             state["done"] = True
             task = loop.create_task(
@@ -630,9 +640,7 @@ class CreationService:
             task.add_done_callback(tasks.discard)
 
         def _on_rollback(_sess, previous_transaction) -> None:
-            # after_soft_rollback fires for SAVEPOINT rollbacks too. Only the outermost transaction going back
-            # cancels the activation; a failed nested unit leaves the creation intact and still due.
-            if previous_transaction.parent is None:
+            if previous_transaction.parent is None or previous_transaction in enclosing:
                 state["done"] = True
 
         event.listen(session, "after_commit", _on_commit)

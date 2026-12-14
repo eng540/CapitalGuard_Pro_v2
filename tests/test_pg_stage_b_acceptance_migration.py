@@ -6,6 +6,7 @@ from tests.test_pg_migrations_roundtrip import cfg, pytestmark  # noqa: F401
 
 OLD = '20261208d_add_user_trade_replay_marker'
 NEW = '20261213_add_stage_b_acceptance'
+PROGRESS = '20261213b_add_stage_b_progress'
 FIELDS = {'native_order_kind', 'native_price_policy', 'native_acceptance_revision', 'native_eligible_at'}
 
 
@@ -72,9 +73,10 @@ def test_downgrade_refuses_to_erase_even_one_populated_field(cfg, field, value):
 
 def test_compatible_bootstrap_retains_revision_and_native_values(cfg, tmp_path):
     from pathlib import Path
-    from shutil import copytree
+    from shutil import copy2
 
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
     from alembic.util.exc import CommandError
 
     c, eng = cfg
@@ -86,22 +88,41 @@ def test_compatible_bootstrap_retains_revision_and_native_values(cfg, tmp_path):
                           "native_eligible_at='2026-12-13T10:00:00Z' WHERE id=1"))
     before = _rows(eng)
 
-    # Reconstruct the pre-#715 Alembic graph; the review head makes no other graph changes.
+    # Copy only revisions reachable from OLD; new descendants cannot orphan the fixture.
+    current = ScriptDirectory.from_config(c)
     old_path = tmp_path / 'base_alembic'
-    copytree(Path(c.get_main_option('script_location')), old_path,
-             ignore=lambda _path, names: {'20261213_add_stage_b_acceptance.py', '20261213b_add_stage_b_progress.py', '__pycache__'} & set(names))
+    versions = old_path / 'versions'
+    versions.mkdir(parents=True)
+    copy2(Path(current.dir) / 'env.py', old_path / 'env.py')
+    for historical in current.walk_revisions(head=OLD, base='base'):
+        copy2(historical.path, versions / Path(historical.path).name)
     old_boot = Config(c.config_file_name)
     old_boot.set_main_option('script_location', str(old_path))
+    assert ScriptDirectory.from_config(old_boot).get_current_head() == OLD
     with pytest.raises(CommandError, match='Can.t locate revision identified by'):
-        command.upgrade(old_boot, 'head')  # Same Alembic command as the old entrypoint.
+        command.upgrade(old_boot, 'head')  # Negative compatibility proof, not a rollback plan.
     assert _rows(eng) == before
+    command.upgrade(c, 'head')  # The current startup command is a no-op on its own schema.
+    assert _rows(eng) == before
+    with eng.connect() as conn:
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == current.get_current_head()
 
-    # A schema-compatible rollback candidate retains the migration on the old
-    # behavior baseline. Its startup command is a no-op on the migrated database.
+
+def test_operational_probe_gate_upgrades_existing_stage_b_without_touching_recommendations(cfg):
+    c, eng = cfg
+    command.upgrade(c, PROGRESS)
+    _seed(eng)
+    with eng.begin() as conn:
+        conn.execute(text("UPDATE recommendations SET native_order_kind='BREAKOUT', "
+                          "native_price_policy='WRITTEN_FIXED', native_acceptance_revision='fixture', "
+                          "native_eligible_at='2026-12-13T10:00:00Z', native_entry_progress='{}' WHERE id=1"))
+    before = _rows(eng)
+    assert 'native_spot_probe_gate' not in inspect(eng).get_table_names()
+    command.upgrade(c, 'head')
     command.upgrade(c, 'head')
     assert _rows(eng) == before
     with eng.connect() as conn:
-        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '20261213b_add_stage_b_progress'
+        assert conn.execute(text('SELECT id, claim, not_before FROM native_spot_probe_gate')).all() == [(1, None, None)]
 
 
 

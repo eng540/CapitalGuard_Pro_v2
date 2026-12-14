@@ -350,6 +350,9 @@ async def on_startup():
     await alert_service.build_triggers_index()
     alert_service.start()
     log.info("AlertService background tasks started.")
+    native_spot = app.state.services.get('native_spot_evidence_owner')
+    if native_spot is not None:
+        _register_background_task(asyncio.create_task(native_spot.run(), name='native-spot-evidence'))
 
     publication_outbox = app.state.services.get("publication_outbox_service")
     if publication_outbox:
@@ -659,6 +662,9 @@ def readiness_check():
         # while PLAN_LIMITS_ENFORCED is false). Count only.
         "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
     }
+    native_spot = app.state.services.get('native_spot_evidence_owner') if app.state.services else None
+    if native_spot is not None:
+        checks.update(native_spot.diagnostics())
     # Build identity (unauthenticated-safe): the git commit Railway injected at build time, so the serving
     # build is provable from the outside instead of inferred from deploy states. None when not running on Railway.
     build_commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA")
