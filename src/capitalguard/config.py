@@ -8,6 +8,7 @@
 """
 
 from datetime import datetime, timezone
+from typing import Annotated
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +38,7 @@ class Settings(BaseSettings):
     TELEGRAM_CHANNEL_INVITE_LINK: str | None = None
     TELEGRAM_ADMIN_CHAT_ID: str | None = None
     TELEGRAM_ROLE_MENU_TEST_CHAT_ID: int | None = Field(default=None, gt=0)
+    TELEGRAM_ROLE_MENU_ADDITIONAL_TEST_CHAT_IDS: frozenset[Annotated[int, Field(gt=0, strict=True)]] = frozenset()
 
     # Plans and caps: refuse over-limit historical forwards only when true. Default false = shadow (log only).
     PLAN_LIMITS_ENFORCED: bool = False

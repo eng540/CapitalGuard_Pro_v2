@@ -120,7 +120,8 @@ def _display_order(telegram_id):
 
 def is_test_menu_actor(uid):
     """Explicit display scope only, never permission to use a bot command."""
-    return type(uid) is int and uid > 0 and uid == settings.TELEGRAM_ROLE_MENU_TEST_CHAT_ID
+    return type(uid) is int and uid > 0 and (uid == settings.TELEGRAM_ROLE_MENU_TEST_CHAT_ID
+                                             or uid in settings.TELEGRAM_ROLE_MENU_ADDITIONAL_TEST_CHAT_IDS)
 
 
 async def sync_private_menu(bot, telegram_id, *, language=None, reload_account=None):
