@@ -356,3 +356,56 @@ def test_telegram_postcommit_presentation_cannot_publish_aborted_work(factory, m
             assert session.get(User, actor_id) is not None
     finally:
         uow.SUPPRESS_FAILURE_REPLY.reset(marker)
+
+
+def test_keyed_web_intake_survives_process_exit_after_commit_before_response(factory):
+    """The committed operation, not the first worker or its response, owns the batch."""
+    import json
+    import subprocess
+    import sys
+    from textwrap import dedent
+
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+
+    with factory.begin() as session:
+        actor = _actor(session).id
+    worker = dedent('''
+        import json
+        import os
+        import sys
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeService
+
+        engine = create_engine(os.environ['CG_TEST_PG_URL'])
+        sessions = sessionmaker(bind=engine)
+        with sessions.begin() as session:
+            result = HistoricalWebIntakeService().create_batch_once(
+                session, actor_id=int(sys.argv[1]), operation_key='web-restart-proof-001',
+                payload={'source_kind': 'MANUAL_ADMIN_IMPORT', 'input_mode': 'PASTE',
+                         'items': [{'raw_text': 'synthetic restart fixture'}]},
+            )['batch']
+        if sys.argv[2] == 'drop-response':
+            os._exit(23)  # PostgreSQL committed; the process never returned the result.
+        print(json.dumps({'id': result['id'], 'ref': result['ref']}))
+    ''')
+
+    def run(mode):
+        return subprocess.run([sys.executable, '-c', worker, str(actor), mode],
+                              capture_output=True, text=True, timeout=20, check=False)
+
+    first = run('drop-response')
+    assert first.returncode == 23, first.stderr
+    assert not first.stdout
+    with factory() as session:
+        row = session.scalar(select(WebCommandAudit))
+        assert row.status == 'COMPLETED' and row.actor_user_id == actor
+        batch = session.get(HistoricalImportBatch, row.target_id)
+        expected = {'id': batch.id, 'ref': batch.batch_ref}
+    retry = run('retry')
+    assert retry.returncode == 0, retry.stderr
+    assert json.loads(retry.stdout) == expected
+    with factory() as session:
+        for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, WebCommandAudit):
+            assert _rows(session, model) == 1

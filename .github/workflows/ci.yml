@@ -186,7 +186,7 @@ jobs:
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           cases = ET.parse('pg_stage_d.xml').findall('.//testcase')
-          if len(cases) < 12 or any(case.find('skipped') is not None for case in cases):
+          if len(cases) < 13 or any(case.find('skipped') is not None for case in cases):
               sys.exit('Stage D PostgreSQL tests did not all run')
           PY
       - name: Run Stage B PostgreSQL contract models (no live integration)
