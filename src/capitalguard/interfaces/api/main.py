@@ -671,6 +671,7 @@ def readiness_check():
     native_spot = app.state.services.get('native_spot_evidence_owner') if app.state.services else None
     if native_spot is not None:
         checks.update(native_spot.diagnostics())
+        checks['native_spot_sequence_armed'] = bool(getattr(native_spot, '_on_verified_page', None))
     # Build identity (unauthenticated-safe): the git commit Railway injected at build time, so the serving
     # build is provable from the outside instead of inferred from deploy states. None when not running on Railway.
     build_commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA")

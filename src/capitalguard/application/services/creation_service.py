@@ -721,6 +721,17 @@ class CreationService:
                 # The native path does not clear the existing no-effect latch
                 # until this same follow-up has indexed and announced the symbol.
                 # Delivery stays independent and outside the latch.
+                if is_native_spot_paper_revision(rec_orm.native_acceptance_revision):
+                    # The native Spot polling owner independently reads committed paper rows.
+                    # Do not announce the symbol or notify Telegram for this dedicated case.
+                    paper_analyst = getattr(self, 'native_spot_paper_analyst', None)
+                    current = self.repo.get_for_update(session, rec_id)
+                    author = UserRepository(session).find_by_id(current.analyst_id) if current else None
+                    if (not getattr(self, 'native_spot_sequence_only', False) or not author or author.user_type != UserTypeEntity.ANALYST
+                            or author.telegram_user_id != paper_analyst or target_channel_ids):
+                        return False
+                    current.is_shadow = False
+                    return True
                 native_handoff = getattr(rec_orm, "native_order_kind", None) is not None
                 if native_handoff and not self.alert_service:
                     return False

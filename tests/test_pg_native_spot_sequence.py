@@ -324,3 +324,57 @@ def test_paper_admission_and_locked_writer_ignore_another_analysts_valid_native_
         assert s.get(PublicationDelivery,delivery_id).last_error == 'NATIVE_SPOT_PAPER_ONLY'
         assert s.query(PublishedMessage).count() == s.query(UserTrade).count() == 0
     assert notifier.mock_calls == []
+
+
+def test_ordinary_core_post_commit_handoff_for_marked_case_skips_telegram_and_legacy_index(factory, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from capitalguard.application.services import creation_service
+    from capitalguard.application.services.creation_service import CreationService
+    from capitalguard.domain.entities import UserType
+    from capitalguard.infrastructure.db.models import PublishedMessage, PublicationDelivery, UserTrade
+    from capitalguard.infrastructure.db.repository import UserRepository
+
+    actor = 881201
+    repo = RecommendationRepository()
+    life = LifecycleService(repo, notifier=None)
+    creation = CreationService(repo, None, None, None)
+    creation.native_stage_b_acceptance_enabled = True
+    creation.native_spot_sequence_only = True
+    creation.native_spot_paper_analyst = actor
+    creation.alert_service = Mock()
+    creation.outbox_service = Mock()
+    announced, notified = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(creation_service, 'session_scope', factory.begin)
+    monkeypatch.setattr(creation_service, '_publish_symbol_event', announced)
+    monkeypatch.setattr(creation, '_notify_user_trade_update', notified)
+    dispatch = NativeSpotSequenceDispatch(life, factory, factory.begin, paper_analyst=actor)
+
+    async def scenario():
+        with factory() as s:
+            analyst = UserRepository(s).find_or_create(telegram_id=actor, first_name='Synthetic operator')
+            analyst.user_type = UserType.ANALYST
+            s.flush()
+            entity, _ = await creation.create_and_publish_recommendation_async(
+                str(actor), s, order_type='BREAKOUT', asset='BTCUSDT', market='Spot', side='LONG',
+                entry='100', stop_loss='90', targets=[{'price':'120','close_percent':100}],
+            )
+            creation.schedule_activation_after_commit(s, entity.id, analyst.id)
+            assert dispatch.snapshot() == ()
+            s.commit()
+            assert await asyncio.gather(*creation._activation_tasks) == [True]
+            rid = entity.id
+        early = (_point(10,'97'),_point(11,'100'))
+        later = (*early,_point(12,'97'),_point(13,'103'))
+        for page in (early, later, later, later):
+            await dispatch.apply(dispatch.snapshot(), page)
+        assert _events(factory,rid)[0] is RecommendationStatusEnum.ACTIVE
+        assert len(_events(factory,rid)[2]) == 1
+        with factory() as s:
+            assert repo.list_all_active_triggers_data(s) == []
+            assert all(s.query(m).count()==0 for m in (PublishedMessage,PublicationDelivery,UserTrade))
+        announced.assert_not_awaited()
+        notified.assert_not_awaited()
+        assert creation.outbox_service.mock_calls == creation.alert_service.mock_calls == []
+
+    asyncio.run(scenario())
