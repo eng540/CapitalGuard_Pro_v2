@@ -35,16 +35,10 @@ class Env:
         self.context = SimpleNamespace(user_data={}, job_queue=SimpleNamespace(get_jobs_by_name=lambda n: [], run_once=lambda *a, **k: None))
 
         class Svc:
-            def discover_source(s, *a, **k):
-                env.discovered.append(1)
-                return SimpleNamespace(id=1)
-
-            def start_or_reuse_auto_batch(s, *a, **k):
-                return SimpleNamespace(id=7)
-
-            def stage_direct_message(s, session, **k):
+            def stage_owned_direct_intake(s, session, **k):
                 env.staged.append(k["parsed_payload"])
-                return SimpleNamespace(id=1)
+                env.discovered.append(1)
+                return SimpleNamespace(id=7), SimpleNamespace(id=1), True
 
         monkeypatch.setattr(h, "FrictionlessIngestionService", Svc)
         monkeypatch.setattr(h, "_origin_details", lambda m: {"source_chat_id": -100, "source_title": "T", "source_username": None})

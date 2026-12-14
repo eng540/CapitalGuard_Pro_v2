@@ -1468,19 +1468,6 @@ async def direct_historical_forward_handler(
         return
     mark_retry_done(db_session)  # same transaction as the staging below: a committed result can never be re-run
     service = FrictionlessIngestionService()
-    source = service.discover_source(
-        db_session,
-        telegram_channel_id=details["source_chat_id"],
-        title=details["source_title"],
-        username=details["source_username"],
-        discovered_by_user_id=db_user.id,
-    )
-    batch = service.start_or_reuse_auto_batch(
-        db_session,
-        source=source,
-        requested_by_user_id=db_user.id,
-        existing_batch_id=_reusable_auto_batch(context),
-    )
     parsed_payload = None
     current_price = None
     market_data_available = False
@@ -1502,15 +1489,13 @@ async def direct_historical_forward_handler(
             )
             market_data_available = current_price is not None
             market_snapshot_time = datetime.now(timezone.utc)
-    receipt = service.stage_direct_message(
-        db_session,
-        batch_id=batch.id,
-        message=forwarded_input,
-        parsed_payload=parsed_payload,
-        current_price=current_price,
-        market_data_available=market_data_available,
-        market_snapshot_time=market_snapshot_time,
+    batch, receipt, created = service.stage_owned_direct_intake(
+        db_session, message=forwarded_input, existing_batch_id=_reusable_auto_batch(context),
+        parsed_payload=parsed_payload, current_price=current_price,
+        market_data_available=market_data_available, market_snapshot_time=market_snapshot_time,
     )
+    if not created:
+        return
     if decision is not None and decision.stage and decision.data and getattr(receipt, "id", None):
         reading = _json_safe_reading(decision.data)
         if reading:

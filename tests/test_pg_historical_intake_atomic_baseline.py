@@ -259,3 +259,52 @@ def test_web_command_and_batch_rollback_together_even_when_caller_catches(factor
     with factory() as session:
         assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == _rows(session, WebCommandAudit) == 0
         assert _rows(session, User) == 1
+
+
+def test_direct_commit_redelivery_keeps_one_batch_receipt_revision_and_temporal_trace(factory):
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
+    from capitalguard.infrastructure.db.models import HistoricalShadowChannel, TemporalForwardDecision
+
+    service = FrictionlessIngestionService()
+    with factory.begin() as session:
+        actor = _actor(session)
+        msg = ForwardedMessageInput(receiver_chat_id=actor.telegram_user_id, receiver_message_id=35,
+                                    forwarding_user_id=actor.id, source_chat_id=-10031007, source_message_id=36,
+                                    source_origin_type='CHANNEL', source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                                    raw_text='synthetic', metadata={'source_title': 'Fixture'})
+        batch, receipt, created = service.stage_owned_direct_intake(session, message=msg)
+        assert created
+        expected = (batch.id, receipt.id)
+        batch.status = 'DRY_RUN'
+    with factory.begin() as session:
+        batch, receipt, created = service.stage_owned_direct_intake(session, message=msg)
+        assert (batch.id, receipt.id) == expected and not created
+        for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, TemporalForwardDecision):
+            assert _rows(session, model) == 1
+        assert session.scalar(select(HistoricalShadowChannel)).sample_count == 1
+
+
+def test_direct_storage_failure_cannot_leave_partial_trace(factory, monkeypatch):
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
+    from capitalguard.infrastructure.db.models import HistoricalShadowChannel, TemporalForwardDecision
+
+    service = FrictionlessIngestionService()
+    original = service.record_temporal_decision
+
+    def fail_after_trace(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError('synthetic trace abort')
+
+    monkeypatch.setattr(service, 'record_temporal_decision', fail_after_trace)
+    with factory.begin() as session:
+        actor = _actor(session)
+        msg = ForwardedMessageInput(receiver_chat_id=actor.telegram_user_id, receiver_message_id=37,
+                                    forwarding_user_id=actor.id, source_chat_id=-10031008, source_message_id=38,
+                                    source_origin_type='CHANNEL', source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                                    raw_text='synthetic', metadata={'source_title': 'Fixture'})
+        with pytest.raises(RuntimeError, match='synthetic trace abort'):
+            service.stage_owned_direct_intake(session, message=msg)
+    with factory() as session:
+        for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, TemporalForwardDecision, HistoricalShadowChannel):
+            assert _rows(session, model) == 0
+        assert _rows(session, User) == 1

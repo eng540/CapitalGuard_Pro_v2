@@ -12,13 +12,14 @@ from sqlalchemy.orm import Session
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
     HistoricalImportBatch,
+    HistoricalForwardReceipt,
     HistoricalShadowChannel,
     TemporalForwardDecision,
 )
 
 from .historical_forwarding_service import ForwardedMessageInput, HistoricalForwardingService
 from .forward_intake_router import ForwardIntakeRouter
-from .historical_signal_service import HistoricalSignalService
+from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
 from .temporal_normalizer import TemporalNormalizer
 
 log = logging.getLogger(__name__)
@@ -167,9 +168,13 @@ class FrictionlessIngestionService:
         existing_batch_id: int | None = None,
     ) -> HistoricalImportBatch:
         if existing_batch_id and source.telegram_channel_id is not None:  # unknown sources never share a batch
-            existing = session.get(HistoricalImportBatch, existing_batch_id)
+            existing = session.execute(select(HistoricalImportBatch).where(
+                HistoricalImportBatch.id == existing_batch_id,
+                HistoricalImportBatch.requested_by_user_id == requested_by_user_id,
+            )).scalar_one_or_none()
             existing_source = (existing.metadata_json or {}).get("source_chat_id") if existing else None
-            if existing is not None and existing.status == "STAGING":
+            if (existing is not None and existing.status == "STAGING"
+                    and (existing.metadata_json or {}).get("mode") == self.AUTO_MODE):
                 if self._chat_id(existing_source) == source.telegram_channel_id:
                     return existing
 
@@ -358,6 +363,57 @@ class FrictionlessIngestionService:
         session.flush()
         return record
 
+    def stage_owned_direct_intake(
+        self, session: Session, *, message: ForwardedMessageInput, existing_batch_id: int | None = None,
+        parsed_payload: dict[str, Any] | None = None, current_price: Any = None,
+        market_data_available: bool = False, market_snapshot_time: datetime | None = None,
+    ) -> tuple[HistoricalImportBatch, HistoricalForwardReceipt, bool]:
+        """One owner-scoped storage effect; a committed redelivery does not create a second batch."""
+        if not message.forwarding_user_id:
+            raise HistoricalSignalValidationError("Forwarding receipt identity could not be verified")
+        if _is_postgres(session):
+            # A synchronous wait here could freeze the Telegram event loop while
+            # the first transaction awaits downstream work. Fail retryably instead.
+            import hashlib
+            key = int.from_bytes(hashlib.sha256(
+                f"historical-receiver:{message.receiver_chat_id}:{message.receiver_message_id}".encode(),
+            ).digest()[:8], "big", signed=True)
+            if not session.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key}):
+                raise HistoricalSignalValidationError("Historical intake is already in progress; retry the same message")
+        row = session.execute(select(HistoricalForwardReceipt, HistoricalImportBatch).join(
+            HistoricalImportBatch, HistoricalForwardReceipt.batch_id == HistoricalImportBatch.id,
+        ).where(
+            HistoricalForwardReceipt.forwarding_user_id == message.forwarding_user_id,
+            HistoricalImportBatch.requested_by_user_id == message.forwarding_user_id,
+            HistoricalForwardReceipt.receiver_chat_id == message.receiver_chat_id,
+            HistoricalForwardReceipt.receiver_message_id == message.receiver_message_id,
+        )).one_or_none()
+        if row is not None:
+            first, batch = row
+            match = self.forwarding_service._existing_stage_receipt(
+                session, batch=batch, message=message, source_chat_id=self._chat_id(message.source_chat_id),
+                revision=max(0, int(message.source_message_revision or 0)),
+                content_hash=self.forwarding_service._source_content_hash(message.raw_text, dict(message.metadata or {})),
+                origin_type=str(message.source_origin_type or "UNKNOWN").upper(),
+            )
+            if match is not first or (batch.metadata_json or {}).get("mode") != self.AUTO_MODE:
+                raise HistoricalSignalValidationError("Forwarding receipt identity could not be verified")
+            return batch, first, False
+        with session.begin_nested():
+            details = message.metadata or {}
+            source = self.discover_source(
+                session, telegram_channel_id=message.source_chat_id, title=details.get("source_title"),
+                username=details.get("source_username"), discovered_by_user_id=message.forwarding_user_id,
+            )
+            batch = self.start_or_reuse_auto_batch(
+                session, source=source, requested_by_user_id=message.forwarding_user_id, existing_batch_id=existing_batch_id,
+            )
+            receipt = self.stage_direct_message(
+                session, batch_id=batch.id, message=message, parsed_payload=parsed_payload, current_price=current_price,
+                market_data_available=market_data_available, market_snapshot_time=market_snapshot_time,
+            )
+        return batch, receipt, receipt.receiver_message_id == message.receiver_message_id
+
     def stage_direct_message(
         self,
         session: Session,
@@ -372,6 +428,8 @@ class FrictionlessIngestionService:
         batch = session.get(HistoricalImportBatch, batch_id)
         if batch is None:
             raise ValueError("Automatic historical batch does not exist")
+        if batch.requested_by_user_id != message.forwarding_user_id:
+            raise ValueError("Automatic historical batch identity could not be verified")
         metadata = dict(batch.metadata_json or {})
         metadata["expected_source_chat_id"] = metadata.get("source_chat_id")
         metadata["max_records"] = metadata.get("max_records", 500)
@@ -382,15 +440,15 @@ class FrictionlessIngestionService:
             market_data_available=market_data_available,
             market_snapshot_time=market_snapshot_time,
         )
-        metadata.update(temporal_metadata)
-        message = replace(message, metadata={**(message.metadata or {}), **metadata})
-        batch.metadata_json = metadata
-        self.record_temporal_decision(
-            session,
-            message=message,
-            temporal_metadata=temporal_metadata,
-        )
-        return self.forwarding_service.stage_message(session, batch_id=batch_id, message=message)
+        message = replace(message, metadata={**(message.metadata or {}), **metadata, **temporal_metadata})
+        # Receipt ownership and its constraints arbitrate first; a valid source
+        # duplicate with a fresh receiver does not create a disconnected trace.
+        with session.begin_nested():
+            batch.metadata_json = metadata
+            receipt = self.forwarding_service.stage_message(session, batch_id=batch_id, message=message)
+            if receipt.receiver_message_id == message.receiver_message_id:
+                self.record_temporal_decision(session, message=message, temporal_metadata=temporal_metadata)
+        return receipt
 
     def preview(self, session: Session, *, batch_id: int):
         return self.forwarding_service.preview_batch(session, batch_id=batch_id)
