@@ -509,6 +509,8 @@ class LifecycleService:
         stored = _to_decimal(trade.open_size_percent)
         exits = exits_from_events(trade.events, None, None)[:-1]
         if not exits:
+            if stored != Decimal(100):
+                raise _NativeFollowerResultOutOfRange('non-full open amount has no committed exits ledger')
             return stored
         prior = position_result(trade.entry, trade.side, exits)
         if prior['basis'] != WEIGHTED or _stored_open_size(prior['open_pct']) != stored:

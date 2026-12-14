@@ -502,7 +502,8 @@ def test_native_terminal_target_allocates_remaining_share_once(factory, side, ta
 
 
 @pytest.mark.parametrize('part,legacy,mismatch', [('35.123', False, False), ('35.125', False, False),
-    ('35.120', True, False), ('35.123', False, 'recommendation'), ('35.123', False, 'follower')])
+    ('35.120', True, False), ('35.123', False, 'recommendation'), ('35.123', False, 'follower'),
+    ('35.123', False, 'missing'), ('35.123', False, 'late-full')])
 def test_native_fractional_allocation_reloads_without_repricing(factory, part, legacy, mismatch):
     remaining = Decimal(100) - Decimal(part)
     rid = _accept(factory, 'LONG', targets=[{'price': '120', 'close_percent': float(part)},
@@ -538,24 +539,32 @@ def test_native_fractional_allocation_reloads_without_repricing(factory, part, l
             row.open_size_percent = Decimal('64.87')
         elif mismatch == 'follower':
             trade.open_size_percent = Decimal('64.87')
+        if mismatch in ('missing', 'late-full'):
+            s.delete(next(e for e in trade.events if e.event_type == 'SOURCE_PARTIAL'))
+            if mismatch == 'late-full':
+                trade.open_size_percent = Decimal(100)
         if legacy:
             rec_event = next(e for e in row.events if e.event_type == 'PARTIAL')
             follow_event = next(e for e in trade.events if e.event_type == 'SOURCE_PARTIAL')
             for event in (rec_event, follow_event):
                 event.event_data = {k: v for k, v in event.event_data.items() if k != 'original_close_percent'}
+    held = bool(mismatch and mismatch != 'late-full')
     with factory.begin() as s:
-        assert stage(s, replace(window, through=14), points + (tp, sl)) is (not mismatch)
+        assert stage(s, replace(window, through=14), points + (tp, sl)) is (not held)
     with factory() as s:
         row, trade = s.get(Recommendation, rid), s.get(UserTrade, fid)
-        assert row.native_entry_progress['checkpoint']['sequence'] == (13 if mismatch else 14)
-        if mismatch:
+        assert row.native_entry_progress['checkpoint']['sequence'] == (13 if held else 14)
+        if held:
             assert row.status is RecommendationStatusEnum.ACTIVE and trade.status is UserTradeStatusEnum.ACTIVATED
+            assert not any(e.event_type == 'FINAL_CLOSE' for e in row.events)
+            assert not any(e.event_type == 'SOURCE_CLOSED' for e in trade.events)
         else:
             event = next(e for e in row.events if e.event_type == 'FINAL_CLOSE')
             expected = (Decimal(part) * Decimal('0.2') - remaining * Decimal('0.1')).quantize(Decimal('0.0001'))
             assert Decimal(event.event_data['remaining_close_percent']) == remaining
             assert Decimal(event.event_data['weighted_price_return_pct']) == expected
-            assert trade.pnl_basis == 'WEIGHTED_EXITS' and trade.pnl_percentage == expected
+            assert trade.pnl_basis == 'WEIGHTED_EXITS'
+            assert trade.pnl_percentage == (Decimal('-10.0000') if mismatch == 'late-full' else expected)
 
 
 def test_native_identity_survives_projection_even_without_terminal_result(factory):
