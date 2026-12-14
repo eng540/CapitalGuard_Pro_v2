@@ -100,7 +100,7 @@ def _origin_details(message):
     }
 
 
-def _forwarded_input(message, *, user_id: int, details: dict) -> ForwardedMessageInput:
+def _forwarded_input(message, *, user_id: int, details: dict, direct: bool = True) -> ForwardedMessageInput:
     origin = details["origin"]
     photos = list(getattr(message, "photo", None) or [])
     largest_photo = photos[-1] if photos else None
@@ -129,9 +129,11 @@ def _forwarded_input(message, *, user_id: int, details: dict) -> ForwardedMessag
                 getattr(message, "reply_to_message", None), "message_id", None
             ),
             "origin_author_signature": getattr(origin, "author_signature", None) if origin else None,
-            "source_title": details["source_title"],
-            "source_username": details["source_username"],
-            "intake_mode": "DIRECT_AUTO",
+            **({
+                "source_title": details["source_title"],
+                "source_username": details["source_username"],
+                "intake_mode": "DIRECT_AUTO",
+            } if direct else {}),
             "media": media,
         },
     )
@@ -2627,48 +2629,10 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
             )
         return STAGING
 
-    origin = getattr(message, "forward_origin", None)
-    origin_chat = getattr(origin, "chat", None) if origin else None
-    origin_type = type(origin).__name__.upper() if origin else "UNKNOWN"
-    if "CHANNEL" in origin_type:
-        normalized_origin_type = "CHANNEL"
-    else:
-        normalized_origin_type = origin_type
-    source_timestamp = getattr(origin, "date", None) if origin else None
-    source_message_id = getattr(origin, "message_id", None) if origin else None
-    source_chat_id = getattr(origin_chat, "id", None) if origin_chat else None
-    raw_text = message.text or message.caption or ""
-    photos = list(getattr(message, "photo", None) or [])
-    largest_photo = photos[-1] if photos else None
-    media = {
-        "media_type": "PHOTO",
-        "file_id": getattr(largest_photo, "file_id", None),
-        "media_unique_id": getattr(largest_photo, "file_unique_id", None),
-        "width": getattr(largest_photo, "width", None),
-        "height": getattr(largest_photo, "height", None),
-    } if largest_photo is not None else None
     receipt = HistoricalForwardingService().stage_message(
         db_session,
         batch_id=batch_id,
-        message=ForwardedMessageInput(
-            receiver_chat_id=message.chat_id,
-            receiver_message_id=message.message_id,
-            forwarding_user_id=db_user.id,
-            source_chat_id=source_chat_id,
-            source_message_id=source_message_id,
-            source_origin_type=normalized_origin_type,
-            source_message_timestamp=source_timestamp,
-            source_edit_date=getattr(message, "edit_date", None),
-            raw_text=raw_text,
-            metadata={
-                "receiver_date": message.date.astimezone(timezone.utc).isoformat() if message.date else None,
-                "receiver_reply_to_message_id": getattr(
-                    getattr(message, "reply_to_message", None), "message_id", None
-                ),
-                "origin_author_signature": getattr(origin, "author_signature", None) if origin else None,
-                "media": media,
-            },
-        ),
+        message=_forwarded_input(message, user_id=db_user.id, details=_origin_details(message), direct=False),
     )
     await _materialize_historical_content(db_session, db_user, receipt)
     batch = db_session.get(HistoricalImportBatch, batch_id)

@@ -1,10 +1,12 @@
 # Private forward routing (decision, 2026-11-29)
 
-Every private forward from a channel is handled by the historical intake (group 0) and is consumed there:
-`direct_historical_forward_handler` ends the update with `ApplicationHandlerStop`, as does the channel-linking
-forward step. The legacy live forward parser (group 1: forward -> AI card -> "Activate Trade" / "Watch Channel")
-is therefore unreachable for private forwards. This was already true in practice, because the catch-all in
-group 0 matched every private forward; the missing stop only made it answer twice.
+A private forward has one group-0 consumer: an explicit channel-linking step, an active historical STAGING
+conversation, or the ordinary historical forward handler. Active STAGING used to let the same update reach
+the legacy live parser in group 1. STAGING now consumes the update on both success and ordinary failure
+while preserving its conversation state. The competing legacy conversation is no longer registered.
+Old fwd_parse buttons only ask the user to re-forward; independent save-template buttons still work.
+Both Telegram historical entry points use the same origin and payload adapter and preserve their distinct
+validation and staging policies. Web intake with user-entered provenance is not a verified Telegram forward.
 
 Why: the legacy card created a user trade from an unreviewed AI parse and showed "Analysis Failed" for a message
 that simply had no signal. Historical intake classifies first (local parser, then AI service) and stages only
@@ -14,5 +16,6 @@ Not removed: the legacy handler code. Not claimed: that forward-to-create-trade 
 open a paper trade from a signal uses the private /rec (quick), /newrec or /editor flows, which create and
 publish a recommendation through the creation service. Re-enabling a forward-to-trade path is a product change:
 route it explicitly (a command or a button on the historical preview) instead of letting both groups answer.
-Rejected forwards reply once, with the static "no signal" or "analysis unavailable" text, and an error inside the
-consumer reaches the application error handler once.
+Ordinary no-signal and analysis-unavailable responses stay with the Historical consumer. An error in
+that consumer reaches the application error handler without starting the old group-1 parser. This
+routing guarantee is not durable exactly-once import or Telegram delivery.
