@@ -25,6 +25,7 @@ class LiveSpotEvidenceOwner:
     def __init__(self):
         self._generation = 0
         self._checks = (0, 0, False, None)
+        self._retry_not_before = 0.0
 
     async def recover(self, item_id, revision):
         # The provider contract has no ordering witness at the durable acceptance
@@ -54,6 +55,13 @@ class LiveSpotEvidenceOwner:
                 return False
             async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': source.MAX_PAGE_ROWS},
                                      headers={'X-MBX-TIME-UNIT': 'MICROSECOND'}) as response:
+                if response.status_code in (418, 429):
+                    retry = response.headers.get('retry-after', '')
+                    # Binance publishes delta-seconds. Missing or invalid guidance
+                    # stops further requests until the process is deliberately restarted.
+                    delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 10 else float('inf')
+                    self._retry_not_before = time.monotonic() + max(60, delay)
+                    return False
                 response.raise_for_status()
                 raw = bytearray()
                 async for chunk in response.aiter_bytes(8192):
@@ -64,6 +72,8 @@ class LiveSpotEvidenceOwner:
             return checked is not None and all(checked[1][0]['id'] <= seq <= checked[0] for seq in observed[1])
 
     async def probe_once(self, client):
+        if time.monotonic() < self._retry_not_before:
+            return False
         attempts, successes, _, last_success = self._checks
         try:
             ok = await asyncio.wait_for(self._observe(client), timeout=12)
@@ -77,4 +87,6 @@ class LiveSpotEvidenceOwner:
             while True:
                 await self.probe_once(client)
                 # No overlap, no immediate retry on failures or throttling.
-                await asyncio.sleep(60)
+                if self._retry_not_before == float('inf'):
+                    await asyncio.Future()  # keep shutdown cancellable without retrying
+                await asyncio.sleep(max(60, self._retry_not_before - time.monotonic()))

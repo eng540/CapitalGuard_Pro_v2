@@ -9,7 +9,7 @@ from capitalguard.boot import build_services, settings
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', [None, 'divergent', 'rolled', 'throttled', 'unit'])
+@pytest.mark.parametrize('fault', [None, 'divergent', 'rolled', 'throttled', 'ban_no_retry', 'unit'])
 async def test_public_spot_probe_has_no_execution_authority(monkeypatch, fault):
     epoch = 1797182130123000
     trades = [{'e': 'trade', 's': 'BTCUSDT', 't': i, 'T': epoch+i, 'p': '100.01'} for i in (10, 11)]
@@ -29,7 +29,9 @@ async def test_public_spot_probe_has_no_execution_authority(monkeypatch, fault):
         assert request.headers['X-MBX-TIME-UNIT'] == 'MICROSECOND'
         assert 'authorization' not in request.headers and 'x-mbx-apikey' not in request.headers
         if fault == 'throttled':
-            return httpx.Response(429)
+            return httpx.Response(429, headers={'Retry-After': '180'})
+        if fault == 'ban_no_retry':
+            return httpx.Response(418)
         page = [{'id': i, 'time': epoch+i, 'price': '100.01'} for i in (10, 11, 12)]
         if fault == 'divergent':
             page[0]['price'] = '100.02'
@@ -48,6 +50,10 @@ async def test_public_spot_probe_has_no_execution_authority(monkeypatch, fault):
     assert not services['creation_service'].native_stage_b_acceptance_enabled
     async with httpx.AsyncClient(transport=httpx.MockTransport(response), trust_env=False) as client:
         assert await owner.probe_once(client) is (fault is None)
+        if fault in ('throttled', 'ban_no_retry'):
+            assert await owner.probe_once(client) is False
+            assert owner.diagnostics()['native_spot_probe_attempts'] == 1
+            assert owner._retry_not_before > live.time.monotonic() + 170
     assert owner.diagnostics()['native_spot_transport_verified'] is (fault is None)
     assert owner.diagnostics()['native_spot_acceptance_order_verified'] is False
     assert await owner.recover(1, 'new') is None
