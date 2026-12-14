@@ -73,6 +73,9 @@ class Settings(BaseSettings):
     R5_OBSERVATION_STARTED_AT: datetime | None = None
     R5_OBSERVATION_WINDOW_HOURS: int = Field(default=168, ge=1, le=8760)
 
+    # Only credential-free Spot source proof, not recommendation acceptance.
+    NATIVE_SPOT_SOURCE_PROBE_ENABLED: bool = False
+
     # Historical connector gate: disabled until owner approval and connector acceptance.
     HISTORY_CONNECTOR_ENABLED: bool = False
     HISTORICAL_TRUST_PUBLIC_RANKING_ENABLED: bool = False

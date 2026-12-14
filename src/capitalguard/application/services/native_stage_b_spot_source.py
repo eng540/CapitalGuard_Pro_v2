@@ -75,16 +75,35 @@ class BoundedSpotEvidenceSource:
         the immutable checkpoint. A short REST page proves no historical coverage
         outside itself. A new source instance needs a new observed horizon.
         """
-        head = self._head
-        observed = self._observed.copy()
-        if (head is None or not isinstance(anchor, SpotEvidenceAnchor) or not isinstance(clock, SpotClockBound)
+        if (not isinstance(anchor, SpotEvidenceAnchor) or not isinstance(clock, SpotClockBound)
                 or anchor.market != 'Spot'
                 or anchor.symbol != self.series.symbol or anchor.generation != self.series.generation
                 or (clock.item_id, clock.revision, clock.generation) != (anchor.item_id, anchor.revision, anchor.generation)
                 or type(clock.earliest_us) is not int or type(clock.latest_us) is not int
                 or not 0 < clock.earliest_us <= clock.latest_us):
             return None
-        page = fetch_recent(self.series.symbol, self.MAX_PAGE_ROWS)
+        continuity = self.verify_recent(fetch_recent)
+        if continuity is None:
+            return None
+        through, ordered = continuity
+        return SpotObservedHorizon(self.series, through, clock.earliest_us, clock.latest_us), ordered
+
+    def verify_recent(self, fetch_recent):
+        """Verify transport continuity only; this does not confer acceptance authority."""
+        horizon = self.freeze_horizon()
+        if horizon is None:
+            return None
+        return self.verify_frozen_page(horizon, fetch_recent(self.series.symbol, self.MAX_PAGE_ROWS))
+
+    def freeze_horizon(self):
+        if self._head is None or self._invalid:
+            return None
+        return self._head, self._observed.copy()
+
+    def verify_frozen_page(self, horizon, page):
+        if horizon is None or self._invalid:
+            return None
+        head, observed = horizon
         if not isinstance(page, (tuple, list)) or not 1 <= len(page) <= self.MAX_PAGE_ROWS:
             return None
         rows = {}
@@ -108,4 +127,4 @@ class BoundedSpotEvidenceSource:
         if any(new['id'] != old['id'] + 1 or new['venue_time'] < old['venue_time']
                for old, new in zip(ordered, ordered[1:])):
             return None
-        return SpotObservedHorizon(self.series, head['id'], clock.earliest_us, clock.latest_us), ordered
+        return head['id'], ordered

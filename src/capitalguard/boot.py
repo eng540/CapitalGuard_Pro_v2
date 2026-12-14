@@ -31,6 +31,7 @@ from capitalguard.application.services import (
 )
 from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.application.services.native_stage_b_spot import OfflineSpotEvidenceReader
+from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
 
 # R3 Strategy engine v4.0
 from capitalguard.application.strategy.engine import StrategyEngine
@@ -138,6 +139,10 @@ def build_services(ptb_app: Optional[Application] = None, *,
             if type(offline_spot_evidence) is not OfflineSpotEvidenceReader:
                 raise TypeError('Expected an offline Spot evidence reader')
             alert_service.native_stage_b_evidence_owner = offline_spot_evidence
+        elif settings.NATIVE_SPOT_SOURCE_PROBE_ENABLED:
+            live_spot = LiveSpotEvidenceOwner()
+            alert_service.native_stage_b_evidence_owner = live_spot
+            services['native_spot_evidence_owner'] = live_spot
 
         # --- Trade Facade (wraps creation + lifecycle) ---
         trade_service_facade = TradeService(

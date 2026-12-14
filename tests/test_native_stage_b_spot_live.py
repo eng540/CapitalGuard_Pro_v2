@@ -1,0 +1,53 @@
+import json
+from contextlib import asynccontextmanager
+
+import httpx
+import pytest
+
+from capitalguard.application.services import native_stage_b_spot_live as live
+from capitalguard.boot import build_services, settings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', [None, 'divergent', 'rolled', 'throttled', 'unit'])
+async def test_public_spot_probe_has_no_execution_authority(monkeypatch, fault):
+    epoch = 1797182130123000
+    trades = [{'e': 'trade', 's': 'BTCUSDT', 't': i, 'T': epoch+i, 'p': '100.01'} for i in (10, 11)]
+
+    class Socket:
+        async def recv(self):
+            return json.dumps(trades.pop(0))
+
+    @asynccontextmanager
+    async def connect(url, **options):
+        assert url == live.WS and options['max_queue'] == 16
+        yield Socket()
+
+    def response(request):
+        assert request.method == 'GET' and str(request.url).startswith(live.REST + '?')
+        assert request.url.params['limit'] == '500'
+        assert request.headers['X-MBX-TIME-UNIT'] == 'MICROSECOND'
+        assert 'authorization' not in request.headers and 'x-mbx-apikey' not in request.headers
+        if fault == 'throttled':
+            return httpx.Response(429)
+        page = [{'id': i, 'time': epoch+i, 'price': '100.01'} for i in (10, 11, 12)]
+        if fault == 'divergent':
+            page[0]['price'] = '100.02'
+        elif fault == 'rolled':
+            page = page[1:]
+        elif fault == 'unit':
+            page[0]['time'] //= 1000
+        return httpx.Response(200, json=page)
+
+    monkeypatch.setattr(live.websockets, 'connect', connect)
+    monkeypatch.setattr(settings, 'NATIVE_SPOT_SOURCE_PROBE_ENABLED', True)
+    services = build_services()
+    owner = services['native_spot_evidence_owner']
+    assert services['alert_service'].native_stage_b_evidence_owner is owner
+    assert services['alert_service'].lifecycle_service is services['lifecycle_service']
+    assert not services['creation_service'].native_stage_b_acceptance_enabled
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response), trust_env=False) as client:
+        assert await owner.probe_once(client) is (fault is None)
+    assert owner.diagnostics()['native_spot_transport_verified'] is (fault is None)
+    assert owner.diagnostics()['native_spot_acceptance_order_verified'] is False
+    assert await owner.recover(1, 'new') is None

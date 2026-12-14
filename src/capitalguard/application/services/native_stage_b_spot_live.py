@@ -1,0 +1,80 @@
+"""Credential-free native Spot transport. Receipt is not execution authority."""
+import asyncio
+import json
+import time
+
+import httpx
+import websockets
+
+from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
+
+
+WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
+REST = 'https://data-api.binance.vision/api/v3/trades'
+_MAX_PAYLOAD = 262144
+
+
+class LiveSpotEvidenceOwner:
+    """Observe native source coverage on BTCUSDT; do not release an unproved cut.
+
+    Public connection only. The sample is a bounded operational probe, not full
+    symbol coverage or a Core-to-venue clock bound. Only the native evaluator
+    calls recover; this owner never invokes a writer, order API or notifier.
+    """
+
+    def __init__(self):
+        self._generation = 0
+        self._checks = (0, 0, False, None)
+
+    async def recover(self, item_id, revision):
+        # The provider contract has no ordering witness at the durable acceptance
+        # boundary. Even a healthy probe cannot authorize a recommendation cut.
+        return None
+
+    def diagnostics(self):
+        attempts, successes, ok, last_success = self._checks
+        return {
+            'native_spot_source': 'binance-spot-individual-trade',
+            'native_spot_probe_attempts': attempts,
+            'native_spot_probe_matches': successes,
+            'native_spot_transport_verified': ok and last_success is not None and time.monotonic() - last_success < 180,
+            'native_spot_acceptance_order_verified': False,
+        }
+
+    async def _observe(self, client):
+        self._generation += 1
+        source = BoundedSpotEvidenceSource('BTCUSDT', self._generation)
+        async with websockets.connect(WS, open_timeout=5, close_timeout=1, max_size=4096, max_queue=16) as ws:
+            for _ in range(2):
+                payload = json.loads(await ws.recv())
+                if not source.observe_stream_trade(payload, generation=self._generation, time_unit='us'):
+                    return False
+            observed = source.freeze_horizon()
+            if observed is None or len(observed[1]) < 2:
+                return False
+            async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': source.MAX_PAGE_ROWS},
+                                     headers={'X-MBX-TIME-UNIT': 'MICROSECOND'}) as response:
+                response.raise_for_status()
+                raw = bytearray()
+                async for chunk in response.aiter_bytes(8192):
+                    if len(raw) + len(chunk) > _MAX_PAYLOAD:
+                        return False
+                    raw.extend(chunk)
+            checked = source.verify_frozen_page(observed, json.loads(raw))
+            return checked is not None and all(checked[1][0]['id'] <= seq <= checked[0] for seq in observed[1])
+
+    async def probe_once(self, client):
+        attempts, successes, _, last_success = self._checks
+        try:
+            ok = await asyncio.wait_for(self._observe(client), timeout=12)
+        except (OSError, ValueError, TimeoutError, httpx.HTTPError, websockets.WebSocketException):
+            ok = False
+        self._checks = (attempts + 1, successes + int(ok), ok, time.monotonic() if ok else last_success)
+        return ok
+
+    async def run(self):
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
+            while True:
+                await self.probe_once(client)
+                # No overlap, no immediate retry on failures or throttling.
+                await asyncio.sleep(60)
