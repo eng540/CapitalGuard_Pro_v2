@@ -87,6 +87,19 @@ async def _run(app, *updates):
         await app.process_update(u)
 
 
+
+def test_legacy_forward_registration_keeps_only_the_existing_template_callback(monkeypatch):
+    from telegram.ext import CallbackQueryHandler
+    app = Application.builder().token("123456:TEST-TOKEN-NOT-REAL").build()
+    fwd.register_forward_parsing_handlers(app)
+    assert len(app.handlers[1]) == 1
+    handler = app.handlers[1][0]
+    assert isinstance(handler, CallbackQueryHandler)
+    assert handler.callback is fwd.save_template_confirm_handler
+    assert handler.pattern.match('save_template:1')
+    assert not handler.pattern.match('fwd_parse:1')
+
+
 def test_link_forward_has_only_the_link_outcome(monkeypatch):
     app = _mk_app(monkeypatch)
     asyncio.run(_run(app, _update(app, "/link_channel", forwarded=False, update_id=1),

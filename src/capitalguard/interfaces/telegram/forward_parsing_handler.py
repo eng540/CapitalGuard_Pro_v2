@@ -19,10 +19,7 @@ from decimal import Decimal
 from typing import Dict, Any, Optional
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
-from telegram.ext import (
-    Application, MessageHandler, CallbackQueryHandler, ContextTypes, filters,
-    ConversationHandler, CommandHandler
-)
+from telegram.ext import Application, CallbackQueryHandler, ContextTypes, ConversationHandler
 from telegram.constants import ParseMode
 from telegram.error import TelegramError, BadRequest
 
@@ -65,7 +62,6 @@ LAST_ACTIVITY_KEY = "last_activity_management"
 FORWARD_AUDIT_DATA_KEY = "forward_audit_data"
 
 # ✅ الثابت البديل لـ MANAGEMENT_TIMEOUT
-PARSING_CONVERSATION_TIMEOUT = 1800  # 30 دقيقة
 
 # Forward review/edit shows validation text to the user. Only these hand-written constants (and the fixed-shape
 # target messages) are shown; any other exception text (driver, parser, upstream) is replaced by a fixed line.
@@ -932,60 +928,8 @@ async def cancel_parsing_conversation(update: Update, context: ContextTypes.DEFA
 
 # --- Registration ---
 def register_forward_parsing_handlers(app: Application):
-    conv_handler = ConversationHandler(
-        entry_points=[
-            MessageHandler(
-                filters.FORWARDED & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
-                forwarded_message_handler
-            ),
-            MessageHandler(
-                filters.FORWARDED & filters.PHOTO & ~filters.COMMAND & filters.ChatType.PRIVATE,
-                forwarded_photo_handler
-            )
-        ],
-        states={
-            AWAIT_REVIEW: [
-                MessageHandler(
-                    filters.FORWARDED & filters.ChatType.PRIVATE,
-                    suppress_forwarded_live_fallback,
-                ),
-                CallbackQueryHandler(
-                    review_callback_handler,
-                    pattern=f"^{CallbackNamespace.FORWARD_PARSE.value}:"
-                ),
-            ],
-            AWAIT_CORRECTION_VALUE: [
-                MessageHandler(
-                    filters.FORWARDED & filters.ChatType.PRIVATE,
-                    suppress_forwarded_live_fallback,
-                ),
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
-                    correction_value_handler
-                ),
-                CallbackQueryHandler(
-                    cancel_parsing_conversation, 
-                    pattern=f"^{CallbackNamespace.FORWARD_PARSE.value}:{CallbackAction.CANCEL.value}:edit"
-                )
-            ],
-        },
-        fallbacks=[
-            CommandHandler("cancel", cancel_parsing_conversation),
-            MessageHandler(
-                filters.FORWARDED & filters.ChatType.PRIVATE,
-                suppress_forwarded_live_fallback,
-            ),
-            CallbackQueryHandler(cancel_parsing_conversation, pattern="^.*"),
-            MessageHandler(filters.ALL & filters.ChatType.PRIVATE, cancel_parsing_conversation)
-        ],
-        name="unified_parsing_conversation",
-        per_user=True, per_chat=True,
-        persistent=False,
-        conversation_timeout=PARSING_CONVERSATION_TIMEOUT,
-        per_message=False
-    )
-    app.add_handler(conv_handler, group=1)
-
+    # Historical intake already owns all new private forwarded text/photos.
+    # Keep the independent saved-template callback for already delivered buttons.
     app.add_handler(CallbackQueryHandler(
         save_template_confirm_handler,
         pattern=f"^{CallbackNamespace.SAVE_TEMPLATE.value}:"
