@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     # Only credential-free Spot source proof, not recommendation acceptance.
     NATIVE_SPOT_SOURCE_PROBE_ENABLED: bool = False
     NATIVE_SPOT_SEQUENCE_ACCEPTANCE_ENABLED: bool = False
+    NATIVE_SPOT_PAPER_ANALYST_TELEGRAM_ID: int | None = Field(default=None, gt=0)
 
     # Historical connector gate: disabled until owner approval and connector acceptance.
     HISTORY_CONNECTOR_ENABLED: bool = False

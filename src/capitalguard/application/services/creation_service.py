@@ -468,8 +468,11 @@ class CreationService:
         explicit_order = kwargs["order_type"].upper()
         if explicit_order == 'BREAKOUT' and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
-        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False) and (market, asset) != ('Spot', 'BTCUSDT'):
-            raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
+        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False):
+            if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
+                raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
+            if (market, asset) != ('Spot', 'BTCUSDT'):
+                raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
 
         effective_entry = entry
@@ -526,8 +529,11 @@ class CreationService:
         native = explicit_order == 'BREAKOUT'
         if native and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
-        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False) and (market, asset) != ('Spot', 'BTCUSDT'):
-            raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
+        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False):
+            if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
+                raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
+            if (market, asset) != ('Spot', 'BTCUSDT'):
+                raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         # The new explicit kind lives in native_order_kind; never reinterpret
         # STOP_MARKET or an existing LIMIT as BREAKOUT.
         order_type = OrderTypeEnum.LIMIT if native else OrderTypeEnum[explicit_order]
@@ -1017,6 +1023,11 @@ class CreationService:
         
         rec_orm = self.repo.get(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
+        paper_analyst = getattr(self, 'native_spot_paper_analyst', None)
+        if paper_analyst is not None and rec_orm.native_order_kind == 'BREAKOUT':
+            analyst = UserRepository(db_session).find_by_id(rec_orm.analyst_id)
+            if analyst and analyst.telegram_user_id == paper_analyst:
+                return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
         existing_trade = self.repo.find_user_trade_by_source_id(db_session, trader_user.id, rec_id)
         if existing_trade:

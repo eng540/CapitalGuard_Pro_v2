@@ -147,9 +147,15 @@ def build_services(ptb_app: Optional[Application] = None, *,
                 from capitalguard.config import validate_r5_noncommercial_controls
                 from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
                 validate_r5_noncommercial_controls()
-                sequence_dispatch = NativeSpotSequenceDispatch(lifecycle_service, independent_read_session, session_scope)
+                paper_analyst = settings.NATIVE_SPOT_PAPER_ANALYST_TELEGRAM_ID
+                if paper_analyst is None:
+                    raise RuntimeError('Native Spot sequence requires a dedicated paper analyst')
+                sequence_dispatch = NativeSpotSequenceDispatch(
+                    lifecycle_service, independent_read_session, session_scope, paper_analyst=paper_analyst,
+                )
                 creation_service.native_stage_b_acceptance_enabled = True
                 creation_service.native_spot_sequence_only = True
+                creation_service.native_spot_paper_analyst = paper_analyst
             live_spot = LiveSpotEvidenceOwner(PostgresSpotProbeGate(engine), on_verified_page=sequence_dispatch)
             alert_service.native_stage_b_evidence_owner = live_spot
             services['native_spot_evidence_owner'] = live_spot

@@ -200,7 +200,7 @@ jobs:
               "tests.test_pg_stage_b_native_evaluator": 18,
               "tests.test_pg_native_stage_b_spot_reader": 19,
               "tests.test_pg_native_spot_probe_gate": 6,
-              "tests.test_pg_native_spot_sequence": 5,
+              "tests.test_pg_native_spot_sequence": 6,
               "tests.test_native_stage_b_exact_input": 22,
               "tests.test_native_stage_b_exit_evidence": 3,
           }
