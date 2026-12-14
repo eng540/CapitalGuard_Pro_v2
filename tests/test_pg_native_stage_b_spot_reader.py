@@ -210,3 +210,38 @@ def test_full_page_restart_cannot_advance_after_original_predecessor_is_evicted(
     evaluate()
     assert progress() == bound
     assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+
+
+def test_archive_replay_rechecks_real_writer_progress(path, factory):
+    from datetime import date
+    import hashlib
+
+    from capitalguard.application.services.native_stage_b_spot_archive import (
+        SpotArchiveIdentity, verify_spot_archive_replay,
+    )
+
+    rid, state, evaluate, progress, handoff = path
+    handoff()
+    evaluate()  # bind the cut
+    evaluate()  # activate: checkpoint at the observed head
+    saved = progress()
+    assert saved['checkpoint']['sequence'] == 12
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        anchor = SpotEvidenceAnchor(rec.id, rec.native_acceptance_revision, rec.native_eligible_at,
+                                    rec.asset, 'Spot', 1, not rec.is_shadow)
+    lines = ['{},{},0.001,0.097,{},True,True'.format(r['id'], r['price'], r['venue_time'])
+             for r in sorted(state['rows'], key=lambda r: r['id'])]
+    content = ('\n'.join(lines) + '\n').encode()
+    digest = hashlib.sha256(content).hexdigest()
+    archive = SpotArchiveIdentity('BTCUSDT', date(2026, 12, 13), digest)
+    result = verify_spot_archive_replay(anchor=anchor, progress=saved, archive=archive,
+                                        expected_sha256=digest, content=content)
+    assert result.scope == 'prefix-digests'
+    assert (result.verified_committed, result.first_sequence, result.last_sequence) == (3, 10, 12)
+    drifted = content.replace(str(state['rows'][1]['venue_time']).encode(),
+                              str(state['rows'][1]['venue_time'] + 1).encode(), 1)
+    drifted_digest = hashlib.sha256(drifted).hexdigest()
+    assert verify_spot_archive_replay(anchor=anchor, progress=saved,
+                                      archive=SpotArchiveIdentity('BTCUSDT', date(2026, 12, 13), drifted_digest),
+                                      expected_sha256=drifted_digest, content=drifted) is None

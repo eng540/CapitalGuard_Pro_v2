@@ -185,7 +185,7 @@ jobs:
               "tests.test_native_stage_b_lifecycle_owner_contract_20261212": 20,
               "tests.test_native_stage_b_persisted_resume_20261212": 6,
               "tests.test_pg_stage_b_native_evaluator": 18,
-              "tests.test_pg_native_stage_b_spot_reader": 12,
+              "tests.test_pg_native_stage_b_spot_reader": 13,
               "tests.test_native_stage_b_exact_input": 22,
               "tests.test_native_stage_b_exit_evidence": 3,
           }

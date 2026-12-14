@@ -14,7 +14,7 @@ from capitalguard.application.services.native_stage_b_recovery import StageBSeri
 
 BASE = 1797120000000000  # 2026-12-13T00:00:00Z in microseconds
 SERIES = StageBSeries('binance-spot-individual-trade', 'Spot', 'BTCUSDT', 'TRADE', 1)
-ELIGIBLE_AT = datetime(2026, 12, 13, tzinfo=timezone.utc)  # limits[1] == BASE // 1000
+ELIGIBLE_AT = datetime(2026, 12, 13, 0, 0, 0, 2000, tzinfo=timezone.utc)  # limits[1] == BASE // 1000 + 2
 ANCHOR = SpotEvidenceAnchor(4, 'r1', ELIGIBLE_AT, 'BTCUSDT', 'Spot', 1, True)
 
 
@@ -46,9 +46,9 @@ ROWS = [row(PRIOR), row(FIRST), row(CHECKPOINT), row(NEXT)]
 SERIES_RECORD = {'source': SERIES.source, 'market': 'Spot', 'symbol': 'BTCUSDT',
                  'price_type': 'TRADE', 'generation': 1}
 PROGRESS = {'cut': {'version': 1, 'recommendation_id': 4, 'revision': 'r1',
-                    'eligible_at_ms': BASE // 1000, 'series': SERIES_RECORD,
+                    'eligible_at_ms': BASE // 1000 + 2, 'series': SERIES_RECORD,
                     'prior': PRIOR, 'first_eligible': FIRST},
-            'bound_through': 13, 'bound_prefix_sha256': digest_of([FIRST, CHECKPOINT, NEXT]),
+            'bound_through': 12, 'bound_prefix_sha256': digest_of([FIRST, CHECKPOINT]),
             'verified_through': 12, 'verified_prefix_sha256': digest_of([FIRST, CHECKPOINT]),
             'checkpoint': CHECKPOINT}
 
@@ -71,7 +71,8 @@ def test_archive_replay_reproduces_both_prefix_digests():
     result = verify()
     assert result.scope == 'prefix-digests'
     assert result.verified_committed == 3 and (result.first_sequence, result.last_sequence) == (10, 12)
-    shared = {**PROGRESS, 'checkpoint': FIRST, 'verified_through': 11,
+    shared = {**PROGRESS, 'checkpoint': FIRST, 'bound_through': 11,
+              'bound_prefix_sha256': digest_of([FIRST]), 'verified_through': 11,
               'verified_prefix_sha256': digest_of([FIRST])}
     assert verify(progress=shared).verified_committed == 2  # unique endpoints, checkpoint == first_eligible
     pre_activation = {**PROGRESS, 'checkpoint': None}
@@ -85,8 +86,9 @@ def test_writer_decimal_normalization_not_rendering_drift():
     rendered = dict(PROGRESS, cut={**PROGRESS['cut']})  # archive renders 103 as 103.00
     rows = [row(PRIOR), row(FIRST), row(CHECKPOINT, price='103.00'), row(NEXT)]
     content = content_of(rows)
-    digest_rows = [FIRST, dict(CHECKPOINT, price='103'), NEXT]
-    progress = dict(rendered, bound_prefix_sha256=digest_of(digest_rows))
+    digest_rows = [FIRST, dict(CHECKPOINT, price='103')]
+    progress = dict(rendered, bound_prefix_sha256=digest_of(digest_rows),
+                    verified_prefix_sha256=digest_of(digest_rows))
     archive = SpotArchiveIdentity('BTCUSDT', date(2026, 12, 13), hashlib.sha256(content).hexdigest())
     assert verify(progress=progress, content=content, archive=archive, expected=archive.sha256).scope == 'prefix-digests'
 
@@ -139,7 +141,7 @@ def test_archive_replay_holds_on_any_drift(fault):
     elif fault == 'zero_qty':
         rows[0][2] = '0'
     elif fault == 'bound_digest':
-        progress['bound_prefix_sha256'] = digest_of([FIRST, CHECKPOINT])
+        progress['bound_prefix_sha256'] = digest_of([FIRST])
     elif fault == 'verified_digest':
         progress['verified_prefix_sha256'] = digest_of([FIRST])
     else:
@@ -160,3 +162,10 @@ def test_archive_row_parser_matches_real_public_file_shape():
     point_ = parse_archive_row(SERIES, real)
     assert (point_.sequence, point_.venue_ts_us, str(point_.price)) == (7021359355, 1797120000208555, '47625.37000000')
     assert parse_archive_row(SERIES, [*real[:4], '1797120000208', *real[5:]]) is None  # ms unit
+
+
+def test_invalid_utf8_holds_even_with_matching_checksum():
+    bad = b'\xff\xfe not utf8'
+    digest = hashlib.sha256(bad).hexdigest()
+    archive = SpotArchiveIdentity('BTCUSDT', date(2026, 12, 13), digest)
+    assert verify(content=bad, archive=archive, expected=digest) is None

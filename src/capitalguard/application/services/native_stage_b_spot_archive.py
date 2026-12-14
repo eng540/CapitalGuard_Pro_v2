@@ -96,7 +96,10 @@ def committed_points_from_progress(series: StageBSeries, anchor: SpotEvidenceAnc
         return None
     prior = _record_point(series, cut.get('prior'))
     first = _record_point(series, cut.get('first_eligible'))
-    if prior is None or first is None or first[0].sequence != prior[0].sequence + 1:
+    # The original writer invariants: the stored cut brackets its own durable
+    # time, and horizons only move forward with the consumed checkpoint.
+    if (prior is None or first is None or first[0].sequence != prior[0].sequence + 1
+            or not 0 < prior[0].venue_ts_ms < cut['eligible_at_ms'] <= first[0].venue_ts_ms):
         return None
     if progress['checkpoint'] is None:
         return (prior, first)
@@ -130,8 +133,12 @@ def parse_archive_row(series: StageBSeries, columns) -> StageBPoint | None:
 
 def _parse_archive_content(series: StageBSeries, content: bytes) -> tuple[StageBPoint, ...] | None:
     """Digest and parse the actual bytes; the caller can never supply untethered rows."""
+    try:
+        text = content.decode('utf-8')  # strict: undecodable bytes are a HOLD, never an exception
+    except UnicodeDecodeError:
+        return None
     points = []
-    for line in content.decode('utf-8').splitlines():  # strict: any undecodable byte is a HOLD
+    for line in text.splitlines():
         point = parse_archive_row(series, line.split(','))
         if point is None:
             return None
@@ -184,6 +191,13 @@ def verify_spot_archive_replay(*, anchor: SpotEvidenceAnchor, progress, archive:
                 or type(digest) is not str or not _SHA256.fullmatch(digest)):
             return None
         horizons[name] = (through, digest)
+    if ('bound' in horizons and 'verified' in horizons
+            and not horizons['bound'][0] <= horizons['verified'][0]):
+        return None
+    if 'verified' in horizons and progress['checkpoint'] is not None:
+        consumed = committed[-1][0].sequence
+        if not committed[1][0].sequence <= consumed <= horizons['verified'][0]:
+            return None
     need_until = max([last_seq, *(through for through, _d in horizons.values())])
     if any(seq not in by_id for seq in range(first_seq, need_until + 1)):
         return None
