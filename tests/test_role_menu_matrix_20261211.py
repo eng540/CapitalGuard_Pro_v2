@@ -60,7 +60,7 @@ def test_emitted_admin_button_matches_actual_registered_numeric_private_guard(mo
     admin.register_admin_commands(app)
     handler = next(x.args[0] for x in app.add_handler.call_args_list
                    if isinstance(x.args[0], CommandHandler) and 'admin' in x.args[0].commands)
-    markup = cmd.get_main_menu_keyboard(is_admin=True)
+    markup = cmd.get_main_menu_keyboard(is_admin=True, test_layout=True)
     text = markup.keyboard[0][0].text
     assert text == '/admin'
     bot = Bot('1234:fake')

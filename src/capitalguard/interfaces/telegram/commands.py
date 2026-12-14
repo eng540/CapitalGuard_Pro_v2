@@ -40,27 +40,26 @@ from .management_handlers import portfolio_command_entry, my_trades_command_entr
 log = logging.getLogger(__name__)
 
 # --- Keyboards Helper ---
-def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False) -> ReplyKeyboardMarkup:
-    """Creates the persistent bottom keyboard."""
-    keyboard = [[KeyboardButton("/admin")]] if is_admin else []
-    
+def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False, *, test_layout: bool = False) -> ReplyKeyboardMarkup:
+    """Preserve the existing keyboard except in the explicitly opted-in display scope."""
+    keyboard = [[KeyboardButton("/admin")]] if is_admin and test_layout else []
     if is_analyst:
         keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT)])
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("/channels")])
     else:
-        # Trader shortcuts (the handlers already exist).
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("📱 Web Portfolio")])
-        keyboard.append([KeyboardButton("/mytrades"), KeyboardButton("/log")])
+        if test_layout:
+            keyboard.append([KeyboardButton("/mytrades"), KeyboardButton("/log")])
         keyboard.append([KeyboardButton("💎 ترقية لمحلل (Upgrade)")])
-    
     keyboard.append([KeyboardButton("📚 /commands"), KeyboardButton("/help")])
-
+    if is_admin and not test_layout:
+        keyboard.append([KeyboardButton("🛠️ /admin")])
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 def keyboard_for_menu(menu):
     if not menu.active or not (menu.analyst or menu.trader):
         return ReplyKeyboardRemove()
-    return get_main_menu_keyboard(menu.analyst, menu.owner)
+    return get_main_menu_keyboard(menu.analyst, menu.owner, test_layout=True)
 
 
 async def _dispatch_menu(update, context, dispatch):
@@ -71,9 +70,9 @@ async def _dispatch_menu(update, context, dispatch):
     await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
 
 
-async def _reply_with_menu(update, context, text):
+async def _reply_with_menu(update, context, text, *, baseline_markup=None):
     async def dispatch(menu, markup):
-        await update.message.reply_html(text(menu) if callable(text) else text, reply_markup=markup)
+        await update.message.reply_html(text(menu) if callable(text) else text, reply_markup=markup if markup is not None else baseline_markup)
     await _dispatch_menu(update, context, dispatch)
 
 
@@ -222,7 +221,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
                 reply = f"⚠️ {_h(result.get('error'))}"
         except Exception:
             reply = "❌ Invalid link."
-        await _reply_with_menu(update, context, reply)
+        await _reply_with_menu(update, context, reply,
+                               baseline_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         return
 
     # 5. Welcome Message
@@ -233,7 +233,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         role_title = 'محلل 🎓' if menu.analyst else 'متداول 💼' if menu.trader else 'غير محدد'
         return (f'✅ <b>تم تفعيل الوصول</b>\n👤 الحساب: <b>{_h(user.first_name)}</b>\n'
                 f'🔰 الدور: <b>{role_title}</b>\n\nجاهز لإدارة محفظتك.')
-    await _reply_with_menu(update, context, welcome)
+    await _reply_with_menu(update, context, welcome, baseline_markup=get_main_menu_keyboard(
+        db_user.user_type == UserType.ANALYST, str(user.id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or ""),
+    ))
 
 
 @uow_transaction
@@ -324,7 +326,8 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
         await query.delete_message()
         async def dispatch(_menu, markup):
             await context.bot.send_message(chat_id=user.id, text='🎉 <b>Verified!</b> Welcome to CapitalGuard.',
-                                           parse_mode='HTML', reply_markup=markup)
+                                           parse_mode='HTML', reply_markup=markup if markup is not None else
+                                           get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         await _dispatch_menu(update, context, dispatch)
     else:
         if (private_user := role_menu.private_user(update)) is not None:
@@ -490,12 +493,12 @@ CHANNELS_EMPTY_TEXT = (
 async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
     if not channels:
-        await _reply_with_menu(update, context, CHANNELS_EMPTY_TEXT)
+        await _reply_with_menu(update, context, CHANNELS_EMPTY_TEXT, baseline_markup=get_main_menu_keyboard(True))
         return
     lines = ["<b>📡 Linked Channels:</b>"]
     for ch in channels:
         lines.append(f"• {_h(ch.title)} ({'Active' if ch.is_active else 'Inactive'})")
-    await _reply_with_menu(update, context, "\n".join(lines))
+    await _reply_with_menu(update, context, "\n".join(lines), baseline_markup=get_main_menu_keyboard(True))
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
     """Parse `key=value | key=value` profile edits without accepting unknown fields."""

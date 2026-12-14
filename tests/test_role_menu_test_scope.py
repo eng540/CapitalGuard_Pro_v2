@@ -39,3 +39,12 @@ async def test_only_opted_in_test_chat_can_sync_or_refresh_private_display(monke
         assert isinstance(written, BotCommandScopeChat) and written.chat_id == 777
         assert 'admin' not in {c.command for c in bot.set_my_commands.await_args.args[0]}
         assert bot.send_message.await_args.kwargs['chat_id'] == 777
+
+
+def test_baseline_keyboard_keeps_existing_admin_and_trader_shortcuts():
+    from capitalguard.interfaces.telegram.commands import get_main_menu_keyboard
+
+    legacy = [button.text for row in get_main_menu_keyboard(is_admin=True).keyboard for button in row]
+    test = [button.text for row in get_main_menu_keyboard(is_admin=True, test_layout=True).keyboard for button in row]
+    assert legacy[-1] == '🛠️ /admin' and '/mytrades' not in legacy and '/log' not in legacy
+    assert test[0] == '/admin' and {'/mytrades', '/log'} <= set(test)
