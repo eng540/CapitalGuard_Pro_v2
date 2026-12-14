@@ -5,6 +5,9 @@ from dataclasses import replace
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from capitalguard.domain.entities import UserType
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+
 from capitalguard.application.services.native_stage_b_input import parse_stage_b_trade
 from capitalguard.application.services.native_stage_b_recovery import (
     StageBEligibilityBoundary, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
@@ -92,7 +95,8 @@ class NativeSpotSequenceDispatch:
             self._bound_transaction(session)
             return tuple(session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision)
                 .join(User, User.id == Recommendation.analyst_id)
-                .where(User.telegram_user_id == self.paper_analyst, Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
+                .where(User.telegram_user_id == self.paper_analyst, User.user_type == UserType.ANALYST,
+                       Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX), Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
                        Recommendation.native_order_kind == 'BREAKOUT', Recommendation.is_shadow.is_(False),
                        Recommendation.status.in_((RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE)))
                 .order_by(Recommendation.id)).tuples().all())

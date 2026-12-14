@@ -13,6 +13,7 @@ import json
 import asyncio
 import inspect
 from uuid import uuid4
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 from typing import TYPE_CHECKING, List, Optional, Tuple, Dict, Any, Set
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -351,6 +352,9 @@ class CreationService:
         """Publish once per channel; retries skip channels with a saved message row."""
         report = {"success": [], "failed": [], "skipped": []}
         async with self._publication_lock:
+            row = self.repo.get(session, rec_entity.id)
+            if row is not None and is_native_spot_paper_revision(row.native_acceptance_revision):
+                return rec_entity, report
             channels = ChannelRepository(session).list_by_analyst(user_db_id, only_active=True)
             if target_channel_ids:
                 channels = [c for c in channels if c.telegram_channel_id in target_channel_ids]
@@ -583,7 +587,9 @@ class CreationService:
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
             is_shadow=True,  # Existing no-effect handoff latch, not a separate evaluator or rollout.
             **({'native_order_kind': 'BREAKOUT', 'native_price_policy': 'WRITTEN_FIXED',
-                'native_acceptance_revision': uuid4().hex, 'native_eligible_at': datetime.now(timezone.utc)}
+                'native_acceptance_revision': (PAPER_REVISION_PREFIX
+                    if getattr(self, 'native_spot_sequence_only', False) else '') + uuid4().hex,
+                'native_eligible_at': datetime.now(timezone.utc)}
                if native else {}),
         )
         
@@ -1023,11 +1029,8 @@ class CreationService:
         
         rec_orm = self.repo.get(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
-        paper_analyst = getattr(self, 'native_spot_paper_analyst', None)
-        if paper_analyst is not None and rec_orm.native_order_kind == 'BREAKOUT':
-            analyst = UserRepository(db_session).find_by_id(rec_orm.analyst_id)
-            if analyst and analyst.telegram_user_id == paper_analyst:
-                return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
+        if is_native_spot_paper_revision(rec_orm.native_acceptance_revision):
+            return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
         existing_trade = self.repo.find_user_trade_by_source_id(db_session, trader_user.id, rec_id)
         if existing_trade:

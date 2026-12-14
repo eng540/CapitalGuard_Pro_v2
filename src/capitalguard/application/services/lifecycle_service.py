@@ -1186,10 +1186,14 @@ class LifecycleService:
         return True
 
     def _native_spot_in_paper_scope(self, session, rec, paper_analyst):
+        from capitalguard.domain.entities import UserType
+        from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
         from capitalguard.infrastructure.db.models import PublicationDelivery, User
 
         return bool(paper_analyst is not None
-                    and session.query(User.id).filter_by(id=rec.analyst_id, telegram_user_id=paper_analyst).first()
+                    and is_native_spot_paper_revision(rec.native_acceptance_revision)
+                    and session.query(User.id).filter_by(id=rec.analyst_id, telegram_user_id=paper_analyst,
+                                                        user_type=UserType.ANALYST).with_for_update(read=True).first()
                     and not self.repo.get_published_messages(session, rec.id)
                     and not session.query(PublicationDelivery.id).filter_by(recommendation_id=rec.id).first()
                     and not session.query(UserTrade.id).filter_by(source_recommendation_id=rec.id).first())

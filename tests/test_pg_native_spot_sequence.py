@@ -22,7 +22,7 @@ def _point(seq, price):
 
 
 def test_exclusive_postcommit_fence_holds_on_gap_and_writes_one_later_crossing(factory):
-    rid = _accept(factory)
+    rid = _accept(factory, paper=True)
     with factory.begin() as session:
         session.get(Recommendation, rid).is_shadow = False
     with factory() as session:
@@ -69,7 +69,7 @@ def test_exclusive_postcommit_fence_holds_on_gap_and_writes_one_later_crossing(f
 
 
 def test_uncommitted_or_relatched_recommendation_cannot_bind_sampled_horizon(factory):
-    rid = _accept(factory)
+    rid = _accept(factory, paper=True)
     dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin, paper_analyst=3696045)
     with factory.begin() as session:
         rec = session.get(Recommendation, rid)
@@ -91,7 +91,7 @@ def test_uncommitted_or_relatched_recommendation_cannot_bind_sampled_horizon(fac
 def test_external_outbox_intent_holds_native_paper_case(factory):
     from capitalguard.infrastructure.db.models import PublicationDelivery
 
-    rid = _accept(factory)
+    rid = _accept(factory, paper=True)
     dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin, paper_analyst=3696045)
     with factory.begin() as session:
         session.get(Recommendation, rid).is_shadow = False
@@ -107,7 +107,7 @@ def test_external_outbox_intent_holds_native_paper_case(factory):
 
 
 def test_locked_recommendation_does_not_stall_the_api_loop(factory):
-    rid = _accept(factory)
+    rid = _accept(factory, paper=True)
     dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin, paper_analyst=3696045)
     with factory.begin() as session:
         session.get(Recommendation, rid).is_shadow = False
@@ -133,7 +133,7 @@ def test_core_shutdown_drains_cancelled_writer_already_blocked_on_postgres(facto
     from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
     from capitalguard.interfaces.api import main as api
 
-    first, second = _accept(factory), _accept(factory)
+    first, second = _accept(factory, paper=True), _accept(factory, paper=True)
     with factory.begin() as session:
         for rid in (first, second):
             session.get(Recommendation, rid).is_shadow = False
@@ -225,12 +225,17 @@ def test_core_shutdown_drains_cancelled_writer_already_blocked_on_postgres(facto
     asyncio.run(scenario())
 
 
-def test_paper_admission_and_locked_writer_ignore_another_analysts_valid_native_row(factory):
+def test_paper_admission_and_locked_writer_ignore_another_analysts_valid_native_row(factory, monkeypatch):
     import pytest
+    from types import SimpleNamespace
+    from unittest.mock import Mock
 
+    from capitalguard.application.services import publication_outbox_service
+    from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
+    from capitalguard.interfaces.api.routers import webapp
     from capitalguard.application.services.creation_service import CreationService, RecommendationValidationError
     from capitalguard.domain.entities import UserType
-    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, UserTrade
+    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, User, UserTrade
     from capitalguard.infrastructure.db.repository import UserRepository
 
     paper_id = 993410
@@ -248,6 +253,7 @@ def test_paper_admission_and_locked_writer_ignore_another_analysts_valid_native_
                 u.user_type = UserType.ANALYST
             s.flush()
             legacy, _ = await creator.create_and_publish_recommendation_async(str(other_id), s, **opts)
+            same_analyst_legacy, _ = await creator.create_and_publish_recommendation_async(str(paper_id), s, **opts)
             creator.native_spot_sequence_only = True
             creator.native_spot_paper_analyst = paper_id
             with pytest.raises(RecommendationValidationError, match='dedicated paper analyst'):
@@ -257,25 +263,64 @@ def test_paper_admission_and_locked_writer_ignore_another_analysts_valid_native_
             with pytest.raises(RecommendationValidationError, match='cannot publish to channels'):
                 await creator.create_and_publish_recommendation_async(str(paper_id), s, target_channel_ids={-100142}, **opts)
             paper, _ = await creator.create_and_publish_recommendation_async(str(paper_id), s, **opts)
-            for rec in (legacy,paper):
+            for rec in (legacy,same_analyst_legacy,paper):
                 s.get(Recommendation,rec.id).is_shadow=False
-            follow = await creator.create_trade_from_recommendation(str(other_id),paper.id,s)
-            assert not follow['success'] and 'cannot be followed' in follow['error']
-            return legacy.id,paper.id
+            for scoped in (False,True):
+                creator.native_spot_sequence_only = scoped
+                follow = await creator.create_trade_from_recommendation(str(other_id),paper.id,s)
+                assert not follow['success'] and 'cannot be followed' in follow['error']
+            return (legacy.id,same_analyst_legacy.id),paper.id
 
     legacy,paper=asyncio.run(admit())
     with factory() as s:
-        foreign=(legacy,s.get(Recommendation,legacy).native_acceptance_revision)
-        before=s.get(Recommendation,legacy).native_entry_progress
+        foreign=tuple((rid,s.get(Recommendation,rid).native_acceptance_revision) for rid in legacy)
+        before=[s.get(Recommendation,rid).native_entry_progress for rid in legacy]
     dispatch=NativeSpotSequenceDispatch(life,factory,factory.begin,paper_analyst=paper_id)
     assert [rid for rid,_ in dispatch.snapshot()]==[paper]
     points=(_point(10,'97'),_point(11,'103'),_point(12,'97'),_point(13,'103'))
+    eligible = dispatch.snapshot()
+    with factory.begin() as s:
+        s.query(User).filter_by(telegram_user_id=paper_id).one().user_type = UserType.TRADER
+    assert dispatch.snapshot() == ()
+    asyncio.run(dispatch.apply(eligible, points))
+    assert _events(factory,paper)==(RecommendationStatusEnum.PENDING,None,[])
+    with factory.begin() as s:
+        assert s.get(Recommendation,paper).native_entry_progress is None
+        s.query(User).filter_by(telegram_user_id=paper_id).one().user_type = UserType.ANALYST
     for page in (points[:2],points,points,points):
         # Even explicitly passing another valid identity cannot bypass the locked writer.
-        asyncio.run(dispatch.apply((foreign,*dispatch.snapshot()),page))
-    assert _events(factory,legacy)==(RecommendationStatusEnum.PENDING,None,[])
+        asyncio.run(dispatch.apply((*foreign,*dispatch.snapshot()),page))
+    assert all(_events(factory,rid)==(RecommendationStatusEnum.PENDING,None,[]) for rid in legacy)
     status,_,effects=_events(factory,paper)
     assert status is RecommendationStatusEnum.ACTIVE and len(effects)==1 and effects[0]['sequence']==13
     with factory() as s:
-        assert s.get(Recommendation,legacy).native_entry_progress==before
+        assert [s.get(Recommendation,rid).native_entry_progress for rid in legacy]==before
         assert all(s.query(model).count()==0 for model in (PublicationDelivery,PublishedMessage,UserTrade))
+
+        private = s.get(Recommendation,paper)
+        private_ref = private.public_ref
+        analyst_id = private.analyst_id
+        assert [r.id for r in AnalystDiscoveryService()._recommendations_for(s, analyst_id)] == [legacy[1]]
+    monkeypatch.setattr(webapp, 'session_scope', factory.begin)
+    monkeypatch.setattr(webapp, 'require_core_service_key', lambda key: None)
+    request = SimpleNamespace(headers={}, app=SimpleNamespace(state=SimpleNamespace(services={'lifecycle_service': life})))
+    listing = asyncio.run(webapp.get_public_signal_discovery(request))
+    assert len(listing['items']) == 2 and private_ref not in {item['public_ref'] for item in listing['items']}
+    assert asyncio.run(webapp.get_signal_details(paper, request)) == {'ok':False, 'error':'Signal not found'}
+    notifier = Mock()
+    outbox = publication_outbox_service.PublicationOutboxService(life.repo, notifier)
+    monkeypatch.setattr(publication_outbox_service, 'session_scope', factory.begin)
+    with factory.begin() as s:
+        assert outbox.enqueue_create_deliveries(s, paper, {-100142}) == []
+        assert s.query(PublicationDelivery).count() == 0
+        row = PublicationDelivery(recommendation_id=paper, telegram_channel_id=-100142,
+                                  idempotency_key='fixture:alternate-producer')
+        s.add(row)
+        s.flush()
+        delivery_id = row.id
+    result = asyncio.run(outbox._deliver_one(delivery_id, SimpleNamespace(id=paper)))
+    assert result['bucket'] == 'skipped'
+    with factory() as s:
+        assert s.get(PublicationDelivery,delivery_id).last_error == 'NATIVE_SPOT_PAPER_ONLY'
+        assert s.query(PublishedMessage).count() == s.query(UserTrade).count() == 0
+    assert notifier.mock_calls == []
