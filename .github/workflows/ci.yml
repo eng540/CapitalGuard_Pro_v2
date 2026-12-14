@@ -100,6 +100,18 @@ jobs:
       - name: Verify G5 PostgreSQL concurrency
         run: PYTHONPATH=src:. python scripts/verify_g5_postgres_concurrency.py
 
+  core-release-image-boot:
+    # Exercise the actual Dockerfile/entrypoint without touching Railway or real Telegram.
+    if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify populated Core release-image startup with blocked egress
+        run: bash scripts/verify_core_release_image_boot.sh
+
   postgres-integration-tests:
     # B1: the real-PostgreSQL tests (locks, migrations round trip, dump/restore, outbox concurrency) are skipped
     # in the `core` job because no server is configured there. This job runs them on a throw-away postgres:16
