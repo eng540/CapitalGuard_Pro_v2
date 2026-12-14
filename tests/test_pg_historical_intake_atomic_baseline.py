@@ -411,6 +411,29 @@ def test_keyed_web_intake_survives_process_exit_after_commit_before_response(fac
             assert _rows(session, model) == 1
 
 
+@pytest.mark.parametrize('source_kind', ['MANUAL_ADMIN_IMPORT', 'TELEGRAM_EXPORT'])
+def test_owned_web_intake_keeps_canonical_identity_unverified(factory, source_kind):
+    from capitalguard.infrastructure.db.models import HistoricalCanonicalMessage
+
+    with factory.begin() as session:
+        owner = _actor(session).id
+        result = HistoricalWebIntakeService().create_batch_once(
+            session, actor_id=owner, operation_key='web-source-classification-fixture',
+            payload={'source_kind': source_kind, 'input_mode': 'TELEGRAM_EXPORT',
+                     'items': [{'raw_text': 'synthetic archive entry', 'source_chat_id': -10031600,
+                                'source_message_id': 950, 'source_origin_type': 'TELEGRAM_EXPORT'}]},
+        )['batch']
+        batch = session.get(HistoricalImportBatch, result['id'])
+        receipt = session.scalar(select(HistoricalForwardReceipt))
+        revision = session.scalar(select(HistoricalMessageRevision))
+        message = session.get(HistoricalCanonicalMessage, revision.message_id)
+        assert batch.requested_by_user_id == receipt.forwarding_user_id == owner
+        assert revision.receipt_id == receipt.id and receipt.batch_id == batch.id
+        assert (receipt.source_chat_id, receipt.source_message_id) == (-10031600, 950)
+        assert result['items'][0]['source_verification'] == 'UNVERIFIED'
+        assert message.source_kind == 'WEB_UNVERIFIED'
+
+
 def test_authenticated_web_route_requires_key_before_writing_and_replays_same_key(factory, monkeypatch):
     from fastapi.testclient import TestClient
     from capitalguard.config import settings
@@ -575,7 +598,16 @@ def test_real_telegram_dispatch_stores_one_owned_receipt_in_the_selected_ingress
     assert errors == []
     if expected_mode == 'SINGLE':
         assert reader.await_count == 0
+    from capitalguard.infrastructure.db.models import HistoricalCanonicalMessage
+
     with factory() as session:
+        canonical = session.execute(
+            select(HistoricalCanonicalMessage)
+            .join(HistoricalMessageRevision, HistoricalMessageRevision.message_id == HistoricalCanonicalMessage.id)
+            .join(HistoricalForwardReceipt, HistoricalForwardReceipt.id == HistoricalMessageRevision.receipt_id)
+            .where(HistoricalForwardReceipt.receiver_message_id == 51)
+        ).scalar_one()
+        assert (canonical.source_kind, canonical.source_chat_id, canonical.external_message_id) == ("TELEGRAM", origin, 73)
         batch = session.scalar(select(HistoricalImportBatch))
         receipt = session.scalar(select(HistoricalForwardReceipt))
         assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == 1
