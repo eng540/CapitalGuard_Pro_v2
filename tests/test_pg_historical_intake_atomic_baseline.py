@@ -409,3 +409,38 @@ def test_keyed_web_intake_survives_process_exit_after_commit_before_response(fac
     with factory() as session:
         for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, WebCommandAudit):
             assert _rows(session, model) == 1
+
+
+def test_authenticated_web_route_keys_replay_and_keyless_requests_stay_distinct(factory, monkeypatch):
+    from fastapi.testclient import TestClient
+    from capitalguard.config import settings
+    from capitalguard.infrastructure.db.models import WebCommandAudit
+    from capitalguard.interfaces.api.main import app
+    from capitalguard.interfaces.api.routers import webapp
+
+    with factory.begin() as session:
+        actor = _actor(session).telegram_user_id
+    monkeypatch.setattr(webapp, 'session_scope', factory.begin)
+    monkeypatch.setattr(settings, 'API_KEY', 'stage-d-http-fixture-key')
+    client = TestClient(app)
+    route = '/api/webapp/historical/intake'
+    headers = {'Authorization': 'Bearer stage-d-http-fixture-key'}
+    body = {'actor_telegram_id': actor, 'source_kind': 'MANUAL_ADMIN_IMPORT', 'input_mode': 'PASTE',
+            'items': [{'raw_text': 'synthetic adapter contract'}]}
+    keyed = {**body, 'idempotency_key': '1a000000-0000-4000-8000-000000000001'}
+    assert client.post(route, json=keyed).status_code == 401
+
+    def create(payload):
+        result = client.post(route, headers=headers, json=payload)
+        assert result.status_code == 200, result.text
+        return result.json()['batch']['id']
+
+    first = create(keyed)
+    assert create(keyed) == first
+    one, two = create(body), create(body)
+    assert len({first, one, two}) == 3
+    with factory() as session:
+        assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == 3
+        audit = session.scalar(select(WebCommandAudit))
+        assert (audit.target_id, audit.status) == (first, 'COMPLETED')
+        assert _rows(session, WebCommandAudit) == 1
