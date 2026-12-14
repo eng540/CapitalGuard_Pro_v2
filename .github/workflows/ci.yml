@@ -100,6 +100,18 @@ jobs:
       - name: Verify G5 PostgreSQL concurrency
         run: PYTHONPATH=src:. python scripts/verify_g5_postgres_concurrency.py
 
+  core-release-image-boot:
+    # Exercise the actual Dockerfile/entrypoint without touching Railway or real Telegram.
+    if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence' || github.head_ref == 'draft/v5-stage-b-postcommit-sequence' || github.ref == 'refs/heads/draft/v5-stage-b-postcommit-sequence' || github.head_ref == 'draft/v5-stage-b-inplace-paper' || github.ref == 'refs/heads/draft/v5-stage-b-inplace-paper' || github.head_ref == 'draft/v5-stage-b-telegram-paper-picker' || github.ref == 'refs/heads/draft/v5-stage-b-telegram-paper-picker'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify populated Core release-image startup with blocked egress
+        run: bash scripts/verify_core_release_image_boot.sh
+
   postgres-integration-tests:
     # B1: the real-PostgreSQL tests (locks, migrations round trip, dump/restore, outbox concurrency) are skipped
     # in the `core` job because no server is configured there. This job runs them on a throw-away postgres:16
@@ -164,6 +176,51 @@ jobs:
           if skipped or tests < 20:
               sys.exit(f"PG step 1 must run every test (tests={tests}, skipped={skipped})")
           PY
+      - name: Run Stage B PostgreSQL contract models (no live integration)
+        timeout-minutes: 4
+        env:
+          CG_TEST_PG_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/cg_test_ci_stage_b
+        run: |
+          # The preceding outbox tests leave channel catalog rows. Stage B
+          # resets fixture counters, so use a separate database on the same CI cluster.
+          createdb -h 127.0.0.1 -U postgres cg_test_ci_stage_b
+          pytest -q -rsx -p no:cacheprovider --junitxml=pg_stage_b.xml \
+            tests/test_native_stage_b_lifecycle_owner_contract_20261212.py \
+            tests/test_native_stage_b_persisted_resume_20261212.py \
+            tests/test_pg_stage_b_native_evaluator.py tests/test_native_stage_b_exact_input.py tests/test_native_stage_b_exit_evidence.py \
+            tests/test_pg_native_stage_b_spot_reader.py tests/test_pg_native_spot_probe_gate.py \
+            tests/test_pg_native_spot_sequence.py tests/test_pg_paper_miniapp_launch.py
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse("pg_stage_b.xml").getroot()
+          cases = root.findall(".//testcase")
+          expected = {
+              "tests.test_native_stage_b_lifecycle_owner_contract_20261212": 20,
+              "tests.test_native_stage_b_persisted_resume_20261212": 6,
+              "tests.test_pg_stage_b_native_evaluator": 18,
+              "tests.test_pg_native_stage_b_spot_reader": 19,
+              "tests.test_pg_native_spot_probe_gate": 6,
+              "tests.test_pg_native_spot_sequence": 8,
+              "tests.test_pg_paper_miniapp_launch": 1,
+              "tests.test_native_stage_b_exact_input": 22,
+              "tests.test_native_stage_b_exit_evidence": 3,
+          }
+          for module, minimum in expected.items():
+              found = [case for case in cases if case.get("classname") == module]
+              skipped = sum(case.find("skipped") is not None for case in found)
+              print(f"{module}: {len(found)} tests, {skipped} skipped")
+              if skipped or len(found) < minimum:
+                  sys.exit(f"Stage B contract did not execute: {module}")
+          PY
+      - name: Verify Stage B acceptance migration on disposable PostgreSQL
+        run: |
+          pytest -q -rsx -p no:cacheprovider --junitxml=pg_stage_b_migration.xml tests/test_pg_stage_b_acceptance_migration.py
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          cases = ET.parse("pg_stage_b_migration.xml").getroot().findall(".//testcase")
+          if len(cases) < 9 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Stage B migration must run all nine cases on PostgreSQL")
+          PY
       - name: Run PostgreSQL tests (migrations, dump/restore)
         # Diagnosis of an intermittent hang seen twice in this step (never in 30+ earlier runs): bound it, and dump
         # what the server was doing if it is cancelled or fails. Nothing about the tests themselves changes.
@@ -201,5 +258,8 @@ jobs:
         run: pnpm check
       - name: Frontend tests
         run: pnpm test
+      - name: Core Mini App paper UI tests
+        working-directory: .
+        run: node --test tests/frontend/test_paper_breakout_miniapp.cjs
       - name: Production build
         run: pnpm build

@@ -10,6 +10,7 @@ import logging
 from typing import List, Optional, Any, Dict
 from decimal import Decimal
 
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
 from sqlalchemy.orm import Session, joinedload, selectinload
 import sqlalchemy as sa
 from sqlalchemy import func, select
@@ -483,7 +484,9 @@ class RecommendationRepository:
         # 1. Recommendations
         active_recs = session.query(Recommendation).options(selectinload(Recommendation.events), joinedload(Recommendation.analyst)).filter(
             Recommendation.status.in_([RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE]),
-            Recommendation.is_shadow.is_(False)
+            Recommendation.is_shadow.is_(False),
+            Recommendation.native_acceptance_revision.is_(None)
+            | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
         ).all()
         
         for rec in active_recs:
@@ -499,6 +502,8 @@ class RecommendationRepository:
                     "id": rec.id, "item_type": "recommendation", "user_id": user_id_str, "user_db_id": rec.analyst_id,
                     "asset": rec.asset, "side": rec.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
                     "status": rec.status, "order_type": rec.order_type, "market": _index_market(rec.market),
+                    "native_order_kind": getattr(rec, "native_order_kind", None),
+                    "native_acceptance_revision": getattr(rec, "native_acceptance_revision", None),
                     "processed_events": {e.event_type for e in rec.events},
                     "profit_stop_mode": getattr(rec, 'profit_stop_mode', 'NONE'),
                     # F-75: an unset value is None (as in the incremental path), never Decimal(0).

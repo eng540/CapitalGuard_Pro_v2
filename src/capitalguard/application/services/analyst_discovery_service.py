@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -150,6 +152,8 @@ class AnalystDiscoveryService:
             .where(
                 Recommendation.analyst_id == analyst_id,
                 Recommendation.is_shadow.is_(False),
+                (Recommendation.native_acceptance_revision.is_(None)
+                 | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
             )
             .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
         )

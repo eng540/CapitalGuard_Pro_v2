@@ -16,6 +16,7 @@ from capitalguard.infrastructure.db.models import (
     RecommendationChannelRef,
 )
 from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.observability.metrics import (
     OUTBOX_ATTEMPTS_TOTAL,
@@ -116,6 +117,11 @@ class PublicationOutboxService:
         event_key: str,
         payload: Optional[Dict[str, Any]] = None,
     ) -> List[PublicationDelivery]:
+        revision = session.query(Recommendation.native_acceptance_revision).filter(
+            Recommendation.id == recommendation_id
+        ).scalar()
+        if is_native_spot_paper_revision(revision):
+            return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
         self._ensure_channel_refs(session, recommendation_id, normalized_channel_ids)
         deliveries: List[PublicationDelivery] = []
@@ -204,6 +210,12 @@ class PublicationOutboxService:
                 recommendation_id, _safe_error_code(notify_exc),
             )
 
+    @staticmethod
+    def _fail_before_send(delivery: PublicationDelivery, reason: str) -> None:
+        """Keep terminal pre-send suppression with the existing outbox writer."""
+        delivery.status = PublicationDeliveryStatus.FAILED.value
+        delivery.last_error = reason
+
     async def _deliver_one(
         self,
         delivery_id: int,
@@ -220,6 +232,14 @@ class PublicationOutboxService:
             if delivery.status == PublicationDeliveryStatus.SENT.value:
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="SKIPPED").inc()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Already sent"}}
+            revision = session.query(Recommendation.native_acceptance_revision).filter(
+                Recommendation.id == delivery.recommendation_id
+            ).scalar()
+            if is_native_spot_paper_revision(revision):
+                self._fail_before_send(delivery, 'NATIVE_SPOT_PAPER_ONLY')
+                session.commit()
+                return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
+                        "reason": "Native Spot paper recommendations cannot be published"}}
             # E-M1: never deliver a recommendation that is still a shadow (not activated). Wait for activation
             # without consuming an attempt; if it never activates, fail visibly.
             if delivery.status in (
@@ -238,8 +258,7 @@ class PublicationOutboxService:
                             PublicationDelivery.id != delivery.id,
                             PublicationDelivery.last_error == "SHADOW_NOT_ACTIVATED",
                         ).first() is not None
-                        delivery.status = PublicationDeliveryStatus.FAILED.value
-                        delivery.last_error = "SHADOW_NOT_ACTIVATED"
+                        self._fail_before_send(delivery, "SHADOW_NOT_ACTIVATED")
                         OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
                         if not already_told:
                             notify_shadow = (delivery.recommendation_id, delivery.telegram_channel_id, delivery.operation)

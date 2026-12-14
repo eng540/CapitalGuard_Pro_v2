@@ -257,3 +257,34 @@ async def test_savepoint_rollback_does_not_cancel_the_activation(registry, monke
     s.commit()
     assert await _drain(svc) == 1
     _assert_live(svc, announced, s, rec_id)
+
+
+async def test_savepoint_release_is_not_the_commit_for_handoff(registry, monkeypatch):
+    s = registry()
+    svc, announced = _service(monkeypatch)
+    analyst, _ = _analyst(s, 880008)
+    entity, _ = await svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **PAYLOAD)
+    svc.schedule_activation_after_commit(s, entity.id, analyst.id)
+    with s.begin_nested():
+        pass
+    assert await _drain(svc) == 0
+    s.commit()
+    assert await _drain(svc) == 1
+    _assert_live(svc, announced, s, entity.id)
+
+
+async def test_rolled_back_enclosing_savepoint_discards_handoff(registry, monkeypatch):
+    s = registry()
+    svc, announced = _service(monkeypatch)
+    analyst, _ = _analyst(s, 880009)
+    s.connection().exec_driver_sql('BEGIN')  # pin SQLite's real outer transaction
+    enclosing = s.begin_nested()
+    with s.begin_nested():
+        entity, _ = await svc.create_and_publish_recommendation_async(str(analyst.telegram_user_id), s, **PAYLOAD)
+        svc.schedule_activation_after_commit(s, entity.id, analyst.id)
+    enclosing.rollback()
+    s.commit()
+    assert await _drain(svc) == 0
+    svc.alert_service.add_trigger_data.assert_not_awaited()
+    announced.assert_not_awaited()
+    assert s.get(Recommendation, entity.id) is None

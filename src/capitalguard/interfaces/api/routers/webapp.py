@@ -28,6 +28,7 @@ from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
@@ -899,6 +900,8 @@ async def get_public_signal_discovery(request: Request, asset: Optional[str] = N
     with session_scope() as session:
         query = select(Recommendation, User).join(User, User.id == Recommendation.analyst_id).outerjoin(AnalystProfile, AnalystProfile.user_id == User.id).where(
             Recommendation.is_shadow.is_(False),
+            (Recommendation.native_acceptance_revision.is_(None)
+             | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
             User.user_type == "ANALYST",
             (AnalystProfile.is_public.is_(True)) | (AnalystProfile.id.is_(None)),
             Recommendation.created_at >= datetime.utcnow() - timedelta(days=window_days),
@@ -1560,7 +1563,7 @@ async def get_signal_details(rec_id: int, request: Request):
 
         with session_scope() as session:
             rec_orm = lifecycle.repo.get(session, rec_id)
-            if not rec_orm:
+            if not rec_orm or is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
                 return {"ok": False, "error": "Signal not found"}
 
             rec = lifecycle.repo._to_entity(rec_orm)

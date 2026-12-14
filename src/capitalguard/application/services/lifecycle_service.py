@@ -17,6 +17,7 @@ import hashlib
 import logging
 import asyncio
 import inspect
+import json
 from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
@@ -498,15 +499,20 @@ class LifecycleService:
         event_data: Optional[Dict[str, Any]] = None,
         mode: str = "AUTO",
         title: str = "🔄 Source Recommendation Updated",
+        defer_index: bool = False,
     ):
         """Mirror source lifecycle changes into open tracked UserTrade rows."""
         event_data = event_data or {}
         _info0 = getattr(session, "info", None)
-        if isinstance(_info0, dict):
+        if isinstance(_info0, dict) and not defer_index:
             # Notices left by an earlier attempt that failed before reaching the commit are stale: that change
             # never committed, so nobody may be told about it.
             _info0.pop(FOLLOWER_NOTICES_KEY, None)
-        followers = session.query(UserTrade).options(
+        if defer_index:
+            # Native targets and close may share one transaction. Reload the
+            # follower's ledger after flushing, not its cached pre-partial list.
+            session.flush()
+        follower_query = session.query(UserTrade).options(
             selectinload(UserTrade.events),
             selectinload(UserTrade.user),
             selectinload(UserTrade.watched_channel),
@@ -514,7 +520,8 @@ class LifecycleService:
             UserTrade.source_recommendation_id == recommendation.id,
             UserTrade.source_type == "TRACKED_RECOMMENDATION",
             UserTrade.status != UserTradeStatusEnum.CLOSED,
-        ).with_for_update().all()
+        ).with_for_update()
+        followers = (follower_query.populate_existing() if defer_index else follower_query).all()
         for trade in followers:
             if event_type == "SOURCE_CANCELLED":
                 # E-M2: cancel only followers that never activated. An ACTIVATED follower is a live
@@ -531,7 +538,7 @@ class LifecycleService:
                 trade.closed_at = datetime.now(timezone.utc)
                 notification_title = "🚫 Source Recommendation Cancelled"
                 detail = "Cancelled before activation. No market entry or PnL was recorded."
-                if self.alert_service:
+                if self.alert_service and not defer_index:
                     await self.alert_service.remove_single_trigger("user_trade", trade.id)
             elif event_type == "SOURCE_CLOSED" and trade.status in (UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST):
                 # F-36: a follower that never activated has no position, so the source closing gives it no exit price
@@ -543,7 +550,7 @@ class LifecycleService:
                 trade.closed_at = datetime.now(timezone.utc)
                 notification_title = "🚫 Source Recommendation Closed"
                 detail = "Source closed before your entry. No market entry or PnL was recorded."
-                if self.alert_service:
+                if self.alert_service and not defer_index:
                     await self.alert_service.remove_single_trigger("user_trade", trade.id)
             elif event_type == "SOURCE_CLOSED" and trade.status == UserTradeStatusEnum.CANCELLED:
                 continue  # F-36: already terminal and never entered; closing the source must not rewrite it
@@ -561,7 +568,7 @@ class LifecycleService:
                 trade.closed_at = datetime.now(timezone.utc)
                 notification_title = "🏁 Source Recommendation Closed"
                 detail = f"Exit: <code>{_format_price(event_data.get('price'))}</code> · PnL: <b>{pnl:.2f}%</b>"
-                if self.alert_service:
+                if self.alert_service and not defer_index:
                     await self.alert_service.remove_single_trigger("user_trade", trade.id)
             else:
                 if "stop_loss" in event_data:
@@ -604,6 +611,52 @@ class LifecycleService:
             await self._notify_trade_event(session, trade, title, detail, mode=mode)
 
     # --- Recommendation Lifecycle Actions ---
+
+    @staticmethod
+    def _stage_recommendation_close(session, rec, exit_price, *, reason, mode, evidence=None):
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.exit_price = exit_price
+        rec.closed_at = datetime.now(timezone.utc)
+        rec.open_size_percent = Decimal(0)
+        rec.profit_stop_active = False
+
+        close_event_data = {
+            "price": float(exit_price),
+            "reason": reason,
+            "mode": mode,
+            **(evidence or {}),
+        }
+        session.add(RecommendationEvent(
+            recommendation_id=rec.id,
+            event_type="FINAL_CLOSE",
+            event_data=close_event_data,
+        ))
+        return close_event_data
+
+    @staticmethod
+    def _stage_recommendation_partial(session, rec, close_percent, price, *, mode, evidence=None):
+        curr_pct = _to_decimal(rec.open_size_percent)
+        # ✅ RESTORED: actual_close calculation from v106
+        actual_close = min(_to_decimal(close_percent), curr_pct)
+
+        rec.open_size_percent = curr_pct - actual_close
+        pnl = float(price_return_pct(effective_entry(rec), price, rec.side))
+
+        partial_event_data = {
+            "price": float(price),
+            "lifecycle_close_percent": float(actual_close),
+            "observed_return_pct": float(pnl),
+            "mode": mode,
+            **(evidence or {}),
+            "execution_status": "NOT_FILLED",
+            "execution_evidence": False,
+        }
+        session.add(RecommendationEvent(
+            recommendation_id=rec.id,
+            event_type="PARTIAL",
+            event_data=partial_event_data,
+        ))
+        return actual_close, pnl, partial_event_data
 
     async def close_recommendation_async(self, rec_id: int, user_id: Optional[str], exit_price: Decimal, 
                                          db_session: Optional[Session] = None, reason: str = "MANUAL_CLOSE", 
@@ -665,22 +718,8 @@ class LifecycleService:
             await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
             return self.repo._to_entity(rec)
 
-        rec.status = RecommendationStatusEnum.CLOSED
-        rec.exit_price = exit_price
-        rec.closed_at = datetime.now(timezone.utc)
-        rec.open_size_percent = Decimal(0)
-        rec.profit_stop_active = False
-
-        close_event_data = {
-            "price": float(exit_price),
-            "reason": reason,
-            "mode": "AUTO" if is_system else "MANUAL",
-        }
-        db_session.add(RecommendationEvent(
-            recommendation_id=rec.id,
-            event_type="FINAL_CLOSE",
-            event_data=close_event_data,
-        ))
+        close_event_data = self._stage_recommendation_close(db_session, rec, exit_price, reason=reason,
+                                                            mode="AUTO" if is_system else "MANUAL")
         await self._sync_tracked_trades_from_recommendation(
             db_session,
             rec,
@@ -723,26 +762,9 @@ class LifecycleService:
              if not user or rec.analyst_id != user.id: 
                  raise ValueError("Access Denied")
             
-        curr_pct = _to_decimal(rec.open_size_percent)
-        # ✅ RESTORED: actual_close calculation from v106
-        actual_close = min(_to_decimal(close_percent), curr_pct)
-        
-        rec.open_size_percent = curr_pct - actual_close
-        pnl = float(price_return_pct(effective_entry(rec), price, rec.side))
-        
-        partial_event_data = {
-            "price": float(price),
-            "lifecycle_close_percent": float(actual_close),
-            "observed_return_pct": float(pnl),
-            "mode": triggered_by,
-            "execution_status": "NOT_FILLED",
-            "execution_evidence": False,
-        }
-        db_session.add(RecommendationEvent(
-            recommendation_id=rec.id,
-            event_type="PARTIAL",
-            event_data=partial_event_data,
-        ))
+        actual_close, pnl, partial_event_data = self._stage_recommendation_partial(
+            db_session, rec, close_percent, price, mode=triggered_by,
+        )
         await self._sync_tracked_trades_from_recommendation(
             db_session,
             rec,
@@ -1080,6 +1102,11 @@ class LifecycleService:
 
     # --- Event Processors (System) ---
 
+    @staticmethod
+    def _stage_recommendation_target(session, rec, index, price, mode, evidence=None):
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type=f'TP{index}_HIT',
+                                        event_data={'price': float(price), 'mode': mode, **(evidence or {})}))
+
     async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
         # Refuse an unusable trigger price before any write: notify_reply commits the TP event and queues
         # the notice, so a later refusal in partial_close_async would leave a recorded hit with no close.
@@ -1094,11 +1121,7 @@ class LifecycleService:
             if any(e.event_type == event_type for e in (rec_orm.events or [])): 
                 return
             
-            s.add(RecommendationEvent(
-                recommendation_id=rec_orm.id, 
-                event_type=event_type,
-                event_data={"price": float(price), "mode": "AUTO"},
-            ))
+            self._stage_recommendation_target(s, rec_orm, target_index, price, "AUTO")
             
             # ✅ FIXED: Added await (from v106)
             await self.notify_reply(
@@ -1143,44 +1166,323 @@ class LifecycleService:
                      rec.id, None, price, s, "SL_HIT", rebuild_alerts=False
                  )
 
+    async def bind_native_spot_sequence(self, session, item_id, *, revision, fence, paper_analyst):
+        """Persist the exclusive venue horizon, never a lifecycle effect."""
+        from capitalguard.application.services.native_stage_b_recovery import is_native_spot_sequence_fence
+
+        rec = self.repo.get_for_update(session, item_id)
+        if rec is None:
+            return False
+        session.refresh(rec, attribute_names=['status', 'is_shadow', 'native_order_kind', 'native_price_policy',
+                                              'native_acceptance_revision', 'native_entry_progress', 'market', 'asset', 'analyst_id'])
+        if (rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
+                or rec.native_order_kind != 'BREAKOUT' or rec.native_price_policy != 'WRITTEN_FIXED'
+                or rec.market != 'Spot' or not revision or rec.native_acceptance_revision != revision
+                or rec.native_entry_progress is not None or not is_native_spot_sequence_fence(fence, rec.asset)
+                or not self._native_spot_in_paper_scope(session, rec, paper_analyst)):
+            return False
+        rec.native_entry_progress = {'sequence_fence': {'revision': revision, 'point': self._native_stage_b_point_record(fence)}}
+        session.info.setdefault('stage_b_sequence_binds', {})[item_id] = session.get_transaction()
+        return True
+
+    def _native_spot_in_paper_scope(self, session, rec, paper_analyst):
+        from capitalguard.domain.entities import UserType
+        from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+        from capitalguard.infrastructure.db.models import PublicationDelivery, User
+
+        return bool(paper_analyst is not None
+                    and is_native_spot_paper_revision(rec.native_acceptance_revision)
+                    and session.query(User.id).filter_by(id=rec.analyst_id, telegram_user_id=paper_analyst,
+                                                        user_type=UserType.ANALYST).with_for_update(read=True).first()
+                    and not self.repo.get_published_messages(session, rec.id)
+                    and not session.query(PublicationDelivery.id).filter_by(recommendation_id=rec.id).first()
+                    and not session.query(UserTrade.id).filter_by(source_recommendation_id=rec.id).first())
+
+    @staticmethod
+    def _native_stage_b_point_record(point):
+        price = format(point.price, 'f')
+        if '.' in price:
+            price = price.rstrip('0').rstrip('.')
+        return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': price,
+                **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {})}
+
+    async def stage_native_stage_b(self, session: Session, item_id: int, *, revision: str,
+                                        evidence_item_id: int, stored, window, points, paper_analyst=None) -> bool:
+        """Bind the cut first, then stage ordered effects on a later committed read.
+
+        `True` means a lifecycle transition was staged; `False` may have staged a no-effect bind.
+        The caller commits the bind before the next evaluation, as for other writes.
+        """
+        from capitalguard.application.services.native_stage_b_evidence import (
+            find_stage_b_entry_evidence, find_stage_b_pre_entry_stop, find_stage_b_exit_evidence,
+        )
+        from capitalguard.application.services.native_stage_b_recovery import (
+            recover_stage_b_acceptance, StageBStoredAcceptance, StageBEligibilityBoundary,
+            stage_b_eligibility_limits, is_native_spot_sequence_fence,
+        )
+
+        if type(evidence_item_id) is not int or evidence_item_id != item_id:
+            return False
+        rec = self.repo.get_for_update(session, item_id)
+        if rec is None:
+            return False
+        # A prior read in this Session must not let its identity map overwrite
+        # the winning bind or activate a row another transaction has advanced.
+        session.refresh(rec, attribute_names=['status', 'is_shadow', 'native_order_kind', 'native_price_policy',
+                                              'native_entry_progress', 'native_acceptance_revision',
+                                              'native_eligible_at', 'market', 'asset', 'side', 'entry', 'stop_loss',
+                                              'targets', 'open_size_percent', 'exit_strategy', 'profit_stop_mode', 'analyst_id',
+                                              'profit_stop_active'])
+        if (rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) or rec.is_shadow
+                or rec.native_order_kind not in ('BREAKOUT', 'LIMIT') or rec.native_price_policy != 'WRITTEN_FIXED'
+                or not isinstance(stored, StageBStoredAcceptance)
+                or not revision or rec.native_acceptance_revision != revision or stored.revision != revision):
+            return False
+        previous = rec.native_entry_progress
+        point_record = self._native_stage_b_point_record
+        if not isinstance(stored.original, StageBEligibilityBoundary):
+            return False
+        by_sequence = stored.eligible_at_ms is None
+        fence_marker = None
+        if by_sequence:
+            if (rec.market != 'Spot' or rec.native_order_kind != 'BREAKOUT'
+                    or not is_native_spot_sequence_fence(stored.original.prior, rec.asset)
+                    or not isinstance(previous, dict)
+                    or not self._native_spot_in_paper_scope(session, rec, paper_analyst)
+                    or session.info.get('stage_b_sequence_binds', {}).get(item_id) is session.get_transaction()):
+                return False
+            fence_marker = {'revision': revision, 'point': point_record(stored.original.prior)}
+            if previous.get('sequence_fence') != fence_marker:
+                return False
+        else:
+            limits = stage_b_eligibility_limits(rec.native_eligible_at)
+            if limits is None or stored.eligible_at_ms != limits[1] or stored.original.prior.venue_ts_ms >= limits[0]:
+                return False
+        recovered = recover_stage_b_acceptance(stored=stored, window=window, points=points)
+        if recovered is None or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset):
+            return False
+
+        def prefix_digest(through):
+            digest = hashlib.sha256()
+            for point in recovered.points[:through - stored.original.exclusive_cut]:
+                digest.update(json.dumps(point_record(point), sort_keys=True, separators=(',', ':')).encode())
+            return digest.hexdigest()
+
+        supplied_cut = {
+            'version': 2 if by_sequence else 1, 'recommendation_id': item_id, 'revision': revision,
+            'eligible_at_ms': stored.eligible_at_ms,
+            'series': {'source': stored.series.source, 'market': stored.series.market,
+                       'symbol': stored.series.symbol, 'price_type': stored.series.price_type,
+                       'generation': stored.series.generation},
+            'prior': point_record(stored.original.prior),
+            'first_eligible': point_record(stored.original.first_eligible),
+        }
+        transaction = session.get_transaction()
+        bind_tx, bound_here = session.info.get('stage_b_binding', (None, None))
+        if bind_tx is not transaction:
+            bound_here = set()
+            session.info['stage_b_binding'] = (transaction, bound_here)
+        if previous is None or (by_sequence and previous == {'sequence_fence': fence_marker}):
+            if rec.status is not RecommendationStatusEnum.PENDING:
+                return False
+            # This is a structural bind from the configured owner, not proof that
+            # a production owner/source/horizon has been approved.
+            rec.native_entry_progress = {'cut': supplied_cut, 'bound_through': window.through,
+                                         'bound_prefix_sha256': prefix_digest(window.through), 'checkpoint': None,
+                                         **({'sequence_fence': fence_marker} if by_sequence else {})}
+            bound_here.add(item_id)
+            return False
+        if (not isinstance(previous, dict) or previous.get('cut') != supplied_cut
+                or 'checkpoint' not in previous
+                or type(previous.get('bound_through')) is not int
+                or not stored.original.first_eligible.sequence <= previous['bound_through'] <= window.through
+                or previous.get('bound_prefix_sha256') != prefix_digest(previous['bound_through'])):
+            return False
+        # Do not let a flush in this transaction make the initial bind count as
+        # committed. A retry may only enter after observing it in a new unit of work.
+        if item_id in bound_here:
+            return False
+        cut = previous['cut']
+        if rec.status is RecommendationStatusEnum.ACTIVE:
+            consumed = previous['checkpoint']
+            last_through = previous.get('verified_through')
+            if (not isinstance(consumed, dict) or type(consumed.get('sequence')) is not int
+                    or type(last_through) is not int
+                    or not stored.original.first_eligible.sequence <= consumed['sequence'] <= last_through <= window.through
+                    or previous.get('verified_prefix_sha256') != prefix_digest(last_through)):
+                return False
+            checkpoint = recovered.points[consumed['sequence'] - stored.original.first_eligible.sequence]
+            if point_record(checkpoint) != consumed:
+                return False
+            suffix = recover_stage_b_acceptance(stored=stored, window=window, points=points, checkpoint=checkpoint)
+            if suffix is None or not suffix.points:
+                return False
+            return await self._stage_native_ordinary_exits(
+                session, rec, revision, previous, window.through, prefix_digest(window.through),
+                suffix.points, checkpoint, point_record, find_stage_b_exit_evidence,
+            )
+        if previous['checkpoint'] is not None:
+            return False
+        kind = rec.native_order_kind
+        if kind == 'LIMIT' and (not isinstance(rec.entry, Decimal) or not rec.entry.is_finite()
+                               or not isinstance(rec.stop_loss, Decimal) or not rec.stop_loss.is_finite()
+                               or rec.stop_loss <= 0 or rec.side not in ('LONG', 'SHORT')
+                               or (rec.stop_loss >= rec.entry if rec.side == 'LONG' else rec.stop_loss <= rec.entry)):
+            return False
+        evidence = find_stage_b_entry_evidence(
+            series=stored.series, eligible_at_ms=cut['eligible_at_ms'], after=cut['prior']['sequence'],
+            through=window.through, points=recovered.points, side=rec.side, entry=rec.entry, order_kind=kind,
+        )
+        if evidence is None:
+            return False
+
+        stop = (find_stage_b_pre_entry_stop(points=recovered.points, side=rec.side,
+                                            entry=evidence, stop=rec.stop_loss) if kind == 'LIMIT' else None)
+        terminal_point = stop if stop is not None else evidence.observation
+        rec.native_entry_progress = {**previous, 'verified_through': window.through,
+                                     'verified_prefix_sha256': prefix_digest(window.through),
+                                     'checkpoint': point_record(terminal_point)}
+        if stop is not None:
+            self._stage_pending_recommendation_invalidation(session, rec, {
+                'mode': 'NATIVE_LIMIT', 'revision': revision, 'sequence': stop.sequence,
+                'venue_ts_ms': stop.venue_ts_ms, 'observation_price': str(stop.price),
+                'later_entry_sequence': evidence.observation.sequence,
+            })
+            return True
+
+        # The horizon was verified, but points after the entry decision have
+        # not been consumed by a target/stop evaluator. Do not checkpoint them.
+        self._stage_pending_recommendation_activation(session, rec, {
+            'mode': f'NATIVE_{kind}', 'revision': revision, 'contract_price': str(evidence.written_price),
+            'observation_price': str(evidence.observation.price), 'sequence': evidence.observation.sequence,
+            'venue_ts_ms': evidence.observation.venue_ts_ms, 'exact_touch': evidence.exact_touch,
+            'verified_through': window.through,
+        })
+        return True
+
+    async def _stage_native_ordinary_exits(self, session, rec, revision, previous, through, digest,
+                                           points, checkpoint, point_record, planner):
+        # Only ordinary stops are decided; do not silently replace profit-stop semantics.
+        if rec.profit_stop_active or rec.profit_stop_mode != 'NONE' or not rec.targets:
+            return False
+        if (not isinstance(rec.open_size_percent, Decimal) or not rec.open_size_percent.is_finite()
+                or not 0 < rec.open_size_percent <= 100):
+            return False
+        events = session.query(RecommendationEvent).filter_by(recommendation_id=rec.id).all()
+        done = {e.event_type for e in events}
+        if 'ACTIVATED' not in done or 'FINAL_CLOSE' in done:
+            return False
+        # No order policy is assumed for a target reached on the entry observation.
+        levels = []
+        shares = {}
+        for index, target in enumerate(rec.targets, 1):
+            if not isinstance(target, dict):
+                return False
+            price, share = _to_decimal(target.get('price')), _to_decimal(target.get('close_percent'))
+            if not price.is_finite() or not share.is_finite() or not 0 < share <= 100:
+                return False
+            levels.append((index, price))
+            shares[index] = share
+        plan = planner(points=(), side=rec.side, stop=rec.stop_loss, pending_targets=tuple(levels))
+        if plan is None:
+            return False
+        if not any(e.event_type.startswith('TP') and e.event_type.endswith('_HIT') for e in events):
+            if planner(points=(checkpoint,), side=rec.side, stop=rec.stop_loss, pending_targets=tuple(levels)):
+                return False
+        pending = tuple(level for level in levels if f'TP{level[0]}_HIT' not in done)
+        plan = planner(points=points, side=rec.side, stop=rec.stop_loss, pending_targets=pending)
+        if not plan:
+            return False
+        channels = [msg.telegram_channel_id for msg in self.repo.get_published_messages(session, rec.id)]
+        if channels and self.outbox_service is None:
+            return False
+        session.info.pop(FOLLOWER_NOTICES_KEY, None)
+        last = None
+        for item in plan:
+            observed, written = item.observation, item.written_price
+            detail = {'revision': revision, 'sequence': observed.sequence, 'venue_ts_ms': observed.venue_ts_ms,
+                      'contract_price': str(written), 'observation_price': str(observed.price)}
+            last = observed
+            mode = f'NATIVE_{rec.native_order_kind}'
+            if item.kind == 'TARGET':
+                self._stage_recommendation_target(session, rec, item.target_index, written, mode, detail)
+                share = shares[item.target_index]
+                terminal_target = (rec.open_size_percent - share < Decimal('0.1') or (
+                    rec.exit_strategy == ExitStrategyEnum.CLOSE_AT_FINAL_TP and item.target_index == len(levels)
+                ))
+                if not terminal_target:
+                    _, _, partial = self._stage_recommendation_partial(
+                        session, rec, share, written, mode=mode, evidence={**detail, 'price': str(written)},
+                    )
+                    await self._sync_tracked_trades_from_recommendation(
+                        session, rec, 'SOURCE_PARTIAL', partial, mode=mode, defer_index=True,
+                    )
+                    self._enqueue_native_exit_notice(session, rec, channels, item, 'REPLY')
+                    continue
+                # The terminal target milestone records no allocation itself.
+                # FINAL_CLOSE owns the full remaining share, including for
+                # followers, so weighted accounting sees a nonzero final exit.
+                reason = 'AUTO_FINAL'
+            else:
+                reason = 'SL_HIT'
+            detail['remaining_close_percent'] = str(rec.open_size_percent)
+            detail['price'] = str(written)
+            terminal = self._stage_recommendation_close(session, rec, written, reason=reason, mode=mode, evidence=detail)
+            await self._sync_tracked_trades_from_recommendation(
+                session, rec, 'SOURCE_CLOSED', terminal, mode=mode, defer_index=True,
+            )
+            self._enqueue_native_exit_notice(session, rec, channels, item, 'CLOSE')
+            break
+        rec.native_entry_progress = {**previous, 'verified_through': through, 'verified_prefix_sha256': digest,
+                                     'checkpoint': point_record(last)}
+        # Durable follower rows/events are staged; private delivery is not yet
+        # wired for this disabled native path. Never send pre-commit.
+        session.info.pop(FOLLOWER_NOTICES_KEY, None)
+        return True
+
+    def _enqueue_native_exit_notice(self, session, rec, channels, item, operation):
+        if channels:
+            key = f'native:{rec.native_acceptance_revision}:{item.observation.sequence}:{item.target_index or "stop"}'
+            self.outbox_service.enqueue_operation(session, rec.id, channels, operation, key,
+                                                  payload={'text': f'{item.kind} at {_format_price(item.written_price)}'})
+
+    @staticmethod
+    def _stage_pending_recommendation_activation(session: Session, rec: Recommendation, event_data: dict) -> None:
+        """The sole activation transition; callers already hold the locked pending row."""
+        rec.status = RecommendationStatusEnum.ACTIVE
+        rec.activated_at = datetime.now(timezone.utc)
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ACTIVATED', event_data=event_data))
+
     async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False):
         with session_scope() as s:
-             rec = self.repo.get_for_update(s, item_id)
-             if rec and rec.status == RecommendationStatusEnum.PENDING:
-                 rec.status = RecommendationStatusEnum.ACTIVE
-                 rec.activated_at = datetime.now(timezone.utc)
-                 event_data = {"mode": "AUTO"}
-                 if activation_price is not None:
-                     rec.entry_activation_price = _to_decimal(activation_price)
-                     rec.entry_activation_late = bool(late)
-                     event_data.update({"activation_price": str(activation_price), "late": bool(late)})
-                 s.add(RecommendationEvent(
-                     recommendation_id=rec.id, 
-                         event_type="ACTIVATED",
-                         event_data=event_data,
-                     ))
+            rec = self.repo.get_for_update(s, item_id)
+            if rec is None or rec.status != RecommendationStatusEnum.PENDING or getattr(rec, 'native_order_kind', None) is not None:
+                return
+            event_data = {"mode": "AUTO"}
+            if activation_price is not None:
+                rec.entry_activation_price = _to_decimal(activation_price)
+                rec.entry_activation_late = bool(late)
+                event_data.update({"activation_price": str(activation_price), "late": bool(late)})
+            self._stage_pending_recommendation_activation(s, rec, event_data)
 
-                 # H2: the engine state was seeded while PENDING (raw entry basis); re-seed it
-                 # from the recorded activation price so highest/lowest start from the real basis.
-                 _alerts = getattr(self, "alert_service", None)
-                 if _alerts:
-                     _alerts.reseed_engine_state_for_recommendation(rec)
+            # H2 keeps its existing re-seed and notification behavior.
+            _alerts = getattr(self, "alert_service", None)
+            if _alerts:
+                _alerts.reseed_engine_state_for_recommendation(rec)
+            await self.notify_reply(rec.id, "▶️ ACTIVE!", db_session=s)
+            await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
 
-                 # ✅ FIXED: Added await (from v106)
-                 await self.notify_reply(rec.id, f"▶️ ACTIVE!", db_session=s)
-                 await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
+    @staticmethod
+    def _stage_pending_recommendation_invalidation(session: Session, rec: Recommendation, event_data: dict) -> None:
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.closed_at = datetime.now(timezone.utc)
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='INVALIDATED', event_data=event_data))
 
     async def process_invalidation_event(self, item_id: int):
          with session_scope() as s:
              rec = self.repo.get_for_update(s, item_id)
-             if rec and rec.status == RecommendationStatusEnum.PENDING:
-                 rec.status = RecommendationStatusEnum.CLOSED
-                 rec.closed_at = datetime.now(timezone.utc)
-                 s.add(RecommendationEvent(
-                     recommendation_id=rec.id, 
-                     event_type="INVALIDATED",
-                     event_data={"mode": "AUTO"},
-                 ))
+             if rec and rec.status == RecommendationStatusEnum.PENDING and getattr(rec, 'native_order_kind', None) is None:
+                 self._stage_pending_recommendation_invalidation(s, rec, {"mode": "AUTO"})
                  
                  # ✅ FIXED: Added await (from v106)
                  await self.notify_reply(rec.id, f"❌ Invalidated", db_session=s)

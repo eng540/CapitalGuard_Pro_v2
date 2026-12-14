@@ -43,6 +43,7 @@ async def test_publish_report_failure_has_type_only_no_exception_text(monkeypatc
 
     monkeypatch.setattr(cs, "ChannelRepository", _Repo)
     svc = cs.CreationService.__new__(cs.CreationService)
+    svc.repo = types.SimpleNamespace(get=lambda session, rec_id: types.SimpleNamespace(native_acceptance_revision=None))
     svc.notifier = _Notifier()
     svc.outbox_service = None
     import asyncio
