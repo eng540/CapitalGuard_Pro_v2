@@ -317,3 +317,42 @@ def test_direct_storage_failure_cannot_leave_partial_trace(factory, monkeypatch)
         for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, TemporalForwardDecision, HistoricalShadowChannel):
             assert _rows(session, model) == 0
         assert _rows(session, User) == 1
+
+
+def test_telegram_postcommit_presentation_cannot_publish_aborted_work(factory, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from sqlalchemy.orm import scoped_session
+    from capitalguard.infrastructure.db import uow
+
+    scoped = scoped_session(factory)
+    monkeypatch.setattr(uow, 'SessionScoped', scoped)
+    observed = []
+
+    @uow.uow_transaction
+    async def operation(update, context, *, db_session, db_user, **kwargs):
+        actor = _actor(db_session)
+
+        async def present():
+            with factory() as read:
+                assert read.get(User, actor.id) is not None
+            observed.append(actor.id)
+            raise RuntimeError('synthetic delivery failure')
+
+        assert uow.queue_telegram_after_commit(db_session, present)
+        if kwargs['abort']:
+            raise RuntimeError('synthetic storage abort')
+        return actor.id
+
+    update = SimpleNamespace(effective_user=None)
+    marker = uow.SUPPRESS_FAILURE_REPLY.set(True)
+    try:
+        with pytest.raises(RuntimeError, match='synthetic storage abort'):
+            asyncio.run(operation(update, None, abort=True))
+        assert observed == []
+        actor_id = asyncio.run(operation(update, None, abort=False))
+        assert observed == [actor_id]
+        with factory() as session:
+            assert session.get(User, actor_id) is not None
+    finally:
+        uow.SUPPRESS_FAILURE_REPLY.reset(marker)

@@ -56,7 +56,7 @@ from capitalguard.infrastructure.db.models import (
     UserType,
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
-from capitalguard.infrastructure.db.uow import session_scope, uow_transaction
+from capitalguard.infrastructure.db.uow import queue_telegram_after_commit, session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
 from capitalguard.interfaces.telegram.handler_flow import consumes_update
@@ -1546,22 +1546,35 @@ async def direct_historical_forward_handler(
                 db_session.flush()
             except Exception as exc:
                 log.warning("Live AI-first review flag failed: error_type=%s", type(exc).__name__)
-    context.user_data[AUTO_BATCH_KEY] = batch.id
+    batch_id = batch.id
+
+    async def present():
+        await _queue_direct_intake_result(context, message, batch_id)
+
+    if not queue_telegram_after_commit(db_session, present):
+        await present()
+
+
+async def _queue_direct_intake_result(context, message, batch_id):
+    context.user_data[AUTO_BATCH_KEY] = batch_id
     _slots = _auto_slots(context)
-    _slot = _slots.setdefault(batch.id, {})
+    _slot = _slots.setdefault(batch_id, {})
     _slot["last_ts"] = time.monotonic()
     if not _slot.get("progress"):
-        progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
-        _slot["progress"] = progress_message.message_id
         _slot["reply_to"] = message.message_id
+        try:
+            progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+            _slot["progress"] = progress_message.message_id
+        except Exception as exc:
+            log.warning("Historical progress notice failed: error_type=%s", type(exc).__name__)
 
-    job_name = _auto_job_name(message.chat_id, batch.id)
+    job_name = _auto_job_name(message.chat_id, batch_id)
     for job in context.job_queue.get_jobs_by_name(job_name):
         job.schedule_removal()
     context.job_queue.run_once(
         _finalize_auto_batch_job,
         when=AUTO_DEBOUNCE_SECONDS,
-        data={"batch_id": batch.id, "chat_id": message.chat_id},
+        data={"batch_id": batch_id, "chat_id": message.chat_id},
         name=job_name,
         chat_id=message.chat_id,
         user_id=message.from_user.id if message.from_user else None,
@@ -2666,16 +2679,21 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
             f"receipt_id={receipt.id}"
         )
     trace = _intake_trace_suffix(getattr(batch, "batch_ref", None), html=False)
-    await message.reply_text(reply + trace)
-    if batch and (batch.metadata_json or {}).get("mode") == "SINGLE":   # the mode lives on the batch (start_batch), not on the receipt
+    single = bool(batch and (batch.metadata_json or {}).get("mode") == "SINGLE")
+    summary = None
+    if single:
         preview = HistoricalForwardingService().preview_batch(db_session, batch_id=batch_id)
-        await message.reply_text(
-            f"Dry-run ready: accepted={preview.accepted_records}, rejected={preview.rejected_records}. "
-            "No live recommendation was created."
-        )
-        context.user_data.pop(BATCH_KEY, None)
-        return ConversationHandler.END
-    return STAGING
+        summary = (f"Dry-run ready: accepted={preview.accepted_records}, rejected={preview.rejected_records}. "
+                   "No live recommendation was created.")
+
+    async def present():
+        if single:
+            context.user_data.pop(BATCH_KEY, None)
+        await message.reply_text(reply + trace + (f"\n\n{summary}" if summary else ""))
+
+    if not queue_telegram_after_commit(db_session, present):
+        await present()
+    return ConversationHandler.END if single else STAGING
 
 
 @uow_transaction

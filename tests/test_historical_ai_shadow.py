@@ -138,7 +138,8 @@ def test_handler_decision_path_is_ai_only_and_never_the_local_reader():
     src = inspect.getsource(h.direct_historical_forward_handler)
     # Owner 50594998: the text decision comes from the verified AI reader only; route_text (local-first) is not on the path.
     assert "route_text_ai_first_verified(" in src and "decision = await route_text(" not in src
-    assert src.index("stage_owned_direct_intake") < src.index("run_once(")
+    assert src.index("stage_owned_direct_intake") < src.index("queue_telegram_after_commit(")
+    assert "run_once(" in inspect.getsource(h._queue_direct_intake_result)
 
 
 def _patch_store_env(monkeypatch, results, sleeps):
