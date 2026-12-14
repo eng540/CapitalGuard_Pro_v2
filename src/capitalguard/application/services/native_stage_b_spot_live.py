@@ -19,9 +19,9 @@ _MAX_PAYLOAD = 262144
 class LiveSpotEvidenceOwner:
     """Observe native source coverage on BTCUSDT; do not release an unproved cut.
 
-    Public connection only. The sample is a bounded operational probe, not full
-    symbol coverage or a Core-to-venue clock bound. Only the native evaluator
-    calls recover; this owner never invokes a writer, order API or notifier.
+    Public connection only, with an optional adapter to the existing paper
+    Lifecycle writer. A healthy probe alone never authorizes recovery, and this
+    owner does not call order APIs or publish recommendations.
     """
 
     def __init__(self, gate, on_verified_page=None):
@@ -30,6 +30,16 @@ class LiveSpotEvidenceOwner:
         self._generation = 0
         self._checks = (0, 0, False, None)
         self._retry_not_before = 0.0
+        self._closing = False
+
+    def close_admission(self):
+        self._closing = True
+        if self._on_verified_page is not None:
+            self._on_verified_page.close_admission()
+
+    async def drain(self):
+        if self._on_verified_page is not None:
+            await self._on_verified_page.drain()
 
     async def recover(self, item_id, revision):
         # The provider contract has no ordering witness at the durable acceptance
@@ -117,7 +127,7 @@ class LiveSpotEvidenceOwner:
                 await self._on_verified_page.apply(eligible, verified)
 
     async def probe_once(self, client):
-        if time.monotonic() < self._retry_not_before:
+        if self._closing or time.monotonic() < self._retry_not_before:
             return False
         claim = await asyncio.to_thread(self._gate.claim)
         if claim is None:
@@ -159,7 +169,7 @@ class LiveSpotEvidenceOwner:
 
     async def run(self):
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
-            while True:
+            while not self._closing:
                 await self.probe_once(client)
                 # No overlap, no immediate retry on failures or throttling.
                 if self._retry_not_before == float('inf'):

@@ -125,3 +125,101 @@ def test_locked_recommendation_does_not_stall_the_api_loop(factory):
         asyncio.run(while_locked())
     with factory() as session:
         assert session.get(Recommendation, rid).native_entry_progress is None
+
+
+def test_core_shutdown_drains_cancelled_writer_already_blocked_on_postgres(factory, monkeypatch):
+    from sqlalchemy import text
+
+    from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
+    from capitalguard.interfaces.api import main as api
+
+    first, second = _accept(factory), _accept(factory)
+    with factory.begin() as session:
+        for rid in (first, second):
+            session.get(Recommendation, rid).is_shadow = False
+
+    life = LifecycleService(RecommendationRepository(), notifier=None)
+    dispatcher = NativeSpotSequenceDispatch(life, factory, factory.begin)
+    eligible = dispatcher.snapshot()
+    assert [rid for rid, _ in eligible] == [first, second]
+    points = (_point(10, '97'), _point(11, '103'))
+    asyncio.run(dispatcher.apply(eligible[:1], points))  # Persist exclusive fence first.
+    points = (*points, _point(12, '97'), _point(13, '103'))
+    asyncio.run(dispatcher.apply(eligible[:1], points))  # Persist verified prefix without effects.
+
+    original_bound = dispatcher._bound_transaction
+    writer_pids = []
+
+    def bound(session):
+        original_bound(session)
+        # Give the fixture time to observe the server's lock wait. Production
+        # retains the shorter statement and lock limits.
+        session.execute(text("SET LOCAL statement_timeout = '4s'"))
+        session.execute(text("SET LOCAL lock_timeout = '3s'"))
+        writer_pids.append(session.scalar(text('SELECT pg_backend_pid()')))
+
+    monkeypatch.setattr(dispatcher, '_bound_transaction', bound)
+    claims, finished = [], []
+
+    class Gate:
+        def claim(self):
+            claims.append(True)
+            return 'owned-token'
+
+        def finish(self, claim, delay):
+            finished.append((claim, delay))
+            return True
+
+    owner = LiveSpotEvidenceOwner(Gate(), dispatcher)
+    monkeypatch.setattr(dispatcher, 'snapshot', lambda: eligible)
+
+    async def observe(client, committed):
+        await dispatcher.apply(committed, points)
+        return True
+
+    monkeypatch.setattr(owner, '_observe', observe)
+    monkeypatch.setattr(api.app.state, 'services', {'native_spot_evidence_owner': owner})
+    monkeypatch.setattr(api.app.state, 'ptb_app', None)
+    monkeypatch.setattr(api.app.state, 'background_tasks', set())
+    monkeypatch.setattr(api.app.state, 'runtime_status', 'ready')
+    monkeypatch.setattr(api.app.state, 'ready', True)
+
+    def is_actually_waiting():
+        with factory() as reader:
+            return writer_pids and reader.scalar(text('SELECT cardinality(pg_blocking_pids(:pid))'),
+                                                 {'pid': writer_pids[0]}) > 0
+
+    async def scenario():
+        with factory.begin() as holder:
+            life.repo.get_for_update(holder, first)
+            probe = asyncio.create_task(owner.probe_once(None), name='native-spot-evidence')
+            api._register_background_task(probe)
+            async def wait_until_blocked():
+                while not is_actually_waiting():
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(wait_until_blocked(), timeout=2)
+            stopping = asyncio.create_task(api.on_shutdown())
+            await asyncio.wait((probe,), timeout=1)
+            assert probe.cancelled()  # The probe await ended, not the SQL transaction.
+            assert not stopping.done()
+            assert api.app.state.runtime_status == 'stopping'
+            assert not api.app.state.ready
+            assert await owner.probe_once(None) is False
+            await dispatcher.apply(eligible[1:], points)
+            assert len(writer_pids) == 1
+            assert _events(factory, first) == (RecommendationStatusEnum.PENDING, None, [])
+        # Releasing the lock permits the already-admitted transaction to finish.
+        await asyncio.wait_for(stopping, timeout=3)
+        assert api.app.state.runtime_status == 'stopped'
+        state = _events(factory, first)
+        assert state[0] is RecommendationStatusEnum.ACTIVE
+        assert len(state[2]) == 1 and state[2][0]['sequence'] == 13
+        await dispatcher.apply(eligible, points)
+        assert _events(factory, first) == state
+        assert _events(factory, second) == (RecommendationStatusEnum.PENDING, None, [])
+        with factory() as session:
+            assert session.get(Recommendation, second).native_entry_progress is None
+        assert claims == [True] and finished == []
+        assert len(writer_pids) == 1
+
+    asyncio.run(scenario())

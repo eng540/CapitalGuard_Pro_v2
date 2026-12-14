@@ -404,10 +404,16 @@ async def on_shutdown():
     app.state.runtime_status = "stopping"
     log.info("🔌 Application shutdown sequence initiated...")
     app.state.ready = False
-    for task in list(app.state.background_tasks):
+    native_spot = app.state.services.get('native_spot_evidence_owner') if app.state.services else None
+    if native_spot is not None:
+        native_spot.close_admission()
+    tasks = tuple(app.state.background_tasks)
+    for task in tasks:
         task.cancel()
-    if app.state.background_tasks:
-        await asyncio.gather(*app.state.background_tasks, return_exceptions=True)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if native_spot is not None:
+        await native_spot.drain()
     alert_service: AlertService | None = (
         app.state.services.get("alert_service") if app.state.services else None
     )

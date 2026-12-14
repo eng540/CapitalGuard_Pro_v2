@@ -53,6 +53,28 @@ class NativeSpotSequenceDispatch:
         self.lifecycle = lifecycle
         self.read_scope = read_scope
         self.write_scope = write_scope
+        self._closing = False
+        self._writer = None
+
+    def close_admission(self):
+        # Called on the API loop before cancelling the owning probe task.
+        self._closing = True
+
+    async def drain(self):
+        writer = self._writer
+        if writer is not None:
+            # Waiting must not cancel the executor future. A SQL call already
+            # running can still commit, and the service must not report stopped
+            # until its transaction has committed or rolled back and closed.
+            await asyncio.wait((writer,))
+
+    @staticmethod
+    def _observe_writer_result(writer):
+        # If the probe timed out, it no longer awaits this result. Consume the
+        # exception to avoid losing it as an unhandled future; an attached
+        # caller still gets it from its own shielded await.
+        if not writer.cancelled():
+            writer.exception()
 
     @staticmethod
     def _bound_transaction(session):
@@ -76,10 +98,15 @@ class NativeSpotSequenceDispatch:
     async def apply(self, committed, points):
         if not points:
             return
+        loop = asyncio.get_running_loop()
         for item_id, revision in committed:
-            # Each row owns an independent transaction and thread. Cancellation
-            # stops dispatching further rows; the SQL in flight is server-bounded.
-            await asyncio.to_thread(self._apply_sync, item_id, revision, points)
+            if self._closing or (self._writer is not None and not self._writer.done()):
+                return
+            # One independently committed writer at a time. Timing out the
+            # network/probe await does not give another page ownership of it.
+            self._writer = loop.run_in_executor(None, self._apply_sync, item_id, revision, points)
+            self._writer.add_done_callback(self._observe_writer_result)
+            await asyncio.shield(self._writer)
 
     def _apply_sync(self, item_id, revision, points):
         asyncio.run(self._apply_one(item_id, revision, points))
