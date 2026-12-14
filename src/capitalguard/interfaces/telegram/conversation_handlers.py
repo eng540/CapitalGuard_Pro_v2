@@ -34,7 +34,7 @@ from capitalguard.application.services.creation_service import RecommendationVal
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from .ui_texts import build_review_text_with_price
 from .keyboards import (
-    main_creation_keyboard, asset_choice_keyboard, side_market_keyboard,
+    main_creation_keyboard, asset_choice_keyboard, side_market_keyboard, VISUAL_CREATOR_ENTRY_TEXT,
     market_choice_keyboard, order_type_keyboard, review_final_keyboard,
     build_channel_picker_keyboard, CallbackBuilder, CallbackNamespace, CallbackAction,
     ButtonTexts
@@ -312,7 +312,7 @@ async def newrec_entrypoint(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
     menu_message = await update.message.reply_html(
         "🚀 <b>منشئ التوصيات</b>\n\nاختر طريقة الإدخال:",
-        reply_markup=main_creation_keyboard(),
+        reply_markup=main_creation_keyboard(private=getattr(update.effective_chat, "type", None) == "private"),
     )
     context.user_data[CREATION_MENU_CHAT_ID_KEY] = menu_message.chat_id
     context.user_data[CREATION_MENU_MESSAGE_ID_KEY] = menu_message.message_id
@@ -1312,6 +1312,7 @@ def register_conversation_handlers(app: Application):
     creation_conv = ConversationHandler(
         entry_points=[
             CommandHandler("newrec", newrec_entrypoint),
+            MessageHandler(filters.ChatType.PRIVATE & filters.Text([VISUAL_CREATOR_ENTRY_TEXT]), newrec_entrypoint),
             CommandHandler("rec", start_text_input_entrypoint),
             CommandHandler("editor", start_text_input_entrypoint),
             CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),

@@ -1,0 +1,36 @@
+from datetime import datetime, timezone
+from unittest.mock import Mock
+
+from telegram import Chat, Message, Update
+from telegram.ext import ConversationHandler
+
+from capitalguard.interfaces.telegram.commands import get_main_menu_keyboard
+from capitalguard.interfaces.telegram.conversation_handlers import newrec_entrypoint, register_conversation_handlers
+from capitalguard.interfaces.telegram.keyboards import VISUAL_CREATOR_ENTRY_TEXT, main_creation_keyboard, settings
+
+
+def test_analyst_reply_button_routes_to_existing_private_creation_conversation(monkeypatch):
+    monkeypatch.setattr(settings, 'TELEGRAM_WEBHOOK_URL', 'https://example.invalid/deep/bot/webhook')
+    menu = get_main_menu_keyboard(is_analyst=True)
+    assert menu.keyboard[0][0].text == VISUAL_CREATOR_ENTRY_TEXT
+    assert menu.keyboard[0][0].web_app is None
+    trader_labels = {button.text for row in get_main_menu_keyboard().keyboard for button in row}
+    assert VISUAL_CREATOR_ENTRY_TEXT not in trader_labels
+
+    app = Mock()
+    register_conversation_handlers(app)
+    conversation = next(call.args[0] for call in app.add_handler.call_args_list
+                        if isinstance(call.args[0], ConversationHandler)
+                        and call.args[0].name == 'recommendation_creation')
+    entry = next(handler for handler in conversation.entry_points if hasattr(handler, 'filters')
+                 and getattr(handler, 'commands', None) is None and handler.callback is newrec_entrypoint)
+    for chat_type, expected in [('private', True), ('group', False)]:
+        message = Message(10, datetime.now(timezone.utc), Chat(111, chat_type), text=VISUAL_CREATOR_ENTRY_TEXT)
+        assert bool(entry.check_update(Update(7, message=message))) is expected
+
+    signed = main_creation_keyboard(private=True).inline_keyboard[0][0]
+    assert signed.web_app.url == 'https://example.invalid/new'
+    assert not any(button.web_app for row in main_creation_keyboard().inline_keyboard for button in row)
+    assert [row[0].callback_data for row in main_creation_keyboard().inline_keyboard] == [
+        'method_interactive', 'method_quick', 'method_editor', 'method_text',
+    ]

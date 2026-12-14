@@ -168,5 +168,3 @@ def test_bounded_cancel_leaves_clean_state_and_never_retries(sink,launch,operati
     assert _next(later)[0] == 'attempt' and _next(later)[0] == 'held' and _next(later) == 'done'
     assert _logs(sink)[-1] == 'refresh'
     assert _logs(sink).count(operation) == int(style == 'uncertain')
-
-

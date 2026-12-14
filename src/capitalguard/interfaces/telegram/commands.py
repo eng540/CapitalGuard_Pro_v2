@@ -22,6 +22,7 @@ from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandl
 
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .helpers import get_service
+from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .auth import require_active_user, require_analyst_user
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
@@ -41,20 +42,10 @@ log = logging.getLogger(__name__)
 # --- Keyboards Helper ---
 def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False) -> ReplyKeyboardMarkup:
     """Creates the persistent bottom keyboard."""
-    raw_url = settings.TELEGRAM_WEBHOOK_URL
-    if raw_url:
-        parsed = urlparse(raw_url)
-        scheme = "https" if parsed.scheme != "https" else parsed.scheme
-        base_url = f"{scheme}://{parsed.netloc}"
-    else:
-        base_url = "https://127.0.0.1:8000"
-
-    web_app_create_url = f"{base_url}/new"
-    
     keyboard = [[KeyboardButton("/admin")]] if is_admin else []
     
     if is_analyst:
-        keyboard.append([KeyboardButton("🚀 New Signal (Visual)", web_app=WebAppInfo(url=web_app_create_url))])
+        keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT)])
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("/channels")])
     else:
         # Trader shortcuts (the handlers already exist).
