@@ -5,12 +5,12 @@ from tests.test_historical_forwarding_auto_progression import (
 PROJECTION = {"status": "NEEDS_COMPLETION", "canonical": {"asset": None, "direction": "LONG", "entry": "0.0235", "stop_loss": "0.0230", "targets": ["0.0244", "0.0248"], "market": None}}
 
 
-def _duplicate(db_session, batch):
+def _duplicate(db_session, batch, receiver_message_id=8001):
     svc = HistoricalForwardingService()
     dup_batch = svc.start_batch(db_session, channel_catalog_id=batch.channel_catalog_id, requested_by_user_id=77,
                                 expected_source_chat_id=-1007001, mode="SINGLE", max_records=1)
     return svc.stage_message(db_session, batch_id=dup_batch.id, message=ForwardedMessageInput(
-        receiver_chat_id=701, receiver_message_id=8001, forwarding_user_id=77, source_chat_id=-1007001,
+        receiver_chat_id=701, receiver_message_id=receiver_message_id, forwarding_user_id=77, source_chat_id=-1007001,
         source_message_id=7001, source_origin_type="CHANNEL", source_message_timestamp=SOURCE_TIME,
         raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures", metadata={"source_title": "Canonical historical source"}))
 
@@ -32,7 +32,7 @@ def test_new_observation_adopts_the_evidence_less_revision(db_session):
     batch, receipt, revision, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
     first = _duplicate(db_session, batch)
     assert first.validation_status == "STAGED"
-    again = _duplicate(db_session, batch)  # same text, same hash, the earlier revision never got evidence
+    again = _duplicate(db_session, batch, receiver_message_id=8002)  # a new Telegram delivery of the same source
     assert again.validation_status == "STAGED"
     rev = db_session.execute(select(HistoricalMessageRevision).where(
         HistoricalMessageRevision.content_hash == again.content_hash)).scalar_one()

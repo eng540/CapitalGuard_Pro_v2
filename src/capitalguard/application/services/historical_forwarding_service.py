@@ -101,6 +101,7 @@ class ForwardingPreview:
     duplicate_records: int
     hidden_origin_records: int
     manifest: dict[str, Any]
+    trace_ref: str | None = None
 
 
 class _StaticCandleProvider:
@@ -720,6 +721,7 @@ class HistoricalForwardingService:
             duplicate_records=len(duplicates),
             hidden_origin_records=len(hidden),
             manifest=manifest,
+            trace_ref=batch.batch_ref,
         )
 
     def apply_preview_decision(

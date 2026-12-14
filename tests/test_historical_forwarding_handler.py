@@ -85,3 +85,11 @@ def test_staged_forward_shares_transport_evidence_without_direct_metadata():
                                if key not in ('intake_mode', 'source_title', 'source_username')}
     assert staged.metadata['origin_author_signature'] == 'fixture author'
     assert staged.metadata['media']['media_unique_id'] == 'large-u'
+
+
+def test_intake_trace_uses_only_existing_opaque_batch_ref():
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _intake_trace_suffix
+    ref = 'HIMP-0123456789ABCDEF12345678'
+    assert _intake_trace_suffix(ref).endswith(f'<code>{ref}</code>')
+    assert _intake_trace_suffix(ref, html=False).endswith(ref)
+    assert _intake_trace_suffix('<raw input>') == _intake_trace_suffix(31) == ''

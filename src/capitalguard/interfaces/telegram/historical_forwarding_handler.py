@@ -531,6 +531,14 @@ def closed_label_and_warnings(record, semantic_projection):
     return closed, warnings
 
 
+def _intake_trace_suffix(trace_ref, *, html: bool = True) -> str:
+    # Only platform-generated opaque batch refs, never Telegram IDs or input text.
+    if not isinstance(trace_ref, str) or re.fullmatch(r"HIMP-[0-9A-F]{24}", trace_ref) is None:
+        return ""
+    safe = f"<code>{trace_ref}</code>" if html else trace_ref
+    return f"\n\nمرجع الاستلام: {safe}"
+
+
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     batch_id = data.get("batch_id")
@@ -884,7 +892,9 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 )
             if _cancel.is_set():
                 raise RuntimeError("finalize cancelled after timeout")
-            return summary_view.text, summary_view.reply_markup
+            trace_ref = getattr(preview, "trace_ref", None)
+            suffix = _intake_trace_suffix(trace_ref)
+            return summary_view.text + suffix, summary_view.reply_markup
 
     try:
         text, markup = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
@@ -2655,7 +2665,8 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
             f"source_message={receipt.source_message_id}\n"
             f"receipt_id={receipt.id}"
         )
-    await message.reply_text(reply)
+    trace = _intake_trace_suffix(getattr(batch, "batch_ref", None), html=False)
+    await message.reply_text(reply + trace)
     if batch and (batch.metadata_json or {}).get("mode") == "SINGLE":   # the mode lives on the batch (start_batch), not on the receipt
         preview = HistoricalForwardingService().preview_batch(db_session, batch_id=batch_id)
         await message.reply_text(

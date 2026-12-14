@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from capitalguard.application.services.historical_forwarding_service import ForwardedMessageInput, HistoricalForwardingService
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeService
@@ -11,7 +11,16 @@ from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog, HistoricalForwardReceipt, HistoricalImportBatch, HistoricalMessageRevision, User,
 )
-from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
+from tests.test_pg_locking import engine, pytestmark  # noqa: F401
+from sqlalchemy.orm import sessionmaker
+
+
+@pytest.fixture
+def factory(engine):
+    # Existing guard validated the test cluster before this fixture executes.
+    with engine.begin() as session:
+        session.execute(text('TRUNCATE users, scoped_identity_counters, temporal_forward_decisions, web_command_audit CASCADE'))
+    return sessionmaker(bind=engine, expire_on_commit=False)
 
 
 def _rows(session, model):
