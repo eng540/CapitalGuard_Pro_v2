@@ -72,7 +72,7 @@ The existing batch list and detail can recover a result when the user recognizes
 | Input | Current registered owner | Isolated contract |
 |---|---|---|
 | Ordinary private channel forward | Direct historical handler | One owned `AUTO` batch/receipt and temporal decision; replayed receiver message produces no second stored effect. |
-| Private channel forward during `/historical_forward_start` or `/historical_forward_one` | Historical staging conversation | One owned `BATCH` or `SINGLE` receipt. No Direct write or legacy parser fallback. `SINGLE` ends staging; a redelivery then reaches the ordinary handler, which refuses the already-owned staged receipt without another write. |
+| Private channel forward during `/historical_forward_start` or `/historical_forward_one` | Historical staging conversation | One owned `BATCH` or `SINGLE` receipt. No Direct write or legacy parser fallback. `SINGLE` ends staging; the ordinary handler recognizes an exact redelivery from the owned committed receipt before invoking the reader. A new receiver message is evaluated normally, even if the source and text match. |
 | Authenticated Historical or SmartDropzone submit | Shared Web mutation and Core write route | Same actor, operation key and payload resolve to one batch; a missing key is refused before writing. |
 
 A pending channel-linking conversation has precedence over historical intake for its matching forward. Input formats, page aliases, review and retry operations are not additional create routes in this table. This is the tested repository behavior, not a complete business inventory or a live delivery claim.

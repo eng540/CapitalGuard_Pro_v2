@@ -1276,6 +1276,10 @@ async def direct_historical_forward_handler(
 
     details = _origin_details(message)
     forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
+    if HistoricalForwardingService().is_finished_single_redelivery(db_session, forwarded_input):
+        # A previous SINGLE transaction already owns this exact receiver update.
+        # Do not read, stage, finalize or send a second result through Direct.
+        return
     decision = None
     ai_url = None
     live_rec = None

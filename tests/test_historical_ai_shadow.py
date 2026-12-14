@@ -225,6 +225,7 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
     from types import SimpleNamespace
     from capitalguard.application.services.historical_ai_routing import RoutingDecision, AI_PARSED
 
+    monkeypatch.setattr(h.HistoricalForwardingService, "is_finished_single_redelivery", lambda *args: False)
     raw = inspect.unwrap(h.direct_historical_forward_handler)
     local_probe = PARSER.parse(BARE)
     decision = RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", local_probe.data, failure_class)

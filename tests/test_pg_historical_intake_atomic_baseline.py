@@ -572,14 +572,9 @@ def test_real_telegram_dispatch_stores_one_owned_receipt_in_the_selected_ingress
 
     asyncio.run(run())
     assert escaped == []
+    assert errors == []
     if expected_mode == 'SINGLE':
-        # The single conversation has ended. The ordinary route receives the redelivery,
-        # but the stored staged receipt fences it from creating a competing effect.
-        from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
-        assert len(errors) == 1 and isinstance(errors[0], HistoricalSignalValidationError)
-        assert reader.await_count == 1
-    else:
-        assert errors == []
+        assert reader.await_count == 0
     with factory() as session:
         batch = session.scalar(select(HistoricalImportBatch))
         receipt = session.scalar(select(HistoricalForwardReceipt))
@@ -590,3 +585,17 @@ def test_real_telegram_dispatch_stores_one_owned_receipt_in_the_selected_ingress
         assert _rows(session, HistoricalMessageRevision) == 1
         assert _rows(session, TemporalForwardDecision) == (1 if expected_mode == 'AUTO' else 0)
     assert presentation.await_count == (1 if expected_mode == 'AUTO' else 0)
+    if expected_mode == 'SINGLE':
+        from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+
+        # A colliding receiver id with different content is not a quiet replay.
+        asyncio.run(app.process_update(update(51, 'different synthetic content', forward=True)))
+        assert len(errors) == 1 and isinstance(errors.pop(), HistoricalSignalValidationError)
+        assert reader.await_count == 0
+        # New receiver update, same source and text: it must reach the current
+        # Direct contract rather than being suppressed as transport redelivery.
+        asyncio.run(app.process_update(update(52, 'synthetic forwarded fixture', forward=True)))
+        assert errors == [] and escaped == [] and reader.await_count == 1
+        with factory() as session:
+            assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == 2
+            assert session.scalar(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.receiver_message_id == 52)) is not None

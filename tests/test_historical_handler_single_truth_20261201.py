@@ -61,6 +61,7 @@ class Env:
 
         monkeypatch.setattr(h, "FrictionlessIngestionService", Svc)
         monkeypatch.setattr(h, "_origin_details", lambda m: {"source_chat_id": -100, "source_title": "T", "source_username": None})
+        monkeypatch.setattr(h.HistoricalForwardingService, "is_finished_single_redelivery", lambda *args: False)
         monkeypatch.setattr(h, "_forwarded_input", lambda m, user_id, details: SimpleNamespace(raw_text=text, source_message_timestamp=None, metadata={"media": media} if media else {}))
 
         async def mat(session, user, receipt, image_result=None):

@@ -501,6 +501,28 @@ class HistoricalForwardingService:
             logger.warning("plan cap shadow check skipped: error_type=%s", type(exc).__name__)
             return None
 
+    def is_finished_single_redelivery(self, session, message: ForwardedMessageInput) -> bool:
+        """Recognize an already handled private receiver message, not a source re-forward."""
+        if not message.forwarding_user_id:
+            return False
+        batch = session.execute(select(HistoricalImportBatch).join(
+            HistoricalForwardReceipt, HistoricalForwardReceipt.batch_id == HistoricalImportBatch.id,
+        ).where(
+            HistoricalImportBatch.requested_by_user_id == message.forwarding_user_id,
+            HistoricalImportBatch.source_kind == self.SOURCE_KIND,
+            HistoricalForwardReceipt.forwarding_user_id == message.forwarding_user_id,
+            HistoricalForwardReceipt.receiver_chat_id == message.receiver_chat_id,
+            HistoricalForwardReceipt.receiver_message_id == message.receiver_message_id,
+        )).scalar_one_or_none()
+        if batch is None or (batch.metadata_json or {}).get("mode") != "SINGLE" or batch.status == "STAGING":
+            return False
+        return self._existing_stage_receipt(
+            session, batch=batch, message=message, source_chat_id=self._normalize_chat_id(message.source_chat_id),
+            revision=max(0, int(message.source_message_revision or 0)),
+            content_hash=self._source_content_hash(message.raw_text, dict(message.metadata or {})),
+            origin_type=str(message.source_origin_type or "UNKNOWN").upper(),
+        ) is not None
+
     def _existing_stage_receipt(self, session, *, batch, message, source_chat_id, revision, content_hash, origin_type):
         """Read only this actor's candidates; an opaque collision never returns another receipt."""
         owner = HistoricalForwardReceipt.forwarding_user_id == message.forwarding_user_id

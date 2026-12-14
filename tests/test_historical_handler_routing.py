@@ -19,6 +19,7 @@ GOOD = {"status": "success", "data": {"asset": "ETHUSDT", "side": "LONG", "entry
 class Env:
     def __init__(self, monkeypatch, text, ai=None, media=None, image=None):
         self.replies, self.staged, self.discovered, self.quoted = [], [], [], []
+        monkeypatch.setattr(h.HistoricalForwardingService, "is_finished_single_redelivery", lambda *args: False)
         env = self
 
         class Msg:
