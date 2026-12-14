@@ -1,9 +1,11 @@
 """The private bot launch reaches the existing Mini App and real paper guards."""
 import json
+from copy import copy
 from unittest.mock import Mock
 
 import httpx
 import pytest
+from starlette.datastructures import State
 
 from capitalguard.application.services.creation_service import CreationService
 from capitalguard.domain.entities import UserType
@@ -26,7 +28,8 @@ async def test_private_button_same_app_signed_preview_then_one_paper_save(factor
     service.native_spot_paper_analyst = 111
     # Keep venue dispatch and all post-commit tasks detached from this local test.
     monkeypatch.setattr(service, 'schedule_activation_after_commit', Mock())
-    monkeypatch.setattr(app.state, 'services', {'creation_service': service}, raising=False)
+    isolated_app = copy(app)
+    isolated_app.state = State({'services': {'creation_service': service}})
     monkeypatch.setattr(webapp, 'session_scope', factory.begin)
     monkeypatch.setattr(webapp.settings, 'TELEGRAM_BOT_TOKEN', TOK)
     monkeypatch.setattr(webapp.settings, 'API_KEY', 'disposable-key')
@@ -42,7 +45,7 @@ async def test_private_button_same_app_signed_preview_then_one_paper_save(factor
     assert launch_url == 'https://disposable.invalid/new'
     assert not any(button.web_app for row in get_main_menu_keyboard().keyboard for button in row)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://disposable.invalid') as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=isolated_app), base_url='https://disposable.invalid') as client:
         page = await client.get(launch_url)
         assert page.status_code == 200 and '/static/paper_breakout.js' in page.text
         assert 'id="paper-breakout" hidden' in page.text and 'telegram-web-app.js' in page.text
@@ -56,6 +59,12 @@ async def test_private_button_same_app_signed_preview_then_one_paper_save(factor
         wrong_actor = _sign({**_fields(), 'user': json.dumps({'id': 222})})
         assert not (await client.post(preview, json={**body, 'initData': wrong_actor})).json()['ok']
         assert not (await client.post(preview, json={**body, 'channel_ids': [-100123]})).json()['ok']
+        with factory.begin() as session:
+            UserRepository(session).find_by_telegram_id(111).is_active = False
+        inactive = (await client.post(preview, json=body)).json()
+        assert not inactive['ok'] and 'active paper analyst' in inactive['error']['message']
+        with factory.begin() as session:
+            UserRepository(session).find_by_telegram_id(111).is_active = True
         data = (await client.post(preview, json=body)).json()['preview']
         assert data['paper_only'] and data['order_type'] == 'BREAKOUT'
         assert data['publication'] == {'state': 'NOT_QUEUED', 'eligible_channel_count': 0}

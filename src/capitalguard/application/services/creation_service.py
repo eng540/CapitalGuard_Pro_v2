@@ -474,10 +474,10 @@ class CreationService:
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
         paper_only = explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False)
         if paper_only:
-            if not user.is_active:
-                raise RecommendationValidationError('An active paper analyst is required.')
             if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
                 raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
+            if not user.is_active:
+                raise RecommendationValidationError('An active paper analyst is required.')
             if (market, asset) != ('Spot', 'BTCUSDT'):
                 raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
