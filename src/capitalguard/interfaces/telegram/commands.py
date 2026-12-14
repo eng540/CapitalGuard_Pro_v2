@@ -62,18 +62,24 @@ def keyboard_for_menu(menu):
     return get_main_menu_keyboard(menu.analyst, menu.owner, test_layout=True)
 
 
-async def _dispatch_menu(update, context, dispatch):
+async def _dispatch_menu(update, context, account, dispatch):
     user = role_menu.private_user(update)
-    if user is None or not role_menu.is_test_menu_actor(user.id):
+    if user is None:
         await dispatch(role_menu.Menu(), None)
+        return
+    if not role_menu.is_test_menu_actor(user.id):
+        # Every user's authenticated private reply can show their role menu.
+        # Keep provider-side command writes limited to existing legacy scope.
+        menu = role_menu.menu_for(update, account)
+        await dispatch(menu, keyboard_for_menu(menu))
         return
     await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
 
 
-async def _reply_with_menu(update, context, text, *, baseline_markup=None):
+async def _reply_with_menu(update, context, text, *, account=None, baseline_markup=None):
     async def dispatch(menu, markup):
         await update.message.reply_html(text(menu) if callable(text) else text, reply_markup=markup if markup is not None else baseline_markup)
-    await _dispatch_menu(update, context, dispatch)
+    await _dispatch_menu(update, context, account, dispatch)
 
 
 def get_portfolio_inline_keyboard() -> InlineKeyboardMarkup:
@@ -221,12 +227,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
                 reply = f"⚠️ {_h(result.get('error'))}"
         except Exception:
             reply = "❌ Invalid link."
-        await _reply_with_menu(update, context, reply,
+        await _reply_with_menu(update, context, reply, account=db_user,
                                baseline_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         return
 
     # 5. Welcome Message
-    if not role_menu.is_test_menu_update(update):
+    if role_menu.private_user(update) is None:
         is_analyst = (db_user.user_type == UserType.ANALYST)
         is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
         role_title = "محلل 🎓" if is_analyst else "متداول 💼"
@@ -243,7 +249,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         role_title = 'محلل 🎓' if menu.analyst else 'متداول 💼' if menu.trader else 'غير محدد'
         return (f'✅ <b>تم تفعيل الوصول</b>\n👤 الحساب: <b>{_h(user.first_name)}</b>\n'
                 f'🔰 الدور: <b>{role_title}</b>\n\nجاهز لإدارة محفظتك.')
-    await _reply_with_menu(update, context, welcome)
+    await _reply_with_menu(update, context, welcome, account=db_user)
 
 
 @uow_transaction
@@ -279,11 +285,8 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
             "/channels — إدارة القنوات",
             "/events &lt;id&gt; — أحداث توصية محددة",
             "/analyst_profile — عرض/تعديل ملف المحلل",
-            "أرسل أي Forward من قناة — Historical Candidate تلقائيًا",
-            "/historical_forward_start CODE — بدء دفعة مراجعة تاريخية مضبوط",
             "/historical_forward_one CODE — استقبال رسالة واحدة مضبوط",
             "/historical_forward_finish — إنشاء Dry-Run",
-            "/historical_forward_status — حالة الدفعة الحالية",
             "/historical_forward_cancel — إلغاء staging دون إدخال بيانات",
         ])
     else:
@@ -336,7 +339,7 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
             await context.bot.send_message(chat_id=user.id, text='🎉 <b>Verified!</b> Welcome to CapitalGuard.',
                                            parse_mode='HTML', reply_markup=markup if markup is not None else
                                            get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
-        await _dispatch_menu(update, context, dispatch)
+        await _dispatch_menu(update, context, db_user, dispatch)
     else:
         if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
             await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
@@ -504,12 +507,12 @@ CHANNELS_EMPTY_TEXT = (
 async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
     if not channels:
-        await _reply_with_menu(update, context, CHANNELS_EMPTY_TEXT, baseline_markup=get_main_menu_keyboard(True))
+        await _reply_with_menu(update, context, CHANNELS_EMPTY_TEXT, account=db_user, baseline_markup=get_main_menu_keyboard(True))
         return
     lines = ["<b>📡 Linked Channels:</b>"]
     for ch in channels:
         lines.append(f"• {_h(ch.title)} ({'Active' if ch.is_active else 'Inactive'})")
-    await _reply_with_menu(update, context, "\n".join(lines), baseline_markup=get_main_menu_keyboard(True))
+    await _reply_with_menu(update, context, "\n".join(lines), account=db_user, baseline_markup=get_main_menu_keyboard(True))
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
     """Parse `key=value | key=value` profile edits without accepting unknown fields."""
