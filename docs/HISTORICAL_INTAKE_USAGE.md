@@ -66,3 +66,13 @@ No production cutover is established by this change. Release approval still requ
 ### Recovering after storage loss (design only)
 
 The existing batch list and detail can recover a result when the user recognizes a committed batch. They do not automatically identify the result of an unresolved submit whose key is gone. A future pre-issued resume reference would be minted before any intake write, owned by the authenticated actor, kept out of URLs/logs, and located through an authenticated resume action. On first submit it would bind to the exact validated request and use the existing keyed write path. On repeat it would return the existing owned batch for the same request or refuse a different request. Do not store raw draft text as part of this design. Cross-session discovery needs approval for which pending metadata is retained, the expiry window, and what happens to unresolved or completed references at expiry; a lost reference alone is never permission to create a new batch. No new endpoint, storage, retention period, or automatic resend is proposed for this increment.
+
+## Verified ingress boundaries
+
+| Input | Current registered owner | Isolated contract |
+|---|---|---|
+| Ordinary private channel forward | Direct historical handler | One owned `AUTO` batch/receipt and temporal decision; replayed receiver message produces no second stored effect. |
+| Private channel forward during `/historical_forward_start` or `/historical_forward_one` | Historical staging conversation | One owned `BATCH` or `SINGLE` receipt. No Direct write or legacy parser fallback. `SINGLE` ends staging; a redelivery then reaches the ordinary handler, which refuses the already-owned staged receipt without another write. |
+| Authenticated Historical or SmartDropzone submit | Shared Web mutation and Core write route | Same actor, operation key and payload resolve to one batch; a missing key is refused before writing. |
+
+A pending channel-linking conversation has precedence over historical intake for its matching forward. Input formats, page aliases, review and retry operations are not additional create routes in this table. This is the tested repository behavior, not a complete business inventory or a live delivery claim.

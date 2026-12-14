@@ -502,3 +502,91 @@ def test_direct_telegram_batch_is_recoverable_from_owned_web_reads_without_a_rep
         for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, TemporalForwardDecision):
             assert _rows(session, model) == 1
         assert _rows(session, WebCommandAudit) == 0
+
+
+@pytest.mark.parametrize('command,expected_mode', [(None, 'AUTO'), ('historical_forward_start', 'BATCH'), ('historical_forward_one', 'SINGLE')])
+def test_real_telegram_dispatch_stores_one_owned_receipt_in_the_selected_ingress(factory, monkeypatch, command, expected_mode):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from sqlalchemy.orm import scoped_session
+    from telegram import Message, Update, User as BotUser
+    from telegram.ext import Application, MessageHandler, filters
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.models import TemporalForwardDecision
+    from capitalguard.interfaces.telegram import channel_linking_handler, forward_parsing_handler
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hist
+
+    suffix = {'AUTO': 12, 'BATCH': 13, 'SINGLE': 14}[expected_mode]
+    origin = -10031000 - suffix
+    channel_code = f'CH-D-ROUTES-{suffix}'
+    with factory.begin() as session:
+        user = _actor(session)
+        owner, actor_id = user.telegram_user_id, user.id
+        session.add(ChannelCatalog(telegram_channel_id=origin, title='Fixture', public_ref=f'D-ROUTES-{suffix}', channel_code=channel_code))
+    monkeypatch.setattr(uow, 'SessionScoped', scoped_session(factory))
+    monkeypatch.setattr(Message, 'reply_text', AsyncMock())
+    monkeypatch.setattr(hist, '_materialize_historical_content', AsyncMock())
+    presentation = AsyncMock()
+    monkeypatch.setattr(hist, '_queue_direct_intake_result', presentation)
+    monkeypatch.setattr(hist, 'single_truth_live', lambda: True)
+    monkeypatch.setenv('AI_SERVICE_URL', 'https://fixture.invalid')
+    monkeypatch.setattr(hist, 'make_reader_call', lambda _actor: None)
+    reader = AsyncMock(return_value=(
+        hist.RoutingDecision('FIXTURE', True, 'PARSED', 'single_truth', {'asset': 'BTCUSDT', 'entry': 100}), None,
+    ))
+    monkeypatch.setattr(hist, 'route_text_single_truth', reader)
+    app = Application.builder().token('123:synthetic-fixture').build()
+    app.bot._bot_user = BotUser(id=1, first_name='Fixture', is_bot=True, username='fixture_bot')
+    app._initialized = True
+    escaped, errors = [], []
+
+    async def unexpected(update, context):
+        escaped.append(update.update_id)
+
+    async def error(update, context):
+        errors.append(context.error)
+
+    channel_linking_handler.register_channel_linking_handler(app)
+    hist.register_historical_forwarding_handlers(app)
+    forward_parsing_handler.register_forward_parsing_handlers(app)
+    app.add_handler(MessageHandler(filters.FORWARDED, unexpected), group=2)
+    app.add_error_handler(error)
+
+    def update(seq, text_value, *, forward):
+        msg = {'message_id': seq, 'date': 1767225600, 'chat': {'id': owner, 'type': 'private'},
+               'from': {'id': owner, 'is_bot': False, 'first_name': 'Fixture'}, 'text': text_value}
+        if forward:
+            msg['forward_origin'] = {'type': 'channel', 'date': 1735689600,
+                                     'chat': {'id': origin, 'type': 'channel', 'title': 'Fixture'}, 'message_id': 73}
+        else:
+            msg['entities'] = [{'type': 'bot_command', 'offset': 0, 'length': len(text_value.split()[0])}]
+        return Update.de_json({'update_id': seq, 'message': msg}, app.bot)
+
+    async def run():
+        if command:
+            await app.process_update(update(50, f'/{command} {channel_code}', forward=False))
+        await app.process_update(update(51, 'synthetic forwarded fixture', forward=True))
+        assert errors == [] and escaped == []
+        assert reader.await_count == (1 if expected_mode == 'AUTO' else 0)
+        await app.process_update(update(51, 'synthetic forwarded fixture', forward=True))
+
+    asyncio.run(run())
+    assert escaped == []
+    if expected_mode == 'SINGLE':
+        # The single conversation has ended. The ordinary route receives the redelivery,
+        # but the stored staged receipt fences it from creating a competing effect.
+        from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+        assert len(errors) == 1 and isinstance(errors[0], HistoricalSignalValidationError)
+        assert reader.await_count == 1
+    else:
+        assert errors == []
+    with factory() as session:
+        batch = session.scalar(select(HistoricalImportBatch))
+        receipt = session.scalar(select(HistoricalForwardReceipt))
+        assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == 1
+        assert batch.requested_by_user_id == receipt.forwarding_user_id == actor_id
+        assert batch.metadata_json['mode'] == expected_mode and receipt.batch_id == batch.id
+        assert (receipt.receiver_message_id, receipt.source_message_id) == (51, 73)
+        assert _rows(session, HistoricalMessageRevision) == 1
+        assert _rows(session, TemporalForwardDecision) == (1 if expected_mode == 'AUTO' else 0)
+    assert presentation.await_count == (1 if expected_mode == 'AUTO' else 0)
