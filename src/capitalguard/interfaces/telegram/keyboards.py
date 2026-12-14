@@ -10,6 +10,7 @@ import asyncio
 from decimal import Decimal
 from typing import List, Iterable, Set, Optional, Any, Dict, Tuple, Union
 from enum import Enum
+from urllib.parse import urlparse
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from capitalguard.config import settings
@@ -593,18 +594,25 @@ def build_confirmation_keyboard(
         InlineKeyboardButton(cancel_text, callback_data=cancel_cb), 
     ]])
 
-def main_creation_keyboard() -> InlineKeyboardMarkup:
-    """✅ WEBAPP SUPPORT: Updated with WebApp button as first option."""
-    base_url = settings.TELEGRAM_WEBHOOK_URL.rsplit('/', 2)[0] if settings.TELEGRAM_WEBHOOK_URL else "https://YOUR_DOMAIN"
-    web_app_url = f"{base_url}/static/create_trade.html"
+VISUAL_CREATOR_ENTRY_TEXT = "🚀 New Signal (Visual)"
 
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🖥️ Visual Creator (Web App)", web_app=WebAppInfo(url=web_app_url))],
+
+def main_creation_keyboard(*, private: bool = False) -> InlineKeyboardMarkup:
+    """Only private analyst chats get the signed inline Mini App launcher."""
+    rows = []
+    if private:
+        host = urlparse(settings.TELEGRAM_WEBHOOK_URL or "").netloc
+        if host:
+            rows.append([InlineKeyboardButton(
+                "🖥️ Visual Creator (Web App)", web_app=WebAppInfo(url=f"https://{host}/new"),
+            )])
+    rows.extend([
         [InlineKeyboardButton("💬 Interactive Builder", callback_data="method_interactive")],
         [InlineKeyboardButton("⚡️ Quick Command", callback_data="method_quick")],
         [InlineKeyboardButton("📋 Text Editor Paste", callback_data="method_editor")],
         [InlineKeyboardButton("📝 نص التوصية", callback_data="method_text")],
     ])
+    return InlineKeyboardMarkup(rows)
 
 def asset_choice_keyboard(recent_assets: List[str]) -> InlineKeyboardMarkup:
     buttons = [InlineKeyboardButton(asset, callback_data=f"asset_{asset}") for asset in recent_assets]

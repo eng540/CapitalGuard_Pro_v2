@@ -15,6 +15,7 @@ from capitalguard.infrastructure.db.repository import RecommendationRepository, 
 from capitalguard.interfaces.api.main import app
 from capitalguard.interfaces.api.routers import webapp
 from capitalguard.interfaces.telegram.commands import get_main_menu_keyboard
+from capitalguard.interfaces.telegram.keyboards import VISUAL_CREATOR_ENTRY_TEXT, main_creation_keyboard
 from tests.test_b4a_webapp_hash_compare import TOK, _fields, _sign
 from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
 
@@ -41,7 +42,9 @@ async def test_private_button_same_app_signed_preview_then_one_paper_save(factor
             user.is_active = True
 
     keyboard = get_main_menu_keyboard(is_analyst=True, is_admin=True)
-    launch_url = keyboard.keyboard[0][0].web_app.url
+    assert keyboard.keyboard[0][0].text == VISUAL_CREATOR_ENTRY_TEXT
+    assert keyboard.keyboard[0][0].web_app is None
+    launch_url = main_creation_keyboard(private=True).inline_keyboard[0][0].web_app.url
     assert launch_url == 'https://disposable.invalid/new'
     assert not any(button.web_app for row in get_main_menu_keyboard().keyboard for button in row)
 
