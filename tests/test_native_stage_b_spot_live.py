@@ -109,3 +109,35 @@ async def test_same_socket_extension_never_jumps_a_sequence(sequences, expected)
     owner._generation = 1
     await owner._continue_verified_stream(Socket(), source, ((42, 'revision'),), points)
     assert captured == ([expected, expected] if expected else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['snapshot', 'network', 'snapshot_unconfirmed_finish'])
+async def test_only_confirmed_pre_network_claim_can_finalize_on_db_failure(monkeypatch, stage):
+    from sqlalchemy.exc import OperationalError
+
+    finished, network = [], []
+
+    class Gate:
+        def claim(self):
+            return 'owned-token'
+
+        def finish(self, claim, delay):
+            finished.append((claim, delay))
+            return stage != 'snapshot_unconfirmed_finish'
+
+    class Dispatch:
+        def snapshot(self):
+            if stage.startswith('snapshot'):
+                raise OperationalError('read', {}, RuntimeError())
+            return ((1, 'revision'),)
+
+    async def observe(self, client, eligible=None):
+        network.append(True)
+        raise OperationalError('write', {}, RuntimeError())
+
+    monkeypatch.setattr(live.LiveSpotEvidenceOwner, '_observe', observe)
+    owner = live.LiveSpotEvidenceOwner(Gate(), Dispatch())
+    assert await owner.probe_once(None) is False
+    assert finished == ([] if stage == 'network' else [('owned-token', 60)])
+    assert network == ([True] if stage == 'network' else [])

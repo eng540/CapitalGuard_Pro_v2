@@ -1,5 +1,9 @@
 """Sequence evidence for the existing native Spot evaluator, not an execution clock."""
+import asyncio
 from dataclasses import replace
+
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from capitalguard.application.services.native_stage_b_input import parse_stage_b_trade
 from capitalguard.application.services.native_stage_b_recovery import (
@@ -50,11 +54,19 @@ class NativeSpotSequenceDispatch:
         self.read_scope = read_scope
         self.write_scope = write_scope
 
+    @staticmethod
+    def _bound_transaction(session):
+        if session.get_bind().dialect.name != 'postgresql':
+            raise SQLAlchemyError('Native Spot sequence requires PostgreSQL')
+        session.execute(text("SET LOCAL statement_timeout = '1s'"))
+        session.execute(text("SET LOCAL lock_timeout = '250ms'"))
+
     def snapshot(self):
         from sqlalchemy import select
         from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
 
         with self.read_scope() as session:
+            self._bound_transaction(session)
             return tuple(session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision)
                 .where(Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
                        Recommendation.native_order_kind == 'BREAKOUT', Recommendation.is_shadow.is_(False),
@@ -62,30 +74,37 @@ class NativeSpotSequenceDispatch:
                 .order_by(Recommendation.id)).tuples().all())
 
     async def apply(self, committed, points):
-        from sqlalchemy.exc import SQLAlchemyError
-
         if not points:
             return
         for item_id, revision in committed:
-            try:
-                with self.write_scope() as session:
-                    rec = self.lifecycle.repo.get(session, item_id)
-                    if rec is None or rec.native_acceptance_revision != revision:
-                        continue
-                    progress = rec.native_entry_progress
-                    if progress is None:
-                        await self.lifecycle.bind_native_spot_sequence(session, item_id, revision=revision, fence=points[-1])
-                        continue
-                    if not isinstance(progress, dict):
-                        continue
-                    evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
-                                                      self.lifecycle._native_stage_b_point_record)
-                    if evidence is None:
-                        continue
-                    _, stored, window, suffix = evidence
-                    await self.lifecycle.stage_native_stage_b(session, item_id, revision=revision,
-                                                             evidence_item_id=item_id, stored=stored,
-                                                             window=window, points=suffix)
-            except SQLAlchemyError:
-                # A conflicting or unavailable row must not stop another acceptance.
-                continue
+            # Each row owns an independent transaction and thread. Cancellation
+            # stops dispatching further rows; the SQL in flight is server-bounded.
+            await asyncio.to_thread(self._apply_sync, item_id, revision, points)
+
+    def _apply_sync(self, item_id, revision, points):
+        asyncio.run(self._apply_one(item_id, revision, points))
+
+    async def _apply_one(self, item_id, revision, points):
+        try:
+            with self.write_scope() as session:
+                self._bound_transaction(session)
+                rec = self.lifecycle.repo.get(session, item_id)
+                if rec is None or rec.native_acceptance_revision != revision:
+                    return
+                progress = rec.native_entry_progress
+                if progress is None:
+                    await self.lifecycle.bind_native_spot_sequence(session, item_id, revision=revision, fence=points[-1])
+                    return
+                if not isinstance(progress, dict):
+                    return
+                evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
+                                                  self.lifecycle._native_stage_b_point_record)
+                if evidence is None:
+                    return
+                _, stored, window, suffix = evidence
+                await self.lifecycle.stage_native_stage_b(session, item_id, revision=revision,
+                                                         evidence_item_id=item_id, stored=stored,
+                                                         window=window, points=suffix)
+        except SQLAlchemyError:
+            # A conflicting or unavailable row must not stop another acceptance.
+            return

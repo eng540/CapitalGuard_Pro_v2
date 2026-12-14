@@ -1178,11 +1178,18 @@ class LifecycleService:
         if (rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
                 or rec.native_order_kind != 'BREAKOUT' or rec.native_price_policy != 'WRITTEN_FIXED'
                 or rec.market != 'Spot' or not revision or rec.native_acceptance_revision != revision
-                or rec.native_entry_progress is not None or not is_native_spot_sequence_fence(fence, rec.asset)):
+                or rec.native_entry_progress is not None or not is_native_spot_sequence_fence(fence, rec.asset)
+                or self._native_spot_has_external_publication(session, item_id)):
             return False
         rec.native_entry_progress = {'sequence_fence': {'revision': revision, 'point': self._native_stage_b_point_record(fence)}}
         session.info.setdefault('stage_b_sequence_binds', {})[item_id] = session.get_transaction()
         return True
+
+    def _native_spot_has_external_publication(self, session, item_id):
+        from capitalguard.infrastructure.db.models import PublicationDelivery
+
+        return bool(self.repo.get_published_messages(session, item_id) or session.query(PublicationDelivery.id)
+                    .filter_by(recommendation_id=item_id).first())
 
     @staticmethod
     def _native_stage_b_point_record(point):
@@ -1234,6 +1241,7 @@ class LifecycleService:
             if (rec.market != 'Spot' or rec.native_order_kind != 'BREAKOUT'
                     or not is_native_spot_sequence_fence(stored.original.prior, rec.asset)
                     or not isinstance(previous, dict)
+                    or self._native_spot_has_external_publication(session, item_id)
                     or session.info.get('stage_b_sequence_binds', {}).get(item_id) is session.get_transaction()):
                 return False
             fence_marker = {'revision': revision, 'point': point_record(stored.original.prior)}

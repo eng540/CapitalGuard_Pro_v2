@@ -533,6 +533,8 @@ class CreationService:
         order_type = OrderTypeEnum.LIMIT if native else OrderTypeEnum[explicit_order]
         leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
+        if native and getattr(self, 'native_spot_sequence_only', False) and target_channel_ids:
+            raise RecommendationValidationError('Paper-only native Spot recommendations cannot publish to channels.')
         if target_channel_ids:
             active_channel_ids = {
                 channel.telegram_channel_id

@@ -86,3 +86,42 @@ def test_uncommitted_or_relatched_recommendation_cannot_bind_sampled_horizon(fac
     with factory() as session:
         assert session.get(Recommendation, rid).native_entry_progress is None
     assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+
+
+def test_external_outbox_intent_holds_native_paper_case(factory):
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+
+    rid = _accept(factory)
+    dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+        session.add(PublicationDelivery(recommendation_id=rid, telegram_channel_id=-100100,
+                                        idempotency_key='fixture:existing-publication'))
+    frozen = dispatcher.snapshot()
+    assert frozen and frozen[0][0] == rid
+    asyncio.run(dispatcher.apply(frozen, (_point(10, '97'), _point(11, '103'))))
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress is None
+        assert session.query(PublicationDelivery).filter_by(recommendation_id=rid).count() == 1
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+
+
+def test_locked_recommendation_does_not_stall_the_api_loop(factory):
+    rid = _accept(factory)
+    dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    selection = dispatcher.snapshot()
+    assert selection
+
+    async def while_locked():
+        pending = asyncio.create_task(dispatcher.apply(selection, (_point(10, '97'),)))
+        await asyncio.sleep(0.02)
+        assert not pending.done()
+        await asyncio.wait_for(pending, timeout=2)
+
+    with factory.begin() as holder:
+        dispatcher.lifecycle.repo.get_for_update(holder, rid)
+        asyncio.run(while_locked())
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress is None

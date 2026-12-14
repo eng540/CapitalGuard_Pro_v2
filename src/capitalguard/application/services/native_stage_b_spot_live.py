@@ -5,6 +5,7 @@ import time
 
 import httpx
 import websockets
+from sqlalchemy.exc import SQLAlchemyError
 
 from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
 from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
@@ -126,9 +127,16 @@ class LiveSpotEvidenceOwner:
         # Snapshot committed identities before opening the venue connection.
         # An acceptance that commits during sampling cannot use this horizon.
         eligible = None
+        if self._on_verified_page is not None:
+            try:
+                eligible = await asyncio.wait_for(asyncio.to_thread(self._on_verified_page.snapshot), timeout=3)
+            except (SQLAlchemyError, TimeoutError):
+                # This code has not entered either venue client. Only the
+                # confirmed token can finalize the unused claim. A failed or
+                # uncertain finalization leaves the persistent gate in charge.
+                await asyncio.to_thread(self._gate.finish, claim, 60)
+                return False
         try:
-            if self._on_verified_page is not None:
-                eligible = await asyncio.to_thread(self._on_verified_page.snapshot)
             observe = self._observe(client, eligible) if eligible else self._observe(client)
             page = await asyncio.wait_for(observe, timeout=12)
             ok = bool(page)
@@ -140,7 +148,7 @@ class LiveSpotEvidenceOwner:
             if exc.response.status_code in (418, 429):
                 delay = self._back_off(exc.response.headers)
             ok = False
-        except (OSError, ValueError, TimeoutError, httpx.HTTPError, websockets.WebSocketException):
+        except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException):
             # Network outcome is ambiguous. Leave the durable claim held.
             delay = None
             ok = False
