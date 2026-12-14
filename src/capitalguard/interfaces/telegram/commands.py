@@ -64,7 +64,7 @@ def keyboard_for_menu(menu):
 
 async def _dispatch_menu(update, context, dispatch):
     user = role_menu.private_user(update)
-    if user is None:
+    if user is None or not role_menu.is_test_menu_actor(user.id):
         await dispatch(role_menu.Menu(), None)
         return
     await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
@@ -187,7 +187,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
             [InlineKeyboardButton("📢 Join Channel", url=invite_link)],
             [InlineKeyboardButton("🔄 Verify & Start", callback_data="verify_sub")]
         ])
-        if (private_user := role_menu.private_user(update)) is not None:
+        if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
             await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
         await update.message.reply_html(msg, reply_markup=kb)
         return
@@ -233,7 +233,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         role_title = 'محلل 🎓' if menu.analyst else 'متداول 💼' if menu.trader else 'غير محدد'
         return (f'✅ <b>تم تفعيل الوصول</b>\n👤 الحساب: <b>{_h(user.first_name)}</b>\n'
                 f'🔰 الدور: <b>{role_title}</b>\n\nجاهز لإدارة محفظتك.')
-    await _reply_with_menu(update, context, welcome, baseline_markup=get_main_menu_keyboard(
+    reply = welcome if role_menu.is_test_menu_actor(user.id) else welcome(role_menu.menu_for(update, db_user))
+    await _reply_with_menu(update, context, reply, baseline_markup=get_main_menu_keyboard(
         db_user.user_type == UserType.ANALYST, str(user.id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or ""),
     ))
 
@@ -330,7 +331,7 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
                                            get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         await _dispatch_menu(update, context, dispatch)
     else:
-        if (private_user := role_menu.private_user(update)) is not None:
+        if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
             await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
         await query.edit_message_text(
             text="❌ <b>Verification Failed.</b>\nPlease join the channel first.",

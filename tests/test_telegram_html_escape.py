@@ -121,13 +121,20 @@ async def test_start_restricted_and_welcome_escape_first_name(monkeypatch):
     async def yes(*a, **k):
         return True
 
+    async def unexpected_menu_io(*args, **kwargs):
+        pytest.fail("normal chat touched the test-only menu path")
+
     monkeypatch.setattr(c, "UserRepository", _UR)
+    monkeypatch.setattr(c.settings, "TELEGRAM_ROLE_MENU_TEST_CHAT_ID", 777)
+    monkeypatch.setattr(c.role_menu, "refresh_display", unexpected_menu_io)
+    monkeypatch.setattr(c.role_menu, "clear_display", unexpected_menu_io)
     user = types.SimpleNamespace(id=5, first_name=P, username="u")
     for gate in (no, yes):
         monkeypatch.setattr(c, "_check_channel_membership", gate)
         msg = _Msg()
-        await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=user),
-                                   types.SimpleNamespace(args=[], user_data={}), db_session=None)
+        update = types.SimpleNamespace(message=msg, effective_user=user,
+                                       effective_chat=types.SimpleNamespace(type="private", id=user.id))
+        await _unwrap(c.start_cmd)(update, types.SimpleNamespace(args=[], user_data={}, bot=object()), db_session=None)
         _assert_escaped(msg.sent)
 
 
