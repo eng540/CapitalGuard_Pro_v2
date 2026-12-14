@@ -17,12 +17,14 @@ import time
 from datetime import datetime
 from urllib.parse import urlparse
 
-from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
+from telegram import ReplyParameters, Update, WebAppInfo, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton, InputFile
 from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandler, filters, CallbackQueryHandler
 
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .helpers import get_service
+from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .auth import require_active_user, require_analyst_user
+from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
@@ -38,33 +40,41 @@ from .management_handlers import portfolio_command_entry, my_trades_command_entr
 log = logging.getLogger(__name__)
 
 # --- Keyboards Helper ---
-def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False) -> ReplyKeyboardMarkup:
-    """Creates the persistent bottom keyboard."""
-    raw_url = settings.TELEGRAM_WEBHOOK_URL
-    if raw_url:
-        parsed = urlparse(raw_url)
-        scheme = "https" if parsed.scheme != "https" else parsed.scheme
-        base_url = f"{scheme}://{parsed.netloc}"
-    else:
-        base_url = "https://127.0.0.1:8000"
-
-    web_app_create_url = f"{base_url}/new"
-    
-    keyboard = []
-    
+def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False, *, test_layout: bool = False) -> ReplyKeyboardMarkup:
+    """Preserve the existing keyboard except in the explicitly opted-in display scope."""
+    keyboard = [[KeyboardButton("/admin")]] if is_admin and test_layout else []
     if is_analyst:
-        keyboard.append([KeyboardButton("🚀 New Signal (Visual)", web_app=WebAppInfo(url=web_app_create_url))])
+        keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT)])
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("/channels")])
     else:
-        # Trader View
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("📱 Web Portfolio")])
+        if test_layout:
+            keyboard.append([KeyboardButton("/mytrades"), KeyboardButton("/log")])
         keyboard.append([KeyboardButton("💎 ترقية لمحلل (Upgrade)")])
-    
     keyboard.append([KeyboardButton("📚 /commands"), KeyboardButton("/help")])
-    if is_admin:
+    if is_admin and not test_layout:
         keyboard.append([KeyboardButton("🛠️ /admin")])
-
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+def keyboard_for_menu(menu):
+    if not menu.active or not (menu.analyst or menu.trader):
+        return ReplyKeyboardRemove()
+    return get_main_menu_keyboard(menu.analyst, menu.owner, test_layout=True)
+
+
+async def _dispatch_menu(update, context, dispatch):
+    user = role_menu.private_user(update)
+    if user is None or not role_menu.is_test_menu_actor(user.id):
+        await dispatch(role_menu.Menu(), None)
+        return
+    await role_menu.refresh_display(context.bot, user.id, language=getattr(user, 'language_code', None), dispatch=dispatch)
+
+
+async def _reply_with_menu(update, context, text, *, baseline_markup=None):
+    async def dispatch(menu, markup):
+        await update.message.reply_html(text(menu) if callable(text) else text, reply_markup=markup if markup is not None else baseline_markup)
+    await _dispatch_menu(update, context, dispatch)
+
 
 def get_portfolio_inline_keyboard() -> InlineKeyboardMarkup:
     raw_url = settings.TELEGRAM_WEBHOOK_URL
@@ -177,6 +187,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
             [InlineKeyboardButton("📢 Join Channel", url=invite_link)],
             [InlineKeyboardButton("🔄 Verify & Start", callback_data="verify_sub")]
         ])
+        if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
+            await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
         await update.message.reply_html(msg, reply_markup=kb)
         return
 
@@ -192,7 +204,6 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
             trade_service = get_service(context, "trade_service", TradeService)
             result = await trade_service.create_trade_from_recommendation(str(user.id), rec_id, db_session=db_session)
             
-            is_analyst = (db_user.user_type == UserType.ANALYST)
             if result.get('success'):
                 source_ref = result.get('source_public_ref') or f"REC-{result.get('source_recommendation_id', rec_id)}"
                 source_label = result.get('source_analyst_code') or "Analyst Signal"
@@ -205,24 +216,35 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
                     f"🔗 <b>Recommendation:</b> <code>{_h(source_ref)}</code>\n"
                     f"📌 <b>Asset:</b> #{_h(result['asset'])} · <b>Status:</b> {_h(status_label)}"
                 )
-                await update.message.reply_html(confirmation, reply_markup=get_main_menu_keyboard(is_analyst))
+                reply = confirmation
             else:
-                await update.message.reply_html(f"⚠️ {_h(result.get('error'))}", reply_markup=get_main_menu_keyboard(is_analyst))
+                reply = f"⚠️ {_h(result.get('error'))}"
         except Exception:
-            await update.message.reply_html("❌ Invalid link.", reply_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
+            reply = "❌ Invalid link."
+        await _reply_with_menu(update, context, reply,
+                               baseline_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
         return
 
     # 5. Welcome Message
-    is_analyst = (db_user.user_type == UserType.ANALYST)
-    is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
-    role_title = "محلل 🎓" if is_analyst else "متداول 💼"
-    welcome = (
-        f"✅ <b>تم تفعيل الوصول</b>\n"
-        f"👤 الحساب: <b>{_h(user.first_name)}</b>\n"
-        f"🔰 الدور: <b>{role_title}</b>\n\n"
-        "جاهز لإدارة محفظتك."
-    )
-    await update.message.reply_html(welcome, reply_markup=get_main_menu_keyboard(is_analyst, is_admin))
+    if not role_menu.is_test_menu_update(update):
+        is_analyst = (db_user.user_type == UserType.ANALYST)
+        is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
+        role_title = "محلل 🎓" if is_analyst else "متداول 💼"
+        welcome = (
+            f"✅ <b>تم تفعيل الوصول</b>\n"
+            f"👤 الحساب: <b>{_h(user.first_name)}</b>\n"
+            f"🔰 الدور: <b>{role_title}</b>\n\n"
+            "جاهز لإدارة محفظتك."
+        )
+        await update.message.reply_html(welcome, reply_markup=get_main_menu_keyboard(is_analyst, is_admin))
+        return
+
+    def welcome(menu):
+        role_title = 'محلل 🎓' if menu.analyst else 'متداول 💼' if menu.trader else 'غير محدد'
+        return (f'✅ <b>تم تفعيل الوصول</b>\n👤 الحساب: <b>{_h(user.first_name)}</b>\n'
+                f'🔰 الدور: <b>{role_title}</b>\n\nجاهز لإدارة محفظتك.')
+    await _reply_with_menu(update, context, welcome)
+
 
 @uow_transaction
 @require_active_user
@@ -247,8 +269,6 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
         "/historical_channels — عرض القنوات canonical والظلية المكتشفة",
         "/historical_forward_status — حالة الدفعة اليدوية الحالية",
         "/historical_forward_start CODE — مسار مراجعة تاريخية مضبوط",
-        "/historical_forward_review BATCH approve|reject — قرار المالك قبل الإدخال",
-        "/historical_forward_ingest BATCH — إدخال Evidence بعد الاعتماد",
 
     ]
     if is_analyst:
@@ -265,8 +285,6 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
             "/historical_forward_finish — إنشاء Dry-Run",
             "/historical_forward_status — حالة الدفعة الحالية",
             "/historical_forward_cancel — إلغاء staging دون إدخال بيانات",
-            "/historical_forward_review BATCH approve|reject — اعتماد/رفض Dry-Run للإدارة",
-            "/historical_forward_ingest BATCH — إدخال Evidence المعتمدة فقط",
         ])
     else:
         lines.extend([
@@ -288,6 +306,15 @@ async def commands_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
             "/backup — نسخة احتياطية",
             "إرسال ملف SQL — استرجاع بعد تأكيد مزدوج",
         ])
+    from .admin_commands import _is_admin_private_user
+
+    if _is_admin_private_user(update):
+        lines.extend([
+            "",
+            "<b>Historical owner actions</b>",
+            "/historical_forward_review BATCH approve|reject: قرار المالك قبل الإدخال",
+            "/historical_forward_ingest BATCH: إدخال الأدلة المعتمدة فقط",
+        ])
     await update.message.reply_html("\n".join(lines))
 
 @uow_transaction
@@ -305,13 +332,14 @@ async def verify_subscription_callback(update: Update, context: ContextTypes.DEF
         db_session.commit()
         
         await query.delete_message()
-        await context.bot.send_message(
-            chat_id=user.id,
-            text="🎉 <b>Verified!</b> Welcome to CapitalGuard.",
-            parse_mode="HTML",
-            reply_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST)
-        )
+        async def dispatch(_menu, markup):
+            await context.bot.send_message(chat_id=user.id, text='🎉 <b>Verified!</b> Welcome to CapitalGuard.',
+                                           parse_mode='HTML', reply_markup=markup if markup is not None else
+                                           get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
+        await _dispatch_menu(update, context, dispatch)
     else:
+        if (private_user := role_menu.private_user(update)) is not None and role_menu.is_test_menu_actor(private_user.id):
+            await role_menu.clear_display(context.bot, private_user.id, language=getattr(private_user, 'language_code', None))
         await query.edit_message_text(
             text="❌ <b>Verification Failed.</b>\nPlease join the channel first.",
             reply_markup=query.message.reply_markup,
@@ -411,8 +439,13 @@ async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAUL
                 u.user_type = UserType.ANALYST.value
                 result = "✅ تمت الترقية."
         if result.startswith("✅"):
+            async def notify_approved(_menu, markup):
+                await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR, reply_markup=markup)
             try:
-                await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR)
+                if role_menu.is_test_menu_actor(target):
+                    await role_menu.refresh_display(context.bot, target, dispatch=notify_approved)
+                else:
+                    await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR)
             except Exception as exc:
                 log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
     else:
@@ -471,12 +504,12 @@ CHANNELS_EMPTY_TEXT = (
 async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
     if not channels:
-        await update.message.reply_html(CHANNELS_EMPTY_TEXT, reply_markup=get_main_menu_keyboard(True))
+        await _reply_with_menu(update, context, CHANNELS_EMPTY_TEXT, baseline_markup=get_main_menu_keyboard(True))
         return
     lines = ["<b>📡 Linked Channels:</b>"]
     for ch in channels:
         lines.append(f"• {_h(ch.title)} ({'Active' if ch.is_active else 'Inactive'})")
-    await update.message.reply_html("\n".join(lines), reply_markup=get_main_menu_keyboard(True))
+    await _reply_with_menu(update, context, "\n".join(lines), baseline_markup=get_main_menu_keyboard(True))
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
     """Parse `key=value | key=value` profile edits without accepting unknown fields."""

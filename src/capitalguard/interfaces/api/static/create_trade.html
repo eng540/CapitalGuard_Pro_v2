@@ -176,6 +176,18 @@
 
     <button class="publish-btn" id="submitBtn" onclick="publish()">🚀 Publish Signal</button>
 
+    <details class="section" id="paper-breakout" hidden>
+        <summary>Paper breakout · BTCUSDT Spot LONG · no publication</summary>
+        <p>Use separate paper levels. Core must approve the preview before saving.</p>
+        <label>Entry <input id="paper-entry" type="number" min="0" step="any"></label>
+        <label>Stop <input id="paper-stop" type="number" min="0" step="any"></label>
+        <label>Target <input id="paper-target" type="number" min="0" step="any"></label>
+        <button type="button" id="paper-preview">Preview paper case</button>
+        <button type="button" id="paper-confirm" disabled>Confirm paper case without publishing</button>
+        <p id="paper-result" role="status" aria-live="polite"></p>
+    </details>
+    <script type="module" src="/static/paper_breakout.js"></script>
+
     <script>
         const tg = window.Telegram.WebApp;
         tg.expand();

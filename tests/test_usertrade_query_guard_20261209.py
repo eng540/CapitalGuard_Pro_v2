@@ -20,6 +20,8 @@ ALLOWED = {
     (A + "audit_service.py", "AuditService.get_user_trade_events_for_user"): "BY_REF: events of one trade of the actor",
     (A + "historical_inspect_service.py", "active_user_counts"): "ADMIN: distinct user ids for a diagnostic report",
     (A + "historical_inspect_service.py", "ops_counters"): "ADMIN: global CLOSED count; a WATCH row never reaches CLOSED (terminal state is CANCELLED)",
+    (A + "lifecycle_service.py", "LifecycleService._native_spot_in_paper_scope"):
+        "BY_REF: reject any follower linked to the exact locked paper recommendation; no UserTrade is changed",
     (A + "lifecycle_service.py", "LifecycleService._sync_tracked_trades_from_recommendation"): "BY_REF: followers of one TRACKED_RECOMMENDATION",
     (A + "lifecycle_service.py", "LifecycleService.close_user_trade_async"): "INVARIANT: ACTIVATED-only; WATCH is never ACTIVATED",
     (A + "lifecycle_service.py", "LifecycleService.partial_close_user_trade_async"): "INVARIANT: ACTIVATED-only; WATCH is never ACTIVATED",

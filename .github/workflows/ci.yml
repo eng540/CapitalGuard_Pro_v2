@@ -100,6 +100,18 @@ jobs:
       - name: Verify G5 PostgreSQL concurrency
         run: PYTHONPATH=src:. python scripts/verify_g5_postgres_concurrency.py
 
+  core-release-image-boot:
+    # Exercise the actual Dockerfile/entrypoint without touching Railway or real Telegram.
+    if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence' || github.head_ref == 'draft/v5-stage-b-postcommit-sequence' || github.ref == 'refs/heads/draft/v5-stage-b-postcommit-sequence' || github.head_ref == 'draft/v5-stage-b-inplace-paper' || github.ref == 'refs/heads/draft/v5-stage-b-inplace-paper' || github.head_ref == 'draft/v5-stage-b-telegram-paper-picker' || github.ref == 'refs/heads/draft/v5-stage-b-telegram-paper-picker' || github.head_ref == 'fix/spot-preflight-claim-fencing' || github.ref == 'refs/heads/fix/spot-preflight-claim-fencing'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify populated Core release-image startup with blocked egress
+        run: bash scripts/verify_core_release_image_boot.sh
+
   postgres-integration-tests:
     # B1: the real-PostgreSQL tests (locks, migrations round trip, dump/restore, outbox concurrency) are skipped
     # in the `core` job because no server is configured there. This job runs them on a throw-away postgres:16
@@ -175,7 +187,9 @@ jobs:
           pytest -q -rsx -p no:cacheprovider --junitxml=pg_stage_b.xml \
             tests/test_native_stage_b_lifecycle_owner_contract_20261212.py \
             tests/test_native_stage_b_persisted_resume_20261212.py \
-            tests/test_pg_stage_b_native_evaluator.py tests/test_native_stage_b_exact_input.py tests/test_native_stage_b_exit_evidence.py
+            tests/test_pg_stage_b_native_evaluator.py tests/test_native_stage_b_exact_input.py tests/test_native_stage_b_exit_evidence.py \
+            tests/test_pg_native_stage_b_spot_reader.py tests/test_pg_native_spot_probe_gate.py \
+            tests/test_pg_native_spot_sequence.py tests/test_pg_paper_miniapp_launch.py
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse("pg_stage_b.xml").getroot()
@@ -184,6 +198,10 @@ jobs:
               "tests.test_native_stage_b_lifecycle_owner_contract_20261212": 20,
               "tests.test_native_stage_b_persisted_resume_20261212": 6,
               "tests.test_pg_stage_b_native_evaluator": 18,
+              "tests.test_pg_native_stage_b_spot_reader": 19,
+              "tests.test_pg_native_spot_probe_gate": 6,
+              "tests.test_pg_native_spot_sequence": 8,
+              "tests.test_pg_paper_miniapp_launch": 1,
               "tests.test_native_stage_b_exact_input": 22,
               "tests.test_native_stage_b_exit_evidence": 3,
           }
@@ -200,8 +218,8 @@ jobs:
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           cases = ET.parse("pg_stage_b_migration.xml").getroot().findall(".//testcase")
-          if len(cases) < 8 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Stage B migration must run all eight cases on PostgreSQL")
+          if len(cases) < 9 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Stage B migration must run all nine cases on PostgreSQL")
           PY
       - name: Run PostgreSQL tests (migrations, dump/restore)
         # Diagnosis of an intermittent hang seen twice in this step (never in 30+ earlier runs): bound it, and dump
@@ -240,5 +258,8 @@ jobs:
         run: pnpm check
       - name: Frontend tests
         run: pnpm test
+      - name: Core Mini App paper UI tests
+        working-directory: .
+        run: node --test tests/frontend/test_paper_breakout_miniapp.cjs
       - name: Production build
         run: pnpm build

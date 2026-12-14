@@ -10,6 +10,7 @@ import logging
 from typing import List, Optional, Any, Dict
 from decimal import Decimal
 
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
 from sqlalchemy.orm import Session, joinedload, selectinload
 import sqlalchemy as sa
 from sqlalchemy import func, select
@@ -494,7 +495,9 @@ class RecommendationRepository:
         # 1. Recommendations
         active_recs = session.query(Recommendation).options(selectinload(Recommendation.events), joinedload(Recommendation.analyst)).filter(
             Recommendation.status.in_([RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE]),
-            Recommendation.is_shadow.is_(False)
+            Recommendation.is_shadow.is_(False),
+            Recommendation.native_acceptance_revision.is_(None)
+            | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
         ).all()
         
         for rec in active_recs:

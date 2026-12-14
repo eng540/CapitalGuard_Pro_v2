@@ -13,6 +13,7 @@ import json
 import asyncio
 import inspect
 from uuid import uuid4
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 from typing import TYPE_CHECKING, List, Optional, Tuple, Dict, Any, Set
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -351,6 +352,9 @@ class CreationService:
         """Publish once per channel; retries skip channels with a saved message row."""
         report = {"success": [], "failed": [], "skipped": []}
         async with self._publication_lock:
+            row = self.repo.get(session, rec_entity.id)
+            if row is not None and is_native_spot_paper_revision(getattr(row, 'native_acceptance_revision', None)):
+                return rec_entity, report
             channels = ChannelRepository(session).list_by_analyst(user_db_id, only_active=True)
             if target_channel_ids:
                 channels = [c for c in channels if c.telegram_channel_id in target_channel_ids]
@@ -468,6 +472,14 @@ class CreationService:
         explicit_order = kwargs["order_type"].upper()
         if explicit_order == 'BREAKOUT' and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
+        paper_only = explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False)
+        if paper_only:
+            if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
+                raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
+            if not user.is_active:
+                raise RecommendationValidationError('An active paper analyst is required.')
+            if (market, asset) != ('Spot', 'BTCUSDT'):
+                raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
 
         effective_entry = entry
@@ -481,7 +493,9 @@ class CreationService:
         self.validate_recommendation_data(side, effective_entry, stop_loss, targets)
         await self._require_valid_stop_entry(order_type, side, asset, market, effective_entry)
         selected_channels = set(kwargs.get("target_channel_ids") or set())
-        active_channels = ChannelRepository(db_session).list_by_analyst(user.id, only_active=True)
+        if paper_only and selected_channels:
+            raise RecommendationValidationError('Paper-only native Spot recommendations cannot publish to channels.')
+        active_channels = [] if paper_only else ChannelRepository(db_session).list_by_analyst(user.id, only_active=True)
         eligible_channels = [
             channel.telegram_channel_id
             for channel in active_channels
@@ -493,6 +507,7 @@ class CreationService:
         return {
             "schema_version": 1,
             "mode": "PREVIEW",
+            **({"paper_only": True} if paper_only else {}),
             "asset": asset,
             "side": side,
             "market": market,
@@ -524,11 +539,18 @@ class CreationService:
         native = explicit_order == 'BREAKOUT'
         if native and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
+        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False):
+            if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
+                raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
+            if (market, asset) != ('Spot', 'BTCUSDT'):
+                raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         # The new explicit kind lives in native_order_kind; never reinterpret
         # STOP_MARKET or an existing LIMIT as BREAKOUT.
         order_type = OrderTypeEnum.LIMIT if native else OrderTypeEnum[explicit_order]
         leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
+        if native and getattr(self, 'native_spot_sequence_only', False) and target_channel_ids:
+            raise RecommendationValidationError('Paper-only native Spot recommendations cannot publish to channels.')
         if target_channel_ids:
             active_channel_ids = {
                 channel.telegram_channel_id
@@ -571,7 +593,9 @@ class CreationService:
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
             is_shadow=True,  # Existing no-effect handoff latch, not a separate evaluator or rollout.
             **({'native_order_kind': 'BREAKOUT', 'native_price_policy': 'WRITTEN_FIXED',
-                'native_acceptance_revision': uuid4().hex, 'native_eligible_at': datetime.now(timezone.utc)}
+                'native_acceptance_revision': (PAPER_REVISION_PREFIX
+                    if getattr(self, 'native_spot_sequence_only', False) else '') + uuid4().hex,
+                'native_eligible_at': datetime.now(timezone.utc)}
                if native else {}),
         )
         
@@ -617,8 +641,18 @@ class CreationService:
         loop = asyncio.get_running_loop()
         state = {"done": False}  # listeners cannot be removed while the commit event is dispatching; they just go inert
 
-        def _on_commit(_sess) -> None:
-            if state["done"]:
+        # A rollback of any enclosing SAVEPOINT discards the creation, but
+        # rollback of an unrelated nested unit opened later does not.
+        enclosing = set()
+        transaction = session.get_nested_transaction()
+        while transaction is not None:
+            enclosing.add(transaction)
+            transaction = transaction.parent
+
+        def _on_commit(committed_session) -> None:
+            # SQLAlchemy emits after_commit on RELEASE SAVEPOINT too. Only
+            # the outer commit makes the row visible to the background task.
+            if state["done"] or committed_session.in_nested_transaction():
                 return
             state["done"] = True
             task = loop.create_task(
@@ -630,9 +664,7 @@ class CreationService:
             task.add_done_callback(tasks.discard)
 
         def _on_rollback(_sess, previous_transaction) -> None:
-            # after_soft_rollback fires for SAVEPOINT rollbacks too. Only the outermost transaction going back
-            # cancels the activation; a failed nested unit leaves the creation intact and still due.
-            if previous_transaction.parent is None:
+            if previous_transaction.parent is None or previous_transaction in enclosing:
                 state["done"] = True
 
         event.listen(session, "after_commit", _on_commit)
@@ -655,6 +687,16 @@ class CreationService:
             if await self._activate_once(rec_id, user_db_id, target_channel_ids):
                 return True
             logger.error("[BG Rec %s]: activation attempt %s/%s failed", rec_id, n + 1, attempts)
+        try:
+            # Do not turn an exhausted paper handoff into a Telegram disclosure.
+            # If the durable row cannot be classified, fail closed for notices.
+            with independent_read_session() as session:
+                stored = self.repo.get(session, rec_id)
+                if stored is None or is_native_spot_paper_revision(getattr(stored, 'native_acceptance_revision', None)):
+                    return False
+        except Exception as _exc:
+            _log_swallowed(logger, 'creation_service:activation_notice_scope', _exc, level=logging.WARNING)
+            return False
         try:
             await self._notify_user_trade_update(
                 user_id=user_db_id,
@@ -695,6 +737,17 @@ class CreationService:
                 # The native path does not clear the existing no-effect latch
                 # until this same follow-up has indexed and announced the symbol.
                 # Delivery stays independent and outside the latch.
+                if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
+                    # The native Spot polling owner independently reads committed paper rows.
+                    # Do not announce the symbol or notify Telegram for this dedicated case.
+                    paper_analyst = getattr(self, 'native_spot_paper_analyst', None)
+                    current = self.repo.get_for_update(session, rec_id)
+                    author = UserRepository(session).find_by_id(current.analyst_id) if current else None
+                    if (not getattr(self, 'native_spot_sequence_only', False) or not author or author.user_type != UserTypeEntity.ANALYST
+                            or author.telegram_user_id != paper_analyst or target_channel_ids):
+                        return False
+                    current.is_shadow = False
+                    return True
                 native_handoff = getattr(rec_orm, "native_order_kind", None) is not None
                 if native_handoff and not self.alert_service:
                     return False
@@ -1003,6 +1056,8 @@ class CreationService:
         
         rec_orm = self.repo.get(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
+        if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
+            return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
         existing_trade = self.repo.find_user_trade_by_source_id(db_session, trader_user.id, rec_id)
         if existing_trade:
