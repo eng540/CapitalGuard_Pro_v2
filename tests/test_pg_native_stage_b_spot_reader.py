@@ -65,9 +65,15 @@ def path(factory, monkeypatch):
                 ]),
             )
         else:
+            def load_rows(_anchor, _series, _horizon):
+                after_anchor = state.get('after_anchor')
+                if after_anchor is not None:
+                    after_anchor()
+                return state['rows']
+
             alert.native_stage_b_evidence_owner = OfflineSpotEvidenceReader(
                 load_anchor=load_anchor, load_horizon=lambda _a, _s: state['horizon'],
-                load_trade_rows=lambda _a, _s, _h: state['rows'],
+                load_trade_rows=load_rows,
             )
         with factory() as session:
             trigger = alert.build_trigger_data_from_orm(session.get(Recommendation, rid))
@@ -245,3 +251,46 @@ def test_archive_replay_rechecks_real_writer_progress(path, factory):
     assert verify_spot_archive_replay(anchor=anchor, progress=saved,
                                       archive=SpotArchiveIdentity('BTCUSDT', date(2026, 12, 13), drifted_digest),
                                       expected_sha256=drifted_digest, content=drifted) is None
+
+
+@pytest.mark.parametrize('bound_already', [False, True])
+@pytest.mark.parametrize('changed', ['revision', 'handoff'])
+def test_spot_batch_rechecks_persisted_authority_after_reader_snapshot(path, factory, monkeypatch,
+                                                                        bound_already, changed):
+    rid, state, evaluate, progress, handoff = path
+    handoff()
+    if bound_already:
+        evaluate()
+    saved = progress()
+    assert (saved is not None) is bound_already
+    reader_ran = []
+
+    def change_before_writer():
+        reader_ran.append(True)
+        with factory.begin() as session:
+            row = session.get(Recommendation, rid)
+            if changed == 'revision':
+                row.native_acceptance_revision = 'replacement-revision'
+            else:
+                row.is_shadow = True
+
+    writer_ran = []
+    original = LifecycleService.stage_native_stage_b
+
+    async def observe_writer(self, *args, **kwargs):
+        result = await original(self, *args, **kwargs)
+        writer_ran.append(result)
+        return result
+
+    monkeypatch.setattr(LifecycleService, 'stage_native_stage_b', observe_writer)
+    state['after_anchor'] = change_before_writer
+    evaluate()
+    assert reader_ran == [True] and writer_ran == [False]
+    assert progress() == saved
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+    with factory() as session:
+        row = session.get(Recommendation, rid)
+        if changed == 'revision':
+            assert row.native_acceptance_revision == 'replacement-revision'
+        else:
+            assert row.is_shadow is True
