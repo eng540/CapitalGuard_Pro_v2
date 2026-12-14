@@ -30,4 +30,17 @@ describe("historical intake retry memory", () => {
     expect(changed.key).not.toBe(first.key);
     expect(await memory.prepare("owner", { different: true })).toEqual(changed);
   });
+  it("does not let a late confirmation from another instance delete a newer key", async () => {
+    const first = historicalIntakeAttempts("historical");
+    const stale = await first.prepare("owner", payload);
+    const second = historicalIntakeAttempts("historical");
+    const changed = { different: true };
+    const newer = await second.prepare("owner", changed);
+    expect(newer.key).not.toBe(stale.key);
+    first.confirm(stale.slot, stale.key);
+    expect(await first.prepare("owner", changed)).toEqual(newer);
+    expect(await historicalIntakeAttempts("historical").prepare("owner", changed)).toEqual(newer);
+    second.confirm(newer.slot, newer.key);
+    expect(sessionStorage.getItem(newer.slot)).toBeNull();
+  });
 });
