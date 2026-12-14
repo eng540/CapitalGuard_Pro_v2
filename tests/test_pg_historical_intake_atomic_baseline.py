@@ -411,7 +411,7 @@ def test_keyed_web_intake_survives_process_exit_after_commit_before_response(fac
             assert _rows(session, model) == 1
 
 
-def test_authenticated_web_route_keys_replay_and_keyless_requests_stay_distinct(factory, monkeypatch):
+def test_authenticated_web_route_requires_key_before_writing_and_replays_same_key(factory, monkeypatch):
     from fastapi.testclient import TestClient
     from capitalguard.config import settings
     from capitalguard.infrastructure.db.models import WebCommandAudit
@@ -435,12 +435,22 @@ def test_authenticated_web_route_keys_replay_and_keyless_requests_stay_distinct(
         assert result.status_code == 200, result.text
         return result.json()['batch']['id']
 
+    for bad in (body, {**body, 'idempotency_key': None}, {**body, 'idempotency_key': 'invalid'}):
+        denied = client.post(route, headers=headers, json=bad)
+        assert denied.status_code == 422
+        assert 'Update or reload the client' in denied.json()['detail']
+        assert 'This request did not create a batch' in denied.json()['detail']
+    with factory() as session:
+        for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, WebCommandAudit):
+            assert _rows(session, model) == 0
+
     first = create(keyed)
     assert create(keyed) == first
-    one, two = create(body), create(body)
-    assert len({first, one, two}) == 3
+    changed = client.post(route, headers=headers, json={**keyed, 'is_partial': True})
+    assert changed.status_code == 422
+    assert create({**keyed, 'idempotency_key': '1a000000-0000-4000-8000-000000000002'}) != first
     with factory() as session:
-        assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == 3
-        audit = session.scalar(select(WebCommandAudit))
-        assert (audit.target_id, audit.status) == (first, 'COMPLETED')
-        assert _rows(session, WebCommandAudit) == 1
+        for model in (HistoricalImportBatch, HistoricalForwardReceipt, HistoricalMessageRevision, WebCommandAudit):
+            assert _rows(session, model) == 2
+        audits = session.execute(select(WebCommandAudit).order_by(WebCommandAudit.id)).scalars().all()
+        assert (audits[0].target_id, audits[0].status) == (first, 'COMPLETED')

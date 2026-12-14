@@ -55,13 +55,13 @@ Unverified Web Paste/Upload content is stored with an explicit `WEB_UNVERIFIED` 
 
 Historical processing never routes into the live recommendation or trading lifecycle. G5/G6 approval, market evidence, and owner review remain explicit. Ranking, Trust release, Trading, Copy Trading, and G8 are outside this intake surface.
 
-## Stage D Web compatibility and rollout (proposed, not enabled)
+## Stage D Web key contract and rollout (not deployed)
 
 The pre-key Core/Web revision has two repository callers: Historical (`/historical`) and SmartDropzone (`/app`, `/radar`, `/smart`). Both call `capitalguard.historicalIntake`, which uses one server-side Core adapter and one POST. These four paths are not four independent write routes. The documented Core POST also allows service-key callers; source inspection does not establish whether any out-of-repository client currently uses it. The GET routes, item corrections, replay commands, and Telegram paths do not call the Web create adapter.
 
-1. **Core first, compatibility open.** After release approval, verify the exact serving Core actually honors the key. On an approved isolated fixture, two matching requests with the same authenticated actor and key must yield one batch and one command audit row; a different operation key must still allow an intentional repeat. A successful response from an older Core is not proof it honored the key.
-2. **Update known callers.** Both maintained Web forms supply a stable key per operation; stale clients and independently managed callers need separate confirmation. Keep Core compatibility open while identifying keyless traffic using only approved, aggregate observations. Record neither request content nor keys or actor identifiers for this check. Do not infer that no legacy traffic exists from a repository search. Verify the covered callers, observation window, and authority to cut over before requiring the key.
-3. **Enforce only after approval.** Reject keyless creation before any write. Do not generate a new key on behalf of an old caller or derive one from identical content: neither can distinguish a retry from two intended imports. If compatibility must be restored, reopen the keyless admission path while retaining keyed replay and existing audit rows. Do not roll a live service back to a revision that silently ignores keys while callers expect replay safety. Use the existing owned batch read after an uncertain older or keyless write; do not automatically submit again.
+Both maintained forms already supply a stable UUID per operation. The Web mutation and Core create route reject missing/invalid keys before an intake write. Stale clients must reload or upgrade, check their recent batches before resubmitting any earlier unconfirmed request, and use the same operation key for retries. No key is generated for a legacy request and matching content does not create an implicit operation identity. The existing batch list and detail still work without a key.
+
+No production cutover is established by this change. Release approval still requires knowing the served Core revision, both served Web clients, and any separate service callers; old Core may accept an operation without honoring a key. Verify keyed replay and keyless rejection with an approved isolated fixture before announcing cutover. If rolling back a release, retain a Core version that honors keys and preserve audit rows, instead of silently reverting to a version that ignores keys while clients still expect replay protection.
 
 ### Recovering after storage loss (design only)
 

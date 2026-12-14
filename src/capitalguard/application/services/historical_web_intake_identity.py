@@ -20,6 +20,10 @@ def _digest(value):
     return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
+def is_historical_web_intake_key(value):
+    return isinstance(value, str) and _KEY.fullmatch(value) is not None
+
+
 def historical_web_intake_identity(*, authenticated_actor_id, idempotency_key, validated_payload):
     """Hash the exact validated JSON operation, not a subset or inferred retry.
 
@@ -29,7 +33,7 @@ def historical_web_intake_identity(*, authenticated_actor_id, idempotency_key, v
     """
     if type(authenticated_actor_id) is not int or authenticated_actor_id <= 0:
         raise ValueError('Invalid authenticated intake actor')
-    if not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key):
+    if not is_historical_web_intake_key(idempotency_key):
         raise ValueError('Invalid historical intake idempotency key')
     if not isinstance(validated_payload, dict) or {'actor_telegram_id', 'idempotency_key'} & validated_payload.keys():
         raise ValueError('Invalid historical intake request envelope')

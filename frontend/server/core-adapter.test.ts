@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreCreateHistoricalIntake, coreGetAnalystAssets, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, probeCoreHealth } from "./core-adapter";
+import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreCreateHistoricalIntake, coreGetAnalystAssets, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, HISTORICAL_INTAKE_KEY_REQUIRED, probeCoreHealth } from "./core-adapter";
 
 describe("CapitalGuard Core adapter", () => {
   it("rejects a missing or insecure Core configuration", () => {
@@ -22,7 +22,7 @@ describe("CapitalGuard Core adapter", () => {
     expect(authorization).toBe("Bearer private-service-key");
   });
 
-  it("forwards a supplied intake key unchanged and does not invent one for a legacy caller", async () => {
+  it("forwards a supplied intake key unchanged and refuses keyless calls before Core", async () => {
     const requests: Array<{url: string; body: Record<string, unknown>}> = [];
     const fakeFetch = async (url: string | URL | Request, init?: RequestInit) => {
       requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
@@ -33,12 +33,10 @@ describe("CapitalGuard Core adapter", () => {
     const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "fixture-service-key" };
     const key = "1a000000-0000-4000-8000-000000000001";
     await coreCreateHistoricalIntake({ ...input, idempotencyKey: key }, fakeFetch as typeof fetch, env);
-    await coreCreateHistoricalIntake(input, fakeFetch as typeof fetch, env);
-    expect(requests).toHaveLength(2);
+    await expect(coreCreateHistoricalIntake({ ...input, idempotencyKey: "" }, fakeFetch as typeof fetch, env)).rejects.toThrow(HISTORICAL_INTAKE_KEY_REQUIRED);
+    expect(requests).toHaveLength(1);
     expect(requests[0].url).toBe("https://core.example/api/webapp/historical/intake");
-    expect(requests[1].url).toBe(requests[0].url);
-    expect(requests[0].body).toEqual({ ...requests[1].body, idempotency_key: key });
-    expect(requests[1].body).not.toHaveProperty("idempotency_key");
+    expect(requests[0].body).toMatchObject({ actor_telegram_id: 123456, idempotency_key: key });
   });
 
   it("proxies a historical correction only to the Core command boundary", async () => {
