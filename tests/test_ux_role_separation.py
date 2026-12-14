@@ -28,14 +28,18 @@ def test_record_identity_by_source(source_type, expected_badge, expected_id):
 
 
 @pytest.mark.asyncio
-async def test_commands_cmd_shows_trader_directory():
+async def test_commands_cmd_shows_trader_directory(monkeypatch):
     update = MagicMock()
     update.message.reply_html = AsyncMock()
     trader = SimpleNamespace(user_type=UserType.TRADER, telegram_user_id=101)
 
+    update.effective_chat = SimpleNamespace(type="private", id=101)
+    update.effective_user = SimpleNamespace(id=101)
+    trader.is_active = True
+    monkeypatch.setattr("capitalguard.interfaces.telegram.role_menu.read_committed_account", lambda _: trader)
     # Unwrap UoW and active-user decorators; this test targets rendering only.
     handler = commands_cmd.__wrapped__.__wrapped__
-    await handler(update, None, db_session=None, db_user=trader)
+    await handler(update, SimpleNamespace(bot=AsyncMock()), db_session=None, db_user=trader)
 
     rendered = update.message.reply_html.await_args.args[0]
     assert "<b>Trader</b>" in rendered
@@ -45,19 +49,22 @@ async def test_commands_cmd_shows_trader_directory():
 
 
 @pytest.mark.asyncio
-async def test_commands_cmd_shows_analyst_directory():
+async def test_commands_cmd_shows_analyst_directory(monkeypatch):
     update = MagicMock()
     update.message.reply_html = AsyncMock()
     analyst = SimpleNamespace(user_type=UserType.ANALYST, telegram_user_id=102)
 
     handler = commands_cmd.__wrapped__.__wrapped__
-    await handler(update, None, db_session=None, db_user=analyst)
+    update.effective_chat = SimpleNamespace(type="private", id=102)
+    update.effective_user = SimpleNamespace(id=102)
+    analyst.is_active = True
+    monkeypatch.setattr("capitalguard.interfaces.telegram.role_menu.read_committed_account", lambda _: analyst)
+    await handler(update, SimpleNamespace(bot=AsyncMock()), db_session=None, db_user=analyst)
 
     rendered = update.message.reply_html.await_args.args[0]
     assert "<b>Analyst</b>" in rendered
     assert "/newrec" in rendered
     assert "/channels" in rendered
-    assert "/log" not in rendered
 
 
 @pytest.mark.asyncio

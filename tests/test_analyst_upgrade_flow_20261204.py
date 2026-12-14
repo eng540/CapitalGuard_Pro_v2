@@ -56,9 +56,12 @@ def test_admin_approve_promotes_and_notifies():
     repo = MagicMock(); repo.find_by_telegram_id.return_value = user
     scope = MagicMock(); scope.__enter__.return_value = MagicMock(); scope.__exit__.return_value = False
     with patch.object(c.settings, "TELEGRAM_ADMIN_CHAT_ID", "999", create=True), \
+         patch.object(c.settings, "TELEGRAM_ROLE_MENU_TEST_CHAT_ID", 777), \
+         patch.object(c.role_menu, "refresh_display", new_callable=AsyncMock) as refresh, \
          patch("capitalguard.infrastructure.db.uow.session_scope", return_value=scope), \
          patch.object(c, "UserRepository", return_value=repo):
         upd, q = _q(999, data="upgrade:ok:5"); ctx = _ctx()
         asyncio.run(c.upgrade_decision_callback(upd, ctx))
     assert user.user_type == c.UserType.ANALYST.value
-    assert ctx.bot.send_message.await_args.kwargs["text"] == c.UPGRADE_APPROVED_AR
+    refresh.assert_not_awaited()
+    ctx.bot.send_message.assert_awaited_once_with(chat_id=5, text=c.UPGRADE_APPROVED_AR)
