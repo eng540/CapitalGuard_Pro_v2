@@ -97,9 +97,10 @@ def committed_points_from_progress(series: StageBSeries, anchor: SpotEvidenceAnc
     prior = _record_point(series, cut.get('prior'))
     first = _record_point(series, cut.get('first_eligible'))
     # The original writer invariants: the stored cut brackets its own durable
-    # time, and horizons only move forward with the consumed checkpoint.
+    # time (prior below the floor millisecond, first at or above the ceiling),
+    # and horizons only move forward with the consumed checkpoint.
     if (prior is None or first is None or first[0].sequence != prior[0].sequence + 1
-            or not 0 < prior[0].venue_ts_ms < cut['eligible_at_ms'] <= first[0].venue_ts_ms):
+            or not 0 < prior[0].venue_ts_ms < limits[0] or first[0].venue_ts_ms < limits[1]):
         return None
     if progress['checkpoint'] is None:
         return (prior, first)
@@ -194,7 +195,10 @@ def verify_spot_archive_replay(*, anchor: SpotEvidenceAnchor, progress, archive:
     if ('bound' in horizons and 'verified' in horizons
             and not horizons['bound'][0] <= horizons['verified'][0]):
         return None
-    if 'verified' in horizons and progress['checkpoint'] is not None:
+    if 'verified' in horizons:
+        # The writer only records a verified horizon together with a checkpoint.
+        if progress['checkpoint'] is None:
+            return None
         consumed = committed[-1][0].sequence
         if not committed[1][0].sequence <= consumed <= horizons['verified'][0]:
             return None

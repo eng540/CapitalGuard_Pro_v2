@@ -164,6 +164,40 @@ def test_archive_row_parser_matches_real_public_file_shape():
     assert parse_archive_row(SERIES, [*real[:4], '1797120000208', *real[5:]]) is None  # ms unit
 
 
+def test_cut_must_match_the_writer_exact_floor_and_ceiling():
+    # Acceptance inside a millisecond (rem > 0): floor and ceiling differ.
+    anchor = replace(ANCHOR, eligible_at=datetime(2026, 12, 13, 0, 0, 0, 2500, tzinfo=timezone.utc))
+    cut = {**PROGRESS['cut'], 'eligible_at_ms': BASE // 1000 + 3}
+    # prior at the floor ms is inside the writer's ambiguous bucket: reject.
+    ambiguous_prior = {**PRIOR, 'venue_ts_ms': BASE // 1000 + 2, 'venue_ts_us': BASE + 2001}
+    rows = [row(ambiguous_prior), *ROWS[1:]]
+    content = content_of(rows)
+    progress = {**PROGRESS, 'cut': {**cut, 'prior': ambiguous_prior}}
+    archive = SpotArchiveIdentity('BTCUSDT', date(2026, 12, 13), hashlib.sha256(content).hexdigest())
+    assert verify(progress=progress, content=content, archive=archive, expected=archive.sha256,
+                  anchor=anchor) is None
+    # A prior strictly below the floor with first at the ceiling is the writer's bracket.
+    strict_prior = {**PRIOR, 'venue_ts_ms': BASE // 1000 + 1, 'venue_ts_us': BASE + 1999}
+    strict_first = record(11, 3001, '97')
+    strict_checkpoint = record(12, 3002, '103')
+    strict_next = record(13, 3003, '97')
+    rows = [row(strict_prior), row(strict_first), row(strict_checkpoint), row(strict_next)]
+    content = content_of(rows)
+    progress = {**PROGRESS, 'cut': {**cut, 'prior': strict_prior, 'first_eligible': strict_first},
+                'bound_prefix_sha256': digest_of([strict_first, strict_checkpoint]),
+                'verified_prefix_sha256': digest_of([strict_first, strict_checkpoint]),
+                'checkpoint': strict_checkpoint}
+    archive = SpotArchiveIdentity('BTCUSDT', date(2026, 12, 13), hashlib.sha256(content).hexdigest())
+    result = verify(progress=progress, content=content, archive=archive, expected=archive.sha256,
+                    anchor=anchor)
+    assert result is not None and result.scope == 'prefix-digests'
+
+
+def test_verified_horizon_without_checkpoint_is_refused():
+    progress = {**PROGRESS, 'checkpoint': None}
+    assert verify(progress=progress) is None
+
+
 def test_invalid_utf8_holds_even_with_matching_checksum():
     bad = b'\xff\xfe not utf8'
     digest = hashlib.sha256(bad).hexdigest()
