@@ -36,6 +36,8 @@ def _press(s, u, b, chat):
     ctx = SimpleNamespace(user_data={h.BATCH_KEY: b.id}, args=[])
     fn = inspect.unwrap(h.historical_forward_message_handler)
     out = asyncio.run(fn(SimpleNamespace(message=msg), ctx, db_session=s, db_user=u))
+    s.commit()
+    asyncio.run(s.info.pop("telegram_after_commit")[0]())
     return out, replies, ctx
 
 
@@ -47,7 +49,8 @@ def test_single_mode_ends_with_the_dry_run_preview(seeded, monkeypatch):
     assert out == ConversationHandler.END
     assert h.BATCH_KEY not in ctx.user_data                       # the intake is closed
     assert replies[0].startswith("📥 STAGED")
-    assert replies[1].startswith("Dry-run ready: accepted=") and "No live recommendation was created." in replies[1]
+    assert len(replies) == 1 and "Dry-run ready: accepted=" in replies[0]
+    assert "No live recommendation was created." in replies[0]
 
 
 def test_batch_mode_stays_in_staging_without_a_dry_run(seeded, monkeypatch):
