@@ -60,6 +60,7 @@ class BinanceWSClient:
     _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
     _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
     _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer, stay degraded; chain re-detects
+    _REPLAY_SUBSCRIPTIONS_ON_CONNECT = True
     _WS_MAX_QUEUE = 10_000               # transport-level backpressure bound (synthetic sizing)
     _REQUEST_TIMEOUT = 8.0
 
@@ -70,6 +71,7 @@ class BinanceWSClient:
         self._listen_task: Optional[asyncio.Task] = None
         self._running = False
         self._connected: bool = False
+        self._subscription_lock = asyncio.Lock()
 
         # Per-symbol stream integrity state.
         self._last_agg_id: Dict[str, int] = {}
@@ -152,48 +154,37 @@ class BinanceWSClient:
     # Subscriptions
     # ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    async def _send_subscription(ws, method: str, symbols: Set[str], request_id: int) -> None:
+        await ws.send(json.dumps({
+            "method": method,
+            "params": [f"{symbol}@aggTrade" for symbol in sorted(symbols)],
+            "id": request_id,
+        }))
+
     async def update_subscriptions(self, new_symbols_list: List[str]) -> None:
         """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting."""
         new_symbols = {s.lower() for s in new_symbols_list}
-
-        removed = self.current_symbols - new_symbols
-        for sym in removed:
-            self._clear_symbol_state(sym)
-            await self._emit({"control": "unsubscribed", "symbol": sym.upper()})
-
-        if not self.ws or not self._connected:
-            # Not connected yet: symbols are applied on connect.
+        async with self._subscription_lock:
+            previous = self.current_symbols
+            removed = previous - new_symbols
+            for sym in removed:
+                self._clear_symbol_state(sym)
+                await self._emit({"control": "unsubscribed", "symbol": sym.upper()})
             self.current_symbols = new_symbols
-            log.debug(
-                "BinanceWSClient: not connected yet — queued %d symbols.",
-                len(self.current_symbols),
-            )
-            return
 
-        to_add = new_symbols - self.current_symbols
-        to_remove = self.current_symbols - new_symbols
+            ws = self.ws
+            if ws is None or not self._connected:
+                log.debug("BinanceWSClient: not connected yet — queued %d symbols.", len(new_symbols))
+                return
 
-        if to_add:
-            try:
-                await self.ws.send(json.dumps({
-                    "method": "SUBSCRIBE",
-                    "params": [f"{s}@aggTrade" for s in sorted(to_add)],
-                    "id": 1,
-                }))
-            except Exception as e:
-                log.warning("SUBSCRIBE send failed (%s)", type(e).__name__)
-
-        if to_remove:
-            try:
-                await self.ws.send(json.dumps({
-                    "method": "UNSUBSCRIBE",
-                    "params": [f"{s}@aggTrade" for s in sorted(to_remove)],
-                    "id": 2,
-                }))
-            except Exception as e:
-                log.warning("UNSUBSCRIBE send failed (%s)", type(e).__name__)
-
-        self.current_symbols = new_symbols
+            to_add = new_symbols - previous
+            for method, symbols, request_id in (("SUBSCRIBE", to_add, 1), ("UNSUBSCRIBE", removed, 2)):
+                if symbols:
+                    try:
+                        await self._send_subscription(ws, method, symbols, request_id)
+                    except Exception as exc:
+                        log.warning("%s send failed (%s)", method, type(exc).__name__)
 
     def _clear_symbol_state(self, symbol_lower: str) -> None:
         key = symbol_lower.upper()
@@ -227,12 +218,14 @@ class BinanceWSClient:
                     ping_timeout=20,
                     max_queue=self._WS_MAX_QUEUE,
                 ) as ws:
-                    self.ws = ws
-                    self._connected = True
+                    async with self._subscription_lock:
+                        # A fresh socket has no subscriptions, regardless of the
+                        # desired set kept across reconnects for gap recovery.
+                        if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT and self.current_symbols:
+                            await self._send_subscription(ws, "SUBSCRIBE", self.current_symbols, 1)
+                        self.ws = ws
+                        self._connected = True
                     log.info("BinanceWSClient: connected (UM Futures aggTrade).")
-
-                    if self.current_symbols:
-                        await self.update_subscriptions(list(self.current_symbols))
 
                     # Reconnect: any symbol with a known watermark has a gap
                     # window starting at the disconnect. Failure budget resets:
@@ -650,6 +643,7 @@ class BinanceSpotWSClient(BinanceWSClient):
     """
 
     MARKET = "Spot"
+    _REPLAY_SUBSCRIPTIONS_ON_CONNECT = False  # Keep Spot behavior outside this Futures fix.
     BASE = "wss://stream.binance.com:9443/stream"
     AGGTRADES_REST = "https://api.binance.com/api/v3/aggTrades"
     _BACKFILL_PAGE_LIMIT = 1000
