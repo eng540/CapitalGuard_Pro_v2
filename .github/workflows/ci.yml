@@ -102,7 +102,7 @@ jobs:
 
   core-release-image-boot:
     # Exercise the actual Dockerfile/entrypoint without touching Railway or real Telegram.
-    if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence' || github.head_ref == 'draft/v5-stage-b-postcommit-sequence' || github.ref == 'refs/heads/draft/v5-stage-b-postcommit-sequence' || github.head_ref == 'draft/v5-stage-b-inplace-paper' || github.ref == 'refs/heads/draft/v5-stage-b-inplace-paper'
+    if: github.head_ref == 'draft/v5-stage-b-spot-evidence' || github.ref == 'refs/heads/draft/v5-stage-b-spot-evidence' || github.head_ref == 'draft/v5-stage-b-postcommit-sequence' || github.ref == 'refs/heads/draft/v5-stage-b-postcommit-sequence' || github.head_ref == 'draft/v5-stage-b-inplace-paper' || github.ref == 'refs/heads/draft/v5-stage-b-inplace-paper' || github.head_ref == 'draft/v5-stage-b-telegram-paper-picker' || github.ref == 'refs/heads/draft/v5-stage-b-telegram-paper-picker'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -189,7 +189,7 @@ jobs:
             tests/test_native_stage_b_persisted_resume_20261212.py \
             tests/test_pg_stage_b_native_evaluator.py tests/test_native_stage_b_exact_input.py tests/test_native_stage_b_exit_evidence.py \
             tests/test_pg_native_stage_b_spot_reader.py tests/test_pg_native_spot_probe_gate.py \
-            tests/test_pg_native_spot_sequence.py
+            tests/test_pg_native_spot_sequence.py tests/test_pg_paper_miniapp_launch.py
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse("pg_stage_b.xml").getroot()
@@ -201,6 +201,7 @@ jobs:
               "tests.test_pg_native_stage_b_spot_reader": 19,
               "tests.test_pg_native_spot_probe_gate": 6,
               "tests.test_pg_native_spot_sequence": 8,
+              "tests.test_pg_paper_miniapp_launch": 1,
               "tests.test_native_stage_b_exact_input": 22,
               "tests.test_native_stage_b_exit_evidence": 3,
           }
@@ -257,5 +258,8 @@ jobs:
         run: pnpm check
       - name: Frontend tests
         run: pnpm test
+      - name: Core Mini App paper UI tests
+        working-directory: .
+        run: node --test tests/frontend/test_paper_breakout_miniapp.cjs
       - name: Production build
         run: pnpm build

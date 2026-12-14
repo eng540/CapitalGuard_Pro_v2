@@ -472,9 +472,12 @@ class CreationService:
         explicit_order = kwargs["order_type"].upper()
         if explicit_order == 'BREAKOUT' and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
-        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False):
+        paper_only = explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False)
+        if paper_only:
             if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
                 raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
+            if not user.is_active:
+                raise RecommendationValidationError('An active paper analyst is required.')
             if (market, asset) != ('Spot', 'BTCUSDT'):
                 raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
@@ -490,7 +493,9 @@ class CreationService:
         self.validate_recommendation_data(side, effective_entry, stop_loss, targets)
         await self._require_valid_stop_entry(order_type, side, asset, market, effective_entry)
         selected_channels = set(kwargs.get("target_channel_ids") or set())
-        active_channels = ChannelRepository(db_session).list_by_analyst(user.id, only_active=True)
+        if paper_only and selected_channels:
+            raise RecommendationValidationError('Paper-only native Spot recommendations cannot publish to channels.')
+        active_channels = [] if paper_only else ChannelRepository(db_session).list_by_analyst(user.id, only_active=True)
         eligible_channels = [
             channel.telegram_channel_id
             for channel in active_channels
@@ -502,6 +507,7 @@ class CreationService:
         return {
             "schema_version": 1,
             "mode": "PREVIEW",
+            **({"paper_only": True} if paper_only else {}),
             "asset": asset,
             "side": side,
             "market": market,
