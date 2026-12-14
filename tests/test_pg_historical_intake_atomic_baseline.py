@@ -1,0 +1,126 @@
+"""Characterize current intake commit/rollback boundaries on disposable PostgreSQL."""
+from datetime import datetime, timezone
+from dataclasses import replace
+
+import pytest
+from sqlalchemy import func, select
+
+from capitalguard.application.services.historical_forwarding_service import ForwardedMessageInput, HistoricalForwardingService
+from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeService
+from capitalguard.domain.entities import UserType
+from capitalguard.infrastructure.db.models import (
+    ChannelCatalog, HistoricalForwardReceipt, HistoricalImportBatch, HistoricalMessageRevision, User,
+)
+from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
+
+
+def _rows(session, model):
+    return session.scalar(select(func.count()).select_from(model))
+
+
+def _actor(session):
+    row = User(telegram_user_id=3100601, user_type=UserType.ANALYST, is_active=True)
+    session.add(row)
+    session.flush()
+    return row
+
+
+def test_telegram_receiver_retry_reuses_receipt_and_revision_across_commits(factory):
+    service = HistoricalForwardingService()
+    with factory.begin() as session:
+        user = _actor(session)
+        channel = ChannelCatalog(telegram_channel_id=-10031001, title='Fixture', public_ref='D-FIXTURE', channel_code='CH-D-TEST')
+        session.add(channel)
+        session.flush()
+        batch = service.start_batch(session, channel_catalog_id=channel.id, requested_by_user_id=user.id,
+                                    expected_source_chat_id=channel.telegram_channel_id, mode='BATCH')
+        msg = ForwardedMessageInput(receiver_chat_id=user.telegram_user_id, receiver_message_id=19,
+                                    forwarding_user_id=user.id, source_chat_id=channel.telegram_channel_id,
+                                    source_message_id=20, source_origin_type='CHANNEL',
+                                    source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                                    raw_text='synthetic', metadata={})
+        batch_id = batch.id
+        receipt_id = service.stage_message(session, batch_id=batch_id, message=msg).id
+    with factory.begin() as session:
+        assert service.stage_message(session, batch_id=batch_id, message=msg).id == receipt_id
+        assert service.stage_message(session, batch_id=batch_id, message=replace(msg, receiver_message_id=21)).id == receipt_id
+        assert _rows(session, HistoricalForwardReceipt) == _rows(session, HistoricalMessageRevision) == 1
+
+
+def test_web_unhandled_abort_rolls_back_batch_receipt_and_revision(factory, monkeypatch):
+    with factory.begin() as session:
+        actor = _actor(session).id
+    service = HistoricalWebIntakeService()
+    original = service.message_foundation.record_receipt
+
+    def fail_after_revision(session, *, receipt):
+        original(session, receipt=receipt)
+        assert _rows(session, HistoricalForwardReceipt) == _rows(session, HistoricalMessageRevision) == 1
+        raise RuntimeError('synthetic failure after revision')
+
+    monkeypatch.setattr(service.message_foundation, 'record_receipt', fail_after_revision)
+    with pytest.raises(RuntimeError, match='synthetic failure'):
+        with factory.begin() as session:
+            service.create_batch(session, requested_by_user_id=actor, source_kind='MANUAL_ADMIN_IMPORT',
+                                 input_mode='PASTE', items=[{'raw_text': 'synthetic'}])
+    with factory() as session:
+        assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == _rows(session, HistoricalMessageRevision) == 0
+
+
+def test_web_identical_retry_currently_creates_distinct_unverified_batches(factory):
+    with factory.begin() as session:
+        actor = _actor(session).id
+    service = HistoricalWebIntakeService()
+    kwargs = dict(requested_by_user_id=actor, source_kind='MANUAL_ADMIN_IMPORT', input_mode='PASTE',
+                  items=[{'raw_text': 'synthetic'}])
+    with factory.begin() as session:
+        first = service.create_batch(session, **kwargs)['batch']
+    with factory.begin() as session:
+        second = service.create_batch(session, **kwargs)['batch']
+    with factory() as session:
+        assert first['ref'] != second['ref'] and first['id'] != second['id']
+        assert _rows(session, HistoricalImportBatch) == _rows(session, HistoricalForwardReceipt) == 2
+        assert first['items'][0]['source_verification'] == second['items'][0]['source_verification'] == 'UNVERIFIED'
+
+
+def test_concurrent_telegram_duplicate_is_unique_but_not_an_idempotent_return(factory, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from sqlalchemy.exc import IntegrityError
+
+    service = HistoricalForwardingService()
+    with factory.begin() as session:
+        user = _actor(session)
+        channel = ChannelCatalog(telegram_channel_id=-10031002, title='Fixture', public_ref='D-RACE', channel_code='CH-D-RACE')
+        session.add(channel)
+        session.flush()
+        batch_id = service.start_batch(session, channel_catalog_id=channel.id, requested_by_user_id=user.id,
+                                       expected_source_chat_id=channel.telegram_channel_id, mode='BATCH').id
+        msg = ForwardedMessageInput(receiver_chat_id=user.telegram_user_id, receiver_message_id=22,
+                                    forwarding_user_id=user.id, source_chat_id=channel.telegram_channel_id,
+                                    source_message_id=23, source_origin_type='CHANNEL',
+                                    source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                                    raw_text='synthetic', metadata={})
+    barrier = Barrier(2)
+    original = service._duplicate_resolution
+
+    def join_before_insert(*args, **kwargs):
+        result = original(*args, **kwargs)
+        barrier.wait(5)
+        return result
+
+    monkeypatch.setattr(service, '_duplicate_resolution', join_before_insert)
+
+    def stage(i):
+        try:
+            with factory.begin() as session:
+                return ('committed', service.stage_message(session, batch_id=batch_id, message=msg).id)
+        except IntegrityError as exc:
+            return ('integrity_error', exc.orig.diag.constraint_name)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(stage, range(2)))
+    assert [case[0] for case in results] == ['committed', 'integrity_error']
+    assert results[1][1] in ('uq_hist_forward_receiver_message', 'uq_hist_forward_source_revision')
+    with factory() as session:
+        assert _rows(session, HistoricalForwardReceipt) == _rows(session, HistoricalMessageRevision) == 1
