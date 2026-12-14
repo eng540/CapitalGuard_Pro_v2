@@ -33,6 +33,7 @@ from telegram.ext import (
 from capitalguard.infrastructure.db.uow import uow_transaction
 from capitalguard.infrastructure.db.repository import RecommendationRepository
 from capitalguard.infrastructure.core_engine import core_cache
+from capitalguard.interfaces.telegram import role_menu
 from capitalguard.interfaces.telegram.schemas import TypedCallback, ManagementAction
 from capitalguard.interfaces.telegram.session import SessionContext
 from capitalguard.interfaces.telegram.helpers import get_service
@@ -224,11 +225,15 @@ class PortfolioController:
         user_id = str(db_user.id)
         tg_id = str(db_user.telegram_user_id)
         cache_key = f"portfolio_view:{user_id}"
-        is_analyst = getattr(db_user, "user_type", None) == UserTypeEntity.ANALYST
+        test_layout = role_menu.is_test_menu_update(update)
+        if test_layout:
+            cache_key += ':role-menu-test'
         try:
             cached_view = await core_cache.get(cache_key)
             if cached_view:
-                await PortfolioViews.render_hub(update, **{**cached_view, "is_analyst": is_analyst})
+                if test_layout:
+                    cached_view = {**cached_view, "is_analyst": db_user.user_type == UserTypeEntity.ANALYST}
+                await PortfolioViews.render_hub(update, **cached_view)
                 return
         except Exception as _exc: _log_swallowed(log, "management_handlers:96", _exc, level=logging.WARNING)
         perf = get_service(context, "performance_service", PerformanceService)
@@ -250,7 +255,11 @@ class PortfolioController:
                 "tracked_active_count": sum(1 for i in tracked_items if getattr(i, 'unified_status', None) == 'ACTIVE'),
                 "tracked_watchlist_count": sum(1 for i in tracked_items if getattr(i, 'unified_status', None) == 'WATCHLIST'),
             }
-            await PortfolioViews.render_hub(update, **data, is_analyst=is_analyst)
+            if test_layout:
+                await PortfolioViews.render_hub(update, **data, is_analyst=db_user.user_type == UserTypeEntity.ANALYST)
+            else:
+                data['is_analyst'] = db_user.user_type == UserTypeEntity.ANALYST
+                await PortfolioViews.render_hub(update, **data)
             await core_cache.set(cache_key, data, ttl=30)
         except Exception as e:
             _log_swallowed(log, "management_handlers:hub", e, level=logging.ERROR)

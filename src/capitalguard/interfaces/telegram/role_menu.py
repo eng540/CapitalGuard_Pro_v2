@@ -54,6 +54,11 @@ def private_user(update):
     return None
 
 
+def is_test_menu_update(update):
+    user = private_user(update)
+    return user is not None and is_test_menu_actor(user.id)
+
+
 def menu_for_id(telegram_id, account):
     configured = str(getattr(settings, 'TELEGRAM_ADMIN_CHAT_ID', '') or '')
     owner = type(telegram_id) is int and telegram_id > 0 and configured == str(telegram_id)
@@ -238,12 +243,12 @@ async def send_cancellation_reply(update, text):
     from telegram import ReplyKeyboardRemove
 
     recipient = private_user(update)
+    if recipient is None or not is_test_menu_actor(recipient.id):
+        await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove())
+        return
 
     async def reply():
-        if recipient is not None:
-            async with _display_order(recipient.id):
-                await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove())
-        else:
+        async with _display_order(recipient.id):
             await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove())
 
     try:

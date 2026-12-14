@@ -164,15 +164,17 @@ def test_inventory_matches_all_actual_registrations(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('role', ['ANALYST','TRADER'])
-async def test_portfolio_uses_fresh_role_not_cached_flag(monkeypatch, role):
+@pytest.mark.parametrize('uid', [777, 888])
+async def test_portfolio_uses_fresh_role_only_for_test_chat(monkeypatch, role, uid):
     from capitalguard.interfaces.telegram import management_handlers as mh
     from capitalguard.domain.entities import UserType
     monkeypatch.setattr(mh,'SessionContext',lambda _:NS(touch=lambda: None))
     monkeypatch.setattr(mh.core_cache,'get',AsyncMock(return_value={'is_analyst': role != 'ANALYST'}))
     render = AsyncMock()
     monkeypatch.setattr(mh.PortfolioViews,'render_hub',render)
-    await inspect.unwrap(mh.PortfolioController.show_hub)(_update(),None,None,NS(id=1,telegram_user_id=777,user_type=UserType[role]))
-    assert render.await_args.kwargs['is_analyst'] is (role == 'ANALYST')
+    await inspect.unwrap(mh.PortfolioController.show_hub)(_update(uid),None,None,NS(id=1,telegram_user_id=uid,user_type=UserType[role]))
+    assert render.await_args.kwargs['is_analyst'] is ((role == 'ANALYST') if uid == 777 else (role != 'ANALYST'))
+    assert mh.core_cache.get.await_args.args[0] == ('portfolio_view:1:role-menu-test' if uid == 777 else 'portfolio_view:1')
 
 
 @pytest.mark.asyncio

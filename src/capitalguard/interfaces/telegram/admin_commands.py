@@ -103,6 +103,9 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<b>Audit</b>\n"
         "راجع Railway Deploy Logs وHealth وMetrics بعد أي عملية حساسة."
     )
+    if not role_menu.is_test_menu_update(update):
+        await update.message.reply_html(text)
+        return
     # The existing registered numeric/private guard remains the authorization boundary.
     menu = role_menu.menu_for(update, None)
     if menu.owner:

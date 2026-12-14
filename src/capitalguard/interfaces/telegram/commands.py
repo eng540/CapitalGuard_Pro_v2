@@ -226,17 +226,24 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         return
 
     # 5. Welcome Message
-    if role_menu.private_user(update) is None:
-        await update.message.reply_text(role_menu.GROUP_GUIDE)
+    if not role_menu.is_test_menu_update(update):
+        is_analyst = (db_user.user_type == UserType.ANALYST)
+        is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))
+        role_title = "محلل 🎓" if is_analyst else "متداول 💼"
+        welcome = (
+            f"✅ <b>تم تفعيل الوصول</b>\n"
+            f"👤 الحساب: <b>{_h(user.first_name)}</b>\n"
+            f"🔰 الدور: <b>{role_title}</b>\n\n"
+            "جاهز لإدارة محفظتك."
+        )
+        await update.message.reply_html(welcome, reply_markup=get_main_menu_keyboard(is_analyst, is_admin))
         return
+
     def welcome(menu):
         role_title = 'محلل 🎓' if menu.analyst else 'متداول 💼' if menu.trader else 'غير محدد'
         return (f'✅ <b>تم تفعيل الوصول</b>\n👤 الحساب: <b>{_h(user.first_name)}</b>\n'
                 f'🔰 الدور: <b>{role_title}</b>\n\nجاهز لإدارة محفظتك.')
-    reply = welcome if role_menu.is_test_menu_actor(user.id) else welcome(role_menu.menu_for(update, db_user))
-    await _reply_with_menu(update, context, reply, baseline_markup=get_main_menu_keyboard(
-        db_user.user_type == UserType.ANALYST, str(user.id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or ""),
-    ))
+    await _reply_with_menu(update, context, welcome)
 
 
 @uow_transaction
@@ -435,7 +442,10 @@ async def upgrade_decision_callback(update: Update, context: ContextTypes.DEFAUL
             async def notify_approved(_menu, markup):
                 await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR, reply_markup=markup)
             try:
-                await role_menu.refresh_display(context.bot, target, dispatch=notify_approved)
+                if role_menu.is_test_menu_actor(target):
+                    await role_menu.refresh_display(context.bot, target, dispatch=notify_approved)
+                else:
+                    await context.bot.send_message(chat_id=target, text=UPGRADE_APPROVED_AR)
             except Exception as exc:
                 log.warning("upgrade notice not delivered: error_type=%s", type(exc).__name__)
     else:
@@ -468,7 +478,7 @@ HELP_TEXT = (
     "اذكر الأصل والاتجاه والدخول ووقف الخسارة والأهداف.\n"
     "إذا ظهرت رسالة جارٍ المعالجة، لا تعِد الإرسال؛ ستصلك النتيجة عند الانتهاء.\n\n"
     "/start - البداية\n/portfolio - المحفظة\n/export - تصدير CSV\n"
-    "أرسل /commands في الخاص لعرض الأوامر المتاحة لحسابك."
+    "للمحللين: /newrec - توصية جديدة، /channels - إدارة القنوات"
 )
 
 

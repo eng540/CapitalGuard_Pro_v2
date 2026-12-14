@@ -48,3 +48,35 @@ def test_baseline_keyboard_keeps_existing_admin_and_trader_shortcuts():
     test = [button.text for row in get_main_menu_keyboard(is_admin=True, test_layout=True).keyboard for button in row]
     assert legacy[-1] == '🛠️ /admin' and '/mytrades' not in legacy and '/log' not in legacy
     assert test[0] == '/admin' and {'/mytrades', '/log'} <= set(test)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind,uid', [('private', 888), ('group', 777)])
+async def test_cancel_normal_chat_replies_directly_without_display_lock(monkeypatch, kind, uid):
+    from telegram import ReplyKeyboardRemove
+
+    monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_TEST_CHAT_ID', 777)
+
+    def unexpected_lock(*args, **kwargs):
+        pytest.fail('normal chat must not acquire the test display lock')
+
+    monkeypatch.setattr(role, '_display_order', unexpected_lock)
+    reply = AsyncMock()
+    update = NS(effective_chat=NS(type=kind, id=uid), effective_user=NS(id=uid), message=NS(reply_text=reply))
+    await role.send_cancellation_reply(update, 'cancelled')
+    assert reply.await_args.args == ('cancelled',)
+    assert isinstance(reply.await_args.kwargs['reply_markup'], ReplyKeyboardRemove)
+
+
+@pytest.mark.asyncio
+async def test_non_test_admin_does_not_reread_menu_account(monkeypatch):
+    from capitalguard.interfaces.telegram.admin_commands import admin_panel_cmd
+
+    monkeypatch.setattr(settings, 'TELEGRAM_ROLE_MENU_TEST_CHAT_ID', 777)
+    monkeypatch.setattr(settings, 'TELEGRAM_ADMIN_CHAT_ID', '888')
+    monkeypatch.setattr(role, 'read_committed_account', lambda *_: pytest.fail('unexpected account read'))
+    reply = AsyncMock()
+    update = NS(effective_chat=NS(type='private', id=888), effective_user=NS(id=888), message=NS(reply_html=reply))
+    await admin_panel_cmd(update, None)
+    text = reply.await_args.args[0]
+    assert '/backup' in text and 'دور الحساب' not in text and 'أدوات التشغيل' not in text
