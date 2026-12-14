@@ -292,6 +292,12 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
                     txt += f" (Diff: {abs(float(dist)):.2f}%)"
             return txt
             
+        if status_str == "CLOSED" and any(
+            getattr(event, "event_type", None) == "PENDING_CANCELLED"
+            for event in (getattr(rec, "events", None) or ())
+        ):
+            return "🚫 <b>CANCELLED BEFORE ACTIVATION</b>\nNo entry or result was recorded."
+
         if status_str == "CLOSED":
             pnl_data = calculate_real_pnl(rec)
             exit_price = _to_decimal(_get_attr(rec, 'exit_price', 0))
