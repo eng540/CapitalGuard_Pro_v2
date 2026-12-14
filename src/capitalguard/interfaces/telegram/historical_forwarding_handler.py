@@ -2828,7 +2828,7 @@ def register_historical_forwarding_handlers(application: Application):
             STAGING: [
                 MessageHandler(
                     filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE,
-                    historical_forward_message_handler,
+                    consumes_update(historical_forward_message_handler),
                 ),
                 CommandHandler("historical_forward_status", historical_forward_status_cmd),
                 CommandHandler("historical_forward_finish", historical_forward_finish_cmd),

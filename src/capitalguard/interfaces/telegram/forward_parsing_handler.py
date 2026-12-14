@@ -927,8 +927,17 @@ async def cancel_parsing_conversation(update: Update, context: ContextTypes.DEFA
     return ConversationHandler.END
 
 # --- Registration ---
+async def expired_forward_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is not None:
+        await query.answer("انتهت جلسة المراجعة القديمة. أعد توجيه الرسالة الأصلية للبدء من جديد.", show_alert=True)
+
+
 def register_forward_parsing_handlers(app: Application):
-    # Historical intake already owns all new private forwarded text/photos.
+    # Handle old, non-resumable forward cards explicitly; no work or new state.
+    app.add_handler(CallbackQueryHandler(
+        expired_forward_callback, pattern=f"^{CallbackNamespace.FORWARD_PARSE.value}:"
+    ), group=1)
     # Keep the independent saved-template callback for already delivered buttons.
     app.add_handler(CallbackQueryHandler(
         save_template_confirm_handler,
