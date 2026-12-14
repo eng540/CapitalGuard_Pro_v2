@@ -1,0 +1,225 @@
+"""Disposable PostgreSQL proof for the existing native Lifecycle sequence path."""
+import asyncio
+from contextlib import contextmanager
+from decimal import Decimal
+
+from capitalguard.application.services.lifecycle_service import LifecycleService
+from capitalguard.application.services.native_stage_b_recovery import StageBPoint, StageBSeries
+from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
+from capitalguard.infrastructure.db.repository import RecommendationRepository
+from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
+from tests.test_pg_stage_b_native_evaluator import _accept, _events
+
+
+SERIES = StageBSeries('binance-spot-individual-trade', 'Spot', 'BTCUSDT', 'TRADE', 0)
+# Venue timestamps deliberately precede the Core timestamp and share one bucket.
+# The owner-approved fence concerns sequence IDs, not cross-clock subtraction.
+
+def _point(seq, price):
+    us = 1797182130121000 + seq
+    return StageBPoint(SERIES, seq, Decimal(price), us // 1000, us)
+
+
+def test_exclusive_postcommit_fence_holds_on_gap_and_writes_one_later_crossing(factory):
+    rid = _accept(factory)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin)
+
+    def progress():
+        with factory() as session:
+            return session.get(Recommendation, rid).native_entry_progress
+
+    first = owner()
+    frozen_ids = first.snapshot()
+    assert frozen_ids == ((rid, revision),)
+    early = (_point(9, '97'), _point(10, '100'))
+    asyncio.run(first.apply(frozen_ids, early))
+    bound = progress()
+    assert bound['sequence_fence']['point']['sequence'] == 10
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+
+    # (11) is missing or the original horizon differs: no cursor or effects.
+    for bad in ((_point(10, '100'), _point(12, '103')),
+                (_point(10, '99'), _point(11, '97'), _point(12, '103')),
+                (_point(11, '97'), _point(12, '103'))):
+        restarted = owner()
+        asyncio.run(restarted.apply(restarted.snapshot(), bad))
+        assert progress() == bound
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    for _ in range(3):
+        restarted = owner()
+        asyncio.run(restarted.apply(restarted.snapshot(), later))
+    status, _, events = _events(factory, rid)
+    assert status == RecommendationStatusEnum.ACTIVE
+    assert len(events) == 1 and events[0]['sequence'] == 13 and Decimal(events[0]['contract_price']) == Decimal('100')
+    assert progress()['checkpoint']['sequence'] == 13
+    assert progress()['cut']['eligible_at_ms'] is None
+
+
+
+def test_uncommitted_or_relatched_recommendation_cannot_bind_sampled_horizon(factory):
+    rid = _accept(factory)
+    dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin)
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        rec.is_shadow = False
+        session.flush()
+        early = dispatcher.snapshot()
+        assert early == ()  # independent DB read sees no committed handoff yet
+    asyncio.run(dispatcher.apply(early, (_point(10, '100'),)))
+    eligible = dispatcher.snapshot()
+    assert eligible and eligible[0][0] == rid
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = True
+    asyncio.run(dispatcher.apply(eligible, (_point(10, '100'),)))
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress is None
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+
+
+def test_external_outbox_intent_holds_native_paper_case(factory):
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+
+    rid = _accept(factory)
+    dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+        session.add(PublicationDelivery(recommendation_id=rid, telegram_channel_id=-100100,
+                                        idempotency_key='fixture:existing-publication'))
+    frozen = dispatcher.snapshot()
+    assert frozen and frozen[0][0] == rid
+    asyncio.run(dispatcher.apply(frozen, (_point(10, '97'), _point(11, '103'))))
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress is None
+        assert session.query(PublicationDelivery).filter_by(recommendation_id=rid).count() == 1
+    assert _events(factory, rid) == (RecommendationStatusEnum.PENDING, None, [])
+
+
+def test_locked_recommendation_does_not_stall_the_api_loop(factory):
+    rid = _accept(factory)
+    dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    selection = dispatcher.snapshot()
+    assert selection
+
+    async def while_locked():
+        pending = asyncio.create_task(dispatcher.apply(selection, (_point(10, '97'),)))
+        await asyncio.sleep(0.02)
+        assert not pending.done()
+        await asyncio.wait_for(pending, timeout=2)
+
+    with factory.begin() as holder:
+        dispatcher.lifecycle.repo.get_for_update(holder, rid)
+        asyncio.run(while_locked())
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress is None
+
+
+def test_core_shutdown_drains_cancelled_writer_already_blocked_on_postgres(factory, monkeypatch):
+    from sqlalchemy import text
+
+    from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
+    from capitalguard.interfaces.api import main as api
+
+    first, second = _accept(factory), _accept(factory)
+    with factory.begin() as session:
+        for rid in (first, second):
+            session.get(Recommendation, rid).is_shadow = False
+
+    life = LifecycleService(RecommendationRepository(), notifier=None)
+    dispatcher = NativeSpotSequenceDispatch(life, factory, factory.begin)
+    eligible = dispatcher.snapshot()
+    assert [rid for rid, _ in eligible] == [first, second]
+    points = (_point(10, '97'), _point(11, '103'))
+    asyncio.run(dispatcher.apply(eligible[:1], points))  # Persist exclusive fence first.
+    points = (*points, _point(12, '97'), _point(13, '103'))
+    asyncio.run(dispatcher.apply(eligible[:1], points))  # Persist verified prefix without effects.
+
+    original_bound = dispatcher._bound_transaction
+    writer_pids = []
+
+    def bound(session):
+        original_bound(session)
+        # Give the fixture time to observe the server's lock wait. Production
+        # retains the shorter statement and lock limits.
+        session.execute(text("SET LOCAL statement_timeout = '4s'"))
+        session.execute(text("SET LOCAL lock_timeout = '3s'"))
+        writer_pids.append(session.scalar(text('SELECT pg_backend_pid()')))
+
+    monkeypatch.setattr(dispatcher, '_bound_transaction', bound)
+    claims, finished = [], []
+
+    class Gate:
+        def claim(self):
+            claims.append(True)
+            return 'owned-token'
+
+        def finish(self, claim, delay):
+            finished.append((claim, delay))
+            return True
+
+    owner = LiveSpotEvidenceOwner(Gate(), dispatcher)
+    monkeypatch.setattr(dispatcher, 'snapshot', lambda: eligible)
+
+    async def observe(client, committed):
+        await dispatcher.apply(committed, points)
+        return True
+
+    monkeypatch.setattr(owner, '_observe', observe)
+    monkeypatch.setattr(api.app.state, 'services', {'native_spot_evidence_owner': owner})
+    monkeypatch.setattr(api.app.state, 'ptb_app', None)
+    monkeypatch.setattr(api.app.state, 'background_tasks', set())
+    monkeypatch.setattr(api.app.state, 'runtime_status', 'ready')
+    monkeypatch.setattr(api.app.state, 'ready', True)
+
+    def is_actually_waiting():
+        with factory() as reader:
+            return writer_pids and reader.scalar(text('SELECT cardinality(pg_blocking_pids(:pid))'),
+                                                 {'pid': writer_pids[0]}) > 0
+
+    async def scenario():
+        with factory.begin() as holder:
+            life.repo.get_for_update(holder, first)
+            probe = asyncio.create_task(owner.probe_once(None), name='native-spot-evidence')
+            api._register_background_task(probe)
+            async def wait_until_blocked():
+                while not is_actually_waiting():
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(wait_until_blocked(), timeout=2)
+            stopping = asyncio.create_task(api.on_shutdown())
+            await asyncio.wait((probe,), timeout=1)
+            assert probe.cancelled()  # The probe await ended, not the SQL transaction.
+            assert not stopping.done()
+            assert api.app.state.runtime_status == 'stopping'
+            assert not api.app.state.ready
+            assert await owner.probe_once(None) is False
+            await dispatcher.apply(eligible[1:], points)
+            assert len(writer_pids) == 1
+            assert _events(factory, first) == (RecommendationStatusEnum.PENDING, None, [])
+        # Releasing the lock permits the already-admitted transaction to finish.
+        await asyncio.wait_for(stopping, timeout=3)
+        assert api.app.state.runtime_status == 'stopped'
+        state = _events(factory, first)
+        assert state[0] is RecommendationStatusEnum.ACTIVE
+        assert len(state[2]) == 1 and state[2][0]['sequence'] == 13
+        await dispatcher.apply(eligible, points)
+        assert _events(factory, first) == state
+        assert _events(factory, second) == (RecommendationStatusEnum.PENDING, None, [])
+        with factory() as session:
+            assert session.get(Recommendation, second).native_entry_progress is None
+        assert claims == [True] and finished == []
+        assert len(writer_pids) == 1
+
+    asyncio.run(scenario())

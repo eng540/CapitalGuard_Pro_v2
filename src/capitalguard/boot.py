@@ -141,8 +141,16 @@ def build_services(ptb_app: Optional[Application] = None, *,
             alert_service.native_stage_b_evidence_owner = offline_spot_evidence
         elif settings.NATIVE_SPOT_SOURCE_PROBE_ENABLED:
             from capitalguard.infrastructure.db.native_spot_probe_gate import PostgresSpotProbeGate
-            from capitalguard.infrastructure.db.uow import engine
-            live_spot = LiveSpotEvidenceOwner(PostgresSpotProbeGate(engine))
+            from capitalguard.infrastructure.db.uow import engine, independent_read_session, session_scope
+            sequence_dispatch = None
+            if settings.NATIVE_SPOT_SEQUENCE_ACCEPTANCE_ENABLED:
+                from capitalguard.config import validate_r5_noncommercial_controls
+                from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+                validate_r5_noncommercial_controls()
+                sequence_dispatch = NativeSpotSequenceDispatch(lifecycle_service, independent_read_session, session_scope)
+                creation_service.native_stage_b_acceptance_enabled = True
+                creation_service.native_spot_sequence_only = True
+            live_spot = LiveSpotEvidenceOwner(PostgresSpotProbeGate(engine), on_verified_page=sequence_dispatch)
             alert_service.native_stage_b_evidence_owner = live_spot
             services['native_spot_evidence_owner'] = live_spot
 

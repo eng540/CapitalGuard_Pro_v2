@@ -5,8 +5,10 @@ import time
 
 import httpx
 import websockets
+from sqlalchemy.exc import SQLAlchemyError
 
 from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
+from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
 
 
 WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
@@ -17,16 +19,27 @@ _MAX_PAYLOAD = 262144
 class LiveSpotEvidenceOwner:
     """Observe native source coverage on BTCUSDT; do not release an unproved cut.
 
-    Public connection only. The sample is a bounded operational probe, not full
-    symbol coverage or a Core-to-venue clock bound. Only the native evaluator
-    calls recover; this owner never invokes a writer, order API or notifier.
+    Public connection only, with an optional adapter to the existing paper
+    Lifecycle writer. A healthy probe alone never authorizes recovery, and this
+    owner does not call order APIs or publish recommendations.
     """
 
-    def __init__(self, gate):
+    def __init__(self, gate, on_verified_page=None):
         self._gate = gate
+        self._on_verified_page = on_verified_page
         self._generation = 0
         self._checks = (0, 0, False, None)
         self._retry_not_before = 0.0
+        self._closing = False
+
+    def close_admission(self):
+        self._closing = True
+        if self._on_verified_page is not None:
+            self._on_verified_page.close_admission()
+
+    async def drain(self):
+        if self._on_verified_page is not None:
+            await self._on_verified_page.drain()
 
     async def recover(self, item_id, revision):
         # The provider contract has no ordering witness at the durable acceptance
@@ -53,7 +66,7 @@ class LiveSpotEvidenceOwner:
         self._retry_not_before = time.monotonic() + max(60, delay)
         return None if delay == float('inf') else max(60, delay)
 
-    async def _observe(self, client):
+    async def _observe(self, client, eligible=None):
         self._generation += 1
         source = BoundedSpotEvidenceSource('BTCUSDT', self._generation)
         async with websockets.connect(WS, open_timeout=5, close_timeout=1, max_size=4096, max_queue=16) as ws:
@@ -75,18 +88,68 @@ class LiveSpotEvidenceOwner:
                         return False
                     raw.extend(chunk)
             checked = source.verify_frozen_page(observed, json.loads(raw))
-            return checked is not None and all(checked[1][0]['id'] <= seq <= checked[0] for seq in observed[1])
+            if checked is None or not all(checked[1][0]['id'] <= seq <= checked[0] for seq in observed[1]):
+                return False
+            if eligible:
+                points = verified_sequence_points('BTCUSDT', checked)
+                if points:
+                    await self._on_verified_page.apply(eligible, points)
+                    await self._continue_verified_stream(ws, source, eligible, points)
+            return checked
+
+    async def _continue_verified_stream(self, ws, source, eligible, points):
+        # Stay on the same WS already corroborated by REST. Never use the
+        # discarded REST tail or turn an ID gap into a new acceptance cut.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2
+        rows = []
+        for _ in range(source.MAX_PAGE_ROWS):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                packet = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            except TimeoutError:
+                break
+            payload = json.loads(packet)
+            expected = points[-1].sequence + len(rows) + 1
+            if (not isinstance(payload, dict) or payload.get('t') != expected
+                    or not source.observe_stream_trade(payload, generation=self._generation, time_unit='us')):
+                return
+            rows.append(source.freeze_horizon()[0])
+        if rows:
+            appended = verified_sequence_points('BTCUSDT', (rows[-1]['id'], rows))
+            if appended:
+                verified = points + appended
+                await self._on_verified_page.apply(eligible, verified)
+                # A newly bound no-effect prefix must be committed before the
+                # same writer is allowed to consume it, even on this socket.
+                await self._on_verified_page.apply(eligible, verified)
 
     async def probe_once(self, client):
-        if time.monotonic() < self._retry_not_before:
+        if self._closing or time.monotonic() < self._retry_not_before:
             return False
         claim = await asyncio.to_thread(self._gate.claim)
         if claim is None:
             return False
         attempts, successes, _, last_success = self._checks
         delay = 60
+        # Snapshot committed identities before opening the venue connection.
+        # An acceptance that commits during sampling cannot use this horizon.
+        eligible = None
+        if self._on_verified_page is not None:
+            try:
+                eligible = await asyncio.wait_for(asyncio.to_thread(self._on_verified_page.snapshot), timeout=3)
+            except (SQLAlchemyError, TimeoutError):
+                # This code has not entered either venue client. Only the
+                # confirmed token can finalize the unused claim. A failed or
+                # uncertain finalization leaves the persistent gate in charge.
+                await asyncio.to_thread(self._gate.finish, claim, 60)
+                return False
         try:
-            ok = await asyncio.wait_for(self._observe(client), timeout=12)
+            observe = self._observe(client, eligible) if eligible else self._observe(client)
+            page = await asyncio.wait_for(observe, timeout=12)
+            ok = bool(page)
         except websockets.InvalidStatusCode as exc:
             if exc.status_code in (418, 429):
                 delay = self._back_off(exc.headers)
@@ -95,7 +158,7 @@ class LiveSpotEvidenceOwner:
             if exc.response.status_code in (418, 429):
                 delay = self._back_off(exc.response.headers)
             ok = False
-        except (OSError, ValueError, TimeoutError, httpx.HTTPError, websockets.WebSocketException):
+        except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException):
             # Network outcome is ambiguous. Leave the durable claim held.
             delay = None
             ok = False
@@ -106,7 +169,7 @@ class LiveSpotEvidenceOwner:
 
     async def run(self):
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
-            while True:
+            while not self._closing:
                 await self.probe_once(client)
                 # No overlap, no immediate retry on failures or throttling.
                 if self._retry_not_before == float('inf'):
