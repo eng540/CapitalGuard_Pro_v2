@@ -60,10 +60,17 @@ def _point_matches_series(point: StageBPoint, series: StageBSeries) -> bool:
             and isinstance(point.price, Decimal) and point.price.is_finite() and point.price > 0)
 
 
+def is_native_spot_sequence_fence(point, symbol) -> bool:
+    if not isinstance(point, StageBPoint):
+        return False
+    series = StageBSeries('binance-spot-individual-trade', 'Spot', symbol, 'TRADE', 0)
+    return _point_matches_series(point, series) and point.venue_ts_us is not None
+
+
 def verify_stage_b_continuity(
     *,
     series: StageBSeries,
-    eligible_at_ms: int,
+    eligible_at_ms: int | None,
     after: int,
     through: int,
     points: tuple[StageBPoint, ...],
@@ -71,7 +78,8 @@ def verify_stage_b_continuity(
 ) -> StageBContinuity | None:
     """Require every sequence in (after, through] from the bound series.
 
-    The caller supplies the already-validated exclusive cut, time bound and,
+    The caller supplies the already-validated exclusive cut, time bound (or
+    None for the explicit native Spot sequence policy) and,
     on resume, the durable predecessor. The requested interval still includes
     that predecessor and the whole prefix from the cut. On success return only
     the suffix after the checkpoint, plus its separately identified predecessor.
@@ -81,13 +89,16 @@ def verify_stage_b_continuity(
             or any(not isinstance(label, str) or not label.strip()
                    for label in (series.source, series.market, series.symbol, series.price_type))
             or type(series.generation) is not int or series.generation < 0
-            or any(type(value) is not int for value in (eligible_at_ms, after, through))
-            or eligible_at_ms <= 0 or not 0 <= after <= through):
+            or any(type(value) is not int for value in (after, through))
+            or (eligible_at_ms is not None and (type(eligible_at_ms) is not int or eligible_at_ms <= 0))
+            or (eligible_at_ms is None and (series.source, series.market, series.price_type, series.generation)
+                != ('binance-spot-individual-trade', 'Spot', 'TRADE', 0))
+            or not 0 <= after <= through):
         return None
 
     def in_scope(point: StageBPoint) -> bool:
         return (_point_matches_series(point, series) and after < point.sequence <= through
-                and point.venue_ts_ms >= eligible_at_ms)
+                and (point.venue_ts_us is not None if eligible_at_ms is None else point.venue_ts_ms >= eligible_at_ms))
 
     if checkpoint is not None and not in_scope(checkpoint):
         return None
@@ -130,7 +141,7 @@ class StageBEligibilityBoundary:
 def verify_stage_b_eligibility_boundary(
     *,
     series: StageBSeries,
-    eligible_at_ms: int,
+    eligible_at_ms: int | None,
     prior: StageBPoint,
     first_eligible: StageBPoint,
 ) -> StageBEligibilityBoundary | None:
@@ -141,11 +152,15 @@ def verify_stage_b_eligibility_boundary(
     point, time tie at the boundary, or skipped point proves no cut. This never
     substitutes a restart checkpoint for the original eligibility evidence.
     """
-    if (type(eligible_at_ms) is not int or eligible_at_ms <= 0
+    if ((eligible_at_ms is not None and (type(eligible_at_ms) is not int or eligible_at_ms <= 0))
             or not isinstance(prior, StageBPoint) or not isinstance(first_eligible, StageBPoint)
             or type(prior.sequence) is not int or type(first_eligible.sequence) is not int
             or type(prior.venue_ts_ms) is not int or type(first_eligible.venue_ts_ms) is not int
-            or not 0 < prior.venue_ts_ms < eligible_at_ms <= first_eligible.venue_ts_ms
+            or (eligible_at_ms is not None and not 0 < prior.venue_ts_ms < eligible_at_ms <= first_eligible.venue_ts_ms)
+            or (eligible_at_ms is None and not (
+                _point_matches_series(prior, series) and _point_matches_series(first_eligible, series)
+                and prior.venue_ts_us is not None and first_eligible.venue_ts_us is not None
+                and prior.venue_ts_us <= first_eligible.venue_ts_us))
             or (prior.venue_ts_us is None) != (first_eligible.venue_ts_us is None)
             or first_eligible.sequence != prior.sequence + 1):
         return None
@@ -162,7 +177,7 @@ class StageBStoredAcceptance:
     """Snapshot the caller reads from durable acceptance, not from a retry request."""
 
     revision: str
-    eligible_at_ms: int
+    eligible_at_ms: int | None
     series: StageBSeries
     original: StageBEligibilityBoundary
 
@@ -172,7 +187,7 @@ class StageBRecoveryWindow:
     """Series horizon supplied by the designated evidence owner, not by the batch."""
 
     revision: str
-    eligible_at_ms: int
+    eligible_at_ms: int | None
     series: StageBSeries
     through: int
 
@@ -195,7 +210,8 @@ def recover_stage_b_acceptance(
             or not isinstance(stored.original, StageBEligibilityBoundary)
             or type(stored.revision) is not str or not stored.revision.strip()
             or type(window.revision) is not str or window.revision != stored.revision
-            or type(window.eligible_at_ms) is not int or window.eligible_at_ms != stored.eligible_at_ms
+            or (window.eligible_at_ms is not None and type(window.eligible_at_ms) is not int)
+            or window.eligible_at_ms != stored.eligible_at_ms
             or not isinstance(window.series, StageBSeries) or type(window.series.generation) is not int
             or window.series != stored.series or type(window.through) is not int):
         return None

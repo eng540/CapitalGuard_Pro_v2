@@ -1166,6 +1166,32 @@ class LifecycleService:
                      rec.id, None, price, s, "SL_HIT", rebuild_alerts=False
                  )
 
+    async def bind_native_spot_sequence(self, session, item_id, *, revision, fence):
+        """Persist the exclusive venue horizon, never a lifecycle effect."""
+        from capitalguard.application.services.native_stage_b_recovery import is_native_spot_sequence_fence
+
+        rec = self.repo.get_for_update(session, item_id)
+        if rec is None:
+            return False
+        session.refresh(rec, attribute_names=['status', 'is_shadow', 'native_order_kind', 'native_price_policy',
+                                              'native_acceptance_revision', 'native_entry_progress', 'market', 'asset'])
+        if (rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
+                or rec.native_order_kind != 'BREAKOUT' or rec.native_price_policy != 'WRITTEN_FIXED'
+                or rec.market != 'Spot' or not revision or rec.native_acceptance_revision != revision
+                or rec.native_entry_progress is not None or not is_native_spot_sequence_fence(fence, rec.asset)):
+            return False
+        rec.native_entry_progress = {'sequence_fence': {'revision': revision, 'point': self._native_stage_b_point_record(fence)}}
+        session.info.setdefault('stage_b_sequence_binds', {})[item_id] = session.get_transaction()
+        return True
+
+    @staticmethod
+    def _native_stage_b_point_record(point):
+        price = format(point.price, 'f')
+        if '.' in price:
+            price = price.rstrip('0').rstrip('.')
+        return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': price,
+                **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {})}
+
     async def stage_native_stage_b(self, session: Session, item_id: int, *, revision: str,
                                         evidence_item_id: int, stored, window, points) -> bool:
         """Bind the cut first, then stage ordered effects on a later committed read.
@@ -1177,7 +1203,8 @@ class LifecycleService:
             find_stage_b_entry_evidence, find_stage_b_pre_entry_stop, find_stage_b_exit_evidence,
         )
         from capitalguard.application.services.native_stage_b_recovery import (
-            recover_stage_b_acceptance, StageBStoredAcceptance, stage_b_eligibility_limits,
+            recover_stage_b_acceptance, StageBStoredAcceptance, StageBEligibilityBoundary,
+            stage_b_eligibility_limits, is_native_spot_sequence_fence,
         )
 
         if type(evidence_item_id) is not int or evidence_item_id != item_id:
@@ -1197,21 +1224,28 @@ class LifecycleService:
                 or not isinstance(stored, StageBStoredAcceptance)
                 or not revision or rec.native_acceptance_revision != revision or stored.revision != revision):
             return False
-        limits = stage_b_eligibility_limits(rec.native_eligible_at)
-        if limits is None or stored.eligible_at_ms != limits[1]:
+        previous = rec.native_entry_progress
+        point_record = self._native_stage_b_point_record
+        if not isinstance(stored.original, StageBEligibilityBoundary):
             return False
+        by_sequence = stored.eligible_at_ms is None
+        fence_marker = None
+        if by_sequence:
+            if (rec.market != 'Spot' or rec.native_order_kind != 'BREAKOUT'
+                    or not is_native_spot_sequence_fence(stored.original.prior, rec.asset)
+                    or not isinstance(previous, dict)
+                    or session.info.get('stage_b_sequence_binds', {}).get(item_id) is session.get_transaction()):
+                return False
+            fence_marker = {'revision': revision, 'point': point_record(stored.original.prior)}
+            if previous.get('sequence_fence') != fence_marker:
+                return False
+        else:
+            limits = stage_b_eligibility_limits(rec.native_eligible_at)
+            if limits is None or stored.eligible_at_ms != limits[1] or stored.original.prior.venue_ts_ms >= limits[0]:
+                return False
         recovered = recover_stage_b_acceptance(stored=stored, window=window, points=points)
-        if (recovered is None or stored.original.prior.venue_ts_ms >= limits[0]
-                or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset)):
+        if recovered is None or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset):
             return False
-
-        def point_record(point):
-            # Canonical numeric value, including redundant venue trailing zeros.
-            price = format(point.price, 'f')
-            if '.' in price:
-                price = price.rstrip('0').rstrip('.')
-            return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': price,
-                    **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {})}
 
         def prefix_digest(through):
             digest = hashlib.sha256()
@@ -1220,7 +1254,7 @@ class LifecycleService:
             return digest.hexdigest()
 
         supplied_cut = {
-            'version': 1, 'recommendation_id': item_id, 'revision': revision,
+            'version': 2 if by_sequence else 1, 'recommendation_id': item_id, 'revision': revision,
             'eligible_at_ms': stored.eligible_at_ms,
             'series': {'source': stored.series.source, 'market': stored.series.market,
                        'symbol': stored.series.symbol, 'price_type': stored.series.price_type,
@@ -1233,14 +1267,14 @@ class LifecycleService:
         if bind_tx is not transaction:
             bound_here = set()
             session.info['stage_b_binding'] = (transaction, bound_here)
-        previous = rec.native_entry_progress
-        if previous is None:
+        if previous is None or (by_sequence and previous == {'sequence_fence': fence_marker}):
             if rec.status is not RecommendationStatusEnum.PENDING:
                 return False
             # This is a structural bind from the configured owner, not proof that
             # a production owner/source/horizon has been approved.
             rec.native_entry_progress = {'cut': supplied_cut, 'bound_through': window.through,
-                                         'bound_prefix_sha256': prefix_digest(window.through), 'checkpoint': None}
+                                         'bound_prefix_sha256': prefix_digest(window.through), 'checkpoint': None,
+                                         **({'sequence_fence': fence_marker} if by_sequence else {})}
             bound_here.add(item_id)
             return False
         if (not isinstance(previous, dict) or previous.get('cut') != supplied_cut

@@ -7,6 +7,7 @@ import httpx
 import websockets
 
 from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
+from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
 
 
 WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
@@ -22,8 +23,9 @@ class LiveSpotEvidenceOwner:
     calls recover; this owner never invokes a writer, order API or notifier.
     """
 
-    def __init__(self, gate):
+    def __init__(self, gate, on_verified_page=None):
         self._gate = gate
+        self._on_verified_page = on_verified_page
         self._generation = 0
         self._checks = (0, 0, False, None)
         self._retry_not_before = 0.0
@@ -53,7 +55,7 @@ class LiveSpotEvidenceOwner:
         self._retry_not_before = time.monotonic() + max(60, delay)
         return None if delay == float('inf') else max(60, delay)
 
-    async def _observe(self, client):
+    async def _observe(self, client, eligible=None):
         self._generation += 1
         source = BoundedSpotEvidenceSource('BTCUSDT', self._generation)
         async with websockets.connect(WS, open_timeout=5, close_timeout=1, max_size=4096, max_queue=16) as ws:
@@ -75,7 +77,43 @@ class LiveSpotEvidenceOwner:
                         return False
                     raw.extend(chunk)
             checked = source.verify_frozen_page(observed, json.loads(raw))
-            return checked is not None and all(checked[1][0]['id'] <= seq <= checked[0] for seq in observed[1])
+            if checked is None or not all(checked[1][0]['id'] <= seq <= checked[0] for seq in observed[1]):
+                return False
+            if eligible:
+                points = verified_sequence_points('BTCUSDT', checked)
+                if points:
+                    await self._on_verified_page.apply(eligible, points)
+                    await self._continue_verified_stream(ws, source, eligible, points)
+            return checked
+
+    async def _continue_verified_stream(self, ws, source, eligible, points):
+        # Stay on the same WS already corroborated by REST. Never use the
+        # discarded REST tail or turn an ID gap into a new acceptance cut.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2
+        rows = []
+        for _ in range(source.MAX_PAGE_ROWS):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                packet = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            except TimeoutError:
+                break
+            payload = json.loads(packet)
+            expected = points[-1].sequence + len(rows) + 1
+            if (not isinstance(payload, dict) or payload.get('t') != expected
+                    or not source.observe_stream_trade(payload, generation=self._generation, time_unit='us')):
+                return
+            rows.append(source.freeze_horizon()[0])
+        if rows:
+            appended = verified_sequence_points('BTCUSDT', (rows[-1]['id'], rows))
+            if appended:
+                verified = points + appended
+                await self._on_verified_page.apply(eligible, verified)
+                # A newly bound no-effect prefix must be committed before the
+                # same writer is allowed to consume it, even on this socket.
+                await self._on_verified_page.apply(eligible, verified)
 
     async def probe_once(self, client):
         if time.monotonic() < self._retry_not_before:
@@ -85,8 +123,15 @@ class LiveSpotEvidenceOwner:
             return False
         attempts, successes, _, last_success = self._checks
         delay = 60
+        # Snapshot committed identities before opening the venue connection.
+        # An acceptance that commits during sampling cannot use this horizon.
+        eligible = None
         try:
-            ok = await asyncio.wait_for(self._observe(client), timeout=12)
+            if self._on_verified_page is not None:
+                eligible = await asyncio.to_thread(self._on_verified_page.snapshot)
+            observe = self._observe(client, eligible) if eligible else self._observe(client)
+            page = await asyncio.wait_for(observe, timeout=12)
+            ok = bool(page)
         except websockets.InvalidStatusCode as exc:
             if exc.status_code in (418, 429):
                 delay = self._back_off(exc.headers)

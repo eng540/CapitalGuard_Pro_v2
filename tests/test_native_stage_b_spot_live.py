@@ -73,3 +73,39 @@ async def test_public_spot_probe_has_no_execution_authority(monkeypatch, fault):
     assert owner.diagnostics()['native_spot_transport_verified'] is (fault is None)
     assert owner.diagnostics()['native_spot_acceptance_order_verified'] is False
     assert await owner.recover(1, 'new') is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sequences,expected', [((12, 13), (10, 11, 12, 13)), ((13,), None), ((12, 14), None)])
+async def test_same_socket_extension_never_jumps_a_sequence(sequences, expected):
+    from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
+    from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
+
+    epoch = 1797182130123000
+    source = BoundedSpotEvidenceSource('BTCUSDT', 1)
+    rows = []
+    for seq in (10, 11):
+        assert source.observe_stream_trade({'e': 'trade', 's': 'BTCUSDT', 't': seq, 'T': epoch + seq, 'p': '100'},
+                                          generation=1, time_unit='us')
+        rows.append(source.freeze_horizon()[0])
+    points = verified_sequence_points('BTCUSDT', (11, rows))
+    captured = []
+
+    class Socket:
+        async def recv(self):
+            try:
+                seq = next(ids)
+            except StopIteration:
+                raise TimeoutError from None
+            return json.dumps({'e': 'trade', 's': 'BTCUSDT', 't': seq, 'T': epoch + seq, 'p': '100'})
+
+    class Dispatch:
+        async def apply(self, eligible, verified):
+            assert eligible == ((42, 'revision'),)
+            captured.append(tuple(p.sequence for p in verified))
+
+    ids = iter(sequences)
+    owner = live.LiveSpotEvidenceOwner(None, Dispatch())
+    owner._generation = 1
+    await owner._continue_verified_stream(Socket(), source, ((42, 'revision'),), points)
+    assert captured == ([expected, expected] if expected else [])

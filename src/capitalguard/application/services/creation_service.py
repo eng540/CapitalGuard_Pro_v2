@@ -468,6 +468,8 @@ class CreationService:
         explicit_order = kwargs["order_type"].upper()
         if explicit_order == 'BREAKOUT' and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
+        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False) and (market, asset) != ('Spot', 'BTCUSDT'):
+            raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
 
         effective_entry = entry
@@ -524,6 +526,8 @@ class CreationService:
         native = explicit_order == 'BREAKOUT'
         if native and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
+        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False) and (market, asset) != ('Spot', 'BTCUSDT'):
+            raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
         # The new explicit kind lives in native_order_kind; never reinterpret
         # STOP_MARKET or an existing LIMIT as BREAKOUT.
         order_type = OrderTypeEnum.LIMIT if native else OrderTypeEnum[explicit_order]

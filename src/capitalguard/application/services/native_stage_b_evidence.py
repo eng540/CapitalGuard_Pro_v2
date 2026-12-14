@@ -70,7 +70,7 @@ class StageBEntryEvidence:
 def find_stage_b_entry_evidence(
     *,
     series: StageBSeries,
-    eligible_at_ms: int,
+    eligible_at_ms: int | None,
     after: int,
     through: int,
     points: tuple[StageBPoint, ...],
