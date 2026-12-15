@@ -916,12 +916,19 @@ async def resolve_pending_reminder_callback(
     """
     if action == "continue":
         return "👁 Monitoring continues. The notice repeats while the recommendation stays pending."
-    from capitalguard.infrastructure.db.models import Recommendation as _Rec
-    rec = db_session.get(_Rec, rec_id)
+    from capitalguard.infrastructure.db.models import RecommendationStatusEnum
+
+    # This notice can outlive the record's pending state. Refresh under the same
+    # row lock and transaction used by the existing cancellation writer.
+    rec = RecommendationRepository().get_for_update(db_session, rec_id)
     if rec is None:
-        return "Recommendation not found."
+        raise ValueError("Recommendation not found; no cancellation was recorded by this action.")
     if db_user is None or rec.analyst_id != db_user.id:
         raise PermissionError("Only the analyst who owns this recommendation can cancel it.")
+    if rec.status == RecommendationStatusEnum.CLOSED:
+        raise ValueError("Recommendation is already closed; no cancellation was recorded by this action.")
+    if rec.status != RecommendationStatusEnum.PENDING:
+        raise ValueError("Recommendation is no longer pending; no cancellation was recorded by this action.")
     await lifecycle.close_recommendation_async(
         rec_id, str(db_user.telegram_user_id), Decimal("0"), db_session, reason="MANUAL_CLOSE"
     )
