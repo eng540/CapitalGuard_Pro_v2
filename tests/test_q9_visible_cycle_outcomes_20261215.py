@@ -34,3 +34,14 @@ def test_failed_cycle_does_not_claim_a_success_summary(monkeypatch, caplog):
     assert 'ValueError' in caplog.text
     assert 'q9 cycle finished' not in caplog.text
     assert 'secret detail' not in caplog.text
+
+
+def test_unproven_market_is_reported_separately_without_counting_an_attempt(monkeypatch, caplog):
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _complete_sim_result_text
+
+    held = {'signal_id': 77, 'status': 'MARKET_UNPROVEN', 'new_events': 0}
+    monkeypatch.setattr(sweep, '_run_cycle', lambda: [held, {'signal_id': 78, 'status': 'OPEN', 'new_events': 1}])
+    with caplog.at_level(logging.INFO, logger=sweep.cycle_log.name):
+        asyncio.run(sweep.simulation_completion_sweep_callback(None))
+    assert caplog.messages == ['q9 cycle finished: attempted=1 closed=0 new_events=1 failed=0 market_unproven=1']
+    assert _complete_sim_result_text(held) == 'لم يُحسم السوق، ولم تُشغّل المحاكاة أو تُسجّل نتيجة.'

@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 CYCLE_CAP = 10            # per-cycle cap (owner definition): at most this many signals complete per sweep
 CANDIDATE_POOL = 500      # newest signals examined per cycle to find the open ones (counts-only bound)
+MARKET_UNPROVEN = "MARKET_UNPROVEN"
 INTERVAL = "1m"           # the evaluator's interval; grouping is by (symbol, interval) with interval fixed
 ROUND_TIME_CAP_SECONDS = 60.0   # V5-03: one round stops starting new work once this much time has passed
 ATTEMPT_LIMIT_24H = 3           # V5-03: at most three completion attempts per item in any 24 hours
@@ -78,6 +79,7 @@ class SimulationCompletionService:
     def open_signals(self, session, *, cap: int = CYCLE_CAP, now: datetime | None = None):
         """The newest `cap` signals whose simulation has no terminal outcome yet, oldest-candidate first.
 
+        Signals without an approved market are returned separately and do not take an evaluation slot.
         Open means: no SL event and not all targets hit. A signal with no events at all is open too
         (nobody ever pressed it; the completion runs from its decision timestamp). A signal that
         already spent its attempt budget (ATTEMPT_LIMIT_24H attempts inside the last 24 hours) waits
@@ -95,18 +97,22 @@ class SimulationCompletionService:
         candidates = session.execute(
             select(HistoricalSignal).order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
         ).scalars().all()
-        picked = []
+        picked, unproven = [], []
         for signal in candidates:
             if signal.id in exhausted:
                 continue
             events = self._events(session, signal.id)
             if _terminal_reached(events, len(signal.targets or [])):
                 continue
+            market = self.replay._fetch_market(signal)
+            if not market:
+                unproven.append(signal.id)
+                continue
             last_ts = events[-1].event_timestamp if events else signal.decision_timestamp
-            picked.append((signal, self.replay._utc(last_ts)))
+            picked.append((signal, self.replay._utc(last_ts), market))
             if len(picked) >= cap:
                 break
-        return picked
+        return picked, unproven
 
     @staticmethod
     def _allows_spot_fallback(signal, market):
@@ -122,6 +128,8 @@ class SimulationCompletionService:
             start=self.replay._utc(start), end=self.replay._utc(end), limit=1500,
         )
         market = self.replay._fetch_market(signal)
+        if not market:
+            raise ValueError("Completion requires a proven or explicitly assumed market")
         primary_error = None
         candles = []
         try:
@@ -158,6 +166,7 @@ class SimulationCompletionService:
             session.query(HistoricalSignal)
             .filter(HistoricalSignal.id == signal_id)
             .with_for_update()
+            .populate_existing()
             .one_or_none()
         )
         if locked is None:
@@ -166,6 +175,9 @@ class SimulationCompletionService:
         events = self._events(session, signal_id)
         if _terminal_reached(events, len(levels)):
             return {"signal_id": signal_id, "status": "ALREADY_CLOSED", "new_events": 0}
+        # Check under the writer's lock even for grouped candles supplied by the sweep.
+        if not self.replay._fetch_market(signal):
+            return {"signal_id": signal_id, "status": MARKET_UNPROVEN, "new_events": 0}
         if ledger_attempt:
             window_start = self.replay._utc(now) - ATTEMPT_WINDOW
             recent = (
@@ -270,13 +282,14 @@ class SimulationCompletionService:
 
             # Only automated Q9 has this deadline. The same paginator and venue gate remain in charge.
             provider = BinanceHistoricalOhlcvProvider(client=BinanceClient(before_ohlcv_send=assert_time_remains))
-        picked = self.open_signals(session, cap=cap, now=now)
+        picked, unproven = self.open_signals(session, cap=cap, now=now)
         groups: dict[tuple[str, str, bool], list] = {}
-        for signal, start in picked:
-            market = str(self.replay._fetch_market(signal) or "FUTURES").upper()
+        for signal, start, stated_or_assumed_market in picked:
+            market = str(stated_or_assumed_market).upper()
             key = (self.replay._provider_symbol(signal), market, self._allows_spot_fallback(signal, market))
             groups.setdefault(key, []).append((signal, start))
-        results = []
+        results = [{"signal_id": signal_id, "status": MARKET_UNPROVEN, "new_events": 0}
+                   for signal_id in unproven]
         for (_symbol, _market, _fallback), items in groups.items():
             if self._clock() - round_started >= ROUND_TIME_CAP_SECONDS:
                 break   # round budget spent: the rest wait for the next cycle, untouched

@@ -34,14 +34,17 @@ async def simulation_completion_sweep_callback(context) -> None:
     except Exception as exc:
         log.warning("q9 simulation completion sweep failed: %s", type(exc).__name__)
         return
+    from capitalguard.application.services.simulation_completion_service import MARKET_UNPROVEN
+
+    held = sum(r.get("status") == MARKET_UNPROVEN for r in results)
     closed = sum(r.get("status") == "CLOSED" for r in results)
     failed = sum(r.get("status") in {"FAILED", "PROVIDER_FAILED"} for r in results)
     new_events = sum(r.get("new_events", 0) for r in results if r.get("status") in {"OPEN", "CLOSED"})
     # sweep() returns each success only after its transaction commits. A
     # completed cycle is not proof that its attempted records all completed.
     cycle_log.info(
-        "q9 cycle finished: attempted=%d closed=%d new_events=%d failed=%d",
-        len(results), closed, new_events, failed,
+        "q9 cycle finished: attempted=%d closed=%d new_events=%d failed=%d%s",
+        len(results) - held, closed, new_events, failed, f" market_unproven={held}" if held else "",
     )
 
 

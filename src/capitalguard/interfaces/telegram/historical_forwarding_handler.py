@@ -1918,12 +1918,16 @@ async def confirm_deferred_follow(db_session, db_user, trade_id: int, batch_id: 
 
 
 def _complete_sim_result_text(result: dict) -> str:
+    from capitalguard.application.services.simulation_completion_service import MARKET_UNPROVEN
+
     status = str(result.get("status") or "")
     new_events = int(result.get("new_events") or 0)
     if status == "CLOSED":
         return f"✅ اكتملت المحاكاة حتى الإغلاق. أحداث جديدة: {new_events}."
     if status == "ALREADY_CLOSED":
         return "المحاكاة مغلقة أصلًا؛ لا حاجة للإكمال."
+    if status == MARKET_UNPROVEN:
+        return "لم يُحسم السوق، ولم تُشغّل المحاكاة أو تُسجّل نتيجة."
     if status == "OPEN":
         return f"أُكملت المحاكاة حتى الآن وما زالت مفتوحة. أحداث جديدة: {new_events}."
     return "تعذر إكمال المحاكاة الآن."
