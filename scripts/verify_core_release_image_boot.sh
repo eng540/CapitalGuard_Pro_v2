@@ -48,7 +48,13 @@ UPDATE recommendations SET native_order_kind='BREAKOUT', native_price_policy='WR
  native_acceptance_revision='fixture', native_eligible_at='2026-12-13T10:00:00Z',
  native_entry_progress='{"fixture":"preserve me"}', is_shadow=true WHERE id=2;
 SQL
-snapshot() { psql -Atc 'SELECT to_jsonb(r) FROM recommendations AS r ORDER BY id'; }
+snapshot() {
+  if [[ "$expected_revision" == '20261215d_rec_entry_plan' ]]; then
+    psql -Atc "SELECT to_jsonb(r) - 'entry_plan_terms' FROM recommendations AS r ORDER BY id"
+  else
+    psql -Atc 'SELECT to_jsonb(r) FROM recommendations AS r ORDER BY id'
+  fi
+}
 before=$(snapshot)
 # Mount the test adapter outside /app; it is not part of the tagged image.
 docker run -d --name "$app" --network "$net" \
@@ -71,6 +77,9 @@ for _ in $(seq 1 85); do if probe >"${RUNNER_TEMP:-/tmp}/cg-image-readiness-$$.l
 probe || { image_log; exit 1; }
 docker exec "$app" sh -c 'test -f /tmp/cg-telegram-stub-getMe && test -f /tmp/cg-telegram-stub-setMyCommands && test ! -e /tmp/cg-unexpected-telegram'
 test "$before" = "$(snapshot)"
+if [[ "$expected_revision" == '20261215d_rec_entry_plan' ]]; then
+  test "$(psql -Atc "SELECT count(*) FROM recommendations AS r WHERE id IN (1,2) AND entry_plan_terms IS NULL AND (to_jsonb(r)->'entry_plan_terms') = 'null'::jsonb")" = 2
+fi
 test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = "$expected_revision"
 test "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL AND claim_expires_at IS NULL')" = 1
 printf 'Exact Dockerfile image %s: entrypoint, migrated PG%s rows and %s, /health, /ready; internal Docker network; Telegram stub only.\n' "$head" "$pg_major" "$expected_revision"
