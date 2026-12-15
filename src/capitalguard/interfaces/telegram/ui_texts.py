@@ -13,6 +13,7 @@ import re
 from typing import Optional, Dict, Any
 from decimal import Decimal, ROUND_HALF_EVEN
 from datetime import datetime, timezone
+from dataclasses import dataclass
 
 # --- ✅ FIXED: Added Missing Telegram Imports ---
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -23,7 +24,7 @@ from telegram.error import BadRequest
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
-from capitalguard.infrastructure.market.market_venue import venue_for_market
+from capitalguard.infrastructure.market.market_venue import FUTURES, SPOT, canonical_market
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -197,6 +198,30 @@ async def get_live_price(symbol: str, market: str = "Futures") -> Optional[float
         return float(price) if price else None
     except Exception: return None
 
+
+@dataclass(frozen=True)
+class CardObservedQuote:
+    """A venue quote already observed by a trusted caller, never fetched by the renderer."""
+
+    symbol: str
+    market: str
+    source: str
+    price: Decimal
+    observed_at: datetime
+
+
+def _available_card_price(rec, symbol: str) -> Decimal | None:
+    quote = getattr(rec, 'card_observed_quote', None)
+    market = canonical_market(getattr(rec, 'market', None))
+    if (not isinstance(quote, CardObservedQuote) or market not in (SPOT, FUTURES)
+            or quote.market != market or quote.symbol != symbol or quote.source not in ('BINANCE_WS', 'BINANCE_REST')
+            or not isinstance(quote.observed_at, datetime) or quote.observed_at.utcoffset() is None):
+        return None
+    age_seconds = (datetime.now(timezone.utc) - quote.observed_at).total_seconds()
+    price = _to_decimal(quote.price)
+    return price if 0 <= age_seconds < 10 and price > 0 else None  # existing price-display cache's 10s TTL
+
+
 # --- CORE: Real PnL Calculator ---
 def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
     try:
@@ -332,7 +357,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             )
 
         if is_initial_publish:
-            return "⚡ <b>ACTIVE</b>\nPRICE OBSERVED"
+            return "⚡ <b>ACTIVE</b>" + ("\nPRICE OBSERVED" if live_price else "")
         
         if not live_price:
             # no live price: the entry is not a current price, so no result is shown (never a 0.00% that looks real)
@@ -454,13 +479,11 @@ async def build_trade_card_text(
     instead of returning the SIGNAL ERROR placeholder, so an error card is never published."""
     try:
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
-        market = venue_for_market(getattr(rec, 'market', None))
-
-        # Use the venue-keyed cache, not the stored entry or an unlabelled
-        # price supplied by another caller (which may be an aggregate quote).
+        # Rendering never reads caches or a provider. A scalar price is not
+        # proof of source, venue or age, and the entry is not a live quote.
         status = _get_attr(rec, 'status')
-        price = _to_decimal(await get_live_price(symbol, market)) if market and status != 'CLOSED' else Decimal(0)
-        setattr(rec, 'live_price', price if price > 0 else None)
+        price = _available_card_price(rec, symbol) if status != 'CLOSED' else None
+        setattr(rec, 'live_price', price)
         
         DIVIDER = "────────────────"
         parts = []
