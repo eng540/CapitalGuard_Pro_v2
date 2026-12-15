@@ -130,6 +130,17 @@ def test_exact_page_multiple_gap_no_longer_fails_on_a_degenerate_request(monkeyp
     assert len(candles) == 1000 and len(h.calls) == 2
 
 
+def test_boundary_probe_never_lets_an_out_of_window_candle_through(monkeypatch):
+    # The extended boundary request may return the candle that opens AFTER the requested end;
+    # it must be filtered before anything downstream (the sweep's evaluator trusts the fetch).
+    rows = _page(T0, 1000) + _page(T0 + 1001 * M, 1)   # stray candle beyond the window
+    client, h = _client(monkeypatch, [_Response(200, _page(T0, 1000)), _Response(200, rows[1000:])])
+    provider = BinanceHistoricalOhlcvProvider(client=client)
+    candles, _endpoint = provider.fetch(asset="BTCUSDT", market="FUTURES", interval="1m", start=T0, end=T0 + 1000 * M, limit=1500)
+    assert len(candles) == 1000
+    assert max(c.open_time for c in candles) == T0 + 999 * M   # nothing past the requested end
+
+
 def test_sweep_scale_three_day_gap_is_five_page_requests(monkeypatch):
     # One sweep group fetch over a 3-day 1m gap: 4320 candles, 1000/page -> 5 outbound requests.
     script = [_Response(200, _page(T0 + i * 1000 * M, 1000)) for i in range(4)] + [_Response(200, _page(T0 + 4000 * M, 320))]
