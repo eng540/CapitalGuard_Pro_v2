@@ -107,3 +107,54 @@ def test_existing_ai_transport_preserves_only_explicit_content_only_analysis(mon
     reply = asyncio.run(parse_trade_text(ParseRequest(user_id=1, text="Market analysis: uncertain", ai_only=True)))
     assert reply.status == "error" and reply.error_code == "non_trade_analysis" and reply.data is None
     transport.assert_awaited_once()
+
+
+@pytest.mark.parametrize("commits", [True, False])
+def test_classified_analysis_acknowledgement_after_own_receipt_commit_only(db_session, monkeypatch, commits):
+    from unittest.mock import Mock
+    from capitalguard.application.services.historical_forwarding_service import ForwardedMessageInput
+    from capitalguard.infrastructure.db import uow
+
+    owner = UserRepository(db_session).find_or_create(telegram_id=913830, first_name="Commit fixture")
+    catalog = ChannelCatalog(telegram_channel_id=-100913830, channel_code="COMMIT-TEST", public_ref="COMMIT-TEST", title="Fixture")
+    db_session.add(catalog)
+    db_session.flush()
+    service = HistoricalForwardingService()
+    batch = service.start_batch(db_session, channel_catalog_id=catalog.id, requested_by_user_id=owner.id,
+                                expected_source_chat_id=catalog.telegram_channel_id)
+    original = ForwardedMessageInput(receiver_chat_id=owner.telegram_user_id, receiver_message_id=1,
+                                     forwarding_user_id=owner.id, source_chat_id=catalog.telegram_channel_id,
+                                     source_message_id=89, source_origin_type="CHANNEL",
+                                     source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                                     raw_text="Market analysis: uncertainty")
+    observed = []
+    original_commit = db_session.commit
+
+    def commit():
+        if not commits:
+            raise RuntimeError("Synthetic commit failure")
+        original_commit()
+        observed.append("COMMIT")
+
+    async def receive(text, **kwargs):
+        observed.append("CLASSIFICATION_ACK" if "حُفظ معرّف الرسالة" in text else "SAFE_FAILURE")
+
+    message = SimpleNamespace(message_id=1, reply_text=AsyncMock(side_effect=receive))
+    update = SimpleNamespace(effective_user=None, effective_message=message)
+    monkeypatch.setattr(db_session, "commit", commit)
+    monkeypatch.setattr(uow, "SessionScoped", Mock(return_value=db_session))
+
+    @uow.uow_transaction
+    async def handler(update, context, db_session, db_user):
+        receipt = service.stage_clean_analysis(db_session, batch_id=batch.id, message=original)
+        assert receipt is not None and receipt.validation_status == "CLASSIFIED_ONLY"
+        await h._acknowledge_classified_analysis(db_session, message)
+        assert observed == []  # flush alone does not produce a success reply
+
+    if commits:
+        asyncio.run(handler(update, None))
+        assert observed == ["COMMIT", "CLASSIFICATION_ACK"]
+    else:
+        with pytest.raises(RuntimeError, match="Synthetic commit failure"):
+            asyncio.run(handler(update, None))
+        assert observed == ["SAFE_FAILURE"]
