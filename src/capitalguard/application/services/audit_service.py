@@ -12,6 +12,8 @@ It provides read-only access to system events.
 """
 
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 from typing import List, Dict, Any
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.repository import UserRepository
@@ -35,10 +37,14 @@ class AuditService:
         self.user_repo_class = user_repo_class
 
     def get_recommendation_events_for_user(self, rec_id: int, user_telegram_id: str, session=None) -> List[Dict[str, Any]]:
-        """
-        Retrieves all events for a given recommendation if the user has permission.
-        Only the recommendation’s owning analyst can view its event log.
-        """
+        """Retrieve the owning analyst's event log."""
+        return self._read_recommendation_events(rec_id, user_telegram_id, session)[0]
+
+    def get_recommendation_events_with_basis_for_user(self, rec_id: int, user_telegram_id: str, session=None):
+        """Read events and diagnostic flags from the same owner-scoped snapshot."""
+        return self._read_recommendation_events(rec_id, user_telegram_id, session, include_basis=True)
+
+    def _read_recommendation_events(self, rec_id, user_telegram_id, session, *, include_basis=False):
         with _use_session(session) as session:
             # Instantiate the UserRepository using the class reference
             user_repo = self.user_repo_class(session)
@@ -65,7 +71,7 @@ class AuditService:
                     "type": event.event_type,
                     "data": event.event_data or {}
                 })
-            return formatted_events
+            return formatted_events, self._basis_flags(rec, events_orm) if include_basis else None
 
     def get_user_trade_events_for_user(self, trade_id: int, user_telegram_id: str, session=None) -> List[Dict[str, Any]]:
         """Retrieve a trader's own UserTrade event history for transparent tracking."""
@@ -90,4 +96,28 @@ class AuditService:
                 }
                 for event in events
             ]
-# --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/application/services/audit_service.py ---
+
+    @staticmethod
+    def _activation_price_flag(value) -> str:
+        """Presence/validity flag only; the price itself is never returned."""
+        if value is None:
+            return "NONE"
+        try:
+            d = value if isinstance(value, Decimal) else Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            return "ZERO_OR_INVALID"
+        return "STORED" if d.is_finite() and d > 0 else "ZERO_OR_INVALID"
+
+    @classmethod
+    def _basis_flags(cls, rec, events) -> Dict[str, str]:
+        """Prospective diagnosis only. Never return prices, returns, revisions or IDs."""
+        from capitalguard.application.services.position_returns import recorded_recommendation_result
+        native, weighted = recorded_recommendation_result(SimpleNamespace(
+            native_order_kind=getattr(rec, "native_order_kind", None),
+            native_acceptance_revision=getattr(rec, "native_acceptance_revision", None),
+            events=events,
+        ))
+        return {
+            "activation_price_flag": cls._activation_price_flag(getattr(rec, "entry_activation_price", None)),
+            "result_path": "LEGACY" if not native else ("NATIVE_WEIGHTED" if weighted is not None else "NATIVE_INCOMPLETE_ACCOUNTING"),
+        }
