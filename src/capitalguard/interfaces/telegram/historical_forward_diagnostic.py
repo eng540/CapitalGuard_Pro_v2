@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from telegram import ReplyParameters
 
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
 # The deployed API already sends this Uvicorn namespace to its console. Do not
 # raise global/framework logging levels or enable webhook body logging.
 log = logging.getLogger("uvicorn.error.capitalguard.forward_diagnostic")
@@ -47,8 +49,8 @@ class ForwardDiagnostic:
         try:
             log.info("historical_forward ref=%s reason=%s channel_origin=%s text=%s/%s image=%s/%s",
                      ref, reason, self.channel_origin, text_outcome, text_failure, image_outcome, image_failure)
-        except Exception:
-            pass  # telemetry must not change the selected decision or its delivery
+        except Exception as exc:
+            _log_swallowed(log, "forward_diagnostic:emit", exc)
 
     async def reply(self, message, text: str, reason: str) -> None:
         # The exact reference is in this one Telegram reply; no rows, duplicate replies,

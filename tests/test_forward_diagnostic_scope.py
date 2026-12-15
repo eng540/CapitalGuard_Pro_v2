@@ -48,3 +48,18 @@ def test_immediate_transport_rejection_does_not_log_a_delivered_reference(caplog
                                          diagnostic_reason="TEXT_READER_REFUSAL"))
     delivery.assert_awaited_once()
     assert not [r for r in caplog.records if r.name == diag.log.name]
+
+
+def test_forward_diagnostic_sink_failure_does_not_change_sent_reply_or_log_raw_error(monkeypatch, caplog):
+    def bad_sink(*args):
+        raise OSError('PRIVATE_RAW_ERROR')
+
+    from capitalguard.interfaces.telegram import historical_forward_diagnostic as diag
+    monkeypatch.setattr(diag.log, 'info', bad_sink)
+    message = SimpleNamespace(message_id=9801, reply_text=AsyncMock())
+    diagnostic = diag.ForwardDiagnostic(channel_origin=True, immediate=True)
+    asyncio.run(diagnostic.reply(message, 'Not saved', 'TEXT_READER_REFUSAL'))
+    message.reply_text.assert_awaited_once()
+    assert 'مرجع التشخيص:' in message.reply_text.await_args.args[0]
+    assert 'forward_diagnostic:emit' in caplog.text and 'OSError' in caplog.text
+    assert 'PRIVATE_RAW_ERROR' not in caplog.text and '9801' not in caplog.text
