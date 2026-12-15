@@ -98,3 +98,78 @@ async def test_real_webhook_checks_auth_first_and_traces_only_once(caplog, monke
     assert process.await_count == 1
     assert _lines(caplog) == ["private_events_route stage=result_accepted_by_telegram"]
     assert all(term not in caplog.text for term in ("321987", "543912", "123211", "SYNTHETIC_REF", "SYNTHETIC_REPLY"))
+
+
+
+def test_marker_is_visible_under_default_uvicorn_startup_without_root_or_transport_info():
+    import subprocess
+    import sys
+
+    # A fresh interpreter avoids pytest's logging handlers or set_level overrides.
+    # Config uses the same defaults as the deployed supervisor's uvicorn CLI.
+    script = """
+import logging
+from uvicorn import Config
+from telegram import Update
+from capitalguard.interfaces.telegram import handler_flow as flow
+Config("capitalguard.interfaces.api.main:app")
+assert not logging.getLogger("capitalguard.interfaces.telegram.handler_flow").isEnabledFor(logging.INFO)
+assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+assert not logging.getLogger().isEnabledFor(logging.INFO)
+logging.getLogger("capitalguard.interfaces.telegram.handler_flow").info("unrelated-not-emitted")
+update = Update.de_json({"update_id": 123, "message": {"message_id": 123, "date": 2000000000,
+    "chat": {"type": "private", "id": 345}, "text": "/events SYNTHETIC_REF",
+    "entities": [{"type": "bot_command", "offset": 0, "length": 7}]}}, None)
+with flow.track_private_events_dispatch(update):
+    flow.set_events_route_stage(flow.EventsRouteStage.DISPATCHED)
+"""
+    r = subprocess.run([sys.executable, "-c", script], text=True, capture_output=True, check=True, timeout=15)
+    assert r.stderr.count("private_events_route stage=dispatched") == 1
+    assert "unrelated-not-emitted" not in r.stderr + r.stdout
+    assert "SYNTHETIC_REF" not in r.stderr + r.stdout
+
+
+def test_sink_failure_preserves_original_exception_and_outer_context(monkeypatch):
+    sink_error = RuntimeError("synthetic-sink-failure")
+    original_error = ValueError("synthetic-handler-failure")
+
+    def fail(*_):
+        raise sink_error
+
+    monkeypatch.setattr(flow._events_route_log, "info", fail)
+    outer = flow._events_stage.set(flow.EventsRouteStage.DISPATCHED)
+    try:
+        with pytest.raises(ValueError) as error:
+            with flow.track_private_events_dispatch(_update()):
+                raise original_error
+        assert error.value is original_error
+        assert flow._events_stage.get() is flow.EventsRouteStage.DISPATCHED
+    finally:
+        flow._events_stage.reset(outer)
+    assert flow._events_stage.get() is None
+
+
+@pytest.mark.asyncio
+async def test_sink_failure_does_not_change_webhook_or_reply(monkeypatch, caplog):
+    from capitalguard.interfaces.api import main
+
+    update = _update()
+    monkeypatch.setattr(main.settings, "TELEGRAM_WEBHOOK_SECRET", "synthetic-test-secret")
+    monkeypatch.setattr(main, "_SEEN_UPDATES", main.OrderedDict())
+    send_reply = AsyncMock()
+    async def reply(_):
+        await commands._events_reply(NS(reply_html=send_reply), "SYNTHETIC_REPLY", result=True)
+
+    process = AsyncMock(side_effect=reply)
+
+    def fail(*_):
+        raise RuntimeError("synthetic-sink-failure")
+
+    monkeypatch.setattr(flow._events_route_log, "info", fail)
+    req = NS(json=AsyncMock(return_value=update.to_dict()),
+             app=NS(state=NS(ptb_app=NS(bot=update.get_bot(), process_update=process))))
+    assert await main.telegram_webhook(req, "synthetic-test-secret") == {"status": "ok"}
+    send_reply.assert_awaited_once_with("SYNTHETIC_REPLY")
+    process.assert_awaited_once()
+    assert flow._events_stage.get() is None
+    assert "Error processing Telegram update" not in caplog.text

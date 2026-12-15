@@ -26,6 +26,9 @@ class EventsRouteStage(Enum):
     STATUS_ACCEPTED_BY_TELEGRAM = "status_accepted_by_telegram"
 
 
+# Uvicorn's default INFO console already serves this diagnostics namespace.
+# Reuse it for this marker only, without changing root or transport levels.
+_events_route_log = logging.getLogger("uvicorn.error.capitalguard.private_events")
 _events_stage: ContextVar[EventsRouteStage | None] = ContextVar("events_route_stage", default=None)
 
 
@@ -52,7 +55,10 @@ def track_private_events_dispatch(update: Update):
         yield
     finally:
         try:
-            log.info("private_events_route stage=%s", _events_stage.get().value)
+            _events_route_log.info("private_events_route stage=%s", _events_stage.get().value)
+        except Exception:
+            # A failing optional log sink must not change the command or mask its exception.
+            pass
         finally:
             _events_stage.reset(token)
 
