@@ -295,3 +295,29 @@ async def test_existing_creation_cannot_silently_reduce_structured_contract(db_s
              asset='ETHUSDT', market='Futures', side='LONG', order_type='LIMIT', entry=D(100), stop_loss=D(80),
              targets=[{'price':D(110),'close_percent':100}], entry_plan_terms=PLAN.as_terms())
     assert db_session.query(Recommendation).count() == before
+
+
+@pytest.mark.asyncio
+async def test_gap_is_saved_as_a_hold_reason_without_activation_or_progress(plan_pg_session):
+    from capitalguard.application.services.native_stage_b_recovery import (
+        StageBEligibilityBoundary, StageBPoint, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
+    )
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    db = plan_pg_session
+    service, rec_id, revision = _accepted_plan(db, 'XRPUSDT')
+    series = StageBSeries('binance-um-futures-aggtrade', 'Futures', 'XRPUSDT', 'TRADE', 0)
+    points = tuple(StageBPoint(series, seq, D(price), 4_000_000 + 20 * seq) for seq, price in enumerate([100,80], 1))
+    stored = StageBStoredAcceptance(revision, 4_000_000, series,
+             StageBEligibilityBoundary(StageBPoint(series, 0, D(101), 3_999_999), points[0]))
+    window = StageBRecoveryWindow(revision, 4_000_000, series, 2)
+    request = dict(revision=revision, evidence_item_id=rec_id, stored=stored, window=window, points=points)
+    assert not await service.stage_native_stage_b(db, rec_id, **request)
+    db.commit()
+    assert not await service.stage_native_stage_b(db, rec_id, **request)
+    db.commit()
+    pending = db.get(Recommendation, rec_id)
+    assert pending.status.value == 'PENDING' and pending.exit_price is None
+    assert pending.native_entry_progress['last_unproven_reason'] == 'UNPROVED_GAP_ACROSS_ENTRY'
+    assert pending.native_entry_progress['checkpoint'] is None and 'verified_through' not in pending.native_entry_progress
+    assert [e.event_type for e in pending.events] == ['CREATED_PENDING']
