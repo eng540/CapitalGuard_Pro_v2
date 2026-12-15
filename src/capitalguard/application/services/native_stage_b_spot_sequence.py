@@ -74,18 +74,26 @@ class NativeSpotSequenceDispatch:
             await asyncio.wait((writer,))
 
     def acceptance_order_verified_any(self):
-        """True only when at least one paper case carries a durable acceptance-order marker
-        matching its current acceptance revision. Read-side aggregation for /ready; never a write."""
+        """True only when at least one paper case carries a durable v2 acceptance-order marker
+        matching its current acceptance revision AND a committed lifecycle event carrying the
+        same revision exists. Legacy markers without 'v' (the brief #731 dispatch write) never
+        count. Read-side aggregation for /ready; never a write."""
         from sqlalchemy import select
-        from capitalguard.infrastructure.db.models import Recommendation
+        from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
 
+        committed_effect = select(RecommendationEvent.id).where(
+            RecommendationEvent.recommendation_id == Recommendation.id,
+            RecommendationEvent.event_data['revision'].as_string() == Recommendation.native_acceptance_revision,
+        ).exists()
         with self.read_scope() as session:
             self._bound_transaction(session)
             row = session.execute(
                 select(Recommendation.id).where(
                     Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
+                    Recommendation.native_entry_progress['acceptance_order']['v'].as_string() == '2',
                     Recommendation.native_entry_progress['acceptance_order']['revision'].as_string()
                     == Recommendation.native_acceptance_revision,
+                    committed_effect,
                 ).limit(1)).first()
             return row is not None
 

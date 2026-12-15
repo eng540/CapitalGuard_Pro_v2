@@ -91,19 +91,39 @@ def test_acceptance_order_marker_persists_per_case_and_aggregates(factory):
     # Fence bound only; no later contiguous page yet, so no marker.
     assert owner().acceptance_order_verified_any() is False
     later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
-    # First pass performs the structural bind; the second stages the activation effect.
-    for _ in range(2):
-        restarted = owner()
-        asyncio.run(restarted.apply(restarted.snapshot(), later))
+    # First pass performs the structural bind (a no-effect outcome): no marker.
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), later))
+    with factory() as session:
+        bound = session.get(Recommendation, rid).native_entry_progress
+    assert 'cut' in bound and 'acceptance_order' not in bound
+    assert owner().acceptance_order_verified_any() is False
+    # Second pass stages the activation effect: the v2 marker lands, tied to the event.
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), later))
     with factory() as session:
         progress = session.get(Recommendation, rid).native_entry_progress
-    assert progress['acceptance_order']['revision'] == revision
-    assert progress['acceptance_order']['fence_sequence'] == 10
-    assert progress['acceptance_order']['verified_through'] == 13
+    marker = progress['acceptance_order']
+    assert marker['v'] == 2 and marker['revision'] == revision
+    assert marker['fence_sequence'] == 10 and marker['verified_through'] == 13
+    assert marker['effect'] == {'event': 'ACTIVATED', 'sequence': 13}
     assert owner().acceptance_order_verified_any() is True
+    # An ACTIVE no-effect replay of the same page changes nothing and keeps one marker.
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), later))
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress == progress
+    # A legacy-shaped marker (no 'v', the brief #731 dispatch write) never counts.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        legacy = {k: v for k, v in rec.native_entry_progress.items()}
+        legacy['acceptance_order'] = {k: v for k, v in marker.items() if k != 'v'}
+        rec.native_entry_progress = legacy
+    assert owner().acceptance_order_verified_any() is False
     # A marker whose revision no longer matches the current acceptance does not count.
     with factory.begin() as session:
         rec = session.get(Recommendation, rid)
+        rec.native_entry_progress = {**rec.native_entry_progress, 'acceptance_order': marker}
         rec.native_acceptance_revision = revision + '-moved'
     assert owner().acceptance_order_verified_any() is False
 

@@ -1241,10 +1241,16 @@ class LifecycleService:
 
     @staticmethod
     @staticmethod
-    def _native_acceptance_order_marker(revision, stored, window):
-        """Boundary validation (fence re-proven) plus durable effect commit, recorded together."""
-        return {'revision': revision, 'fence_sequence': stored.original.prior.sequence,
-                'verified_through': window.through}
+    def _native_acceptance_order_marker(revision, stored, window, *, effect_event, effect_sequence):
+        """Boundary validation (fence re-proven) plus the durable effect, recorded together.
+
+        v2: tied to the committed lifecycle event (aggregation requires a matching
+        revision-carrying event row), so markers the short-lived dispatch-side write
+        (#731, no 'v') never count.
+        """
+        return {'v': 2, 'revision': revision, 'fence_sequence': stored.original.prior.sequence,
+                'verified_through': window.through, 'by_sequence': stored.eligible_at_ms is None,
+                'effect': {'event': effect_event, 'sequence': effect_sequence}}
 
     @staticmethod
     def _native_stage_b_point_record(point):
@@ -1379,7 +1385,9 @@ class LifecycleService:
                     # staged outcome under this lock, in the caller's commit. Guard
                     # rejections above never reach it.
                     rec.native_entry_progress = {**(rec.native_entry_progress or previous),
-                                                 'acceptance_order': self._native_acceptance_order_marker(revision, stored, window)}
+                                                 'acceptance_order': self._native_acceptance_order_marker(
+                                                     revision, stored, window,
+                                                     effect_event='EXIT_BATCH', effect_sequence=window.through)}
                 return staged
             except _NativeFollowerResultOutOfRange as exc:
                 session.info.pop(FOLLOWER_NOTICES_KEY, None)
@@ -1406,7 +1414,10 @@ class LifecycleService:
         rec.native_entry_progress = {**previous, 'verified_through': window.through,
                                      'verified_prefix_sha256': prefix_digest(window.through),
                                      'checkpoint': point_record(terminal_point),
-                                     'acceptance_order': self._native_acceptance_order_marker(revision, stored, window)}
+                                     'acceptance_order': self._native_acceptance_order_marker(
+                                         revision, stored, window,
+                                         effect_event='INVALIDATED' if stop is not None else 'ACTIVATED',
+                                         effect_sequence=terminal_point.sequence)}
         if stop is not None:
             self._stage_pending_recommendation_invalidation(session, rec, {
                 'mode': 'NATIVE_LIMIT', 'revision': revision, 'sequence': stop.sequence,
