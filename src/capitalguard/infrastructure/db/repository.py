@@ -485,7 +485,7 @@ class RecommendationRepository:
         return session.query(Recommendation).options(joinedload(Recommendation.analyst), selectinload(Recommendation.events)).filter(Recommendation.id == rec_id).first()
 
     def get_for_update(self, session: Session, rec_id: int) -> Optional[Recommendation]:
-        return session.query(Recommendation).filter(Recommendation.id == rec_id).with_for_update().first()
+        return session.query(Recommendation).filter(Recommendation.id == rec_id).with_for_update().populate_existing().first()
 
     def list_all_active_triggers_data(self, session: Session) -> List[Dict[str, Any]]:
         # This method returns raw dicts for the engine.

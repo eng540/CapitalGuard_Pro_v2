@@ -36,6 +36,7 @@ from capitalguard.infrastructure.db.repository import (
     RecommendationRepository, ChannelRepository, UserRepository
 )
 from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.application.services.recommendation_audit_evidence import SCHEMA as REC_AUDIT_SCHEMA
 from capitalguard.domain.value_objects import close_percent_total_is_valid
 from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
@@ -608,6 +609,7 @@ class CreationService:
             event_type="CREATED_ACTIVE" if status == RecommendationStatusEnum.ACTIVE else "CREATED_PENDING",
             event_data={
                 'entry': str(final_entry),
+                **({'recommendation_audit_schema': REC_AUDIT_SCHEMA} if not native else {}),
                 **({'explicit_order_kind': explicit_order} if native else {}),
                 **({'mode': 'MARKET', 'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry), 'execution_evidence': False} if order_type == OrderTypeEnum.MARKET else {}),
             },
@@ -755,17 +757,14 @@ class CreationService:
                     status_str = rec_orm.status.value
                 else:
                     try:
-                        # حفظ الحالة الحالية للعرض
-                        status_str = rec_orm.status.value
-
-                        # فرض التحديث المباشر باستخدام SQL الخام لتجاوز أي مشاكل في الـ ORM Session Cache
-                        session.execute(
-                            text("UPDATE recommendations SET is_shadow = :val WHERE id = :rid"),
-                            {"val": False, "rid": rec_id}
-                        )
-                        session.commit() # ✅ تثبيت إجباري (Force Commit)
-                        logger.info(f"[BG Rec {rec_id}]: FORCE COMMITTED (is_shadow=False).")
-                
+                        from capitalguard.application.services.lifecycle_service import LifecycleService
+                        current = self.repo.get_for_update(session, rec_id)
+                        if current is None:
+                            return False
+                        session.refresh(current)
+                        status_str = current.status.value
+                        LifecycleService.stage_recommendation_audit_handoff(session, current)
+                        session.commit()
                     except Exception as e:
                         logger.critical(f"[BG Rec {rec_id}]: FATAL DB ERROR during commit ({type(e).__name__})")
                         return False # لا نرسل رسالة نجاح إذا فشل التثبيت
@@ -1054,7 +1053,8 @@ class CreationService:
         trader_user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not trader_user: return {'success': False, 'error': 'User not found'}
         
-        rec_orm = self.repo.get(db_session, rec_id)
+        # Serialize follower creation with source closure. A waiting follower reads the committed status.
+        rec_orm = self.repo.get_for_update(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
         if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
             return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}

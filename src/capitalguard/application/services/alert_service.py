@@ -1670,6 +1670,71 @@ class AlertService:
             return max(stop_d, obs)
         return stop
 
+    def recommendation_window_effects(self, trigger, high, low, close=None, *, first_eval=False, historical=False):
+        """Yield legacy recommendation decisions without writing or sending.
+
+        Live ordering stays unchanged. Historical use refuses a window in which
+        order matters and the candle alone does not establish it. The caller must
+        validate the entire window and discard all staged effects on ambiguity.
+        """
+        status, side = trigger.get("status"), trigger.get("side")
+        done = trigger.get("processed_events", set())
+        if trigger.get("native_order_kind") is not None:
+            return
+        entry, stop = trigger.get("entry"), trigger.get("stop_loss")
+
+        def touches(level, kind):
+            return self._is_price_condition_met(side, low, high, level, kind)
+
+        def targets():
+            for index, target in enumerate(trigger.get("targets") or (), 1):
+                if f"TP{index}_HIT" not in done:
+                    price = Decimal(str(target.get("price")))
+                    if touches(price, "TP"):
+                        yield "TARGET", price, index, False
+
+        if status == RecommendationStatusEnum.PENDING:
+            stop_order = self._is_stop_order(trigger.get("order_type"))
+            activation = None
+            entry_hit = False
+            if "ACTIVATED" not in done and stop_order:
+                activation = self._stop_activation(side, entry, low, high)
+                entry_hit = activation is not None
+            elif "ACTIVATED" not in done and historical:
+                entry_hit = touches(entry, "ENTRY")
+            invalidates = "INVALIDATED" not in done and (not entry_hit or historical) and touches(stop, "SL")
+            if historical and entry_hit and (invalidates or next(targets(), None) is not None):
+                yield "AMBIGUOUS", None, None, False
+                return
+            if invalidates:
+                yield "INVALIDATE", None, None, False
+                return
+            if not stop_order and not historical and "ACTIVATED" not in done:
+                entry_hit = touches(entry, "ENTRY")
+            if not entry_hit:
+                return
+            late = stop_order and (first_eval or activation != Decimal(str(entry)))
+            yield "ACTIVATE", activation, None, late
+            if not stop_order or historical:
+                return
+            status = RecommendationStatusEnum.ACTIVE
+        if status != RecommendationStatusEnum.ACTIVE:
+            return
+        if "SL_HIT" not in done and "FINAL_CLOSE" not in done and touches(stop, "SL"):
+            if historical and next(targets(), None) is not None:
+                yield "AMBIGUOUS", None, None, False
+            else:
+                yield "STOP", self._paper_stop_fill(side, stop, close), None, False
+            return
+        if historical:
+            hits = tuple(targets())
+            if len(hits) > 1:
+                yield "AMBIGUOUS", None, None, False
+            else:
+                yield from hits
+        else:
+            yield from targets()
+
     async def _evaluate_core_triggers(
         self,
         trigger: Dict[str, Any],
@@ -1703,53 +1768,22 @@ class AlertService:
                             if applied:
                                 self._mark_mutated(trigger)
                     return actions
-                if status == RecommendationStatusEnum.PENDING and self._is_stop_order(trigger.get("order_type")):
-                    # H2: STOP activates first; an SL/TP reached in the same tick is then processed in the same pass.
-                    entry_price = trigger.get("entry")
-                    sl_price    = trigger.get("stop_loss")
-                    act_price = None
-                    if "ACTIVATED" not in processed_events:
-                        act_price = self._stop_activation(side, entry_price, low_price, high_price)
-                    if act_price is not None:
-                        late = first_eval or act_price != Decimal(str(entry_price))
-                        await self.lifecycle_service.process_activation_event(
-                            item_id, activation_price=act_price, late=late)
-                        self._mark_mutated(trigger)
-                        status = RecommendationStatusEnum.ACTIVE
-                    elif "INVALIDATED" not in processed_events and self._is_price_condition_met(
-                        side, low_price, high_price, sl_price, "SL"
-                    ):
+                for kind, price, index, late in self.recommendation_window_effects(
+                    trigger, high_price, low_price, close_price, first_eval=first_eval,
+                ):
+                    if kind == "ACTIVATE":
+                        if price is None:
+                            await self.lifecycle_service.process_activation_event(item_id)
+                        else:
+                            await self.lifecycle_service.process_activation_event(item_id, activation_price=price, late=late)
+                    elif kind == "INVALIDATE":
                         await self.lifecycle_service.process_invalidation_event(item_id)
-                        self._mark_mutated(trigger)
-
-                elif status == RecommendationStatusEnum.PENDING:
-                    entry_price = trigger.get("entry")
-                    sl_price    = trigger.get("stop_loss")
-                    if "INVALIDATED" not in processed_events and self._is_price_condition_met(
-                        side, low_price, high_price, sl_price, "SL"
-                    ):
-                        await self.lifecycle_service.process_invalidation_event(item_id)
-                        self._mark_mutated(trigger)
-                    elif "ACTIVATED" not in processed_events and self._is_price_condition_met(
-                        side, low_price, high_price, entry_price, "ENTRY"
-                    ):
-                        await self.lifecycle_service.process_activation_event(item_id)
-                        self._mark_mutated(trigger)
-
-                if status == RecommendationStatusEnum.ACTIVE:
-                    sl_price = trigger.get("stop_loss")
-                    if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
-                        if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            actions.append(CloseAction(rec_id=item_id, price=self._paper_stop_fill(side, sl_price, close_price), reason="SL_HIT"))
-                            return actions
-
-                    for i, target in enumerate(trigger.get("targets", []) or [], 1):
-                        if f"TP{i}_HIT" in processed_events:
-                            continue
-                        tp_price = Decimal(str(target.get("price")))
-                        if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
-                            await self.lifecycle_service.process_tp_hit_event(item_id, i, tp_price)
-                            self._mark_mutated(trigger)
+                    elif kind == "TARGET":
+                        await self.lifecycle_service.process_tp_hit_event(item_id, index, price)
+                    elif kind == "STOP":
+                        actions.append(CloseAction(rec_id=item_id, price=price, reason="SL_HIT"))
+                        return actions
+                    self._mark_mutated(trigger)
 
             elif item_type == "user_trade":
                 if status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):

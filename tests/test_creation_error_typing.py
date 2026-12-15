@@ -179,7 +179,7 @@ class _FakeSessionCtx:
 
 def _rec_orm():
     return types.SimpleNamespace(
-        id=7, asset="BTCUSDT",
+        id=7, asset="BTCUSDT", is_shadow=False,
         status=types.SimpleNamespace(value="ACTIVE"),
     )
 
@@ -187,6 +187,7 @@ def _rec_orm():
 def _bg_svc(monkeypatch):
     svc = _svc()
     svc.repo = types.SimpleNamespace(get=lambda session, rid: _rec_orm(),
+                                     get_for_update=lambda session, rid: _rec_orm(),
                                      _to_entity=lambda orm: types.SimpleNamespace())
     svc._notify_user_trade_update = lambda *a, **k: _noop_async()
     svc.ACTIVATION_RETRY_DELAYS = (0, 0, 0)
@@ -206,7 +207,7 @@ async def test_bg_fatal_commit_error_typed(monkeypatch, caplog):
     def boom_execute(*a, **k):
         raise RuntimeError(SECRET)
 
-    session = types.SimpleNamespace(execute=boom_execute, commit=lambda: None)
+    session = types.SimpleNamespace(refresh=boom_execute, commit=lambda: None)
     monkeypatch.setattr(creation_service, "session_scope", lambda: _FakeSessionCtx(session))
     with caplog.at_level(logging.DEBUG):
         await svc.background_publish_and_index(rec_id=7, user_db_id=1)
@@ -223,7 +224,7 @@ async def test_bg_indexing_failure_typed_nonfatal(monkeypatch, caplog):
         raise RuntimeError(SECRET)
 
     svc.alert_service = types.SimpleNamespace(build_trigger_data_from_orm=boom_trigger)
-    session = types.SimpleNamespace(execute=lambda *a, **k: None, commit=lambda: None)
+    session = types.SimpleNamespace(refresh=lambda *a, **k: None, commit=lambda: None)
     monkeypatch.setattr(creation_service, "session_scope", lambda: _FakeSessionCtx(session))
     with caplog.at_level(logging.DEBUG):
         await svc.background_publish_and_index(rec_id=7, user_db_id=1)
@@ -261,7 +262,7 @@ async def test_create_trade_from_rec_generic_error_static(monkeypatch, caplog):
 
     svc = _svc()
     svc.repo = types.SimpleNamespace(
-        get=lambda session, rid: RecWithBoomStatus(),
+        get_for_update=lambda session, rid: RecWithBoomStatus(),
         find_user_trade_by_source_id=lambda session, uid, rid: None,
     )
     session, calls = _session()

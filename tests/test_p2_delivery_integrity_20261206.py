@@ -230,11 +230,11 @@ def _act_svc(monkeypatch, trigger_results, flip_results=None):
     calls = {"flip": 0, "index": 0, "notes": []}
     flips = list(flip_results or [])
 
-    def execute(*a, **k):
+    def commit():
         calls["flip"] += 1
         if flips and not flips.pop(0):
             raise RuntimeError("db blip")
-    session = types.SimpleNamespace(execute=execute, commit=lambda: None)
+    session = types.SimpleNamespace(refresh=lambda rec: None, commit=commit)
     monkeypatch.setattr(cs, "session_scope", lambda: _FakeSessionCtx(session))
     results = list(trigger_results)
     svc.alert_service = types.SimpleNamespace(

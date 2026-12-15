@@ -28,7 +28,7 @@ HISTORICAL = {'historical_forward_start': 'فتح دفعة تاريخية', 'his
               'historical_forward_finish': 'معاينة الدفعة في سياقها', 'historical_forward_cancel': 'إلغاء الدفعة في سياقها'}
 ADMIN = {'admin': 'لوحة الإدارة', 'grantaccess': 'منح الوصول', 'revokeaccess': 'سحب الوصول',
          'makeanalyst': 'ترقية إلى محلل', 'grantalpha': 'منح Alpha', 'setplan': 'تعيين خطة', 'planusage': 'استخدام الخطة',
-         'backup': 'نسخة احتياطية', 'ops_counters': 'عدادات التشغيل', 'active_users': 'الحسابات النشطة',
+         'backup': 'نسخة احتياطية', 'close_stale_recommendations': 'إغلاق التوصيات بالدليل التاريخي', 'ops_counters': 'عدادات التشغيل', 'active_users': 'الحسابات النشطة',
          'watch_items': 'عناصر المتابعة', 'protection_counts': 'عدادات الحماية', 'db_defaults': 'قيم قاعدة البيانات الافتراضية',
          'verify_gap': 'فحص فجوة', 'verify_sample': 'فحص عينة', 'golden_replay_audit': 'تدقيق الإعادة',
          'golden_replay_mae': 'قياس خطأ الإعادة', 'extracteval': 'تقييم استخراج النص', 'charteval': 'تقييم الرسم',
