@@ -157,7 +157,10 @@ def test_actual_handler_measures_authorized_target_terms_on_existing_or_auto_ope
     report = first["items"][0]["target_study"]
     assert report == retry["items"][0]["target_study"] and provider.fetch_with_coverage.call_count == 1
     assert report["targets"][0]["price"] == "106.7" and report["targets"][0]["status"] == "OBSERVED"
-    assert "106.7" in h._target_study_display(report)
+    display = h._target_study_display(report)
+    assert "106.7" in display
+    if with_stop:
+        assert "\u206610%\u2069" in display
     assert batch.metadata_json["auto_progression"]["items"] == []
     for model in (HistoricalSignal, HistoricalSignalMaterialization, HistoricalReplayRun):
         assert db_session.scalar(select(func.count()).select_from(model)) == int(with_stop)

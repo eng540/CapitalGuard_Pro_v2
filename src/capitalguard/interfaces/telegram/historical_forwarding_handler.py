@@ -1034,7 +1034,8 @@ def _target_study_display(report: dict) -> str:
         if report.get("stop_price"):
             lines.append("الوقف المكتوب: <code>" + escape(str(report["stop_price"])) + "</code>")
         if report.get("distance_pct"):
-            lines.append("المسافة المكتوبة من الدخول: <code>" + escape(str(report["distance_pct"])) + "%</code>")
+            distance = "\u2066" + str(report["distance_pct"]) + "%\u2069"
+            lines.append("المسافة المكتوبة من الدخول: <code>" + escape(distance) + "</code>")
     else:
         lines = ["<b>دراسة الأهداف فقط</b>", "لا وقف مذكور: الخطر غير محدّد. لا تدخل النتيجة في الإصابة الكاملة أو الأداء."]
     if report.get("entry_price"):
