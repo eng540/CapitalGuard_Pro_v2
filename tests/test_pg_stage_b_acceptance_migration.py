@@ -118,8 +118,8 @@ def test_operational_probe_gate_upgrades_existing_stage_b_without_touching_recom
                           "native_eligible_at='2026-12-13T10:00:00Z', native_entry_progress='{}' WHERE id=1"))
     before = _rows(eng)
     assert 'native_spot_probe_gate' not in inspect(eng).get_table_names()
-    command.upgrade(c, 'head')
-    command.upgrade(c, 'head')
+    command.upgrade(c, '20261214c_spot_probe_gate')
+    command.upgrade(c, '20261214c_spot_probe_gate')
     assert _rows(eng) == before
     with eng.connect() as conn:
         assert conn.execute(text('SELECT id, claim, not_before FROM native_spot_probe_gate')).all() == [(1, None, None)]
@@ -159,3 +159,22 @@ def test_progress_migration_is_empty_on_old_rows_and_will_not_drop_a_checkpoint(
         command.downgrade(c, NEW)
     with eng.connect() as conn:
         assert conn.scalar(text('SELECT native_entry_progress FROM recommendations WHERE id=1')) == {}
+
+
+def test_rec_entry_plan_upgrade_does_not_change_any_preexisting_terms_and_refuses_loss(cfg):
+    c, eng = cfg
+    old, new = '20261215c_provider_throttle', '20261215d_rec_entry_plan'
+    command.upgrade(c, old)
+    _seed(eng)
+    before = _rows(eng)
+    command.upgrade(c, new)
+    assert _rows(eng) == [dict(row, entry_plan_terms=None) for row in before]
+    with eng.begin() as conn:
+        conn.execute(text("UPDATE recommendations SET entry_plan_terms='{}' WHERE id=1"))
+    with pytest.raises(RuntimeError, match='Refusing to drop accepted recommendation plans'):
+        command.downgrade(c, old)
+    assert _rows(eng) == [dict(before[0], entry_plan_terms={}), dict(before[1], entry_plan_terms=None)]
+    with eng.begin() as conn:
+        conn.execute(text('UPDATE recommendations SET entry_plan_terms=NULL WHERE id=1'))
+    command.downgrade(c, old)
+    assert _rows(eng) == before

@@ -20,6 +20,8 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Set
 
 import websockets
@@ -27,6 +29,52 @@ import websockets
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class BinanceFinalKline:
+    symbol: str
+    market: str
+    interval: str
+    open_ms: int
+    end_ms: int  # exclusive, unlike Binance k.T
+    emitted_at_ms: int
+    close: Decimal
+
+
+_PLAN_INTERVAL_MS = {"1m":60_000, "3m":180_000, "5m":300_000, "15m":900_000,
+                     "30m":1_800_000, "1h":3_600_000, "2h":7_200_000, "4h":14_400_000,
+                     "6h":21_600_000, "8h":28_800_000, "12h":43_200_000, "1d":86_400_000}
+
+
+def parse_binance_final_kline(packet, market):
+    """Decode final UTC klines delivered by the existing venue socket, not tick prices."""
+    if market not in {"Futures", "Spot"} or not isinstance(packet, dict):
+        return None
+    body = packet.get("data")
+    if not isinstance(body, dict) or body.get("e") != "kline":
+        return None
+    kline = body.get("k")
+    if not isinstance(kline, dict) or kline.get("x") is not True:
+        return None
+    symbol, interval = body.get("s"), kline.get("i")
+    if (not isinstance(symbol, str) or not symbol.isascii() or not 5 <= len(symbol) <= 20 or not symbol.isalnum()
+            or symbol != symbol.upper() or symbol != kline.get("s") or not isinstance(interval, str)
+            or interval not in _PLAN_INTERVAL_MS or packet.get("stream") != f"{symbol.lower()}@kline_{interval}"):
+        return None
+    opened, closed, emitted = kline.get("t"), kline.get("T"), body.get("E")
+    if any(type(value) is not int for value in (opened, closed, emitted)):
+        return None
+    step = _PLAN_INTERVAL_MS[interval]
+    if opened < 0 or opened % step or closed + 1 != opened + step or emitted < closed:
+        return None
+    try:
+        close = Decimal(kline.get("c"))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not close.is_finite() or close <= 0:
+        return None
+    return BinanceFinalKline(symbol, market, interval, opened, closed + 1, emitted, close)
 
 
 class BinanceWSClient:
@@ -39,6 +87,8 @@ class BinanceWSClient:
                 "symbol", "gap_started_mono"?}
     """
 
+    MARKET = "Futures"
+    _PLAN_REQUEST_SPACING = 1.0
     BASE = "wss://fstream.binance.com/market/stream"
     AGGTRADES_REST = "https://fapi.binance.com/fapi/v1/aggTrades"
     _BACKFILL_PAGE_LIMIT = 1000          # request size; the loop follows actual rows returned
@@ -72,6 +122,15 @@ class BinanceWSClient:
         self._running = False
         self._connected: bool = False
         self._subscription_lock = asyncio.Lock()
+        self._plan_kline_scopes = frozenset()
+        self._plan_watch_symbols = frozenset()
+        self._plan_kline_current = set()
+        self._plan_kline_verified = set()
+        self._plan_requests = {}
+        self._plan_last_request = {}
+        self._plan_next_send = 0.0
+        self._plan_retry = None
+        self._plan_request_id = 30
 
         # Per-symbol stream integrity state.
         self._last_agg_id: Dict[str, int] = {}
@@ -154,13 +213,91 @@ class BinanceWSClient:
     # Subscriptions
     # ─────────────────────────────────────────────────────────────
 
-    @staticmethod
-    async def _send_subscription(ws, method: str, symbols: Set[str], request_id: int) -> None:
-        await ws.send(json.dumps({
+    async def _send_json_control(self, ws, message) -> None:
+        await ws.send(json.dumps(message))
+
+    async def _send_subscription(self, ws, method: str, symbols: Set[str], request_id: int) -> None:
+        await self._send_json_control(ws, {
             "method": method,
             "params": [f"{symbol}@aggTrade" for symbol in sorted(symbols)],
             "id": request_id,
-        }))
+        })
+
+    async def update_plan_kline_scopes(self, scopes, *, watched_symbols=None) -> None:
+        desired = frozenset((symbol.lower(), interval) for symbol, interval in scopes)
+        watched = frozenset(symbol.lower() for symbol in watched_symbols) if watched_symbols is not None else frozenset(
+            symbol for symbol, _ in desired)
+        if (len(watched) > 4 or len(desired) > 4
+                or any(symbol not in watched or interval not in _PLAN_INTERVAL_MS for symbol, interval in desired)):
+            raise ValueError('PLAN kline request exceeds the bounded venue scope')
+        async with self._subscription_lock:
+            self._plan_kline_scopes = desired
+            self._plan_watch_symbols = watched
+            if self.ws is not None and self._connected:
+                await self._sync_plan_kline(self.ws)
+
+    async def _sync_plan_kline(self, ws, *, fresh: bool = False) -> None:
+        if fresh:
+            self._plan_kline_current.clear()
+            self._plan_kline_verified.clear()
+            self._plan_requests.clear()
+            self._plan_last_request.clear()
+            self._plan_next_send = 0.0
+        wanted = {(symbol, interval) for symbol, interval in self._plan_kline_scopes if symbol in self.current_symbols}
+        for add, delta in ((False, self._plan_kline_current - wanted), (True, wanted - self._plan_kline_current)):
+            if not delta:
+                continue
+            if len(self._plan_requests) >= 8:
+                await self._mark_plan_socket_lost(delta)
+                return  # No unbounded unacknowledged requests.
+            now = time.monotonic()
+            if now < self._plan_next_send:
+                if self._plan_retry is None:
+                    self._plan_retry = asyncio.get_running_loop().call_later(
+                        self._plan_next_send - now, lambda: asyncio.create_task(self._retry_plan_sync(ws)))
+                return
+            self._plan_next_send = now + self._PLAN_REQUEST_SPACING
+            self._plan_request_id += 1
+            req_id = self._plan_request_id
+            self._plan_requests[req_id] = add, delta
+            self._plan_last_request.update((key, req_id) for key in delta)
+            self._plan_kline_verified.difference_update(delta)
+            self._plan_kline_current = self._plan_kline_current | delta if add else self._plan_kline_current - delta
+            try:
+                await self._send_json_control(ws, {"method": "SUBSCRIBE" if add else "UNSUBSCRIBE",
+                                                  "params": [f"{symbol}@kline_{interval}" for symbol, interval in sorted(delta)],
+                                                  "id": req_id})
+            except Exception as exc:
+                self._plan_requests.pop(req_id, None)
+                self._plan_kline_current = self._plan_kline_current - delta if add else self._plan_kline_current | delta
+                log.warning("PLAN kline sync failed (%s)", type(exc).__name__)
+                await self._mark_plan_socket_lost(delta)
+                return
+            finally:
+                if self.MARKET == 'Spot':
+                    self._plan_next_send = time.monotonic() + self._PLAN_REQUEST_SPACING
+
+    async def _retry_plan_sync(self, ws):
+        self._plan_retry = None
+        async with self._subscription_lock:
+            if ws is self.ws and self._connected:
+                await self._sync_plan_kline(ws)
+
+    async def _mark_plan_socket_lost(self, scopes):
+        for symbol in {symbol for symbol, _ in scopes}:
+            await self._emit({"control": "plan_connection_lost", "symbol": symbol.upper(), "market": self.MARKET})
+
+    async def _handle_plan_subscription_result(self, data):
+        add, delta = self._plan_requests.pop(data['id'])
+        delta = {key for key in delta if self._plan_last_request.get(key) == data['id']}
+        for key in delta:
+            self._plan_last_request.pop(key)
+        if 'result' in data and data['result'] is None and 'code' not in data:
+            if add:
+                self._plan_kline_verified.update(delta & self._plan_kline_current)
+            return
+        self._plan_kline_verified.difference_update(delta)
+        await self._mark_plan_socket_lost(delta)
 
     async def update_subscriptions(self, new_symbols_list: List[str]) -> None:
         """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting."""
@@ -185,6 +322,7 @@ class BinanceWSClient:
                         await self._send_subscription(ws, method, symbols, request_id)
                     except Exception as exc:
                         log.warning("%s send failed (%s)", method, type(exc).__name__)
+            await self._sync_plan_kline(ws)
 
     def _clear_symbol_state(self, symbol_lower: str) -> None:
         key = symbol_lower.upper()
@@ -221,8 +359,11 @@ class BinanceWSClient:
                     async with self._subscription_lock:
                         # A fresh socket has no subscriptions, regardless of the
                         # desired set kept across reconnects for gap recovery.
-                        if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT and self.current_symbols:
-                            await self._send_subscription(ws, "SUBSCRIBE", self.current_symbols, 1)
+                        replay = self.current_symbols if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT else (
+                            self.current_symbols & self._plan_watch_symbols)
+                        if replay:
+                            await self._send_subscription(ws, "SUBSCRIBE", replay, 1)
+                        await self._sync_plan_kline(ws, fresh=True)
                         self.ws = ws
                         self._connected = True
                     log.info("BinanceWSClient: connected (UM Futures aggTrade).")
@@ -249,12 +390,33 @@ class BinanceWSClient:
                             _log_swallowed(log, "ws_client:parse", _exc, level=logging.DEBUG)
                             continue
 
+                        if not isinstance(data, dict):
+                            continue
+                        if type(data.get("id")) is int and data["id"] in self._plan_requests:
+                            await self._handle_plan_subscription_result(data)
+                            continue
                         if "result" in data and "id" in data:
                             continue  # SUBSCRIBE/UNSUBSCRIBE confirmation
 
-                        tick = self._parse_agg_trade(data.get("data", {}))
+                        kline = parse_binance_final_kline(data, self.MARKET)
+                        if kline is not None:
+                            if ((kline.symbol.lower(), kline.interval) in self._plan_kline_verified
+                                    and (kline.symbol.lower(), kline.interval) in self._plan_kline_scopes
+                                    and kline.symbol.lower() in self.current_symbols):
+                                await self._emit({"symbol": kline.symbol, "market": self.MARKET, "plan_kline": kline})
+                            continue
+                        body = data.get("data", {})
+                        if isinstance(body, dict) and body.get("e") == "kline":
+                            continue  # Valid or not, a candle is never an aggregate trade.
+                        tick = self._parse_agg_trade(body)
                         if tick is None:
                             continue
+                        if (data.get("stream") == f"{tick['symbol'].lower()}@aggTrade"
+                                and body.get("s") == tick["symbol"] and isinstance(body.get("p"), str)
+                                and type(body.get("a")) is int and type(body.get("T")) is int):
+                            tick["plan_price"] = body["p"]
+                            if type(body.get("f")) is int and type(body.get("l")) is int:
+                                tick["plan_first_trade_id"], tick["plan_last_trade_id"] = body["f"], body["l"]
                         await self._route_tick(tick)
 
             except websockets.exceptions.ConnectionClosed as e:
@@ -267,6 +429,16 @@ class BinanceWSClient:
             finally:
                 self._connected = False
                 self.ws = None
+                watched_plan_symbols = self._plan_watch_symbols & self.current_symbols
+                self._plan_kline_current.clear()
+                self._plan_kline_verified.clear()
+                self._plan_requests.clear()
+                self._plan_last_request.clear()
+                if self._plan_retry is not None:
+                    self._plan_retry.cancel()
+                    self._plan_retry = None
+                for symbol in watched_plan_symbols:
+                    await self._emit({"control": "plan_connection_lost", "symbol": symbol.upper(), "market": self.MARKET})
                 # The gap starts at disconnect time for every subscribed symbol
                 # with a watermark; triggers created after this moment are
                 # outside the replay horizon.
@@ -362,13 +534,12 @@ class BinanceWSClient:
                 self._buffer_tick(symbol, tick)
                 return
         self._last_agg_id[symbol] = agg_id
-        await self._emit({
-            "symbol": symbol,
-            "price": tick["price"],
-            "venue_ts": tick["venue_ts"],
-            "agg_id": agg_id,
-            "replay": False,
-        })
+        out = {"symbol": symbol, "price": tick["price"], "venue_ts": tick["venue_ts"],
+               "agg_id": agg_id, "replay": False}
+        for key in ("plan_price", "plan_first_trade_id", "plan_last_trade_id"):
+            if key in tick:
+                out[key] = tick[key]  # Preserve venue price precision and the individual ID interval.
+        await self._emit(out)
 
     def _start_resync(self, symbol: str) -> None:
         """Enter resync state for a symbol and launch one bounded backfill task."""
@@ -416,6 +587,20 @@ class BinanceWSClient:
         self._backfill_running.add(symbol)
         self._backfill_tasks.add(task)
         task.add_done_callback(self._backfill_tasks.discard)
+
+    def _plan_replay_payload(self, symbol, row, *, from_wire=False):
+        """Preserve exact IDs and Decimal text only on the existing non-collapsed Spot recovery path."""
+        if self.MARKET != 'Spot' or symbol.lower() not in self._plan_watch_symbols:
+            return {}
+        if from_wire:
+            price, first, last = row.get('plan_price'), row.get('plan_first_trade_id'), row.get('plan_last_trade_id')
+        else:
+            if type(row.get('a')) is not int or type(row.get('T')) is not int:
+                return {}
+            price, first, last = row.get('p'), row.get('f'), row.get('l')
+        if not isinstance(price, str) or type(first) is not int or type(last) is not int or not 0 <= first <= last:
+            return {}
+        return {'plan_price': price, 'plan_first_trade_id': first, 'plan_last_trade_id': last, 'plan_exact_replay': True}
 
     async def _backfill_symbol(self, symbol: str) -> None:
         """
@@ -472,6 +657,7 @@ class BinanceWSClient:
                         "venue_ts": ts,
                         "agg_id": agg_id,
                         "replay": True,
+                        **self._plan_replay_payload(symbol, row),
                     })
                 if window is not None:
                     # One window per page: extremes of every trade in it, the
@@ -519,6 +705,7 @@ class BinanceWSClient:
                         "venue_ts": tick["venue_ts"],
                         "agg_id": agg_id,
                         "replay": True,  # streamed while degraded: snapshot-bounded
+                        **self._plan_replay_payload(symbol, tick, from_wire=True),
                     })
                 # No await between the drain ending and this deletion.
                 del buffer[:i]
@@ -541,7 +728,10 @@ class BinanceWSClient:
             if handle is not None:
                 handle.cancel()
             self._degraded.discard(symbol)
-            await self._emit({"control": "resync_done", "symbol": symbol})
+            complete = {"control": "resync_done", "symbol": symbol}
+            if self.MARKET == 'Spot' and symbol.lower() in self._plan_watch_symbols:
+                complete['plan_resync_through'] = self._last_agg_id.get(symbol)
+            await self._emit(complete)
 
             # Stragglers that arrived during the resync_done emit: emit them in
             # order (still chain-checked). The buffer key is gone afterwards.
@@ -565,6 +755,7 @@ class BinanceWSClient:
                     "venue_ts": tick["venue_ts"],
                     "agg_id": agg_id,
                     "replay": True,
+                    **self._plan_replay_payload(symbol, tick, from_wire=True),
                 })
             log.info("BinanceWSClient: %s resync complete.", symbol)
         except asyncio.CancelledError:
@@ -651,13 +842,29 @@ class BinanceSpotWSClient(BinanceWSClient):
     _BACKFILL_MAX_PAGES = 20
     _BACKFILL_MAX_PAGES_COLLAPSED = 300
     _BACKFILL_COLLAPSED_PAGE_PACE = 3.0   # <= 20 calls/min = 80 weight/min, ~1.3% of the 6000/min budget
-    _MIN_CALL_SPACING = 1.5               # seconds between ANY two Spot backfill calls (<= 40 weight/min sustained)
+    _MIN_CALL_SPACING = 1.5               # seconds between admissions (<= 40 requests/min sustained)
+    _JSON_CONTROL_SPACING = 0.36          # <= 3 JSON/rolling second, reserves 2 for regular ping/pong
     _DEFAULT_BAN_SECONDS = 120.0
 
     def __init__(self, rest_get: Optional[Callable] = None):
         super().__init__(rest_get=rest_get)
         self._rest_not_before: float = 0.0
         self._last_rest_call: float = 0.0
+        self._spot_rest_lock = asyncio.Lock()
+        self._spot_json_lock = asyncio.Lock()
+        self._spot_next_json = 0.0
+
+    async def _send_json_control(self, ws, message) -> None:
+        # Both aggTrade and kline controls use this one queue. Protocol ping and
+        # pong still belong to websockets; their normal cadence is unchanged.
+        async with self._spot_json_lock:
+            wait = self._spot_next_json - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                await super()._send_json_control(ws, message)
+            finally:
+                self._spot_next_json = time.monotonic() + self._JSON_CONTROL_SPACING
 
     async def _emit(self, payload: dict) -> None:
         out = dict(payload)
@@ -665,13 +872,17 @@ class BinanceSpotWSClient(BinanceWSClient):
         await super()._emit(out)
 
     async def _rest_gate(self) -> None:
-        now = time.monotonic()
-        if now < self._rest_not_before:
-            raise RuntimeError("spot REST paused until Retry-After has passed")
-        wait = self._MIN_CALL_SPACING - (now - self._last_rest_call)
-        if wait > 0:
-            await asyncio.sleep(wait)
-        self._last_rest_call = time.monotonic()
+        async with self._spot_rest_lock:
+            while True:
+                now = time.monotonic()
+                if now < self._rest_not_before:
+                    raise RuntimeError("spot REST paused until Retry-After has passed")
+                wait = self._MIN_CALL_SPACING - (now - self._last_rest_call)
+                if wait <= 0:
+                    self._last_rest_call = now
+                    return
+                # A concurrent response may extend Retry-After during this wait.
+                await asyncio.sleep(wait)
 
     def _note_rest_response(self, response: Any) -> None:
         status = getattr(response, "status_code", 200)
@@ -680,5 +891,5 @@ class BinanceSpotWSClient(BinanceWSClient):
                 wait = float(response.headers.get("Retry-After", self._DEFAULT_BAN_SECONDS))
             except (TypeError, ValueError):
                 wait = self._DEFAULT_BAN_SECONDS
-            self._rest_not_before = time.monotonic() + max(wait, 1.0)
+            self._rest_not_before = max(self._rest_not_before, time.monotonic() + max(wait, 1.0))
             log.critical("BinanceSpotWSClient: HTTP %s from Spot REST; all Spot backfill paused for %.0fs.", status, wait)

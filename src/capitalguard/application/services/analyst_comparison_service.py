@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from capitalguard.domain.entities import RecommendationStatus
+from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
 from capitalguard.application.services.position_returns import recorded_recommendation_result
 from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
 from capitalguard.infrastructure.db.models import (
@@ -54,6 +55,7 @@ class AnalystComparisonService:
             .where(
                 Recommendation.analyst_id == analyst_id,
                 Recommendation.is_shadow.is_(False),
+                scalar_recommendation_projection(),
                 Recommendation.status == RecommendationStatus.CLOSED,
             )
         )

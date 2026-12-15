@@ -187,6 +187,7 @@ class AlertService:
         self._streamer_arg = streamer
         # Candidate seam: no provider is registered until provenance and fencing are proven.
         self.native_stage_b_evidence_owner = None
+        self.plan_evidence_owner = None
 
         # ── Tier 1: Router Queue ───────────────────────────────────────────
         # تستقبل كل التيكات — PriceStreamer يكتب هنا (interface بدون تغيير)
@@ -460,6 +461,11 @@ class AlertService:
     # Background runner
     # ─────────────────────────────────────────────────────────────────────────
 
+    def _build_price_streamer(self):
+        if self._streamer_arg is not None:
+            return self._streamer_arg
+        return PriceStreamer(self.price_queue, self.repo, plan_evidence=self.plan_evidence_owner)
+
     def start(self) -> None:
         self._started_mono = time.monotonic()
         if self._bg_thread and self._bg_thread.is_alive():
@@ -479,11 +485,7 @@ class AlertService:
                 log.info("AlertService: queues and locks created.")
 
                 # ── PriceStreamer ──────────────────────────────────────────
-                if self._streamer_arg is not None:
-                    self.streamer = self._streamer_arg
-                else:
-                    self.streamer = PriceStreamer(self.price_queue, self.repo)
-                    log.info("AlertService: PriceStreamer created.")
+                self.streamer = self._build_price_streamer()
 
                 # ✅ P1-FIX: نُمرِّر مرجع active_triggers للـ PriceStreamer
                 # يُستخدم في Safety Sweep لمعرفة الرموز النشطة بدون DB
@@ -610,6 +612,12 @@ class AlertService:
                         )
                         for k in [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]:
                             await self._dispatch_to_symbol(k, payload)
+                    elif ctrl == "plan_candle_ready" and sym:
+                        target = f"{payload['symbol']}:{payload['market']}"
+                        async with self._triggers_lock:
+                            has_plan = any(t.get('native_order_kind') == 'PLAN' for t in self.active_triggers.get(target, ()))
+                        if has_plan:
+                            await self._dispatch_to_symbol(target, payload)
                     elif ctrl in ("resync_done", "unsubscribed") and sym:
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
@@ -836,6 +844,13 @@ class AlertService:
                             self._degraded_symbols.discard(sym)
                     elif ctrl == "unsubscribed":
                         self._clear_symbol_resync_state(sym)
+                    elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
+                        _TICK_COMMITS.set(set())
+                        async with self._triggers_lock:
+                            plans = [t for t in self.active_triggers.get(key, ()) if t.get('native_order_kind') == 'PLAN']
+                        for plan in plans:
+                            await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
+                        await self._refresh_index_if_mutated(key)
                     queue.task_done()
                     continue
 
@@ -1137,7 +1152,7 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
 
     def build_trigger_data_from_orm(
-        self, item_orm: Union[Recommendation, UserTrade]
+        self, item_orm: Union[Recommendation, UserTrade], *, committed_plan_handoff=False
     ) -> Optional[Dict[str, Any]]:
         """تحويل ORM إلى trigger dict."""
         try:
@@ -1157,7 +1172,10 @@ class AlertService:
                 if not user:
                     log.warning("Skipping Rec %s: analyst missing.", rec.id)
                     return None
+                from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
+
                 return {
+                    **(live_plan_trigger(rec, committed_handoff=committed_plan_handoff) or {}),
                     "id": rec.id,
                     "item_type": "recommendation",
                     "user_id": str(user.telegram_user_id),
@@ -1191,6 +1209,8 @@ class AlertService:
 
             elif isinstance(item_orm, UserTrade):
                 trade = item_orm
+                if getattr(trade, 'entry_plan_terms', None) is not None:
+                    return None  # The linked source plan has one evaluator; no scalar WATCH effects.
                 if is_unconfirmed_watch(trade):   # owner item 1: an unconfirmed-market WATCH item is not tracked (no index entry, no subscription)
                     return None
                 entry_dec = _to_decimal(trade.entry)
@@ -1760,16 +1780,53 @@ class AlertService:
                 if trigger.get("native_order_kind") is not None:
                     # Native records never fall back to OHLC/legacy H2 or LIMIT.
                     # Keep all other native effects held until their evidence path is reviewed.
-                    owner = getattr(self, "native_stage_b_evidence_owner", None)
+                    is_plan = trigger.get("native_order_kind") == "PLAN"
+                    if is_plan:
+                        owner = getattr(getattr(self, "streamer", None), "plan_evidence", None)
+                        if hasattr(owner, 'for_item'):
+                            owner = owner.for_item(item_id)
+                    else:
+                        owner = getattr(self, "native_stage_b_evidence_owner", None)
                     if status in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) and owner is not None:
                         revision = trigger.get("native_acceptance_revision")
-                        evidence = await owner.recover(item_id, revision)
+                        runtime_plan = is_plan and isinstance(revision, str) and revision.startswith('telegram-plan:')
+                        if runtime_plan and not owner.due_for_write(item_id, time.monotonic()):
+                            return actions
+                        evidence = (await owner.recover_slice(item_id, revision) if runtime_plan
+                                    else await owner.recover(item_id, revision))
+                        if runtime_plan and evidence is None:
+                            with session_scope() as session:
+                                binding = self.lifecycle_service.bind_live_plan_fence(session, item_id, revision, owner)
+                            if binding is not None:  # Only adopt the watermark after the transaction commits.
+                                owner.adopt_live_fence(item_id, revision, *binding)
+                            return actions
                         if evidence is not None:
-                            evidence_item_id, stored, window, points = evidence
+                            if runtime_plan:
+                                evidence_item_id, stored, window, points, final_bars, checkpoint = evidence
+                                options = {"final_candle": final_bars, "plan_checkpoint": checkpoint}
+                            elif is_plan:
+                                evidence_item_id, stored, window, points, final_bars = evidence
+                                options = {"final_candle": final_bars}
+                            else:
+                                evidence_item_id, stored, window, points = evidence
+                                options = {}
+                            completed = False
+                            verified_tail = None
                             with session_scope() as session:
                                 applied = await self.lifecycle_service.stage_native_stage_b(
                                     session, item_id, revision=revision, evidence_item_id=evidence_item_id,
-                                    stored=stored, window=window, points=points)
+                                    stored=stored, window=window, points=points, **options)
+                                if runtime_plan:
+                                    plan_row = self.repo.get(session, item_id)
+                                    completed = bool(plan_row and plan_row.status == RecommendationStatusEnum.CLOSED)
+                                    committed_marker = plan_row.native_entry_progress if plan_row else None
+                                    if (isinstance(committed_marker, dict)
+                                            and committed_marker.get('checkpoint') == self.lifecycle_service._native_stage_b_point_record(points[-1])):
+                                        verified_tail = points[-1]
+                            if verified_tail is not None:
+                                owner.acknowledge_slice(item_id, stored, verified_tail)
+                            if completed:
+                                owner.finish_live(item_id, revision)
                             if applied:
                                 self._mark_mutated(trigger)
                     return actions

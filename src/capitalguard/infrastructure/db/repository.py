@@ -354,6 +354,7 @@ class RecommendationRepository:
                 entry_activation_late=getattr(row, "entry_activation_late", None),
                 native_order_kind=getattr(row, "native_order_kind", None),
                 native_acceptance_revision=getattr(row, "native_acceptance_revision", None),
+                entry_plan_terms=getattr(row, "entry_plan_terms", None) if getattr(row, "native_order_kind", None) == "PLAN" else None,
                 events=list(row.events or []),
                 exit_strategy=ExitStrategyEntity(row.exit_strategy.value),
             )
@@ -447,6 +448,17 @@ class RecommendationRepository:
             watched_channel = getattr(trade, 'watched_channel', None)
             watched_catalog = getattr(watched_channel, 'catalog', None)
             source_recommendation = getattr(trade, 'source_recommendation', None)
+            if isinstance(getattr(trade, 'entry_plan_terms', None), dict):
+                trade_entity.entry_plan_terms = trade.entry_plan_terms
+                trade_entity.native_order_kind = 'PLAN'
+                trade_entity.source_plan_monitor = True
+                if (getattr(source_recommendation, 'native_order_kind', None) == 'PLAN'
+                        and source_recommendation.entry_plan_terms == trade.entry_plan_terms):
+                    plan_source = RecommendationRepository._to_entity(source_recommendation)
+                    if plan_source is not None:
+                        trade_entity.native_acceptance_revision = plan_source.native_acceptance_revision
+                        trade_entity.source_plan_status = plan_source.status
+                        trade_entity.source_plan_events = plan_source.events
             source_channel = getattr(source_recommendation, 'channel', None)
             source_catalog = getattr(source_channel, 'catalog', None)
             setattr(trade_entity, 'channel_code', getattr(watched_catalog, 'channel_code', None) or getattr(source_catalog, 'channel_code', None))
@@ -474,10 +486,13 @@ class RecommendationRepository:
 
     def list_all_for_user(self, session: Session, user_telegram_id: int) -> List[RecommendationEntity]:
         """Recommendation analytics read only the analyst's own published lifecycle."""
+        from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
+
         rows = (session.query(Recommendation)
                 .join(Recommendation.analyst)
                 .options(joinedload(Recommendation.analyst), selectinload(Recommendation.events))
-                .filter(User.telegram_user_id == user_telegram_id, Recommendation.is_shadow.is_(False))
+                .filter(User.telegram_user_id == user_telegram_id, Recommendation.is_shadow.is_(False),
+                        scalar_recommendation_projection())
                 .order_by(Recommendation.id).all())
         return [entity for row in rows if (entity := self._to_entity(row)) is not None]
 
@@ -488,6 +503,8 @@ class RecommendationRepository:
         return session.query(Recommendation).filter(Recommendation.id == rec_id).with_for_update().populate_existing().first()
 
     def list_all_active_triggers_data(self, session: Session) -> List[Dict[str, Any]]:
+        from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
+
         # This method returns raw dicts for the engine.
         # It queries based on Enum values. Since we sanitized DB, this is safe.
         trigger_data = []
@@ -510,6 +527,7 @@ class RecommendationRepository:
                 if not user_id_str: continue
 
                 data = {
+                    **(live_plan_trigger(rec) or {}),
                     "id": rec.id, "item_type": "recommendation", "user_id": user_id_str, "user_db_id": rec.analyst_id,
                     "asset": rec.asset, "side": rec.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
                     "status": rec.status, "order_type": rec.order_type, "market": _index_market(rec.market),
@@ -536,6 +554,8 @@ class RecommendationRepository:
         for trade in active_trades:
             if is_unconfirmed_watch(trade):   # owner item 1: an unconfirmed-market WATCH item is not in the price index
                 continue
+            if getattr(trade, 'entry_plan_terms', None) is not None:
+                continue  # Copies display the source result; they are not scalar evaluation candidates.
             try:
                 entry_dec = self._to_decimal(trade.entry)
                 sl_dec = self._to_decimal(trade.stop_loss)
@@ -570,18 +590,26 @@ class RecommendationRepository:
     def get_published_messages(self, session: Session, rec_id: int) -> List[PublishedMessage]:
         return session.query(PublishedMessage).filter(PublishedMessage.recommendation_id == rec_id).all()
 
-    def get_open_recs_for_analyst(self, session: Session, analyst_user_id: int) -> List[Recommendation]:
-        return session.query(Recommendation).filter(
+    def get_open_recs_for_analyst(self, session: Session, analyst_user_id: int, *, scalar_web_only: bool = False) -> List[Recommendation]:
+        query = session.query(Recommendation).filter(
             Recommendation.analyst_id == analyst_user_id,
             Recommendation.is_shadow.is_(False),
             Recommendation.status.in_([RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE]),
-        ).order_by(Recommendation.created_at.desc()).all()
+        )
+        if scalar_web_only:
+            from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
+            query = query.filter(scalar_recommendation_projection())
+        return query.order_by(Recommendation.created_at.desc()).all()
 
-    def get_open_trades_for_trader(self, session: Session, trader_user_id: int) -> List[UserTrade]:
-        return session.query(UserTrade).options(selectinload(UserTrade.watched_channel)).filter(
+    def get_open_trades_for_trader(self, session: Session, trader_user_id: int, *, scalar_web_only: bool = False) -> List[UserTrade]:
+        query = session.query(UserTrade).options(selectinload(UserTrade.watched_channel)).filter(
             UserTrade.user_id == trader_user_id, UserTrade.is_personal,
             UserTrade.status.in_([UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.ACTIVATED]),
-        ).order_by(UserTrade.created_at.desc()).all()
+        )
+        if scalar_web_only:
+            from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
+            query = query.filter(scalar_user_trade_projection())
+        return query.order_by(UserTrade.created_at.desc()).all()
 
     def get_personal_trades_for_channel_portfolios(self, session: Session, trader_user_id: int) -> List[UserTrade]:
         """«محافظ القنوات» (policy PR slice C, v4.1): every personal trade of the trader that came from a channel, any state.
@@ -604,11 +632,13 @@ class RecommendationRepository:
         return session.query(RecommendationEvent).filter(RecommendationEvent.recommendation_id == rec_id).order_by(RecommendationEvent.event_timestamp.asc()).all()
 
     def get_watched_channels_summary(self, session: Session, user_id: int) -> List[Dict[str, Any]]:
+        from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
+
         try:
             active_statuses = [UserTradeStatusEnum.ACTIVATED, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST]
             subquery = (
                 select(UserTrade.watched_channel_id, func.count(UserTrade.id).label("active_trade_count"))
-                .where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status.in_(active_statuses))
+                .where(UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), UserTrade.status.in_(active_statuses))
                 .group_by(UserTrade.watched_channel_id).subquery()
             )
             stmt = (
@@ -620,7 +650,7 @@ class RecommendationRepository:
             results = session.execute(stmt).all()
             direct_input_count_stmt = (
                 select(func.count(UserTrade.id))
-                .where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status.in_(active_statuses), UserTrade.watched_channel_id.is_(None))
+                .where(UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), UserTrade.status.in_(active_statuses), UserTrade.watched_channel_id.is_(None))
             )
             direct_input_count = session.execute(direct_input_count_stmt).scalar() or 0
             summary_list = [{"id": r.id, "title": r.channel_title, "count": r.active_trade_count} for r in results]

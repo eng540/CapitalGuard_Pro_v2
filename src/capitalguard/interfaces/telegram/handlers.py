@@ -28,6 +28,10 @@ def register_all_handlers(application: Application):
     Group 1: Stateless callbacks & message handlers (run if no convo is active)
     """
     
+    from .text_signal_handler import register_text_signal_handlers
+    # Claim only exact registered preview replies ahead of other group-0 inputs.
+    register_text_signal_handlers(application)
+
     # --- PRIORITY GROUP 0: ADMIN COMMANDS ---
     register_admin_commands(application) # (Group 0 by default)
 
@@ -50,9 +54,6 @@ def register_all_handlers(application: Application):
     # --- PRIORITY GROUP 1: SPECIALIZED MESSAGE HANDLERS ---
     # (Runs after Group 0 conversations)
     register_forward_parsing_handlers(application) # (Group 1)
-
-    from .text_signal_handler import register_text_signal_handlers
-    register_text_signal_handlers(application) # (Group 1: txtrec preview callbacks + field corrections)
 
     # --- PRIORITY GROUP 1: STATELESS CALLBACK HANDLERS ---
     # (R2): This now *only* registers stateless navigation and

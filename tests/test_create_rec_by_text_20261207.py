@@ -167,8 +167,7 @@ def test_keyboard_uses_txtrec_namespace_without_collisions():
     assert datas and all(d.startswith("txtrec:") for d in datas)
     assert not any(any(d.startswith(f + ":") or d == f for f in forbidden) for d in datas)
     actions = {d.split(":")[1] for d in datas}
-    assert {"ok", "ed", "ot", "mk", "no"} <= actions
-    assert {"hist", "rr"}.isdisjoint(actions)
+    assert actions == {"ok", "ed", "no"}
 
 
 def test_main_creation_keyboard_has_text_signal_method():
@@ -327,19 +326,16 @@ def test_callback_expired_preview_is_cleared():
     assert tsh.PREVIEW_KEY not in ctx.user_data
 
 
-def test_callback_order_type_and_market_selectors_rerender():
-    p = _preview()
+def test_forward_market_selector_still_rerenders():
+    p = _preview(source="forward")
     ctx = _ctx({tsh.PREVIEW_KEY: p})
-    upd, q = _cb_upd(f"txtrec:ot:LIMIT:{p['pid']}")
-    asyncio.run(_unwrap(tsh.text_signal_callback)(upd, ctx))
-    assert p["order_type"] == "LIMIT" and q.edit_message_text.await_count == 1
     upd, q = _cb_upd(f"txtrec:mk:Spot:{p['pid']}")
     asyncio.run(_unwrap(tsh.text_signal_callback)(upd, ctx))
     assert p["market"] == "Spot"
 
 
-def test_callback_edit_registers_reply_prompt_and_back_unregisters():
-    p = _preview()
+def test_forward_callback_edit_registers_reply_prompt_and_back_unregisters():
+    p = _preview(source="forward")
     ctx = _ctx({tsh.PREVIEW_KEY: p})
     upd, q = _cb_upd(f"txtrec:ed:entry:{p['pid']}")
     asyncio.run(_unwrap(tsh.text_signal_callback)(upd, ctx))
@@ -369,7 +365,7 @@ def _reply_upd(text, reply_to_id=888):
 
 
 def test_correction_reply_updates_field_and_rerenders_card():
-    p = _preview(awaiting_field="entry", card_message_id=555)
+    p = _preview(source="forward", awaiting_field="entry", card_message_id=555)
     tsh._register_edit_prompt(_UID, 888, p["pid"], "entry")
     ctx = _ctx({tsh.PREVIEW_KEY: p})
     ctx.bot = SimpleNamespace(username="b", edit_message_text=AsyncMock(), delete_message=AsyncMock())
@@ -389,7 +385,7 @@ def test_correction_ignores_unregistered_replies():
 
 
 def test_correction_invalid_input_keeps_prompt_registered():
-    p = _preview(awaiting_field="entry", card_message_id=555)
+    p = _preview(source="forward", awaiting_field="entry", card_message_id=555)
     tsh._register_edit_prompt(_UID, 888, p["pid"], "entry")
     ctx = _ctx({tsh.PREVIEW_KEY: p})
     upd, msg = _reply_upd("abc")

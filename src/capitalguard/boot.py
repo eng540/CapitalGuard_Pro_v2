@@ -32,6 +32,7 @@ from capitalguard.application.services import (
 from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.application.services.native_stage_b_spot import OfflineSpotEvidenceReader
 from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
+from capitalguard.application.services.native_stage_b_recovery import LivePlanEvidenceRegistry
 
 # R3 Strategy engine v4.0
 from capitalguard.application.strategy.engine import StrategyEngine
@@ -134,6 +135,8 @@ def build_services(ptb_app: Optional[Application] = None, *,
             repo=recommendation_repo,
             strategy_engine=strategy_engine,
         )
+
+        alert_service.plan_evidence_owner = LivePlanEvidenceRegistry()
 
         if offline_spot_evidence is not None:
             if type(offline_spot_evidence) is not OfflineSpotEvidenceReader:

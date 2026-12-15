@@ -659,6 +659,8 @@ class LifecycleService:
 
     @staticmethod
     def _stage_recommendation_close(session, rec, exit_price, *, reason, mode, evidence=None):
+        if getattr(rec, 'native_order_kind', None) == 'PLAN' and (mode != 'NATIVE_PLAN' or not (evidence or {}).get('plan_effect')):
+            raise ValueError('A structured plan needs an ordered exit proof.')
         rec.status = RecommendationStatusEnum.CLOSED
         rec.exit_price = exit_price
         rec.closed_at = datetime.now(timezone.utc)
@@ -680,6 +682,8 @@ class LifecycleService:
 
     @staticmethod
     def _stage_recommendation_partial(session, rec, close_percent, price, *, mode, evidence=None):
+        if getattr(rec, 'native_order_kind', None) == 'PLAN' and (mode != 'NATIVE_PLAN' or not (evidence or {}).get('plan_effect')):
+            raise ValueError('A structured plan needs an ordered exit proof.')
         curr_pct = _to_decimal(rec.open_size_percent)
         # ✅ RESTORED: actual_close calculation from v106
         actual_close = min(_to_decimal(close_percent), curr_pct)
@@ -716,6 +720,9 @@ class LifecycleService:
             raise ValueError("Rec not found")
         if rec.status == RecommendationStatusEnum.CLOSED: 
             return self.repo._to_entity(rec)
+
+        if getattr(rec, 'native_order_kind', None) == 'PLAN':
+            raise ValueError('A structured plan needs its own ordered exit proof.')
 
         is_system = reason in ["SL_HIT", "TP_HIT", "PARTIAL_FINAL", "AUTO_CLOSE_FINAL_TP"]
         # E-M2 (owner approved): a manual close of a PENDING recommendation that never activated is a
@@ -948,6 +955,8 @@ class LifecycleService:
         if not rec: 
             raise ValueError("Not found")
         _require_rec_owner(db_session, rec, user_id)
+        if getattr(rec, 'native_order_kind', None) == 'PLAN':
+            raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
 
@@ -994,6 +1003,8 @@ class LifecycleService:
         if not rec: 
             raise ValueError("Not found")
         _require_rec_owner(db_session, rec, user_id)
+        if getattr(rec, 'native_order_kind', None) == 'PLAN':
+            raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
         if rec.status == RecommendationStatusEnum.CLOSED: 
             raise ValueError("Closed")
         
@@ -1049,6 +1060,8 @@ class LifecycleService:
         _require_rec_owner(db_session, rec, user_id)
         
         updated = False
+        if getattr(rec, 'native_order_kind', None) == 'PLAN':
+            raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
         if new_entry is not None:
             if rec.status != RecommendationStatusEnum.PENDING: 
                 raise ValueError("Entry only editable PENDING.")
@@ -1097,7 +1110,9 @@ class LifecycleService:
         if not rec: 
             raise ValueError("Not found")
         _require_rec_owner(session, rec, user_id)
-        
+        if getattr(rec, 'native_order_kind', None) == 'PLAN':
+            raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
+
         candidate = {
             "profit_stop_mode": mode,
             "profit_stop_active": active,
@@ -1207,16 +1222,21 @@ class LifecycleService:
                 return await self.move_sl_to_breakeven_async(rec_id, s, user_id=user_id)
         
         # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
-        pre = db_session.query(Recommendation.asset, Recommendation.market).filter(Recommendation.id == rec_id).first()
+        pre = db_session.query(Recommendation.asset, Recommendation.market, Recommendation.native_order_kind).filter(
+            Recommendation.id == rec_id).first()
+        if pre and getattr(pre, 'native_order_kind', None) == 'PLAN':
+            raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
         pre_asset, pre_market = (pre[0], pre[1]) if pre else (None, None)
         be_price = await self._fetch_breakeven_price(pre_asset, pre_market or "Futures")
 
         rec = self.repo.get_for_update(db_session, rec_id)
         if rec:
             _require_rec_owner(db_session, rec, user_id)
-        if not rec or rec.status != RecommendationStatusEnum.ACTIVE: 
+        if not rec or rec.status != RecommendationStatusEnum.ACTIVE:
             raise ValueError("Only ACTIVE trades.")
-            
+        if getattr(rec, 'native_order_kind', None) == 'PLAN':
+            raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
+
         entry = _to_decimal(rec.entry)
         try:
             new_sl = _breakeven_stop(rec.side, entry)
@@ -1267,9 +1287,10 @@ class LifecycleService:
             raise ValueError("Exit price invalid.")
         with session_scope() as s:
             rec_orm = self.repo.get_for_update(s, item_id)
-            if not rec_orm or rec_orm.status != RecommendationStatusEnum.ACTIVE: 
+            if (not rec_orm or rec_orm.status != RecommendationStatusEnum.ACTIVE
+                    or getattr(rec_orm, 'native_order_kind', None) == 'PLAN'):
                 return
-            
+
             event_type = f"TP{target_index}_HIT"
             if any(e.event_type == event_type for e in (rec_orm.events or [])): 
                 return
@@ -1341,15 +1362,28 @@ class LifecycleService:
     def _native_spot_in_paper_scope(self, session, rec, paper_analyst):
         from capitalguard.domain.entities import UserType
         from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
-        from capitalguard.infrastructure.db.models import PublicationDelivery, User
+        from capitalguard.infrastructure.db.models import User
 
         return bool(paper_analyst is not None
                     and is_native_spot_paper_revision(rec.native_acceptance_revision)
                     and session.query(User.id).filter_by(id=rec.analyst_id, telegram_user_id=paper_analyst,
                                                         user_type=UserType.ANALYST).with_for_update(read=True).first()
-                    and not self.repo.get_published_messages(session, rec.id)
-                    and not session.query(PublicationDelivery.id).filter_by(recommendation_id=rec.id).first()
-                    and not session.query(UserTrade.id).filter_by(source_recommendation_id=rec.id).first())
+                    and not self._has_linked_recommendation_delivery_or_follower(session, rec.id))
+
+    def _plan_projections_disagree(self, session, rec_id, plan_terms):
+        # A PLAN may have a plan-aware public card or read-only linked monitors. Do not
+        # permit an existing scalar position to follow the recommendation's ordered writes.
+        copies = session.query(UserTrade).filter_by(source_recommendation_id=rec_id).with_for_update().all()
+        return any(copy.entry_plan_terms != plan_terms or copy.tracking_kind != 'WATCH'
+                   or copy.source_type != 'TRACKED_RECOMMENDATION' for copy in copies)
+
+    def _has_linked_recommendation_delivery_or_follower(self, session, rec_id):
+        """Exact-recommendation existence check, with no portfolio reads or writes."""
+        from capitalguard.infrastructure.db.models import PublicationDelivery
+
+        return bool(self.repo.get_published_messages(session, rec_id)
+                    or session.query(PublicationDelivery.id).filter_by(recommendation_id=rec_id).first()
+                    or session.query(UserTrade.id).filter_by(source_recommendation_id=rec_id).first())
 
     @staticmethod
     @staticmethod
@@ -1370,21 +1404,62 @@ class LifecycleService:
         if '.' in price:
             price = price.rstrip('0').rstrip('.')
         return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': price,
-                **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {})}
+                **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {}),
+                **({'first_trade_id': point.first_trade_id, 'last_trade_id': point.last_trade_id}
+                   if point.first_trade_id is not None else {})}
+
+    def bind_live_plan_fence(self, session, item_id, revision, owner):
+        """Cut on the authenticated venue sequence after the source observed a committed approval."""
+        from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+        from capitalguard.domain.entry_plan import EntryPlan
+
+        if not isinstance(owner, BoundedLivePlanEvidence) or not isinstance(revision, str) or not revision.startswith('telegram-plan:'):
+            return None
+        rec = self.repo.get_for_update(session, item_id)
+        if (rec is None or rec.is_shadow or rec.native_order_kind != 'PLAN' or rec.native_price_policy != 'ENGINE_PLAN'
+                or rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE)
+                or rec.native_acceptance_revision != revision or (rec.market, rec.asset) != owner.key):
+            return None
+        try:
+            terms = rec.entry_plan_terms
+            plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            return None
+        if plan.close_interval_ms not in (None, owner.step):
+            return None
+        previous = rec.native_entry_progress
+        if isinstance(previous, dict) and previous.get('plan_fence') is not None:
+            return previous['plan_fence'], plan.close_interval_ms
+        if previous is not None or rec.native_eligible_at is not None or rec.status is not RecommendationStatusEnum.PENDING:
+            return None
+        if not any(ev.event_type == 'CREATED_PENDING' and (ev.event_data or {}).get('revision') == revision
+                   and (ev.event_data or {}).get('reviewed_entry_plan') is True for ev in (rec.events or [])):
+            return None
+        point = owner.live_fence()
+        if point is None:
+            return None
+        from datetime import timedelta
+
+        marker = owner.live_fence_record(revision, point)
+        rec.native_eligible_at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=point.venue_ts_ms + 1)
+        rec.native_entry_progress = {'plan_fence': marker}
+        return marker, plan.close_interval_ms
 
     async def stage_native_stage_b(self, session: Session, item_id: int, *, revision: str,
-                                        evidence_item_id: int, stored, window, points, paper_analyst=None) -> bool:
+                                        evidence_item_id: int, stored, window, points, paper_analyst=None, final_candle=None,
+                                        plan_checkpoint=None) -> bool:
         """Bind the cut first, then stage ordered effects on a later committed read.
 
         `True` means a lifecycle transition was staged; `False` may have staged a no-effect bind.
         The caller commits the bind before the next evaluation, as for other writes.
         """
         from capitalguard.application.services.native_stage_b_evidence import (
-            find_stage_b_entry_evidence, find_stage_b_pre_entry_stop, find_stage_b_exit_evidence,
+            find_stage_b_entry_evidence, find_stage_b_pre_entry_stop, find_stage_b_exit_evidence, find_ordered_entry_plan_effects,
         )
         from capitalguard.application.services.native_stage_b_recovery import (
             recover_stage_b_acceptance, StageBStoredAcceptance, StageBEligibilityBoundary,
-            stage_b_eligibility_limits, is_native_spot_sequence_fence,
+            stage_b_eligibility_limits, is_native_spot_sequence_fence, verify_stage_b_continuity,
+            StageBPoint, StageBRecoveryWindow,
         )
 
         if type(evidence_item_id) is not int or evidence_item_id != item_id:
@@ -1400,7 +1475,8 @@ class LifecycleService:
                                                'stop_loss', 'targets', 'open_size_percent', 'exit_strategy', 'profit_stop_mode', 'analyst_id',
                                               'profit_stop_active'])
         if (rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) or rec.is_shadow
-                or rec.native_order_kind not in ('BREAKOUT', 'LIMIT') or rec.native_price_policy != 'WRITTEN_FIXED'
+                or rec.native_order_kind not in ('BREAKOUT', 'LIMIT', 'PLAN')
+                or rec.native_price_policy != ('ENGINE_PLAN' if rec.native_order_kind == 'PLAN' else 'WRITTEN_FIXED')
                 or not isinstance(stored, StageBStoredAcceptance)
                 or not revision or rec.native_acceptance_revision != revision or stored.revision != revision):
             return False
@@ -1424,9 +1500,33 @@ class LifecycleService:
             limits = stage_b_eligibility_limits(rec.native_eligible_at)
             if limits is None or stored.eligible_at_ms != limits[1] or stored.original.prior.venue_ts_ms >= limits[0]:
                 return False
-        recovered = recover_stage_b_acceptance(stored=stored, window=window, points=points)
+        runtime_plan = rec.native_order_kind == 'PLAN' and isinstance(revision, str) and revision.startswith('telegram-plan:')
+        if plan_checkpoint is not None:
+            if (not runtime_plan or not isinstance(previous, dict) or not isinstance(plan_checkpoint, StageBPoint)
+                    or not isinstance(window, StageBRecoveryWindow) or (window.series, window.revision, window.eligible_at_ms)
+                    != (stored.series, stored.revision, stored.eligible_at_ms)
+                    or previous.get('checkpoint') != point_record(plan_checkpoint)
+                    or previous.get('verified_through') != plan_checkpoint.sequence
+                    or not isinstance(previous.get('verified_prefix_sha256'), str)
+                    or len(previous['verified_prefix_sha256']) != 64
+                    or plan_checkpoint.sequence <= stored.original.exclusive_cut):
+                return False
+            recovered = verify_stage_b_continuity(series=stored.series, eligible_at_ms=stored.eligible_at_ms,
+                after=plan_checkpoint.sequence - 1, through=window.through, points=points, checkpoint=plan_checkpoint)
+        else:
+            if runtime_plan and isinstance(previous, dict) and previous.get('checkpoint') is not None:
+                return False  # No re-binding an approved runtime plan after losing the compact prefix.
+            recovered = recover_stage_b_acceptance(stored=stored, window=window, points=points)
         if recovered is None or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset):
             return False
+        if runtime_plan:
+            left = plan_checkpoint or stored.original.prior
+            for right in recovered.points:
+                if (type(left.last_trade_id) is not int or type(right.first_trade_id) is not int
+                        or type(right.last_trade_id) is not int or right.first_trade_id != left.last_trade_id + 1
+                        or right.last_trade_id < right.first_trade_id):
+                    return False
+                left = right
 
         def prefix_digest(through):
             digest = hashlib.sha256()
@@ -1448,27 +1548,88 @@ class LifecycleService:
         if bind_tx is not transaction:
             bound_here = set()
             session.info['stage_b_binding'] = (transaction, bound_here)
-        if previous is None or (by_sequence and previous == {'sequence_fence': fence_marker}):
+        plan_fence = previous.get('plan_fence') if rec.native_order_kind == 'PLAN' and isinstance(previous, dict) else None
+        if plan_fence is not None:
+            from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+            if plan_fence != BoundedLivePlanEvidence.live_fence_record(revision, stored.original.prior):
+                return False
+        if (rec.native_order_kind == 'PLAN' and revision.startswith('telegram-plan:') and plan_fence is None):
+            return False  # Runtime plans require the committed venue watermark, not a synthetic time-only cut.
+        if (previous is None or (by_sequence and previous == {'sequence_fence': fence_marker})
+                or (plan_fence is not None and previous == {'plan_fence': plan_fence})):
             if rec.status is not RecommendationStatusEnum.PENDING:
                 return False
             # This is a structural bind from the configured owner, not proof that
             # a production owner/source/horizon has been approved.
             rec.native_entry_progress = {'cut': supplied_cut, 'bound_through': window.through,
                                          'bound_prefix_sha256': prefix_digest(window.through), 'checkpoint': None,
-                                         **({'sequence_fence': fence_marker} if by_sequence else {})}
+                                         **({'sequence_fence': fence_marker} if by_sequence else {}),
+                                         **({'plan_fence': plan_fence} if plan_fence is not None else {})}
             bound_here.add(item_id)
             return False
         if (not isinstance(previous, dict) or previous.get('cut') != supplied_cut
                 or 'checkpoint' not in previous
                 or type(previous.get('bound_through')) is not int
                 or not stored.original.first_eligible.sequence <= previous['bound_through'] <= window.through
-                or previous.get('bound_prefix_sha256') != prefix_digest(previous['bound_through'])):
+                or (plan_checkpoint is None and previous.get('bound_prefix_sha256') != prefix_digest(previous['bound_through']))):
             return False
         # Do not let a flush in this transaction make the initial bind count as
         # committed. A retry may only enter after observing it in a new unit of work.
         if item_id in bound_here:
             return False
         cut = previous['cut']
+        if rec.native_order_kind == 'PLAN':
+            from capitalguard.domain.entry_plan import EntryPlan
+            if (not isinstance(rec.entry_plan_terms, dict) or rec.native_price_policy != 'ENGINE_PLAN'
+                    or cut['eligible_at_ms'] is None):
+                return False
+            verified = previous.get('verified_through')
+            if plan_checkpoint is None and verified is not None and (type(verified) is not int or verified > window.through
+                    or previous.get('verified_prefix_sha256') != prefix_digest(verified)):
+                return False
+            try:
+                terms = rec.entry_plan_terms
+                plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+                levels = tuple((i, _to_decimal(t['price']), _to_decimal(t['close_percent']))
+                               for i, t in enumerate(rec.targets, 1))
+                prior = self._read_ordered_plan_events(rec, revision) if plan_checkpoint is not None else ()
+                if prior is None:
+                    return False
+                assessment = find_ordered_entry_plan_effects(
+                    plan=plan, series=stored.series, eligible_at_ms=cut['eligible_at_ms'],
+                    after=plan_checkpoint.sequence - 1 if plan_checkpoint is not None else cut['prior']['sequence'],
+                    through=window.through, points=points if plan_checkpoint is not None else recovered.points,
+                    side=rec.side, stop=rec.stop_loss, targets=levels, final_candle=final_candle,
+                    prior=prior, checkpoint=plan_checkpoint,
+                )
+            except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+                return False
+            if assessment.status == 'ORDER_UNPROVED':
+                if previous.get('last_unproven_reason') != assessment.reason:
+                    rec.native_entry_progress = {**previous, 'last_unproven_reason': assessment.reason}
+                return False
+            if assessment.status == 'PROVED':
+                if not self._stage_ordered_entry_plan_locked(session, rec, revision, assessment.effects):
+                    return False
+            elif not runtime_plan or assessment.status != 'NO_EFFECT':
+                return False
+            if runtime_plan:
+                if not recovered.points:
+                    return False
+                # Hash only newly verified points into the durable evidence chain. The immutable
+                # cut and event ledger remain separate from this reversible no-effect progress.
+                digest = previous['verified_prefix_sha256'] if plan_checkpoint is not None else '0' * 64
+                for point in recovered.points:
+                    digest = hashlib.sha256((digest + json.dumps(point_record(point), sort_keys=True,
+                                                                 separators=(',', ':'))).encode()).hexdigest()
+                rec.native_entry_progress = {**{k: v for k, v in previous.items() if k != 'last_unproven_reason'},
+                    'checkpoint': point_record(recovered.points[-1]), 'verified_through': window.through,
+                    'verified_prefix_sha256': digest}
+                return assessment.status == 'PROVED'
+            rec.native_entry_progress = {**{k: v for k, v in previous.items() if k != 'last_unproven_reason'},
+                                         'verified_through': window.through,
+                                         'verified_prefix_sha256': prefix_digest(window.through)}
+            return True
         if rec.status is RecommendationStatusEnum.ACTIVE:
             consumed = previous['checkpoint']
             last_through = previous.get('verified_through')
@@ -1675,6 +1836,123 @@ class LifecycleService:
         session.info.pop(FOLLOWER_NOTICES_KEY, None)
         return True
 
+    @staticmethod
+    def _read_ordered_plan_events(rec, revision):
+        from capitalguard.domain.entry_plan import EntryPlanEffect
+
+        prior = []
+        for event in sorted(rec.events or [], key=lambda row: row.id):
+            data = event.event_data or {}
+            if 'plan_effect' not in data:
+                if event.event_type != 'CREATED_PENDING' and not (
+                        event.event_type.startswith('TP') and event.event_type.endswith('_HIT') and data.get('mode') == 'NATIVE_PLAN'):
+                    return None
+                continue
+            if data.get('mode') != 'NATIVE_PLAN' or data.get('revision') != revision:
+                return None
+            prior.append(EntryPlanEffect.from_record(data['plan_effect']))
+        return tuple(prior)
+
+    def _stage_ordered_entry_plan_locked(self, session, rec, revision, effects):
+        """Stage one pre-verified effect suffix on the existing recommendation writer.
+
+        The caller holds the same recommendation row lock as the other native
+        lifecycle actions, after binding a complete venue order to acceptance.
+        Plan allocations are reconstructed from the committed lifecycle events.
+        """
+        from capitalguard.domain.entry_plan import EntryPlan, EntryPlanEffect, ordered_entry_plan
+        from capitalguard.application.services.native_stage_b_recovery import stage_b_eligibility_limits
+
+        if (rec is None or rec.native_order_kind != 'PLAN' or not revision or rec.native_acceptance_revision != revision
+                or rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE,
+                                      RecommendationStatusEnum.CLOSED)
+                or rec.profit_stop_active or rec.profit_stop_mode != 'NONE'
+                or rec.is_shadow or not isinstance(rec.entry_plan_terms, dict) or not isinstance(effects, tuple)
+                or not all(isinstance(e, EntryPlanEffect) for e in effects)):
+            return False
+        # Do not represent advanced terms through followers/channel notices that still carry only scalar entry.
+        from capitalguard.domain.entry_plan import reviewed_plan_terms
+
+        authorized_projection = reviewed_plan_terms(rec.native_order_kind, revision, rec.entry_plan_terms) is not None
+        if (self._plan_projections_disagree(session, rec.id, rec.entry_plan_terms) if authorized_projection
+                else self._has_linked_recommendation_delivery_or_follower(session, rec.id)):
+            return False
+        limits = stage_b_eligibility_limits(rec.native_eligible_at)
+        if limits is None:
+            return False
+        terms = rec.entry_plan_terms
+        try:
+            plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+            levels = {index: (_to_decimal(t['price']), _to_decimal(t['close_percent']))
+                      for index, t in enumerate(rec.targets, 1)}
+            if (not levels or any(not p.is_finite() or not w.is_finite() or p <= 0 or not 0 < w <= 100
+                                  for p, w in levels.values())
+                    or sum(w for _, w in levels.values()) != Decimal(100)):
+                return False
+            prior = self._read_ordered_plan_events(rec, revision)
+            if prior is None:
+                return False
+            for event in effects:
+                if event.kind == 'TARGET' and levels.get(event.target) != (event.price, event.close_share):
+                    return False
+            bound = dict(symbol=rec.asset, market=rec.market, side=rec.side, stop=rec.stop_loss, eligible_at_ms=limits[1])
+            initial = ordered_entry_plan(plan, tuple(prior), **bound)
+            outcome = ordered_entry_plan(plan, (*prior, *effects), **bound)
+            if initial is None or outcome is None or initial.events == outcome.events:
+                return False
+            expected = (RecommendationStatusEnum.CLOSED if initial.closed_share == 100
+                        else RecommendationStatusEnum.ACTIVE if initial.fills else RecommendationStatusEnum.PENDING)
+            if rec.status != expected or rec.open_size_percent != Decimal(100) - initial.closed_share:
+                return False
+            staged = []
+            for prefix_end in range(len(initial.events) + 1, len(outcome.events) + 1):
+                event = outcome.events[prefix_end - 1]
+                if event.price >= Decimal('1e12') or event.price != event.price.quantize(Decimal('0.00000001')):
+                    return False  # Do not publish a rounded or unrepresentable proven price.
+                state = ordered_entry_plan(plan, outcome.events[:prefix_end], **bound)
+                remaining = Decimal(100) - state.closed_share
+                if remaining != _stored_open_size(remaining):  # Never let the scalar column round a planned effect.
+                    return False
+                accounting = {}
+                if state.exits:
+                    result = position_result(state.entry_basis, rec.side, [{'price': p, 'pct': q} for p, q in state.exits])
+                    if result['basis'] != WEIGHTED or result['open_pct'] != remaining:
+                        return False
+                    accounting.update(result_basis=WEIGHTED,
+                                      weighted_price_return_pct=str(quantize_native_return(result['weighted_price_return_pct'])),
+                                      last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])))
+                detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
+                          'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
+                          'cancelled_entry_legs': list(state.cancelled), **accounting}
+                staged.append((event, state, detail))
+        except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+            return False
+        # The complete prefix was valid. Only now stage the existing lifecycle transitions.
+        for event, state, detail in staged:
+            if event.kind == 'FILL':
+                if rec.status == RecommendationStatusEnum.PENDING:
+                    self._stage_pending_recommendation_activation(session, rec, {'mode': 'NATIVE_PLAN', **detail})
+                else:
+                    session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ENTRY_LEG_FILLED',
+                                                    event_data={'mode': 'NATIVE_PLAN', **detail}))
+                continue
+            if event.kind == 'TARGET':
+                self._stage_recommendation_target(session, rec, event.target, event.price, 'NATIVE_PLAN')
+            if state.closed_share == 100:
+                self._stage_recommendation_close(session, rec, event.price,
+                    reason='SL_HIT' if event.kind == 'STOP' else 'AUTO_FINAL', mode='NATIVE_PLAN', evidence=detail)
+            else:
+                self._stage_recommendation_partial(session, rec, event.close_share, event.price,
+                                                    mode='NATIVE_PLAN', evidence={**detail, 'observed_return_pct':
+                                                        float(price_return_pct(state.entry_basis, event.price, rec.side))})
+        session.flush()
+        if authorized_projection and getattr(self, 'outbox_service', None):
+            channels = [msg.telegram_channel_id for msg in self.repo.get_published_messages(session, rec.id)]
+            if channels:
+                self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE',
+                    f'plan:{revision}:{staged[-1][0].position}')
+        return True
+
     def _enqueue_native_exit_notice(self, session, rec, channels, item, operation):
         if channels:
             key = f'native:{rec.native_acceptance_revision}:{item.observation.sequence}:{item.target_index or "stop"}'
@@ -1856,6 +2134,8 @@ class LifecycleService:
         trade = db_session.query(UserTrade).filter(UserTrade.id == trade_id, UserTrade.user_id == user.id).with_for_update().first()
         if not trade:
             raise ValueError(f"Trade #{trade_id} not found")
+        if getattr(trade, 'entry_plan_terms', None) is not None:
+            raise ValueError('A linked plan monitor cannot become a scalar position.')
         if trade.is_personal:
             return trade
         if trade.status != UserTradeStatusEnum.WATCHLIST:
@@ -1958,7 +2238,8 @@ class LifecycleService:
         event_type = f"WATCH_TP{int(index)}_HIT"
         with session_scope() as s:
             trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
-            if trade is None or trade.is_personal or trade.status != UserTradeStatusEnum.WATCHLIST:
+            if (trade is None or trade.is_personal or trade.status != UserTradeStatusEnum.WATCHLIST
+                    or getattr(trade, 'entry_plan_terms', None) is not None):
                 return False
             now = datetime.now(timezone.utc)
             at = event_time or now
@@ -1995,7 +2276,8 @@ class LifecycleService:
             raise ValueError("A replayed WATCH event needs its own event time.")
         with session_scope() as s:
             trade = s.query(UserTrade).filter(UserTrade.id == item_id).with_for_update().first()
-            if trade is None or trade.is_personal or trade.status != UserTradeStatusEnum.WATCHLIST:
+            if (trade is None or trade.is_personal or trade.status != UserTradeStatusEnum.WATCHLIST
+                    or getattr(trade, 'entry_plan_terms', None) is not None):
                 return
             at = event_time or datetime.now(timezone.utc)
             if at.tzinfo is None:

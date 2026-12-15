@@ -482,6 +482,9 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     if not tsh.pid_matches(preview, pid):
         await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
         return ConversationHandler.END
+    if tsh.preview_edit_in_progress(pid):
+        await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
+        return ConversationHandler.END
     if preview.get("source") == "forward":
         # A forwarded draft can only be followed (watch only), never published: a hand-made txtrec:ok callback must not reach the review card.
         await query.answer("⚠️ الرسالة المحوّلة تُتابَع فقط.", show_alert=True)
@@ -655,8 +658,25 @@ def _stage_market_terms(draft, actor_id, origin):
     draft['token'] = revision
 
 
+_PLAN_REVIEW_KEY = 'reviewed_entry_plan'
+
+
+def _stage_plan_terms(draft, actor_id):
+    from capitalguard.domain.entry_plan import entry_plan_review_digest
+
+    digest = entry_plan_review_digest(draft)
+    current = draft.get(_PLAN_REVIEW_KEY)
+    if not isinstance(current, dict) or current != {'actor_id': actor_id, 'revision': draft.get('token'), 'digest': digest}:
+        draft['token'] = str(uuid.uuid4())
+        draft[_PLAN_REVIEW_KEY] = {'actor_id': actor_id, 'revision': draft['token'], 'digest': digest}
+
+
 async def _save_reviewed_draft(service, user_id, db_session, draft):
     if str(draft.get('order_type')).upper() != 'MARKET':
+        if draft.get('input_mode') == 'text_signal' and draft.get('entry_plan_terms') is not None:
+            draft_terms = {key: value for key, value in draft.items() if key != _PLAN_REVIEW_KEY}
+            return await service.create_and_publish_recommendation_async(
+                user_id, db_session, _telegram_plan_review=draft.get(_PLAN_REVIEW_KEY), **draft_terms)
         return await service.create_and_publish_recommendation_async(user_id, db_session, **draft)
     terms = {key: val for key, val in draft.items() if key != _MARKET_REVIEW_KEY}
     return await service.create_reviewed_telegram_market_async(
@@ -773,7 +793,9 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _stage_market_terms(draft, actor_id, VENUE)
         preview_price = None  # the renderer takes its price from the server-held review
     else:
-        if not draft.get("token"):
+        if draft.get('entry_plan_terms') is not None:
+            _stage_plan_terms(draft, _market_actor(update))
+        elif not draft.get("token"):
             draft["token"] = str(uuid.uuid4())
         preview_price = await price_service.get_cached_price(draft["asset"], draft.get("market", "Futures"))
     await message.reply_html(build_review_text_with_price(draft, preview_price), reply_markup=review_final_keyboard(draft["token"]))

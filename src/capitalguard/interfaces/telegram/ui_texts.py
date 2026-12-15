@@ -21,6 +21,7 @@ from telegram.error import BadRequest
 
 # --- Internal Imports ---
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
+from capitalguard.domain.entry_plan import EntryPlan
 from capitalguard.application.services.telegram_market_entry import MANUAL, REVIEW_KEY, VENUE, TelegramMarketReview, positive_price
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
@@ -303,11 +304,119 @@ def _build_header(rec: Recommendation, bot_username: str) -> str:
         # Header Line 1: #SYMBOL • SIDE • LEVERAGE
         # Example: #BTCUSDT • LONG • 20x
         side_icon = "🟢" if side == "LONG" else "🔴"
-        header_line = f"{side_icon} <a href='{_h(link)}'><b>#{_h(symbol)}</b></a> • {_h(side)}{lev_str}"
+        label = f'<b>#{_h(symbol)}</b>'
+        if not _has_plan_terms(rec):
+            label = f"<a href='{_h(link)}'>{label}</a>"
+        header_line = f"{side_icon} {label} • {_h(side)}{lev_str}"
         
         return header_line
     except Exception:
         return "📊 <b>SIGNAL</b>"
+
+def _has_plan_terms(rec: Recommendation) -> bool:
+    return (getattr(rec, 'native_order_kind', None) == 'PLAN'
+            or getattr(rec, 'entry_plan_terms', None) is not None)
+
+
+def _read_card_entry_plan(rec: Recommendation) -> EntryPlan | None:
+    terms = getattr(rec, 'entry_plan_terms', None)
+    if getattr(rec, 'native_order_kind', None) != 'PLAN' or not isinstance(terms, dict):
+        return None
+    try:
+        return EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _plan_decimal_text(value: Decimal) -> str:
+    # Render the written decimal, not a derived entry price or a rounded order.
+    raw = format(value, 'f') if -18 <= value.as_tuple().exponent <= 18 else str(value)
+    return raw.rstrip('0').rstrip('.') if '.' in raw and 'E' not in raw else raw
+
+
+def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None) -> str:
+    if plan is None:
+        return '🚪 <b>تفاصيل خطة الدخول غير متاحة</b>'
+    lines = ['🚪 <b>الدخول المخطّط</b>']
+    for i, leg in enumerate(plan.legs, 1):
+        price = f'<code>{_plan_decimal_text(leg.price)}</code>'
+        if leg.price_to is not None:
+            price += f' إلى <code>{_plan_decimal_text(leg.price_to)}</code>'
+        kind = 'مرجع سوقي' if leg.kind == 'CMP' else 'حدّي'
+        lines.append(f'{i}. {kind}: {price} · <code>{_plan_decimal_text(leg.share)}%</code>')
+    stop = _to_decimal(_get_attr(rec, 'stop_loss', None))
+    side = _get_attr(rec, 'side', None)
+    side = getattr(side, 'value', side)
+    if not stop.is_finite() or stop <= 0 or side not in ('LONG', 'SHORT'):
+        lines.append('🛑 شرط الوقف: غير متاح')
+        return '\n'.join(lines)
+    inclusive = plan.close_interval_ms is None or plan.close_inclusive
+    relation = ('عند أو دون' if inclusive else 'دون') if side == 'LONG' else (
+        'عند أو فوق' if inclusive else 'فوق')
+    if plan.close_interval_ms is None:
+        condition = 'السعر'
+    else:
+        interval = plan.close_interval_ms // 60000
+        period = f'{interval} دقيقة'
+        condition = f'إغلاق شمعة نهائية ({period})'
+    lines.append(f'🛑 الوقف: {condition} {relation} <code>{_plan_decimal_text(stop)}</code>')
+    return '\n'.join(lines)
+
+
+def _recorded_plan_basis_line(rec) -> str:
+    revision = getattr(rec, 'native_acceptance_revision', None)
+    events = getattr(rec, 'events', None) or ()
+    verified = []
+    for event in events:
+        data = getattr(event, 'event_data', None)
+        if (not isinstance(revision, str) or not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN'
+                or data.get('revision') != revision or not isinstance(data.get('plan_effect'), dict)):
+            continue
+        try:
+            position = data['plan_effect']['position']
+            basis, funded = Decimal(data['entry_basis']), Decimal(data['funded_share'])
+            if (type(position) is int and position >= 0 and basis.is_finite() and basis > 0
+                    and funded.is_finite() and 0 < funded <= 100):
+                verified.append((position, basis, funded))
+        except (ArithmeticError, TypeError, KeyError, ValueError) as exc:
+            _log_swallowed(log, 'ui_texts:plan_basis_data', exc, level=logging.DEBUG)
+            continue
+    if verified:
+        newest_position = max(item[0] for item in verified)
+        candidates = {(basis, funded) for position, basis, funded in verified if position == newest_position}
+        if len(candidates) == 1:
+            basis, funded = next(iter(candidates))
+            return f'\nأساس الدخول المثبت: <code>{_plan_decimal_text(basis)}</code> · الحصة المثبتة <code>{_plan_decimal_text(funded)}%</code>'
+    return ''
+
+
+def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) -> str:
+    status = _get_attr(rec, 'status')
+    if getattr(rec, 'source_plan_monitor', False):
+        from types import SimpleNamespace
+        source = SimpleNamespace(status=getattr(rec, 'source_plan_status', None),
+                                 events=getattr(rec, 'source_plan_events', None), native_order_kind='PLAN',
+                                 native_acceptance_revision=getattr(rec, 'native_acceptance_revision', None),
+                                 live_price=getattr(rec, 'live_price', None))
+        return 'متابعة خطة المصدر · ليست صفقة مستقلة\n' + _build_plan_status_dashboard(source, plan)
+    status_str = getattr(status, 'value', status)
+    if status_str == 'PENDING':
+        return '⏳ <b>بانتظار دليل الدخول</b>'
+    if status_str == 'CLOSED' and any(getattr(e, 'event_type', None) == 'PENDING_CANCELLED'
+                                      for e in (getattr(rec, 'events', None) or ())):
+        return '🚫 <b>أُلغيت قبل التفعيل</b>\nلا خروج ولا نتيجة'
+    if status_str == 'CLOSED':
+        from capitalguard.application.services.position_returns import recorded_recommendation_result
+
+        native, weighted = recorded_recommendation_result(rec) if plan is not None else (False, None)
+        wrapped = f'<code>\u2066{weighted:+.2f}%\u2069</code>' if native and weighted is not None else '⚪ غير متاح'
+        return f'🏁 <b>أُغلقت</b>\nالعائد السعري الموزون: <b>{wrapped}</b>' + _recorded_plan_basis_line(rec)
+    if status_str == 'ACTIVE':
+        price = getattr(rec, 'live_price', None)
+        observed = f'<code>{_format_price_clean(price)}</code>' if price else '⚪ غير متاح'
+        return f'🚀 <b>حية</b>\nالسعر المرصود: {observed}' + _recorded_plan_basis_line(rec)
+    return '⚪ <b>حالة الخطة غير متاحة</b>'
+
 
 def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = False) -> str:
     try:
@@ -388,20 +497,20 @@ def _build_strategy_block(rec: Recommendation) -> str:
     except Exception:
         return ""
 
-def _build_targets_block(rec: Recommendation) -> str:
+def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
     try:
         targets = _get_attr(rec, 'targets', [])
         t_list = targets.values if hasattr(targets, 'values') else []
         if not t_list: return ""
         
         hit_targets = set()
-        if rec.events:
+        if not planned and rec.events:
             for e in rec.events:
                  if "TP" in str(getattr(e, 'event_type', '')) and "HIT" in str(getattr(e, 'event_type', '')):
                     try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
                     except ValueError as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
         
-        lines = ["🎯 <b>TARGETS</b>"]
+        lines = ["🎯 <b>الأهداف المخططة</b>" if planned else "🎯 <b>TARGETS</b>"]
         for i, t in enumerate(t_list, 1):
             raw_price = t.get('price') if isinstance(t, dict) else _get_attr(t, 'price')
             price = _to_decimal(raw_price)
@@ -420,7 +529,12 @@ def _build_targets_block(rec: Recommendation) -> str:
                     pct_label = pct_label.rstrip("0").rstrip(".")
                 tag = f" ({pct_label}% allocated)"
             
-            lines.append(f"{icon} TP{i}: {p_fmt}{tag}")
+            if planned:
+                p_fmt = f"<code>{_plan_decimal_text(price)}</code>" if price > 0 else "غير متاح"
+                weight = f" · حصة <code>{_plan_decimal_text(close_pct)}%</code>" if 0 <= close_pct <= 100 else " · الحصة غير متاحة"
+                lines.append(f"{i}. {p_fmt}{weight}")
+            else:
+                lines.append(f"{icon} TP{i}: {p_fmt}{tag}")
             
         return "\n".join(lines)
     except Exception: return ""
@@ -501,15 +615,17 @@ async def build_trade_card_text(
         parts.append("")
         
         # 2. Dashboard (Live Price + PnL)
-        parts.append(_build_status_dashboard(rec, is_initial_publish))
+        uses_plan = _has_plan_terms(rec)
+        plan = _read_card_entry_plan(rec) if uses_plan else None
+        parts.append(_build_plan_status_dashboard(rec, plan) if uses_plan else _build_status_dashboard(rec, is_initial_publish))
         parts.append(DIVIDER)
         
         # 3. Strategy (Entry + SL + Risk)
-        parts.append(_build_strategy_block(rec))
+        parts.append(_build_plan_strategy_block(rec, plan) if uses_plan else _build_strategy_block(rec))
         parts.append("")
         
         # 4. Targets
-        parts.append(_build_targets_block(rec))
+        parts.append(_build_targets_block(rec, planned=uses_plan))
         
         # 5. Notes (Cleaned)
         notes = getattr(rec, 'notes', '')
@@ -527,8 +643,9 @@ async def build_trade_card_text(
             parts.append(timeline)
             
         # 7. Footer Link
-        link = _get_webapp_link(getattr(rec, 'id', 0), bot_username)
-        parts.append(f"\n🔍 <a href='{_h(link)}'><b>Open Analytics</b></a>")
+        if not uses_plan:
+            link = _get_webapp_link(getattr(rec, 'id', 0), bot_username)
+            parts.append(f"\n🔍 <a href='{_h(link)}'><b>Open Analytics</b></a>")
         
         return "\n".join(parts)
     except Exception as e:
@@ -563,6 +680,16 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         f"Entry Price: {entry_text}\n"
         f"Stop Loss: <code>{_format_price_clean(sl)}</code>\n"
     )
+
+    if draft.get('entry_plan_terms') is not None:
+        from types import SimpleNamespace
+        from capitalguard.domain.entities import Targets
+        planned = SimpleNamespace(native_order_kind='PLAN', entry_plan_terms=draft['entry_plan_terms'],
+                                  side=side, stop_loss=sl, targets=Targets(draft.get('targets', [])))
+        plan = _read_card_entry_plan(planned)
+        return (f"🛡️ <b>CONFIRM SIGNAL</b>\n\n💎 <b>#{_h(asset)}</b> · {_h(side)} · {_h(draft.get('market'))}\n"
+                + _build_plan_strategy_block(planned, plan) + '\n\n' + _build_targets_block(planned, planned=True)
+                + '\n\n📤 <i>Ready to publish?</i>')
 
     leverage_x = draft.get("leverage_x")
     if isinstance(leverage_x, int) and not isinstance(leverage_x, bool) and leverage_x > 0:

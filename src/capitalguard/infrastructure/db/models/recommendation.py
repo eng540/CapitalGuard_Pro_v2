@@ -92,6 +92,8 @@ class Recommendation(Base):
     native_acceptance_revision = deferred(Column(String(64), nullable=True))
     native_eligible_at = deferred(Column(DateTime(timezone=True), nullable=True))
     native_entry_progress = deferred(Column(JSON_TYPE, nullable=True))
+    # Set only on an explicitly accepted structured recommendation. Legacy rows remain NULL.
+    entry_plan_terms = deferred(Column(JSON_TYPE, nullable=True))
     closed_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -118,6 +120,8 @@ class UserTrade(Base):
     entry = Column(Numeric(20, 8), nullable=False)
     stop_loss = Column(Numeric(20, 8), nullable=False)
     targets = Column(JSON_TYPE, nullable=False)
+    # Exact read-only snapshot of a Core plan; source remains the sole lifecycle writer.
+    entry_plan_terms = deferred(Column(JSON_TYPE, nullable=True))
     
     status = Column(Enum(UserTradeStatusEnum, name="usertradestatus"), nullable=False, default=UserTradeStatusEnum.WATCHLIST, index=True)
     
@@ -170,6 +174,20 @@ class UserTrade(Base):
     
     # ✅ R1-S1 HOTFIX 10: Add relationship to the new event table
     events = relationship("UserTradeEvent", back_populates="user_trade", cascade="all, delete-orphan", lazy="selectin")
+
+    @property
+    def source_plan_delivery_id(self):
+        if not isinstance(self.entry_plan_terms, dict):
+            return None
+        events = [event for event in self.events if event.event_type == 'TRACKING_STARTED']
+        if len(events) != 1 or not isinstance(events[0].event_data, dict):
+            return None
+        data = events[0].event_data
+        delivery_id = data.get('plan_source_delivery_id')
+        if (data.get('copied_source_plan') is not True or data.get('source_recommendation_id') != self.source_recommendation_id
+                or type(delivery_id) is not int or delivery_id <= 0):
+            return None
+        return delivery_id
 
     @hybrid_property
     def is_personal(self):

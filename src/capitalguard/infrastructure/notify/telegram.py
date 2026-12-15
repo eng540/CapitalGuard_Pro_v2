@@ -14,6 +14,7 @@ from telegram.request import HTTPXRequest
 from capitalguard.config import settings
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
+from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
 
 log = logging.getLogger(__name__)
@@ -134,7 +135,11 @@ class TelegramNotifier:
         return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error, observed_quote=quote)
 
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 
-                            keyboard: Optional[InlineKeyboardMarkup] = None) -> Optional[Tuple[int, int]]:
+                            keyboard: Optional[InlineKeyboardMarkup] = None, *, plan_delivery_id: int | None = None) -> Optional[Tuple[int, int]]:
+        if carries_plan(rec):
+            if type(plan_delivery_id) is not int or plan_delivery_id <= 0:
+                return None
+            keyboard = public_channel_keyboard(rec.id, self.bot_username, plan_delivery_id=plan_delivery_id)
         # ✅ CRITICAL FIX: Added 'await' here
         text = await self.render_trade_card(rec, self.bot_username, is_initial_publish=True, raise_on_error=True)
         
@@ -145,7 +150,10 @@ class TelegramNotifier:
     async def edit_recommendation_card_by_ids(self, channel_id: Union[int, str], 
                                             message_id: int, 
                                             rec: Recommendation, 
-                                            bot_username: str = None) -> bool:
+                                            bot_username: str = None, *, plan_delivery_id: int | None = None) -> bool:
+        is_plan = carries_plan(rec)
+        if is_plan and (type(plan_delivery_id) is not int or plan_delivery_id <= 0):
+            return False
         uname = bot_username or self.bot_username
         
         # ✅ CRITICAL FIX: Added 'await' here
@@ -153,7 +161,8 @@ class TelegramNotifier:
         
         keyboard = None
         if rec.status != RecommendationStatus.CLOSED:
-            keyboard = public_channel_keyboard(rec.id, uname)
+            keyboard = (public_channel_keyboard(rec.id, uname, plan_delivery_id=plan_delivery_id) if is_plan
+                        else public_channel_keyboard(rec.id, uname))
             
         return await self._edit_text(channel_id, message_id, text, keyboard)
 

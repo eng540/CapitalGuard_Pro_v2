@@ -9,6 +9,7 @@ from capitalguard.application.services.position_returns import recorded_recommen
 from capitalguard.domain.entities import RecommendationStatus
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.db.repository import RecommendationRepository
+from capitalguard.infrastructure.db.plan_projection import is_scalar_recommendation_projection
 log = logging.getLogger(__name__)
 def _to_decimal(value: Any, default: Decimal = Decimal('0')) -> Decimal:
     if isinstance(value, Decimal): return value if value.is_finite() else default
@@ -35,14 +36,18 @@ class AnalyticsService:
         return float(price_return_pct(_to_decimal(cls._val(effective_entry(rec), 'value', 0)),
                                       _to_decimal(rec.exit_price or 0), cls._val(rec.side, 'value')))
 
+    def _scalar_items(self, session, user_id):
+        return [item for item in self.repo.list_all_for_user(session, user_telegram_id=self._to_int_user_id(user_id))
+                if is_scalar_recommendation_projection(item)]
+
     def win_rate_for_user(self, session: Session, user_id: Union[int, str]) -> float:
-        items = self.repo.list_all_for_user(session, user_telegram_id=self._to_int_user_id(user_id))
+        items = self._scalar_items(session, user_id)
         results = [pnl for rec in items if rec.status == RecommendationStatus.CLOSED
                    and (pnl := self._closed_result(rec)) is not None]
         return sum(pnl > 0 for pnl in results) * 100.0 / len(results) if results else 0.0
 
     def pnl_curve_for_user(self, session: Session, user_id: Union[int, str]) -> List[Tuple[str, float]]:
-        items = self.repo.list_all_for_user(session, user_telegram_id=self._to_int_user_id(user_id))
+        items = self._scalar_items(session, user_id)
         closed = sorted((rec for rec in items if rec.status == RecommendationStatus.CLOSED and rec.closed_at),
                         key=lambda rec: rec.closed_at if rec.closed_at.utcoffset() is not None
                         else rec.closed_at.replace(tzinfo=timezone.utc))
@@ -55,7 +60,7 @@ class AnalyticsService:
         return curve
 
     def performance_summary_for_user(self, session: Session, user_id: Union[int, str]) -> Dict[str, Any]:
-        items = self.repo.list_all_for_user(session, user_telegram_id=self._to_int_user_id(user_id))
+        items = self._scalar_items(session, user_id)
         closed = [rec for rec in items if rec.status == RecommendationStatus.CLOSED and rec.exit_price is not None]
         results = [pnl for rec in closed if (pnl := self._closed_result(rec)) is not None]
         open_count = sum(rec.status != RecommendationStatus.CLOSED for rec in items)

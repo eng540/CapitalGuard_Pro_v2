@@ -73,3 +73,15 @@ def stop_close_in_text(raw_text: str, value: Any) -> bool:
     if bool(_CLOSE_WORD.search(raw_text)) and bool(re.search(words, raw_text, re.IGNORECASE)):
         return True
     return stop_frame_in_text(raw_text, tf)
+
+
+def stop_line_close_frames(raw_text: str) -> set[str]:
+    """Review check only: close/timeframe or frame notation on the stop's own line."""
+    out: set[str] = set()
+    for line in (raw_text or "").splitlines():
+        if not _STOP_WORD.search(line):
+            continue
+        for tf, words in _TF_WORDS.items():
+            if (_CLOSE_WORD.search(line) and re.search(words, line, re.IGNORECASE)) or stop_frame_in_text(line, tf):
+                out.add(tf)
+    return out

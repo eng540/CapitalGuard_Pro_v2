@@ -367,7 +367,8 @@ class CreationService:
         report = {"success": [], "failed": [], "skipped": []}
         async with self._publication_lock:
             row = self.repo.get(session, rec_entity.id)
-            if row is not None and is_native_spot_paper_revision(getattr(row, 'native_acceptance_revision', None)):
+            if row is not None and (is_native_spot_paper_revision(getattr(row, 'native_acceptance_revision', None))
+                    or getattr(row, 'native_order_kind', None) == 'PLAN'):
                 return rec_entity, report
             channels = ChannelRepository(session).list_by_analyst(user_db_id, only_active=True)
             if target_channel_ids:
@@ -545,8 +546,21 @@ class CreationService:
         )
 
     # --- MAIN ENTRY POINT (Analyst Creator) ---
+    @staticmethod
+    def _approved_plan_levels(plan, draft):
+        levels = tuple(value for leg in plan.legs for value in (leg.price, leg.price_to) if value is not None)
+        stop = Decimal(str(draft['stop_loss']))
+        targets = tuple((Decimal(str(t['price'])), Decimal(str(t['close_percent']))) for t in draft['targets'])
+        written = _to_decimal(draft['entry'])
+        scale = Decimal('0.00000001')
+        return (bool(targets) and written in levels and 0 < written < Decimal('1e12')
+                and written == written.quantize(scale) and 0 < stop < Decimal('1e12') and stop == stop.quantize(scale)
+                and all(0 < stop < entry for entry in levels)
+                and all(p.is_finite() and p > max(levels) and w.is_finite() and 0 < w <= 100 for p, w in targets)
+                and all(a[0] < b[0] for a, b in zip(targets, targets[1:])) and sum(w for _, w in targets) == 100)
+
     async def create_and_publish_recommendation_async(self, user_id: str, db_session: Session, *, _telegram_market_review: Optional[TelegramMarketReview] = None,
-            _web_venue_market_quote: Optional[CardObservedQuote] = None, **kwargs) -> Tuple[Optional[RecommendationEntity], Dict]:
+            _web_venue_market_quote: Optional[CardObservedQuote] = None, _telegram_plan_review=None, **kwargs) -> Tuple[Optional[RecommendationEntity], Dict]:
         """
         Lightweight Creator: التحقق + الحفظ كظل + العودة فوراً.
         هذه الدالة سريعة جداً لضمان استجابة الواجهة.
@@ -564,6 +578,32 @@ class CreationService:
                     or reviewed.terms != financial_terms(kwargs)):
                 raise TelegramMarketReviewRequired()
         
+        plan = None
+        terms = kwargs.get('entry_plan_terms')
+        if terms is not None:
+            from capitalguard.domain.entry_plan import EntryPlan, entry_plan_review_digest
+            from capitalguard.application.services.native_stage_b_recovery import LivePlanEvidenceRegistry
+            from capitalguard.infrastructure.market.market_venue import spot_feed_enabled
+
+            owner = getattr(getattr(self, 'alert_service', None), 'plan_evidence_owner', None)
+            plan_review = _telegram_plan_review if type(_telegram_plan_review) is dict else {}
+            _telegram_plan_revision = plan_review.get('revision')
+            if (not isinstance(owner, LivePlanEvidenceRegistry) or not spot_feed_enabled()
+                    or not user.is_active or not isinstance(_telegram_plan_revision, str) or not _telegram_plan_revision
+                    or plan_review.get('actor_id') != user.telegram_user_id
+                    or _telegram_plan_revision != kwargs.get('token') or kwargs.get('input_mode') != 'text_signal'
+                    or kwargs.get('market') != 'Spot' or kwargs.get('side') != 'LONG'
+                    or str(kwargs.get('order_type')).upper() != 'LIMIT'):
+                raise RecommendationValidationError('Structured entry needs the reviewed venue evidence scope.')
+            try:
+                plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+                if (plan.as_terms() != terms or plan_review.get('digest') != entry_plan_review_digest(kwargs)
+                        or not owner.supported(kwargs.get('market'), plan.close_interval_ms)
+                        or not self._approved_plan_levels(plan, kwargs)):
+                    raise ValueError('invalid terms or unavailable original evidence')
+            except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
+                raise RecommendationValidationError('The reviewed plan or ordered market source is not available.') from exc
+
         # تحضير البيانات
         entry = _to_decimal(kwargs['entry'])
         sl = _to_decimal(kwargs['stop_loss'])
@@ -642,10 +682,14 @@ class CreationService:
         await self._require_valid_stop_entry(order_type, side, asset, market, final_entry)
         
         # تحويل الأهداف لـ JSON
-        targets_db = [{'price': str(t['price']), 'close_percent': t['close_percent']} for t in targets]
-        
+        targets_db = [{'price': str(t['price']), 'close_percent': str(t['close_percent']) if plan is not None
+                       else t['close_percent']} for t in targets]
+
         if _web_venue_market_quote is not None and not remaining_web_venue_ms(_web_venue_market_quote, asset, market):
             raise RecommendationValidationError('A fresh venue-timed price is required. Refresh the form price.')
+
+        if plan is not None and db_session.get_bind().dialect.name != 'postgresql':
+            raise RecommendationValidationError('Structured acceptance needs the existing PostgreSQL writer.')
 
         # Allocate layered identity before the recommendation is flushed.
         rec_public_ref, rec_sequence = IdentityService.recommendation_identity(db_session, user.id)
@@ -663,7 +707,9 @@ class CreationService:
                 'native_acceptance_revision': (PAPER_REVISION_PREFIX
                     if getattr(self, 'native_spot_sequence_only', False) else '') + uuid4().hex,
                 'native_eligible_at': datetime.now(timezone.utc)}
-               if native else {}),
+               if native else ({'native_order_kind': 'PLAN', 'native_price_policy': 'ENGINE_PLAN',
+                    'native_acceptance_revision': 'telegram-plan:' + _telegram_plan_revision,
+                    'entry_plan_terms': plan.as_terms()} if plan is not None else {})),
         )
         
         db_session.add(rec)
@@ -677,6 +723,7 @@ class CreationService:
                 'entry': str(final_entry),
                 **({'recommendation_audit_schema': REC_AUDIT_SCHEMA} if not native else {}),
                 **({'explicit_order_kind': explicit_order} if native else {}),
+                **({'reviewed_entry_plan': True, 'revision': rec.native_acceptance_revision} if plan is not None else {}),
                 **market_audit,
             },
         ))
@@ -842,7 +889,11 @@ class CreationService:
                     try:
                         # إعادة جلب الكائن لضمان البيانات الطازجة في جلسة جديدة (أو نفس الجلسة المجددة)
                         rec_orm_fresh = self.repo.get(session, rec_id) 
-                        trigger_data = self.alert_service.build_trigger_data_from_orm(rec_orm_fresh)
+                        if getattr(rec_orm_fresh, 'native_order_kind', None) == 'PLAN':
+                            trigger_data = self.alert_service.build_trigger_data_from_orm(
+                                rec_orm_fresh, committed_plan_handoff=True)
+                        else:
+                            trigger_data = self.alert_service.build_trigger_data_from_orm(rec_orm_fresh)
                         if not trigger_data:
                             indexed = False
                             logger.error(f"[BG Rec {rec_id}]: No trigger data built; the trade would not be tracked.")
@@ -1114,7 +1165,7 @@ class CreationService:
             db_session.rollback()
             return {'success': False, 'error': 'Internal error saving trade.'}
 
-    async def create_trade_from_recommendation(self, user_id: str, rec_id: int, db_session: Session) -> Dict[str, Any]:
+    async def create_trade_from_recommendation(self, user_id: str, rec_id: int, db_session: Session, *, plan_source_grant=None) -> Dict[str, Any]:
         """Core Algorithm: Trader Activate Rec"""
         trader_user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not trader_user: return {'success': False, 'error': 'User not found'}
@@ -1122,6 +1173,21 @@ class CreationService:
         # Serialize follower creation with source closure. A waiting follower reads the committed status.
         rec_orm = self.repo.get_for_update(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
+        is_plan = getattr(rec_orm, 'native_order_kind', None) == 'PLAN'
+        plan_source = None
+        if is_plan:
+            from capitalguard.application.services.plan_source_access import PlanSourceGrant, resolve_plan_source
+            from capitalguard.domain.entry_plan import reviewed_plan_terms
+
+            if (not trader_user.is_active or type(plan_source_grant) is not PlanSourceGrant
+                    or plan_source_grant.actor_telegram_id != trader_user.telegram_user_id
+                    or plan_source_grant.source.recommendation_id != rec_id
+                    or reviewed_plan_terms(rec_orm.native_order_kind, rec_orm.native_acceptance_revision,
+                                            rec_orm.entry_plan_terms) is None):
+                return {'success': False, 'error': 'The specific published source is not available for following.'}
+            plan_source = resolve_plan_source(db_session, plan_source_grant.source.delivery_id)
+            if plan_source != plan_source_grant.source:
+                return {'success': False, 'error': 'The specific published source is not available for following.'}
         if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
             return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
@@ -1140,27 +1206,31 @@ class CreationService:
             else: # CLOSED
                 return {'success': False, 'error': 'This signal is already closed.'}
 
+            if is_plan:
+                # A linked paper observation, not an independently filled position.
+                user_trade_status, user_trade_activated_at = UserTradeStatusEnum.WATCHLIST, None
+
             watched_channel = None
             channel_catalog = None
             source_channel = None
             if rec_orm.channel_id:
                 source_channel = db_session.query(Channel).filter(Channel.id == rec_orm.channel_id).first()
-            if source_channel and source_channel.telegram_channel_id:
-                channel_catalog = IdentityService.ensure_channel_catalog(
-                    db_session, source_channel.telegram_channel_id, title=source_channel.title
-                )
+            exact_channel = plan_source.channel_id if plan_source is not None else getattr(source_channel, 'telegram_channel_id', None)
+            channel_title = getattr(source_channel, 'title', None) if getattr(source_channel, 'telegram_channel_id', None) == exact_channel else None
+            if exact_channel:
+                channel_catalog = IdentityService.ensure_channel_catalog(db_session, exact_channel, title=channel_title)
                 watched_channel = db_session.execute(
                     select(WatchedChannel).filter_by(
                         user_id=trader_user.id,
-                        telegram_channel_id=source_channel.telegram_channel_id,
+                        telegram_channel_id=exact_channel,
                     )
                 ).scalar_one_or_none()
                 if not watched_channel:
                     watched_channel = WatchedChannel(
                         user_id=trader_user.id,
                         channel_catalog_id=channel_catalog.id,
-                        telegram_channel_id=source_channel.telegram_channel_id,
-                        channel_title=source_channel.title,
+                        telegram_channel_id=exact_channel,
+                        channel_title=channel_title,
                         is_active=True,
                     )
                     db_session.add(watched_channel)
@@ -1196,10 +1266,12 @@ class CreationService:
                 break_even_buffer=getattr(rec_orm, "break_even_buffer", Decimal("0")),
                 # A tracked trade inherits the source recommendation's stored leverage (Futures display only).
                 leverage_x=getattr(rec_orm, "leverage_x", None),
+                **({'tracking_kind': 'WATCH', 'entry_plan_terms': rec_orm.entry_plan_terms} if is_plan else {}),
             )
             db_session.add(new_trade)
             db_session.flush()
-            self._shadow_tracked_rec_cap(db_session, new_trade)
+            if not is_plan:
+                self._shadow_tracked_rec_cap(db_session, new_trade)
             db_session.add(UserTradeEvent(
                 user_trade_id=new_trade.id,
                 event_type="TRACKING_STARTED",
@@ -1209,12 +1281,14 @@ class CreationService:
                     "source_recommendation_id": rec_orm.id,
                     "source_public_ref": rec_orm.public_ref,
                     "source_status": rec_status.value,
+                    **({'copied_source_plan': True, 'revision': rec_orm.native_acceptance_revision,
+                        'plan_source_delivery_id': plan_source.delivery_id} if is_plan else {}),
                     "channel_code": getattr(channel_catalog, "channel_code", None),
                 },
             ))
             db_session.flush()
             
-            if self.alert_service:
+            if self.alert_service and not is_plan:
                 db_session.refresh(new_trade, attribute_names=['user'])
                 trigger_data = self.alert_service.build_trigger_data_from_orm(new_trade)
                 if trigger_data:
@@ -1225,7 +1299,7 @@ class CreationService:
                         trigger_data.get("market", "Futures"),
                     )
 
-            if rec_orm.created_at is not None:  # same set-once, after-commit capture as a forwarded trade: the price at the ORIGINAL publish time
+            if not is_plan and rec_orm.created_at is not None:  # same set-once, after-commit capture as a forwarded trade: the price at the ORIGINAL publish time
                 _schedule_arrival_after_commit(db_session, new_trade.id, new_trade.asset, _stored_market(getattr(rec_orm, "market", None)) or "Futures", rec_orm.created_at)
             logger.info(f"UserTrade {new_trade.id} created user {user_id} tracking Rec {rec_id} with status {user_trade_status.value}.")
             return {

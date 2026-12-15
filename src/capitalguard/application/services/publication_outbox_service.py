@@ -16,6 +16,7 @@ from capitalguard.infrastructure.db.models import (
     RecommendationChannelRef,
 )
 from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.domain.entry_plan import reviewed_plan_terms
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.observability.metrics import (
@@ -117,10 +118,12 @@ class PublicationOutboxService:
         event_key: str,
         payload: Optional[Dict[str, Any]] = None,
     ) -> List[PublicationDelivery]:
-        revision = session.query(Recommendation.native_acceptance_revision).filter(
+        cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
             Recommendation.id == recommendation_id
-        ).scalar()
-        if is_native_spot_paper_revision(revision):
+        ).one_or_none()
+        if cohort is not None and (is_native_spot_paper_revision(cohort[0]) or (cohort[1] == 'PLAN' and (
+                operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value)
+                or reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None))):
             return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
         if operation != PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
@@ -233,10 +236,17 @@ class PublicationOutboxService:
             if delivery.status == PublicationDeliveryStatus.SENT.value:
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="SKIPPED").inc()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Already sent"}}
-            revision = session.query(Recommendation.native_acceptance_revision).filter(
+            cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
                 Recommendation.id == delivery.recommendation_id
-            ).scalar()
-            if is_native_spot_paper_revision(revision):
+            ).one_or_none()
+            if cohort is not None and cohort[1] == 'PLAN' and (
+                    delivery.operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value)
+                    or reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None):
+                self._fail_before_send(delivery, 'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
+                session.commit()
+                return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
+                        "reason": "Structured entry terms cannot be delivered in a scalar card"}}
+            if cohort is not None and is_native_spot_paper_revision(cohort[0]):
                 self._fail_before_send(delivery, 'NATIVE_SPOT_PAPER_ONLY')
                 session.commit()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
@@ -331,21 +341,30 @@ class PublicationOutboxService:
                     telegram_channel_id=channel_id,
                 ).one_or_none()
                 target_message_id = existing.telegram_message_id if existing else None
+                is_plan = getattr(recommendation_entity, 'native_order_kind', None) == 'PLAN'
+                plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
+                if is_plan and operation == PublicationDeliveryOperation.UPDATE.value:
+                    from capitalguard.application.services.plan_source_access import resolve_plan_source
+
+                    bound = resolve_plan_source(session, message_scope=(recommendation_id, channel_id, target_message_id))
+                    if bound is None:
+                        raise RuntimeError('PLAN update has no exact original CREATE delivery')
+                    plan_delivery_id = bound.delivery_id
+            plan_options = {'plan_delivery_id': plan_delivery_id} if is_plan else {}
 
             if operation == PublicationDeliveryOperation.CREATE.value:
                 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
 
-                keyboard = public_channel_keyboard(
-                    recommendation_entity.id,
-                    getattr(self.notifier, "bot_username", None),
+                keyboard = None if is_plan else public_channel_keyboard(
+                    recommendation_entity.id, getattr(self.notifier, "bot_username", None),
                 )
                 fn = self.notifier.post_to_channel
                 if inspect.iscoroutinefunction(fn):
-                    result = await fn(channel_id, recommendation_entity, keyboard)
+                    result = await fn(channel_id, recommendation_entity, keyboard, **plan_options)
                 else:
                     result = await asyncio.get_running_loop().run_in_executor(
                         None,
-                        lambda: fn(channel_id, recommendation_entity, keyboard),
+                        lambda: fn(channel_id, recommendation_entity, keyboard, **plan_options),
                     )
                 if not isinstance(result, tuple) or len(result) != 2:
                     raise RuntimeError("Telegram notifier returned no message identifier")
@@ -373,9 +392,9 @@ class PublicationOutboxService:
                     getattr(self.notifier, "bot_username", "CapitalGuardBot"),
                 )
                 if inspect.iscoroutinefunction(fn):
-                    confirmed = await fn(*args)
+                    confirmed = await fn(*args, **plan_options)
                 else:
-                    confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
+                    confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args, **plan_options))
                 if confirmed is not True:
                     raise TelegramNotConfirmed("edit not confirmed")
             elif operation in {

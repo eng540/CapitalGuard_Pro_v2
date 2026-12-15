@@ -102,7 +102,7 @@ def recorded_recommendation_result(recommendation: Any) -> tuple[bool, Optional[
     revision = getattr(recommendation, 'native_acceptance_revision', None)
     if kind is None and revision is None:
         return False, None
-    if kind not in ('BREAKOUT', 'LIMIT') or not isinstance(revision, str) or not revision:
+    if kind not in ('BREAKOUT', 'LIMIT', 'PLAN') or not isinstance(revision, str) or not revision:
         return True, None
     events = getattr(recommendation, 'events', None) or ()
     closes = [getattr(e, 'event_data', None) for e in events if getattr(e, 'event_type', None) == 'FINAL_CLOSE']

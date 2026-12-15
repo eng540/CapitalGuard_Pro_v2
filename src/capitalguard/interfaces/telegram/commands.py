@@ -27,6 +27,7 @@ from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .auth import require_active_user, require_analyst_user
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
+from capitalguard.application.services.plan_source_access import authorize_plan_source
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
 from capitalguard.application.services.analyst_profile_service import AnalystProfileService
@@ -180,6 +181,35 @@ def _basis_flags_line(flags: dict) -> str:
 
 # --- Commands ---
 
+_PLAN_TRACK_LINK = re.compile(r"track_plan_([1-9][0-9]{0,9})")
+_PLAN_TRACK_UNAVAILABLE = "⚠️ رابط متابعة الخطة غير متاح."
+
+
+async def _start_linked_plan_monitor(update, context, db_session, token):
+    match = _PLAN_TRACK_LINK.fullmatch(token)
+    actor = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    actor_id = getattr(actor, "id", None)
+    if (not match or type(actor_id) is not int or getattr(chat, "type", None) != "private"
+            or getattr(chat, "id", None) != actor_id):
+        await update.effective_message.reply_text(_PLAN_TRACK_UNAVAILABLE)
+        return
+    account = UserRepository(db_session).find_by_telegram_id(actor_id)
+    if account is None or not account.is_active:
+        await update.effective_message.reply_text(_PLAN_TRACK_UNAVAILABLE)
+        return
+    grant = await authorize_plan_source(db_session, context.bot, actor_telegram_id=actor_id,
+                                        delivery_id=int(match.group(1)))
+    if grant is None:
+        await update.effective_message.reply_text(_PLAN_TRACK_UNAVAILABLE)
+        return
+    trade = get_service(context, "trade_service", TradeService)
+    outcome = await trade.create_trade_from_recommendation(str(actor_id), grant.source.recommendation_id,
+                                                           db_session=db_session, plan_source_grant=grant)
+    await update.effective_message.reply_text("✅ أضيفت الخطة للمتابعة فقط." if outcome.get("success")
+                                              else _PLAN_TRACK_UNAVAILABLE)
+
+
 @uow_transaction
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, **kwargs):
     """
@@ -188,6 +218,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
     2. Checks Channel Subscription.
     3. Activates Trader immediately if subscribed.
     """
+    if context.args and context.args[0].startswith("track_plan_"):
+        return await _start_linked_plan_monitor(update, context, db_session, context.args[0])
     user = update.effective_user
     log.info(f"User {user.id} initiated /start.")
     
