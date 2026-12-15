@@ -73,6 +73,22 @@ class NativeSpotSequenceDispatch:
             # until its transaction has committed or rolled back and closed.
             await asyncio.wait((writer,))
 
+    def acceptance_order_verified_any(self):
+        """True only when at least one paper case carries a durable acceptance-order marker
+        matching its current acceptance revision. Read-side aggregation for /ready; never a write."""
+        from sqlalchemy import select
+        from capitalguard.infrastructure.db.models import Recommendation
+
+        with self.read_scope() as session:
+            self._bound_transaction(session)
+            row = session.execute(
+                select(Recommendation.id).where(
+                    Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
+                    Recommendation.native_entry_progress['acceptance_order']['revision'].as_string()
+                    == Recommendation.native_acceptance_revision,
+                ).limit(1)).first()
+            return row is not None
+
     @staticmethod
     def _observe_writer_result(writer):
         # If the probe timed out, it no longer awaits this result. Consume the
@@ -143,6 +159,20 @@ class NativeSpotSequenceDispatch:
                                                          evidence_item_id=item_id, stored=stored,
                                                          window=window, points=suffix,
                                                          paper_analyst=self.paper_analyst)
+                # Persist the per-case acceptance-order proof in the same fenced transaction:
+                # the exact fence was re-proven on a later contiguous page and this writer
+                # held the gate claim. The /ready indicator reads only these durable markers.
+                # Skip the marker if the stage's refresh showed the case no longer matches.
+                from capitalguard.infrastructure.db.models import RecommendationStatusEnum as _RSE
+                if (rec.status in (_RSE.PENDING, _RSE.ACTIVE)
+                        and rec.native_acceptance_revision == revision):
+                    updated = dict(rec.native_entry_progress or {})
+                    updated['acceptance_order'] = {
+                        'revision': revision,
+                        'fence_sequence': stored.original.prior.sequence,
+                        'verified_through': window.through,
+                    }
+                    rec.native_entry_progress = updated
         except SQLAlchemyError:
             # A conflicting or unavailable row must not stop another acceptance.
             return

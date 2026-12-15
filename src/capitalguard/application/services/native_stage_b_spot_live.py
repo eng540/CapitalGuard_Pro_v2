@@ -50,12 +50,22 @@ class LiveSpotEvidenceOwner:
 
     def diagnostics(self):
         attempts, successes, ok, last_success = self._checks
+        # Aggregated from durable per-case markers committed by the fenced recovery writer
+        # (never a provider-witness claim and never a constant). Any read failure stays False.
+        acceptance_order = False
+        dispatch = self._on_verified_page
+        reader = getattr(dispatch, 'acceptance_order_verified_any', None)
+        if reader is not None:
+            try:
+                acceptance_order = bool(reader())
+            except Exception:
+                acceptance_order = False
         return {
             'native_spot_source': 'binance-spot-individual-trade',
             'native_spot_probe_attempts': attempts,
             'native_spot_probe_matches': successes,
             'native_spot_transport_verified': ok and last_success is not None and time.monotonic() - last_success < 180,
-            'native_spot_acceptance_order_verified': False,
+            'native_spot_acceptance_order_verified': acceptance_order,
         }
 
     def _back_off(self, headers):
