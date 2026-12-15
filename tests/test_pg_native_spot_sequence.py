@@ -120,12 +120,70 @@ def test_acceptance_order_marker_persists_per_case_and_aggregates(factory):
         legacy['acceptance_order'] = {k: v for k, v in marker.items() if k != 'v'}
         rec.native_entry_progress = legacy
     assert owner().acceptance_order_verified_any() is False
+    # An unrelated event on the same revision cannot satisfy the aggregation: the
+    # recorded effect sequence must match a committed event.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        rec.native_entry_progress = {**rec.native_entry_progress,
+                                     'acceptance_order': {**marker, 'effect': {'event': 'ACTIVATED', 'sequence': 12}}}
+    assert owner().acceptance_order_verified_any() is False
+    # Non-sequence provenance never counts for this indicator.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        rec.native_entry_progress = {**rec.native_entry_progress,
+                                     'acceptance_order': {**marker, 'by_sequence': False}}
+    assert owner().acceptance_order_verified_any() is False
     # A marker whose revision no longer matches the current acceptance does not count.
     with factory.begin() as session:
         rec = session.get(Recommendation, rid)
         rec.native_entry_progress = {**rec.native_entry_progress, 'acceptance_order': marker}
         rec.native_acceptance_revision = revision + '-moved'
     assert owner().acceptance_order_verified_any() is False
+
+
+def test_genuine_pending_and_active_rejections_write_nothing(factory):
+    rid = _accept(factory, paper=True)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    def progress():
+        with factory() as session:
+            return session.get(Recommendation, rid).native_entry_progress
+
+    def event_count():
+        from capitalguard.infrastructure.db.models import RecommendationEvent
+        with factory() as session:
+            return session.query(RecommendationEvent).filter_by(recommendation_id=rid).count()
+
+    # PENDING, a conflicting page after the fence bind: rejected, no effect, no new events.
+    baseline = event_count()
+    early = (_point(9, '97'), _point(10, '100'))
+    first = owner()
+    asyncio.run(first.apply(first.snapshot(), early))
+    bound = progress()
+    asyncio.run(owner().apply(owner().snapshot(), (_point(10, '99'), _point(11, '97'), _point(12, '103'))))
+    assert progress() == bound and event_count() == baseline
+    # Activate through the real two-pass flow.
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    for _ in range(2):
+        restarted = owner()
+        asyncio.run(restarted.apply(restarted.snapshot(), later))
+    assert event_count() == baseline + 1
+    settled = progress()
+    # ACTIVE, a malformed page (gap at the consumed checkpoint): rejected, no new event.
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), (*early, _point(11, '103'), _point(13, '105'))))
+    assert progress() == settled and event_count() == baseline + 1
 
 
 

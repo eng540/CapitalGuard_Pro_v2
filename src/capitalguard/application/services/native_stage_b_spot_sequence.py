@@ -74,26 +74,33 @@ class NativeSpotSequenceDispatch:
             await asyncio.wait((writer,))
 
     def acceptance_order_verified_any(self):
-        """True only when at least one paper case carries a durable v2 acceptance-order marker
-        matching its current acceptance revision AND a committed lifecycle event carrying the
-        same revision exists. Legacy markers without 'v' (the brief #731 dispatch write) never
-        count. Read-side aggregation for /ready; never a write."""
+        """True only for a durable v2 marker with full sequence-path provenance: by-sequence
+        origin, fence matching the stored sequence_fence, revision matching the current
+        acceptance, AND a committed lifecycle event carrying the same revision and the
+        marker's recorded effect sequence (event type must match unless EXIT_BATCH).
+        Legacy markers without 'v' never count. Read-side aggregation; never a write."""
         from sqlalchemy import select
         from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
 
-        committed_effect = select(RecommendationEvent.id).where(
+        progress = Recommendation.native_entry_progress
+        marker = progress['acceptance_order']
+        matching_event = select(RecommendationEvent.id).where(
             RecommendationEvent.recommendation_id == Recommendation.id,
             RecommendationEvent.event_data['revision'].as_string() == Recommendation.native_acceptance_revision,
+            RecommendationEvent.event_data['sequence'].as_string() == marker['effect']['sequence'].as_string(),
+            (marker['effect']['event'].as_string() == 'EXIT_BATCH')
+            | (RecommendationEvent.event_type == marker['effect']['event'].as_string()),
         ).exists()
         with self.read_scope() as session:
             self._bound_transaction(session)
             row = session.execute(
                 select(Recommendation.id).where(
                     Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
-                    Recommendation.native_entry_progress['acceptance_order']['v'].as_string() == '2',
-                    Recommendation.native_entry_progress['acceptance_order']['revision'].as_string()
-                    == Recommendation.native_acceptance_revision,
-                    committed_effect,
+                    marker['v'].as_string() == '2',
+                    marker['by_sequence'].as_string() == 'true',
+                    marker['revision'].as_string() == Recommendation.native_acceptance_revision,
+                    marker['fence_sequence'].as_string() == progress['sequence_fence']['point']['sequence'].as_string(),
+                    matching_event,
                 ).limit(1)).first()
             return row is not None
 

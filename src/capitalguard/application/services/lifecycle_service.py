@@ -1383,11 +1383,15 @@ class LifecycleService:
                 if staged:
                     # The one place the acceptance-order marker may be written: an explicit
                     # staged outcome under this lock, in the caller's commit. Guard
-                    # rejections above never reach it.
-                    rec.native_entry_progress = {**(rec.native_entry_progress or previous),
+                    # rejections above never reach it. The effect sequence is the staged
+                    # checkpoint observation, which the staged exit events carry.
+                    progress_now = rec.native_entry_progress or previous
+                    checkpoint_seq = (progress_now.get('checkpoint') or {}).get('sequence')
+                    rec.native_entry_progress = {**progress_now,
                                                  'acceptance_order': self._native_acceptance_order_marker(
                                                      revision, stored, window,
-                                                     effect_event='EXIT_BATCH', effect_sequence=window.through)}
+                                                     effect_event='EXIT_BATCH',
+                                                     effect_sequence=checkpoint_seq if type(checkpoint_seq) is int else window.through)}
                 return staged
             except _NativeFollowerResultOutOfRange as exc:
                 session.info.pop(FOLLOWER_NOTICES_KEY, None)
