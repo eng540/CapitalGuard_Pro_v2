@@ -2872,6 +2872,8 @@ def register_historical_forwarding_handlers(application: Application):
     register_receipt_retry_sweeper(application)  # dark unless HISTORICAL_AI_RECEIPT_RETRY_ENABLED=1
     from capitalguard.interfaces.telegram.simulation_completion_sweeper import register_simulation_completion_sweeper
     register_simulation_completion_sweeper(application)  # ق-9: hourly, always on (no dark flag per the phase)
+    from capitalguard.interfaces.telegram.portfolio_builder import register_portfolio_builder_handlers
+    register_portfolio_builder_handlers(application)  # بنّاء المحفظة الشخصية (خطة v5)
     conversation = ConversationHandler(
         entry_points=[
             CommandHandler("historical_forward_start", historical_forward_start_cmd),

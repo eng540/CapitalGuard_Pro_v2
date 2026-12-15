@@ -60,6 +60,7 @@ ADAPTER_APPROVED = {
     "interfaces/telegram/historical_forwarding_handler.py": 1,   # the historical result card's WATCH button
     "interfaces/telegram/text_signal_handler.py": 1,       # the forwarded-text draft card «متابعة»
     "application/services/trade_service.py": 1,            # delegate to creation_service
+    "interfaces/telegram/portfolio_builder.py": 1,            # بنّاء المحفظة: the add press, the same hinge
 }
 
 
