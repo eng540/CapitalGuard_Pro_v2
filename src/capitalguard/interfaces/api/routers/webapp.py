@@ -549,6 +549,13 @@ async def get_analyst_recommendation_publication(public_ref: str, actor_telegram
             },
         }
 
+def _submitted_web_targets(raw: str):
+    try:
+        return parse_targets_list(raw.split(), strict=True)
+    except ValueError as exc:
+        raise RecommendationValidationError(str(exc)) from None
+
+
 @router.post("/recommendations/preview")
 async def preview_recommendation_webapp(payload: WebAppSignal, request: Request):
     """Validate an analyst recommendation without persisting any financial record."""
@@ -557,7 +564,7 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         service = request.app.state.services.get("creation_service") if request.app.state.services else None
         if not service:
             return {"ok": False, "error": {"code": "SERVICE_UNAVAILABLE", "message": "Recommendation service unavailable"}}
-        targets = parse_targets_list(payload.targets_raw.split())
+        targets = _submitted_web_targets(payload.targets_raw)
         if not targets:
             return {"ok": False, "error": {"code": "INVALID_TARGETS", "message": "At least one valid target is required"}}
         with session_scope() as session:
@@ -595,7 +602,7 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
         creation_service = request.app.state.services.get("creation_service") if request.app.state.services else None
         if not creation_service:
             return {"ok": False, "error": {"code": "SERVICE_UNAVAILABLE", "message": "Recommendation service unavailable"}}
-        targets = parse_targets_list(payload.targets_raw.split())
+        targets = _submitted_web_targets(payload.targets_raw)
         if not targets:
             return {"ok": False, "error": {"code": "INVALID_TARGETS", "message": "At least one valid target is required"}}
         recommendation = {
@@ -634,7 +641,7 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
 
 def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
     """Convert either Web create payload into the one canonical command payload."""
-    targets = parse_targets_list(payload.targets_raw.split())
+    targets = _submitted_web_targets(payload.targets_raw)
     if not targets:
         raise RecommendationValidationError("At least one valid target is required")
     return {
