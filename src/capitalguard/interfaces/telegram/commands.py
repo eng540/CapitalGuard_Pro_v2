@@ -185,7 +185,33 @@ def _basis_flags_line(flags: dict) -> str:
     path = _BASIS_PATH_TEXT.get(flags.get("result_path"), "غير معروف")
     line = f"🧭 تشخيص أساس النتيجة: {path} · سعر التفعيل: {activation}"
     horizon = _PAPER_HORIZON_TEXT.get(flags.get("paper_horizon"))
-    return f"{line}\nأفق قبول Spot الورقي: {horizon}" if horizon is not None else line
+    proof = flags.get('paper_proof')
+    if proof and proof['stage'] != 'ACTIVATION_PROVED' and flags.get("paper_horizon") == 'PROVED':
+        # The proof stage is the stronger same-revision structural check; the legacy horizon
+        # heading must never claim proof beside its failure.
+        horizon = None
+    if horizon is not None:
+        line += f"\nأفق قبول Spot الورقي: {horizon}"
+    if proof:
+        stage = proof['stage']
+        labels = {
+            'NO_FENCE': 'لا حد قبول محفوظ في هذا السجل',
+            'FENCE_ONLY': 'حد قبول محفوظ؛ لم يُحفظ حد أول تسلسل مؤهل',
+            'CUT_BOUND': 'حُفظ نطاق لاحق للحد؛ لا تفعيل مثبت ولا حكم على معالجة نقاط لاحقة',
+            'ACTIVATION_PROVED': 'تفعيل أصيل محفوظ متسق مع حد القبول والنطاق المربوط لهذه المراجعة',
+            'UNAVAILABLE': 'الدليل المحفوظ غير كافٍ أو غير متسق',
+        }
+        line += "\nدليل الحالة الورقية: " + labels.get(stage, labels['UNAVAILABLE'])
+        if stage in ('FENCE_ONLY', 'CUT_BOUND', 'ACTIVATION_PROVED'):
+            line += f"\nالحد المستبعد: {_h(proof['fence'])}"
+        if stage in ('CUT_BOUND', 'ACTIVATION_PROVED'):
+            line += f" · أول تسلسل مؤهل: {_h(proof['first'])} · نهاية النطاق المربوط: {_h(proof['bound'])}"
+        if stage == 'ACTIVATION_PROVED':
+            line += (f"\nالتفعيل: التسلسل {_h(proof['activation_sequence'])} · أفق التحقق {_h(proof['through'])}"
+                     f" · وقت الوسيط UTC ms: {_h(proof['venue_ms'])}\n"
+                     f"سعر الدخول المكتوب: {_h(proof['contract_price'])} · سعر الملاحظة: {_h(proof['observed_price'])}\n"
+                     "نطاق الإثبات: تطابق الحقول المحفوظة للكاتب لهذه المراجعة فقط؛ لا شهادة على استمرارية مصدر الوسيط أو حالة السوق")
+    return line
 
 
 # --- Commands ---
@@ -692,9 +718,14 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
     try:
         basis_flags = None
         if db_user.user_type == UserType.ANALYST:
-            if getattr(getattr(update, "effective_chat", None), "type", None) == "private":
+            chat = getattr(update, "effective_chat", None)
+            if getattr(chat, 'type', None) == 'private':
+                proof = (len(context.args) == 2 and context.args[1].casefold() == 'proof'
+                         and re.fullmatch(r'REC-[0-9A-F]{26}', context.args[0]) is not None
+                         and getattr(chat, 'id', None) == db_user.telegram_user_id)
                 events, basis_flags = audit_service.get_recommendation_events_with_basis_for_user(
                     record_id, str(db_user.telegram_user_id), session=db_session,
+                    **({'paper_proof': True} if proof else {}),
                 )
             else:
                 events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
