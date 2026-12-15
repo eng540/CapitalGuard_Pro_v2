@@ -46,6 +46,7 @@ from capitalguard.interfaces.telegram.keyboards import (
     public_channel_keyboard
 )
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text, PortfolioViews
+from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 from capitalguard.interfaces.telegram.auth import require_active_user, get_db_user
 from capitalguard.infrastructure.db.models import User, UserTradeStatusEnum
 from capitalguard.domain.protection_policy import ProtectionPolicyError
@@ -59,6 +60,13 @@ from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
+
+async def _render_observed_card(context, rec):
+    notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
+    if isinstance(notifier, TelegramNotifier):
+        return await notifier.render_trade_card(rec, context.bot.username)
+    return await build_trade_card_text(rec, context.bot.username)
+
 
 async def safe_edit_message(
     bot: Bot, chat_id: int, message_id: int, text: str = None, reply_markup=None, parse_mode: str = ParseMode.HTML
@@ -375,12 +383,7 @@ class PortfolioController:
         if not pos:
             await update.callback_query.answer("⚠️ Not found.")
             return
-        try:
-            price_svc = get_service(context, "price_service", PriceService)
-            lp = await price_svc.get_cached_price(pos.asset.value, pos.market, force_refresh=True)
-            if lp: pos.live_price = lp
-        except Exception as _exc: _log_swallowed(log, "management_handlers:186", _exc, level=logging.WARNING)
-        text = await build_trade_card_text(pos, context.bot.username)
+        text = await _render_observed_card(context, pos)
         status = getattr(pos, "unified_status", "CLOSED")
         is_trade = getattr(pos, "is_user_trade", False)
         kb = None
@@ -402,7 +405,7 @@ class PortfolioController:
         if not pos:
             await update.callback_query.answer("⚠️ Not found.")
             return
-        text = await build_trade_card_text(pos, context.bot.username)
+        text = await _render_observed_card(context, pos)
         
         # ✅ FIX: Changed from 'kb_rows = ()' to 'kb_rows = []' (from v200)
         kb_rows = []
@@ -499,7 +502,7 @@ class PortfolioController:
             try:
                 rec = lifecycle.repo.get(db_session, rec_id)
                 ent = lifecycle.repo._to_entity(rec)
-                txt = await build_trade_card_text(ent, context.bot.username)
+                txt = await _render_observed_card(context, ent)
                 kb = analyst_control_panel_keyboard(ent)
                 await context.bot.edit_message_text(chat_id=state['chat_id'], message_id=state['message_id'], text=txt, reply_markup=kb, parse_mode=ParseMode.HTML)
             except Exception as _exc: _log_swallowed(log, "management_handlers:293", _exc, level=logging.WARNING)
@@ -610,8 +613,6 @@ class PortfolioController:
         #    Does NOT check for user authentication.
         try:
             lifecycle = get_service(context, "lifecycle_service", LifecycleService)
-            price_svc = get_service(context, "price_service", PriceService)
-            
             # Get Recommendation (Read-Only)
             rec_orm = lifecycle.repo.get(db_session, rec_id)
             if not rec_orm:
@@ -620,13 +621,8 @@ class PortfolioController:
             
             rec_entity = lifecycle.repo._to_entity(rec_orm)
             
-            # Update Price Cache
-            lp = await price_svc.get_cached_price(rec_entity.asset.value, rec_entity.market, force_refresh=True)
-            if lp: rec_entity.live_price = lp
-            
-            # Rebuild Public Card Text
-            text = await build_trade_card_text(rec_entity, context.bot.username)
-            
+            text = await _render_observed_card(context, rec_entity)
+
             # Public Keyboard (No Edit Buttons)
             kb = public_channel_keyboard(rec_id, context.bot.username)
             

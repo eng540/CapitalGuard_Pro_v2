@@ -376,6 +376,10 @@ class AlertService:
                 st["tick_finished"] = time.monotonic()
                 st["processed"] = st.get("processed", 0) + 1
 
+    def observed_card_quote(self, symbol, market):
+        streamer = getattr(self, 'streamer', None)
+        return streamer.card_quotes.get(symbol, market) if streamer is not None else None
+
     def diagnostics(self, rec_id: Optional[int] = None) -> Dict[str, Any]:
         """Read-only monitoring snapshot for the authenticated internal diagnostics route.
 

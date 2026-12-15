@@ -37,7 +37,7 @@ async def test_real_prices_and_confirmed_cancellation_keep_their_own_labels(monk
     read = AsyncMock(return_value=92)
     monkeypatch.setattr(ui, 'get_live_price', read)
     observed = ui.CardObservedQuote('BTCUSDT', 'Spot', 'BINANCE_WS', Decimal('92'), datetime.now(timezone.utc))
-    priced = await ui.build_trade_card_text(_rec(market='Spot', card_observed_quote=observed), 'Bot')
+    priced = await ui.build_trade_card_text(_rec(market='Spot'), 'Bot', observed_quote=observed)
     exit_found = await ui.build_trade_card_text(_rec(status='CLOSED', exit_price=Decimal('92')), 'Bot')
     cancelled = await ui.build_trade_card_text(_rec(status='CLOSED', exit_price=None,
                     events=[SimpleNamespace(event_type='PENDING_CANCELLED')]), 'Bot')
@@ -83,7 +83,84 @@ async def test_invalid_quote_is_unavailable_without_io(monkeypatch, market, sour
     monkeypatch.setattr(ui, 'get_live_price', read)
     quote = ui.CardObservedQuote('BTCUSDT', 'Spot', source, Decimal('88'),
                                  datetime.now(timezone.utc) - timedelta(seconds=seconds))
-    rec = _rec(market=market, card_observed_quote=quote)
-    assert 'Price: ⚪ غير متاح' in await ui.build_trade_card_text(rec, 'Bot')
-    assert 'PRICE OBSERVED' not in await ui.build_trade_card_text(rec, 'Bot', is_initial_publish=True)
+    rec = _rec(market=market)
+    assert 'Price: ⚪ غير متاح' in await ui.build_trade_card_text(rec, 'Bot', observed_quote=quote)
+    assert 'PRICE OBSERVED' not in await ui.build_trade_card_text(rec, 'Bot', is_initial_publish=True, observed_quote=quote)
     read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_live_client_to_real_notifier_paths_are_venue_isolated_and_do_not_fetch(monkeypatch):
+    import asyncio
+    from capitalguard.infrastructure.sched import price_streamer as ps
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.services.price_service import PriceService
+    from capitalguard.infrastructure.notify.telegram import TelegramNotifier
+
+    monkeypatch.setattr(ps, 'spot_feed_enabled', lambda: True)
+    provider = AsyncMock(side_effect=AssertionError('no extra provider activity'))
+    monkeypatch.setattr(PriceService, 'get_cached_price', provider)
+    monkeypatch.setattr(ui, 'get_live_price', provider)
+    streamer = ps.PriceStreamer(asyncio.Queue(), None)
+    async def register(real_client, callback):
+        real_client.handler = callback
+    for client in (streamer.client, streamer.spot_client):
+        monkeypatch.setattr(client, 'start', lambda callback, client=client: register(client, callback))
+    monkeypatch.setattr(streamer, '_startup_sequence', AsyncMock())
+    streamer.start(asyncio.get_running_loop())
+    await asyncio.sleep(0)
+    notifier = TelegramNotifier.__new__(TelegramNotifier)
+    notifier._bot_username = 'TestBot'
+    notifier.ptb_app = None
+    notifier._send_text = AsyncMock(return_value=(-301, 42))
+    notifier._edit_text = AsyncMock(return_value=True)
+    alert = AlertService.__new__(AlertService)
+    notifier.card_quote_reader = alert.observed_card_quote
+    spot, futures = _rec(market='Spot'), _rec(market='Futures')
+    stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+    assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
+    assert 'Price: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]  # no streamer in this process
+    alert.streamer = streamer
+    native_tick = dict(symbol='BTCUSDT', price='92', venue_ts=stamp, replay=False)
+    await streamer.client._emit(dict(native_tick, price='97'))
+    await streamer.spot_client._emit(native_tick)
+    await streamer.spot_client._emit(dict(native_tick, price='99', replay=True))
+    await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=None))
+    await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp-12000))
+    await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp+12000))
+    await streamer.spot_client._emit(dict(native_tick, price='99', venue_ts=stamp-1))
+    await streamer.spot_client._emit(dict(native_tick, price='87', symbol='ETHUSDT'))
+    assert await notifier.post_to_channel(-301, spot) == (-301, 42)
+    assert 'PRICE OBSERVED' in notifier._send_text.await_args.args[1]
+    assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
+    assert 'Price: <code>92.000</code>' in notifier._edit_text.await_args.args[2]
+    assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
+    assert 'Price: <code>97.000</code>' in notifier._edit_text.await_args.args[2]
+    assert await notifier.edit_recommendation_card_by_ids(-301, 42, _rec(market=None))
+    assert 'Price: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]
+    await streamer.spot_client._emit({'control': 'resync_start', 'symbol': 'BTCUSDT'})
+    await streamer.spot_client._emit(dict(native_tick, replay=True))
+    assert await notifier.post_to_channel(-301, spot) == (-301, 42)
+    assert 'PRICE OBSERVED' not in notifier._send_text.await_args.args[1]
+    assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
+    assert 'Price: ⚪ غير متاح' in notifier._edit_text.await_args.args[2]
+    assert await notifier.edit_recommendation_card_by_ids(-301, 42, futures)
+    assert 'Price: <code>97.000</code>' in notifier._edit_text.await_args.args[2]
+    assert streamer.price_queue.qsize() == 10  # display observer did not suppress routing
+    provider.assert_not_awaited()
+
+
+def test_memory_cap_evicts_oldest_and_rejects_mismatched_symbol_or_market():
+    from capitalguard.infrastructure.market.card_quotes import StreamCardQuotes
+
+    quotes = StreamCardQuotes()
+    quotes.MAX_KEYS = 2
+    stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+    tick = dict(price='12', venue_ts=stamp, replay=False)
+    quotes.observe('Spot', dict(tick, symbol='BTCUSDT'))
+    quotes.observe('Futures', dict(tick, symbol='BTCUSDT'))
+    quotes.observe('Spot', dict(tick, symbol='ETHUSDT'))
+    assert quotes.get('BTCUSDT', 'Spot') is None
+    assert quotes.get('BTCUSDT', None) is None
+    assert quotes.get('BTCUSDT', 'Futures').symbol == 'BTCUSDT'
+    assert quotes.get('ETHUSDT', 'Spot').symbol == 'ETHUSDT'
