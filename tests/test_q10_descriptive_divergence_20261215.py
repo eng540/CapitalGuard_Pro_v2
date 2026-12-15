@@ -83,3 +83,21 @@ def test_divergence_count_is_surfaced_in_the_quality_report(db_session):
     after = HistoricalReputationService.quality_report(db_session)
     assert after.descriptive_divergence_signals == 1
     assert after.rank_eligible_signals == base.rank_eligible_signals   # the report's gate numbers never read it
+
+
+def test_divergence_report_counts_each_signal_referencing_the_same_evidence(db_session):
+    first = _eligible_signal(db_session)
+    second = HistoricalSignalService().create_signal(
+        db_session, evidence_id=first.evidence_id, decision_timestamp=T(9),
+        asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"),
+        targets=[{"price": "110", "close_percent": 100}],
+    )
+    assert second.id != first.id and second.evidence_id == first.evidence_id
+    base = HistoricalReputationService.quality_report(db_session)
+    assert base.total_signals == 2 and base.descriptive_divergence_signals == 0
+    _stamp_divergence(db_session, first)
+    after = HistoricalReputationService.quality_report(db_session)
+    assert after.descriptive_divergence_signals == 2
+    assert after.rank_eligible_signals == base.rank_eligible_signals
+    scoped = HistoricalReputationService.quality_report(db_session, analyst_id=first.analyst_id)
+    assert scoped.total_signals == scoped.descriptive_divergence_signals == 1

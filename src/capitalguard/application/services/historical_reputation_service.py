@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -154,14 +155,14 @@ class HistoricalReputationService:
         # Divergence measurement (ق-10/ق-11): count signals whose evidence metadata carries a
         # descriptive source difference. Counts only; never enters win/loss/PnL above.
         divergence = 0
-        evidence_ids = [signal.evidence_id for signal in signals if signal.evidence_id]
-        if evidence_ids:
+        signals_per_evidence = Counter(signal.evidence_id for signal in signals if signal.evidence_id)
+        if signals_per_evidence:
             for row in session.execute(
-                    select(HistoricalSignalEvidence).where(HistoricalSignalEvidence.id.in_(evidence_ids))).scalars().all():
+                    select(HistoricalSignalEvidence).where(HistoricalSignalEvidence.id.in_(list(signals_per_evidence)))).scalars().all():
                 metadata = row.metadata_json or {}
                 if ((metadata.get("financial_outcome") or {}).get("status") == "MISMATCH"
                         or (metadata.get("timeline_reconciliation") or {}).get("is_consistent") is False):
-                    divergence += 1
+                    divergence += signals_per_evidence[row.id]
         return HistoricalReputationSummary(
             analyst_id=analyst_id,
             channel_id=channel_id,
