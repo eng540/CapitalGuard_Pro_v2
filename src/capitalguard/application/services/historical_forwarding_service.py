@@ -1128,6 +1128,16 @@ class HistoricalForwardingService:
         except Exception:
             return {**default, "status": "UNVERIFIABLE", "reason": "MARKET_EVIDENCE_UNAVAILABLE"}
 
+    @staticmethod
+    def _accept_automatic_historical_draft(draft, *, policy: str) -> None:
+        """Record a verified historical policy decision, never a user review or live activation."""
+        draft.status = "ACCEPTED"
+        draft.reviewed_at = datetime.now(timezone.utc)
+        draft.review_note = f"Accepted by {policy}; this is a system policy action, not owner review."
+        draft.override_json = {
+            "policy": policy, "actor_type": "SYSTEM_POLICY", "human_reviewer": False, "live_activation": False,
+        }
+
     def _run_verified_relative_study(self, session, *, batch, receipt, terms, basis, bars, coverage, endpoint, start, end, limit):
         """Commit the existing G4/G5/G6 sequence atomically using one fetched set of candles."""
         from .historical_adjudication_service import HistoricalAdjudicationService
@@ -1147,9 +1157,7 @@ class HistoricalForwardingService:
                     or candidate_draft.reviewed_by_user_id is not None
                     or self.materialization_service._flatten_candidate_ids(candidate_draft.evidence_chain_json)):
                 raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_EXISTING_REVIEW")
-            candidate_draft.status = "ACCEPTED"
-            candidate_draft.override_json = {"policy": "HISTORICAL_RELATIVE_STUDY_V1", "actor_type": "SYSTEM_POLICY", "live_activation": False}
-            candidate_draft.reviewed_at = datetime.now(timezone.utc)
+            self._accept_automatic_historical_draft(candidate_draft, policy="HISTORICAL_RELATIVE_STUDY_V1")
             receipt.validation_status = "STAGED"
             evidence = self.evidence_ingestion_service.ingest_automatic_forward_receipt(
                 session, batch_id=batch.id, receipt=receipt, policy_version="HISTORICAL_RELATIVE_STUDY_V1",
@@ -1466,15 +1474,7 @@ class HistoricalForwardingService:
                     for candidate in candidates:
                         if not st_mode:
                             candidate.review_status = "ACCEPTED"
-                    draft.status = "ACCEPTED"
-                    draft.reviewed_at = datetime.now(timezone.utc)
-                    draft.review_note = "Accepted by HISTORICAL_AUTO_PROGRESS_V1; this is a system policy action, not owner review."
-                    draft.override_json = {
-                        "policy": self.AUTO_PROGRESS_POLICY,
-                        "actor_type": "SYSTEM_POLICY",
-                        "human_reviewer": False,
-                        "live_activation": False,
-                    }
+                    self._accept_automatic_historical_draft(draft, policy=self.AUTO_PROGRESS_POLICY)
                     evidence = self.evidence_ingestion_service.ingest_automatic_forward_receipt(
                         session,
                         batch_id=batch.id,
