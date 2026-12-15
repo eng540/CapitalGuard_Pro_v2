@@ -68,6 +68,45 @@ def test_exclusive_postcommit_fence_holds_on_gap_and_writes_one_later_crossing(f
 
 
 
+def test_acceptance_order_marker_persists_per_case_and_aggregates(factory):
+    rid = _accept(factory, paper=True)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    first = owner()
+    assert first.acceptance_order_verified_any() is False
+    frozen = first.snapshot()
+    early = (_point(9, '97'), _point(10, '100'))
+    asyncio.run(first.apply(frozen, early))
+    # Fence bound only; no later contiguous page yet, so no marker.
+    assert owner().acceptance_order_verified_any() is False
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), later))
+    with factory() as session:
+        progress = session.get(Recommendation, rid).native_entry_progress
+    assert progress['acceptance_order']['revision'] == revision
+    assert progress['acceptance_order']['fence_sequence'] == 10
+    assert progress['acceptance_order']['verified_through'] == 13
+    assert owner().acceptance_order_verified_any() is True
+    # A marker whose revision no longer matches the current acceptance does not count.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        rec.native_acceptance_revision = revision + '-moved'
+    assert owner().acceptance_order_verified_any() is False
+
+
+
 def test_uncommitted_or_relatched_recommendation_cannot_bind_sampled_horizon(factory):
     rid = _accept(factory, paper=True)
     dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin, paper_analyst=3696045)
