@@ -29,17 +29,6 @@ from capitalguard.infrastructure.db.models import (
 )
 
 log = logging.getLogger(__name__)
-# Same INFO channel as the existing Q9 cycle summary. Internal numeric record IDs and fixed
-# codes only: no prices, source, owners, symbols, or rollback/transport exception content.
-audit_log = logging.getLogger("uvicorn.error.capitalguard.q9")
-
-
-def _audit(message, *args):
-    try:
-        audit_log.info(message, *args)
-    except Exception:
-        pass  # Observability must never change a sweep outcome or transaction.
-
 CYCLE_CAP = 10            # per-cycle cap (owner definition): at most this many signals complete per sweep
 CANDIDATE_POOL = 500      # newest signals examined per cycle to find the open ones (counts-only bound)
 MARKET_UNPROVEN = "MARKET_UNPROVEN"
@@ -323,7 +312,8 @@ class SimulationCompletionService:
             session.add(HistoricalCompletionAttempt(signal_id=signal_id, attempted_at=now, outcome=status))
         return {"signal_id": signal_id, "status": status, "new_events": len(new_events)}
 
-    def sweep(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP) -> list[dict]:
+    def sweep(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP,
+              audit_records: list | None = None) -> list[dict]:
         """One hourly cycle: the newest `cap` open simulations, grouped by (symbol, interval) so one fetch
         serves every signal of the same series, each completed in its own transaction.
 
@@ -345,7 +335,6 @@ class SimulationCompletionService:
         # The round lock lives on its own pooled connection, held for the whole sweep: the
         # per-item commits may return the session's connection to the pool, which would orphan
         # a session-level lock on it. A crashed worker's connection dies and releases the lock.
-        audit_records = []
         lock_conn = session.get_bind().raw_connection()
         try:
             cur = lock_conn.cursor()
@@ -364,12 +353,9 @@ class SimulationCompletionService:
                     log.warning("q9 sweep: advisory unlock failed: %s", type(exc).__name__)
         finally:
             lock_conn.close()
-            # A slow sink must not hold the round lock or consume the candidate time budget.
-            for message, *args in audit_records:
-                _audit(message, *args)
 
     def _sweep_locked(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP,
-                      audit_records: list) -> list[dict]:
+                      audit_records: list | None) -> list[dict]:
         round_started = self._clock()
 
         def assert_time_remains():
@@ -385,14 +371,16 @@ class SimulationCompletionService:
         picked, unproven = self.open_signals(session, cap=cap, now=now)
         round_at = now.isoformat()
         picked_ids = [signal.id for signal, _, _ in picked]
-        audit_records.append(("q9 selection: round=%s picked=%s", round_at,
-                              ",".join(map(str, picked_ids)) or "none"))
+        if audit_records is not None:
+            audit_records.append(("q9 selection: round=%s picked=%s", round_at,
+                                  ",".join(map(str, picked_ids)) or "none"))
         recorded = set()
 
         def observe(signal_id, explicit_market, outcome):
-            audit_records.append(("q9 evidence: round=%s signal=%d explicit_market=%s outcome=%s",
-                                  round_at, signal_id, explicit_market, outcome))
-            recorded.add(signal_id)
+            if audit_records is not None:
+                audit_records.append(("q9 evidence: round=%s signal=%d explicit_market=%s outcome=%s",
+                                      round_at, signal_id, explicit_market, outcome))
+                recorded.add(signal_id)
 
         groups: dict[tuple[str, str, bool], list] = {}
         for signal, start, stated_or_assumed_market in picked:

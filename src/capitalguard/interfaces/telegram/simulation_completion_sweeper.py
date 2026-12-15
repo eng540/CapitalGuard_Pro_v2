@@ -24,8 +24,18 @@ def _run_cycle() -> list[dict]:
     from capitalguard.application.services.simulation_completion_service import SimulationCompletionService
     from capitalguard.infrastructure.db.uow import session_scope
 
-    with session_scope() as session:
-        return SimulationCompletionService().sweep(session, now=datetime.now(timezone.utc))
+    audit_records = []
+    try:
+        with session_scope() as session:
+            return SimulationCompletionService().sweep(session, now=datetime.now(timezone.utc), audit_records=audit_records)
+    finally:
+        # This worker owns the outer session scope. Drain after its commit/rollback and close,
+        # not merely after the dedicated advisory-lock connection has been returned.
+        for message, *args in audit_records:
+            try:
+                cycle_log.info(message, *args)
+            except Exception:
+                pass  # logging must never change the committed result or mask an error
 
 
 async def simulation_completion_sweep_callback(context) -> None:
