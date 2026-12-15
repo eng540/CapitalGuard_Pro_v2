@@ -19,6 +19,7 @@ class ParseRequest(BaseModel):
     user_id: int = Field(..., description="المعرف الداخلي (DB ID) للمستخدم الذي قام بإعادة التوجيه")
     ai_only: bool = Field(False, description="True: skip the regex parser and use the AI model only (for measuring AI understanding)")
     historical_study: bool = False
+    direct_historical_text: bool = False  # reader context only; never source verification or action authority
 
 class ImageParseRequest(BaseModel):
     """

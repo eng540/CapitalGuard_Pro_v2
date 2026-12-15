@@ -395,7 +395,8 @@ async def route_text_ai_first(
     return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)
 
 
-def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False, *, historical_study: bool = False) -> Callable[[str], Awaitable[dict]]:
+def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False, *, historical_study: bool = False,
+                      direct_historical_text: bool = False) -> Callable[[str], Awaitable[dict]]:
     import httpx
 
     async def call(text: str) -> dict:
@@ -406,6 +407,8 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
                     payload["ai_only"] = True  # ai-service skips its regex parser (measurement of AI understanding)
                 if historical_study:
                     payload["historical_study"] = True
+                if ai_only and direct_historical_text:
+                    payload["direct_historical_text"] = True
                 response = await client.post(url, json=payload, timeout=timeout)
         except httpx.RequestError as exc:
             raise AiProviderError("transport") from None

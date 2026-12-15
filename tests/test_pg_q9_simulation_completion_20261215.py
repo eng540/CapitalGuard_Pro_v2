@@ -639,3 +639,66 @@ def test_observations_drain_after_outer_rollback_without_masking_worker_error(s,
     assert seen == [(False, False, f'q9 selection: round={now.isoformat()} picked={signal_id}'),
                     (False, False, f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market=NOT_CHECKED outcome=OPEN')]
     assert [e.event_type for e in _events(s, signal_id)] == ['ACTIVATED']
+
+
+def test_consecutive_hour_rotates_priority_past_a_provider_group_that_reaches_round_deadline(s):
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    older, _, *_ = _g5_signal(s, 1150, 'Futures')
+    newer = _signal(s, 1151, asset='ETHUSDT')
+    btc_id, eth_id = older.id, newer.id
+    s.commit()
+    now = PUB + 3 * M
+    elapsed = [0.]
+    calls = []
+
+    class SlowGroup:
+        def fetch(self, *, asset, **kwargs):
+            calls.append(asset)
+            if asset == 'ETHUSDT':
+                elapsed[0] += q9.ROUND_TIME_CAP_SECONDS
+                # The real paginated client raises at the next-send admission guard.
+                raise q9._RoundDeadlineReached()
+            return [_c(PUB, 5, 6)], 'synthetic'
+
+    first_evidence = []
+    first = q9.SimulationCompletionService(clock=lambda: elapsed[0]).sweep(
+        s, now=now, provider=SlowGroup(), audit_records=first_evidence,
+    )
+    assert first == [] and calls == ['ETHUSDT']
+    assert any(msg % tuple(args) == f'q9 evidence: round={now.isoformat()} signal={btc_id} explicit_market=NOT_CHECKED outcome=DEFERRED_DEADLINE'
+               for msg, *args in first_evidence)
+    assert s.query(HistoricalCompletionAttempt).count() == 0
+
+    # Start a new worker, with the same admitted set and unchanged per-round budget.
+    next_hour = now + timedelta(hours=1)
+    second_evidence = []
+    second = q9.SimulationCompletionService(clock=lambda: elapsed[0]).sweep(
+        s, now=next_hour, provider=SlowGroup(), audit_records=second_evidence,
+    )
+    assert calls == ['ETHUSDT', 'BTCUSDT', 'ETHUSDT']
+    assert [(row['signal_id'], row['status']) for row in second] == [(btc_id, 'ENTRY_REJECTED')]
+    assert first_evidence[0][-1] == second_evidence[0][-1] == f'{eth_id},{btc_id}'
+    assert any(msg % tuple(args) == f'q9 evidence: round={next_hour.isoformat()} signal={btc_id} explicit_market=PROVEN outcome=ENTRY_REJECTED'
+               for msg, *args in second_evidence)
+    assert not _events(s, btc_id)
+    assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=eth_id).count() == 0
+
+
+def test_rotation_gives_later_shared_series_item_first_chance_without_extra_fetch(s):
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    older, newer = _signal(s, 1152), _signal(s, 1153)
+    older_id, newer_id = older.id, newer.id
+    s.commit()
+    provider = _Provider([_c(PUB, 95, 101)])
+    now = PUB + 3 * M
+    for start, first_id in [(now, newer_id), (now + timedelta(hours=1), older_id)]:
+        ticks = iter([0., 0., 0., q9.ROUND_TIME_CAP_SECONDS])
+        out = q9.SimulationCompletionService(clock=lambda: next(ticks)).sweep(s, now=start, provider=provider)
+        assert out == [{'signal_id': first_id, 'status': 'OPEN', 'new_events': 1}]
+    assert len(provider.calls) == 2  # one grouped fetch per round, just as before
+    assert s.query(HistoricalCompletionAttempt).count() == 2
+    assert all([e.event_type for e in _events(s, signal_id)] == ['ACTIVATED'] for signal_id in (older_id, newer_id))
