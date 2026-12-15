@@ -646,13 +646,15 @@ class AlertService:
                 # ── تحديث cache للـ WebApp (هنا في Router لا في Worker) ──
                 # Single-writer, single-venue: the payload's own venue only,
                 # never dual-written into the other venue's key.
+                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
                 try:
                     from capitalguard.infrastructure.core_engine import core_cache
                     close_raw = (
                         payload.get("close") if isinstance(payload, dict)
                         else (payload[4] if len(payload) > 4 else payload[3])
                     )
-                    if close_raw:
+                    if close_raw and not is_replay:
+                        # Replay still reaches the worker below, but must not renew the live display cache.
                         # Redis is OFF the live path: the router only records the latest price (a dict write).
                         # _price_cache_flush_loop writes it, with a timeout, so a slow or hung Redis cannot stall ticks.
                         self._price_cache_pending[f"price:{str(market).upper()}:{symbol_upper}"] = float(close_raw)
@@ -660,7 +662,6 @@ class AlertService:
                     _log_swallowed(log, "alert_service:266", _exc, level=logging.WARNING)
 
                 # ── تحقق من وجود triggers لهذا الرمز ─────────────────
-                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
                 async with self._triggers_lock:
                     has_triggers = bool(self.active_triggers.get(key))
 
