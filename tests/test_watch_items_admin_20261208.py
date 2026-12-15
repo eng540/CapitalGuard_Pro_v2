@@ -87,3 +87,23 @@ def test_upper_bound_is_pinned_and_output_fits_one_telegram_message():
     out = watch_items(s, limit=999)
     assert WATCH_ITEMS_MAX == 12 and out.count("#") == WATCH_ITEMS_MAX
     assert len(out) < 4096
+
+
+def test_counts_line_by_status_and_replay_marker_and_no_ids():
+    s = _s()
+    u = User(telegram_user_id=3)
+    s.add(u)
+    s.flush()
+    a = _trade(s, u, "WATCH")
+    _trade(s, u, "WATCH")
+    _trade(s, u, "WATCH", closed=NOW)
+    _trade(s, u, "PERSONAL")                      # not counted
+    a.replay_marker_at = NOW
+    s.commit()
+    out = watch_items(s, limit=1)
+    assert "حسب الحالة: CANCELLED=1، WATCHLIST=2، بعلامة إعادة: 1" in out
+    assert out.count("#") == 1                     # only the one listed row carries an id
+
+
+def test_counts_line_for_an_empty_table():
+    assert "حسب الحالة: -، بعلامة إعادة: 0" in watch_items(_s())
