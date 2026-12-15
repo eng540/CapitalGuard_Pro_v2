@@ -2,6 +2,7 @@
 import asyncio
 from contextvars import ContextVar
 import json
+import logging
 import time
 
 import httpx
@@ -16,6 +17,7 @@ WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
 REST = 'https://data-api.binance.vision/api/v3/trades'
 _MAX_PAYLOAD = 262144
 _PROBE_CLAIM = ContextVar("native_spot_probe_claim", default=None)
+_log = logging.getLogger("uvicorn.error.capitalguard.native_spot")
 
 
 class LiveSpotEvidenceOwner:
@@ -33,6 +35,7 @@ class LiveSpotEvidenceOwner:
         self._checks = (0, 0, False, None)
         self._retry_not_before = 0.0
         self._closing = False
+        self._last_probe_log_outcome = None
 
     def close_admission(self):
         self._closing = True
@@ -145,11 +148,18 @@ class LiveSpotEvidenceOwner:
                 # same writer is allowed to consume it, even on this socket.
                 await self._apply_verified(eligible, verified)
 
+    def _report_probe(self, outcome):
+        if outcome != self._last_probe_log_outcome:
+            self._last_probe_log_outcome = outcome
+            _log.info("native_spot probe outcome=%s", outcome)
+
     async def probe_once(self, client):
         if self._closing or time.monotonic() < self._retry_not_before:
+            self._report_probe("admission_closed" if self._closing else "local_retry_wait")
             return False
         claim = await asyncio.to_thread(self._gate.claim)
         if claim is None:
+            self._report_probe("claim_not_confirmed")
             return False
         attempts, successes, _, last_success = self._checks
         delay = 60
@@ -159,7 +169,8 @@ class LiveSpotEvidenceOwner:
         if self._on_verified_page is not None:
             try:
                 eligible = await asyncio.wait_for(asyncio.to_thread(self._on_verified_page.snapshot), timeout=3)
-            except (SQLAlchemyError, TimeoutError):
+            except (SQLAlchemyError, TimeoutError) as exc:
+                self._report_probe("snapshot_deadline" if isinstance(exc, TimeoutError) else "snapshot_sql_failed")
                 # This code has not entered either venue client. Only the
                 # confirmed token can finalize the unused claim. A failed or
                 # uncertain finalization leaves the persistent gate in charge.
@@ -167,7 +178,9 @@ class LiveSpotEvidenceOwner:
                 return False
         # Transition from expiring preflight to a durable no-takeover hold before I/O.
         if not await asyncio.to_thread(self._gate.begin_observation, claim):
+            self._report_probe("observation_start_not_confirmed")
             return False
+        self._report_probe("venue_observation_entered")
         claim_context = _PROBE_CLAIM.set(claim)
         try:
             observe = self._observe(client, eligible) if eligible else self._observe(client)
