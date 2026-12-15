@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
+    Channel,
     ChannelCatalog,
     HistoricalImportBatch,
     HistoricalForwardReceipt,
@@ -158,6 +159,50 @@ class FrictionlessIngestionService:
             shadow.id,
             shadow.claim_status or "UNCLAIMED",
         )
+
+    def preauthorized_study_source(self, session: Session, *, message: ForwardedMessageInput, lock: bool = False) -> DiscoveredSource | None:
+        """Read the active explicit /link_channel binding; never discover or register a source here."""
+        channel_id = self._chat_id(message.source_chat_id)
+        if message.source_origin_type != "CHANNEL" or channel_id is None or not message.source_message_id or not message.forwarding_user_id:
+            return None
+        statement = select(ChannelCatalog.id).join(Channel, Channel.channel_catalog_id == ChannelCatalog.id).where(
+            Channel.analyst_id == message.forwarding_user_id, Channel.telegram_channel_id == channel_id,
+            Channel.is_active.is_(True), ChannelCatalog.telegram_channel_id == channel_id, ChannelCatalog.is_active.is_(True),
+        )
+        if lock:
+            statement = statement.with_for_update(of=Channel)
+        catalog_id = session.scalar(statement)
+        return DiscoveredSource(channel_id, None, None, catalog_id, None, "CANONICAL") if catalog_id is not None else None
+
+    def stage_preauthorized_clean_analysis(self, session: Session, *, message: ForwardedMessageInput):
+        from .historical_channel_classification import ANALYSIS_WITHOUT_NUMBERS, CLASSIFIED_ONLY, classify_message
+
+        if classify_message(message.raw_text, has_media=bool((message.metadata or {}).get("media")))["kind"] != ANALYSIS_WITHOUT_NUMBERS:
+            return None
+        source = self.preauthorized_study_source(session, message=message, lock=True)
+        if source is None or message.source_message_timestamp is None:
+            return None
+        existing = session.scalars(select(HistoricalForwardReceipt).join(
+            HistoricalImportBatch, HistoricalImportBatch.id == HistoricalForwardReceipt.batch_id,
+        ).where(
+            HistoricalForwardReceipt.forwarding_user_id == message.forwarding_user_id,
+            HistoricalImportBatch.requested_by_user_id == message.forwarding_user_id,
+            HistoricalForwardReceipt.source_chat_id == source.telegram_channel_id,
+            HistoricalForwardReceipt.source_message_id == message.source_message_id,
+            HistoricalForwardReceipt.source_message_revision == message.source_message_revision,
+            HistoricalForwardReceipt.validation_status == CLASSIFIED_ONLY,
+        ).order_by(HistoricalForwardReceipt.id).limit(1)).first()
+        if existing is not None:
+            return existing
+        with session.begin_nested() as savepoint:
+            batch = self.start_or_reuse_auto_batch(session, source=source, requested_by_user_id=message.forwarding_user_id)
+            batch.metadata_json = dict(batch.metadata_json, expected_source_chat_id=source.telegram_channel_id,
+                                       discovery_source="PREAUTHORIZED_PRIVATE_STUDY")
+            receipt = self.forwarding_service.stage_clean_analysis(session, batch_id=batch.id, message=message)
+            if receipt is None:
+                savepoint.rollback()
+                return None
+        return receipt
 
     def start_or_reuse_auto_batch(
         self,
@@ -367,6 +412,7 @@ class FrictionlessIngestionService:
         self, session: Session, *, message: ForwardedMessageInput, existing_batch_id: int | None = None,
         parsed_payload: dict[str, Any] | None = None, current_price: Any = None,
         market_data_available: bool = False, market_snapshot_time: datetime | None = None,
+        preauthorized_study: bool = False,
     ) -> tuple[HistoricalImportBatch, HistoricalForwardReceipt, bool]:
         """One owner-scoped storage effect; a committed redelivery does not create a second batch."""
         if not message.forwarding_user_id:
@@ -401,13 +447,36 @@ class FrictionlessIngestionService:
             return batch, first, False
         with session.begin_nested():
             details = message.metadata or {}
-            source = self.discover_source(
-                session, telegram_channel_id=message.source_chat_id, title=details.get("source_title"),
-                username=details.get("source_username"), discovered_by_user_id=message.forwarding_user_id,
-            )
+            if preauthorized_study:
+                if existing_batch_id is None:
+                    source = self.preauthorized_study_source(session, message=message, lock=True)
+                else:
+                    owned = session.execute(select(HistoricalImportBatch).where(
+                        HistoricalImportBatch.id == existing_batch_id,
+                        HistoricalImportBatch.requested_by_user_id == message.forwarding_user_id,
+                        HistoricalImportBatch.source_kind == self.SOURCE_KIND,
+                        HistoricalImportBatch.status == "STAGING",
+                    ).with_for_update()).scalar_one_or_none()
+                    frozen = (owned.metadata_json or {}) if owned else {}
+                    channel_id = self._chat_id(message.source_chat_id)
+                    source = DiscoveredSource(channel_id, None, None, owned.channel_catalog_id,
+                                              frozen.get("shadow_channel_id"), frozen.get("claim_status") or "UNCLAIMED") if (
+                        owned is not None and channel_id is not None and frozen.get("mode") == self.AUTO_MODE
+                        and self._chat_id(frozen.get("source_chat_id")) == channel_id and message.source_origin_type == "CHANNEL"
+                    ) else None
+                if source is None:
+                    raise HistoricalSignalValidationError("Private study source is not preauthorized")
+                message = replace(message, metadata={k: v for k, v in details.items() if k in {"receiver_date", "intake_mode"}})
+            else:
+                source = self.discover_source(
+                    session, telegram_channel_id=message.source_chat_id, title=details.get("source_title"),
+                    username=details.get("source_username"), discovered_by_user_id=message.forwarding_user_id,
+                )
             batch = self.start_or_reuse_auto_batch(
                 session, source=source, requested_by_user_id=message.forwarding_user_id, existing_batch_id=existing_batch_id,
             )
+            if preauthorized_study and existing_batch_id is None:
+                batch.metadata_json = dict(batch.metadata_json, discovery_source="PREAUTHORIZED_PRIVATE_STUDY")
             receipt = self.stage_direct_message(
                 session, batch_id=batch.id, message=message, parsed_payload=parsed_payload, current_price=current_price,
                 market_data_available=market_data_available, market_snapshot_time=market_snapshot_time,

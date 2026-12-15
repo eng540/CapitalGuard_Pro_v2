@@ -91,7 +91,8 @@ class HistoricalTargetObservation(BaseModel):
     side: Literal["LONG", "SHORT"]
     market: Literal["SPOT", "FUTURES"]
     entry: str = Field(max_length=40)
-    stop_state: Literal["ABSENT"]
+    stop_state: Literal["ABSENT", "STATED"]
+    stop_loss: Optional[str] = Field(default=None, max_length=40)
     targets: List[HistoricalStudyTarget] = Field(min_length=1, max_length=16)
 
 

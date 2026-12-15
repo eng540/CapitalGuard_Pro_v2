@@ -98,7 +98,9 @@ price-move percentages, and genuinely no stop, may instead return this object. D
 conditional, present, or there is more than one entry. Do not guess missing fields.
 {"historical_target_observation":{"asset":"BTCUSDT","side":"LONG","market":"SPOT","entry":"100",
  "stop_state":"ABSENT","targets":[{"unit":"PRICE","value":"110"}]}}
-The only allowed target units are PRICE and PRICE_MOVE_PCT. Do not use PRICE_MOVE_PCT for a close allocation,
+For a single expressly stated unleveraged price-move percentage target with a plain explicitly stated price stop,
+use stop_state STATED and include stop_loss as the exact written price. If the stop is close-conditioned or unclear,
+leave it to the main reading/review path. The only allowed target units are PRICE and PRICE_MOVE_PCT. Do not use PRICE_MOVE_PCT for a close allocation,
 leveraged return, or already reported success. Preserve target order and every explicit target.
 """
 

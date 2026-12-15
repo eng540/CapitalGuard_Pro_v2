@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 
+import pytest
+
 from capitalguard.application.services.historical_market_replay_service import MarketCandle
 from capitalguard.application.services.historical_target_observations import (
     TargetTerm, measure_targets_without_stop, target_price_from_entered_price,
@@ -74,7 +76,8 @@ def test_source_binding_does_not_remove_a_stop_or_verify_ambiguous_percent_or_en
         assert validate_target_study_candidate(text, CANDIDATE) is None
 
 
-def test_actual_handler_uses_existing_study_receipt_and_provider_without_financial_events(db_session, monkeypatch):
+@pytest.mark.parametrize("auto_open", [False, True])
+def test_actual_handler_uses_existing_study_receipt_and_provider_without_financial_events(db_session, monkeypatch, auto_open):
     import asyncio
     from inspect import unwrap
     from types import SimpleNamespace
@@ -84,7 +87,7 @@ def test_actual_handler_uses_existing_study_receipt_and_provider_without_financi
     from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
     from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
     from capitalguard.infrastructure.db.models import (
-        ChannelCatalog, HistoricalForwardReceipt, HistoricalReplayRun, HistoricalSignal, HistoricalSignalEvent,
+        Channel, ChannelCatalog, HistoricalForwardReceipt, HistoricalImportBatch, HistoricalReplayRun, HistoricalSignal, HistoricalSignalEvent,
         HistoricalSignalMaterialization,
     )
     from capitalguard.infrastructure.db.repository import UserRepository
@@ -92,17 +95,25 @@ def test_actual_handler_uses_existing_study_receipt_and_provider_without_financi
 
     owner = UserRepository(db_session).find_or_create(telegram_id=913821, first_name="Target study fixture")
     channel = Chat(-100913821, "channel", title="Target study fixture")
-    db_session.add(ChannelCatalog(telegram_channel_id=channel.id, channel_code="TARGET-TEST", public_ref="TARGET-TEST", title="Fixture"))
+    catalog = ChannelCatalog(telegram_channel_id=channel.id, channel_code="TARGET-TEST", public_ref="TARGET-TEST", title="Fixture")
+    db_session.add(catalog)
     db_session.flush()
     intake = FrictionlessIngestionService()
-    source = intake.discover_source(db_session, telegram_channel_id=channel.id, title="Fixture", username=None, discovered_by_user_id=owner.id)
-    batch = intake.start_or_reuse_auto_batch(db_session, source=source, requested_by_user_id=owner.id)
+    if auto_open:
+        db_session.add(Channel(analyst_id=owner.id, channel_catalog_id=catalog.id, telegram_channel_id=channel.id, is_active=True))
+        db_session.flush()
+        batch = None
+    else:
+        source = intake.discover_source(db_session, telegram_channel_id=channel.id, title="Fixture", username=None,
+                                        discovered_by_user_id=owner.id)
+        batch = intake.start_or_reuse_auto_batch(db_session, source=source, requested_by_user_id=owner.id)
     message = SimpleNamespace(chat_id=owner.telegram_user_id, message_id=31, text=SOURCE, caption=None, date=T0,
                               edit_date=None, reply_to_message=None, photo=None, reply_text=AsyncMock(),
                               forward_origin=MessageOriginChannel(T0, channel, 78))
     update = SimpleNamespace(message=message, effective_chat=SimpleNamespace(type="private"))
-    context = SimpleNamespace(user_data={h.AUTO_BATCH_KEY: batch.id})
-    h._auto_slots(context)[batch.id] = {"last_ts": h.time.monotonic()}
+    context = SimpleNamespace(user_data={h.AUTO_BATCH_KEY: batch.id} if batch is not None else {})
+    if batch is not None:
+        h._auto_slots(context)[batch.id] = {"last_ts": h.time.monotonic()}
     async def read(_text):
         return {"status": "error", "error_code": "historical_target_observation", "historical_target_observation": CANDIDATE}
     transport = Mock(return_value=read)
@@ -118,7 +129,13 @@ def test_actual_handler_uses_existing_study_receipt_and_provider_without_financi
     monkeypatch.setattr(h, "_queue_direct_intake_result", output)
     asyncio.run(unwrap(h.direct_historical_forward_handler)(update, context, db_session, owner))
     receipt = db_session.scalar(select(HistoricalForwardReceipt))
-    assert receipt is not None and receipt.batch_id == batch.id and receipt.validation_status == "TARGET_STUDY"
+    assert receipt is not None and receipt.validation_status == "TARGET_STUDY"
+    if auto_open:
+        batch = db_session.get(HistoricalImportBatch, receipt.batch_id)
+        assert batch.requested_by_user_id == owner.id and batch.metadata_json["discovery_source"] == "PREAUTHORIZED_PRIVATE_STUDY"
+        assert batch.metadata_json["source_title"] is None and catalog.title == "Fixture"
+    else:
+        assert receipt.batch_id == batch.id
     assert receipt.metadata_json["target_observation_terms"] == CANDIDATE
     transport.assert_called_once_with("https://fixture.test", owner.id, ai_only=True, historical_study=True)
     materialize.assert_not_awaited()
@@ -165,9 +182,72 @@ def test_existing_ai_api_carries_partial_terms_only_for_the_opted_in_historical_
         assert reply.status == "error" and reply.data is None
         if enabled:
             assert reply.error_code == "historical_target_observation"
-            assert reply.historical_target_observation.model_dump() == CANDIDATE
+            assert reply.historical_target_observation.model_dump(exclude_none=True) == CANDIDATE
         else:
             assert reply.error_code == "no_signal" and reply.historical_target_observation is None
     assert fake_post.await_count == 2
     first, second = [c.args[2]["messages"][0]["content"] for c in fake_post.await_args_list]
     assert "historical_target_observation" not in first and "historical_target_observation" in second
+
+
+STOPPED_SOURCE = "#TESTUSDT LONG SPOT\nEntry: 100\nStop: 90\nTarget price move: 10%"
+STOPPED_CANDIDATE = {**CANDIDATE, "stop_state": "STATED", "stop_loss": "90", "targets": [CANDIDATE["targets"][0]]}
+
+
+def test_strict_stopped_relative_basis_refuses_conditional_or_before_fill_stop():
+    from capitalguard.application.services.historical_target_observations import prove_stopped_relative_basis
+    from capitalguard.application.services.historical_target_study_contract import validate_target_study_candidate
+
+    assert validate_target_study_candidate(STOPPED_SOURCE, STOPPED_CANDIDATE) == STOPPED_CANDIDATE
+    assert validate_target_study_candidate(STOPPED_SOURCE.replace("Stop: 90", "Stop: 90 on 4h close"), STOPPED_CANDIDATE) is None
+    bars = [bar(0, 105, 106, 104, 105), bar(1, 97, 105, 96, 105), bar(2, 105, 108, 103, 107)]
+    base = dict(terms=STOPPED_CANDIDATE, decision_time=T0, evidence_as_of=T0 + timedelta(minutes=3),
+                replay_end=T0 + timedelta(minutes=3), interval="1m", coverage="FULL")
+    proof = prove_stopped_relative_basis(candles=bars, **base)
+    assert proof["entry_price"] == "97" and proof["effective_target"] == "106.7" and proof["distance_pct"] == "10"
+    assert prove_stopped_relative_basis(candles=[bars[0], bar(1, 105, 108, 89, 104), bars[2]], **base) is None
+    assert prove_stopped_relative_basis(candles=[bars[0], bar(1, 105, 112, 99, 104), bars[2]], **base) is None
+
+
+def test_existing_owned_provider_and_strict_g5_g6_materialize_only_bound_stopped_percent(db_session):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from sqlalchemy import select
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
+    from capitalguard.application.services.historical_forwarding_service import ForwardedMessageInput, HistoricalForwardingService
+    from capitalguard.domain.coverage import calculate_historical_coverage
+    from capitalguard.infrastructure.db.models import HistoricalSignal, HistoricalSignalEvent, HistoricalSignalMaterialization
+    from capitalguard.infrastructure.db.repository import UserRepository
+
+    owner = UserRepository(db_session).find_or_create(telegram_id=913822, first_name="Relative fixture")
+    intake = FrictionlessIngestionService()
+    source = intake.discover_source(db_session, telegram_channel_id=-100913822, title="Relative fixture", username=None, discovered_by_user_id=owner.id)
+    batch = intake.start_or_reuse_auto_batch(db_session, source=source, requested_by_user_id=owner.id)
+    message = ForwardedMessageInput(receiver_chat_id=owner.telegram_user_id, receiver_message_id=33, forwarding_user_id=owner.id,
+                                     source_chat_id=source.telegram_channel_id, source_message_id=79, source_origin_type="CHANNEL",
+                                     source_message_timestamp=T0, raw_text=STOPPED_SOURCE)
+    receipt = intake.stage_direct_message(db_session, batch_id=batch.id, message=message)
+    receipt.validation_status = "TARGET_STUDY"
+    receipt.metadata_json = dict(receipt.metadata_json or {}, target_observation_terms=STOPPED_CANDIDATE,
+                                 channel_message_classification={"kind": "PERCENT_TARGET"})
+    candles = [bar(0, 105, 106, 104, 105), bar(1, 97, 105, 96, 105), bar(2, 105, 107, 103, 106),
+               bar(3, 106, 107, 104, 106)]
+    end = T0 + timedelta(minutes=3)
+    coverage = calculate_historical_coverage(requested_start=T0, requested_end=end, interval=timedelta(minutes=1),
+                                             candle_times=[c.open_time for c in candles])
+    provider = SimpleNamespace(fetch_with_coverage=Mock(return_value=(candles, "fixture", coverage)))
+    service = HistoricalForwardingService()
+    kwargs = dict(batch_id=batch.id, replay_end=end, provider=provider)
+    first = service.auto_progress_canonical_batch(db_session, **kwargs)
+    report = first["items"][0]["target_study"]
+    assert report["mode"] == "RELATIVE_WITH_STOP" and report["status"] == "MEASURED", report
+    assert report["stop_price"] == "90" and report["entry_price"] == "97" and report["targets"][0]["price"] == "106.7"
+    signal = db_session.scalar(select(HistoricalSignal))
+    assert signal.stop_loss == D(90) and signal.entry == D(100)
+    assert signal.targets[0]["relative_basis"]["distance_pct"] == "10"
+    materialized = db_session.scalar(select(HistoricalSignalMaterialization))
+    assert materialized.provenance_json["relative_target_basis"]["entry_price"] == "97"
+    events = db_session.scalars(select(HistoricalSignalEvent).order_by(HistoricalSignalEvent.id)).all()
+    assert [(e.event_type, e.price) for e in events] == [("ACTIVATED", D(97)), ("TP1", D("106.7"))]
+    assert service.auto_progress_canonical_batch(db_session, **kwargs)["items"][0]["target_study"] == report
+    assert provider.fetch_with_coverage.call_count == 1

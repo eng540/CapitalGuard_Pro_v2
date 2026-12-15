@@ -1088,11 +1088,13 @@ class HistoricalForwardingService:
                 return False
         return True
 
-    def _measure_target_study_receipt(self, receipt, *, end, limit, provider):
+    def _measure_target_study_receipt(self, session, *, batch, receipt, end, limit, provider):
         from .historical_target_study_contract import target_terms, validate_target_study_candidate
-        from .historical_target_observations import measure_targets_without_stop
+        from .historical_target_observations import measure_targets_without_stop, prove_stopped_relative_basis
         default = {"mode": "TARGET_ONLY", "risk": None, "included_in_full_hit": False, "targets": []}
         terms = validate_target_study_candidate(receipt.raw_text, (receipt.metadata_json or {}).get("target_observation_terms"))
+        if terms and terms.get("stop_state") == "STATED":
+            default = {"mode": "RELATIVE_WITH_STOP", "stop_price": terms["stop_loss"], "targets": []}
         start = self._utc(receipt.source_message_timestamp)
         as_of = datetime.now(timezone.utc)
         to = min(end, as_of)
@@ -1107,16 +1109,78 @@ class HistoricalForwardingService:
             if provider is None:
                 from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
                 provider = BinanceHistoricalOhlcvProvider(max_pages=1)
-            bars, _, coverage = provider.fetch_with_coverage(
+            bars, endpoint, coverage = provider.fetch_with_coverage(
                 asset=terms["asset"], market=terms["market"], interval="1m", start=start, end=to, limit=limit,
             )
+            coverage_label = getattr(getattr(coverage, "status", None), "value", None)
+            if terms.get("stop_state") == "STATED":
+                basis = prove_stopped_relative_basis(terms=terms, candles=bars, decision_time=start, replay_end=to,
+                                                     evidence_as_of=as_of, interval="1m", coverage=coverage_label)
+                if basis is None:
+                    return {**default, "status": "UNVERIFIABLE", "reason": "ENTRY_STOP_TARGET_ORDER_UNVERIFIED"}
+                return self._run_verified_relative_study(session, batch=batch, receipt=receipt, terms=terms, basis=basis,
+                                                         bars=bars, coverage=coverage, endpoint=endpoint, start=start, end=to, limit=limit)
             return measure_targets_without_stop(
                 asset=terms["asset"], market=terms["market"], side=terms["side"], planned_entry=terms["entry"],
                 targets=target_terms(terms), decision_time=start, replay_end=to, evidence_as_of=as_of,
-                interval="1m", coverage=getattr(getattr(coverage, "status", None), "value", None), candles=bars,
+                interval="1m", coverage=coverage_label, candles=bars,
             )
         except Exception:
             return {**default, "status": "UNVERIFIABLE", "reason": "MARKET_EVIDENCE_UNAVAILABLE"}
+
+    def _run_verified_relative_study(self, session, *, batch, receipt, terms, basis, bars, coverage, endpoint, start, end, limit):
+        """Commit the existing G4/G5/G6 sequence atomically using one fetched set of candles."""
+        from .historical_adjudication_service import HistoricalAdjudicationService
+
+        class ReuseClosedEvidence:
+            def fetch_with_coverage(self, **request):
+                if (str(request.get("asset", "")).upper() != terms["asset"]
+                        or str(request.get("market", "")).upper() != terms["market"]
+                        or request.get("interval") != "1m" or request.get("start") != start or request.get("end") != end):
+                    raise HistoricalSignalValidationError("Relative replay requested different market evidence")
+                return bars, endpoint, coverage
+
+        with session.begin_nested():
+            revision = self.message_foundation_service.record_receipt(session, receipt=receipt)
+            candidate_draft = HistoricalAdjudicationService().adjudicate(session, revision_id=revision.id)
+            if (candidate_draft.status not in {"DRAFT", "REVIEW_REQUIRED"} or candidate_draft.related_draft_id is not None
+                    or candidate_draft.reviewed_by_user_id is not None
+                    or self.materialization_service._flatten_candidate_ids(candidate_draft.evidence_chain_json)):
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_EXISTING_REVIEW")
+            candidate_draft.status = "ACCEPTED"
+            candidate_draft.override_json = {"policy": "HISTORICAL_RELATIVE_STUDY_V1", "actor_type": "SYSTEM_POLICY", "live_activation": False}
+            candidate_draft.reviewed_at = datetime.now(timezone.utc)
+            receipt.validation_status = "STAGED"
+            evidence = self.evidence_ingestion_service.ingest_automatic_forward_receipt(
+                session, batch_id=batch.id, receipt=receipt, policy_version="HISTORICAL_RELATIVE_STUDY_V1",
+            )
+            if evidence is None:
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_EVIDENCE_REQUIRED")
+            revision.evidence_id = evidence.id
+            signal = self.materialization_service.materialize(session, draft_id=candidate_draft.id, verified_relative_basis=basis)
+            materialization = session.scalar(select(HistoricalSignalMaterialization).where(
+                HistoricalSignalMaterialization.draft_id == candidate_draft.id,
+            ))
+            if materialization is None:
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_DRAFT_NOT_MATERIALIZED")
+            replay = self.replay_service.replay_g6(session, signal_id=signal.id, materialization_id=materialization.id,
+                                                   start=start, replay_end=end, interval="1m", limit=limit,
+                                                   provider=ReuseClosedEvidence())
+            if replay.get("status") in ("FAILED", "REPLAY_FAILED"):
+                raise HistoricalSignalValidationError("Relative replay could not use its existing candle evidence")
+            events = list(replay.get("events") or [])
+            target = next((e for e in events if e.event_type == "TP1" and e.replay_status == "VERIFIED"), None)
+            stop = next((e for e in events if e.event_type == "SL" and e.replay_status == "VERIFIED"), None)
+            ambiguous = any(e.event_type == "AMBIGUOUS" or e.replay_status != "VERIFIED" for e in events)
+            report = {
+                "mode": "RELATIVE_WITH_STOP", "status": "MEASURED", "stop_price": terms["stop_loss"],
+                "entry_price": basis["entry_price"], "distance_pct": basis["distance_pct"],
+                "targets": [{"index": 1, "price": basis["effective_target"], "status":
+                             "ORDER_UNVERIFIABLE" if ambiguous else "OBSERVED" if target is not None else
+                             "STOP_BEFORE_TARGET" if stop is not None else "NOT_OBSERVED_IN_WINDOW"}],
+                "replay_status": replay.get("status"),
+            }
+        return report
 
     def auto_progress_canonical_batch(
         self,
@@ -1195,7 +1259,12 @@ class HistoricalForwardingService:
                 "review_required": existing_summary.get("review_required", 0),
                 "failed": existing_summary.get("failed", 0),
                 "partial": existing_summary.get("partial", 0),
-                "items": [attach_receipt_classification(item) for item in existing_summary.get("items", [])],
+                "items": [attach_receipt_classification(item) for item in existing_summary.get("items", [])] + [
+                    attach_receipt_classification({"receipt_id": receipt.id, "status": TARGET_STUDY,
+                                                   "target_study": receipt.metadata_json["target_study_result"]["result"]})
+                    for receipt in observed.values() if receipt.validation_status == "INGESTED"
+                    and ((receipt.metadata_json or {}).get("target_study_result") or {}).get("result", {}).get("mode") == "RELATIVE_WITH_STOP"
+                ],
                 "channel_message_cohort": classification_summary(),
             }
         items: list[dict[str, Any]] = []
@@ -1208,19 +1277,30 @@ class HistoricalForwardingService:
 
         duplicate_count = 0
         for receipt in receipts:
+            stored_report = ((receipt.metadata_json or {}).get("target_study_result") or {}).get("result")
+            if (receipt.validation_status == "INGESTED" and receipt.id in observed and isinstance(stored_report, dict)
+                    and stored_report.get("mode") == "RELATIVE_WITH_STOP"):
+                items.append({"receipt_id": receipt.id, "status": TARGET_STUDY, "target_study": stored_report})
+                continue
             if receipt.validation_status == TARGET_STUDY and receipt.id in observed:
-                # Dedicated read-only evidence: no G5 signal, no HistoricalSignalEvent,
-                # no performance/ranking path or watch offer is reached.
+                # Target-only is read-only; a source-explicit stopped percentage
+                # can use the same strict G5/G6 path only after deterministic proof.
                 answer = (receipt.metadata_json or {}).get("target_study_result")
                 window = min(end, datetime.now(timezone.utc)).replace(second=0, microsecond=0).isoformat()
                 if isinstance(answer, dict) and answer.get("window_minute") == window:
                     report = answer["result"]
                 elif zones_budget <= 0:
-                    report = {"mode": "TARGET_ONLY", "risk": None, "included_in_full_hit": False, "targets": [],
-                              "status": "UNVERIFIABLE", "reason": "HISTORICAL_EVIDENCE_BUDGET"}
+                    manual = (receipt.metadata_json or {}).get("target_observation_terms") or {}
+                    report = ({"mode": "RELATIVE_WITH_STOP", "stop_price": manual.get("stop_loss"), "targets": []}
+                              if manual.get("stop_state") == "STATED" else
+                              {"mode": "TARGET_ONLY", "risk": None, "included_in_full_hit": False, "targets": []})
+                    report.update(status="UNVERIFIABLE", reason="HISTORICAL_EVIDENCE_BUDGET")
                 else:
                     zones_budget -= 1
-                    report = self._measure_target_study_receipt(receipt, end=end, limit=limit, provider=provider)
+                    report = self._measure_target_study_receipt(session, batch=batch, receipt=receipt, end=end, limit=limit, provider=provider)
+                    if report.get("mode") == "RELATIVE_WITH_STOP" and receipt.validation_status == "INGESTED":
+                        progressed += 1
+                        replay_statuses.append(report.get("replay_status") or "COMPLETED_UNVERIFIABLE")
                     if report.get("status") in {"MEASURED", "ENTRY_NOT_OBSERVED"}:
                         receipt.metadata_json = dict(receipt.metadata_json or {}, target_study_result={"window_minute": window, "result": report})
                 items.append({"receipt_id": receipt.id, "status": TARGET_STUDY, "target_study": report})

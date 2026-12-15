@@ -1029,7 +1029,14 @@ def _historical_claim_study_display(items) -> str:
 
 
 def _target_study_display(report: dict) -> str:
-    lines = ["<b>دراسة الأهداف فقط</b>", "لا وقف مذكور: الخطر غير محدّد. لا تدخل النتيجة في الإصابة الكاملة أو الأداء."]
+    if report.get("mode") == "RELATIVE_WITH_STOP":
+        lines = ["<b>محاكاة هدف نسبي مع وقف</b>"]
+        if report.get("stop_price"):
+            lines.append("الوقف المكتوب: <code>" + escape(str(report["stop_price"])) + "</code>")
+        if report.get("distance_pct"):
+            lines.append("المسافة المكتوبة من الدخول: <code>" + escape(str(report["distance_pct"])) + "%</code>")
+    else:
+        lines = ["<b>دراسة الأهداف فقط</b>", "لا وقف مذكور: الخطر غير محدّد. لا تدخل النتيجة في الإصابة الكاملة أو الأداء."]
     if report.get("entry_price"):
         lines.append("الدخول المثبت: <code>" + escape(str(report["entry_price"])) + "</code>")
     if report.get("status") == "ENTRY_NOT_OBSERVED":
@@ -1037,7 +1044,8 @@ def _target_study_display(report: dict) -> str:
     elif report.get("status") != "MEASURED":
         lines.append("لا تتوفر أدلة شموع مكتملة تكفي لقياس الأهداف في هذه النافذة.")
     status = {"OBSERVED": "رُصد الهدف بعد الدخول", "ORDER_UNVERIFIABLE": "ترتيب الدخول والهدف غير مثبت",
-              "NOT_OBSERVED_IN_WINDOW": "لم يُرصد في النافذة", "INVALID_FOR_VERIFIED_FILL": "لا يصلح لسعر الدخول المثبت"}
+              "NOT_OBSERVED_IN_WINDOW": "لم يُرصد في النافذة", "INVALID_FOR_VERIFIED_FILL": "لا يصلح لسعر الدخول المثبت",
+              "STOP_BEFORE_TARGET": "بلغ الوقف قبل الهدف"}
     for row in report.get("targets") or []:
         label = status.get(row.get("status"), "غير قابل للتحقق")
         price = " <code>" + escape(str(row["price"])) + "</code>" if row.get("price") else ""
@@ -1390,8 +1398,13 @@ async def direct_historical_forward_handler(
         and history_batch.source_kind == HistoricalForwardingService.SOURCE_KIND
         and (history_batch.metadata_json or {}).get("mode") == "AUTO"
         and (history_batch.metadata_json or {}).get("source_chat_id") == details["source_chat_id"]
-        and isinstance(details["origin"], MessageOriginChannel)
+        and isinstance(details.get("origin"), MessageOriginChannel)
         and not (forwarded_input.metadata or {}).get("media")
+    )
+    preauthorized_auto_study = bool(
+        not history_scope and isinstance(details.get("origin"), MessageOriginChannel)
+        and not (forwarded_input.metadata or {}).get("media") and forwarded_input.raw_text
+        and FrictionlessIngestionService().preauthorized_study_source(db_session, message=forwarded_input) is not None
     )
     if HistoricalForwardingService().is_finished_single_redelivery(db_session, forwarded_input):
         # A previous SINGLE transaction already owns this exact receiver update.
@@ -1438,7 +1451,7 @@ async def direct_historical_forward_handler(
                 decision = RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "ai_service", {}, "AI_PROVIDER_UNAVAILABLE")
                 live_rec = None
             else:
-                _study = {"historical_study": True} if history_scope else {}
+                _study = {"historical_study": True} if history_scope or preauthorized_auto_study else {}
                 _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True, **_study))
                 decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call, **_study)
                 _market_entry = None
@@ -1523,18 +1536,22 @@ async def direct_historical_forward_handler(
             # study can retain a minimal receipt. Generic NON_SIGNAL can also mean
             # ambiguous input; it does not establish this classification.
             if (decision.outcome == NON_SIGNAL and decision.failure_class == "AI_NON_TRADE_ANALYSIS"
-                    and isinstance(details["origin"], MessageOriginChannel)):
+                    and isinstance(details.get("origin"), MessageOriginChannel)):
                 study_id = context.user_data.get(BATCH_KEY) or _reusable_auto_batch(context)
-                if study_id:
-                    try:
+                try:
+                    if study_id:
                         receipt = HistoricalForwardingService().stage_clean_analysis(
                             db_session, batch_id=study_id, message=forwarded_input,
                         )
-                    except HistoricalSignalValidationError:
-                        receipt = None  # existing identity/cap restriction; retain nothing
-                    if receipt is not None:
-                        await _acknowledge_classified_analysis(db_session, message)
-                        return
+                    elif preauthorized_auto_study:
+                        receipt = FrictionlessIngestionService().stage_preauthorized_clean_analysis(db_session, message=forwarded_input)
+                    else:
+                        receipt = None
+                except HistoricalSignalValidationError:
+                    receipt = None  # existing identity/cap restriction; retain nothing
+                if receipt is not None:
+                    await _acknowledge_classified_analysis(db_session, message)
+                    return
             await _reject_unstaged(message, decision.outcome, decision.failure_class)
             return
     image_result = None
@@ -1661,10 +1678,12 @@ async def direct_historical_forward_handler(
             )
             market_data_available = current_price is not None
             market_snapshot_time = datetime.now(timezone.utc)
+    study_auto_open = bool(preauthorized_auto_study and decision is not None and decision.outcome == TARGET_OBSERVATION)
     batch, receipt, created = service.stage_owned_direct_intake(
-        db_session, message=forwarded_input, existing_batch_id=_reusable_auto_batch(context),
+        db_session, message=forwarded_input, existing_batch_id=None if study_auto_open else _reusable_auto_batch(context),
         parsed_payload=parsed_payload, current_price=current_price,
         market_data_available=market_data_available, market_snapshot_time=market_snapshot_time,
+        **({"preauthorized_study": True} if decision is not None and decision.outcome == TARGET_OBSERVATION else {}),
     )
     if not created:
         return
@@ -1672,7 +1691,7 @@ async def direct_historical_forward_handler(
         from capitalguard.application.services.historical_channel_classification import TARGET_STUDY
         from capitalguard.application.services.historical_target_study_contract import validate_target_study_candidate
         confirmed = validate_target_study_candidate(forwarded_input.raw_text, decision.data)
-        if (not history_scope or batch.id != direct_study_batch or receipt.validation_status != "STAGED"
+        if ((not study_auto_open and (not history_scope or batch.id != direct_study_batch)) or receipt.validation_status != "STAGED"
                 or receipt.forwarding_user_id != db_user.id or receipt.source_chat_id != details["source_chat_id"]
                 or confirmed is None):
             raise HistoricalSignalValidationError("Target observation study scope could not be verified")

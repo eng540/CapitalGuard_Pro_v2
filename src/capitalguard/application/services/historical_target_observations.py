@@ -122,3 +122,58 @@ def measure_targets_without_stop(
                                 "ORDER_UNVERIFIABLE" if unsure else "NOT_OBSERVED_IN_WINDOW"),
                      "observed_candle_open": when, "earlier_same_bar_uncertain": unsure})
     return {**base, "status": "MEASURED", "entry_price": format(fill[1], "f"), "entry_candle_open": fill[2].isoformat(), "targets": rows}
+
+
+def prove_stopped_relative_basis(*, terms: dict, candles: Sequence[Any], decision_time: datetime,
+                                 replay_end: datetime, evidence_as_of: datetime, interval: str, coverage: str) -> dict | None:
+    """Choose a proved relative price basis off the *same* candles the G6 writer will see.
+
+    No price is materialized for a stop reached before activation or ambiguous
+    entry/stop/target ordering in the entry candle.
+    """
+    if terms.get("stop_state") != "STATED" or len(terms.get("targets") or []) != 1:
+        return None
+    term = terms["targets"][0]
+    if term.get("unit") != "PRICE_MOVE_PCT":
+        return None
+    stop = _positive(terms.get("stop_loss"))
+    if stop is None:
+        return None
+    target = TargetTerm("PRICE_MOVE_PCT", _positive(term.get("value")))
+    try:
+        observation = measure_targets_without_stop(
+            asset=terms["asset"], market=terms["market"], side=terms["side"], planned_entry=terms["entry"],
+            targets=[target], decision_time=decision_time, replay_end=replay_end, evidence_as_of=evidence_as_of,
+            interval=interval, coverage=coverage, candles=candles,
+        )
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    if observation.get("status") != "MEASURED":
+        return None
+    fill = _positive(observation.get("entry_price"))
+    if fill is None or (fill <= stop if terms["side"] == "LONG" else fill >= stop):
+        return None
+    derived = target_price_from_entered_price(fill, terms["side"], target)
+    if derived is None:
+        return None
+    # Require stop and target geometry to remain valid in the existing strict
+    # plan schema. Extreme gap conversions inside the original planned-entry
+    # band are unserved, not normalized back to the written entry.
+    entry = _positive(terms["entry"])
+    if (derived <= entry) if terms["side"] == "LONG" else (derived >= entry):
+        return None
+    side = terms["side"]
+    fill_bar = observation["entry_candle_open"]
+    for bar in sorted(candles, key=lambda bar: bar.open_time):
+        if bar.open_time < decision_time:
+            continue
+        crosses_stop = HistoricalMarketReplayService._candle_stop_hit(side, bar, stop)
+        if crosses_stop:
+            return None  # prior or same-bar stop needs a stronger basis; do not guess order
+        if bar.open_time.isoformat() == fill_bar:
+            if observation["targets"][0].get("earlier_same_bar_uncertain"):
+                return None
+            return {"version": "VERIFIED_ENTRY_PERCENT_V1", "entry_price": format(fill, "f"),
+                    "entry_candle_open": fill_bar, "distance_pct": format(target.value, "f"),
+                    "effective_target": format(derived, "f"), "interval": interval, "study_end": replay_end.isoformat()}
+    return None

@@ -158,3 +158,47 @@ def test_classified_analysis_acknowledgement_after_own_receipt_commit_only(db_se
         with pytest.raises(RuntimeError, match="Synthetic commit failure"):
             asyncio.run(handler(update, None))
         assert observed == ["SAFE_FAILURE"]
+
+
+def test_first_analysis_autoopens_only_existing_explicit_same_owner_binding_and_stores_no_body(db_session):
+    from dataclasses import replace
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
+    from capitalguard.application.services.historical_forwarding_service import ForwardedMessageInput
+    from capitalguard.infrastructure.db.models import Channel, HistoricalImportBatch, HistoricalShadowChannel, TemporalForwardDecision
+    from capitalguard.application.services.historical_purge_service import partial_dry_run, partial_execute
+
+    owner = UserRepository(db_session).find_or_create(telegram_id=913831, first_name="Linked fixture")
+    unrelated = UserRepository(db_session).find_or_create(telegram_id=913832, first_name="Different fixture")
+    catalog = ChannelCatalog(telegram_channel_id=-100913831, channel_code="LINK-TEST", public_ref="LINK-TEST", title="Existing label")
+    db_session.add(catalog)
+    db_session.flush()
+    message = ForwardedMessageInput(receiver_chat_id=owner.telegram_user_id, receiver_message_id=3, forwarding_user_id=owner.id,
+                                    source_chat_id=catalog.telegram_channel_id, source_message_id=91, source_origin_type="CHANNEL",
+                                    source_message_timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                                    raw_text="Market analysis: broad weakness", metadata={"source_title": "Do not store"})
+    intake = FrictionlessIngestionService()
+    assert intake.stage_preauthorized_clean_analysis(db_session, message=message) is None  # global catalog is not permission
+    binding = Channel(analyst_id=unrelated.id, channel_catalog_id=catalog.id, telegram_channel_id=catalog.telegram_channel_id, is_active=True)
+    db_session.add(binding)
+    db_session.flush()
+    assert intake.stage_preauthorized_clean_analysis(db_session, message=message) is None
+    binding.analyst_id, binding.is_active = owner.id, False
+    db_session.flush()
+    assert intake.stage_preauthorized_clean_analysis(db_session, message=message) is None
+    assert db_session.scalar(select(func.count()).select_from(HistoricalImportBatch)) == 0
+    binding.is_active = True
+    db_session.flush()
+    receipt = intake.stage_preauthorized_clean_analysis(db_session, message=message)
+    assert receipt is not None and receipt.raw_text is None and receipt.validation_status == "CLASSIFIED_ONLY"
+    assert receipt.metadata_json == {"channel_message_classification": {"kind": "ANALYSIS_WITHOUT_NUMBERS"}}
+    assert intake.stage_preauthorized_clean_analysis(db_session, message=replace(message, receiver_message_id=4)).id == receipt.id
+    batch = db_session.get(HistoricalImportBatch, receipt.batch_id)
+    assert batch.requested_by_user_id == owner.id and batch.metadata_json["source_title"] is None
+    assert catalog.title == "Existing label"
+    for model in (HistoricalShadowChannel, TemporalForwardDecision, HistoricalMessageRevision, HistoricalSignal, HistoricalReplayRun):
+        assert db_session.scalar(select(func.count()).select_from(model)) == 0
+    preview = HistoricalForwardingService().preview_batch(db_session, batch_id=batch.id)
+    assert preview.channel_message_cohort["observed_messages"] == 1
+    assert partial_dry_run(db_session, [message.source_message_id])["total"] == 1
+    partial_execute(db_session, [message.source_message_id], expected_total=1, stamp="first_analysis_fixture")
+    assert HistoricalForwardingService().preview_batch(db_session, batch_id=batch.id).channel_message_cohort["observed_messages"] == 0
