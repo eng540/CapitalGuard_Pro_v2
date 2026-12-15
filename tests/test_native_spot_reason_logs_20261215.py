@@ -1,4 +1,5 @@
 import logging
+import re
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -14,7 +15,7 @@ from capitalguard.infrastructure.db.native_spot_probe_gate import PostgresSpotPr
     ('no_match', 'committed_no_match', False), ('match', 'committed_match', True),
     ('sql', 'sql_failed_before_commit', False), ('commit', 'commit_unconfirmed', False),
 ])
-def test_gate_keeps_its_contract_and_logs_only_fixed_transitions(caplog, fault, expected, matched):
+def test_gate_keeps_its_contract_and_logs_fixed_claim_results(caplog, fault, expected, matched):
     conn = MagicMock()
     conn.execute.return_value.scalar_one_or_none.return_value = 1 if fault != 'no_match' else None
     if fault == 'sql':
@@ -30,10 +31,37 @@ def test_gate_keeps_its_contract_and_logs_only_fixed_transitions(caplog, fault, 
     with caplog.at_level(logging.INFO, logger=log.name):
         assert (gate.claim() is not None) is matched
         assert (gate.claim() is not None) is matched
-    assert [r.getMessage() for r in caplog.records if r.name == log.name] == [
+    rows = [r.getMessage() for r in caplog.records if r.name == log.name]
+    assert rows[:-1] == [
         f'native_spot gate operation=claim outcome={expected}',
         *(['native_spot gate operation=post_nonmatch_snapshot outcome=row_missing'] if fault == 'no_match' else []),
     ]
+    snapshot = 'row_missing' if fault == 'no_match' else 'not_sampled'
+    assert re.fullmatch(fr'native_spot gate operation=claim_check outcome={expected} snapshot={snapshot} '
+                        r'checked_at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00', rows[-1])
+    assert 'sensitive' not in caplog.text
+
+
+def test_periodic_log_sink_failure_keeps_successful_gate_claim(monkeypatch):
+    conn = MagicMock()
+    conn.execute.return_value.scalar_one_or_none.return_value = 1
+
+    @contextmanager
+    def tx():
+        yield conn
+
+    attempted = []
+
+    def bad_periodic_sink(template, *args):
+        if 'operation=claim_check' in template:
+            attempted.append(True)
+            raise OSError('fixture log sink unavailable')
+
+    gate = PostgresSpotProbeGate(SimpleNamespace(dialect=SimpleNamespace(name='postgresql'), begin=tx))
+    monkeypatch.setattr(log, 'info', bad_periodic_sink)
+    assert gate.claim() is not None
+    assert gate.claim() is not None
+    assert len(attempted) == 1
 
 
 @pytest.mark.asyncio

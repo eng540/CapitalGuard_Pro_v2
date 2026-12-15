@@ -185,7 +185,13 @@ async def test_unconfirmed_observation_handoff_never_contacts_provider(gate, mon
 ])
 def test_committed_nonmatch_snapshot_is_read_only_and_never_promotes_attempt(gate, caplog, monkeypatch, shape, expected):
     import logging
-    from capitalguard.infrastructure.db.native_spot_probe_gate import log
+    import re
+    from types import SimpleNamespace
+    from capitalguard.infrastructure.db import native_spot_probe_gate as gate_module
+
+    log = gate_module.log
+    clock = [100.0]
+    monkeypatch.setattr(gate_module, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
 
     def contents():
         with gate.engine.connect() as c:
@@ -204,12 +210,23 @@ def test_committed_nonmatch_snapshot_is_read_only_and_never_promotes_attempt(gat
     monkeypatch.setattr(gate, "_read_nonmatch_snapshot", recorded)
     with caplog.at_level(logging.INFO, logger=log.name):
         assert gate.claim() is None
+        clock[0] = 399.999
         assert gate.claim() is None
-    assert contents() == before and len(calls) == 1
-    assert [r.message for r in caplog.records if r.name == log.name] == [
+        assert len(calls) == 1
+        clock[0] = 400.0
+        assert gate.claim() is None
+        assert gate.claim() is None
+    assert contents() == before and len(calls) == 2
+    rows = [r.message for r in caplog.records if r.name == log.name]
+    assert rows[:2] == [
         'native_spot gate operation=claim outcome=committed_no_match',
         f'native_spot gate operation=post_nonmatch_snapshot outcome={expected}',
     ]
+    assert len(rows) == 4  # one transition each, two bounded samples of the repeated decision
+    assert all(re.fullmatch(fr'native_spot gate operation=claim_check outcome=committed_no_match snapshot={expected} '
+                            r'checked_at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00', row)
+               for row in rows[2:])
+    assert 'fixture-secret' not in caplog.text
 
 
 @pytest.mark.asyncio
