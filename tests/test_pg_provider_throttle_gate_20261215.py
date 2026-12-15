@@ -110,6 +110,7 @@ def test_wait_is_observed_by_an_actual_separate_process(s, factory):
     # from DATABASE_URL) observes it: the restart case with no shared memory at all.
     ProviderThrottleStore(session_factory=factory).record_wait(600, "HTTP 429")
     env = dict(os.environ)
+    env.pop("PROVIDER_THROTTLE_ALLOW_MISSING_TABLE", None)   # production-like: no fixture opt-out
     env["DATABASE_URL"] = os.environ["CG_TEST_PG_URL"]
     env["PYTHONPATH"] = "src"
     code = (

@@ -13,6 +13,9 @@ os.environ["TELEGRAM_BOT_TOKEN"] = "123:fake_token"
 os.environ["ENV"] = "test"
 # Legacy candidate-row fixtures predate the one-reading rule; tests of the rule itself set this to "1" (owner 59622091).
 os.environ.setdefault("HISTORICAL_REQUIRE_AI_READING", "0")
+# Test fixtures run on databases that may predate the provider-throttle migration; this opt-out
+# exists only for such fixtures and is never set in a serving deployment.
+os.environ.setdefault("PROVIDER_THROTTLE_ALLOW_MISSING_TABLE", "1")
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker

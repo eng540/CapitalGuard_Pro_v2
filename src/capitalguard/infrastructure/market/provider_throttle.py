@@ -7,6 +7,7 @@ and other workers. Never stores payloads - only the wait and its coarse reason c
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger(__name__)
@@ -38,10 +39,16 @@ from contextlib import contextmanager
 
 
 class ProviderThrottleStore:
-    def __init__(self, clock=None, session_factory=None):
+    def __init__(self, clock=None, session_factory=None, allow_missing_table=None):
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         # Independent sessions by default (uow); tests inject the disposable-PG factory.
         self._session_factory = session_factory
+        # Fail-closed is the default everywhere, including a missing gate table: a schema or
+        # routing error is not proof that no cooldown exists. Only explicit test fixtures may
+        # opt out, via PROVIDER_THROTTLE_ALLOW_MISSING_TABLE=1 (never set in deployments).
+        if allow_missing_table is None:
+            allow_missing_table = os.getenv("PROVIDER_THROTTLE_ALLOW_MISSING_TABLE") == "1"
+        self._allow_missing_table = allow_missing_table
 
     @contextmanager
     def _session(self):
@@ -71,9 +78,9 @@ class ProviderThrottleStore:
                     if durable.tzinfo is None:
                         durable = durable.replace(tzinfo=timezone.utc)
         except Exception as exc:
-            if _is_missing_table(exc):
-                # No gate table exists, so no persisted wait can exist either (migration not yet
-                # applied, or a dev/test database): open, except this process's own observation.
+            if _is_missing_table(exc) and self._allow_missing_table:
+                # Explicit test-fixture opt-out only: a fixture database without the gate table
+                # cannot hold a persisted wait, so the gate is open for this process alone.
                 if _LOCAL_NOT_BEFORE is not None and _LOCAL_NOT_BEFORE > now:
                     return _LOCAL_NOT_BEFORE
                 return None

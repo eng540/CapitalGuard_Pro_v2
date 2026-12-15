@@ -174,6 +174,26 @@ def test_unreadable_cooldown_state_blocks_sends_fail_closed(monkeypatch):
     assert err.value.gate_unavailable and len(h.calls) == 0   # no blind send without cooldown state
 
 
+def test_missing_gate_table_is_closed_by_default_and_open_only_with_explicit_optout(monkeypatch):
+    from contextlib import contextmanager
+    from capitalguard.infrastructure.market.provider_throttle import (
+        ProviderThrottleStore, ProviderThrottleUnavailable)
+
+    @contextmanager
+    def no_table_session():
+        raise RuntimeError('no such table: provider_throttle')
+        yield
+
+    closed = ProviderThrottleStore(allow_missing_table=False)
+    monkeypatch.setattr(closed, "_session", no_table_session)
+    with pytest.raises(ProviderThrottleUnavailable):
+        closed.throttled_until()          # a schema/routing error never proves "no cooldown"
+
+    open_fixture = ProviderThrottleStore(allow_missing_table=True)
+    monkeypatch.setattr(open_fixture, "_session", no_table_session)
+    assert open_fixture.throttled_until() is None   # explicit test-fixture opt-out only
+
+
 def test_unpersisted_wait_is_still_honored_by_the_observing_process(monkeypatch):
     # Durable write fails -> the process that saw the 429 keeps the wait locally and defers
     # its own later requests; other workers cannot be promised (documented bound).
