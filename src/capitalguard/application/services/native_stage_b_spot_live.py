@@ -3,6 +3,7 @@ import asyncio
 from contextvars import ContextVar
 import json
 import logging
+from secrets import token_hex
 import time
 
 import httpx
@@ -11,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
 from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
+from capitalguard.application.services.native_stage_b_spot_trace import _ACTIVE, Coverage, ProbeTrace, Receipt, note
 
 
 WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
@@ -36,6 +38,13 @@ class LiveSpotEvidenceOwner:
         self._retry_not_before = 0.0
         self._closing = False
         self._last_probe_log_outcome = None
+        # Log correlation only: not a user, provider, persisted claim or record ID.
+        try:
+            self._probe_log_epoch = token_hex(8)
+        except Exception:
+            # Without an opaque epoch, omit the new logs rather than block the owner.
+            self._probe_log_epoch = None
+        self._probe_log_sequence = 0
 
     def close_admission(self):
         self._closing = True
@@ -88,9 +97,11 @@ class LiveSpotEvidenceOwner:
             for _ in range(2):
                 payload = json.loads(await ws.recv())
                 if not source.observe_stream_trade(payload, generation=self._generation, time_unit='us'):
+                    note(Receipt.WS_REJECTED)
                     return False
             observed = source.freeze_horizon()
             if observed is None or len(observed[1]) < 2:
+                note(Receipt.WS_ANCHOR_INCOMPLETE)
                 return False
             async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': source.MAX_PAGE_ROWS},
                                      headers={'X-MBX-TIME-UNIT': 'MICROSECOND'}) as response:
@@ -100,16 +111,21 @@ class LiveSpotEvidenceOwner:
                 raw = bytearray()
                 async for chunk in response.aiter_bytes(8192):
                     if len(raw) + len(chunk) > _MAX_PAYLOAD:
+                        note(Receipt.REST_REJECTED)
                         return False
                     raw.extend(chunk)
             checked = source.verify_frozen_page(observed, json.loads(raw))
             if checked is None or not all(checked[1][0]['id'] <= seq <= checked[0] for seq in observed[1]):
+                note(Receipt.WS_REST_UNVERIFIED)
                 return False
+            note(Receipt.VERIFIED)
             if eligible:
                 points = verified_sequence_points('BTCUSDT', checked)
                 if points:
                     await self._apply_verified(eligible, points)
                     await self._continue_verified_stream(ws, source, eligible, points)
+                else:
+                    note(Coverage.POINTS_UNAVAILABLE)
             return checked
 
     async def _apply_verified(self, eligible, points):
@@ -137,6 +153,7 @@ class LiveSpotEvidenceOwner:
             expected = points[-1].sequence + len(rows) + 1
             if (not isinstance(payload, dict) or payload.get('t') != expected
                     or not source.observe_stream_trade(payload, generation=self._generation, time_unit='us')):
+                note(Coverage.EXTENSION_REJECTED)
                 return
             rows.append(source.freeze_horizon()[0])
         if rows:
@@ -152,6 +169,17 @@ class LiveSpotEvidenceOwner:
         if outcome != self._last_probe_log_outcome:
             self._last_probe_log_outcome = outcome
             _log.info("native_spot probe outcome=%s", outcome)
+
+    def _log_observation(self, message, *args):
+        if self._probe_log_epoch is None:
+            return False
+        try:
+            _log.info(message, self._probe_log_epoch, *args)
+        except Exception:
+            # A logging sink failure cannot affect gate/fence behavior or the result.
+            # Do not attempt to report it recursively through the failing sink.
+            return False
+        return True
 
     async def probe_once(self, client):
         if self._closing or time.monotonic() < self._retry_not_before:
@@ -181,28 +209,54 @@ class LiveSpotEvidenceOwner:
             self._report_probe("observation_start_not_confirmed")
             return False
         self._report_probe("venue_observation_entered")
+        self._probe_log_sequence += 1
+        observation = self._probe_log_sequence
+        self._log_observation("native_spot observation started epoch=%s seq=%d", observation)
         claim_context = _PROBE_CLAIM.set(claim)
+        trace = ProbeTrace(eligible)
+        trace_token = _ACTIVE.set(trace)
         try:
             observe = self._observe(client, eligible) if eligible else self._observe(client)
             page = await asyncio.wait_for(observe, timeout=12)
             ok = bool(page)
+            result = 'page_verified' if ok else 'page_unverified'
         except websockets.InvalidStatusCode as exc:
+            result = 'provider_rejected'
             if exc.status_code in (418, 429):
+                result = 'provider_throttled'
                 delay = self._back_off(exc.headers)
             ok = False
         except httpx.HTTPStatusError as exc:
+            result = 'provider_rejected'
+            note(Receipt.REST_REJECTED)
             if exc.response.status_code in (418, 429):
+                result = 'provider_throttled'
                 delay = self._back_off(exc.response.headers)
             ok = False
         except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException):
             # Network outcome is ambiguous. Leave the durable observation hold in place.
             delay = None
             ok = False
+            result = 'observation_unconfirmed'
+            note(Receipt.UNCONFIRMED)
         finally:
+            _ACTIVE.reset(trace_token)
             _PROBE_CLAIM.reset(claim_context)
-        if delay is not None and not await asyncio.to_thread(self._gate.finish, claim, delay):
-            ok = False
+        finalization = 'not_attempted'
+        if delay is not None:
+            if await asyncio.to_thread(self._gate.finish, claim, delay):
+                finalization = 'confirmed'
+            else:
+                finalization = 'unconfirmed'
+                ok = False
         self._checks = (attempts + 1, successes + int(ok), ok, time.monotonic() if ok else last_success)
+        # Only advertise a counted attempt after the original counter update.
+        # No terminal is emitted if the operation was interrupted before counting.
+        self._log_observation(
+            "native_spot observation counted epoch=%s seq=%d attempt=%d match=%d result=%s finish=%s "
+            "receipt=%s coverage=%s entry_match=%s write=%s",
+            observation, self._checks[0], int(ok), result, finalization, *trace.summary(),
+        )
         return ok
 
     async def run(self):

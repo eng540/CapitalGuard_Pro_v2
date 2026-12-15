@@ -1,0 +1,80 @@
+"""Best-effort, bounded diagnostics for one admitted native Spot probe."""
+from contextvars import ContextVar
+from enum import Enum
+from threading import Lock
+
+
+class Receipt(str, Enum):
+    WS_REJECTED = 'ws_rejected'
+    WS_ANCHOR_INCOMPLETE = 'ws_anchor_incomplete'
+    REST_REJECTED = 'rest_rejected'
+    WS_REST_UNVERIFIED = 'ws_rest_unverified'
+    VERIFIED = 'verified'
+    UNCONFIRMED = 'unconfirmed'
+
+
+class Coverage(str, Enum):
+    EXTENSION_REJECTED = 'extension_rejected'
+    POINTS_UNAVAILABLE = 'points_unavailable'
+    FENCE_ABSENT = 'fence_absent'
+    FENCE_OUTSIDE_PAGE = 'fence_outside_page'
+    FENCE_NO_SUFFIX = 'fence_no_suffix'
+    FENCE_MISMATCH = 'fence_mismatch'
+    PREFIX_UNPROVEN = 'prefix_unproven'
+    RECOVERED = 'recovered'
+    FENCE_COMMITTED = 'fence_committed'
+    CUT_STAGED = 'cut_staged'
+
+
+class Match(str, Enum):
+    SCOPE_HELD = 'scope_held'
+    NO_ELIGIBLE_ENTRY = 'no_eligible_entry'
+    EXACT_TOUCH_STAGED = 'exact_touch_staged'
+    ORDERED_CROSS_STAGED = 'ordered_cross_staged'
+
+
+class Write(str, Enum):
+    FENCE_REFUSED = 'fence_refused'
+    WRITER_BUSY = 'writer_busy'
+    SQL_UNCONFIRMED = 'sql_unconfirmed'
+    ACTIVATION_COMMIT_CONFIRMED = 'activation_commit_confirmed'
+    NO_ACTIVATION_COMMIT = 'no_activation_commit'
+
+
+class ProbeTrace:
+    def __init__(self, eligible):
+        self._singleton = eligible is not None and len(eligible) == 1
+        self._multi = eligible is not None and len(eligible) > 1
+        self._seen = set()
+        self._lock = Lock()
+
+    def note(self, verdict):
+        if type(verdict) is Receipt or (self._singleton and type(verdict) in (Coverage, Match, Write)):
+            with self._lock:
+                self._seen.add(verdict)
+
+    def summary(self):
+        with self._lock:
+            seen = frozenset(self._seen)
+        def labels(category):
+            return '+'.join(label.value for label in category if label in seen) or 'not_observed'
+        return (labels(Receipt), *(('multi_candidate',) * 3 if self._multi else
+                                   tuple(labels(category) for category in (Coverage, Match, Write))))
+
+
+_ACTIVE = ContextVar('native_spot_probe_trace', default=None)
+
+
+def note(verdict):
+    trace = _ACTIVE.get()
+    if trace is not None:
+        trace.note(verdict)
+
+
+_ACTIVATION_STAGED = ContextVar('native_spot_activation_staged', default=False)
+
+
+def note_activation(exact_touch):
+    if _ACTIVE.get() is not None:
+        _ACTIVATION_STAGED.set(True)
+        note(Match.EXACT_TOUCH_STAGED if exact_touch else Match.ORDERED_CROSS_STAGED)

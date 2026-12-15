@@ -1462,6 +1462,8 @@ class LifecycleService:
             StageBPoint, StageBRecoveryWindow,
         )
 
+        from capitalguard.application.services.native_stage_b_spot_trace import Coverage, Match, note, note_activation
+
         if type(evidence_item_id) is not int or evidence_item_id != item_id:
             return False
         rec = self.repo.get_for_update(session, item_id)
@@ -1566,6 +1568,8 @@ class LifecycleService:
                                          **({'sequence_fence': fence_marker} if by_sequence else {}),
                                          **({'plan_fence': plan_fence} if plan_fence is not None else {})}
             bound_here.add(item_id)
+            if by_sequence and rec.native_order_kind == 'BREAKOUT':
+                note(Coverage.CUT_STAGED)
             return False
         if (not isinstance(previous, dict) or previous.get('cut') != supplied_cut
                 or 'checkpoint' not in previous
@@ -1685,6 +1689,8 @@ class LifecycleService:
             through=window.through, points=recovered.points, side=rec.side, entry=rec.entry, order_kind=kind,
         )
         if evidence is None:
+            if by_sequence and kind == 'BREAKOUT':
+                note(Match.NO_ELIGIBLE_ENTRY)
             return False
 
         stop = (find_stage_b_pre_entry_stop(points=recovered.points, side=rec.side,
@@ -1713,6 +1719,8 @@ class LifecycleService:
             'venue_ts_ms': evidence.observation.venue_ts_ms, 'exact_touch': evidence.exact_touch,
             'verified_through': window.through,
         })
+        if by_sequence and kind == 'BREAKOUT':
+            note_activation(evidence.exact_touch)
         return True
 
     async def _stage_native_ordinary_exits(self, session, rec, revision, previous, through, digest,

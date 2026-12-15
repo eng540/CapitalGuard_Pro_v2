@@ -9,6 +9,9 @@ from capitalguard.domain.entities import UserType
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
 
 from capitalguard.application.services.native_stage_b_input import parse_stage_b_trade
+from capitalguard.application.services.native_stage_b_spot_trace import (
+    _ACTIVATION_STAGED, _ACTIVE, Coverage, Match, Write, note,
+)
 from capitalguard.application.services.native_stage_b_recovery import (
     StageBEligibilityBoundary, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
     is_native_spot_sequence_fence, recover_stage_b_acceptance,
@@ -31,21 +34,30 @@ def verified_sequence_points(symbol, verified_page):
 def recover_after_sequence(item_id, revision, points, marker, point_record):
     """Re-prove the same exact fence on a later contiguous venue page."""
     if not isinstance(marker, dict) or marker.get('revision') != revision:
+        note(Coverage.FENCE_ABSENT)
         return None
     record = marker.get('point')
     if not isinstance(record, dict) or type(record.get('sequence')) is not int:
+        note(Coverage.FENCE_ABSENT)
         return None
     offset = next((i for i, p in enumerate(points) if p.sequence == record['sequence']), None)
-    if offset is None or offset + 1 >= len(points):
+    if offset is None:
+        note(Coverage.FENCE_OUTSIDE_PAGE)
+        return None
+    if offset + 1 >= len(points):
+        note(Coverage.FENCE_NO_SUFFIX)
         return None
     fence = points[offset]
     if point_record(fence) != record or not is_native_spot_sequence_fence(fence, fence.series.symbol):
+        note(Coverage.FENCE_MISMATCH)
         return None
     suffix = points[offset + 1:]
     stored = StageBStoredAcceptance(revision, None, fence.series, StageBEligibilityBoundary(fence, suffix[0]))
     window = StageBRecoveryWindow(revision, None, fence.series, suffix[-1].sequence)
     if recover_stage_b_acceptance(stored=stored, window=window, points=suffix) is None:
+        note(Coverage.PREFIX_UNPROVEN)
         return None
+    note(Coverage.RECOVERED)
     return item_id, stored, window, suffix
 
 
@@ -140,43 +152,59 @@ class NativeSpotSequenceDispatch:
         loop = asyncio.get_running_loop()
         for item_id, revision in committed:
             if self._closing or (self._writer is not None and not self._writer.done()):
+                note(Write.WRITER_BUSY)
                 return
             # One independently committed writer at a time. Timing out the
             # network/probe await does not give another page ownership of it.
-            self._writer = loop.run_in_executor(None, self._apply_sync, item_id, revision, points, claim)
+            self._writer = loop.run_in_executor(None, self._apply_sync, item_id, revision, points, claim, _ACTIVE.get())
             self._writer.add_done_callback(self._observe_writer_result)
             await asyncio.shield(self._writer)
 
-    def _apply_sync(self, item_id, revision, points, claim):
-        asyncio.run(self._apply_one(item_id, revision, points, claim=claim))
+    def _apply_sync(self, item_id, revision, points, claim, trace=None):
+        token = _ACTIVE.set(trace)
+        staged_token = _ACTIVATION_STAGED.set(False)
+        try:
+            asyncio.run(self._apply_one(item_id, revision, points, claim=claim))
+        finally:
+            _ACTIVATION_STAGED.reset(staged_token)
+            _ACTIVE.reset(token)
 
     async def _apply_one(self, item_id, revision, points, *, claim=None):
         try:
             with self.write_scope() as session:
                 self._bound_transaction(session)
                 if self.writer_fence is not None and not self.writer_fence(session, claim):
+                    note(Write.FENCE_REFUSED)
                     return
                 rec = self.lifecycle.repo.get(session, item_id)
                 if rec is None or rec.native_acceptance_revision != revision:
+                    note(Match.SCOPE_HELD)
                     return
                 progress = rec.native_entry_progress
                 if progress is None:
-                    await self.lifecycle.bind_native_spot_sequence(session, item_id, revision=revision, fence=points[-1],
-                                                                  paper_analyst=self.paper_analyst)
-                    return
-                if not isinstance(progress, dict):
-                    return
-                evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
-                                                  self.lifecycle._native_stage_b_point_record)
-                if evidence is None:
-                    return
-                _, stored, window, suffix = evidence
-                await self.lifecycle.stage_native_stage_b(session, item_id, revision=revision,
-                                                         evidence_item_id=item_id, stored=stored,
-                                                         window=window, points=suffix,
-                                                         paper_analyst=self.paper_analyst)
-                # The acceptance-order marker is written inside stage_native_stage_b only
-                # on an explicit staged outcome under its lock; a rejection writes nothing.
+                    bound = await self.lifecycle.bind_native_spot_sequence(
+                        session, item_id, revision=revision, fence=points[-1], paper_analyst=self.paper_analyst)
+                    activated = False
+                else:
+                    if not isinstance(progress, dict):
+                        note(Match.SCOPE_HELD)
+                        return
+                    evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
+                                                      self.lifecycle._native_stage_b_point_record)
+                    if evidence is None:
+                        return
+                    _, stored, window, suffix = evidence
+                    await self.lifecycle.stage_native_stage_b(
+                        session, item_id, revision=revision, evidence_item_id=item_id, stored=stored,
+                        window=window, points=suffix, paper_analyst=self.paper_analyst)
+                    bound = False
+                    activated = _ACTIVATION_STAGED.get()
+            # Only claim a commit after the existing write scope exits normally.
+            if bound:
+                note(Coverage.FENCE_COMMITTED)
+            note(Write.ACTIVATION_COMMIT_CONFIRMED if activated else Write.NO_ACTIVATION_COMMIT)
         except SQLAlchemyError:
-            # A conflicting or unavailable row must not stop another acceptance.
+            # No distinction between an unconfirmed commit and a database error
+            # before commit without further transaction evidence.
+            note(Write.SQL_UNCONFIRMED)
             return
