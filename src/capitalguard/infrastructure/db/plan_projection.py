@@ -1,13 +1,19 @@
 """Generic scalar readers do not have entitlement to channel-specific PLAN evidence."""
 from typing import Any
 
-from sqlalchemy import JSON, and_, or_
+from sqlalchemy import Text, and_, cast, or_
 
 from capitalguard.infrastructure.db.models import Recommendation, UserTrade
 
 
 _SCALAR_NATIVE_KINDS = ("BREAKOUT", "LIMIT")
 _PLAN_REVISION_PREFIX = "telegram-plan:"
+
+
+def _absent_terms(column):
+    # Text preserves the distinction between JSON null and the JSON string
+    # "null" on SQLite JSON and PostgreSQL JSONB, including literal SQL builds.
+    return or_(column.is_(None), cast(column, Text) == "null")
 
 
 def scalar_recommendation_projection():
@@ -19,7 +25,7 @@ def scalar_recommendation_projection():
     rec = Recommendation
     return and_(
         or_(rec.native_order_kind.is_(None), rec.native_order_kind.in_(_SCALAR_NATIVE_KINDS)),
-        or_(rec.entry_plan_terms.is_(None), rec.entry_plan_terms == JSON.NULL),
+        _absent_terms(rec.entry_plan_terms),
         or_(rec.native_acceptance_revision.is_(None), ~rec.native_acceptance_revision.startswith(_PLAN_REVISION_PREFIX)),
         or_(rec.native_price_policy.is_(None), rec.native_price_policy != "ENGINE_PLAN"),
     )
@@ -36,5 +42,5 @@ def is_scalar_recommendation_projection(record: Any) -> bool:
 
 def scalar_user_trade_projection():
     """Exclude both marked copies and damaged/unmarked links to a PLAN source."""
-    return ((UserTrade.entry_plan_terms.is_(None) | (UserTrade.entry_plan_terms == JSON.NULL))
+    return (_absent_terms(UserTrade.entry_plan_terms)
             & ~UserTrade.source_recommendation.has(~scalar_recommendation_projection()))
