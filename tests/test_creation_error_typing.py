@@ -203,6 +203,7 @@ async def _noop_async(*a, **k):
 @pytest.mark.asyncio
 async def test_bg_fatal_commit_error_typed(monkeypatch, caplog):
     svc = _bg_svc(monkeypatch)
+    svc.alert_service = types.SimpleNamespace()  # Reach the deliberate DB failure.
 
     def boom_execute(*a, **k):
         raise RuntimeError(SECRET)

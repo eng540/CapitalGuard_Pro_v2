@@ -1306,17 +1306,19 @@ class AlertService:
             log.error("add_trigger_data failed for %s (%s)", item_id, type(_e).__name__)
 
     def _add_trigger_unsafe(self, key, item_data, item_id, item_type):
-        added = False
-        # In-place dict/list mutation is done under _diag_lock so the threadpool diagnostics snapshot never iterates a live dict.
+        # The caller serializes index mutations. Do not hold the diagnostic lock
+        # while invoking engine hooks, which may themselves take a snapshot.
         with self._diag_lock:
-            lst = self.active_triggers.setdefault(key, [])
-            if not any(t["id"] == item_id and t["item_type"] == item_type for t in lst):
-                lst.append(item_data)
-                self._trigger_loaded[(item_type, item_id)] = (self._index_generation, "add", time.monotonic())
-                added = True
-        if added:
-            if item_type == "recommendation":
-                self.strategy_engine.initialize_state_for_recommendation(item_data)
+            if any(t["id"] == item_id and t["item_type"] == item_type
+                   for t in self.active_triggers.get(key, ())):
+                return  # Keep the existing trigger and its running engine state.
+        if item_type == "recommendation":
+            self.strategy_engine.initialize_state_for_recommendation(item_data)
+        # Publish neither the trigger nor its load stamp until initialization
+        # returns. A failed attempt leaves no duplicate for a retry to skip.
+        with self._diag_lock:
+            self.active_triggers.setdefault(key, []).append(item_data)
+            self._trigger_loaded[(item_type, item_id)] = (self._index_generation, "add", time.monotonic())
 
     async def remove_single_trigger(self, item_type: str, item_id: int) -> None:
         try:
