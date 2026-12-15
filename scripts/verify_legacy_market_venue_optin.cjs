@@ -5,25 +5,25 @@ const page = fs.readFileSync('src/capitalguard/interfaces/api/static/create_trad
 const src = page.split('<script>').at(-1).split('</script>')[0];
 const body = src.replace(/^[ \t]*(?:addTargetRow\('', 0\)|fetchPrice\(\)|fetchChannels\(\));[ \t]*$/gm,'');
 const el = (value='') => ({value, style:{}, innerText:'', className:'', classList:{add(){},remove(){}}});
-const elements = {asset:el('BTCUSDT'), livePrice:el(), priceCaption:el(), entry:el(), sl:el('80'), submitBtn:el(), notes:el(), leverage:el('20'),
+const elements = {asset:el('BTCUSDT'), livePrice:el(), priceCaption:el(), reviewQuoteRefresh:el(), entry:el(), sl:el('80'), submitBtn:el(), notes:el(), leverage:el('20'),
   optFutures:el(), optSpot:el(), leverageSection:el()};
 const targets = [], sent = [], awaiting = [], errors = [], alerts = [];
 const makeTarget = (price, percent, marketQuoteKey) => ({dataset:{marketQuoteKey},classList:{add(){},remove(){}},
   price:el(price), percent:el(percent), querySelector(sel){return sel === '.tp-price' ? this.price : this.percent;}});
-let clock = 0;
+let clock = 0, submitResponse = {ok:true};
 const timers = new Map(); let timerId=0;
 const ctx = {URLSearchParams, performance:{now:()=>clock}, Date:class extends Date { static now(){return clock;} },
   setTimeout:(fn,ms)=>{timers.set(++timerId,{fn,at:clock+ms}); return timerId;}, clearTimeout:id=>timers.delete(id), console:{error:e=>errors.push(e)},
   document:{getElementById:id=>elements[id], querySelectorAll:s=>s==='.target-row'?targets:s==='.tp-pct'?targets.map(r=>r.percent):[]},
   window:{Telegram:{WebApp:{expand(){},ready(){},initData:'fixture',close(){},showAlert:t=>alerts.push(t),
     HapticFeedback:{notificationOccurred(){},impactOccurred(){},selectionChanged(){}}}}},
-  fetch:(url,options)=> options ? (sent.push([url,JSON.parse(options.body)]),Promise.resolve({ok:true,json:async()=>({ok:true})})):
+  fetch:(url,options)=> options ? (sent.push([url,JSON.parse(options.body)]),Promise.resolve({ok:true,json:async()=>submitResponse})):
     new Promise(resolve=>awaiting.push({url,resolve}))};
 vm.createContext(ctx);
 vm.runInContext(body,ctx);
 vm.runInContext('runFullValidation=()=>{}; addTargetRow=(...args)=>collect(...args); currentType="MARKET";',Object.assign(ctx,{collect:(...a)=>targets.push(makeTarget(...a))}));
 const deliver = (req, data, ok=true)=>req.resolve({ok,json:async()=>data});
-const quote = (symbol,market,price,source='venue_only',remaining_ms=750, observed_at='2026-01-01T00:00:00+00:00')=>({symbol,market,price,source,remaining_ms,observed_at,clock_basis:'venue',status:price===null?'unavailable':'available'});
+const quote = (symbol,market,price,source='venue_only',remaining_ms=750, observed_at='2026-01-01T00:00:00+00:00')=>({symbol,market,price,price_exact:price===null?null:String(price),source,remaining_ms,observed_at,clock_basis:'venue',status:price===null?'unavailable':'available'});
 const advance = (dt, serviceTimers=true) => {
   clock += dt;
   if (!serviceTimers) return;
@@ -58,6 +58,7 @@ const advance = (dt, serviceTimers=true) => {
   await ctx.publish();
   assert.equal(sent[0][0],'/api/webapp/create');
   assert.equal(sent[0][1].entry,0);
+  assert.equal(sent[0][1].reviewed_market_entry,'104');
   assert.equal(sent[0][1].targets_raw,'152.00@100');
   advance(751);
   assert.equal(elements.livePrice.innerText,'N/A');
@@ -114,6 +115,20 @@ const advance = (dt, serviceTimers=true) => {
   await poll;
   assert.equal(elements.livePrice.innerText,'N/A');
   assert.equal(ctx.getBasePrice(),0);
+  targets.length=0;
+  poll=ctx.fetchPrice();
+  deliver(awaiting.shift(),quote('ETHUSDT','Spot',110));
+  await poll;
+  ctx.calcRR(2);
+  submitResponse={ok:false,error:{code:'MARKET_REVIEW_CHANGED',message:'Review again. Nothing was saved.'}};
+  await ctx.publish();
+  assert.equal(sent[1][1].reviewed_market_entry,'110');
+  assert.equal(elements.livePrice.innerText,'N/A');
+  assert.equal(elements.reviewQuoteRefresh.hidden,false);
+  assert.equal(awaiting.length,0); // no automatic new price fetch on mismatch
+  assert.equal(alerts.at(-1),'Review again. Nothing was saved.');
+  await ctx.publish();
+  assert.equal(sent.length,2); // can't resubmit the stale review
   assert.equal(errors.length,0);
   console.log('Legacy JS isolated: timed observation expiry, no retry/poll, generation-bound calculations, untimed rejection and guarded MARKET POST.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

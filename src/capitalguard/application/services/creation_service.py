@@ -529,7 +529,7 @@ class CreationService:
             "side": side,
             "market": market,
             "order_type": explicit_order,
-            "entry": str(effective_entry),
+            "entry": format(effective_entry, "f") if live_price else str(effective_entry),
             "stop_loss": str(stop_loss),
             "targets": [{"price": str(target["price"]), "close_percent": target["close_percent"]} for target in targets],
             "live_price": str(live_price) if live_price else None,

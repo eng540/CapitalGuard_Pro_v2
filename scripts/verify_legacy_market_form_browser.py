@@ -95,6 +95,7 @@ class CDP:
 
 def quote(symbol, market, value, scope='venue_only', remaining_ms=2500):
     return dict(symbol=symbol, market=market, price=value, source=scope, clock_basis='venue',
+                price_exact=str(value) if value is not None else None,
                 observed_at='2026-01-01T00:00:00+00:00' if value is not None else None,
                 remaining_ms=remaining_ms if value is not None else 0,
                 status='available' if value is not None else 'unavailable')
@@ -152,7 +153,7 @@ async def run(chrome, capture):
                     if Fixture.posts:
                         break
                     await asyncio.sleep(.1)
-                assert len(Fixture.posts) == 1 and Fixture.posts[0]['entry'] == 0
+                assert len(Fixture.posts) == 1 and Fixture.posts[0]['entry'] == 0 and Fixture.posts[0]['reviewed_market_entry'] == '104'
                 assert Fixture.posts[0]['targets_raw'] == '152.00@100'
                 await cdp.until("document.querySelector('#livePrice').innerText === 'N/A' && document.querySelector('#submitBtn').disabled")
                 await cdp.js("calcRR(2); publish();")

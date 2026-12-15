@@ -36,7 +36,7 @@ from capitalguard.application.services.historical_web_intake_service import Hist
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
 from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
-from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService
+from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebMarketReviewChanged
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
@@ -70,6 +70,7 @@ class WebAppSignal(BaseModel):
     market: str
     order_type: str
     entry: float
+    reviewed_market_entry: str | None = None
     stop_loss: float
     targets_raw: str
     notes: Optional[str] = None
@@ -411,7 +412,8 @@ async def get_price(symbol: str, request: Request, response: Response, quote_sco
     if not remaining_ms:
         return unavailable
     return {**unavailable, 'status': 'available', 'price': float(quote.price),
-            'observed_at': quote.observed_at.isoformat(), 'remaining_ms': remaining_ms, 'clock_basis': 'venue'}
+            'price_exact': format(quote.price, 'f'), 'observed_at': quote.observed_at.isoformat(),
+            'remaining_ms': remaining_ms, 'clock_basis': 'venue'}
 
 
 @router.get("/channels")
@@ -607,6 +609,7 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
             "notes": f"Lev: {payload.leverage}x | {payload.notes or ''}".strip(),
             "target_channel_ids": {int(channel_id) for channel_id in (payload.channel_ids or [])},
         }
+        reviewed_market_entry = getattr(payload, "reviewed_market_entry", None)
         with session_scope() as session:
             return await WebCommandService().confirm_analyst_recommendation(
                 session,
@@ -614,9 +617,12 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
                 idempotency_key=key,
                 creation_service=creation_service,
                 recommendation=recommendation,
+                **({"reviewed_market_entry": reviewed_market_entry} if reviewed_market_entry is not None else {}),
             )
     except HTTPException:
         raise
+    except WebMarketReviewChanged as exc:
+        return {"ok": False, "error": {"code": "MARKET_REVIEW_CHANGED", "message": str(exc)}}
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -679,6 +685,7 @@ async def create_trade_webapp(
                 recommendation,
             )
         )
+        reviewed_market_entry = getattr(payload, "reviewed_market_entry", None)
         with session_scope() as session:
             result = await WebCommandService().confirm_analyst_recommendation(
                 session,
@@ -686,10 +693,13 @@ async def create_trade_webapp(
                 idempotency_key=idempotency_key,
                 creation_service=creation_service,
                 recommendation=recommendation,
+                **({"reviewed_market_entry": reviewed_market_entry} if reviewed_market_entry is not None else {}),
             )
         return result
     except HTTPException:
         raise
+    except WebMarketReviewChanged as exc:
+        return {"ok": False, "error": {"code": "MARKET_REVIEW_CHANGED", "message": str(exc)}}
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:

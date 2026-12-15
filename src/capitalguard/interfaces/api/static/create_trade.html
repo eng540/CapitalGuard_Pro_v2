@@ -99,6 +99,7 @@
             <div style="text-align: right;">
                 <div class="input-label" id="priceCaption">VENUE PRICE</div>
                 <div class="live-price" id="livePrice">Loading...</div>
+                <button type="button" id="reviewQuoteRefresh" class="chip" onclick="fetchPrice()" hidden>Refresh price</button>
             </div>
         </div>
     </div>
@@ -272,6 +273,7 @@
             const display = document.getElementById('livePrice');
             display.innerText = "N/A";
             display.classList.add('is-missing');
+            document.getElementById('reviewQuoteRefresh').hidden = true;
             if (!scope.symbol) return;
             display.innerText = "Loading...";
             const beganMono = performance.now(), beganWall = Date.now();
@@ -282,11 +284,13 @@
                 if (version !== quoteRequest || quoteKey(scope) !== quoteKey(quoteScope())) return;
                 if (data?.status === 'available' && data.source === 'venue_only' && data.clock_basis === 'venue' &&
                     data.symbol === scope.symbol && data.market === scope.market &&
-                    Number.isFinite(data.price) && data.price > 0 && typeof data.observed_at === 'string' &&
+                    Number.isFinite(data.price) && data.price > 0 && typeof data.price_exact === 'string' &&
+                    /^[0-9]+(?:\.[0-9]+)?$/.test(data.price_exact) && Number(data.price_exact) === data.price &&
+                    typeof data.observed_at === 'string' &&
                     Number.isFinite(Date.parse(data.observed_at)) && Number.isInteger(data.remaining_ms) &&
                     0 < data.remaining_ms && data.remaining_ms <= 10000) {
                     // Subtract all request/processing time conservatively. A delayed response never gets a fresh lease.
-                    venueQuote = {key: quoteKey(scope), price: data.price, observation: data.observed_at + ':' + data.price,
+                    venueQuote = {key: quoteKey(scope), price: data.price, priceExact: data.price_exact, observation: data.observed_at + ':' + data.price,
                                   expiresMono: beganMono + data.remaining_ms, expiresWall: beganWall + data.remaining_ms};
                     if (activeVenueQuote()) {
                         const expire = () => {
@@ -607,7 +611,10 @@
                 if(chip.dataset.id) selectedChannels.push(parseInt(chip.dataset.id));
             });
 
+            const review = currentType === 'MARKET' ? activeVenueQuote() : null;
+            if (currentType === 'MARKET' && !review) { runFullValidation(); return; }
             const payload = {
+                ...(review ? {reviewed_market_entry: review.priceExact} : {}),
                 initData: tg.initData,
                 asset: document.getElementById('asset').value.toUpperCase(),
                 side: currentSide,
@@ -631,7 +638,14 @@
                 if(data.ok) {
                     tg.close();
                 } else {
-                    tg.showAlert("Error: " + data.error);
+                    if (data.error?.code === 'MARKET_REVIEW_CHANGED') {
+                        invalidateVenueQuote();
+                        const display = document.getElementById('livePrice');
+                        display.innerText = 'N/A';
+                        display.classList.add('is-missing');
+                        document.getElementById('reviewQuoteRefresh').hidden = false;
+                    }
+                    tg.showAlert(data.error?.message || "Unable to confirm publication.");
                     runFullValidation();
                 }
             } catch(e) {

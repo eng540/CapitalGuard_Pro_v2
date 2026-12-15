@@ -127,7 +127,7 @@ export type CoreHistoricalIntakeResponse = { ok: true; batch: CoreHistoricalInta
 export type CoreHistoricalIntakeListResponse = { ok: true; batches: CoreHistoricalIntakeBatch[] };
 export type CoreHistoricalCorrectionFields = { asset?: string; side?: "LONG" | "SHORT"; market?: string; order_type?: string; entry?: string | number; stop_loss?: string | number; targets?: Array<{ price: string | number; percentage?: string | number }> };
 export type CoreHistoricalIntakeReportResponse = { ok: true; report: { batch_id: number; batch_ref: string; status: string; source_kind: string; counts: Record<string, number | string>; readiness: Record<string, boolean>; signals: Array<Record<string, unknown>>; next_action: string } };
-export type CoreAnalystRecommendationInput = { actorTelegramId: number; asset: string; side: "LONG" | "SHORT"; market: string; orderType: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: number; stopLoss: number; targetsRaw: string; notes?: string; leverage?: string; channelIds: number[] };
+export type CoreAnalystRecommendationInput = { actorTelegramId: number; asset: string; side: "LONG" | "SHORT"; market: string; orderType: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: number; stopLoss: number; targetsRaw: string; notes?: string; leverage?: string; channelIds: number[]; reviewedMarketEntry?: string };
 export type CoreAnalystRecommendationPreview = { schema_version: number; mode: "PREVIEW"; asset: string; side: "LONG" | "SHORT"; market: string; order_type: "LIMIT" | "MARKET" | "STOP_MARKET"; entry: string; stop_loss: string; targets: Array<{ price: string; close_percent: number }>; live_price: string | null; publication: { state: "NOT_QUEUED"; eligible_channel_count: number } };
 export type CoreAnalystRecommendationConfirmation = { ok: true; entity_type: "RECOMMENDATION"; public_ref: string; publication: { state: "SAVED" | "QUEUED"; queued_delivery_count: number }; replayed: boolean };
 export type CoreAnalystPublicationChannel = { id: number; title: string; username: string | null };
@@ -270,13 +270,16 @@ async function coreCommand(path: string, payload: Record<string, unknown>, fetch
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   }, fetchImpl, env);
+  if (result && typeof result === "object" && (result as { error?: { code?: string } }).error?.code === "MARKET_REVIEW_CHANGED") {
+    throw new Error("MARKET_REVIEW_CHANGED");
+  }
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true) throw new Error("CAPITALGUARD_CORE_COMMAND_INVALID");
   return result as Record<string, unknown>;
 }
 
 function analystRecommendationPayload(input: CoreAnalystRecommendationInput) {
   if (!Number.isSafeInteger(input.actorTelegramId) || input.actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
-  return { actor_telegram_id: input.actorTelegramId, asset: input.asset, side: input.side, market: input.market, order_type: input.orderType, entry: input.entry, stop_loss: input.stopLoss, targets_raw: input.targetsRaw, notes: input.notes, leverage: input.leverage ?? "20", channel_ids: input.channelIds };
+  return { actor_telegram_id: input.actorTelegramId, asset: input.asset, side: input.side, market: input.market, order_type: input.orderType, entry: input.entry, stop_loss: input.stopLoss, targets_raw: input.targetsRaw, notes: input.notes, leverage: input.leverage ?? "20", channel_ids: input.channelIds, ...(input.reviewedMarketEntry ? { reviewed_market_entry: input.reviewedMarketEntry } : {}) };
 }
 
 export async function corePreviewAnalystRecommendation(input: CoreAnalystRecommendationInput, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreAnalystRecommendationPreview> {

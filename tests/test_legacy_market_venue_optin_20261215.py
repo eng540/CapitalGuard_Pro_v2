@@ -346,3 +346,50 @@ async def test_market_confirmation_reads_futures_rest_cache_without_an_issuer_ca
     found, age=await resolve_web_venue_quote(svc,None,'BTCUSDT','Futures',cached_only=True)
     assert found is quote and 0 < age <= 10000
     issuer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/api/webapp/create','/api/webapp/recommendations/confirm'])
+@pytest.mark.parametrize('case', ['same_price_new_tick','price_moved','expired','direct_fixed_targets'])
+async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, app, registry, path, case):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from capitalguard.infrastructure.db.models import Recommendation, WebCommandAudit
+    from tests.test_p1_unified_activation_20261206 import _service, _analyst
+    session=registry()
+    svc, announced=_service(monkeypatch)
+    analyst,_=_analyst(session)
+    now=datetime.now(timezone.utc)
+    current=[CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal('100'),now-timedelta(seconds=1))]
+    svc.alert_service.observed_card_quote=Mock(side_effect=lambda *_:current[0])
+    app.state.services={'creation_service':svc,'price_service':svc.price_service,'alert_service':svc.alert_service}
+    monkeypatch.setattr(webapp,'resolve_webapp_actor',lambda *_:analyst.telegram_user_id)
+    monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
+    order=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
+               stop_loss=90, targets_raw='120@100', idempotency_key='market-review-move-fixture')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
+        if path.endswith('/create'):
+            price=(await client.get('/api/webapp/price?symbol=BTCUSDT&market=Spot&quote_scope=venue')).json()['price_exact']
+        else:
+            price=(await client.post('/api/webapp/recommendations/preview',json=order)).json()['preview']['entry']
+        assert price=='100'
+        if case!='direct_fixed_targets':
+            order['reviewed_market_entry']=price
+        else:
+            order['entry']=99
+        b=Decimal('110' if case in {'price_moved','direct_fixed_targets'} else '100')
+        stamp=now-timedelta(seconds=11) if case=='expired' else now
+        current[0]=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',b,stamp)
+        result=(await client.post(path,json=order)).json()
+    if case=='price_moved':
+        assert result['error']['code']=='MARKET_REVIEW_CHANGED' and 'Nothing was saved' in result['error']['message']
+    elif case=='expired':
+        assert 'fresh venue-timed price' in result['error']['message']
+    else:
+        assert result['ok'] and session.query(Recommendation).one().entry==b
+        assert Decimal(session.query(Recommendation).one().targets[0]['price'])==120
+    if case in {'price_moved','expired'}:
+        assert session.query(Recommendation).count()==session.query(WebCommandAudit).count()==0
+    svc.price_service.get_cached_price.assert_not_awaited()
+    announced.assert_not_awaited()
+    session.rollback()

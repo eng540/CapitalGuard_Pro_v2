@@ -34,6 +34,10 @@ class WebCommandError(ValueError):
     """Raised when a privileged Web command violates the Core command boundary."""
 
 
+class WebMarketReviewChanged(WebCommandError):
+    """The latest eligible quote no longer matches the interactive review basis."""
+
+
 
 def _wrap_command_error(exc: ValueError) -> "WebCommandError":
     """Wrap an inner ValueError for the Web command boundary.
@@ -1109,6 +1113,7 @@ class WebCommandService:
         idempotency_key: str,
         creation_service,
         recommendation: dict,
+        reviewed_market_entry: str | None = None,
     ) -> dict:
         """Persist a reviewed analyst recommendation exactly once through Core."""
         actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
@@ -1166,6 +1171,10 @@ class WebCommandService:
                 symbol, market, cached_only=True)
             if not remaining:
                 raise WebCommandError('A fresh venue-timed price is required. Refresh the form price.')
+            if reviewed_market_entry is not None and (
+                    not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry)
+                    or Decimal(reviewed_market_entry) != venue_market_quote.price):
+                raise WebMarketReviewChanged('Venue price changed. Refresh the quote and review the targets again. Nothing was saved.')
             canonical.update(asset=symbol, market=market, entry=str(venue_market_quote.price))
             # A wire entry still identifies an old client's request, but never supplies entry evidence.
             recommendation = {**recommendation, 'asset': symbol, 'market': market, 'entry': Decimal('0')}

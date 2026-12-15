@@ -6,6 +6,9 @@ export type AnalystValidationMessage = {
 
 export function analystValidationMessage(rawError: string): AnalystValidationMessage {
   const raw = rawError.toLowerCase();
+  if (raw.includes("market_review_changed")) {
+    return { field: "entry", title: "تغيّر سعر المنصة", message: "لم تُحفظ التوصية. أعد المعاينة وراجع الأهداف وسعر الدخول قبل التأكيد." };
+  }
   if (raw.includes("entry price") || raw.includes('"entry"') || raw.includes("entry")) {
     return { field: "entry", title: "سعر الدخول", message: "أدخل سعراً موجباً لأمر Limit أو Stop Market. أمر Market يأخذ السعر الحي من Core تلقائياً." };
   }
