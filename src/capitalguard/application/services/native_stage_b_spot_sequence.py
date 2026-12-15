@@ -84,12 +84,13 @@ class NativeSpotSequenceDispatch:
 
         progress = Recommendation.native_entry_progress
         marker = progress['acceptance_order']
+        effect_kind = marker['effect']['event'].as_string()
         matching_event = select(RecommendationEvent.id).where(
             RecommendationEvent.recommendation_id == Recommendation.id,
             RecommendationEvent.event_data['revision'].as_string() == Recommendation.native_acceptance_revision,
             RecommendationEvent.event_data['sequence'].as_string() == marker['effect']['sequence'].as_string(),
-            (marker['effect']['event'].as_string() == 'EXIT_BATCH')
-            | (RecommendationEvent.event_type == marker['effect']['event'].as_string()),
+            ((effect_kind == 'EXIT_BATCH') & (RecommendationEvent.event_type == 'FINAL_CLOSE'))
+            | ((effect_kind != 'EXIT_BATCH') & (RecommendationEvent.event_type == effect_kind)),
         ).exists()
         with self.read_scope() as session:
             self._bound_transaction(session)

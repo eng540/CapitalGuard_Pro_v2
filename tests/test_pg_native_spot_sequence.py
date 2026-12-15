@@ -224,6 +224,86 @@ def test_rejection_leaves_state_without_acceptance_order_marker(factory):
 
 
 
+def test_exit_marker_names_the_committed_close_not_the_page_end(factory):
+    rid = _accept(factory, paper=True)  # LONG Spot: entry 100, stop 90, TP1 120
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    early = (_point(9, '97'), _point(10, '100'))
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    asyncio.run(owner().apply(owner().snapshot(), early))
+    for _ in range(2):
+        restarted = owner()
+        asyncio.run(restarted.apply(restarted.snapshot(), later))
+    # Stop 90 is crossed at sequence 15; the page runs on to 16.
+    exit_page = (*later, _point(14, '99'), _point(15, '89'), _point(16, '95'))
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), exit_page))
+    with factory() as session:
+        progress = session.get(Recommendation, rid).native_entry_progress
+    marker = progress['acceptance_order']
+    assert marker['effect'] == {'event': 'EXIT_BATCH', 'sequence': 15}
+    assert marker['verified_through'] == 16
+    assert owner().acceptance_order_verified_any() is True
+    # A same-sequence event that is not a close cannot satisfy EXIT_BATCH: the
+    # ACTIVATED event sits at 13 with the same revision.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        rec.native_entry_progress = {**rec.native_entry_progress,
+                                     'acceptance_order': {**marker, 'effect': {'event': 'EXIT_BATCH', 'sequence': 13}}}
+    assert owner().acceptance_order_verified_any() is False
+
+
+def test_scope_rejection_under_lock_writes_nothing_and_no_event(factory):
+    rid = _accept(factory, paper=True)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    def progress():
+        with factory() as session:
+            return session.get(Recommendation, rid).native_entry_progress
+
+    def event_count():
+        from capitalguard.infrastructure.db.models import RecommendationEvent
+        with factory() as session:
+            return session.query(RecommendationEvent).filter_by(recommendation_id=rid).count()
+
+    early = (_point(9, '97'), _point(10, '100'))
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    asyncio.run(owner().apply(owner().snapshot(), early))
+    bound = progress()
+    baseline = event_count()
+    # The case leaves the sequence scope before the well-formed page arrives.
+    with factory.begin() as session:
+        session.get(Recommendation, rid).native_order_kind = 'LIMIT'
+    restarted = owner()
+    asyncio.run(restarted.apply(((rid, revision),), later))
+    assert progress() == bound
+    assert event_count() == baseline
+    assert owner().acceptance_order_verified_any() is False
+
+
+
 def test_uncommitted_or_relatched_recommendation_cannot_bind_sampled_horizon(factory):
     rid = _accept(factory, paper=True)
     dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin, paper_analyst=3696045)
