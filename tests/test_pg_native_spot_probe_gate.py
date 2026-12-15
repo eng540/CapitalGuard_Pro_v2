@@ -126,10 +126,16 @@ def test_preflight_expiry_fences_stale_worker_and_finalizer(gate):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('response', ['timeout', 'indefinite_throttle', 'failed_finalize'])
-async def test_in_flight_or_ambiguous_provider_hold_never_expires(gate, monkeypatch, response):
+async def test_in_flight_or_ambiguous_hold_blocks_takeover_within_bounded_window(gate, monkeypatch, response):
+    # Declared departure 2026-12-15: the ambiguous-outcome hold was never-expiring, so any
+    # stranded claim froze the probe until a manual row deletion. The hold is now bounded
+    # (one hour): takeover stays blocked for the full window, and recovery is in-band.
     async def observe(owner, client):
         with gate.engine.connect() as conn:
-            assert conn.execute(text('SELECT claim_expires_at IS NULL FROM native_spot_probe_gate')).scalar_one()
+            row = conn.execute(text(
+                'SELECT claim_expires_at IS NOT NULL AND claim_expires_at > clock_timestamp() + interval \'59 minutes\''
+                ' FROM native_spot_probe_gate')).scalar_one()
+            assert row
         assert PostgresSpotProbeGate(gate.engine).claim() is None
         if response == 'timeout':
             raise TimeoutError
@@ -143,6 +149,20 @@ async def test_in_flight_or_ambiguous_provider_hold_never_expires(gate, monkeypa
         monkeypatch.setattr(gate, 'finish', lambda *args: False)
     assert not await LiveSpotEvidenceOwner(gate).probe_once(None)
     assert PostgresSpotProbeGate(gate.engine).claim() is None
+
+
+@pytest.mark.asyncio
+async def test_bounded_observation_hold_recovers_after_window(gate, monkeypatch):
+    async def timeout(owner, client):
+        raise TimeoutError
+
+    monkeypatch.setattr(LiveSpotEvidenceOwner, '_observe', timeout)
+    assert not await LiveSpotEvidenceOwner(gate).probe_once(None)
+    other = PostgresSpotProbeGate(gate.engine)
+    assert other.claim() is None  # blocked inside the window
+    with gate.engine.begin() as conn:
+        conn.execute(text("UPDATE native_spot_probe_gate SET claim_expires_at = clock_timestamp() - interval '1s'"))
+    assert other.claim() is not None  # recovered in-band after the window, row intact
 
 
 @pytest.mark.asyncio
