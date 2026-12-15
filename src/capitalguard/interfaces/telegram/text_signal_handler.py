@@ -387,6 +387,13 @@ def _fmt_targets(targets: List[Dict[str, Any]]) -> str:
     return "، ".join(parts)
 
 
+def _review_actor_matches(preview, actor, message) -> bool:
+    return (getattr(actor, "id", None) == preview.get("review_actor")
+            and preview.get("review_actor") is not None
+            and getattr(message, "chat_id", None) == preview.get("review_chat")
+            and getattr(getattr(message, "chat", None), "type", None) == "private")
+
+
 def render_preview_card(preview: Dict[str, Any]) -> str:
     side = str(preview.get("side") or "").upper()
     icon = "🟢" if side == "LONG" else "🔴" if side == "SHORT" else "⚪"
@@ -394,15 +401,19 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         entry = "بالسعر الحالي (لم يُحدَّد رقم)"
     fwd = _is_forward(preview)
+    review_only = preview.get("review_only") is True
+    structure = preview.get("review_structure") or {} if review_only else {}
+    ladder = any(code == "MULTI_ENTRY" for code, _ in structure.get("issues") or [])
+    conditional_stop = bool(structure.get("stop_close_frames"))
     terms = preview.get("entry_terms") or []
-    if terms and not fwd:
+    if terms and not fwd and not review_only:
         entry = " | ".join(
             _fmt(term.get("price"))
             + (f"–{_fmt(term['price_to'])}" if term.get("price_to") is not None else "")
             + (f" ({_fmt(term['weight'])}%)" if term.get("weight") is not None else "")
             for term in terms
         )
-    elif preview.get("entry_high") is not None and not fwd:
+    elif preview.get("entry_high") is not None and not fwd and not review_only:
         entry += f" | {_fmt(preview['entry_high'])}"
     close = preview.get("stop_close") if not fwd else None
     stop = _fmt(preview.get('stop_loss'))
@@ -415,7 +426,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
             direction = "دون" if side == "LONG" else "فوق" if side == "SHORT" else None
         stop_line = f"الوقف: إغلاق شمعة {_fmt(close)} {direction or 'عند المستوى'} <code>{stop}</code>"
     lines = [
-        ("🔎 <b>معاينة رسالة محوّلة — «متابعة» تتبّعها فقط ولا تنشر شيئًا</b>" if fwd
+        ("🔎 <b>معاينة تصحيح القراءة فقط، من دون حفظ أو محاكاة</b>" if review_only else "🔎 <b>معاينة رسالة محوّلة — «متابعة» تتبّعها فقط ولا تنشر شيئًا</b>" if fwd
          else "🔎 <b>معاينة فقط — لن يُنشر شيء قبل اعتمادك</b>"),
         *([f"📣 القناة: <b>{_h(str((preview.get('channel_info') or {}).get('title') or 'غير معروفة'))}</b>"] if fwd else []),
         *(["🖼 مسودة من صورة شارت: يظهر فقط ما كان مكتوبًا عليها، والباقي فارغ لتكمله من «تعديل القيم نصياً»."]
@@ -425,23 +436,37 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         f"الاتجاه: {icon} <b>{_fmt(preview.get('side'))}</b>",
         f"السوق: <b>{_fmt(preview.get('market'))}</b>",
         *([] if fwd else [f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>"]),
-        f"الدخول: <code>{entry}</code>",
+        (f"الدخول: أوامر متعددة. قيمة الحقل للتحرير فقط: <code>{entry}</code>" if ladder
+         else f"الدخول: <code>{entry}</code>"),
     ]
     if preview.get("entry_resolved_from_market"):
         lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس من النص. يمكن تغييره من التعديل.")
     if preview.get("entry_note") and not (preview.get("entry_terms") and not fwd):
         lines.append(f"ℹ️ {_h(str(preview['entry_note']))}")
     lines += [
-        stop_line,
+        (f"الوقف الشرطي: سعر للتحرير فقط <code>{_fmt(preview.get('stop_loss'))}</code>" if conditional_stop else stop_line),
         f"الأهداف: {_fmt_targets(preview.get('targets') or [])}",
         f"الرافعة: <b>{(_fmt(str(preview['leverage']) + 'x') if _has_leverage(preview) else '—')}</b>",
         f"الملاحظات: {_fmt(preview.get('notes'))}",
     ]
+    if review_only:
+        from capitalguard.interfaces.telegram.presentation_adapter import review_field_labels, structured_review_card_lines
+        lines.extend(_h(value) for value in structured_review_card_lines(structure))
+        for key, title in (("review_missing", "حقول ناقصة في القراءة الأصلية"),
+                           ("review_conflicts", "حقول متعارضة في القراءة الأصلية")):
+            labels = review_field_labels(preview.get(key))
+            if labels:
+                lines.append("⚠️ " + title + ": " + "، ".join(labels))
+        if not preview.get("channel_info") or not preview.get("message_date"):
+            lines.append("⚠️ سياق المصدر غير مكتمل: قناة المصدر أو وقت النشر الأصلي غير مثبت.")
+        if preview.get("stop_close"):
+            lines.append("شرط الوقف المقروء: إغلاق شمعة " + _fmt(preview["stop_close"]))
+        lines.append("المحاكاة والمتابعة غير متاحتين من مسودة التصحيح هذه.")
     blockers = preview_blockers(preview)
     if blockers:
         lines.append("")
         lines.extend("⚠️ " + b for b in blockers)
-    else:
+    elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
                      else "اضغط «إنشاء التوصية» للانتقال إلى بطاقة المراجعة النهائية (اختيار القنوات ثم النشر).")
@@ -457,6 +482,9 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         for chunk in (_EDITABLE_FIELDS[:4], _EDITABLE_FIELDS[4:])
     ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]])
     cancel_btn = InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")
+    if preview.get("review_only") is True:
+        stop_btn = InlineKeyboardButton("✏️ شرط الوقف", callback_data=f"txtrec:ed:stop_close:{pid}")
+        return InlineKeyboardMarkup([mk_row] + edit_rows + [[stop_btn], [cancel_btn]])
     if _is_forward(preview):
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
@@ -622,6 +650,9 @@ async def _guard_preview(query, context, pid: str) -> Optional[Dict[str, Any]]:
     if not pid_matches(preview, pid):
         await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
         return None
+    if preview.get("review_only") is True and not _review_actor_matches(preview, query.from_user, query.message):
+        await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
+        return None
     if not preview_is_fresh(preview):
         clear_preview(context)
         _unregister_pid(pid)
@@ -643,7 +674,11 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
         return
     if action == "no":
-        if pid_matches(get_preview(context), pid):
+        active = get_preview(context)
+        if pid_matches(active, pid) and active.get("review_only") is True and not _review_actor_matches(active, query.from_user, query.message):
+            await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
+            return
+        if pid_matches(active, pid):
             clear_preview(context)
         _unregister_pid(pid)
         await query.answer()
@@ -668,14 +703,16 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if action == "ed" and len(parts) == 4:
         field = parts[2]
-        if field not in _EDITABLE_FIELDS:
+        if field not in _EDITABLE_FIELDS and not (field == "stop_close" and preview.get("review_only") is True):
             await query.answer()
             return
         preview["awaiting_field"] = field
         await query.answer()
         extra = "\nأرسل «-» لمسح القيمة." if field in ("notes", "leverage") else ""
+        if field == "stop_close":
+            extra = "\nمثال: 1h لإغلاق ساعة. أرسل «-» لإزالة الشرط من المعاينة فقط."
         prompt = await query.message.reply_html(
-            f"✏️ <b>تعديل {_FIELD_LABELS[field]}</b>\n<b>ردّ على هذه الرسالة</b> بالقيمة الجديدة:{extra}",
+            f"✏️ <b>تعديل {_FIELD_LABELS.get(field, 'شرط الوقف')}</b>\n<b>ردّ على هذه الرسالة</b> بالقيمة الجديدة:{extra}",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ إلغاء التعديل", callback_data=f"txtrec:back:{pid}")]]),
         )
         _register_edit_prompt(query.message.chat_id, prompt.message_id, pid, field)
@@ -702,6 +739,9 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             await query.message.delete()
         except Exception as exc:
             log.debug("text-signal edit-prompt delete failed: error_type=%s", type(exc).__name__)
+        return
+    if preview.get("review_only") is True and action in {"rr", "fw"}:
+        await query.answer("⚠️ هذه مسودة تصحيح غير قابلة للمحاكاة أو المتابعة.", show_alert=True)
         return
     if action == "fw":
         await _follow_forward_preview(query, context, db_session, db_user, preview)
@@ -900,6 +940,11 @@ def validate_field_input(field: str, text: str):
     if field in ("entry", "stop_loss"):
         value = parse_number(raw)
         return (value, None) if value is not None and value > 0 else (None, "رقم غير صالح.")
+    if field == "stop_close":
+        if raw in ("-", "—"):
+            return None, None
+        value = raw.lower()
+        return (value, None) if value in {"15m", "30m", "1h", "2h", "4h", "1d"} else (None, "شرط إغلاق غير معتمد. مثال: 1h")
     if field == "targets":
         value = parse_targets_list(raw.split())
         return (value, None) if value else (None, "أهداف غير صالحة. مثال: 61000 62000@50")
@@ -1097,6 +1142,8 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
     if not preview or not pid_matches(preview, entry["pid"]) or not preview_is_fresh(preview):
         _unregister_edit_prompt(message.chat_id, reply_to.message_id)
         await message.reply_text("⌛ هذه المعاينة لم تعد صالحة. أعد إرسال النص.")
+        return
+    if preview.get("review_only") is True and not _review_actor_matches(preview, message.from_user, message):
         return
     field = entry["field"]
     if field == "values":

@@ -163,6 +163,7 @@ def test_unmatched_but_complete_reading_is_simulated_provisionally_not_blocked(m
     from capitalguard.application.services.historical_single_truth import projection_from_record
     monkeypatch.setattr(st, "assumed_market", lambda default=None: "FUTURES")  # production policy: FUTURES default
     bad = _reply("DUSKUSDT", "LONG", 0.12422, 0.11, DUSK_T)
+    bad["data"]["stop_close"] = "1d"  # this test isolates an unused number, not a missing candle-close stop
     rec = _record_for(DUSK, bad)
     assert rec["unread_numbers"] == ["0.115"]
     out = adapter.adapt(rec, DUSK)
@@ -226,7 +227,9 @@ def test_provisional_record_with_an_attached_image_keeps_needs_review_in_the_pro
     from capitalguard.config import settings
     from tests.test_historical_forwarding_auto_progression import _auto_batch
     monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
-    rec = _record_for(DUSK, _reply("DUSKUSDT", "LONG", 0.12422, 0.11, DUSK_T))
+    reading = _reply("DUSKUSDT", "LONG", 0.12422, 0.11, DUSK_T)
+    reading["data"]["stop_close"] = "1d"  # the provisional flag is for the unrelated unread number
+    rec = _record_for(DUSK, reading)
     rec["unread_numbers"] = ["2."]
     out = adapter.adapt(rec, DUSK)
     assert out is not None and out["provisional"] is True

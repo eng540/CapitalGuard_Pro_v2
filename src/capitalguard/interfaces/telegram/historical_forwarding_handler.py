@@ -61,7 +61,7 @@ from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_us
 from capitalguard.interfaces.telegram.auth import require_active_user
 from capitalguard.interfaces.telegram.handler_flow import consumes_update
 from capitalguard.interfaces.telegram.leverage_text import extract_leverage
-from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary, build_single_result_card
+from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary, build_single_result_card, structured_review_card_lines
 
 log = logging.getLogger(__name__)
 
@@ -339,10 +339,17 @@ def _edit_allowed(progression_items) -> bool:
     """Owner 80134611: when the simulation FAILED, the extracted values come back as the editable draft card and an edit re-runs the
     simulation. A provider outage (PROVIDER_UNAVAILABLE), a pending run or a finished result do not qualify: editing values would not help."""
     items = list(progression_items or [])
-    return len(items) == 1 and str(items[0].get("replay_status") or "").upper() in _FAILED_SIMULATION_STATUSES
+    return len(items) == 1 and (_semantic_review_block(items[0])
+                                or str(items[0].get("replay_status") or "").upper() in _FAILED_SIMULATION_STATUSES)
 
 
-def _edit_offer_for_single_card(session, parsed_results, source_label) -> dict | None:
+def _semantic_review_block(item: dict) -> bool:
+    return (item.get("status") == "REVIEW_REQUIRED"
+            and item.get("reason") in {"AUTO_PROGRESS_BLOCKED:SEMANTIC_REVIEW_REQUIRED",
+                                       "AUTO_PROGRESS_BLOCKED:SINGLE_TRUTH_REVIEW_REQUIRED"})
+
+
+def _edit_offer_for_single_card(session, parsed_results, source_label, *, semantic_review=False, expected_receipt_id=None) -> dict | None:
     """The stored reading the EDIT button turns into the draft card (same fields as the WATCH offer, no completeness requirement:
     a failed simulation is often exactly an incomplete reading)."""
     if len(parsed_results) != 1:
@@ -359,16 +366,32 @@ def _edit_offer_for_single_card(session, parsed_results, source_label) -> dict |
         receipt = None
     channel_id = getattr(receipt, "source_chat_id", None)
     raw_text = getattr(receipt, "raw_text", None)
-    if not (channel_id and published and raw_text):
+    if semantic_review and (receipt is None or (expected_receipt_id is not None and int(rid) != expected_receipt_id)):
+        return None  # no unbound result can open an owner draft
+    if not semantic_review and not (channel_id and published and raw_text):
         return None
+    targets = [
+        {"price": str(t["price"]), "close_percent": (t.get("close_percent")
+         if not semantic_review or t.get("pct_observed") is not False else None)}
+        for t in (data.get("targets") or []) if isinstance(t, dict) and t.get("price") not in (None, "")
+    ]
+    if semantic_review and not targets:
+        targets = [{"price": str(t)} for t in (data.get("targets") or []) if isinstance(t, (int, float, str))]
     reading = {
         "asset": data.get("asset"), "side": data.get("side"), "entry": data.get("entry"), "stop_loss": data.get("stop_loss"),
-        "targets": [{"price": str(t.get("price")), "close_percent": t.get("close_percent")} for t in (data.get("targets") or []) if isinstance(t, dict)],
+        "targets": targets,
         "market": data.get("market"), "entry_kind": data.get("entry_kind"),
+        "stop_close": data.get("stop_close"), "leverage": data.get("leverage"),
     }
     reading = {k: (str(v) if v is not None and k in ("entry", "stop_loss") else v) for k, v in reading.items()}
-    return {"reading": reading, "published_at": published, "raw_text": raw_text,
-            "channel": {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")}}
+    channel = {"id": channel_id, "title": (meta.get("source_title") or source_label or "المصدر")} if channel_id else None
+    if not semantic_review:
+        return {"reading": reading, "published_at": published, "raw_text": raw_text, "channel": channel}
+    projection = meta.get("semantic_projection") or {}
+    return {"reading": reading, "published_at": published, "channel": channel, "receipt_id": int(rid),
+            "review_only": True, "missing_fields": projection.get("missing_fields") or [],
+            "conflicting_fields": projection.get("conflicting_fields") or [],
+            "structured_review": projection.get("structured_review") or {}}
 
 
 def _watch_offer_for_single_card(session, parsed_results, source_label, progression_item=None) -> dict | None:
@@ -688,7 +711,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                             extracted_item["_needs_review"] = True  # the card says: not matched with the source yet (single truth: only its own record decides)
                         if _receipt_needs_review(session, record_metadata.get("forwarding_receipt_id")):
                             extracted_item["_needs_review"] = True
-                        extracted_item["_review_reasons"] = _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
+                        extracted_item["_review_reasons"] = (
+                            structured_review_card_lines(semantic_projection.get("structured_review") or {}, include_terms=False)
+                            + _receipt_review_reasons(session, record_metadata.get("forwarding_receipt_id"))
+                        )
                         extracted_item["_entry_note"] = _receipt_entry_note(session, record_metadata.get("forwarding_receipt_id"))
                         _closed, _warn = closed_label_and_warnings(record, semantic_projection)
                         _mt = (record or {}).get("raw_text") or ""
@@ -807,7 +833,10 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                                            "card_issued_at": datetime.now(timezone.utc).isoformat()}   # policy slice A: the 30-minute card validity counts from the card's issue
             source_label = metadata.get("source_title") or "المصدر"
             if _edit_allowed(progression_items):
-                edit_offer = _edit_offer_for_single_card(session, parsed_results if preview.total_records == 1 else [], source_label)
+                edit_offer = _edit_offer_for_single_card(
+                    session, parsed_results if preview.total_records == 1 else [], source_label,
+                    semantic_review=_semantic_review_block(progression_items[0]),
+                    expected_receipt_id=(progression_items[0].get("receipt_id") or 0))
                 if edit_offer is not None:
                     allowed_actions = ["EDIT", "DISMISS"]
                     if batch:
@@ -874,19 +903,23 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                                 "status": overall_replay_status,
                                 "reason": auto_progression.get("reason"),
                             }
+                semantic_review = _semantic_review_block(replay_result or {})
+                review_projection = (single_metadata.get("semantic_projection") or {}) if semantic_review else {}
                 summary_view = build_single_result_card(
                     single_data,
                     temporal_route=temporal_decision.get("route"),
                     source_timestamp=single_metadata.get("source_message_timestamp") or single_metadata.get("source_timestamp"),
                     source_title=single_metadata.get("source_title") or source_label,
                     internal_status=single_status,
-                    substatus=single_data.get("semantic_status"),
+                    substatus=(single_status if semantic_review else single_data.get("semantic_status")),
+                    provenance={key: review_projection.get(key) for key in
+                                ("missing_fields", "conflicting_fields", "structured_review")},
                     financial_outcome=single_data.get("financial_outcome"),
                     replay_result=replay_result,
                     allowed_actions=allowed_actions,
                     callback_data_factory=callback_factory,
                     possible_duplicate_of=(extracted_items[0].get("_possible_duplicate_of") if extracted_items else None),
-                    needs_review=bool(extracted_items and extracted_items[0].get("_needs_review")),
+                    needs_review=(semantic_review or bool(extracted_items and extracted_items[0].get("_needs_review"))),
                     review_reasons=tuple((extracted_items[0].get("_review_reasons") if extracted_items else None) or ()),
                     entry_note=(extracted_items[0].get("_entry_note") if extracted_items else None),
                     closed_result=(extracted_items[0].get("_closed_result") if extracted_items else None),
@@ -1344,7 +1377,10 @@ async def direct_historical_forward_handler(
                 decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call)
                 _market_entry = None
                 _d = decision.data if isinstance(decision.data, dict) else {}
-                if decision.stage and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+                from capitalguard.application.services.historical_structured_review import source_review
+                _structure_hold = source_review({"final_reading": _d}, forwarded_input.raw_text)["issues"]
+                if (decision.stage and details.get("source_chat_id") is not None and not _structure_hold
+                        and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}):
                     # The model decides (register D04, removal plan 59996907): entry at the current price with no number.
                     # No text regex: the reading says MARKET/ZONE, and only then is the post-time candle price fetched.
                     _asset = str(_d.get("asset") or "").upper()
@@ -1495,6 +1531,26 @@ async def direct_historical_forward_handler(
             reading = checked_reading(image_result.get("data"))
         mark_retry_done(db_session)
         if reading:
+            if decision is not None and decision.stage and isinstance(decision.data, dict):
+                from capitalguard.interfaces.telegram import text_signal_handler as tsh
+                from capitalguard.application.services.historical_ai_first_adapter import blockers
+                read_blockers = blockers(live_rec, forwarded_input.raw_text) if live_rec else []
+                missing = [key for key in ("asset", "side", "entry", "stop_loss", "targets")
+                           if reading.get(key) in (None, "", [])]
+                if missing or decision.conflicts or read_blockers:
+                    # A typed/hidden-origin input has no verified publication. Edit in private without staging any receipt.
+                    data = {**reading, **_json_safe_reading(decision.data)}
+                    data["targets"] = [{**target, "close_percent": (target.get("close_percent")
+                                        if target.get("pct_observed") is True else None)}
+                                       for target in data.get("targets", []) if isinstance(target, dict)]
+                    draft = tsh.forward_preview_from_reading("", data, message.message_id, None, None)
+                    from capitalguard.application.services.historical_structured_review import source_review
+                    draft.update(review_only=True, review_actor=message.from_user.id, review_chat=message.chat_id,
+                                 review_structure=source_review(live_rec or {}, forwarded_input.raw_text), review_missing=missing, review_conflicts=list(decision.conflicts or ()) +
+                                 [field for code, field in read_blockers if code != "MISSING"],
+                                 stop_close=decision.data.get("stop_close"))
+                    await _open_forward_editor(message, context, draft)
+                    return
             await message.reply_text(unverified_reading_text(reading), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
         else:
             await _reject_unstaged(message, NON_SIGNAL)
@@ -2448,6 +2504,12 @@ def record_forward_edit(db_session, db_user, preview: dict) -> bool:
         return False
 
 
+async def _open_forward_editor(message, context, preview) -> None:
+    """One display route for a legacy edit offer or the private, non-actionable review preview."""
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    await tsh.show_forward_draft(message, context, preview)
+
+
 async def _edit_press(query, context, db_session, db_user, batch_id: int) -> None:
     """Failed simulation -> the editable draft card from the stored reading (existing text_signal_handler builder and card). The
     edit buttons and «إعادة المحاكاة» there run the historical path again with the edited values."""
@@ -2457,17 +2519,34 @@ async def _edit_press(query, context, db_session, db_user, batch_id: int) -> Non
     if batch is None or not db_user or batch.requested_by_user_id != db_user.id or not offer:
         await query.answer("لا يوجد تعديل متاح لهذه الرسالة.", show_alert=True)
         return
+    review_only = offer.get("review_only") is True
+    if review_only:
+        receipt = db_session.get(HistoricalForwardReceipt, offer.get("receipt_id"))
+        if (getattr(query.message, "chat", None) is None or query.message.chat.type != "private"
+                or receipt is None or receipt.batch_id != batch_id or receipt.forwarding_user_id != db_user.id
+                or receipt.receiver_chat_id != query.message.chat_id or batch.status == "DISMISSED"):
+            await query.answer("لا يوجد تعديل متاح لهذه الرسالة.", show_alert=True)
+            return
     try:
         published = datetime.fromisoformat(str(offer["published_at"]))
     except (KeyError, ValueError):
-        await query.answer("لا يوجد وقت نشر أصلي لهذه الرسالة.", show_alert=True)
-        return
+        if not review_only:
+            await query.answer("لا يوجد وقت نشر أصلي لهذه الرسالة.", show_alert=True)
+            return
+        published = None
     await query.answer()
     preview = tsh.forward_preview_from_reading(offer.get("raw_text") or "", offer.get("reading") or {}, query.message.message_id, published, offer.get("channel"))
-    preview["edit_batch_id"] = batch_id
-    preview["prior_values"] = _plain(offer.get("reading") or {})
-    await tsh.show_forward_draft(query.message, context, preview)
-    await tsh.send_edit_reason_prompt(query.message, preview)
+    if review_only:
+        preview.update(review_only=True, review_actor=query.from_user.id, review_chat=query.message.chat_id,
+                       review_structure=offer.get("structured_review") or {}, review_missing=offer.get("missing_fields") or [],
+                       review_conflicts=offer.get("conflicting_fields") or [],
+                       stop_close=(offer.get("reading") or {}).get("stop_close"))
+    else:
+        preview["edit_batch_id"] = batch_id
+        preview["prior_values"] = _plain(offer.get("reading") or {})
+    await _open_forward_editor(query.message, context, preview)
+    if not review_only:
+        await tsh.send_edit_reason_prompt(query.message, preview)
 
 
 @uow_transaction

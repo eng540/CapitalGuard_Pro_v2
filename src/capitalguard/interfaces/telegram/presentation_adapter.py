@@ -369,6 +369,16 @@ def build_card(
     stop_loss = _value(candidate, "stop_loss", _value(candidate, "sl"))
     targets = _value(candidate, "targets", _value(candidate, "take_profits"))
     market = _value(candidate, "market")
+    structure = provenance.get("structured_review") or {}
+    reasons = {code for code, _ in (structure.get("issues") or [])}
+    ladder = "MULTI_ENTRY" in reasons
+    close_frames = [str(frame).upper() for frame in structure.get("stop_close_frames") or []]
+    close_predicate = structure.get("stop_close_predicate") or {}
+    close_line = "وقف الخسارة: إغلاق شمعة " + _text(" / ".join(close_frames))
+    if close_predicate.get("operator") in {"above", "below"} and close_predicate.get("level"):
+        close_line += " " + ("فوق" if close_predicate["operator"] == "above" else "تحت") + " " + _text(close_predicate["level"])
+    missing = review_field_labels(provenance.get("missing_fields"))
+    conflicting = review_field_labels(provenance.get("conflicting_fields"))
 
     lines = [
         f"<b>{status_title}</b>",
@@ -379,24 +389,39 @@ def build_card(
         f"الأصل: <code>{_text(asset)}</code>",
         f"الاتجاه: <code>{_text(side)}</code>",
         f"السوق: <code>{_text(market) if market else 'غير محدد'}</code>" + (" (افتراضي، غير مذكور في الرسالة)" if _value(candidate, "market_source") == "ASSUMED" else (" (مستنتج من ذكر الرافعة)" if _value(candidate, "market_source") == "INFERRED_LEVERAGE" else None) or (" (مذكور في الصورة)" if _value(candidate, "market_source") == "IMAGE" else "")),
-        f"الدخول: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else f"الدخول: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)",
+        ("الدخول: أوامر متعددة، ليست سعرًا واحدًا" if ladder else
+         f"الدخول: <code>{_text(entry)}</code>" if not _value(candidate, "entry_high") else
+         f"الدخول: <code>{_text(entry)} - {_text(_value(candidate, 'entry_high'))}</code> (نطاق دخول، المسجّل هو الحد الأول)"),
         f"الأهداف:\n<code>{_format_targets(targets)}</code>",
-        f"وقف الخسارة: <code>{_text(stop_loss)}</code>",
+        (close_line + "، لا وقف باللمس" if close_frames
+         else f"وقف الخسارة: <code>{_text(stop_loss)}</code>"),
     ]
     _sc = str(_value(candidate, "stop_close") or "").lower()
-    if _sc and _sc[:-1].isdigit() and _sc[-1] in "mhd":
+    if _sc and not close_frames and _sc[:-1].isdigit() and _sc[-1] in "mhd":
         lines.append(f"الوقف مشروط بإغلاق شمعة {_sc.upper()} (لا يُفعَّل باللمس)")
-    if _split_assumed(targets):
+    if structure.get("target_share_each") is not None:
+        lines.append(f"الحصة المكتوبة لكل هدف: {_text(structure['target_share_each'])}%")
+    elif _split_assumed(targets):
         lines.append("ℹ️ نسب الإغلاق مفترضة (متساوية بين الأهداف) لأن الرسالة لم تذكرها")
     elif _split_not_stated(targets):
         lines.append("ℹ️ نسبة الإغلاق عند كل هدف غير مؤكدة من الرسالة")
     leverage = _value(candidate, "leverage")
     if leverage:
         lines.append(f"الرافعة: <code>{_text(leverage)}</code>")
-    if conflict:
-        lines.extend(["", "توجد قيم متعارضة. راجعها وعدّل القيمة الصحيحة إذا لزم."])
+    can_edit = CardAction.EDIT.value in actions
+    if missing or conflicting:
+        lines.append("")
+        if missing:
+            lines.append("حقول ناقصة: " + "، ".join(missing))
+        if conflicting:
+            lines.append("حقول تحتاج تصحيحًا: " + "، ".join(conflicting))
+        lines.append("اختر «تعديل القيم» للمراجعة." if can_edit else "أعد إرسال القيم الصحيحة مكتوبة بوضوح.")
+    elif conflict:
+        lines.extend(["", "توجد قيم متعارضة. اختر «تعديل القيم» لمراجعتها." if can_edit
+                      else "توجد قيم متعارضة. أعد إرسال الرسالة بالقيم الصحيحة مكتوبة بوضوح."])
     elif state == VisualCardState.INCOMPLETE:
-        lines.extend(["", "لا يوجد زر تعديل بعد: أعد إرسال الرسالة بالقيم الناقصة مكتوبة بوضوح."])
+        lines.extend(["", "اختر «تعديل القيم» لاستكمال القراءة." if can_edit
+                      else "أعد إرسال الرسالة بالقيم الناقصة مكتوبة بوضوح."])
     elif state == VisualCardState.UNAVAILABLE:
         lines.extend(["", "يمكنك إعادة المحاولة أو استخدام الإدخال اليدوي إذا كان متاحًا."])
 
@@ -406,6 +431,36 @@ def build_card(
         visual_state=state,
         actions=tuple(actions),
     )
+
+
+def review_field_labels(fields) -> list[str]:
+    labels = {"asset": "الأصل", "direction": "الاتجاه", "side": "الاتجاه", "market": "السوق",
+              "entry": "الدخول", "entry_high": "الدخول", "stop_loss": "سعر الوقف", "stop_close": "شرط إغلاق الوقف",
+              "targets": "الأهداف ونسب الإغلاق", "leverage": "الرافعة", "semantic_sanity": "اتساق مستويات الخطة"}
+    return list(dict.fromkeys(labels[field.split("[")[0]] for field in (fields or [])
+                             if isinstance(field, str) and field.split("[")[0] in labels))
+
+
+def structured_review_card_lines(structure: dict, *, include_terms=True) -> list[str]:
+    lines = []
+    legs = structure.get("entry_legs") or []
+    if legs:
+        parts = [f"دخول {leg['n']}: السعر {leg['price']}" + (f"، الوزن {leg['weight_pct']}%" if leg.get("weight_pct") else "")
+                 + ("، وسم CMP" if leg.get("cmp") else "") for leg in legs]
+        lines.append("أوامر الدخول المكتوبة: " + " | ".join(parts))
+    if include_terms and structure.get("target_share_each") is not None:
+        lines.append(f"الحصة المكتوبة لكل هدف: {structure['target_share_each']}%")
+    if include_terms and structure.get("source_leverage"):
+        lines.append(f"الرافعة المكتوبة في النص (للمراجعة): {structure['source_leverage']}x")
+    frames = structure.get("stop_close_frames") or []
+    if include_terms and frames:
+        condition = "شرط الوقف المكتوب: إغلاق شمعة " + " / ".join(str(tf).upper() for tf in frames)
+        predicate = structure.get("stop_close_predicate") or {}
+        operator = {"below": "دون", "above": "فوق"}.get(predicate.get("operator"))
+        if operator and predicate.get("level"):
+            condition += f" {operator} {predicate['level']}"
+        lines.append(condition)
+    return lines
 
 
 def closed_result_lines(closed_result: Mapping[str, Any] | None) -> list[str]:
@@ -466,8 +521,8 @@ def build_single_result_card(
             lines.extend(f"• {_text(r)}" for r in review_reasons[:6])
         else:
             lines.append("⚠️ تحتاج مراجعة: القيم قُرئت آلياً من الرسالة ولم تُراجَع بعد مقابل نصها.")
-        # The label travels with every result on this card: a simulation result cannot appear without it.
-        lines.append("🧪 نتيجة المحاكاة أدناه مؤقتة حتى تُراجَع القراءة.")
+        if replay.get("measurement") or str(replay.get("replay_status") or "").upper() in {"COMPLETED", "COMPLETED_UNVERIFIABLE", "PARTIAL", "PARTIAL_WINDOW"}:
+            lines.append("🧪 نتيجة المحاكاة أدناه مؤقتة حتى تُراجَع القراءة.")
     if entry_note:
         lines.append(f"ℹ️ {_text(entry_note)}")
     if _value(candidate, "market_leverage_conflict"):
