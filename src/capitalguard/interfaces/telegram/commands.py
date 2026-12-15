@@ -172,11 +172,20 @@ _BASIS_PATH_TEXT = {
 }
 
 
+_PAPER_HORIZON_TEXT = {
+    'PROVED': 'مثبت',
+    'NOT_PROVED': 'لم يثبت',
+    'UNAVAILABLE': 'الدليل غير متاح',
+}
+
+
 def _basis_flags_line(flags: dict) -> str:
     """One line of non-sensitive basis flags (prospective diagnostic, not a PnL statement)."""
     activation = _BASIS_ACTIVATION_TEXT.get(flags.get("activation_price_flag"), "غير معروف")
     path = _BASIS_PATH_TEXT.get(flags.get("result_path"), "غير معروف")
-    return f"🧭 تشخيص أساس النتيجة: {path} · سعر التفعيل: {activation}"
+    line = f"🧭 تشخيص أساس النتيجة: {path} · سعر التفعيل: {activation}"
+    horizon = _PAPER_HORIZON_TEXT.get(flags.get("paper_horizon"))
+    return f"{line}\nأفق قبول Spot الورقي: {horizon}" if horizon is not None else line
 
 
 # --- Commands ---
