@@ -702,3 +702,53 @@ def test_rotation_gives_later_shared_series_item_first_chance_without_extra_fetc
     assert len(provider.calls) == 2  # one grouped fetch per round, just as before
     assert s.query(HistoricalCompletionAttempt).count() == 2
     assert all([e.event_type for e in _events(s, signal_id)] == ['ACTIVATED'] for signal_id in (older_id, newer_id))
+
+
+def test_automatic_sweep_does_not_sleep_past_deadline_on_transport_retry(s, monkeypatch):
+    import requests
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+    from capitalguard.infrastructure.market import binance_client as binance
+
+    later, _, *_ = _g5_signal(s, 1154, 'Futures')
+    early = _signal(s, 1155, asset='ETHUSDT')
+    later_id, early_id = later.id, early.id
+    s.commit()
+    now = PUB + 3 * M
+    elapsed, calls, sleeps = [0.], [], []
+    monkeypatch.setattr(binance.BinanceClient, '_gate_check', lambda *_: None)
+    monkeypatch.setattr(binance.BinanceClient, '_retry_delay', staticmethod(lambda *_: 0.5))
+
+    def sleep(delay):
+        sleeps.append(delay)
+        elapsed[0] += delay
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [[int((PUB + j * M).timestamp() * 1000), '5', '6', '5', '6', '1'] for j in range(4)]
+
+    def get(_endpoint, *, params, timeout):
+        calls.append(params['symbol'])
+        if params['symbol'] == 'ETHUSDT':
+            elapsed[0] = q9.ROUND_TIME_CAP_SECONDS - 0.25
+            raise requests.Timeout('synthetic transport timeout')
+        return Response()
+
+    monkeypatch.setattr(binance.requests, 'get', get)
+    monkeypatch.setattr(binance.time, 'sleep', sleep)
+    audit = []
+    results = q9.SimulationCompletionService(clock=lambda: elapsed[0]).sweep(s, now=now, audit_records=audit)
+    assert calls == ['ETHUSDT', 'BTCUSDT'] and sleeps == []
+    assert [(r['signal_id'], r['status']) for r in results] == [(later_id, 'ENTRY_REJECTED')]
+    assert not _events(s, early_id)
+    assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=early_id).count() == 0
+    assert [msg % tuple(args) for msg, *args in audit] == [
+        f'q9 selection: round={now.isoformat()} picked={early_id},{later_id}',
+        f'q9 evidence: round={now.isoformat()} signal={early_id} explicit_market=NOT_CHECKED outcome=TRANSPORT_RETRY_DEFERRED',
+        f'q9 evidence: round={now.isoformat()} signal={later_id} explicit_market=PROVEN outcome=ENTRY_REJECTED',
+    ]
