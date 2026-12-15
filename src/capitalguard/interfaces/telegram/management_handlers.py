@@ -69,7 +69,8 @@ async def _render_observed_card(context, rec):
 
 
 async def safe_edit_message(
-    bot: Bot, chat_id: int, message_id: int, text: str = None, reply_markup=None, parse_mode: str = ParseMode.HTML
+    bot: Bot, chat_id: int, message_id: int, text: str = None, reply_markup=None, parse_mode: str = ParseMode.HTML,
+    *, tolerate_missing: bool = True,
 ) -> bool:
     if not chat_id or not message_id: return False
     try:
@@ -82,8 +83,10 @@ async def safe_edit_message(
             await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
         return True
     except BadRequest as e:
-        if "message is not modified" in str(e).lower() or "not found" in str(e).lower(): return True
-        return False
+        detail = str(e).lower()
+        if "message is not modified" in detail:
+            return True
+        return tolerate_missing and "not found" in detail
     except Exception as e:
         _log_swallowed(log, "management_handlers:safe_edit_message", e, level=logging.WARNING)
         return False
@@ -626,8 +629,19 @@ class PortfolioController:
             # Public Keyboard (No Edit Buttons)
             kb = public_channel_keyboard(rec_id, context.bot.username)
             
-            await safe_edit_message(context.bot, query.message.chat_id, query.message.message_id, text, kb)
-            await query.answer("✅ Prices Updated")
+            updated = await safe_edit_message(
+                context.bot, query.message.chat_id, query.message.message_id, text, kb, tolerate_missing=False,
+            )
+            if not updated:
+                await query.answer("⚠️ Update Failed")
+            elif getattr(rec_entity, "live_price", None) is None:
+                status = getattr(rec_entity, "status", None)
+                if getattr(status, "value", status) == "CLOSED":
+                    await query.answer("✅ تم تحديث البطاقة")
+                else:
+                    await query.answer("تم تحديث البطاقة. سعر المنصة الموثّق غير متاح الآن.")
+            else:
+                await query.answer("✅ Prices Updated")
             
         except Exception as e:
             _log_swallowed(log, "management_handlers:public_refresh", e, level=logging.ERROR)
