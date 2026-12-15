@@ -23,6 +23,7 @@ from capitalguard.infrastructure.db.models import (
     HistoricalSignalMaterialization,
 )
 
+from .historical_channel_classification import classify_message, summarize_observed_receipts
 from .historical_evidence_ingestion_service import (
     HistoricalEvidenceIngestionError,
     HistoricalEvidenceIngestionService,
@@ -1056,6 +1057,13 @@ class HistoricalForwardingService:
             .where(HistoricalForwardReceipt.batch_id == batch_id)
             .order_by(HistoricalForwardReceipt.id)
         ).scalars().all()
+        cohort_source = self._normalize_chat_id((batch.metadata_json or {}).get("source_chat_id"))
+
+        def classification_summary(items):
+            return summarize_observed_receipts(
+                receipts, items, source_chat_id=cohort_source, owner_id=batch.requested_by_user_id,
+            )
+
         staged_exists = any(receipt.validation_status == "STAGED" for receipt in receipts)
         duplicate_exists = any(receipt.validation_status == "DUPLICATE" for receipt in receipts)
         if not staged_exists and not duplicate_exists and existing_summary:
@@ -1066,6 +1074,7 @@ class HistoricalForwardingService:
                 "failed": existing_summary.get("failed", 0),
                 "partial": existing_summary.get("partial", 0),
                 "items": existing_summary.get("items", []),
+                "channel_message_cohort": classification_summary(existing_summary.get("items", [])),
             }
         items: list[dict[str, Any]] = []
         zones_budget = self.ZONES_FETCH_BUDGET
@@ -1163,6 +1172,9 @@ class HistoricalForwardingService:
                     items.append(self._item_from_db(session, receipt))
                 continue
             item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REVIEW_REQUIRED"}
+            # Classify within existing intake, before replay. The label is descriptive only.
+            has_media = bool((receipt.metadata_json or {}).get("media"))
+            item["channel_message_classification"] = classify_message(receipt.raw_text, has_media=has_media)
             signal = None
             materialization = None
             start = None
@@ -1194,6 +1206,7 @@ class HistoricalForwardingService:
                     if draft is None:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_NOT_FOUND")
                     projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
+                    item["channel_message_classification"] = classify_message(receipt.raw_text, projection, has_media=has_media)
                     if projection.get("status") != "SUCCESS":
                         # Field NAMES only, never values: names the real blocker without leaking message content.
                         _GATE_LOG.warning(
@@ -1425,6 +1438,7 @@ class HistoricalForwardingService:
         elif partial > 0:
             overall_status = "PARTIAL"
 
+        channel_message_cohort = classification_summary(items)
         batch.metadata_json = {
             **(batch.metadata_json or {}),
             "auto_progression": {
@@ -1438,6 +1452,7 @@ class HistoricalForwardingService:
                 "replay_end": end.isoformat(),
                 "completed_at": datetime.now(timezone.utc).isoformat(),
                 "items": self._persistable_items(items),
+                "channel_message_cohort": channel_message_cohort,
             },
         }
         session.flush()
@@ -1449,6 +1464,7 @@ class HistoricalForwardingService:
             "partial": partial,
             "duplicate_count": duplicate_count,
             "items": items,
+            "channel_message_cohort": channel_message_cohort,
             "cycle_completed": True,
         }
 

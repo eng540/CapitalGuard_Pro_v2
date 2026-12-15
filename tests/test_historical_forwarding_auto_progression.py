@@ -77,6 +77,7 @@ def _auto_batch(db_session, *, raw_text, claim_status="CANONICAL", source_time=S
         },
     )
     batch.status = "STAGING"
+    batch.requested_by_user_id = 77
     batch.total_records = 1
     batch.accepted_records = 1
     receipt = HistoricalForwardReceipt(
@@ -132,6 +133,8 @@ def test_canonical_complete_auto_progression_materializes_and_replays_without_li
     assert result["progressed"] == 1 and result["failed"] == 0 and result["review_required"] == 0 and result["status"] == "COMPLETED"
     item = result["items"][0]
     assert item["status"] == "REPLAYED" and item["replay_status"] == "COMPLETED" and item["lifecycle_status"] == "CLOSED_TARGETS" and item["source_timestamp"] == SOURCE_TIME.isoformat()
+    assert item["channel_message_classification"]["kind"] == "COMPLETE"
+    assert result["channel_message_cohort"]["counts"] == {"COMPLETE": 1}
     assert provider.calls == 1 and batch.status == "EVIDENCE_INGESTED" and receipt.validation_status == "INGESTED" and receipt.evidence_id is not None and revision.evidence_id == receipt.evidence_id
     assert len(db_session.execute(select(HistoricalSignal)).scalars().all()) == 1 and len(db_session.execute(select(HistoricalReplayRun)).scalars().all()) == 1
     assert db_session.execute(select(Recommendation)).scalars().all() == [] and db_session.execute(select(UserTrade)).scalars().all() == [] and db_session.execute(select(PublicationDelivery)).scalars().all() == []
@@ -171,6 +174,21 @@ def test_incomplete_semantic_projection_stays_review_required(db_session):
         provider=FakeProvider(_candles()),
     )
     assert result["progressed"] == 0 and result["review_required"] == 1 and result["items"][0]["status"] == "REVIEW_REQUIRED" and receipt.validation_status == "STAGED" and db_session.execute(select(HistoricalSignal)).scalars().all() == []
+
+
+def test_analysis_classification_persists_without_market_or_financial_writes(db_session):
+    batch, _, _, _ = _auto_batch(db_session, raw_text="تحليل: السوق يتحرك بضعف")
+    provider = FakeProvider(error=AssertionError("market provider must not be called"))
+    service = HistoricalForwardingService()
+    kwargs = {"batch_id": batch.id, "replay_end": SOURCE_TIME + timedelta(minutes=10), "provider": provider}
+    first = service.auto_progress_canonical_batch(db_session, **kwargs)
+    second = service.auto_progress_canonical_batch(db_session, **kwargs)
+    assert provider.calls == 0 and first["progressed"] == 0
+    assert first["channel_message_cohort"] == second["channel_message_cohort"]
+    assert first["channel_message_cohort"]["counts"] == {"ANALYSIS_WITHOUT_NUMBERS": 1}
+    assert batch.metadata_json["auto_progression"]["channel_message_cohort"] == first["channel_message_cohort"]
+    assert db_session.execute(select(HistoricalSignal)).scalars().all() == []
+    assert db_session.execute(select(HistoricalReplayRun)).scalars().all() == []
 
 
 def test_provider_failure_preserves_evidence_and_g5_and_is_safe_to_retry(db_session):
