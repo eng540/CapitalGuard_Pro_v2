@@ -77,6 +77,28 @@ def test_only_positive_clean_text_analysis_reaches_existing_private_study(db_ses
         assert receipt.raw_text is None and receipt.evidence_id is None
         reject.assert_not_called()
         mock_message.reply_text.assert_awaited_once()
+
+        # Run a second post through the same configured handler; the real partial purge
+        # must subtract only the selected receipt from the cohort and back up no body.
+        from sqlalchemy import text as sql_text
+        from capitalguard.application.services.historical_purge_service import partial_dry_run, partial_execute
+
+        first_id = receipt.id
+        mock_message.message_id = 22
+        mock_message.forward_origin = MessageOriginChannel(post_time, source, 78)
+        asyncio.run(unwrap(h.direct_historical_forward_handler)(update, context, db_session, owner))
+        service = HistoricalForwardingService()
+        assert service.preview_batch(db_session, batch_id=batch.id).channel_message_cohort["counts"] == {"ANALYSIS_WITHOUT_NUMBERS": 2}
+        dry_run = partial_dry_run(db_session, [77])
+        assert dry_run["total"] == dry_run["counts"]["historical_forward_receipts"] == 1
+        assert partial_execute(db_session, [77], expected_total=1, stamp="analysis_handler_fixture")["total"] == 1
+        db_session.expire_all()
+        assert db_session.get(HistoricalForwardReceipt, first_id) is None
+        remaining = db_session.scalar(select(HistoricalForwardReceipt))
+        assert remaining.source_message_id == 78 and remaining.raw_text is None and remaining.evidence_id is None
+        assert service.preview_batch(db_session, batch_id=batch.id).channel_message_cohort["counts"] == {"ANALYSIS_WITHOUT_NUMBERS": 1}
+        backup = db_session.execute(sql_text("SELECT raw_text, evidence_id FROM bk_p_analysis_handler_fixture_historical_forward_receipts")).one()
+        assert tuple(backup) == (None, None)
     else:
         assert db_session.scalar(select(HistoricalForwardReceipt)) is None
         reject.assert_awaited_once_with(mock_message, outcome, failure)

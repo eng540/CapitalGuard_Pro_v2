@@ -261,3 +261,115 @@ def test_existing_owned_provider_and_strict_g5_g6_materialize_only_bound_stopped
     assert [(e.event_type, e.price) for e in events] == [("ACTIVATED", D(97)), ("TP1", D("106.7"))]
     assert service.auto_progress_canonical_batch(db_session, **kwargs)["items"][0]["target_study"] == report
     assert provider.fetch_with_coverage.call_count == 1
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_all_target_finalize_commits_or_rolls_back_actual_replay_after_last_record(tmp_path, monkeypatch, timeout):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from sqlalchemy import create_engine, event, func, select
+    from sqlalchemy.orm import scoped_session, sessionmaker
+    from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
+    from capitalguard.application.services.historical_forwarding_service import ForwardedMessageInput, HistoricalForwardingService
+    from capitalguard.domain.coverage import calculate_historical_coverage
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.models import (
+        HistoricalForwardReceipt, HistoricalImportBatch, HistoricalReplayRun, HistoricalSignal,
+        HistoricalSignalEvent, HistoricalSignalMaterialization,
+    )
+    from capitalguard.infrastructure.db.models.base import Base
+    from capitalguard.infrastructure.db.repository import UserRepository
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as h
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'finalize.db'}")
+    # Ensure an actual outer transaction exists before any internal savepoint.
+    @event.listens_for(engine, "connect")
+    def _explicit_transactions(dbapi_connection, _record):
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine, "begin")
+    def _begin(connection):
+        connection.exec_driver_sql("BEGIN")
+
+    try:
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+        monkeypatch.setattr(uow, "SessionScoped", scoped_session(sessions))
+        with sessions.begin() as session:
+            owner = UserRepository(session).find_or_create(telegram_id=913823, first_name="Finalize fixture")
+            intake = FrictionlessIngestionService()
+            source = intake.discover_source(session, telegram_channel_id=-100913823, title="Fixture", username=None,
+                                            discovered_by_user_id=owner.id)
+            batch = intake.start_or_reuse_auto_batch(session, source=source, requested_by_user_id=owner.id)
+            message = ForwardedMessageInput(receiver_chat_id=owner.telegram_user_id, receiver_message_id=35,
+                                            forwarding_user_id=owner.id, source_chat_id=source.telegram_channel_id,
+                                            source_message_id=81, source_origin_type="CHANNEL", source_message_timestamp=T0,
+                                            raw_text=STOPPED_SOURCE)
+            receipt = intake.stage_direct_message(session, batch_id=batch.id, message=message)
+            receipt.validation_status = "TARGET_STUDY"
+            receipt.metadata_json = dict(receipt.metadata_json or {}, target_observation_terms=STOPPED_CANDIDATE,
+                                         channel_message_classification={"kind": "PERCENT_TARGET"})
+            batch_id, receipt_id = batch.id, receipt.id
+            initial_metadata = dict(batch.metadata_json or {})
+        candles = [bar(0, 105, 106, 104, 105), bar(1, 97, 105, 96, 105), bar(2, 105, 107, 103, 106), bar(3, 106, 107, 104, 106)]
+        end = T0 + timedelta(minutes=3)
+        coverage = calculate_historical_coverage(requested_start=T0, requested_end=end, interval=timedelta(minutes=1),
+                                                 candle_times=[c.open_time for c in candles])
+        provider = SimpleNamespace(fetch_with_coverage=Mock(return_value=(candles, "fixture", coverage)))
+        progress = HistoricalForwardingService.auto_progress_canonical_batch
+        worker_session = []
+
+        def progress_with_fixture(self, session, **kw):
+            worker_session.append(session)
+            return progress(self, session, replay_end=end, provider=provider, **kw)
+
+        displayed = threading.Event()
+        continue_worker = threading.Event()
+        display = h._target_study_display
+
+        def display_after_writes(report):
+            assert report["targets"][0]["status"] == "OBSERVED"
+            session = worker_session[0]
+            assert session.scalar(select(func.count()).select_from(HistoricalSignalEvent)) == 2
+            assert session.get(HistoricalImportBatch, batch_id).metadata_json["auto_batch_finalized"] is True
+            displayed.set()
+            if timeout:
+                assert continue_worker.wait(5), "test did not release the finalizer after its timeout"
+            return display(report)
+
+        async def edit(_bot, **kw):
+            if timeout:
+                assert displayed.is_set()  # deadline must expire after flush, not during startup
+                continue_worker.set()
+            return True
+
+        outbound = AsyncMock(side_effect=edit)
+        monkeypatch.setattr(HistoricalForwardingService, "auto_progress_canonical_batch", progress_with_fixture)
+        monkeypatch.setattr(h, "_target_study_display", display_after_writes)
+        monkeypatch.setattr(h, "_safe_edit_historical_message", outbound)
+        monkeypatch.setattr(h, "FINALIZE_TIMEOUT_SECONDS", 1.2 if timeout else 5)
+        context = SimpleNamespace(job=SimpleNamespace(data={"batch_id": batch_id, "chat_id": 2}), user_data={},
+                                  application=SimpleNamespace(bot_data={"auto_slots": {batch_id: {"progress": 93}}}),
+                                  bot=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("duplicate reply"))))
+        asyncio.run(h._finalize_auto_batch_job(context))  # waits for thread shutdown after the timeout reply
+        assert displayed.is_set()
+        provider.fetch_with_coverage.assert_called_once()
+        outbound.assert_awaited_once()
+        text = outbound.await_args.kwargs["text"]
+        assert ("أكثر من الحد المسموح" in text) == timeout
+        assert ("106.7" in text) != timeout
+        with sessions() as session:
+            persisted_metadata = session.get(HistoricalImportBatch, batch_id).metadata_json
+            if timeout:
+                assert persisted_metadata == initial_metadata
+            else:
+                assert persisted_metadata["auto_batch_finalized"] is True
+            assert session.get(HistoricalForwardReceipt, receipt_id).source_message_id == 81
+            for model in (HistoricalSignal, HistoricalSignalMaterialization, HistoricalReplayRun, HistoricalSignalEvent):
+                expected = 0 if timeout else (2 if model is HistoricalSignalEvent else 1)
+                assert session.scalar(select(func.count()).select_from(model)) == expected
+    finally:
+        engine.dispose()

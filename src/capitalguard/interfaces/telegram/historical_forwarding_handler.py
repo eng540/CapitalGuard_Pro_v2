@@ -8,6 +8,7 @@ import os
 import re
 from html import escape
 from collections import Counter
+from contextlib import contextmanager
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 
@@ -587,10 +588,18 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     _slot = _auto_slots(context).setdefault(batch_id, {})
     _slot["started"] = True  # a forward arriving from now on opens its own batch and its own reply target
 
+    @contextmanager
+    def _finalize_transaction():
+        with session_scope() as session:
+            yield session
+            # Check every successful result path, after all work and before the session commits.
+            if _cancel.is_set():
+                raise RuntimeError("finalize cancelled after timeout")
+
     def _compute():
         # Synchronous DB, gate and replay work. It runs in a worker thread so a slow provider or query can never freeze the
         # update loop, /ready or other users; the caller bounds it with FINALIZE_TIMEOUT_SECONDS.
-        with session_scope() as session:
+        with _finalize_transaction() as session:
             preview = FrictionlessIngestionService().preview(session, batch_id=batch_id)
             parsed_count = 0
             partial_count = 0
@@ -957,8 +966,6 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     allowed_actions=allowed_actions,
                     callback_data_factory=callback_factory,
                 )
-            if _cancel.is_set():
-                raise RuntimeError("finalize cancelled after timeout")
             trace_ref = getattr(preview, "trace_ref", None)
             suffix = _intake_trace_suffix(trace_ref)
             appendix = "\n\n".join(part for part in (target_text, claim_text) if part)
