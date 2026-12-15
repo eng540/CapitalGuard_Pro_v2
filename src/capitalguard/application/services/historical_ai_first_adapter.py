@@ -45,11 +45,12 @@ REASON_AR = {
     "SHARES_NOT_CARRIED": "نسب الإغلاق المذكورة في الرسالة غير مكتملة أو لا يساوي مجموعها 100%؛ لم تُعتمد",
     "AI_UNVERIFIED": "قارئ الذكاء الاصطناعي لم يعطِ قراءة نهائية موثّقة",
     "AI_UNVERIFIED_FIELDS": "تعذّر التحقق من بعض الحقول في نص الرسالة",
+    "STOP_CLOSE_UNRESOLVED": "شرط إغلاق شمعة الوقف غير مؤكد؛ لا يُعامل كوقف باللمس",
     "MULTI_ENTRY": "تذكر الرسالة أكثر من سعر دخول؛ الدخول المتعدد بأوزان غير مدعوم بعد فلا تُشغَّل محاكاة بسعر واحد فقط",
 }
 
 _FIELD_AR = {
-    "asset": "الأصل", "side": "الاتجاه", "entry": "الدخول", "stop_loss": "وقف الخسارة", "targets": "الأهداف",
+    "stop_close": "شرط الوقف", "asset": "الأصل", "side": "الاتجاه", "entry": "الدخول", "stop_loss": "وقف الخسارة", "targets": "الأهداف",
 }
 
 
@@ -136,6 +137,8 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
             out.append(("MULTI_ENTRY", "entry"))
         elif str(_n).endswith("."):
             out.append(("UNREAD", "reading"))   # a price cut off at its decimal point holds no value: still named for review
+    from capitalguard.application.services.historical_structured_review import source_review
+    out.extend(source_review(record, raw_text or "")["issues"])
     contract = record.get("contract")
     if not isinstance(contract, dict):
         out.append(("NO_CONTRACT", "contract"))
@@ -312,7 +315,7 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
             _legs = entry_leg_numbers(record, raw_text)
             _rest = [str(n) for n in record["unread_numbers"] if str(n) not in _legs]
             line = f"{base}: " + "، ".join(_rest[:6]) if _rest else base
-        if code == "MULTI_ENTRY":
+        if code == "MULTI_ENTRY" and entry_leg_numbers(record, raw_text):
             line = f"{base}: " + "، ".join(sorted(entry_leg_numbers(record, raw_text)))
         line = re.sub(r"\s*\((?:[A-Z][A-Z0-9_]{3,})\)\s*$", "", line)   # an internal code is never shown to the user
         if line not in seen:

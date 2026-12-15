@@ -589,6 +589,19 @@ class HistoricalSemanticMaterializationService:
                         if differ:
                             from_record["image_disagreement"] = differ
                     projection = from_record
+        if getattr(revision, "receipt_id", None):
+            from capitalguard.application.services.historical_structured_review import source_review
+            receipt = session.get(HistoricalForwardReceipt, revision.receipt_id)
+            routing = ((getattr(receipt, "metadata_json", None) or {}).get("ai_routing") or {})
+            if routing.get("mode") == "AI_FIRST":
+                review = source_review(routing, revision.raw_text or "")
+                if review["issues"]:
+                    status = "CONFLICT" if projection.get("conflicting_fields") else "AMBIGUOUS"
+                    projection = {**projection, "status": status, "structured_review": review,
+                                  "conflicting_fields": list(dict.fromkeys([*(projection.get("conflicting_fields") or []),
+                                                                            *(field for _, field in review["issues"])]))}
+                    projection["field_evidence"] = {k: [dict(row, final_semantic_status=status) for row in rows]
+                                                     for k, rows in (projection.get("field_evidence") or {}).items()}
         draft = self.adjudicator.adjudicate(session, revision_id=revision_id)
         draft.evidence_chain_json = {
             **(draft.evidence_chain_json or {}),

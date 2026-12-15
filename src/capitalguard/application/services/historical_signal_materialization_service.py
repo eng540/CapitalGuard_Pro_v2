@@ -142,6 +142,12 @@ class HistoricalSignalMaterializationService:
 
         from capitalguard.application.services.historical_single_truth import single_truth_record, projection_from_record
         from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+        if draft.draft_kind == "NEW_RECOMMENDATION" and revision.receipt_id is not None:
+            from capitalguard.application.services.historical_structured_review import source_review
+            receipt = session.get(HistoricalForwardReceipt, revision.receipt_id)
+            routing = ((getattr(receipt, "metadata_json", None) or {}).get("ai_routing") or {})
+            if routing.get("mode") == "AI_FIRST" and source_review(routing, revision.raw_text or "")["issues"]:
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
         st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
         st_projection = projection_from_record(st_record, {}, None) if st_record is not None else None
         if st_record is None and getattr(revision, "receipt_id", None) and os.getenv("HISTORICAL_REQUIRE_AI_READING", "1") != "0" and not self._image_evidence(session, revision.receipt_id):
