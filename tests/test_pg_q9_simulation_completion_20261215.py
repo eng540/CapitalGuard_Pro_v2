@@ -219,7 +219,6 @@ def test_still_forming_candle_at_replay_end_produces_no_effect(s):
 
 @pytest.mark.parametrize('scenario, reason', [
     ('short_wrong_side', 'SANITY_TARGET_WRONG_SIDE'),
-    ('implausible_entry', 'SANITY_ENTRY_IMPLAUSIBLE'),
     ('invalid_candle', 'INVALID_OHLCV_VALUES'),
     ('after_window', 'CANDLE_AFTER_REPLAY_END'),
     ('unknown_message', None),
@@ -243,7 +242,6 @@ def test_sweep_logs_only_a_fixed_validator_reason(s, caplog, monkeypatch, scenar
             raise HistoricalSignalValidationError(raw_refusal_text)
         monkeypatch.setattr(service.replay, '_signal_levels', fail)
     candle = {
-        'implausible_entry': _c(PUB, 5, 6),
         'invalid_candle': _c(PUB, 0, 101),
         'after_window': _c(now + M, 99, 101),
     }.get(scenario, _c(PUB, 99, 101))
@@ -255,3 +253,75 @@ def test_sweep_logs_only_a_fixed_validator_reason(s, caplog, monkeypatch, scenar
     prefix = f'q9 sweep: completion failed for signal {signal_id}: HistoricalSignalValidationError'
     assert caplog.messages == [prefix + (f' reason={reason}' if reason else '')]
     assert raw_refusal_text not in caplog.text
+
+
+@pytest.mark.parametrize("via_sweep", [True, False])
+def test_typed_entry_rejection_is_durable_without_trade_or_market_evidence(s, via_sweep):
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt, HistoricalSignalEvidence
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _complete_sim_result_text
+
+    sig = _signal(s, 92)
+    signal_id, original_status, original_entry = sig.id, sig.status, sig.entry
+    s.commit()
+    evidence_count = s.query(HistoricalSignalEvidence).count()
+    now = PUB + 3 * M
+    provider = _Provider([_c(PUB, 5, 6)])
+    service = SimulationCompletionService()
+    expected = {'signal_id': signal_id, 'status': 'ENTRY_REJECTED', 'new_events': 0,
+                'reason': 'SANITY_ENTRY_IMPLAUSIBLE'}
+    if via_sweep:
+        assert service.sweep(s, now=now, provider=provider) == [expected]
+    else:
+        assert service.complete_one(s, signal_id=signal_id, now=now, provider=provider) == expected
+        s.commit()
+    assert len(provider.calls) == 1
+    s.expire_all()
+    assert (sig.status, sig.entry) == (original_status, original_entry)
+    assert not sig.eligible_for_ranking and _events(s, signal_id) == []
+    assert s.query(HistoricalSignalEvidence).count() == evidence_count
+    marker = s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).one()
+    assert marker.outcome == 'ENTRY_REJECTED' and marker.attempted_at == now
+    assert 'رُفضت المحاكاة نهائيًا' in _complete_sim_result_text(expected)
+
+    provider = _Provider(error=AssertionError('a rejected signal cannot fetch again'))
+    later = now + timedelta(days=3)
+    with type(s)(bind=s.get_bind()) as fresh:
+        assert service.sweep(fresh, now=later, provider=provider) == []
+        assert service.complete_one(fresh, signal_id=signal_id, now=later, provider=provider) == expected
+        fresh.commit()
+        assert fresh.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == 1
+        assert _events(fresh, signal_id) == []
+    assert provider.calls == []
+
+
+def test_implausible_entry_in_assumed_market_is_not_terminal(s, monkeypatch):
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    sig = _signal(s, 93, market=None)
+    signal_id = sig.id
+    s.commit()
+    service = SimulationCompletionService()
+    monkeypatch.setattr(service.replay, '_assumed_market_policy', lambda: 'FUTURES')
+    now = PUB + 3 * M
+    assert service.sweep(s, now=now, provider=_Provider([_c(PUB, 5, 6)])) == [
+        {'signal_id': signal_id, 'status': 'FAILED', 'new_events': 0}]
+    assert not s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count()
+    assert signal_id in [r.id for r, _, _ in service.open_signals(s, now=now)[0]]
+
+
+@pytest.mark.parametrize('provider, expected', [
+    (_Provider(), 'OPEN'),
+    (_Provider(error=TimeoutError('synthetic provider outage')), 'PROVIDER_FAILED'),
+])
+def test_missing_and_retryable_provider_evidence_never_gets_a_terminal_marker(s, provider, expected):
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    sig = _signal(s, 94)
+    signal_id = sig.id
+    s.commit()
+    service = SimulationCompletionService()
+    now = PUB + 3 * M
+    assert service.sweep(s, now=now, provider=provider) == [
+        {'signal_id': signal_id, 'status': expected, 'new_events': 0}]
+    assert not s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count()
+    assert signal_id in [r.id for r, _, _ in service.open_signals(s, now=now)[0]]

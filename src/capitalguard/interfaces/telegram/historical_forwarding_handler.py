@@ -2107,7 +2107,7 @@ async def confirm_deferred_follow(db_session, db_user, trade_id: int, batch_id: 
 
 
 def _complete_sim_result_text(result: dict) -> str:
-    from capitalguard.application.services.simulation_completion_service import MARKET_UNPROVEN
+    from capitalguard.application.services.simulation_completion_service import ENTRY_REJECTED, MARKET_UNPROVEN
 
     status = str(result.get("status") or "")
     new_events = int(result.get("new_events") or 0)
@@ -2115,6 +2115,8 @@ def _complete_sim_result_text(result: dict) -> str:
         return f"✅ اكتملت المحاكاة حتى الإغلاق. أحداث جديدة: {new_events}."
     if status == "ALREADY_CLOSED":
         return "المحاكاة مغلقة أصلًا؛ لا حاجة للإكمال."
+    if status == ENTRY_REJECTED:
+        return "رُفضت المحاكاة نهائيًا لأن سعر الدخول غير معقول. لم تُفتح صفقة ولم يُسجّل إغلاق تداولي."
     if status == MARKET_UNPROVEN:
         return "لم يُحسم السوق، ولم تُشغّل المحاكاة أو تُسجّل نتيجة."
     if status == "OPEN":

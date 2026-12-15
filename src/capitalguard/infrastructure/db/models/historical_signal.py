@@ -171,8 +171,8 @@ class HistoricalSignalAttribution(Base):
 class HistoricalCompletionAttempt(Base):
     """Durable q9 attempt ledger: one row per sweep completion attempt of one signal.
 
-    Written only by SimulationCompletionService.sweep (the single completion owner);
-    the manual button is an explicit authorized request and is not ledger-bounded.
+    Written only by SimulationCompletionService. The manual button records only a
+    terminal entry rejection and is not attempt-budgeted.
     Counts only, no content.
     """
     __tablename__ = "historical_completion_attempts"
@@ -180,6 +180,6 @@ class HistoricalCompletionAttempt(Base):
     id = Column(Integer, primary_key=True)
     signal_id = Column(Integer, ForeignKey("historical_signals.id", ondelete="CASCADE"), nullable=False, index=True)
     attempted_at = Column(DateTime(timezone=True), nullable=False, index=True)
-    outcome = Column(String(16), nullable=False)   # OPEN or CLOSED (the committed per-item result)
+    outcome = Column(String(16), nullable=False)   # OPEN, CLOSED, or ENTRY_REJECTED (implausible entry)
 
     signal = relationship("HistoricalSignal")

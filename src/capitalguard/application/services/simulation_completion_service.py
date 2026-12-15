@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 CYCLE_CAP = 10            # per-cycle cap (owner definition): at most this many signals complete per sweep
 CANDIDATE_POOL = 500      # newest signals examined per cycle to find the open ones (counts-only bound)
 MARKET_UNPROVEN = "MARKET_UNPROVEN"
+ENTRY_REJECTED = "ENTRY_REJECTED"  # fixed outcome code in the existing Q9 ledger, not a fill/close
 INTERVAL = "1m"           # the evaluator's interval; grouping is by (symbol, interval) with interval fixed
 ROUND_TIME_CAP_SECONDS = 60.0   # V5-03: one round stops starting new work once this much time has passed
 ATTEMPT_LIMIT_24H = 3           # V5-03: at most three completion attempts per item in any 24 hours
@@ -58,6 +59,19 @@ def _terminal_reached(events, total_targets: int) -> bool:
     return total_targets > 0 and len(_hit_target_indices(events)) >= total_targets
 
 
+def entry_rejected_clause(signal_id):
+    """The ledger entry is the Q9 disposition, independent of the attempt budget/window."""
+    return select(HistoricalCompletionAttempt.id).where(
+        HistoricalCompletionAttempt.signal_id == signal_id,
+        HistoricalCompletionAttempt.outcome == ENTRY_REJECTED,
+    ).exists()
+
+
+def _entry_rejection(signal_id):
+    return {"signal_id": signal_id, "status": ENTRY_REJECTED, "new_events": 0,
+            "reason": HistoricalValidationReason.ENTRY_IMPLAUSIBLE.value}
+
+
 class SimulationCompletionService:
     """Selects open simulations, completes them through the one evaluator, and reports counts."""
 
@@ -80,7 +94,7 @@ class SimulationCompletionService:
         """The newest `cap` signals whose simulation has no terminal outcome yet, oldest-candidate first.
 
         Signals without an approved market are returned separately and do not take an evaluation slot.
-        Open means: no SL event and not all targets hit. A signal with no events at all is open too
+        Open means: no SL, not all targets hit, and no durable entry rejection. A signal with no events can be open
         (nobody ever pressed it; the completion runs from its decision timestamp). A signal that
         already spent its attempt budget (ATTEMPT_LIMIT_24H attempts inside the last 24 hours) waits
         for the budget to reopen: no expiry, no inferred outcome, just no repeated attempt.
@@ -95,11 +109,12 @@ class SimulationCompletionService:
             ).all()
             exhausted = {signal_id for signal_id, count in rows if count >= ATTEMPT_LIMIT_24H}
         candidates = session.execute(
-            select(HistoricalSignal).order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
-        ).scalars().all()
+            select(HistoricalSignal, entry_rejected_clause(HistoricalSignal.id))
+            .order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
+        ).all()
         picked, unproven = [], []
-        for signal in candidates:
-            if signal.id in exhausted:
+        for signal, rejected in candidates:
+            if rejected or signal.id in exhausted:
                 continue
             events = self._events(session, signal.id)
             if _terminal_reached(events, len(signal.targets or [])):
@@ -158,7 +173,7 @@ class SimulationCompletionService:
         worker sees it under the row lock and refuses instead of double-writing. The check is on
         committed ledger rows, so it holds across processes and restarts; the advisory lock remains
         the cooperative fast path that keeps overlapping workers from fetching at all. The manual
-        press (ledger_attempt=False) is an explicit authorized request: neither checked nor ledgered.
+        press (ledger_attempt=False) is not budgeted. Both paths persist a confirmed entry rejection once.
         A visit with no new candles evaluates nothing and is not an attempt: no ledger row."""
         from capitalguard.application.services.adaptive_historical_replay import LifecycleState
 
@@ -171,6 +186,8 @@ class SimulationCompletionService:
         )
         if locked is None:
             return {"signal_id": signal_id, "status": "MISSING", "new_events": 0}
+        if session.scalar(select(entry_rejected_clause(signal_id))):
+            return _entry_rejection(signal_id)
         signal, _entry, stop, levels = self.replay._signal_levels(session, signal_id)
         events = self._events(session, signal_id)
         if _terminal_reached(events, len(levels)):
@@ -218,10 +235,29 @@ class SimulationCompletionService:
             gap = [c for c in candles if self.replay._utc(c.open_time) >= start]
         if not gap:
             return {"signal_id": signal_id, "status": "OPEN", "new_events": 0}
-        new_events = self.replay.replay_candles(
-            session, signal_id=signal_id, candles=gap, replay_end=now, interval=INTERVAL,
-            fetched_at=now, initial_state=state,
+        # Only the typed pre-fill price guard can produce this terminal disposition. An assumed
+        # market or an unlabelled/mismatched series is not sufficient evidence for a durable refusal.
+        market = str(signal.market or "").upper()
+        proven_series = not events and market in {"FUTURES", "SPOT"} and all(
+            str(c.market or "").upper() == market
+            and str(c.asset or "").upper() == self.replay._provider_symbol(signal).upper()
+            for c in gap
         )
+        try:
+            with session.begin_nested():
+                new_events = self.replay.replay_candles(
+                    session, signal_id=signal_id, candles=gap, replay_end=now, interval=INTERVAL,
+                    fetched_at=now, initial_state=state,
+                )
+        except HistoricalSignalValidationError as exc:
+            if exc.reason is not HistoricalValidationReason.ENTRY_IMPLAUSIBLE or not proven_series:
+                raise
+            # Undo evaluator work, keep the outer signal lock, then commit only the fixed audit
+            # outcome with the existing caller's transaction. No candle, execution or ranking event.
+            session.add(HistoricalCompletionAttempt(signal_id=signal_id, attempted_at=now,
+                                                     outcome=ENTRY_REJECTED))
+            session.flush()
+            return _entry_rejection(signal_id)
         closed = _terminal_reached(self._events(session, signal_id), len(levels))
         status = "CLOSED" if closed else "OPEN"
         if ledger_attempt:
