@@ -15,6 +15,7 @@ import math
 import re
 import time
 from decimal import Decimal
+from enum import Enum
 from typing import Optional
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
@@ -68,11 +69,18 @@ async def _render_observed_card(context, rec):
     return await build_trade_card_text(rec, context.bot.username)
 
 
-async def safe_edit_message(
+class _MessageEditOutcome(Enum):
+    EDITED = "edited"
+    UNCHANGED = "unchanged"
+    MISSING = "missing"
+    FAILED = "failed"
+
+
+async def _edit_message_outcome(
     bot: Bot, chat_id: int, message_id: int, text: str = None, reply_markup=None, parse_mode: str = ParseMode.HTML,
-    *, tolerate_missing: bool = True,
-) -> bool:
-    if not chat_id or not message_id: return False
+) -> _MessageEditOutcome:
+    if not chat_id or not message_id:
+        return _MessageEditOutcome.FAILED
     try:
         if text is not None:
             await bot.edit_message_text(
@@ -81,15 +89,28 @@ async def safe_edit_message(
             )
         elif reply_markup is not None:
             await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
-        return True
+        else:
+            return _MessageEditOutcome.UNCHANGED
+        return _MessageEditOutcome.EDITED
     except BadRequest as e:
         detail = str(e).lower()
         if "message is not modified" in detail:
-            return True
-        return tolerate_missing and "not found" in detail
+            return _MessageEditOutcome.UNCHANGED
+        if "not found" in detail:
+            return _MessageEditOutcome.MISSING
+        return _MessageEditOutcome.FAILED
     except Exception as e:
         _log_swallowed(log, "management_handlers:safe_edit_message", e, level=logging.WARNING)
-        return False
+        return _MessageEditOutcome.FAILED
+
+
+async def safe_edit_message(
+    bot: Bot, chat_id: int, message_id: int, text: str = None, reply_markup=None, parse_mode: str = ParseMode.HTML,
+) -> bool:
+    """Keep the existing idempotent contract for private panel callers."""
+    outcome = await _edit_message_outcome(bot, chat_id, message_id, text, reply_markup, parse_mode)
+    return outcome is not _MessageEditOutcome.FAILED
+
 
 _LIST_HEADER_TITLES = {
     "activated": "🚀 All active items",
@@ -629,19 +650,23 @@ class PortfolioController:
             # Public Keyboard (No Edit Buttons)
             kb = public_channel_keyboard(rec_id, context.bot.username)
             
-            updated = await safe_edit_message(
-                context.bot, query.message.chat_id, query.message.message_id, text, kb, tolerate_missing=False,
-            )
-            if not updated:
+            outcome = await _edit_message_outcome(context.bot, query.message.chat_id, query.message.message_id, text, kb)
+            has_price = getattr(rec_entity, "live_price", None) is not None
+            status = getattr(rec_entity, "status", None)
+            closed = getattr(status, "value", status) == "CLOSED"
+            if outcome in {_MessageEditOutcome.MISSING, _MessageEditOutcome.FAILED}:
                 await query.answer("⚠️ Update Failed")
-            elif getattr(rec_entity, "live_price", None) is None:
-                status = getattr(rec_entity, "status", None)
-                if getattr(status, "value", status) == "CLOSED":
-                    await query.answer("✅ تم تحديث البطاقة")
+            elif outcome is _MessageEditOutcome.UNCHANGED:
+                if has_price or closed:
+                    await query.answer("البطاقة محدثة بالفعل. لم يطرأ تغيير.")
                 else:
-                    await query.answer("تم تحديث البطاقة. سعر المنصة الموثّق غير متاح الآن.")
-            else:
+                    await query.answer("لم تتغير البطاقة. سعر المنصة الموثّق غير متاح الآن.")
+            elif has_price:
                 await query.answer("✅ Prices Updated")
+            elif closed:
+                await query.answer("✅ تم تحديث البطاقة")
+            else:
+                await query.answer("تم تحديث البطاقة. سعر المنصة الموثّق غير متاح الآن.")
             
         except Exception as e:
             _log_swallowed(log, "management_handlers:public_refresh", e, level=logging.ERROR)
