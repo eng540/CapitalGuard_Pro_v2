@@ -169,10 +169,13 @@ class HistoricalSignalAttribution(Base):
     reviewed_by = relationship("User", foreign_keys=[reviewed_by_user_id])
 
 class HistoricalCompletionAttempt(Base):
-    """Durable q9 attempt ledger: one row per sweep completion attempt of one signal.
+    """Durable q9 attempt ledger: one row per sweep disposition of one signal.
 
     Written only by SimulationCompletionService. The manual button records only a
-    terminal entry rejection and is not attempt-budgeted.
+    terminal entry rejection and is not attempt-budgeted. Real-attempt outcomes
+    (OPEN, CLOSED, ENTRY_REJECTED) spend the attempt budget and the round spacing;
+    deferral outcomes (DEFERRED, RETRY_DEFERRED) spend neither - they exist so the
+    next round reprioritizes a picked-but-unreached signal.
     Counts only, no content.
     """
     __tablename__ = "historical_completion_attempts"
@@ -180,6 +183,6 @@ class HistoricalCompletionAttempt(Base):
     id = Column(Integer, primary_key=True)
     signal_id = Column(Integer, ForeignKey("historical_signals.id", ondelete="CASCADE"), nullable=False, index=True)
     attempted_at = Column(DateTime(timezone=True), nullable=False, index=True)
-    outcome = Column(String(16), nullable=False)   # OPEN, CLOSED, or ENTRY_REJECTED (implausible entry)
+    outcome = Column(String(16), nullable=False)   # OPEN, CLOSED, ENTRY_REJECTED, DEFERRED, or RETRY_DEFERRED
 
     signal = relationship("HistoricalSignal")

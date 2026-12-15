@@ -507,13 +507,15 @@ def test_sweep_correlates_selection_and_actual_market_proof_without_raw_content(
     provider = (_Provider(error=RuntimeError('provider-data-must-stay-private')) if mode == 'provider-failure'
                 else _Provider([] if mode == 'no-candle' else [_c(PUB, 5, 6)]))
     with caplog.at_level(logging.INFO, logger=job.cycle_log.name):
-        result = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(), now, provider)
+        result = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(clock=lambda: 0.0), now, provider)
     assert [r['status'] for r in result] == [outcome]
     for row in result:
         assert 'explicit_market' not in row  # not a new outward result field
+    stage = 'FETCH' if mode == 'provider-failure' else 'COMPLETE'
     records = [record.getMessage() for record in caplog.records if record.name == job.cycle_log.name]
     assert records == [f'q9 selection: round={now.isoformat()} picked={signal_id}',
-                       f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market={proof} outcome={outcome}']
+                       f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market={proof} outcome={outcome} '
+                       f'stage={stage} fetch_s=0.0 eval_s=0.0']
     assert not _events(s, signal_id)
     assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == int(mode == 'explicit')
 
@@ -562,19 +564,22 @@ def test_audit_distinguishes_between_item_deadline_from_completed_item(s, caplog
     older, newer = _signal(s, 1112), _signal(s, 1113)
     older_id, newer_id = older.id, newer.id
     s.commit()
-    # Start, group admission, first item admission, then expire the budget between items.
-    ticks = iter([0., 0., 0., q9.ROUND_TIME_CAP_SECONDS])
+    # Round start, group boundary, fetch bracket, first item bracket, then expire the budget between items.
+    ticks = iter([0.] * 7 + [q9.ROUND_TIME_CAP_SECONDS])
     now = PUB + 3 * M
     with caplog.at_level(logging.INFO, logger=job.cycle_log.name):
         out = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(clock=lambda: next(ticks)), now, _Provider([_c(PUB, 95, 101)]))
     assert out == [{'signal_id': newer_id, 'status': 'OPEN', 'new_events': 1}]
     assert [m.getMessage() for m in caplog.records if m.name == job.cycle_log.name] == [
         f'q9 selection: round={now.isoformat()} picked={newer_id},{older_id}',
-        f'q9 evidence: round={now.isoformat()} signal={newer_id} explicit_market=NOT_CHECKED outcome=OPEN',
-        f'q9 evidence: round={now.isoformat()} signal={older_id} explicit_market=NOT_CHECKED outcome=DEFERRED_DEADLINE',
+        f'q9 evidence: round={now.isoformat()} signal={newer_id} explicit_market=NOT_CHECKED outcome=OPEN '
+        f'stage=COMPLETE fetch_s=0.0 eval_s=0.0',
+        f'q9 evidence: round={now.isoformat()} signal={older_id} explicit_market=NOT_CHECKED outcome=DEFERRED_DEADLINE '
+        f'stage=COMPLETE fetch_s=0.0 eval_s=0.0',
     ]
     assert not _events(s, older_id)
-    assert not s.query(HistoricalCompletionAttempt).filter_by(signal_id=older_id).count()
+    deferrals = s.query(HistoricalCompletionAttempt).filter_by(signal_id=older_id).all()
+    assert [r.outcome for r in deferrals] == [q9.LEDGER_DEFERRED]   # durable deferral, not an attempt
 
 
 @pytest.mark.parametrize('lands', [False, True])
@@ -602,10 +607,11 @@ def test_sweep_audit_distinguishes_a_checked_market_from_unconfirmed_commit(s, c
     monkeypatch.setattr(s, 'commit', missing_confirmation)
     now = PUB + 3 * M
     with caplog.at_level(logging.INFO, logger=job.cycle_log.name):
-        out = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(), now, _Provider([_c(PUB, 5, 6)]))
+        out = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(clock=lambda: 0.0), now, _Provider([_c(PUB, 5, 6)]))
     assert out == [{'signal_id': signal_id, 'status': 'FAILED', 'new_events': 0}]
     messages = [r.getMessage() for r in caplog.records if r.name == job.cycle_log.name]
-    assert messages[-1] == f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market=PROVEN outcome=COMMIT_UNCONFIRMED'
+    assert messages[-1] == (f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market=PROVEN '
+                            f'outcome=COMMIT_UNCONFIRMED stage=COMPLETE fetch_s=0.0 eval_s=0.0')
     assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == int(lands)
 
 
@@ -635,13 +641,14 @@ def test_observations_drain_after_outer_rollback_without_masking_worker_error(s,
 
     monkeypatch.setattr(job.cycle_log, 'info', sink)
     with pytest.raises(RuntimeError, match='synthetic worker error'):
-        _observed_sweep(s, monkeypatch, InterruptedAfterSelection(), now, _Provider([_c(PUB, 95, 101)]))
+        _observed_sweep(s, monkeypatch, InterruptedAfterSelection(clock=lambda: 0.0), now, _Provider([_c(PUB, 95, 101)]))
     assert seen == [(False, False, f'q9 selection: round={now.isoformat()} picked={signal_id}'),
-                    (False, False, f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market=NOT_CHECKED outcome=OPEN')]
+                    (False, False, f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market=NOT_CHECKED '
+                     f'outcome=OPEN stage=COMPLETE fetch_s=0.0 eval_s=0.0')]
     assert [e.event_type for e in _events(s, signal_id)] == ['ACTIVATED']
 
 
-def test_consecutive_hour_rotates_priority_past_a_provider_group_that_reaches_round_deadline(s):
+def test_consecutive_round_prioritizes_the_deferred_past_a_provider_group_that_reaches_round_deadline(s):
     from capitalguard.application.services import simulation_completion_service as q9
     from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
 
@@ -667,9 +674,11 @@ def test_consecutive_hour_rotates_priority_past_a_provider_group_that_reaches_ro
         s, now=now, provider=SlowGroup(), audit_records=first_evidence,
     )
     assert first == [] and calls == ['ETHUSDT']
-    assert any(msg % tuple(args) == f'q9 evidence: round={now.isoformat()} signal={btc_id} explicit_market=NOT_CHECKED outcome=DEFERRED_DEADLINE'
+    assert any(msg % tuple(args) == (f'q9 evidence: round={now.isoformat()} signal={btc_id} explicit_market=NOT_CHECKED '
+                                     f'outcome=DEFERRED_DEADLINE stage=FETCH fetch_s=60.0 eval_s=0.0')
                for msg, *args in first_evidence)
-    assert s.query(HistoricalCompletionAttempt).count() == 0
+    deferrals = s.query(HistoricalCompletionAttempt).all()
+    assert [(r.signal_id, r.outcome) for r in deferrals] == [(btc_id, q9.LEDGER_DEFERRED)]
 
     # Start a new worker, with the same admitted set and unchanged per-round budget.
     next_hour = now + timedelta(hours=1)
@@ -679,14 +688,19 @@ def test_consecutive_hour_rotates_priority_past_a_provider_group_that_reaches_ro
     )
     assert calls == ['ETHUSDT', 'BTCUSDT', 'ETHUSDT']
     assert [(row['signal_id'], row['status']) for row in second] == [(btc_id, 'ENTRY_REJECTED')]
-    assert first_evidence[0][-1] == second_evidence[0][-1] == f'{eth_id},{btc_id}'
-    assert any(msg % tuple(args) == f'q9 evidence: round={next_hour.isoformat()} signal={btc_id} explicit_market=PROVEN outcome=ENTRY_REJECTED'
+    # Admission now leads with the ledgered-deferred signal, ahead of the newer one.
+    assert first_evidence[0][-1] == f'{eth_id},{btc_id}'
+    assert second_evidence[0][-1] == f'{btc_id},{eth_id}'
+    assert any(msg % tuple(args) == (f'q9 evidence: round={next_hour.isoformat()} signal={btc_id} explicit_market=PROVEN '
+                                     f'outcome=ENTRY_REJECTED stage=COMPLETE fetch_s=0.0 eval_s=0.0')
                for msg, *args in second_evidence)
     assert not _events(s, btc_id)
+    # The slow group consumed both rounds' fetch budgets: observed, but never ledgered,
+    # so it cannot keep jumping ahead of signals that never got any budget.
     assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=eth_id).count() == 0
 
 
-def test_rotation_gives_later_shared_series_item_first_chance_without_extra_fetch(s):
+def test_service_order_gives_the_deferred_shared_series_item_first_chance_without_extra_fetch(s):
     from capitalguard.application.services import simulation_completion_service as q9
     from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
 
@@ -696,11 +710,13 @@ def test_rotation_gives_later_shared_series_item_first_chance_without_extra_fetc
     provider = _Provider([_c(PUB, 95, 101)])
     now = PUB + 3 * M
     for start, first_id in [(now, newer_id), (now + timedelta(hours=1), older_id)]:
-        ticks = iter([0., 0., 0., q9.ROUND_TIME_CAP_SECONDS])
+        # Round start, group boundary, fetch bracket, first item bracket, then the budget between items.
+        ticks = iter([0.] * 7 + [q9.ROUND_TIME_CAP_SECONDS])
         out = q9.SimulationCompletionService(clock=lambda: next(ticks)).sweep(s, now=start, provider=provider)
         assert out == [{'signal_id': first_id, 'status': 'OPEN', 'new_events': 1}]
     assert len(provider.calls) == 2  # one grouped fetch per round, just as before
-    assert s.query(HistoricalCompletionAttempt).count() == 2
+    outcomes = sorted(r.outcome for r in s.query(HistoricalCompletionAttempt).all())
+    assert outcomes == [q9.LEDGER_DEFERRED] * 2 + ['OPEN'] * 2   # two real attempts; both deferrals ledgered
     assert all([e.event_type for e in _events(s, signal_id)] == ['ACTIVATED'] for signal_id in (older_id, newer_id))
 
 
@@ -746,9 +762,12 @@ def test_automatic_sweep_does_not_sleep_past_deadline_on_transport_retry(s, monk
     assert calls == ['ETHUSDT', 'BTCUSDT'] and sleeps == []
     assert [(r['signal_id'], r['status']) for r in results] == [(later_id, 'ENTRY_REJECTED')]
     assert not _events(s, early_id)
-    assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=early_id).count() == 0
     assert [msg % tuple(args) for msg, *args in audit] == [
         f'q9 selection: round={now.isoformat()} picked={early_id},{later_id}',
-        f'q9 evidence: round={now.isoformat()} signal={early_id} explicit_market=NOT_CHECKED outcome=TRANSPORT_RETRY_DEFERRED',
-        f'q9 evidence: round={now.isoformat()} signal={later_id} explicit_market=PROVEN outcome=ENTRY_REJECTED',
+        f'q9 evidence: round={now.isoformat()} signal={early_id} explicit_market=NOT_CHECKED '
+        f'outcome=TRANSPORT_RETRY_DEFERRED stage=FETCH fetch_s=59.8 eval_s=0.0',
+        f'q9 evidence: round={now.isoformat()} signal={later_id} explicit_market=PROVEN '
+        f'outcome=ENTRY_REJECTED stage=COMPLETE fetch_s=59.8 eval_s=0.0',
     ]
+    early_rows = s.query(HistoricalCompletionAttempt).filter_by(signal_id=early_id).all()
+    assert [r.outcome for r in early_rows] == [q9.LEDGER_RETRY_DEFERRED]   # durable, still not an attempt
