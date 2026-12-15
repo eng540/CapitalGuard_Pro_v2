@@ -1160,6 +1160,10 @@ class WebCommandService:
         }
         venue_market_quote = None
         if fingerprint_payload['order_type'] == 'MARKET':
+            # The prior-result return above is not a new write. Every new Web MARKET must
+            # carry the reviewed price, including clients of the older compatibility URL.
+            if not isinstance(reviewed_market_entry, str) or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry):
+                raise WebMarketReviewChanged('Review the venue entry and targets again before confirming. Nothing was saved.')
             from capitalguard.application.services.price_service import PriceService
             from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
             symbol = PriceService()._normalize_symbol(canonical['asset'])
@@ -1171,9 +1175,7 @@ class WebCommandService:
                 symbol, market, cached_only=True)
             if not remaining:
                 raise WebCommandError('A fresh venue-timed price is required. Refresh the form price.')
-            if reviewed_market_entry is not None and (
-                    not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry)
-                    or Decimal(reviewed_market_entry) != venue_market_quote.price):
+            if Decimal(reviewed_market_entry) != venue_market_quote.price:
                 raise WebMarketReviewChanged('Venue price changed. Refresh the quote and review the targets again. Nothing was saved.')
             canonical.update(asset=symbol, market=market, entry=str(venue_market_quote.price))
             # A wire entry still identifies an old client's request, but never supplies entry evidence.

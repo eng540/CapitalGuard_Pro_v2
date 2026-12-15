@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -250,7 +250,7 @@ async def test_existing_web_endpoints_reject_numeric_only_market_without_venue_e
     monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
     body=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=99,
               stop_loss=95, targets_raw='115@100', idempotency_key='old-numeric-fixture-12345',
-              venue_market_quote={'price':99})
+              reviewed_market_entry='104', venue_market_quote={'price':99})
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
         response=await client.post(path,json=body)
     if case=='fresh':
@@ -316,7 +316,9 @@ async def test_web_market_runs_through_the_real_admission_creator_and_idempotenc
     kwargs=dict(actor_telegram_id=actor.telegram_user_id, idempotency_key='web-venue-canonical-1',
                 creation_service=svc,recommendation=recommendation)
     svc.alert_service.observed_card_quote.return_value=quote
-    first=await route.confirm_analyst_recommendation(session,**kwargs)
+    svc.schedule_activation_after_commit=Mock()  # isolated evidence commit, no activation
+    first=await route.confirm_analyst_recommendation(session,reviewed_market_entry='104',**kwargs)
+    session.commit()
     assert first['ok'] and first['replayed'] is False
     assert session.query(Recommendation).one().entry==Decimal('104')
     assert session.query(RecommendationEvent).one().event_data['venue_observed_at']==quote.observed_at.isoformat()
@@ -350,7 +352,7 @@ async def test_market_confirmation_reads_futures_rest_cache_without_an_issuer_ca
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', ['/api/webapp/create','/api/webapp/recommendations/confirm'])
-@pytest.mark.parametrize('case', ['same_price_new_tick','price_moved','expired','direct_fixed_targets'])
+@pytest.mark.parametrize('case', ['same_price_new_tick','price_moved','expired','missing_review','bad_review'])
 async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, app, registry, path, case):
     from contextlib import nullcontext
     from unittest.mock import Mock
@@ -373,22 +375,24 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
         else:
             price=(await client.post('/api/webapp/recommendations/preview',json=order)).json()['preview']['entry']
         assert price=='100'
-        if case!='direct_fixed_targets':
-            order['reviewed_market_entry']=price
+        if case=='missing_review':
+            order['entry']=99  # an old fixed-target client cannot use absence as permission
         else:
-            order['entry']=99
-        b=Decimal('110' if case in {'price_moved','direct_fixed_targets'} else '100')
+            order['reviewed_market_entry']='bad' if case=='bad_review' else price
+        b=Decimal('110' if case=='price_moved' else '100')
         stamp=now-timedelta(seconds=11) if case=='expired' else now
         current[0]=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',b,stamp)
         result=(await client.post(path,json=order)).json()
-    if case=='price_moved':
+    if case in {'price_moved','missing_review','bad_review'}:
         assert result['error']['code']=='MARKET_REVIEW_CHANGED' and 'Nothing was saved' in result['error']['message']
+        if case in {'missing_review','bad_review'}:
+            assert svc.alert_service.observed_card_quote.call_count == 1  # only the earlier display/preview
     elif case=='expired':
         assert 'fresh venue-timed price' in result['error']['message']
     else:
         assert result['ok'] and session.query(Recommendation).one().entry==b
         assert Decimal(session.query(Recommendation).one().targets[0]['price'])==120
-    if case in {'price_moved','expired'}:
+    if case in {'price_moved','expired','missing_review','bad_review'}:
         assert session.query(Recommendation).count()==session.query(WebCommandAudit).count()==0
     svc.price_service.get_cached_price.assert_not_awaited()
     announced.assert_not_awaited()
