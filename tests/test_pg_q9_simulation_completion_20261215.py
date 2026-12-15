@@ -280,7 +280,8 @@ def test_sweep_logs_only_a_fixed_validator_reason(s, caplog, monkeypatch, scenar
     assert _events(s, signal_id) == []
     assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == 0
     prefix = f'q9 sweep: completion failed for signal {signal_id}: HistoricalSignalValidationError'
-    assert caplog.messages == [prefix + (f' reason={reason}' if reason else '')]
+    warnings = [r.getMessage() for r in caplog.records if r.name == "capitalguard.application.services.simulation_completion_service"]
+    assert warnings == [prefix + (f' reason={reason}' if reason else '')]
     assert raw_refusal_text not in caplog.text
 
 
@@ -462,3 +463,179 @@ def test_manual_rejection_is_only_acknowledged_after_the_real_commit(factory, mo
         metadata = reader.get(HistoricalImportBatch, batch_id).metadata_json
         assert ('complete_sim_result' in metadata) is not commit_fails
         assert _events(reader, signal_id) == []
+
+
+def _observed_sweep(s, monkeypatch, service, now, provider):
+    from types import SimpleNamespace
+    from sqlalchemy.orm import scoped_session
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.interfaces.telegram import simulation_completion_sweeper as job
+
+    scoped = scoped_session(lambda: s)
+    monkeypatch.setattr(uow, 'SessionScoped', scoped)
+    monkeypatch.setattr(q9, 'SimulationCompletionService', lambda: SimpleNamespace(
+        sweep=lambda session, **kw: service.sweep(session, now=now, provider=provider,
+                                                  audit_records=kw['audit_records'])))
+    return job._run_cycle()
+
+
+@pytest.mark.parametrize(('mode', 'proof', 'outcome'), [
+    ('explicit', 'PROVEN', 'ENTRY_REJECTED'),
+    ('inferred', 'NOT_PROVEN', 'FAILED'),
+    ('provider-failure', 'NOT_CHECKED', 'PROVIDER_FAILED'),
+    ('no-candle', 'NOT_CHECKED', 'OPEN'),
+])
+def test_sweep_correlates_selection_and_actual_market_proof_without_raw_content(s, caplog, monkeypatch, mode, proof, outcome):
+    import logging
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.interfaces.telegram import simulation_completion_sweeper as job
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    excluded = _signal(s, 1100)
+    if mode in ('explicit', 'inferred'):
+        n = 1101 if mode == 'explicit' else 1102
+        sig, projection, *_ = _g5_signal(s, n, 'Futures' if mode == 'explicit' else 'Leverage 5X')
+        assert projection['market_resolution']['source'] == ('EXPLICIT' if mode == 'explicit' else 'INFERRED_FROM_LEVERAGE')
+    else:
+        sig = _signal(s, 1103)
+    signal_id = sig.id
+    now = PUB + 3 * M
+    # Mark the older fixture already terminal to cover proving exclusion from the complete picked set.
+    s.add(HistoricalCompletionAttempt(signal_id=excluded.id, attempted_at=now, outcome=q9.ENTRY_REJECTED))
+    s.commit()
+    provider = (_Provider(error=RuntimeError('provider-data-must-stay-private')) if mode == 'provider-failure'
+                else _Provider([] if mode == 'no-candle' else [_c(PUB, 5, 6)]))
+    with caplog.at_level(logging.INFO, logger=job.cycle_log.name):
+        result = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(), now, provider)
+    assert [r['status'] for r in result] == [outcome]
+    for row in result:
+        assert 'explicit_market' not in row  # not a new outward result field
+    records = [record.getMessage() for record in caplog.records if record.name == job.cycle_log.name]
+    assert records == [f'q9 selection: round={now.isoformat()} picked={signal_id}',
+                       f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market={proof} outcome={outcome}']
+    assert not _events(s, signal_id)
+    assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == int(mode == 'explicit')
+
+
+def test_slow_failing_audit_sink_runs_after_all_candidates_and_advisory_unlock(s, monkeypatch):
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.interfaces.telegram import simulation_completion_sweeper as job
+
+    ids = {_signal(s, 1110).id, _signal(s, 1111).id}
+    s.commit()
+    elapsed = [0.0]
+    observations = []
+
+    def slow_sink(*_message):
+        # Advancing by more than the whole round would have starved candidates if still under lock.
+        elapsed[0] += q9.ROUND_TIME_CAP_SECONDS + 1
+        from capitalguard.infrastructure.db import uow
+        outer_closed = not s.in_transaction() and not uow.SessionScoped.registry.has()
+        connection = s.get_bind().raw_connection()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_try_advisory_lock(%s)', (q9.SWEEP_ADVISORY_LOCK_KEY,))
+                available = cursor.fetchone()[0]
+                if available:
+                    cursor.execute('SELECT pg_advisory_unlock(%s)', (q9.SWEEP_ADVISORY_LOCK_KEY,))
+            observations.append((available, outer_closed))
+        finally:
+            connection.close()
+        raise OSError('synthetic failing sink')
+
+    monkeypatch.setattr(job.cycle_log, 'info', slow_sink)
+    now = PUB + 3 * M
+    results = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(clock=lambda: elapsed[0]), now, _Provider([_c(PUB, 95, 101)]))
+    assert {out['signal_id'] for out in results} == ids
+    assert all(out['status'] == 'OPEN' and out['new_events'] == 1 for out in results)
+    assert observations == [(True, True)] * 3
+    assert all([event.event_type for event in _events(s, signal_id)] == ['ACTIVATED'] for signal_id in ids)
+
+
+def test_audit_distinguishes_between_item_deadline_from_completed_item(s, caplog, monkeypatch):
+    import logging
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.interfaces.telegram import simulation_completion_sweeper as job
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    older, newer = _signal(s, 1112), _signal(s, 1113)
+    older_id, newer_id = older.id, newer.id
+    s.commit()
+    # Start, group admission, first item admission, then expire the budget between items.
+    ticks = iter([0., 0., 0., q9.ROUND_TIME_CAP_SECONDS])
+    now = PUB + 3 * M
+    with caplog.at_level(logging.INFO, logger=job.cycle_log.name):
+        out = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(clock=lambda: next(ticks)), now, _Provider([_c(PUB, 95, 101)]))
+    assert out == [{'signal_id': newer_id, 'status': 'OPEN', 'new_events': 1}]
+    assert [m.getMessage() for m in caplog.records if m.name == job.cycle_log.name] == [
+        f'q9 selection: round={now.isoformat()} picked={newer_id},{older_id}',
+        f'q9 evidence: round={now.isoformat()} signal={newer_id} explicit_market=NOT_CHECKED outcome=OPEN',
+        f'q9 evidence: round={now.isoformat()} signal={older_id} explicit_market=NOT_CHECKED outcome=DEFERRED_DEADLINE',
+    ]
+    assert not _events(s, older_id)
+    assert not s.query(HistoricalCompletionAttempt).filter_by(signal_id=older_id).count()
+
+
+@pytest.mark.parametrize('lands', [False, True])
+def test_sweep_audit_distinguishes_a_checked_market_from_unconfirmed_commit(s, caplog, monkeypatch, lands):
+    import logging
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.interfaces.telegram import simulation_completion_sweeper as job
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    sig, _, *_ = _g5_signal(s, 1114 + int(lands), 'Futures')
+    signal_id = sig.id
+    s.commit()
+    commit = s.commit
+
+    first_commit = [True]
+
+    def missing_confirmation():
+        if not first_commit[0]:
+            return commit()  # outer scope cleanup is independent of the per-item exception
+        first_commit[0] = False
+        if lands:
+            commit()
+        raise OSError('synthetic commit confirmation lost')
+
+    monkeypatch.setattr(s, 'commit', missing_confirmation)
+    now = PUB + 3 * M
+    with caplog.at_level(logging.INFO, logger=job.cycle_log.name):
+        out = _observed_sweep(s, monkeypatch, q9.SimulationCompletionService(), now, _Provider([_c(PUB, 5, 6)]))
+    assert out == [{'signal_id': signal_id, 'status': 'FAILED', 'new_events': 0}]
+    messages = [r.getMessage() for r in caplog.records if r.name == job.cycle_log.name]
+    assert messages[-1] == f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market=PROVEN outcome=COMMIT_UNCONFIRMED'
+    assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == int(lands)
+
+
+def test_observations_drain_after_outer_rollback_without_masking_worker_error(s, monkeypatch):
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.interfaces.telegram import simulation_completion_sweeper as job
+
+    sig = _signal(s, 1116)
+    signal_id = sig.id
+    s.commit()
+    seen = []
+    now = PUB + 3 * M
+
+    class InterruptedAfterSelection(q9.SimulationCompletionService):
+        def sweep(self, session, *, now, provider=None, audit_records=None):
+            # A known completed per-item transaction then an unrelated worker error, with
+            # an outer read transaction still open when the error propagates.
+            super().sweep(session, now=now, provider=provider, audit_records=audit_records)
+            self._events(session, signal_id)
+            assert session.in_transaction()
+            raise RuntimeError('synthetic worker error')
+
+    def sink(message, *args):
+        seen.append((s.in_transaction(), uow.SessionScoped.registry.has(), message % args))
+        raise OSError('synthetic sink error')
+
+    monkeypatch.setattr(job.cycle_log, 'info', sink)
+    with pytest.raises(RuntimeError, match='synthetic worker error'):
+        _observed_sweep(s, monkeypatch, InterruptedAfterSelection(), now, _Provider([_c(PUB, 95, 101)]))
+    assert seen == [(False, False, f'q9 selection: round={now.isoformat()} picked={signal_id}'),
+                    (False, False, f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market=NOT_CHECKED outcome=OPEN')]
+    assert [e.event_type for e in _events(s, signal_id)] == ['ACTIVATED']

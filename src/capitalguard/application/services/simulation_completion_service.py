@@ -29,7 +29,6 @@ from capitalguard.infrastructure.db.models import (
 )
 
 log = logging.getLogger(__name__)
-
 CYCLE_CAP = 10            # per-cycle cap (owner definition): at most this many signals complete per sweep
 CANDIDATE_POOL = 500      # newest signals examined per cycle to find the open ones (counts-only bound)
 MARKET_UNPROVEN = "MARKET_UNPROVEN"
@@ -207,7 +206,7 @@ class SimulationCompletionService:
         return list(candles or [])
 
     def complete_one(self, session, *, signal_id: int, now: datetime, candles=None, provider=None,
-                     ledger_attempt: bool = False) -> dict:
+                     ledger_attempt: bool = False, sweep_evidence: dict | None = None) -> dict:
         """Complete one signal's simulation up to `now`, committing the new events. Row-locked: concurrent
         sweep/manual presses serialize, and the second one sees the terminal state and no-ops.
 
@@ -294,8 +293,12 @@ class SimulationCompletionService:
                     fetched_at=now, initial_state=state,
                 )
         except HistoricalSignalValidationError as exc:
-            if (exc.reason is not HistoricalValidationReason.ENTRY_IMPLAUSIBLE or not proven_series
-                    or not self._has_explicit_market_at_decision(session, signal, market)):
+            if exc.reason is not HistoricalValidationReason.ENTRY_IMPLAUSIBLE or not proven_series:
+                raise
+            explicit_market = self._has_explicit_market_at_decision(session, signal, market)
+            if sweep_evidence is not None:
+                sweep_evidence["explicit_market"] = "PROVEN" if explicit_market else "NOT_PROVEN"
+            if not explicit_market:
                 raise
             # Undo evaluator work, keep the outer signal lock, then commit only the fixed audit
             # outcome with the existing caller's transaction. No candle, execution or ranking event.
@@ -309,7 +312,8 @@ class SimulationCompletionService:
             session.add(HistoricalCompletionAttempt(signal_id=signal_id, attempted_at=now, outcome=status))
         return {"signal_id": signal_id, "status": status, "new_events": len(new_events)}
 
-    def sweep(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP) -> list[dict]:
+    def sweep(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP,
+              audit_records: list | None = None) -> list[dict]:
         """One hourly cycle: the newest `cap` open simulations, grouped by (symbol, interval) so one fetch
         serves every signal of the same series, each completed in its own transaction.
 
@@ -340,7 +344,7 @@ class SimulationCompletionService:
                 log.info("q9 sweep: another worker holds the round; this one admits nothing")
                 return []
             try:
-                return self._sweep_locked(session, now=now, provider=provider, cap=cap)
+                return self._sweep_locked(session, now=now, provider=provider, cap=cap, audit_records=audit_records)
             finally:
                 try:
                     unlock = lock_conn.cursor()
@@ -350,7 +354,8 @@ class SimulationCompletionService:
         finally:
             lock_conn.close()
 
-    def _sweep_locked(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP) -> list[dict]:
+    def _sweep_locked(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP,
+                      audit_records: list | None) -> list[dict]:
         round_started = self._clock()
 
         def assert_time_remains():
@@ -364,6 +369,19 @@ class SimulationCompletionService:
             # Only automated Q9 has this deadline. The same paginator and venue gate remain in charge.
             provider = BinanceHistoricalOhlcvProvider(client=BinanceClient(before_ohlcv_send=assert_time_remains))
         picked, unproven = self.open_signals(session, cap=cap, now=now)
+        round_at = now.isoformat()
+        picked_ids = [signal.id for signal, _, _ in picked]
+        if audit_records is not None:
+            audit_records.append(("q9 selection: round=%s picked=%s", round_at,
+                                  ",".join(map(str, picked_ids)) or "none"))
+        recorded = set()
+
+        def observe(signal_id, explicit_market, outcome):
+            if audit_records is not None:
+                audit_records.append(("q9 evidence: round=%s signal=%d explicit_market=%s outcome=%s",
+                                      round_at, signal_id, explicit_market, outcome))
+                recorded.add(signal_id)
+
         groups: dict[tuple[str, str, bool], list] = {}
         for signal, start, stated_or_assumed_market in picked:
             market = str(stated_or_assumed_market).upper()
@@ -384,19 +402,32 @@ class SimulationCompletionService:
             except Exception as exc:
                 log.warning("q9 sweep: provider failed for %s/%s: %s", _symbol, _market, type(exc).__name__)
                 results.extend({"signal_id": s.id, "status": "PROVIDER_FAILED", "new_events": 0} for s, _st in items)
+                for item, _ in items:
+                    observe(item.id, "NOT_CHECKED", "PROVIDER_FAILED")
                 continue
             for signal, start in items:
                 if self._clock() - round_started >= ROUND_TIME_CAP_SECONDS:
                     break
+                signal_id = signal.id  # retain the ID before commit/rollback can expire the row
+                sweep_evidence = {"explicit_market": "NOT_CHECKED"}
+                commit_started = False
                 try:
                     result = self.complete_one(
-                        session, signal_id=signal.id, now=now, candles=candles, ledger_attempt=True)
+                        session, signal_id=signal_id, now=now, candles=candles, ledger_attempt=True,
+                        sweep_evidence=sweep_evidence)
+                    commit_started = True
                     session.commit()
                     results.append(result)
+                    audit_outcome = result["status"]
                 except Exception as exc:
                     session.rollback()
                     reason = exc.reason if isinstance(exc, HistoricalSignalValidationError) else None
                     reason_field = f" reason={reason.value}" if isinstance(reason, HistoricalValidationReason) else ""
-                    log.warning("q9 sweep: completion failed for signal %s: %s%s", signal.id, type(exc).__name__, reason_field)
-                    results.append({"signal_id": signal.id, "status": "FAILED", "new_events": 0})
+                    log.warning("q9 sweep: completion failed for signal %s: %s%s", signal_id, type(exc).__name__, reason_field)
+                    results.append({"signal_id": signal_id, "status": "FAILED", "new_events": 0})
+                    audit_outcome = "COMMIT_UNCONFIRMED" if commit_started else "FAILED"
+                observe(signal_id, sweep_evidence["explicit_market"], audit_outcome)
+        for signal_id in picked_ids:
+            if signal_id not in recorded:
+                observe(signal_id, "NOT_CHECKED", "DEFERRED_DEADLINE")
         return results

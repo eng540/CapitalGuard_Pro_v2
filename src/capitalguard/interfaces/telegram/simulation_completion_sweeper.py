@@ -11,6 +11,8 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
 log = logging.getLogger(__name__)
 # Uvicorn configures this logger at INFO. Do not raise root logging: HTTP
 # transport INFO output can contain secret-bearing Telegram request URLs.
@@ -24,8 +26,18 @@ def _run_cycle() -> list[dict]:
     from capitalguard.application.services.simulation_completion_service import SimulationCompletionService
     from capitalguard.infrastructure.db.uow import session_scope
 
-    with session_scope() as session:
-        return SimulationCompletionService().sweep(session, now=datetime.now(timezone.utc))
+    audit_records = []
+    try:
+        with session_scope() as session:
+            return SimulationCompletionService().sweep(session, now=datetime.now(timezone.utc), audit_records=audit_records)
+    finally:
+        # This worker owns the outer session scope. Drain after its commit/rollback and close,
+        # not merely after the dedicated advisory-lock connection has been returned.
+        for message, *args in audit_records:
+            try:
+                cycle_log.info(message, *args)
+            except Exception as exc:
+                _log_swallowed(log, "q9_sweep:emit_evidence", exc)
 
 
 async def simulation_completion_sweep_callback(context) -> None:
