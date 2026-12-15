@@ -372,13 +372,25 @@ def _serialize_historical_signal_read_model(signal: Any) -> dict[str, Any]:
 # --- Endpoints ---
 
 @router.get("/price")
-async def get_price(symbol: str, request: Request):
-    price_svc = request.app.state.services.get("price_service")
-    if not price_svc: return {"price": 0.0}
-    # Single-venue (Futures): no cross-venue fallback — a Spot price must
-    # never be served as a Futures price or vice versa.
-    price = await price_svc.get_cached_price(symbol.upper(), "Futures", False)
-    return {"price": price or 0.0}
+async def get_price(symbol: str, request: Request, quote_scope: str | None = None, market: str | None = None):
+    if quote_scope is None:
+        # Preserve the existing path and scalar response for legacy consumers.
+        price_svc = request.app.state.services.get("price_service")
+        if not price_svc:
+            return {"price": 0.0}
+        price = await price_svc.get_cached_price(symbol.upper(), "Futures", False)
+        return {"price": price or 0.0}
+
+    import math
+    import re
+    price_svc = (request.app.state.services or {}).get("price_service")
+    if quote_scope != 'venue' or market not in ('Spot', 'Futures') or not re.fullmatch(r'[A-Z0-9]{3,24}', symbol):
+        raise HTTPException(status_code=422, detail='A valid symbol, quote scope and explicit market are required.')
+    price = await price_svc.get_cached_price(symbol, market, allow_coingecko=False) if price_svc else None
+    available = type(price) in (int, float) and math.isfinite(price) and price > 0
+    return {'symbol': symbol, 'market': market, 'source': 'venue_only',
+            'status': 'available' if available else 'unavailable', 'price': price if available else None}
+
 
 @router.get("/channels")
 async def get_analyst_channels(initData: str):
