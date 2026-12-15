@@ -11,6 +11,8 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
 log = logging.getLogger(__name__)
 # Uvicorn configures this logger at INFO. Do not raise root logging: HTTP
 # transport INFO output can contain secret-bearing Telegram request URLs.
@@ -34,8 +36,8 @@ def _run_cycle() -> list[dict]:
         for message, *args in audit_records:
             try:
                 cycle_log.info(message, *args)
-            except Exception:
-                pass  # logging must never change the committed result or mask an error
+            except Exception as exc:
+                _log_swallowed(log, "q9_sweep:emit_evidence", exc)
 
 
 async def simulation_completion_sweep_callback(context) -> None:
