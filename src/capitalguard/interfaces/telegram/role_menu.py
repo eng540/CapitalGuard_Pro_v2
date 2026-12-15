@@ -17,7 +17,8 @@ GROUP_GUIDE = 'افتح المحادثة الخاصة مع البوت، ثم أ�
 SAFE = {'start': 'البدء والتحقق', 'help': 'المساعدة'}
 PERSONAL = {'myportfolio': 'محفظتي', 'open': 'اختصار المحفظة', 'mytrades': 'صفقاتي',
             'channelportfolios': 'محافظ القنوات', 'portfolio': 'محفظة الويب', 'log': 'تسجيل صفقة شخصية',
-            'events': 'أحداث سجل يخص حسابك', 'export': 'تصدير CSV'}
+            'events': 'أحداث سجل يخص حسابك', 'export': 'تصدير CSV',
+            'portfolio_builder': 'بنّاء المحفظة من التوصيات المحلَّلة'}
 COMMON = {'commands': 'دليل الأوامر', 'find_analysts': 'اكتشاف المحللين', 'compare_analyst': 'مقارنة المحللين',
           'historical_channels': 'القنوات التاريخية', 'historical_forward_status': 'حالة الدفعة الحالية'}
 ANALYST = {'newrec': 'إنشاء توصية', 'rec': 'إدخال سريع', 'editor': 'إدخال نصي', 'pending': 'التوصيات المعلقة',
