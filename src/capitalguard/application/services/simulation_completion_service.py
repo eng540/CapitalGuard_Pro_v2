@@ -77,6 +77,10 @@ class SimulationCompletionService:
                 break
         return picked
 
+    @staticmethod
+    def _allows_spot_fallback(signal, market):
+        return not signal.market and str(market).upper() == "FUTURES"
+
     def _fetch_gap(self, session, signal, *, start: datetime, end: datetime, provider=None):
         """Fetch the gap candles with the replay service's own series decision (its market, SPOT fallback)."""
         if provider is None:
@@ -87,20 +91,21 @@ class SimulationCompletionService:
             start=self.replay._utc(start), end=self.replay._utc(end), limit=1500,
         )
         market = self.replay._fetch_market(signal)
-        primary_failed = False
+        primary_error = None
+        candles = []
         try:
             candles, _endpoint = provider.fetch(market=market, **fetch_args)
         except Exception as exc:
             from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
             if not isinstance(exc, HistoricalMarketProviderError):
                 raise
-            primary_failed = True
+            primary_error = exc
         # The replay service's own fallback (replay_from_binance): an unset market retries on SPOT,
         # whether the primary failed or returned nothing.
-        if (primary_failed or not candles) and not signal.market and market == "FUTURES":
+        if (primary_error is not None or not candles) and self._allows_spot_fallback(signal, market):
             candles, _endpoint = provider.fetch(market="SPOT", **fetch_args)
-        elif primary_failed:
-            raise
+        elif primary_error is not None:
+            raise primary_error
         return list(candles or [])
 
     def complete_one(self, session, *, signal_id: int, now: datetime, candles=None, provider=None) -> dict:
@@ -156,12 +161,13 @@ class SimulationCompletionService:
         serves every signal of the same series, each completed in its own transaction."""
         now = self.replay._utc(now)
         picked = self.open_signals(session, cap=cap)
-        groups: dict[tuple[str, str], list] = {}
+        groups: dict[tuple[str, str, bool], list] = {}
         for signal, start in picked:
-            key = (self.replay._provider_symbol(signal), str(self.replay._fetch_market(signal) or "FUTURES").upper())
+            market = str(self.replay._fetch_market(signal) or "FUTURES").upper()
+            key = (self.replay._provider_symbol(signal), market, self._allows_spot_fallback(signal, market))
             groups.setdefault(key, []).append((signal, start))
         results = []
-        for (_symbol, _market), items in groups.items():
+        for (_symbol, _market, _fallback), items in groups.items():
             earliest = min(start for _signal, start in items)
             try:
                 candles = self._fetch_gap(session, items[0][0], start=earliest, end=now, provider=provider)
