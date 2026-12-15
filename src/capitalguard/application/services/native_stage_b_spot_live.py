@@ -3,6 +3,7 @@ import asyncio
 from contextvars import ContextVar
 import json
 import logging
+from secrets import token_hex
 import time
 
 import httpx
@@ -36,6 +37,13 @@ class LiveSpotEvidenceOwner:
         self._retry_not_before = 0.0
         self._closing = False
         self._last_probe_log_outcome = None
+        # Log correlation only: not a user, provider, persisted claim or record ID.
+        try:
+            self._probe_log_epoch = token_hex(8)
+        except Exception:
+            # Without an opaque epoch, omit the new logs rather than block the owner.
+            self._probe_log_epoch = None
+        self._probe_log_sequence = 0
 
     def close_admission(self):
         self._closing = True
@@ -153,6 +161,17 @@ class LiveSpotEvidenceOwner:
             self._last_probe_log_outcome = outcome
             _log.info("native_spot probe outcome=%s", outcome)
 
+    def _log_observation(self, message, *args):
+        if self._probe_log_epoch is None:
+            return False
+        try:
+            _log.info(message, self._probe_log_epoch, *args)
+        except Exception:
+            # A logging sink failure cannot affect gate/fence behavior or the result.
+            # Do not attempt to report it recursively through the failing sink.
+            return False
+        return True
+
     async def probe_once(self, client):
         if self._closing or time.monotonic() < self._retry_not_before:
             self._report_probe("admission_closed" if self._closing else "local_retry_wait")
@@ -181,28 +200,48 @@ class LiveSpotEvidenceOwner:
             self._report_probe("observation_start_not_confirmed")
             return False
         self._report_probe("venue_observation_entered")
+        self._probe_log_sequence += 1
+        observation = self._probe_log_sequence
+        self._log_observation("native_spot observation started epoch=%s seq=%d", observation)
         claim_context = _PROBE_CLAIM.set(claim)
         try:
             observe = self._observe(client, eligible) if eligible else self._observe(client)
             page = await asyncio.wait_for(observe, timeout=12)
             ok = bool(page)
+            result = 'page_verified' if ok else 'page_unverified'
         except websockets.InvalidStatusCode as exc:
+            result = 'provider_rejected'
             if exc.status_code in (418, 429):
+                result = 'provider_throttled'
                 delay = self._back_off(exc.headers)
             ok = False
         except httpx.HTTPStatusError as exc:
+            result = 'provider_rejected'
             if exc.response.status_code in (418, 429):
+                result = 'provider_throttled'
                 delay = self._back_off(exc.response.headers)
             ok = False
         except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException):
             # Network outcome is ambiguous. Leave the durable observation hold in place.
             delay = None
             ok = False
+            result = 'observation_unconfirmed'
         finally:
             _PROBE_CLAIM.reset(claim_context)
-        if delay is not None and not await asyncio.to_thread(self._gate.finish, claim, delay):
-            ok = False
+        finalization = 'not_attempted'
+        if delay is not None:
+            if await asyncio.to_thread(self._gate.finish, claim, delay):
+                finalization = 'confirmed'
+            else:
+                finalization = 'unconfirmed'
+                ok = False
         self._checks = (attempts + 1, successes + int(ok), ok, time.monotonic() if ok else last_success)
+        # Only advertise a counted attempt after the original counter update.
+        # No terminal is emitted if the operation was interrupted before counting.
+        self._log_observation(
+            "native_spot observation counted epoch=%s seq=%d attempt=%d match=%d result=%s finish=%s",
+            observation, self._checks[0], int(ok), result, finalization,
+        )
         return ok
 
     async def run(self):
