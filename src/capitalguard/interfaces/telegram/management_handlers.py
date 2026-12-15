@@ -411,7 +411,7 @@ class PortfolioController:
         status = getattr(pos, "unified_status", "CLOSED")
         is_trade = getattr(pos, "is_user_trade", False)
         kb = None
-        if status in ["ACTIVE", "WATCHLIST"]:
+        if (status in ["ACTIVE", "WATCHLIST"] and getattr(pos, 'native_order_kind', None) != 'PLAN'):
             kb = build_user_trade_control_keyboard(p_id, getattr(pos, "orm_status_value", None), getattr(pos, "market_assumed", None) is True) if is_trade else analyst_control_panel_keyboard(pos)
         back = [InlineKeyboardButton("⬅️ Back", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "show_list", source, page))]
         if kb:

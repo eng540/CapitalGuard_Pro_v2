@@ -16,6 +16,7 @@ from capitalguard.infrastructure.db.models import (
     RecommendationChannelRef,
 )
 from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.domain.entry_plan import reviewed_plan_terms
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.observability.metrics import (
@@ -117,10 +118,12 @@ class PublicationOutboxService:
         event_key: str,
         payload: Optional[Dict[str, Any]] = None,
     ) -> List[PublicationDelivery]:
-        cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind).filter(
+        cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
             Recommendation.id == recommendation_id
         ).one_or_none()
-        if cohort is not None and (is_native_spot_paper_revision(cohort[0]) or cohort[1] == 'PLAN'):
+        if cohort is not None and (is_native_spot_paper_revision(cohort[0]) or (cohort[1] == 'PLAN' and (
+                operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value)
+                or reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None))):
             return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
         if operation != PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
@@ -233,10 +236,12 @@ class PublicationOutboxService:
             if delivery.status == PublicationDeliveryStatus.SENT.value:
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="SKIPPED").inc()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Already sent"}}
-            cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind).filter(
+            cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
                 Recommendation.id == delivery.recommendation_id
             ).one_or_none()
-            if cohort is not None and cohort[1] == 'PLAN':
+            if cohort is not None and cohort[1] == 'PLAN' and (
+                    delivery.operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value)
+                    or reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None):
                 self._fail_before_send(delivery, 'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
                 session.commit()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,

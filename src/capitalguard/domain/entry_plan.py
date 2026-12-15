@@ -256,3 +256,26 @@ def ordered_entry_plan(plan: EntryPlan, effects: tuple[EntryPlanEffect, ...], *,
         return None
     basis = sum(plan.legs[index].share * price for index, price in filled.items()) / actual if filled else None
     return EntryPlanState(tuple(by_id.values()), tuple(filled.items()), cancelled, actual, closed, basis, tuple(exits))
+
+
+def reviewed_plan_terms(kind, revision, terms):
+    """Read the eligible PLAN cohort without permitting a scalar fallback."""
+    if (kind != 'PLAN' or not isinstance(revision, str) or not revision.startswith('telegram-plan:')
+            or not isinstance(terms, dict)):
+        return None
+    try:
+        plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+        return plan if plan.as_terms() == terms else None
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return None
+
+
+def entry_plan_review_digest(draft):
+    """Token binding for the financial values shown on the existing Telegram review."""
+    import hashlib
+    import json
+
+    selected = {key: draft.get(key) for key in ('asset', 'market', 'side', 'order_type', 'entry',
+                                                'stop_loss', 'targets', 'entry_plan_terms')}
+    return hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(',', ':'), default=str,
+                                     allow_nan=False).encode()).hexdigest()

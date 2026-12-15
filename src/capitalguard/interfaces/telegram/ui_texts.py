@@ -360,11 +360,35 @@ def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None) -> s
     return '\n'.join(lines)
 
 
+def _recorded_plan_basis_line(rec) -> str:
+    revision = getattr(rec, 'native_acceptance_revision', None)
+    events = getattr(rec, 'events', None) or ()
+    for event in reversed(events):
+        data = getattr(event, 'event_data', None)
+        if (not isinstance(revision, str) or not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN'
+                or data.get('revision') != revision or not isinstance(data.get('plan_effect'), dict)):
+            continue
+        try:
+            basis, funded = Decimal(data['entry_basis']), Decimal(data['funded_share'])
+            if basis.is_finite() and basis > 0 and funded.is_finite() and 0 < funded <= 100:
+                return f'\nأساس الدخول المثبت: <code>{_plan_decimal_text(basis)}</code> · الحصة المثبتة <code>{_plan_decimal_text(funded)}%</code>'
+        except (ArithmeticError, TypeError, KeyError, ValueError):
+            continue
+    return ''
+
+
 def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) -> str:
     status = _get_attr(rec, 'status')
+    if getattr(rec, 'source_plan_monitor', False):
+        from types import SimpleNamespace
+        source = SimpleNamespace(status=getattr(rec, 'source_plan_status', None),
+                                 events=getattr(rec, 'source_plan_events', None), native_order_kind='PLAN',
+                                 native_acceptance_revision=getattr(rec, 'native_acceptance_revision', None),
+                                 live_price=getattr(rec, 'live_price', None))
+        return 'متابعة خطة المصدر · ليست صفقة مستقلة\n' + _build_plan_status_dashboard(source, plan)
     status_str = getattr(status, 'value', status)
     if status_str == 'PENDING':
-        return '⏳ <b>بانتظار الدخول</b>'
+        return '⏳ <b>بانتظار دليل الدخول</b>'
     if status_str == 'CLOSED' and any(getattr(e, 'event_type', None) == 'PENDING_CANCELLED'
                                       for e in (getattr(rec, 'events', None) or ())):
         return '🚫 <b>أُلغيت قبل التفعيل</b>\nلا خروج ولا نتيجة'
@@ -373,11 +397,11 @@ def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) ->
 
         native, weighted = recorded_recommendation_result(rec) if plan is not None else (False, None)
         shown = _format_pnl_display(float(weighted)) if native and weighted is not None else '⚪ غير متاح'
-        return f'🏁 <b>أُغلقت</b>\nالعائد السعري الموزون: <b>{shown}</b>'
+        return f'🏁 <b>أُغلقت</b>\nالعائد السعري الموزون: <b>{shown}</b>' + _recorded_plan_basis_line(rec)
     if status_str == 'ACTIVE':
         price = getattr(rec, 'live_price', None)
         observed = f'<code>{_format_price_clean(price)}</code>' if price else '⚪ غير متاح'
-        return f'🚀 <b>حية</b>\nالسعر المرصود: {observed}'
+        return f'🚀 <b>حية</b>\nالسعر المرصود: {observed}' + _recorded_plan_basis_line(rec)
     return '⚪ <b>حالة الخطة غير متاحة</b>'
 
 
@@ -642,6 +666,16 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
         f"Entry Price: {entry_text}\n"
         f"Stop Loss: <code>{_format_price_clean(sl)}</code>\n"
     )
+
+    if draft.get('entry_plan_terms') is not None:
+        from types import SimpleNamespace
+        from capitalguard.domain.entities import Targets
+        planned = SimpleNamespace(native_order_kind='PLAN', entry_plan_terms=draft['entry_plan_terms'],
+                                  side=side, stop_loss=sl, targets=Targets(draft.get('targets', [])))
+        plan = _read_card_entry_plan(planned)
+        return (f"🛡️ <b>CONFIRM SIGNAL</b>\n\n💎 <b>#{_h(asset)}</b> · {_h(side)} · {_h(draft.get('market'))}\n"
+                + _build_plan_strategy_block(planned, plan) + '\n\n' + _build_targets_block(planned, planned=True)
+                + '\n\n📤 <i>Ready to publish?</i>')
 
     leverage_x = draft.get("leverage_x")
     if isinstance(leverage_x, int) and not isinstance(leverage_x, bool) and leverage_x > 0:

@@ -120,6 +120,8 @@ class UserTrade(Base):
     entry = Column(Numeric(20, 8), nullable=False)
     stop_loss = Column(Numeric(20, 8), nullable=False)
     targets = Column(JSON_TYPE, nullable=False)
+    # Exact read-only snapshot of a Core plan; source remains the sole lifecycle writer.
+    entry_plan_terms = deferred(Column(JSON_TYPE, nullable=True))
     
     status = Column(Enum(UserTradeStatusEnum, name="usertradestatus"), nullable=False, default=UserTradeStatusEnum.WATCHLIST, index=True)
     

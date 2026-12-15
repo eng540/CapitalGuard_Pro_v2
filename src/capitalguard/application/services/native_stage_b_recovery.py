@@ -247,6 +247,7 @@ class BoundedLivePlanEvidence:
     time or an arbitrary tick. Lost prefix, discontinuity and pressure hold.
     """
     SOURCES = {'Futures': 'binance-um-futures-aggtrade', 'Spot': 'binance-spot-aggtrade'}
+    MAX_PLAN_BINDINGS = 8
 
     def __init__(self, market, symbol, interval, *, point_limit=4096, bar_limit=8):
         from capitalguard.infrastructure.market.ws_client import _PLAN_INTERVAL_MS
@@ -263,13 +264,45 @@ class BoundedLivePlanEvidence:
         self._bars = {}
         self.held_reason = None
         self._accepted = {}
+        self._individual_tail = None
+
+    @property
+    def accepting_new(self):
+        return (self.key[0] == 'Spot' and self.held_reason is None and len(self._accepted) < self.MAX_PLAN_BINDINGS
+                and self._individual_tail is not None and bool(self._points))
+
+    def live_fence(self):
+        return next(reversed(self._points.values()), None) if self.accepting_new else None
+
+    def adopt_live_fence(self, item_id, revision, marker, interval_ms):
+        if self.key[0] != 'Spot' or not isinstance(marker, dict) or marker.get('revision') != revision:
+            return False
+        point = self._points.get(marker.get('sequence'))
+        if point is None or marker != self.live_fence_record(revision, point):
+            return False  # A restart cannot select a newer cut or reconstruct missing observations.
+        following = self._points.get(point.sequence + 1)
+        if following is not None and following.venue_ts_ms <= point.venue_ts_ms:
+            self.held_reason = 'PLAN_ACCEPTANCE_TIME_TIE'
+            return False
+        return self.bind(item_id, revision, *self.key, point.venue_ts_ms + 1, interval_ms)
+
+    def finish_live(self, item_id, revision):
+        binding = self._accepted.get(item_id)
+        if binding is not None and binding[0] == revision:
+            del self._accepted[item_id]
+
+    @staticmethod
+    def live_fence_record(revision, point):
+        return {'revision': revision, 'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms,
+                'price': str(point.price), 'market': point.series.market, 'symbol': point.series.symbol,
+                'source': point.series.source}
 
     def bind(self, item_id, revision, market, symbol, eligible_at_ms, interval_ms=None):
         key = market, symbol
         if (key != self.key or self.held_reason is not None or type(item_id) is not int or item_id <= 0
                 or not isinstance(revision, str) or not revision or type(eligible_at_ms) is not int or eligible_at_ms <= 0
                 or (interval_ms is not None and (type(interval_ms) is not int or interval_ms != self.step))
-                or (item_id not in self._accepted and self._accepted)):
+                or (item_id not in self._accepted and len(self._accepted) >= self.MAX_PLAN_BINDINGS)):
             return False
         binding = revision, key, eligible_at_ms, interval_ms
         if item_id in self._accepted and self._accepted[item_id] != binding:
@@ -310,6 +343,13 @@ class BoundedLivePlanEvidence:
         if tail and (point.sequence != tail.sequence + 1 or point.venue_ts_ms < tail.venue_ts_ms):
             self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
             return
+        if market == 'Spot':
+            start, end = payload.get('plan_first_trade_id'), payload.get('plan_last_trade_id')
+            if (type(start) is not int or type(end) is not int or not 0 <= start <= end
+                    or (self._individual_tail is not None and start != self._individual_tail + 1)):
+                self.held_reason = 'PLAN_INDIVIDUAL_SEQUENCE_GAP'
+                return
+            self._individual_tail = end
         if len(rows) >= self.point_limit:
             if self._accepted:
                 self.held_reason = 'PLAN_POINT_CAP_REACHED'
@@ -358,3 +398,81 @@ class BoundedLivePlanEvidence:
         bars = tuple(sorted((b for b in self._bars.values() if interval_ms == self.step
                              and eligible < b.end_ms < points[-1].venue_ts_ms), key=lambda b: b.end_ms))
         return item_id, stored, window, points[index:], bars
+
+
+class LivePlanEvidenceRegistry:
+    """Bound the existing stream intake by active, committed PLAN scopes, not operator symbols."""
+    MAX_SCOPES = 4
+    MAX_PER_SCOPE = BoundedLivePlanEvidence.MAX_PLAN_BINDINGS
+
+    def __init__(self):
+        self._owners = {}
+        self._scope_by_id = {}
+        self.capped_count = 0
+
+    @staticmethod
+    def supported(market, interval_ms):
+        from capitalguard.infrastructure.market.ws_client import _PLAN_INTERVAL_MS
+
+        # Futures aggregate market events omit known trade classes; finality alone cannot repair ordering.
+        return market == 'Spot' and (interval_ms is None or interval_ms in _PLAN_INTERVAL_MS.values())
+
+    def reconcile(self, triggers, *, spot_feed_available):
+        from capitalguard.infrastructure.market.ws_client import _PLAN_INTERVAL_MS
+
+        available_intervals = {ms: name for name, ms in _PLAN_INTERVAL_MS.items()}
+        candidates = {}
+        for trigger in triggers:
+            key = trigger.get('plan_scope')
+            if (not spot_feed_available or not isinstance(key, tuple) or len(key) != 3
+                    or not self.supported(key[0], key[2])):
+                continue
+            candidates.setdefault(key, set()).add(trigger['id'])
+        retained = [key for key in self._owners if key in candidates]
+        extra = sorted((key for key in candidates if key not in self._owners),
+                       key=lambda key: (min(candidates[key]), key[1], key[2] or 0))
+        scope_by_id = {}
+        owners = {}
+        for key in (retained + extra)[:self.MAX_SCOPES]:
+            market, symbol, step = key
+            owner = self._owners.get(key) or BoundedLivePlanEvidence(market, symbol, available_intervals.get(step, '1m'))
+            owners[key] = owner
+            ids = sorted(candidates[key], key=lambda item_id: (self._scope_by_id.get(item_id) != key, item_id))
+            scope_by_id.update((item_id, key) for item_id in ids[:self.MAX_PER_SCOPE])
+        self._owners, self._scope_by_id = owners, scope_by_id
+        self.capped_count = sum(len(ids) for ids in candidates.values()) - len(scope_by_id)
+        return frozenset((symbol, available_intervals[step]) for market, symbol, step in owners if step is not None)
+
+    @property
+    def watched_symbols(self):
+        return frozenset(key[1] for key in self._owners)
+
+    def for_item(self, item_id):
+        return self._owners.get(self._scope_by_id.get(item_id))
+
+    def observe_point(self, market, payload):
+        key = market, payload.get('symbol')
+        for scope, owner in self._owners.items():
+            if scope[:2] == key:
+                owner.observe_point(market, payload)
+
+    def observe_candle(self, market, candle):
+        for scope, owner in self._owners.items():
+            if scope[:2] == (market, getattr(candle, 'symbol', None)) and scope[2] is not None:
+                owner.observe_candle(market, candle)
+
+
+def live_plan_trigger(row):
+    """Create the non-scalar subscription key from a durable reviewed row, not Redis input."""
+    from capitalguard.domain.entry_plan import reviewed_plan_terms
+
+    kind = getattr(row, 'native_order_kind', None)
+    if kind != 'PLAN':
+        return None
+    plan = reviewed_plan_terms(kind, row.native_acceptance_revision, row.entry_plan_terms)
+    market, symbol = row.market, row.asset
+    if (plan is None or not isinstance(symbol, str) or not symbol.isascii() or not symbol.isalnum()
+            or not 5 <= len(symbol) <= 20 or symbol != symbol.upper()
+            or not LivePlanEvidenceRegistry.supported(market, plan.close_interval_ms)):
+        return None
+    return {'id': row.id, 'plan_scope': (market, symbol, plan.close_interval_ms)}

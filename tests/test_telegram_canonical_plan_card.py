@@ -44,7 +44,7 @@ def test_plan_range_keeps_both_endpoints_and_short_inclusive_stop():
     card = render(sample_plan(side=NS(value="SHORT"), entry_plan_terms=plan.as_terms(), status=NS(value="PENDING")))
     assert "<code>32.123456789</code> إلى <code>33.5</code> · <code>100%</code>" in card
     assert "إغلاق شمعة نهائية (15 دقيقة) عند أو فوق" in card
-    assert "بانتظار الدخول" in card and "399" not in card
+    assert "بانتظار دليل الدخول" in card and "399" not in card
 
 
 def test_missing_or_unbound_plan_terms_never_fall_back_to_scalar():

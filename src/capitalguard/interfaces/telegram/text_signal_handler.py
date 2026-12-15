@@ -222,8 +222,8 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("سبوت يدعم الاتجاه LONG فقط — عدّل الاتجاه أو السوق")
     if _is_spot(preview) and _has_leverage(preview):
         blockers.append("الرافعة للفيوتشر فقط — احذف الرافعة أو اختر Futures")
-    if not _is_forward(preview) and _plan_needs_review(preview):
-        blockers.append("للمراجعة فقط: الإنشاء الحالي لا يدعم الدخول المتعدد أو النطاق أو الوقف المشروط.")
+    if not _is_forward(preview) and _plan_needs_review(preview) and not _plan_source_configured(preview):
+        blockers.append("مصدر الأدلة غير متاح لهذه الخطة. لم تُحوّل إلى دخول مفرد.")
         if preview.get("entry_unread"):
             blockers.append("بعض بنود الدخول غير مقروءة. أكّد الدخول صراحة قبل الإنشاء.")
         if preview.get("stop_condition_unread"):
@@ -237,6 +237,19 @@ def _plan_needs_review(preview: Dict[str, Any]) -> bool:
             or preview.get("entry_high") not in (None, "")
             or str(preview.get("entry_kind") or "").upper() in {"LADDER", "ZONE"}
             or bool(preview.get("stop_close")))
+
+
+def _plan_source_configured(preview: Dict[str, Any]) -> bool:
+    from capitalguard.application.services.native_stage_b_recovery import LivePlanEvidenceRegistry
+    from capitalguard.infrastructure.market.market_venue import spot_feed_enabled
+
+    if not _is_spot(preview) or not spot_feed_enabled():
+        return False
+    try:
+        plan = canonical_entry_plan_from_preview(preview)
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return LivePlanEvidenceRegistry.supported('Spot', plan.close_interval_ms)
 
 
 def _level_blockers(preview: Dict[str, Any]) -> List[str]:
@@ -327,8 +340,9 @@ def canonical_entry_plan_from_preview(preview: Dict[str, Any]):
 def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
     """The complete draft written into DRAFT_KEY by the approve entry point. order_type and market
     are always present (approval is blocked until both are chosen). leverage_x only when stated."""
-    if _plan_needs_review(preview):
-        raise ValueError("The current live writer needs one entry and a touch stop.")
+    structured = _plan_needs_review(preview)
+    if structured and not _plan_source_configured(preview):
+        raise ValueError("An approved ordered evidence source is unavailable for this plan.")
     draft: Dict[str, Any] = {
         "input_mode": "text_signal",
         "asset": str(preview["asset"]).strip().upper(),
@@ -339,6 +353,8 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
         "market": "Spot" if _is_spot(preview) else "Futures",
         "order_type": str(preview["order_type"]).strip().upper(),
     }
+    if structured:
+        draft['entry_plan_terms'] = canonical_entry_plan_from_preview(preview).as_terms()
     if _has_leverage(preview):
         from capitalguard.interfaces.telegram.leverage_text import strict_leverage
         lev = strict_leverage(str(preview["leverage"]).lower().replace("x", ""))
@@ -445,7 +461,7 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
              InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
-    actions = [[InlineKeyboardButton("✅ إنشاء التوصية", callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) else []
+    actions = [[InlineKeyboardButton("✅ إنشاء التوصية", callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
     return InlineKeyboardMarkup(edit_rows + actions + [[cancel_btn]])
 
 

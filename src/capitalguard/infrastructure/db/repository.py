@@ -448,6 +448,17 @@ class RecommendationRepository:
             watched_channel = getattr(trade, 'watched_channel', None)
             watched_catalog = getattr(watched_channel, 'catalog', None)
             source_recommendation = getattr(trade, 'source_recommendation', None)
+            if isinstance(getattr(trade, 'entry_plan_terms', None), dict):
+                trade_entity.entry_plan_terms = trade.entry_plan_terms
+                trade_entity.native_order_kind = 'PLAN'
+                trade_entity.source_plan_monitor = True
+                if (getattr(source_recommendation, 'native_order_kind', None) == 'PLAN'
+                        and source_recommendation.entry_plan_terms == trade.entry_plan_terms):
+                    plan_source = RecommendationRepository._to_entity(source_recommendation)
+                    if plan_source is not None:
+                        trade_entity.native_acceptance_revision = plan_source.native_acceptance_revision
+                        trade_entity.source_plan_status = plan_source.status
+                        trade_entity.source_plan_events = plan_source.events
             source_channel = getattr(source_recommendation, 'channel', None)
             source_catalog = getattr(source_channel, 'catalog', None)
             setattr(trade_entity, 'channel_code', getattr(watched_catalog, 'channel_code', None) or getattr(source_catalog, 'channel_code', None))
@@ -489,6 +500,8 @@ class RecommendationRepository:
         return session.query(Recommendation).filter(Recommendation.id == rec_id).with_for_update().populate_existing().first()
 
     def list_all_active_triggers_data(self, session: Session) -> List[Dict[str, Any]]:
+        from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
+
         # This method returns raw dicts for the engine.
         # It queries based on Enum values. Since we sanitized DB, this is safe.
         trigger_data = []
@@ -511,6 +524,7 @@ class RecommendationRepository:
                 if not user_id_str: continue
 
                 data = {
+                    **(live_plan_trigger(rec) or {}),
                     "id": rec.id, "item_type": "recommendation", "user_id": user_id_str, "user_db_id": rec.analyst_id,
                     "asset": rec.asset, "side": rec.side, "entry": entry_dec, "stop_loss": sl_dec, "targets": targets_list,
                     "status": rec.status, "order_type": rec.order_type, "market": _index_market(rec.market),
@@ -537,6 +551,8 @@ class RecommendationRepository:
         for trade in active_trades:
             if is_unconfirmed_watch(trade):   # owner item 1: an unconfirmed-market WATCH item is not in the price index
                 continue
+            if getattr(trade, 'entry_plan_terms', None) is not None:
+                continue  # Copies display the source result; they are not scalar evaluation candidates.
             try:
                 entry_dec = self._to_decimal(trade.entry)
                 sl_dec = self._to_decimal(trade.stop_loss)

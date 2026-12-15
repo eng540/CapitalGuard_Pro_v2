@@ -48,7 +48,7 @@ async def test_single_prompt_validates_and_renders_all_fields_without_replay(mon
     assert draft['leverage']==7 and not draft.get('entry_resolved_from_market')
     card=ctx.bot.edit_message_text.await_args.kwargs['text']
     assert '10 (60%) | 9 (40%)' in card and 'إغلاق شمعة 1h دون' in card and '33.33%' in card and '&lt;fixture&gt;' in card
-    assert any('للمراجعة فقط' in reason for reason in tsh.preview_blockers(draft))
+    assert any('مصدر الأدلة غير متاح' in reason for reason in tsh.preview_blockers(draft))
     assert not any(':ok:' in b.callback_data for row in tsh.preview_keyboard(draft).inline_keyboard for b in row)
     await submit(ctx,raw)
     assert ctx.bot.edit_message_text.await_count==1
@@ -286,7 +286,7 @@ async def test_legacy_reader_adapter_retains_levels_and_flags_unrepresented_term
     monkeypatch.setattr(routing, 'route_text_ai_first_verified', AsyncMock(return_value=(reading, unread)))
     draft = await tsh.build_preview_from_text(raw, 3, 4, None)
     assert tsh._plan_needs_review(draft)
-    with pytest.raises(ValueError, match='live writer'):
+    with pytest.raises(ValueError, match='ordered evidence source'):
         tsh.seed_draft_from_preview(draft)
     if kind == 'zone':
         assert draft['entry_high'] == 95
@@ -304,5 +304,5 @@ def test_range_can_be_edited_in_same_preview_without_flattening(monkeypatch):
     assert tsh._value_terms(edited)['entry'] == '9..10'
     assert '9–10' in tsh.render_preview_card(edited)
     assert tsh._plan_needs_review(edited)
-    with pytest.raises(ValueError, match='live writer'):
+    with pytest.raises(ValueError, match='ordered evidence source'):
         tsh.seed_draft_from_preview(edited)

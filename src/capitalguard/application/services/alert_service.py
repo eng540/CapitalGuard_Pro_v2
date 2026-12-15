@@ -1159,7 +1159,10 @@ class AlertService:
                 if not user:
                     log.warning("Skipping Rec %s: analyst missing.", rec.id)
                     return None
+                from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
+
                 return {
+                    **(live_plan_trigger(rec) or {}),
                     "id": rec.id,
                     "item_type": "recommendation",
                     "user_id": str(user.telegram_user_id),
@@ -1193,6 +1196,8 @@ class AlertService:
 
             elif isinstance(item_orm, UserTrade):
                 trade = item_orm
+                if getattr(trade, 'entry_plan_terms', None) is not None:
+                    return None  # The linked source plan has one evaluator; no scalar WATCH effects.
                 if is_unconfirmed_watch(trade):   # owner item 1: an unconfirmed-market WATCH item is not tracked (no index entry, no subscription)
                     return None
                 entry_dec = _to_decimal(trade.entry)
@@ -1763,11 +1768,21 @@ class AlertService:
                     # Native records never fall back to OHLC/legacy H2 or LIMIT.
                     # Keep all other native effects held until their evidence path is reviewed.
                     is_plan = trigger.get("native_order_kind") == "PLAN"
-                    owner = (getattr(getattr(self, "streamer", None), "plan_evidence", None) if is_plan
-                             else getattr(self, "native_stage_b_evidence_owner", None))
+                    if is_plan:
+                        owner = getattr(getattr(self, "streamer", None), "plan_evidence", None)
+                        if hasattr(owner, 'for_item'):
+                            owner = owner.for_item(item_id)
+                    else:
+                        owner = getattr(self, "native_stage_b_evidence_owner", None)
                     if status in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) and owner is not None:
                         revision = trigger.get("native_acceptance_revision")
                         evidence = await owner.recover(item_id, revision)
+                        if is_plan and evidence is None and isinstance(revision, str) and revision.startswith('telegram-plan:'):
+                            with session_scope() as session:
+                                binding = self.lifecycle_service.bind_live_plan_fence(session, item_id, revision, owner)
+                            if binding is not None:  # Only adopt the watermark after the transaction commits.
+                                owner.adopt_live_fence(item_id, revision, *binding)
+                            return actions
                         if evidence is not None:
                             if is_plan:
                                 evidence_item_id, stored, window, points, final_bars = evidence
@@ -1775,10 +1790,16 @@ class AlertService:
                             else:
                                 evidence_item_id, stored, window, points = evidence
                                 options = {}
+                            completed = False
                             with session_scope() as session:
                                 applied = await self.lifecycle_service.stage_native_stage_b(
                                     session, item_id, revision=revision, evidence_item_id=evidence_item_id,
                                     stored=stored, window=window, points=points, **options)
+                                if applied and is_plan and isinstance(revision, str) and revision.startswith('telegram-plan:'):
+                                    plan_row = self.repo.get(session, item_id)
+                                    completed = bool(plan_row and plan_row.status == RecommendationStatusEnum.CLOSED)
+                            if completed:
+                                owner.finish_live(item_id, revision)
                             if applied:
                                 self._mark_mutated(trigger)
                     return actions

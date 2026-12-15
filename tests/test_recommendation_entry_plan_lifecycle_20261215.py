@@ -284,7 +284,7 @@ async def test_existing_creation_cannot_silently_reduce_structured_contract(db_s
     db_session.flush()
     before = db_session.query(Recommendation).count()
     creator = CreationService.__new__(CreationService)
-    with pytest.raises(RecommendationValidationError, match='Structured entry execution'):
+    with pytest.raises(RecommendationValidationError, match='Structured entry needs'):
         await creator.create_and_publish_recommendation_async(str(user.telegram_user_id), db_session,
              asset='ETHUSDT', market='Futures', side='LONG', order_type='LIMIT', entry=D(100), stop_loss=D(80),
              targets=[{'price':D(110),'close_percent':100}], entry_plan_terms=PLAN.as_terms())
@@ -402,7 +402,10 @@ async def test_passive_source_holds_without_original_cut_or_when_bounded_history
     assert not owner.bind(1, 'rev', 'Spot', 'BNBUSDT', 4_000_000)
     assert not owner.bind(1, 'rev', 'Futures', 'BNBUSDT', 4_000_000, 60_000)
     assert owner.bind(1, 'rev', 'Futures', 'BNBUSDT', 4_000_000)
-    assert not owner.bind(2, 'rev', 'Futures', 'BNBUSDT', 4_000_000)
+    assert owner.bind(2, 'rev', 'Futures', 'BNBUSDT', 4_000_000)
+    for item_id in range(3, 9):
+        assert owner.bind(item_id, 'rev', 'Futures', 'BNBUSDT', 4_000_000)
+    assert not owner.bind(9, 'rev', 'Futures', 'BNBUSDT', 4_000_000)
     owner.observe_point('Futures', _point(5, 4_000_001, 100))
     owner.observe_point('Futures', _point(6, 4_000_002, 95))
     assert await owner.recover(1, 'rev') is None
@@ -451,36 +454,51 @@ async def test_passive_socket_final_frame_and_distinct_trade_prefix_join_at_exis
 
 
 @pytest.mark.asyncio
-async def test_boot_sets_one_plan_scope_on_existing_socket_and_consumes_only_selected_final_frame(monkeypatch):
+async def test_boot_uses_distinct_active_plan_streams_on_existing_socket_and_requires_ack_final(monkeypatch):
     import asyncio
     from contextlib import asynccontextmanager
     from functools import partial
     import json
-    from capitalguard.boot import build_services, settings
+    from types import SimpleNamespace
+    from capitalguard.boot import build_services
+    from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
     from capitalguard.infrastructure.market import ws_client
 
-    monkeypatch.setattr(settings, 'NATIVE_PLAN_WATCH_SCOPE', 'Futures:BNBUSDT:1h')
+    monkeypatch.setenv('ALERT_SPOT_FEED_ENABLED', '1')
     alert = build_services()['alert_service']
     alert.price_queue = asyncio.Queue()
     streamer = alert._build_price_streamer()
     assert streamer.plan_evidence is alert.plan_evidence_owner
-    client = streamer.client
-    client.handler = partial(streamer._handle_price, source_market='Futures')
-    sent, connections = [], []
-    seen = []
-    bars = [('15m', True, 6_300_000), ('1h', False, 3_600_000), ('1h', True, 3_600_000)]
+    scopes = [('BNBUSDT', 3_600_000), ('BNBUSDT', 3_600_000), ('ETHUSDT', 900_000)]
+    active_plans = [live_plan_trigger(SimpleNamespace(id=i, native_order_kind='PLAN', native_acceptance_revision=f'telegram-plan:{i}',
+        asset=asset, market='Spot', entry_plan_terms=EntryPlan.from_terms([{'price': 100}], interval).as_terms()))
+        for i, (asset, interval) in enumerate(scopes, 1)]
+    await streamer._sync_plan_streams(active_plans)
+    assert streamer.plan_evidence.for_item(1) is streamer.plan_evidence.for_item(2)
+    assert streamer.plan_evidence.for_item(1) is not streamer.plan_evidence.for_item(3)
+    client = streamer.spot_client
+    client._PLAN_REQUEST_SPACING = 0
+    client.handler = partial(streamer._handle_price, source_market='Spot')
+    sent, connections, seen = [], [], []
+    replies = [('1h', True, 3_600_000), 'ACK', ('15m', True, 6_300_000), ('1h', False, 3_600_000), ('1h', True, 3_600_000)]
+    owner = streamer.plan_evidence.for_item(1)
 
     class Socket:
         async def send(self, raw):
             sent.append(json.loads(raw))
 
         async def recv(self):
-            if not bars:
-                seen.extend(streamer.plan_evidence._bars.values())
-                await client.update_subscriptions(['BTCUSDT'])
+            if not replies:
+                seen.extend(owner._bars.values())
+                await client.update_subscriptions(['ETHUSDT'])
+                await streamer._sync_plan_streams(active_plans[2:])
                 client._running = False
+                return '{"result":null,"id":32}'
+            row = replies.pop(0)
+            if row == 'ACK':
+                assert not owner._bars  # Even a correctly shaped final frame needs its own subscription ACK.
                 return '{"result":null,"id":31}'
-            interval, final, opened = bars.pop(0)
+            interval, final, opened = row
             return json.dumps(dict(stream=f'bnbusdt@kline_{interval}', data=dict(e='kline', E=7_200_002,
                 s='BNBUSDT', k=dict(s='BNBUSDT', i=interval, t=opened, T=7_199_999, c='79', x=final))))
 
@@ -490,13 +508,137 @@ async def test_boot_sets_one_plan_scope_on_existing_socket_and_consumes_only_sel
         yield Socket()
 
     monkeypatch.setattr(ws_client.websockets, 'connect', connect)
-    await client.update_subscriptions(['BNBUSDT'])
+    await client.update_subscriptions(['BNBUSDT', 'ETHUSDT'])
     client._running = True
     await asyncio.wait_for(client._listen_loop(), timeout=2)
     assert connections == [client.BASE]
     assert [item['params'] for item in sent] == [
-        ['bnbusdt@aggTrade'], ['bnbusdt@kline_1h'], ['btcusdt@aggTrade'], ['bnbusdt@aggTrade'], ['bnbusdt@kline_1h']]
-    assert [item['method'] for item in sent] == ['SUBSCRIBE', 'SUBSCRIBE', 'SUBSCRIBE', 'UNSUBSCRIBE', 'UNSUBSCRIBE']
+        ['bnbusdt@aggTrade', 'ethusdt@aggTrade'], ['bnbusdt@kline_1h', 'ethusdt@kline_15m'],
+        ['bnbusdt@aggTrade'], ['bnbusdt@kline_1h']]
+    assert [item['method'] for item in sent] == ['SUBSCRIBE', 'SUBSCRIBE', 'UNSUBSCRIBE', 'UNSUBSCRIBE']
     assert len(seen) == 1 and seen[0].end_ms == 7_200_000
-    assert streamer.plan_evidence.held_reason == 'PLAN_STREAM_DISCONTINUITY'
+    assert owner.held_reason == 'PLAN_STREAM_DISCONTINUITY'
+    assert streamer.plan_evidence.for_item(1) is None
     assert streamer.price_queue.qsize() == 1  # Only the ordinary removal control reached the scalar pipeline.
+
+
+@pytest.mark.asyncio
+async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_linked_plan(plan_pg_session, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+    from capitalguard.boot import build_services, settings
+    from capitalguard.application.services import creation_service as creation_module
+    from capitalguard.domain.entities import UserType
+    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, Recommendation, UserTrade
+    from capitalguard.infrastructure.db.repository import UserRepository
+    from capitalguard.interfaces.telegram.conversation_handlers import _save_reviewed_draft, _stage_plan_terms
+    from capitalguard.application.services.creation_service import RecommendationValidationError
+    from capitalguard.interfaces.telegram.text_signal_handler import new_preview_state, seed_draft_from_preview
+    from capitalguard.interfaces.telegram.ui_texts import build_review_text_with_price, build_trade_card_text
+
+    monkeypatch.setenv('ALERT_SPOT_FEED_ENABLED', '1')
+    services = build_services()
+    alert, creator, service = (services[key] for key in ('alert_service', 'creation_service', 'lifecycle_service'))
+    db = plan_pg_session
+
+    @contextmanager
+    def activation_session():
+        from sqlalchemy.orm import Session
+        with Session(db.get_bind()) as session:
+            yield session
+
+    monkeypatch.setattr(creation_module, 'session_scope', activation_session)
+    announce = AsyncMock()
+    monkeypatch.setattr(creation_module, '_publish_symbol_event', announce)
+    monkeypatch.setattr(creator, '_notify_user_trade_update', AsyncMock())
+    analyst = UserRepository(db).find_or_create(telegram_id=990341, first_name='Plan analyst')
+    analyst.user_type, analyst.is_active = UserType.ANALYST, True
+    UserRepository(db).find_or_create(telegram_id=990342, first_name='Paper follower')
+    db.commit()
+    state = new_preview_state('', dict(asset='BNBUSDT', side='LONG', market='Spot', entry=100,
+      entry_terms=[{'price':'100','weight':'50'}, {'price':'95','weight':'50'}], entry_kind='LADDER',
+      stop_loss=80, stop_close='1h', targets=[{'price':110,'close_percent':100}]), analyst.telegram_user_id, None)
+    state['order_type'] = 'LIMIT'
+    draft = seed_draft_from_preview(state)
+    _stage_plan_terms(draft, analyst.telegram_user_id)
+    review = build_review_text_with_price(draft)
+    assert all(part in review for part in ('100', '95', '50%', '60', '110')) and 'Entry Price:' not in review
+
+    def spot_point(seq, at, price):
+        return dict(_point(seq, at, price), plan_first_trade_id=seq * 2, plan_last_trade_id=seq * 2 + 1)
+
+    stale = dict(draft, stop_loss=79)
+    with pytest.raises(RecommendationValidationError, match='reviewed plan'):
+        await _save_reviewed_draft(creator, str(analyst.telegram_user_id), db, stale)
+    created, _ = await _save_reviewed_draft(creator, str(analyst.telegram_user_id), db, draft)
+    rec_id = created.id
+    db.commit()
+    row = db.get(Recommendation, rec_id)
+    assert row.is_shadow and row.native_eligible_at is None and row.entry_plan_terms == draft['entry_plan_terms']
+    revision = row.native_acceptance_revision
+    db.commit()  # Release the shadow-row lock before the independent activation transaction.
+    await creator.background_publish_and_index(rec_id, analyst.id, set())
+    announce.assert_awaited_once_with('BNBUSDT', 'Spot', required=True)
+    db.refresh(row)
+    assert not row.is_shadow and alert.active_triggers['BNBUSDT:Spot'][0]['id'] == rec_id
+    import asyncio
+    alert.price_queue = asyncio.Queue()
+    streamer = alert._build_price_streamer()
+    streamer.set_active_triggers_ref(alert.active_triggers)
+    await streamer._sync_plan_streams()
+    owner = streamer.plan_evidence.for_item(rec_id)
+    assert owner is not None and owner.live_fence() is None
+    await streamer._handle_price(dict(spot_point(1, 3_999_999, 101), market='Spot'), source_market='Spot')
+    binding = service.bind_live_plan_fence(db, rec_id, revision, owner)
+    assert binding is not None
+    db.commit()
+    assert owner.adopt_live_fence(rec_id, revision, *binding)
+    # Only the already published recommendation can be followed, never a guessed private ID.
+    assert not (await creator.create_trade_from_recommendation('990342', rec_id, db))['success']
+    db.add(PublishedMessage(recommendation_id=rec_id, telegram_channel_id=-1025, telegram_message_id=11))
+    db.commit()
+    followed = await creator.create_trade_from_recommendation('990342', rec_id, db)
+    assert followed['success']
+    db.commit()
+    follower = db.get(UserTrade, followed['trade_id'])
+    assert follower.tracking_kind == 'WATCH' and follower.entry_plan_terms == draft['entry_plan_terms']
+    assert alert.build_trigger_data_from_orm(follower) is None
+    for seq, when, price in [(2, 4_100_000, 100), (3, 7_100_000, 95), (4, 7_190_000, 79), (5, 7_200_002, 78)]:
+        owner.observe_point('Spot', spot_point(seq, when, price))
+    evidence_id, stored, window, points, bars = await owner.recover(rec_id, revision)
+    request = dict(revision=revision, evidence_item_id=evidence_id, stored=stored, window=window, points=points)
+    assert not await service.stage_native_stage_b(db, rec_id, **request)
+    db.commit()
+    assert not await service.stage_native_stage_b(db, rec_id, **request)
+    db.commit()
+    owner.observe_candle('Spot', _live_candle(market='Spot'))
+    bars = (await owner.recover(rec_id, revision))[-1]
+    assert await service.stage_native_stage_b(db, rec_id, final_candle=bars, **request)
+    db.commit()
+    projected = creator.repo._to_entity_from_user_trade(follower)
+    card = await build_trade_card_text(projected, 'CapitalGuardTest', raise_on_error=True)
+    assert 'متابعة خطة المصدر' in card and 'العائد السعري الموزون' in card and '-18.97%' in card
+    assert '97.5' in card and '100%' in card
+    deliveries = db.query(PublicationDelivery).filter_by(recommendation_id=rec_id, operation='UPDATE').all()
+    assert [entry.telegram_channel_id for entry in deliveries] == [-1025]
+    assert follower.pnl_percentage is None and follower.close_price is None  # source evidence, never a personal exit
+
+
+def test_dynamic_scope_reuses_duplicate_keys_caps_pressure_and_preserves_existing_owners():
+    from capitalguard.application.services.native_stage_b_recovery import LivePlanEvidenceRegistry
+
+    registry = LivePlanEvidenceRegistry()
+    candidates = [dict(id=i, plan_scope=('Spot', symbol, 60_000)) for i, symbol in enumerate(
+        ['AAAUSDT', 'BBBUSDT', 'CCCUSDT', 'DDDUSDT', 'EEEUSDT'], 1)]
+    candidates += [dict(id=6, plan_scope=('Spot', 'AAAUSDT', 60_000)),
+                   dict(id=7, plan_scope=('Futures', 'AAAUSDT', 60_000))]
+    assert registry.reconcile(candidates, spot_feed_available=False) == frozenset()
+    offered = registry.reconcile(candidates, spot_feed_available=True)
+    assert len(offered) == 4 and registry.capped_count == 1
+    first = registry.for_item(1)
+    assert first is not None and first is registry.for_item(6)
+    assert registry.for_item(5) is None and registry.for_item(7) is None
+    registry.reconcile(candidates[1:], spot_feed_available=True)
+    assert registry.for_item(6) is first  # Removing an overlapping claimant does not churn its provider stream.
+    offer_after = registry.reconcile([c for c in candidates if c['id'] not in {1, 6}], spot_feed_available=True)
+    assert ('AAAUSDT', '1m') not in offer_after and ('EEEUSDT', '1m') in offer_after and registry.capped_count == 0

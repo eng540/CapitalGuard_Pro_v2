@@ -88,6 +88,7 @@ class BinanceWSClient:
     """
 
     MARKET = "Futures"
+    _PLAN_REQUEST_SPACING = 1.0
     BASE = "wss://fstream.binance.com/market/stream"
     AGGTRADES_REST = "https://fapi.binance.com/fapi/v1/aggTrades"
     _BACKFILL_PAGE_LIMIT = 1000          # request size; the loop follows actual rows returned
@@ -121,8 +122,14 @@ class BinanceWSClient:
         self._running = False
         self._connected: bool = False
         self._subscription_lock = asyncio.Lock()
-        self._plan_kline_scope = None
-        self._plan_kline_current = False
+        self._plan_kline_scopes = frozenset()
+        self._plan_watch_symbols = frozenset()
+        self._plan_kline_current = set()
+        self._plan_kline_verified = set()
+        self._plan_requests = {}
+        self._plan_last_request = {}
+        self._plan_next_send = 0.0
+        self._plan_retry = None
         self._plan_request_id = 30
 
         # Per-symbol stream integrity state.
@@ -214,24 +221,78 @@ class BinanceWSClient:
             "id": request_id,
         }))
 
-    def set_plan_kline_scope(self, symbol: str, interval: str) -> None:
-        if self._running or self._plan_kline_scope is not None or interval not in _PLAN_INTERVAL_MS:
-            raise ValueError('PLAN kline scope is fixed before the existing socket starts')
-        self._plan_kline_scope = symbol.lower(), interval
+    async def update_plan_kline_scopes(self, scopes, *, watched_symbols=None) -> None:
+        desired = frozenset((symbol.lower(), interval) for symbol, interval in scopes)
+        watched = frozenset(symbol.lower() for symbol in watched_symbols) if watched_symbols is not None else frozenset(
+            symbol for symbol, _ in desired)
+        if (len(watched) > 4 or len(desired) > 4
+                or any(symbol not in watched or interval not in _PLAN_INTERVAL_MS for symbol, interval in desired)):
+            raise ValueError('PLAN kline request exceeds the bounded venue scope')
+        async with self._subscription_lock:
+            self._plan_kline_scopes = desired
+            self._plan_watch_symbols = watched
+            if self.ws is not None and self._connected:
+                await self._sync_plan_kline(self.ws)
 
     async def _sync_plan_kline(self, ws, *, fresh: bool = False) -> None:
-        if self._plan_kline_scope is None:
-            return
-        symbol, interval = self._plan_kline_scope
         if fresh:
-            self._plan_kline_current = False
-        wanted = symbol in self.current_symbols
-        if wanted == self._plan_kline_current:
+            self._plan_kline_current.clear()
+            self._plan_kline_verified.clear()
+            self._plan_requests.clear()
+            self._plan_last_request.clear()
+            self._plan_next_send = 0.0
+        wanted = {(symbol, interval) for symbol, interval in self._plan_kline_scopes if symbol in self.current_symbols}
+        for add, delta in ((False, self._plan_kline_current - wanted), (True, wanted - self._plan_kline_current)):
+            if not delta:
+                continue
+            if len(self._plan_requests) >= 8:
+                await self._mark_plan_socket_lost(delta)
+                return  # No unbounded unacknowledged requests.
+            now = time.monotonic()
+            if now < self._plan_next_send:
+                if self._plan_retry is None:
+                    self._plan_retry = asyncio.get_running_loop().call_later(
+                        self._plan_next_send - now, lambda: asyncio.create_task(self._retry_plan_sync(ws)))
+                return
+            self._plan_next_send = now + self._PLAN_REQUEST_SPACING
+            self._plan_request_id += 1
+            req_id = self._plan_request_id
+            self._plan_requests[req_id] = add, delta
+            self._plan_last_request.update((key, req_id) for key in delta)
+            self._plan_kline_verified.difference_update(delta)
+            self._plan_kline_current = self._plan_kline_current | delta if add else self._plan_kline_current - delta
+            try:
+                await ws.send(json.dumps({"method": "SUBSCRIBE" if add else "UNSUBSCRIBE",
+                                          "params": [f"{symbol}@kline_{interval}" for symbol, interval in sorted(delta)],
+                                          "id": req_id}))
+            except Exception as exc:
+                self._plan_requests.pop(req_id, None)
+                self._plan_kline_current = self._plan_kline_current - delta if add else self._plan_kline_current | delta
+                log.warning("PLAN kline sync failed (%s)", type(exc).__name__)
+                await self._mark_plan_socket_lost(delta)
+                return
+
+    async def _retry_plan_sync(self, ws):
+        self._plan_retry = None
+        async with self._subscription_lock:
+            if ws is self.ws and self._connected:
+                await self._sync_plan_kline(ws)
+
+    async def _mark_plan_socket_lost(self, scopes):
+        for symbol in {symbol for symbol, _ in scopes}:
+            await self._emit({"control": "plan_connection_lost", "symbol": symbol.upper(), "market": self.MARKET})
+
+    async def _handle_plan_subscription_result(self, data):
+        add, delta = self._plan_requests.pop(data['id'])
+        delta = {key for key in delta if self._plan_last_request.get(key) == data['id']}
+        for key in delta:
+            self._plan_last_request.pop(key)
+        if 'result' in data and data['result'] is None and 'code' not in data:
+            if add:
+                self._plan_kline_verified.update(delta & self._plan_kline_current)
             return
-        self._plan_request_id += 1
-        await ws.send(json.dumps({"method": "SUBSCRIBE" if wanted else "UNSUBSCRIBE",
-                                  "params": [f"{symbol}@kline_{interval}"], "id": self._plan_request_id}))
-        self._plan_kline_current = wanted
+        self._plan_kline_verified.difference_update(delta)
+        await self._mark_plan_socket_lost(delta)
 
     async def update_subscriptions(self, new_symbols_list: List[str]) -> None:
         """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting."""
@@ -256,12 +317,7 @@ class BinanceWSClient:
                         await self._send_subscription(ws, method, symbols, request_id)
                     except Exception as exc:
                         log.warning("%s send failed (%s)", method, type(exc).__name__)
-            try:
-                await self._sync_plan_kline(ws)
-            except Exception as exc:
-                log.warning("PLAN kline sync failed (%s)", type(exc).__name__)
-                symbol = self._plan_kline_scope[0].upper()
-                await self._emit({"control": "plan_connection_lost", "symbol": symbol, "market": self.MARKET})
+            await self._sync_plan_kline(ws)
 
     def _clear_symbol_state(self, symbol_lower: str) -> None:
         key = symbol_lower.upper()
@@ -298,14 +354,11 @@ class BinanceWSClient:
                     async with self._subscription_lock:
                         # A fresh socket has no subscriptions, regardless of the
                         # desired set kept across reconnects for gap recovery.
-                        if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT and self.current_symbols:
-                            await self._send_subscription(ws, "SUBSCRIBE", self.current_symbols, 1)
-                        try:
-                            await self._sync_plan_kline(ws, fresh=True)
-                        except Exception as exc:
-                            log.warning("PLAN kline subscribe failed (%s)", type(exc).__name__)
-                            symbol = self._plan_kline_scope[0].upper()
-                            await self._emit({"control": "plan_connection_lost", "symbol": symbol, "market": self.MARKET})
+                        replay = self.current_symbols if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT else (
+                            self.current_symbols & self._plan_watch_symbols)
+                        if replay:
+                            await self._send_subscription(ws, "SUBSCRIBE", replay, 1)
+                        await self._sync_plan_kline(ws, fresh=True)
                         self.ws = ws
                         self._connected = True
                     log.info("BinanceWSClient: connected (UM Futures aggTrade).")
@@ -334,12 +387,16 @@ class BinanceWSClient:
 
                         if not isinstance(data, dict):
                             continue
+                        if type(data.get("id")) is int and data["id"] in self._plan_requests:
+                            await self._handle_plan_subscription_result(data)
+                            continue
                         if "result" in data and "id" in data:
                             continue  # SUBSCRIBE/UNSUBSCRIBE confirmation
 
                         kline = parse_binance_final_kline(data, self.MARKET)
                         if kline is not None:
-                            if (self._plan_kline_current and self._plan_kline_scope == (kline.symbol.lower(), kline.interval)
+                            if ((kline.symbol.lower(), kline.interval) in self._plan_kline_verified
+                                    and (kline.symbol.lower(), kline.interval) in self._plan_kline_scopes
                                     and kline.symbol.lower() in self.current_symbols):
                                 await self._emit({"symbol": kline.symbol, "market": self.MARKET, "plan_kline": kline})
                             continue
@@ -367,10 +424,16 @@ class BinanceWSClient:
             finally:
                 self._connected = False
                 self.ws = None
-                if self._plan_kline_scope and self._plan_kline_current:
-                    self._plan_kline_current = False
-                    await self._emit({"control": "plan_connection_lost", "symbol": self._plan_kline_scope[0].upper(),
-                                      "market": self.MARKET})
+                watched_plan_symbols = self._plan_watch_symbols & self.current_symbols
+                self._plan_kline_current.clear()
+                self._plan_kline_verified.clear()
+                self._plan_requests.clear()
+                self._plan_last_request.clear()
+                if self._plan_retry is not None:
+                    self._plan_retry.cancel()
+                    self._plan_retry = None
+                for symbol in watched_plan_symbols:
+                    await self._emit({"control": "plan_connection_lost", "symbol": symbol.upper(), "market": self.MARKET})
                 # The gap starts at disconnect time for every subscribed symbol
                 # with a watermark; triggers created after this moment are
                 # outside the replay horizon.

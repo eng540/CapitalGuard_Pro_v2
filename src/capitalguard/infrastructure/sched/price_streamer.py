@@ -87,12 +87,6 @@ class PriceStreamer:
         self.spot_enabled: bool = spot_feed_enabled()
         self.spot_client: Optional[BinanceSpotWSClient] = BinanceSpotWSClient() if self.spot_enabled else None
         self._subscribed_spot: Set[str] = set()
-        if plan_evidence is not None:
-            market, symbol = plan_evidence.key
-            client = self.spot_client if market == SPOT else self.client
-            if client is None:
-                raise ValueError('PLAN Spot evidence needs the existing Spot connection')
-            client.set_plan_kline_scope(symbol, plan_evidence.interval)
 
         # مجموعة الرموز المُشترَك بها حالياً
         self._subscribed_symbols: Set[str] = set()
@@ -218,6 +212,27 @@ class PriceStreamer:
     # Initial Load — DB query واحدة عند startup
     # ─────────────────────────────────────────────────────────────
 
+    async def _sync_plan_streams(self, triggers=None) -> None:
+        owner = self.plan_evidence
+        reconcile = getattr(owner, 'reconcile', None)
+        if reconcile is None:
+            return frozenset()
+        if triggers is None:
+            index = self.active_triggers_ref or {}
+            triggers = [trigger for rows in list(index.values()) for trigger in rows]
+        desired = reconcile(triggers, spot_feed_available=self.spot_client is not None)
+        pressure = len(desired), len(owner.watched_symbols), owner.capped_count
+        if pressure != getattr(self, '_plan_pressure', None):
+            self._plan_pressure = pressure
+            log.info("PLAN stream pressure: klines=%d symbols=%d deferred=%d", *pressure)
+        if self.spot_client is not None:
+            await self.spot_client.update_plan_kline_scopes(desired, watched_symbols=owner.watched_symbols)
+        return owner.watched_symbols
+
+    def _existing_spot_watch(self, symbol):
+        rows = (self.active_triggers_ref or {}).get(f"{symbol}:{SPOT}", ())
+        return any(row.get('native_order_kind') != 'PLAN' for row in rows)
+
     async def _load_initial_symbols(self) -> None:
         """
         يجلب كل الرموز التي لديها دورة متابعة مفتوحة من DB مرة واحدة عند startup،
@@ -241,20 +256,25 @@ class PriceStreamer:
                     ])
                 ).all()
 
-                spot_symbols: Set[str] = set()
-                for r in recs:
-                    if r.asset:
-                        if self.spot_enabled:
-                            venue = venue_for_market(getattr(r, "market", None))
-                            if venue == SPOT:
-                                spot_symbols.add(r.asset.upper())
-                                continue
-                            if venue is None:
-                                continue  # unknown market: never subscribed to the wrong venue
-                        symbols.add(r.asset.upper())
-                for t in trades:
-                    if t.asset:
-                        symbols.add(t.asset.upper())
+                from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
+                initial_plans = [plan for row in recs if (plan := live_plan_trigger(row)) is not None]
+                ordinary_recs = [(getattr(row, 'asset', None), getattr(row, 'market', None)) for row in recs
+                                 if getattr(row, 'native_order_kind', None) != 'PLAN']
+                trade_symbols = [row.asset for row in trades if row.asset and getattr(row, 'entry_plan_terms', None) is None]
+
+            # Determine capacity before issuing a new trade subscription solely for a PLAN.
+            spot_symbols = set(await self._sync_plan_streams(initial_plans))
+            for asset, market in ordinary_recs:
+                if asset:
+                    if self.spot_enabled:
+                        venue = venue_for_market(market)
+                        if venue == SPOT:
+                            spot_symbols.add(asset.upper())
+                            continue
+                        if venue is None:
+                            continue
+                    symbols.add(asset.upper())
+            symbols.update(asset.upper() for asset in trade_symbols)
 
             if spot_symbols and self.spot_client is not None:
                 await self.spot_client.update_subscriptions(list(spot_symbols))
@@ -332,6 +352,7 @@ class PriceStreamer:
                             continue
 
                         if self.spot_client is not None and venue_for_market(data.get("market")) == SPOT:
+                            await self._sync_plan_streams()
                             await self._spot_event(action, symbol)
                             continue
 
@@ -360,7 +381,11 @@ class PriceStreamer:
     async def _spot_event(self, action: str, symbol: str) -> None:
         """Spot venue add/remove. Refcounted per (symbol, market): a Spot symbol is dropped only when no Spot
         trigger for it remains, whatever Futures triggers exist for the same name."""
-        if action == "ADD" and symbol not in self._subscribed_spot:
+        owner = self.plan_evidence
+        watched = getattr(owner, 'watched_symbols', frozenset())
+        rows = (self.active_triggers_ref or {}).get(f"{symbol}:{SPOT}", ())
+        plan_only = bool(rows) and all(row.get('native_order_kind') == 'PLAN' for row in rows)
+        if action == "ADD" and symbol not in self._subscribed_spot and (not plan_only or symbol in watched):
             await self.spot_client.update_subscriptions(list(self._subscribed_spot | {symbol}))
             self._subscribed_spot.add(symbol)
             log.info("PriceStreamer: [Pub/Sub] Spot venue subscribed to a new symbol.")
@@ -408,12 +433,13 @@ class PriceStreamer:
 
                 # الرموز النشطة حالياً في الذاكرة
                 needed: Set[str] = set()
-                needed_spot: Set[str] = set()
+                needed_spot = set(await self._sync_plan_streams())
                 for key in list(self.active_triggers_ref.keys()):
                     symbol = key.split(":")[0]
                     if symbol:
                         if self.spot_client is not None and venue_of_key(key) == SPOT:
-                            needed_spot.add(symbol)
+                            if self._existing_spot_watch(symbol):
+                                needed_spot.add(symbol)
                         else:
                             needed.add(symbol)
 

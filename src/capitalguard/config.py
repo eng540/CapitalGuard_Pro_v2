@@ -78,9 +78,6 @@ class Settings(BaseSettings):
     NATIVE_SPOT_SOURCE_PROBE_ENABLED: bool = False
     NATIVE_SPOT_SEQUENCE_ACCEPTANCE_ENABLED: bool = False
     NATIVE_SPOT_PAPER_ANALYST_TELEGRAM_ID: int | None = Field(default=None, gt=0)
-    # One pre-approved tuple on an already monitored market, e.g. Spot:BTCUSDT:15m.
-    # No extra stream when unset. This is independent of the dedicated Spot paper run.
-    NATIVE_PLAN_WATCH_SCOPE: str = ""
 
     # Historical connector gate: disabled until owner approval and connector acceptance.
     HISTORY_CONNECTOR_ENABLED: bool = False
