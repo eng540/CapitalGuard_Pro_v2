@@ -18,6 +18,7 @@ Design (locked 2026-12-07, owner greenlight):
 import logging
 import os
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from html import escape as _h
@@ -59,12 +60,16 @@ def _unregister_edit_prompt(chat_id: int, message_id: int) -> None:
     _EDIT_REGISTRY.pop((chat_id, message_id), None)
 
 
+def preview_edit_in_progress(pid: str) -> bool:
+    return any(prompt.get("pid") == pid and prompt.get("saving") for prompt in _EDIT_REGISTRY.values())
+
+
 def _unregister_pid(pid: str) -> None:
     for key in [k for k, v in _EDIT_REGISTRY.items() if v.get("pid") == pid]:
         _EDIT_REGISTRY.pop(key, None)
 
 
-class _PreviewEditReplyFilter(filters.BaseFilter):
+class _PreviewEditReplyFilter(filters.UpdateFilter):
     def filter(self, update) -> bool:
         m = getattr(update, "message", None)
         r = getattr(m, "reply_to_message", None) if m else None
@@ -90,6 +95,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         "entry": data.get("entry"),
         "stop_loss": data.get("stop_loss"),
         "stop_close": data.get("stop_close"),
+        **{k: data[k] for k in ("entry_terms", "entry_unread", "stop_condition_unread", "stop_direction") if data.get(k)},
         "targets": list(data.get("targets") or []),
         "market": data.get("market"),          # as read; None => analyst must choose
         "leverage": data.get("leverage"),      # as read; None => no leverage line
@@ -218,12 +224,16 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("الرافعة للفيوتشر فقط — احذف الرافعة أو اختر Futures")
     if not _is_forward(preview) and _plan_needs_review(preview):
         blockers.append("للمراجعة فقط: الإنشاء الحالي لا يدعم الدخول المتعدد أو النطاق أو الوقف المشروط.")
+        if preview.get("entry_unread"):
+            blockers.append("بعض بنود الدخول غير مقروءة. أكّد الدخول صراحة قبل الإنشاء.")
+        if preview.get("stop_condition_unread"):
+            blockers.append("شرط الوقف غير مقروء. أكّده صراحة قبل الإنشاء.")
     blockers.extend(_level_blockers(preview))
     return blockers
 
 
 def _plan_needs_review(preview: Dict[str, Any]) -> bool:
-    return (len(preview.get("edited_entry_legs") or []) > 1
+    return (bool(preview.get("entry_terms") or preview.get("entry_unread") or preview.get("stop_condition_unread"))
             or preview.get("entry_high") not in (None, "")
             or str(preview.get("entry_kind") or "").upper() in {"LADDER", "ZONE"}
             or bool(preview.get("stop_close")))
@@ -243,11 +253,15 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
     if market and not edited:
         return []
     targets = preview.get("targets") or []
-    legs = preview.get("edited_entry_legs") or []
+    terms = [] if _is_forward(preview) else (preview.get("entry_terms") or [])
     try:
         prices = [Decimal(str(t["price"])) for t in targets]
-        entries = [Decimal(str(leg["price"])) for leg in legs] or [
-            Decimal(str(preview[k])) for k in ("entry", "entry_high") if preview.get(k) not in (None, "")
+        entries = [
+            Decimal(str(term[k])) for term in terms
+            for k in ("price", "price_to") if term.get(k) is not None
+        ] or [
+            Decimal(str(preview[k])) for k in (("entry",) if _is_forward(preview) else ("entry", "entry_high"))
+            if preview.get(k) not in (None, "")
         ]
         stop = Decimal(str(preview["stop_loss"])) if preview.get("stop_loss") not in (None, "") else None
         if any(not p.is_finite() or p <= 0 for p in prices + entries + ([stop] if stop is not None else [])):
@@ -266,7 +280,8 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
             return ["مجموع حصص الأهداف يجب أن يكون 100%."]
         if any(a >= b if long else a <= b for a, b in zip(prices, prices[1:])):
             return ["رتّب الأهداف حسب الاتجاه، بدءًا بالأقرب للدخول."]
-        if legs and any(a <= b if long else a >= b for a, b in zip(entries, entries[1:])):
+        if len(terms) == 2 and not any(t.get("price_to") for t in terms) and any(
+                a <= b if long else a >= b for a, b in zip(entries, entries[1:])):
             return ["رتّب الدخول الأول ثم الثاني حسب الاتجاه."]
     if market:
         return []
@@ -280,6 +295,8 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
 def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
     """The complete draft written into DRAFT_KEY by the approve entry point. order_type and market
     are always present (approval is blocked until both are chosen). leverage_x only when stated."""
+    if _plan_needs_review(preview):
+        raise ValueError("The current live writer needs one entry and a touch stop.")
     draft: Dict[str, Any] = {
         "input_mode": "text_signal",
         "asset": str(preview["asset"]).strip().upper(),
@@ -329,16 +346,25 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         entry = "بالسعر الحالي (لم يُحدَّد رقم)"
     fwd = _is_forward(preview)
-    legs = preview.get("edited_entry_legs") or []
-    if len(legs) > 1:
-        entry = " | ".join(f"{_fmt(leg['price'])} ({_fmt(leg['weight'])}%)" for leg in legs)
+    terms = preview.get("entry_terms") or []
+    if terms and not fwd:
+        entry = " | ".join(
+            _fmt(term.get("price"))
+            + (f"–{_fmt(term['price_to'])}" if term.get("price_to") is not None else "")
+            + (f" ({_fmt(term['weight'])}%)" if term.get("weight") is not None else "")
+            for term in terms
+        )
     elif preview.get("entry_high") is not None and not fwd:
         entry += f" | {_fmt(preview['entry_high'])}"
     close = preview.get("stop_close") if not fwd else None
     stop = _fmt(preview.get('stop_loss'))
     stop_line = f"الوقف: <code>{stop}</code>"
+    if not fwd and preview.get("stop_condition_unread"):
+        stop_line += " (شرط الوقف غير مقروء)"
     if close:
-        direction = "دون" if side == "LONG" else "فوق" if side == "SHORT" else None
+        direction = {"BELOW":"دون", "ABOVE":"فوق"}.get(preview.get("stop_direction"))
+        if not direction:
+            direction = "دون" if side == "LONG" else "فوق" if side == "SHORT" else None
         stop_line = f"الوقف: إغلاق شمعة {_fmt(close)} {direction or 'عند المستوى'} <code>{stop}</code>"
     lines = [
         ("🔎 <b>معاينة رسالة محوّلة — «متابعة» تتبّعها فقط ولا تنشر شيئًا</b>" if fwd
@@ -354,8 +380,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         f"الدخول: <code>{entry}</code>",
     ]
     if preview.get("entry_resolved_from_market"):
-        lines.append("ℹ️ الدخول من شمعة وقت الرسالة، وليس من النص. يمكن تغييره من التعديل.")
-    if preview.get("entry_note"):
+        lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس من النص. يمكن تغييره من التعديل.")
+    if preview.get("entry_note") and not (preview.get("entry_terms") and not fwd):
         lines.append(f"ℹ️ {_h(str(preview['entry_note']))}")
     lines += [
         stop_line,
@@ -406,7 +432,23 @@ async def read_signal_text(raw_text: str, user_id: int):
         call = make_reader_call(user_id)
         if call is None:
             return None
-        decision, _live_rec = await route_text_single_truth(raw_text, call, user_id)
+        decision, record = await route_text_single_truth(raw_text, call, user_id)
+        if decision.stage and record:
+            data = dict(decision.data)
+            terms = record.get("entries") or []
+            reading = record.get("reading") or {}
+            if kind := record.get("entry_kind"):
+                data["entry_kind"] = kind
+            if len(terms) > 1 or any(t.get("price_to") is not None for t in terms) or kind in {"LADDER", "ZONE"}:
+                data["entry_terms"] = [{"price": term.get("price"), "price_to": term.get("price_to"),
+                                        "weight": term.get("pct")} for term in terms]
+            if reading.get("entry_high") is not None:
+                data["entry_high"] = reading["entry_high"]
+            if reading.get("stop_close"):
+                data["stop_close"] = reading["stop_close"]
+            if any(r.get("code") == "UNPRICED_ENTRY" for r in (record.get("reasons") or [])):
+                data["entry_unread"] = True
+            decision = replace(decision, data=data)
         return decision
     if not ai_url:
         return None
@@ -414,7 +456,11 @@ async def read_signal_text(raw_text: str, user_id: int):
         NO_LOCAL, make_http_ai_call, route_text_ai_first_verified)
     from capitalguard.application.services.historical_ai_shadow import make_ai_first_call
     _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, user_id, ai_only=True))
-    decision, _unread = await route_text_ai_first_verified(NO_LOCAL, raw_text, _call)
+    decision, unread = await route_text_ai_first_verified(NO_LOCAL, raw_text, _call)
+    if decision and decision.stage and unread:
+        from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
+        if entry_leg_numbers({"unread_numbers": unread}, raw_text):
+            decision = replace(decision, data=dict(decision.data, entry_unread=True))
     return decision
 
 
@@ -445,7 +491,17 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     decision = await read_signal_text(raw_text, user_id)
     if not _readable(decision):
         return None
+    from capitalguard.application.services.signal_text_facts import close_stop, entry_zone
+    from capitalguard.application.services.stop_close_evidence import stop_line_close_frames
+
     data = dict(decision.data or {})
+    if not (data.get("entry_terms") or data.get("entry_high")) and entry_zone(raw_text):
+        data["entry_unread"] = True  # A source range does not permit release of its scalar projection.
+    stated_close = close_stop(raw_text)
+    if not data.get("stop_close") and (stop_line_close_frames(raw_text) or stated_close):
+        data["stop_condition_unread"] = True  # Flag source evidence; never invent a timeframe for the model.
+    if data.get("stop_close") and stated_close and stated_close["price"] == data.get("stop_loss"):
+        data["stop_direction"] = stated_close["direction"]
     preview = new_preview_state(raw_text, data, message_id, message_date)
     if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         resolved = await _resolve_market_entry(raw_text, message_date, preview.get("asset"))
@@ -535,6 +591,9 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     action = parts[1]
     pid = parts[-1]
+    if pid_matches(get_preview(context), pid) and preview_edit_in_progress(pid):
+        await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
+        return
     if action == "no":
         if pid_matches(get_preview(context), pid):
             clear_preview(context)
@@ -811,15 +870,22 @@ _VALUE_FIELDS = ("asset", "side", "market", "order_type", "entry", "targets", "s
 
 
 def _value_terms(preview):
-    legs = preview.get("edited_entry_legs") or []
     targets = preview.get("targets") or []
+    terms = preview.get("entry_terms") or []
+    entry = preview.get("entry")
+    if len(terms) == 2 and all(t.get("price") and t.get("weight") and not t.get("price_to") for t in terms):
+        entry = " ".join(f"{t['price']}@{t['weight']}" for t in terms)
+    elif len(terms) == 1 and terms[0].get("price") and terms[0].get("price_to"):
+        entry = f"{terms[0]['price']}..{terms[0]['price_to']}"
+    elif preview.get("entry_high") is not None and entry is not None:
+        entry = f"{entry}..{preview['entry_high']}"
     return {
         "asset": preview.get("asset"), "side": preview.get("side"), "market": preview.get("market"),
         "order_type": preview.get("order_type"),
-        "entry": " ".join(f"{row['price']:f}@{row['weight']:f}" for row in legs) if legs else preview.get("entry"),
+        "entry": entry,
         "targets": " ".join(f"{row['price']}@{row.get('close_percent') or 0}"
                             for row in targets if isinstance(row, dict) and row.get('price') is not None),
-        "stop": preview.get("stop_loss"), "stop_condition": preview.get("stop_close") or "touch",
+        "stop": preview.get("stop_loss"), "stop_condition": preview.get("stop_close") or (None if preview.get("stop_condition_unread") else "touch"),
         "leverage": preview.get("leverage"), "notes": preview.get("notes"),
     }
 
@@ -878,13 +944,25 @@ def _apply_values_text(preview, text):
                 raise ValueError("نوع الطلب: LIMIT أو MARKET أو STOP_MARKET.")
             result[key] = val.upper()
         elif key == "entry":
-            rows = _weights(val, max_rows=2)
-            if any(not w for _, w in rows):
-                raise ValueError("وزن كل دخول يجب أن يكون أكبر من صفر.")
-            result["entry"] = rows[0][0]
-            result["edited_entry_legs"] = [{"price": p, "weight": w} for p, w in rows] if len(rows) > 1 else []
-            result["entry_kind"] = "LADDER" if len(rows) > 1 else "LIMIT"
-            result.pop("entry_high", None)
+            if ".." in val:
+                from capitalguard.interfaces.telegram.parsers import parse_number
+                start, _, end = val.partition("..")
+                lower, upper = parse_number(start), parse_number(end)
+                if lower is None or upper is None or lower <= 0 or upper <= 0 or lower == upper:
+                    raise ValueError("أدخل حدّين موجبين ومختلفين للنطاق. مثال: 95..100.")
+                result.update(entry=lower, entry_high=upper, entry_kind="ZONE",
+                              entry_terms=[{"price": lower, "price_to": upper}])
+            else:
+                rows = _weights(val, max_rows=2)
+                if any(not w for _, w in rows):
+                    raise ValueError("وزن كل دخول يجب أن يكون أكبر من صفر.")
+                result["entry"] = rows[0][0]
+                result["entry_kind"] = "LADDER" if len(rows) > 1 else "LIMIT"
+                result.pop("entry_high", None)
+                result.pop("entry_terms", None)
+                if len(rows) > 1:
+                    result["entry_terms"] = [{"price": p, "weight": w} for p, w in rows]
+            result.pop("entry_unread", None)
             result.pop("entry_note", None)  # Old range/ladder text would misdescribe an explicitly replaced entry.
             result.pop("entry_resolved_from_market", None)
         elif key == "targets":
@@ -899,6 +977,8 @@ def _apply_values_text(preview, text):
             if val.lower() != "touch" and (not close or int(close[:-1]) <= 0):
                 raise ValueError("الوقف: touch أو إطار إغلاق مثل 1h.")
             result["stop_close"] = close
+            result.pop("stop_direction", None)
+            result.pop("stop_condition_unread", None)
         else:
             field = "stop_loss" if key == "stop" else key
             value, error = validate_field_input(field, val)
@@ -938,16 +1018,17 @@ async def _open_values_prompt(update, context, db_user, preview):
     prompt = await query.message.reply_html(
         "✏️ <b>تعديل القيم في رسالة واحدة</b>\n"
         "ردّ على هذه الرسالة بالأسطر التي تريد تغييرها فقط. احتفظ بأسماء الحقول كما هي.\n"
-        "الدخول والأهداف: <code>100</code> لسعر واحد، أو مثل <code>\u2066100@60 95@40\u2069</code>. مجموع الأوزان أو الحصص 100 لكل مجموعة.\n"
+        "الدخول والأهداف: <code>100</code> لسعر واحد، أو مثل <code>\u2066100@60 95@40\u2069</code>. مجموع الأوزان أو الحصص 100 لكل مجموعة. وللدخول بنطاق: <code>\u206695..100\u2069</code>.\n"
         "الوقف: touch للمس السعر، أو مثل 1h لإغلاق الشمعة. اكتب - لمسح الملاحظات أو الرافعة.\n"
         "الردّ يحفظ المعاينة فقط. لا ينشر توصية.\n"
         + ("لاستبدال النطاق أو الدخول المتعدد بدخول مفرد من اختيارك، اكتب entry=السعر@100.\n"
-           if preview.get("entry_high") or str(preview.get("entry_kind")).upper() in {"ZONE", "LADDER"} else "")
+           if preview.get("entry_high") or preview.get("entry_terms") or preview.get("entry_unread")
+           or str(preview.get("entry_kind")).upper() in {"ZONE", "LADDER"} else "")
         + "\n"
         f"<pre>{_h(template)}</pre>",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ إلغاء التعديل", callback_data=f"txtrec:back:{preview['pid']}")]]),
     )
-    if get_preview(context) is preview:
+    if get_preview(context) is preview and not preview_edit_in_progress(preview["pid"]):
         _unregister_pid(preview["pid"])
         preview["awaiting_field"] = "values"
         _register_edit_prompt(query.message.chat_id, prompt.message_id, preview['pid'], 'values')
@@ -962,7 +1043,7 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
     message = update.message
     reply_to = getattr(message, "reply_to_message", None)
     entry = _EDIT_REGISTRY.get((message.chat_id, getattr(reply_to, "message_id", None)))
-    if not entry:
+    if not entry or entry.get("saving"):
         return
     preview = get_preview(context)
     if not preview or not pid_matches(preview, entry["pid"]) or not preview_is_fresh(preview):
@@ -989,22 +1070,31 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
         changed.update(pid=uuid.uuid4().hex[:12], awaiting_field=None)
         card_text = render_preview_card(changed)
         keyboard = preview_keyboard(changed)
+        entry["saving"] = True  # Webhook requests can overlap in this process.
+        old_pid = preview["pid"]
         try:
-            await context.bot.edit_message_text(
-                chat_id=message.chat_id, message_id=preview["card_message_id"],
-                text=card_text, parse_mode="HTML", reply_markup=keyboard)
-        except Exception as exc:
-            log.debug("text-signal card re-render failed: error_type=%s", type(exc).__name__)
             try:
-                sent = await message.reply_html(card_text, reply_markup=keyboard)
-                changed["card_message_id"] = sent.message_id
-            except Exception as fallback_exc:
-                log.debug("text-signal card replacement failed: error_type=%s", type(fallback_exc).__name__)
-                await message.reply_text("لم تُحفظ القيم لأن البطاقة لم تتحدّث. ردّ مرة أخرى للمحاولة.")
+                await context.bot.edit_message_text(
+                    chat_id=message.chat_id, message_id=preview["card_message_id"],
+                    text=card_text, parse_mode="HTML", reply_markup=keyboard)
+            except Exception as exc:
+                log.debug("text-signal card re-render failed: error_type=%s", type(exc).__name__)
+                if get_preview(context) is not preview or not pid_matches(preview, old_pid):
+                    return
+                try:
+                    sent = await message.reply_html(card_text, reply_markup=keyboard)
+                    changed["card_message_id"] = sent.message_id
+                except Exception as fallback_exc:
+                    log.debug("text-signal card replacement failed: error_type=%s", type(fallback_exc).__name__)
+                    await message.reply_text("لم تُحفظ القيم لأن البطاقة لم تتحدّث. ردّ مرة أخرى للمحاولة.")
+                    return
+            if get_preview(context) is not preview or not pid_matches(preview, old_pid):
                 return
-        _unregister_pid(preview["pid"])
-        preview.clear()
-        preview.update(changed)
+            _unregister_pid(old_pid)
+            preview.clear()
+            preview.update(changed)
+        finally:
+            entry.pop("saving", None)
         try:
             await context.bot.delete_message(chat_id=message.chat_id, message_id=reply_to.message_id)
         except Exception as exc:
@@ -1056,5 +1146,5 @@ def register_text_signal_handlers(app: Application) -> None:
     app.add_handler(
         MessageHandler(filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _PREVIEW_EDIT_REPLY,
                        consume_registered_reply),
-        group=-2,
+        group=0,
     )

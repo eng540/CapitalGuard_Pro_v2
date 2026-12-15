@@ -482,6 +482,9 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     if not tsh.pid_matches(preview, pid):
         await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
         return ConversationHandler.END
+    if tsh.preview_edit_in_progress(pid):
+        await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
+        return ConversationHandler.END
     if preview.get("source") == "forward":
         # A forwarded draft can only be followed (watch only), never published: a hand-made txtrec:ok callback must not reach the review card.
         await query.answer("⚠️ الرسالة المحوّلة تُتابَع فقط.", show_alert=True)

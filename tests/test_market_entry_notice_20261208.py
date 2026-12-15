@@ -40,33 +40,17 @@ def test_no_candle_no_notice(monkeypatch):
 
 
 def test_editing_the_entry_clears_the_notice(monkeypatch):
-    p = _build(monkeypatch, None)
-    tsh._EDIT_REGISTRY[(5, 9)] = {"pid": p["pid"], "field": "entry"}
-    sent = []
-
-    class M:
-        chat_id = 5; text = "3000"
-        reply_to_message = SimpleNamespace(message_id=9)
-        async def reply_text(self, t, **k): sent.append(t)
-        async def reply_html(self, t, **k): sent.append(t)
-    ctx = SimpleNamespace(user_data={tsh.PREVIEW_KEY: p}, bot=None)
-    asyncio.run(tsh.text_signal_correction(SimpleNamespace(message=M()), ctx))
-    assert p["entry"] == Decimal("3000") and "entry_resolved_from_market" not in p
-    assert sent and NOTICE not in sent[-1]
+    p = dict(_build(monkeypatch, None), order_type="MARKET")
+    edited = tsh._apply_values_text(p, "entry=3000\ntargets=2900@100")
+    assert edited["entry"] == Decimal("3000") and "entry_resolved_from_market" not in edited
+    assert NOTICE not in tsh.render_preview_card(edited)
 
 
 def test_editing_another_field_keeps_the_notice(monkeypatch):
-    p = _build(monkeypatch, None)
-    tsh._EDIT_REGISTRY[(5, 9)] = {"pid": p["pid"], "field": "stop_loss"}
-
-    class M:
-        chat_id = 5; text = "3200"
-        reply_to_message = SimpleNamespace(message_id=9)
-        async def reply_text(self, t, **k): pass
-        async def reply_html(self, t, **k): pass
-    ctx = SimpleNamespace(user_data={tsh.PREVIEW_KEY: p}, bot=None)
-    asyncio.run(tsh.text_signal_correction(SimpleNamespace(message=M()), ctx))
-    assert p["entry_resolved_from_market"] is True
+    p = dict(_build(monkeypatch, None), order_type="MARKET")
+    edited = tsh._apply_values_text(p, "stop=3200\ntargets=2900@100")
+    assert edited["stop_loss"] == Decimal("3200") and edited["entry_resolved_from_market"] is True
+    assert NOTICE in tsh.render_preview_card(edited)
 
 
 def test_prompt_keeps_a_written_number_next_to_the_word_market():
