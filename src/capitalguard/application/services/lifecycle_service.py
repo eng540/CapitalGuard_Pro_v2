@@ -41,6 +41,10 @@ from capitalguard.domain.entities import (
     Recommendation as RecommendationEntity,
 )
 from capitalguard.application.services.identity_service import IdentityService
+from capitalguard.application.services.recommendation_audit_evidence import (
+    effective_terms, stage_latch_release, stage_terms_amendment,
+)
+from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 from capitalguard.domain.protection_policy import ProtectionPolicy, describe_trailing
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -831,6 +835,78 @@ class LifecycleService:
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=False)
         return self.repo._to_entity(rec)
 
+    @staticmethod
+    def stage_recommendation_audit_handoff(session, rec):
+        stage_latch_release(session, rec)
+
+    async def stage_verified_recommendation_closure(self, session, rec_id, candidate, candles, endpoint, end):
+        """Recheck a complete plan under the existing writer's row lock; no commit or send here."""
+        from capitalguard.application.services.recommendation_audit_evidence import reconstruct_initial_terms
+        from capitalguard.application.services.stale_recommendation_closure_service import (
+            MINUTE, terminal_replay_plan, verified_market_window,
+        )
+        rec = self.repo.get_for_update(session, rec_id)
+        if rec is None:
+            return {'status': 'MISSING'}
+        session.refresh(rec)
+        if rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE):
+            return {'status': 'ALREADY_TERMINAL'}
+        if rec.is_shadow or rec.native_order_kind is not None or is_native_spot_paper_revision(rec.native_acceptance_revision):
+            return {'status': 'REFUSED', 'reason': 'EXISTING_OWNER_OR_HANDOFF_NOT_COMPLETE'}
+        proof, refusal = reconstruct_initial_terms(rec, rec.events)
+        if refusal or proof != candidate:
+            return {'status': 'REFUSED', 'reason': refusal or 'EVIDENCE_CHANGED_UNDER_LOCK'}
+        start, terms, origin = proof
+        rows = verified_market_window(candles=candles, symbol=terms['asset'], market=terms['market'],
+                                      start=start, end=end, endpoint=endpoint)
+        if rows is None:
+            return {'status': 'REFUSED', 'reason': 'PRICE_WINDOW_UNVERIFIED'}
+        trigger = self.alert_service.build_trigger_data_from_orm(rec) if self.alert_service else None
+        if trigger is None:
+            return {'status': 'REFUSED', 'reason': 'LIVE_TRIGGER_UNAVAILABLE'}
+        plan, refusal = terminal_replay_plan(self.alert_service, trigger, terms, rows, rec.open_size_percent)
+        if refusal or not plan:
+            return {'status': 'REFUSED', 'reason': refusal} if refusal else {'status': 'OPEN_NO_TERMINAL_EVIDENCE'}
+        channels = [msg.telegram_channel_id for msg in self.repo.get_published_messages(session, rec.id)]
+        if channels and not self.outbox_service:
+            return {'status': 'REFUSED', 'reason': 'DURABLE_DELIVERY_UNAVAILABLE'}
+        inputs = [[c.open_time.isoformat(), str(c.open), str(c.high), str(c.low), str(c.close)] for c in rows]
+        digest = hashlib.sha256(json.dumps(inputs, separators=(',', ':')).encode()).hexdigest()
+        evidence_key = f'audit:{origin}:{digest}'
+        mode = 'HISTORICAL_REPLAY'
+        for kind, price, index, at in plan:
+            evidence = {'audit_key': evidence_key, 'evidence_window_start': at.isoformat(),
+                        'evidence_window_end': (at + MINUTE).isoformat(), 'execution_evidence': False}
+            if kind == 'ACTIVATE':
+                self._stage_pending_recommendation_activation(session, rec, {'mode': mode, **evidence})
+            elif kind == 'INVALIDATE':
+                self._stage_pending_recommendation_invalidation(session, rec, {'mode': mode, **evidence})
+            elif kind == 'TARGET':
+                self._stage_recommendation_target(session, rec, index, price, mode, evidence=evidence)
+                amount = Decimal(terms['targets'][index - 1]['close_percent'])
+                if amount > 0:
+                    _, _, partial = self._stage_recommendation_partial(session, rec, amount, price,
+                                                                      mode=mode, evidence=evidence)
+                    await self._sync_tracked_trades_from_recommendation(session, rec, 'SOURCE_PARTIAL', partial,
+                                                                       mode=mode, defer_index=True)
+            else:
+                reason = 'STOP_LOSS' if kind == 'STOP' else 'AUTO_FINAL'
+                close = self._stage_recommendation_close(session, rec, price, reason=reason, mode=mode, evidence=evidence)
+                await self._sync_tracked_trades_from_recommendation(session, rec, 'SOURCE_CLOSED', close,
+                                                                   mode=mode, defer_index=True)
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='VERIFIED_REPLAY_CLOSURE', event_data={
+            'audit_key': evidence_key, 'origin_event_id': origin, 'market': terms['market'], 'symbol': terms['asset'],
+            'endpoint': endpoint, 'window_start': start.isoformat(), 'window_end': end.isoformat(),
+            'candles_sha256': digest, 'count': len(rows), 'execution_evidence': False,
+        }))
+        if channels:
+            text = 'Lifecycle closed by historical review. No actual execution was verified.'
+            self.outbox_service.enqueue_operation(session, rec.id, channels, 'CLOSE', evidence_key,
+                                                  payload={'text': text})
+            self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE', evidence_key)
+        # Private followers currently use a post-commit queue, not the channel outbox.
+        return {'status': 'STAGED', 'audit_key': evidence_key}
+
     # --- Recommendation Updates ---
 
     async def update_sl_for_user_async(self, rec_id: int, user_id: str, new_sl: Decimal, 
@@ -863,7 +939,9 @@ class LifecycleService:
             raise ValueError(f"Invalid SL: {e}")
 
         _sl_mode = engine_mode if engine_mode in _ENGINE_SL_MODES else "MANUAL"
+        before = effective_terms(rec)
         rec.stop_loss = new_sl
+        stage_terms_amendment(db_session, rec, before, "SL_UPDATED")
         sl_event_data = {"new": str(new_sl)}
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id,
@@ -911,10 +989,12 @@ class LifecycleService:
         except ValueError as e:
             raise ValueError(f"Invalid Targets: {e}")
              
+        before = effective_terms(rec)
         rec.targets = [
             {'price': str(t['price']), 'close_percent': t['close_percent']}
             for t in targets_validated
         ]
+        stage_terms_amendment(db_session, rec, before, "TP_UPDATED")
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id,
             event_type="TP_UPDATED",
@@ -958,7 +1038,9 @@ class LifecycleService:
                     [{'price': _to_decimal(t.get('price')), 'close_percent': t.get('close_percent', 0.0)}
                      for t in (rec.targets or [])],
                 )
+                before = effective_terms(rec)
                 rec.entry = new_entry
+                stage_terms_amendment(db_session, rec, before, "ENTRY_UPDATED")
                 updated = True
         if new_notes is not None:
              rec.notes = new_notes
@@ -1002,6 +1084,7 @@ class LifecycleService:
             "break_even_buffer": getattr(rec, "break_even_buffer", Decimal("0")),
         }
         ProtectionPolicy.from_record(candidate).validate()
+        before = effective_terms(rec)
         rec.profit_stop_mode = str(mode).upper()
         rec.profit_stop_active = active
         if price is not None:
@@ -1010,6 +1093,7 @@ class LifecycleService:
             rec.profit_stop_trailing_value = trailing_value
             rec.profit_stop_trailing_unit = trailing_unit if trailing_unit in ("percentage", "price_distance") else "legacy_guess"
 
+        stage_terms_amendment(session, rec, before, "PROTECTION_UPDATED")
         if not active:
             msg = "❌ Strategy Cancelled"
         elif rec.profit_stop_mode == "TRAILING":
@@ -1129,7 +1213,9 @@ class LifecycleService:
         if rec.asset != pre_asset or rec.market != pre_market:
             be_price = None  # the row changed between the price fetch and the lock: refuse
         self._refuse_breakeven_if_market_through(rec.side, be_price, new_sl)
+        before = effective_terms(rec)
         rec.stop_loss = new_sl
+        stage_terms_amendment(db_session, rec, before, "BREAK_EVEN")
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id, 
             event_type="SL_UPDATED", 
