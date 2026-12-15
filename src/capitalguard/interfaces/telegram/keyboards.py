@@ -274,6 +274,10 @@ async def build_open_recs_keyboard(
         # --- 4. Build keyboard rows (Design 2 & 4) ---
         keyboard_rows = []
         for item in paginated_items:
+            if getattr(item, 'plan_monitor_link_only', False):
+                cb = CallbackBuilder.create(CallbackNamespace.POSITION, CallbackAction.SHOW, 'trade', item.id, list_type, current_page)
+                keyboard_rows.append([InlineKeyboardButton("متابعة خطة · تحقق من الوصول", callback_data=cb)])
+                continue
             rec_id, asset, side = _get_attr(item, 'id'), _get_attr(item, 'asset'), _get_attr(item, 'side')
             entry = effective_entry(item)
             live_price = prices_map.get(asset)
@@ -711,7 +715,7 @@ def build_channel_picker_keyboard(review_token: str, channels: Iterable[Any], se
         logger.error("Error building channel picker: error_type=%s", type(e).__name__)
         return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Error - Back to Review", callback_data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.BACK, review_token[:12]))]])
 
-def public_channel_keyboard(rec_id: int, bot_username: Optional[str]) -> Optional[InlineKeyboardMarkup]:
+def public_channel_keyboard(rec_id: int, bot_username: Optional[str], *, plan_delivery_id: int | None = None) -> Optional[InlineKeyboardMarkup]:
     """
     Creates the keyboard for public channel posts.
     ✅ FIX: Added 'Refresh' button alongside 'Track Signal'.
@@ -720,7 +724,8 @@ def public_channel_keyboard(rec_id: int, bot_username: Optional[str]) -> Optiona
     
     # 1. Track Signal (Deep Link)
     if bot_username:
-        track_url = f"https://t.me/{bot_username}?start=track_{rec_id}"
+        token = f"track_plan_{plan_delivery_id}" if plan_delivery_id is not None else f"track_{rec_id}"
+        track_url = f"https://t.me/{bot_username}?start={token}"
         buttons.append(InlineKeyboardButton("📊 Track Signal", url=track_url))
     
     # 2. Refresh Button (Callback) - ✅ THE ONLY ADDITION

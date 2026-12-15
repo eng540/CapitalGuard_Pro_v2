@@ -480,8 +480,10 @@ class PriceStreamer:
         # Routing below is unchanged; the sidecar does not write the scalar cache.
         owner = getattr(self, "plan_evidence", None)
         if "plan_kline" in payload:
-            if owner is not None and source_market is not None and payload.get("market") == source_market:
-                owner.observe_candle(source_market, payload["plan_kline"])
+            candle = payload["plan_kline"]
+            if (owner is not None and source_market is not None and payload.get("market") == source_market
+                    and owner.observe_candle(source_market, candle)):
+                await self.price_queue.put({"control": "plan_candle_ready", "symbol": candle.symbol, "market": source_market})
             return  # A finalized bar can never masquerade as a live scalar tick or update its cache.
         if owner is not None and source_market is not None and payload.get("market", FUTURES) == source_market:
             owner.observe_point(source_market, payload)

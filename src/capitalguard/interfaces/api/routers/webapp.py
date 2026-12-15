@@ -36,6 +36,7 @@ from capitalguard.application.services.historical_web_intake_service import Hist
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
 from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
+from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebMarketReviewChanged
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
@@ -733,7 +734,7 @@ async def get_user_portfolio(initData: str, request: Request):
              return {"ok": False, "error": "System unavailable"}
 
         with session_scope() as session:
-            items = trade_service.get_open_positions_for_user(session, str(telegram_id))
+            items = [p for p in trade_service.get_open_positions_for_user(session, str(telegram_id)) if not carries_plan(p)]
             assets = set((getattr(i.asset, 'value'), getattr(i, 'market', 'Futures')) for i in items)
             tasks = [price_service.get_cached_price(a, m) for a, m in assets]
             prices = await asyncio.gather(*tasks, return_exceptions=True)
@@ -790,7 +791,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
         if not user:
             raise HTTPException(status_code=404, detail="Trader identity was not found")
 
-        positions = trade_service.get_open_positions_for_user(session, str(telegram_id))
+        positions = [p for p in trade_service.get_open_positions_for_user(session, str(telegram_id)) if not carries_plan(p)]
         price_requests = [
             price_service.get_cached_price(
                 getattr(getattr(position, "asset", None), "value", ""),
@@ -1618,7 +1619,8 @@ async def get_signal_details(rec_id: int, request: Request):
 
         with session_scope() as session:
             rec_orm = lifecycle.repo.get(session, rec_id)
-            if not rec_orm or is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
+            if (not rec_orm or carries_plan(rec_orm)
+                    or is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None))):
                 return {"ok": False, "error": "Signal not found"}
 
             rec = lifecycle.repo._to_entity(rec_orm)

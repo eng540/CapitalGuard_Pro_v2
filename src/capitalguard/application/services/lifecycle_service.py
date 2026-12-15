@@ -1404,7 +1404,9 @@ class LifecycleService:
         if '.' in price:
             price = price.rstrip('0').rstrip('.')
         return {'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms, 'price': price,
-                **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {})}
+                **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {}),
+                **({'first_trade_id': point.first_trade_id, 'last_trade_id': point.last_trade_id}
+                   if point.first_trade_id is not None else {})}
 
     def bind_live_plan_fence(self, session, item_id, revision, owner):
         """Cut on the authenticated venue sequence after the source observed a committed approval."""
@@ -1444,7 +1446,8 @@ class LifecycleService:
         return marker, plan.close_interval_ms
 
     async def stage_native_stage_b(self, session: Session, item_id: int, *, revision: str,
-                                        evidence_item_id: int, stored, window, points, paper_analyst=None, final_candle=None) -> bool:
+                                        evidence_item_id: int, stored, window, points, paper_analyst=None, final_candle=None,
+                                        plan_checkpoint=None) -> bool:
         """Bind the cut first, then stage ordered effects on a later committed read.
 
         `True` means a lifecycle transition was staged; `False` may have staged a no-effect bind.
@@ -1455,7 +1458,8 @@ class LifecycleService:
         )
         from capitalguard.application.services.native_stage_b_recovery import (
             recover_stage_b_acceptance, StageBStoredAcceptance, StageBEligibilityBoundary,
-            stage_b_eligibility_limits, is_native_spot_sequence_fence,
+            stage_b_eligibility_limits, is_native_spot_sequence_fence, verify_stage_b_continuity,
+            StageBPoint, StageBRecoveryWindow,
         )
 
         if type(evidence_item_id) is not int or evidence_item_id != item_id:
@@ -1496,9 +1500,33 @@ class LifecycleService:
             limits = stage_b_eligibility_limits(rec.native_eligible_at)
             if limits is None or stored.eligible_at_ms != limits[1] or stored.original.prior.venue_ts_ms >= limits[0]:
                 return False
-        recovered = recover_stage_b_acceptance(stored=stored, window=window, points=points)
+        runtime_plan = rec.native_order_kind == 'PLAN' and isinstance(revision, str) and revision.startswith('telegram-plan:')
+        if plan_checkpoint is not None:
+            if (not runtime_plan or not isinstance(previous, dict) or not isinstance(plan_checkpoint, StageBPoint)
+                    or not isinstance(window, StageBRecoveryWindow) or (window.series, window.revision, window.eligible_at_ms)
+                    != (stored.series, stored.revision, stored.eligible_at_ms)
+                    or previous.get('checkpoint') != point_record(plan_checkpoint)
+                    or previous.get('verified_through') != plan_checkpoint.sequence
+                    or not isinstance(previous.get('verified_prefix_sha256'), str)
+                    or len(previous['verified_prefix_sha256']) != 64
+                    or plan_checkpoint.sequence <= stored.original.exclusive_cut):
+                return False
+            recovered = verify_stage_b_continuity(series=stored.series, eligible_at_ms=stored.eligible_at_ms,
+                after=plan_checkpoint.sequence - 1, through=window.through, points=points, checkpoint=plan_checkpoint)
+        else:
+            if runtime_plan and isinstance(previous, dict) and previous.get('checkpoint') is not None:
+                return False  # No re-binding an approved runtime plan after losing the compact prefix.
+            recovered = recover_stage_b_acceptance(stored=stored, window=window, points=points)
         if recovered is None or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset):
             return False
+        if runtime_plan:
+            left = plan_checkpoint or stored.original.prior
+            for right in recovered.points:
+                if (type(left.last_trade_id) is not int or type(right.first_trade_id) is not int
+                        or type(right.last_trade_id) is not int or right.first_trade_id != left.last_trade_id + 1
+                        or right.last_trade_id < right.first_trade_id):
+                    return False
+                left = right
 
         def prefix_digest(through):
             digest = hashlib.sha256()
@@ -1543,7 +1571,7 @@ class LifecycleService:
                 or 'checkpoint' not in previous
                 or type(previous.get('bound_through')) is not int
                 or not stored.original.first_eligible.sequence <= previous['bound_through'] <= window.through
-                or previous.get('bound_prefix_sha256') != prefix_digest(previous['bound_through'])):
+                or (plan_checkpoint is None and previous.get('bound_prefix_sha256') != prefix_digest(previous['bound_through']))):
             return False
         # Do not let a flush in this transaction make the initial bind count as
         # committed. A retry may only enter after observing it in a new unit of work.
@@ -1556,7 +1584,7 @@ class LifecycleService:
                     or cut['eligible_at_ms'] is None):
                 return False
             verified = previous.get('verified_through')
-            if verified is not None and (type(verified) is not int or verified > window.through
+            if plan_checkpoint is None and verified is not None and (type(verified) is not int or verified > window.through
                     or previous.get('verified_prefix_sha256') != prefix_digest(verified)):
                 return False
             try:
@@ -1564,10 +1592,15 @@ class LifecycleService:
                 plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
                 levels = tuple((i, _to_decimal(t['price']), _to_decimal(t['close_percent']))
                                for i, t in enumerate(rec.targets, 1))
+                prior = self._read_ordered_plan_events(rec, revision) if plan_checkpoint is not None else ()
+                if prior is None:
+                    return False
                 assessment = find_ordered_entry_plan_effects(
-                    plan=plan, series=stored.series, eligible_at_ms=cut['eligible_at_ms'], after=cut['prior']['sequence'],
-                    through=window.through, points=recovered.points, side=rec.side, stop=rec.stop_loss,
-                    targets=levels, final_candle=final_candle,
+                    plan=plan, series=stored.series, eligible_at_ms=cut['eligible_at_ms'],
+                    after=plan_checkpoint.sequence - 1 if plan_checkpoint is not None else cut['prior']['sequence'],
+                    through=window.through, points=points if plan_checkpoint is not None else recovered.points,
+                    side=rec.side, stop=rec.stop_loss, targets=levels, final_candle=final_candle,
+                    prior=prior, checkpoint=plan_checkpoint,
                 )
             except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
                 return False
@@ -1575,9 +1608,24 @@ class LifecycleService:
                 if previous.get('last_unproven_reason') != assessment.reason:
                     rec.native_entry_progress = {**previous, 'last_unproven_reason': assessment.reason}
                 return False
-            if assessment.status != 'PROVED' or not self._stage_ordered_entry_plan_locked(session, rec, revision, assessment.effects):
+            if assessment.status == 'PROVED':
+                if not self._stage_ordered_entry_plan_locked(session, rec, revision, assessment.effects):
+                    return False
+            elif not runtime_plan or assessment.status != 'NO_EFFECT':
                 return False
-            # Preserve the verified prefix binding. No advance for a rejected or effect-free window.
+            if runtime_plan:
+                if not recovered.points:
+                    return False
+                # Hash only newly verified points into the durable evidence chain. The immutable
+                # cut and event ledger remain separate from this reversible no-effect progress.
+                digest = previous['verified_prefix_sha256'] if plan_checkpoint is not None else '0' * 64
+                for point in recovered.points:
+                    digest = hashlib.sha256((digest + json.dumps(point_record(point), sort_keys=True,
+                                                                 separators=(',', ':'))).encode()).hexdigest()
+                rec.native_entry_progress = {**{k: v for k, v in previous.items() if k != 'last_unproven_reason'},
+                    'checkpoint': point_record(recovered.points[-1]), 'verified_through': window.through,
+                    'verified_prefix_sha256': digest}
+                return assessment.status == 'PROVED'
             rec.native_entry_progress = {**{k: v for k, v in previous.items() if k != 'last_unproven_reason'},
                                          'verified_through': window.through,
                                          'verified_prefix_sha256': prefix_digest(window.through)}
@@ -1788,6 +1836,23 @@ class LifecycleService:
         session.info.pop(FOLLOWER_NOTICES_KEY, None)
         return True
 
+    @staticmethod
+    def _read_ordered_plan_events(rec, revision):
+        from capitalguard.domain.entry_plan import EntryPlanEffect
+
+        prior = []
+        for event in sorted(rec.events or [], key=lambda row: row.id):
+            data = event.event_data or {}
+            if 'plan_effect' not in data:
+                if event.event_type != 'CREATED_PENDING' and not (
+                        event.event_type.startswith('TP') and event.event_type.endswith('_HIT') and data.get('mode') == 'NATIVE_PLAN'):
+                    return None
+                continue
+            if data.get('mode') != 'NATIVE_PLAN' or data.get('revision') != revision:
+                return None
+            prior.append(EntryPlanEffect.from_record(data['plan_effect']))
+        return tuple(prior)
+
     def _stage_ordered_entry_plan_locked(self, session, rec, revision, effects):
         """Stage one pre-verified effect suffix on the existing recommendation writer.
 
@@ -1824,17 +1889,9 @@ class LifecycleService:
                                   for p, w in levels.values())
                     or sum(w for _, w in levels.values()) != Decimal(100)):
                 return False
-            prior = []
-            for event in sorted(rec.events or [], key=lambda row: row.id):
-                data = event.event_data or {}
-                if 'plan_effect' not in data:
-                    if event.event_type != 'CREATED_PENDING' and not (
-                            event.event_type.startswith('TP') and event.event_type.endswith('_HIT') and data.get('mode') == 'NATIVE_PLAN'):
-                        return False
-                    continue
-                if data.get('mode') != 'NATIVE_PLAN' or data.get('revision') != revision:
-                    return False
-                prior.append(EntryPlanEffect.from_record(data['plan_effect']))
+            prior = self._read_ordered_plan_events(rec, revision)
+            if prior is None:
+                return False
             for event in effects:
                 if event.kind == 'TARGET' and levels.get(event.target) != (event.price, event.close_share):
                     return False

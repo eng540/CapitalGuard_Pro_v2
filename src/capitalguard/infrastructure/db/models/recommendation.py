@@ -175,6 +175,20 @@ class UserTrade(Base):
     # ✅ R1-S1 HOTFIX 10: Add relationship to the new event table
     events = relationship("UserTradeEvent", back_populates="user_trade", cascade="all, delete-orphan", lazy="selectin")
 
+    @property
+    def source_plan_delivery_id(self):
+        if not isinstance(self.entry_plan_terms, dict):
+            return None
+        events = [event for event in self.events if event.event_type == 'TRACKING_STARTED']
+        if len(events) != 1 or not isinstance(events[0].event_data, dict):
+            return None
+        data = events[0].event_data
+        delivery_id = data.get('plan_source_delivery_id')
+        if (data.get('copied_source_plan') is not True or data.get('source_recommendation_id') != self.source_recommendation_id
+                or type(delivery_id) is not int or delivery_id <= 0):
+            return None
+        return delivery_id
+
     @hybrid_property
     def is_personal(self):
         """True for a portfolio trade. NULL (every legacy row) counts as personal; only an explicit 'WATCH' is excluded."""

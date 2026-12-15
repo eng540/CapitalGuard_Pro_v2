@@ -348,7 +348,7 @@ async def test_compatibility_writers_cannot_copy_or_publish_a_structured_plan(pl
     creator.repo = service.repo
     creator._publication_lock = asyncio.Lock()
     outcome = await creator.create_trade_from_recommendation('990311', rec_id, db)
-    assert not outcome['success'] and 'scalar position' in outcome['error']
+    assert not outcome['success'] and 'specific published source' in outcome['error']
     assert db.query(UserTrade).filter_by(source_recommendation_id=rec_id).count() == 0
     supplier = PublicationOutboxService.__new__(PublicationOutboxService)
     assert supplier.enqueue_create_deliveries(db, rec_id, [99]) == []
@@ -445,11 +445,14 @@ async def test_passive_socket_final_frame_and_distinct_trade_prefix_join_at_exis
     assert [event.event_type for event in db.get(Recommendation, rec_id).events] == ['CREATED_PENDING']
     assert streamer.price_queue.qsize() == 5  # Wrong or valid bars cannot appear in the scalar queue.
     await streamer._handle_price(dict(plan_kline=_live_candle(), market='Futures'), source_market='Futures')
-    assert streamer.price_queue.qsize() == 5
+    assert streamer.price_queue.qsize() == 6
+    assert [row for row in streamer.price_queue._queue if 'control' in row] == [
+        {'control': 'plan_candle_ready', 'symbol': 'BNBUSDT', 'market': 'Futures'}]
     assert await stage()
     final = db.get(Recommendation, rec_id)
-    assert [event.event_type for event in final.events] == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
-    assert final.events[-1].event_data['funded_share'] == '100'
+    ledger = sorted(final.events, key=lambda event: event.id)
+    assert [event.event_type for event in ledger] == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
+    assert ledger[-1].event_data['funded_share'] == '100'
     assert not await stage()  # Retry is idempotent.
 
 
@@ -519,7 +522,8 @@ async def test_boot_uses_distinct_active_plan_streams_on_existing_socket_and_req
     assert len(seen) == 1 and seen[0].end_ms == 7_200_000
     assert owner.held_reason == 'PLAN_STREAM_DISCONTINUITY'
     assert streamer.plan_evidence.for_item(1) is None
-    assert streamer.price_queue.qsize() == 1  # Only the ordinary removal control reached the scalar pipeline.
+    assert [row.get('control') for row in streamer.price_queue._queue] == ['plan_candle_ready', 'unsubscribed']
+    assert all('close' not in row for row in streamer.price_queue._queue)
 
 
 @pytest.mark.asyncio
@@ -528,6 +532,7 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     from unittest.mock import AsyncMock
     from capitalguard.boot import build_services, settings
     from capitalguard.application.services import creation_service as creation_module
+    from capitalguard.application.services.plan_source_access import PlanSourceGrant, resolve_plan_source
     from capitalguard.domain.entities import UserType
     from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, Recommendation, UserTrade
     from capitalguard.infrastructure.db.repository import UserRepository
@@ -553,7 +558,8 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     monkeypatch.setattr(creator, '_notify_user_trade_update', AsyncMock())
     analyst = UserRepository(db).find_or_create(telegram_id=990341, first_name='Plan analyst')
     analyst.user_type, analyst.is_active = UserType.ANALYST, True
-    UserRepository(db).find_or_create(telegram_id=990342, first_name='Paper follower')
+    trader = UserRepository(db).find_or_create(telegram_id=990342, first_name='Paper follower')
+    trader.is_active = True
     db.commit()
     state = new_preview_state('', dict(asset='BNBUSDT', side='LONG', market='Spot', entry=100,
       entry_terms=[{'price':'100','weight':'50'}, {'price':'95','weight':'50'}], entry_kind='LADDER',
@@ -596,12 +602,22 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     # Only the already published recommendation can be followed, never a guessed private ID.
     assert not (await creator.create_trade_from_recommendation('990342', rec_id, db))['success']
     db.add(PublishedMessage(recommendation_id=rec_id, telegram_channel_id=-1025, telegram_message_id=11))
+    create_delivery = PublicationDelivery(recommendation_id=rec_id, telegram_channel_id=-1025,
+        telegram_message_id=11, operation='CREATE', status='SENT', idempotency_key='scope-check-real-create')
+    db.add(create_delivery)
     db.commit()
-    followed = await creator.create_trade_from_recommendation('990342', rec_id, db)
+    bound_source = resolve_plan_source(db, create_delivery.id)
+    assert bound_source is not None
+    grant = PlanSourceGrant(actor_telegram_id=990342, source=bound_source)
+    # A public row does not authorize use of the same grant for a different actor.
+    assert not (await creator.create_trade_from_recommendation('990341', rec_id, db, plan_source_grant=grant))['success']
+    followed = await creator.create_trade_from_recommendation('990342', rec_id, db, plan_source_grant=grant)
     assert followed['success']
     db.commit()
     follower = db.get(UserTrade, followed['trade_id'])
     assert follower.tracking_kind == 'WATCH' and follower.entry_plan_terms == draft['entry_plan_terms']
+    assert follower.source_plan_delivery_id == create_delivery.id
+    assert follower.watched_channel.telegram_channel_id == -1025
     assert alert.build_trigger_data_from_orm(follower) is None
     for seq, when, price in [(2, 4_100_000, 100), (3, 7_100_000, 95), (4, 7_190_000, 79), (5, 7_200_002, 78)]:
         owner.observe_point('Spot', spot_point(seq, when, price))
@@ -642,3 +658,91 @@ def test_dynamic_scope_reuses_duplicate_keys_caps_pressure_and_preserves_existin
     assert registry.for_item(6) is first  # Removing an overlapping claimant does not churn its provider stream.
     offer_after = registry.reconcile([c for c in candidates if c['id'] not in {1, 6}], spot_feed_available=True)
     assert ('AAAUSDT', '1m') not in offer_after and ('EEEUSDT', '1m') in offer_after and registry.capped_count == 0
+
+
+def test_target_before_any_fill_holds_then_later_touch_does_not_erase_that_prefix():
+    for observations in ([110], [110, 100, 95, 80]):
+        assessment = _evidence(observations)
+        assert assessment.status == 'ORDER_UNPROVED' and assessment.reason == 'TARGET_BEFORE_ANY_PROVED_FILL'
+        assert assessment.effects == ()
+    ordinary = _evidence([100, 110, 95, 80])
+    assert [event.kind for event in ordinary.effects] == ['FILL', 'TARGET', 'STOP']
+
+
+def test_startup_reads_committed_plan_scope_but_does_not_admit_shadow_rows():
+    from types import SimpleNamespace
+    from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
+
+    row = SimpleNamespace(id=1, native_order_kind='PLAN', native_acceptance_revision='telegram-plan:approved',
+                          entry_plan_terms=PLAN.as_terms(), asset='BNBUSDT', market='Spot', is_shadow=True)
+    assert live_plan_trigger(row) is None
+    assert live_plan_trigger(row, committed_handoff=True) == {'id': 1, 'plan_scope': ('Spot', 'BNBUSDT', None)}
+    row.is_shadow = False
+    assert live_plan_trigger(row) == {'id': 1, 'plan_scope': ('Spot', 'BNBUSDT', None)}
+
+
+@pytest.mark.asyncio
+async def test_compact_checkpoint_handles_100k_exact_points_before_closed_bar_and_refuses_forged_resume(plan_pg_session):
+    from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    db = plan_pg_session
+    close_plan = EntryPlan.from_terms(PLAN.as_terms()['legs'], 3_600_000)
+    service, rec_id, _ = _accepted_plan(db, 'BNBUSDT', close_plan)
+    rev = 'telegram-plan:pressure-case'
+    row = db.get(Recommendation, rec_id)
+    row.native_acceptance_revision, row.native_eligible_at, row.market = rev, None, 'Spot'
+    row.events[0].event_data = {'reviewed_entry_plan': True, 'revision': rev}
+    db.commit()
+    owner = BoundedLivePlanEvidence('Spot', 'BNBUSDT', '1h', point_limit=520)
+
+    def observe(seq, when, price):
+        owner.observe_point('Spot', dict(_point(seq, when, price), plan_first_trade_id=seq * 2,
+                                        plan_last_trade_id=seq * 2 + 1))
+
+    observe(1, 3_999_999, 101)
+    marker, interval = service.bind_live_plan_fence(db, rec_id, rev, owner)
+    db.commit()
+    assert owner.adopt_live_fence(rec_id, rev, marker, interval)
+    observe(2, 4_100_000, 100)
+    observe(3, 4_100_001, 95)
+
+    async def consume():
+        evidence_id, stored, window, points, bars, checkpoint = await owner.recover_slice(rec_id, rev)
+        changed = await service.stage_native_stage_b(db, rec_id, revision=rev, evidence_item_id=evidence_id,
+            stored=stored, window=window, points=points, plan_checkpoint=checkpoint, final_candle=bars)
+        db.commit()
+        progress = db.get(Recommendation, rec_id).native_entry_progress
+        if progress['checkpoint'] == service._native_stage_b_point_record(points[-1]):
+            assert owner.acknowledge_slice(rec_id, stored, points[-1])
+        return changed
+
+    assert not await consume() and await consume()
+    assert len(owner._points) == 1
+    holder = db.get(Recommendation, rec_id)
+    original_cut = holder.native_entry_progress['cut']
+    for seq in range(4, 100_004):
+        observe(seq, 4_100_001 + seq * 8, 95)
+        if seq % 500 == 3:
+            assert not await consume()  # No effect, but this exact bounded slice is durably verified.
+            assert len(owner._points) == 1 and owner.held_reason is None
+    assert holder.native_entry_progress['cut'] == original_cut
+    assert len(holder.native_entry_progress['verified_prefix_sha256']) == 64
+    assert holder.native_entry_progress['checkpoint']['last_trade_id'] == 200_007
+    assert [event.event_type for event in sorted(holder.events, key=lambda event: event.id)] == [
+        'CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED']
+    restart = BoundedLivePlanEvidence('Spot', 'BNBUSDT', '1h')
+    assert not restart.adopt_live_fence(rec_id, rev, marker, interval)  # No historical prefix invented after boot.
+    observe(100_004, 7_190_000, 79)
+    observe(100_005, 7_200_002, 78)
+    assert not await consume()  # A trade watermark is not the closed bar.
+    owner.observe_candle('Spot', _live_candle(market='Spot'))
+    evidence_id, stored, window, points, bars, checkpoint = await owner.recover_slice(rec_id, rev)
+    altered = replace(checkpoint, last_trade_id=checkpoint.last_trade_id + 1)
+    assert not await service.stage_native_stage_b(db, rec_id, revision=rev, evidence_item_id=evidence_id,
+        stored=stored, window=window, points=points, plan_checkpoint=altered, final_candle=bars)
+    db.commit()
+    assert await consume()
+    assert holder.native_entry_progress['cut'] == original_cut
+    finals = [event for event in holder.events if event.event_type == 'FINAL_CLOSE']
+    assert len(finals) == 1 and finals[0].event_data['funded_share'] == '100'

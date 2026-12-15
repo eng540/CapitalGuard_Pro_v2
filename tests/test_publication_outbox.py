@@ -241,3 +241,34 @@ async def test_follower_notice_goes_only_to_the_private_destination(db_session, 
     notifier.post_notification_reply.assert_not_awaited()
     assert delivery.status == PublicationDeliveryStatus.SENT.value
     assert db_session.query(PublishedMessage).filter_by(recommendation_id=rec.id).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_plan_outbox_reuses_exact_sent_create_identity_for_update(db_session, monkeypatch):
+    from capitalguard.domain.entry_plan import EntryPlan
+    from capitalguard.application.services.plan_source_access import resolve_plan_source
+
+    rec = _recommendation(db_session)
+    rec.market, rec.side = 'Spot', 'LONG'
+    rec.native_order_kind, rec.native_acceptance_revision = 'PLAN', 'telegram-plan:outbox-fixture'
+    rec.entry_plan_terms = EntryPlan.from_terms([{'price': 2000}]).as_terms()
+    db_session.flush()
+    repo = RecommendationRepository()
+    notifier = MagicMock()
+    notifier.bot_username = 'Synthetic'
+    notifier.post_to_channel = AsyncMock(return_value=(-1001, 501))
+    notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
+    outbox = PublicationOutboxService(repo, notifier)
+    monkeypatch.setattr('capitalguard.application.services.publication_outbox_service.session_scope',
+                        lambda: _session_scope_for(db_session))
+    create, = outbox.enqueue_create_deliveries(db_session, rec.id, [-1001])
+    assert resolve_plan_source(db_session, create.id) is None
+    assert (await outbox._deliver_one(create.id, repo._to_entity(rec)))['bucket'] == 'success'
+    notifier.post_to_channel.assert_awaited_once()
+    assert notifier.post_to_channel.await_args.kwargs == {'plan_delivery_id': create.id}
+    assert resolve_plan_source(db_session, create.id).message_id == 501
+    edit, = outbox.enqueue_operation(db_session, rec.id, [-1001], 'UPDATE', 'verified-event')
+    assert (await outbox._deliver_one(edit.id, repo._to_entity(rec)))['bucket'] == 'success'
+    assert notifier.edit_recommendation_card_by_ids.await_args.kwargs == {'plan_delivery_id': create.id}
+    assert edit.id != create.id
+    assert (await outbox._deliver_one(edit.id, repo._to_entity(rec)))['bucket'] == 'skipped'

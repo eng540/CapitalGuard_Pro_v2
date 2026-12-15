@@ -13,6 +13,7 @@ import logging
 import asyncio
 import inspect
 from typing import List, Optional, Tuple, Dict, Any, Set, Union
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from sqlalchemy.orm import Session
@@ -40,6 +41,8 @@ from capitalguard.domain.entities import (
 from capitalguard.domain.value_objects import Symbol, Side, Price, Targets, close_percent_total_is_valid
 from capitalguard.domain.financial_metrics import price_return_pct
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
+from capitalguard.application.services.plan_source_access import authorize_plan_source, carries_plan
 
 # Type-only imports
 if False:
@@ -324,7 +327,7 @@ class TradeService:
         active = sum(1 for t in trades if t.status == UserTradeStatusEnum.ACTIVATED)
         return {"pending": pending, "active": active}
 
-    def get_open_positions_for_user(self, db_session: Session, user_telegram_id: str) -> List[RecommendationEntity]:
+    def get_open_positions_for_user(self, db_session: Session, user_telegram_id: str, *, plan_monitor_links: bool = False) -> List[RecommendationEntity]:
         user_id_int = self._parse_user_id(user_telegram_id)
         if not user_id_int: return []
         user = UserRepository(db_session).find_by_telegram_id(user_id_int)
@@ -334,6 +337,8 @@ class TradeService:
 
         trader_trades = self.repo.get_open_trades_for_trader(db_session, user.id)
         for trade in trader_trades:
+            if carries_plan(trade):
+                continue
             entity = self.repo._to_entity_from_user_trade(trade)
             if entity:
                 safe_channel_id = self._resolve_channel_id(trade)
@@ -341,6 +346,17 @@ class TradeService:
                 self._enrich_entity(entity, is_trade=True, orm_status=trade.status, channel_id=safe_channel_id)
                 all_items.append(entity)
                 if rec_id: tracked_rec_ids.add(rec_id)
+
+        if plan_monitor_links:
+            # WATCH stays outside all personal totals/read models. The owning private list receives only an open control.
+            monitors = db_session.execute(select(UserTrade.id, UserTrade.created_at, UserTrade.entry_plan_terms)
+                .where(UserTrade.user_id == user.id, UserTrade.tracking_kind == 'WATCH',
+                       UserTrade.source_recommendation_id.is_not(None), UserTrade.entry_plan_terms.is_not(None),
+                       UserTrade.status == UserTradeStatusEnum.WATCHLIST)
+                .order_by(UserTrade.created_at.desc()).limit(100)).all()
+            all_items.extend(SimpleNamespace(id=rid, created_at=created, plan_monitor_link_only=True,
+                                             unified_status="WATCHLIST", source_type="TRACKED_RECOMMENDATION")
+                             for rid, created, terms in monitors if isinstance(terms, dict))
 
         if user.user_type == UserTypeEntity.ANALYST:
             analyst_recs = self.repo.get_open_recs_for_analyst(db_session, user.id)
@@ -377,6 +393,8 @@ class TradeService:
             .all()
         )
         for trade in closed_trades:
+            if carries_plan(trade):
+                continue
             entity = self.repo._to_entity_from_user_trade(trade)
             if entity:
                 self._enrich_entity(entity, is_trade=True, orm_status=trade.status)
@@ -448,12 +466,39 @@ class TradeService:
                 
         elif position_type == 'trade':
             trade_orm = self.repo.get_user_trade_by_id(db_session, position_id)
-            if trade_orm and trade_orm.user_id == user.id:
+            if trade_orm and trade_orm.user_id == user.id and not carries_plan(trade_orm):
                 entity = self.repo._to_entity_from_user_trade(trade_orm)
                 safe_channel_id = self._resolve_channel_id(trade_orm)
                 return self._enrich_entity(entity, is_trade=True, orm_status=trade_orm.status, channel_id=safe_channel_id)
         
         return None
+
+    async def get_position_details_for_telegram(self, db_session, user_telegram_id, position_type, position_id, *, bot):
+        """Re-check current membership on every open of an owned, exact linked PLAN monitor."""
+        if position_type != 'trade':
+            return self.get_position_details_for_user(db_session, user_telegram_id, position_type, position_id)
+        actor_id = self._parse_user_id(user_telegram_id)
+        user = UserRepository(db_session).find_by_telegram_id(actor_id) if actor_id else None
+        if not user:
+            return None
+        trade = self.repo.get_user_trade_by_id(db_session, position_id)
+        if not trade or trade.user_id != user.id:
+            return None
+        if carries_plan(trade):
+            source_id = getattr(trade, 'source_plan_delivery_id', None)
+            watched_channel = getattr(trade, 'watched_channel', None)
+            channel_id = getattr(watched_channel, 'telegram_channel_id', None)
+            if (type(source_id) is not int or source_id <= 0 or trade.source_recommendation_id is None
+                    or type(channel_id) is not int or getattr(watched_channel, 'user_id', None) != user.id
+                    or getattr(watched_channel, 'is_active', None) is not True):
+                return None
+            grant = await authorize_plan_source(db_session, bot, actor_telegram_id=actor_id, delivery_id=source_id,
+                                                expected_recommendation_id=trade.source_recommendation_id,
+                                                expected_channel_id=channel_id)
+            if grant is None:
+                return None
+        entity = self.repo._to_entity_from_user_trade(trade)
+        return self._enrich_entity(entity, is_trade=True, orm_status=trade.status, channel_id=self._resolve_channel_id(trade))
 
     def get_channel_info(self, db_session: Session, channel_id: int) -> Dict[str, Any]:
         try:

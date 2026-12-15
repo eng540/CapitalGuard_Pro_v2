@@ -42,6 +42,8 @@ class StageBPoint:
     price: Decimal
     venue_ts_ms: int
     venue_ts_us: int | None = None
+    first_trade_id: int | None = None
+    last_trade_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -265,6 +267,8 @@ class BoundedLivePlanEvidence:
         self.held_reason = None
         self._accepted = {}
         self._individual_tail = None
+        self._sealed = {}  # per plan: immutable stored acceptance plus last durably verified point
+        self._writer_turns = {}
 
     @property
     def accepting_new(self):
@@ -290,12 +294,16 @@ class BoundedLivePlanEvidence:
         binding = self._accepted.get(item_id)
         if binding is not None and binding[0] == revision:
             del self._accepted[item_id]
+            self._sealed.pop(item_id, None)
+            self._writer_turns.pop(item_id, None)
+            self._trim_verified()
 
     @staticmethod
     def live_fence_record(revision, point):
         return {'revision': revision, 'sequence': point.sequence, 'venue_ts_ms': point.venue_ts_ms,
                 'price': str(point.price), 'market': point.series.market, 'symbol': point.series.symbol,
-                'source': point.series.source}
+                'source': point.series.source, 'first_trade_id': point.first_trade_id,
+                'last_trade_id': point.last_trade_id}
 
     def bind(self, item_id, revision, market, symbol, eligible_at_ms, interval_ms=None):
         key = market, symbol
@@ -331,7 +339,8 @@ class BoundedLivePlanEvidence:
             self.held_reason = 'PLAN_POINT_PROVENANCE_MISSING'
             return
         series = StageBSeries(self.SOURCES[market], market, symbol, 'TRADE', 0)
-        point = StageBPoint(series, payload.get('agg_id'), price, payload.get('venue_ts'))
+        point = StageBPoint(series, payload.get('agg_id'), price, payload.get('venue_ts'),
+                            first_trade_id=payload.get('plan_first_trade_id'), last_trade_id=payload.get('plan_last_trade_id'))
         if not _point_matches_series(point, series):
             self.held_reason = 'PLAN_POINT_PROVENANCE_MISSING'
             return
@@ -344,7 +353,7 @@ class BoundedLivePlanEvidence:
             self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
             return
         if market == 'Spot':
-            start, end = payload.get('plan_first_trade_id'), payload.get('plan_last_trade_id')
+            start, end = point.first_trade_id, point.last_trade_id
             if (type(start) is not int or type(end) is not int or not 0 <= start <= end
                     or (self._individual_tail is not None and start != self._individual_tail + 1)):
                 self.held_reason = 'PLAN_INDIVIDUAL_SEQUENCE_GAP'
@@ -378,6 +387,7 @@ class BoundedLivePlanEvidence:
                 return
             rows.pop(next(iter(rows)))
         rows[stamp] = candle
+        return True
 
     async def recover(self, item_id, revision):
         binding = self._accepted.get(item_id)
@@ -398,6 +408,60 @@ class BoundedLivePlanEvidence:
         bars = tuple(sorted((b for b in self._bars.values() if interval_ms == self.step
                              and eligible < b.end_ms < points[-1].venue_ts_ms), key=lambda b: b.end_ms))
         return item_id, stored, window, points[index:], bars
+
+
+    def due_for_write(self, item_id, now):
+        tail = next(reversed(self._points), None)
+        if self.held_reason is not None or tail is None:
+            return False
+        signature = tail, len(self._bars)
+        prior = self._writer_turns.get(item_id)
+        if prior is not None and (prior[0] == signature or (now - prior[1] < 1.0 and signature[1] <= prior[0][1])):
+            return False
+        self._writer_turns[item_id] = signature, now
+        return True
+
+    async def recover_slice(self, item_id, revision):
+        """Read a bounded suffix from the same owner; older points are replaced only by a committed checkpoint."""
+        confirmed = self._sealed.get(item_id)
+        if confirmed is None:
+            first = await self.recover(item_id, revision)
+            return None if first is None else (*first, None)
+        stored, checkpoint = confirmed
+        binding = self._accepted.get(item_id)
+        if (binding is None or revision != stored.revision or self.held_reason is not None
+                or self._points.get(checkpoint.sequence) != checkpoint):
+            return None
+        points = tuple(point for seq, point in self._points.items() if seq >= checkpoint.sequence)
+        if len(points) < 2:
+            return None
+        bars = tuple(sorted((bar for bar in self._bars.values() if binding[3] == self.step
+                            and checkpoint.venue_ts_ms < bar.end_ms < points[-1].venue_ts_ms), key=lambda bar: bar.end_ms))
+        return item_id, stored, StageBRecoveryWindow(revision, stored.eligible_at_ms, stored.series, points[-1].sequence), points, bars, checkpoint
+
+    def acknowledge_slice(self, item_id, stored, last):
+        """Called after the existing recommendation transaction committed this exact point."""
+        binding = self._accepted.get(item_id)
+        old = self._sealed.get(item_id)
+        if (binding is None or binding[0] != stored.revision or self._points.get(last.sequence) != last
+                or (old is not None and (old[0] != stored or old[1].sequence >= last.sequence))):
+            return False
+        self._sealed[item_id] = stored, last
+        self._trim_verified()
+        return True
+
+    def _trim_verified(self):
+        if not self._accepted or any(item_id not in self._sealed for item_id in self._accepted):
+            return
+        earliest = min(sealed[1].sequence for sealed in self._sealed.values())
+        bound_time = self._points[earliest].venue_ts_ms
+        for seq in tuple(self._points):
+            if seq >= earliest:
+                break
+            del self._points[seq]
+        for stamp, bar in tuple(self._bars.items()):
+            if bar.end_ms <= bound_time:
+                del self._bars[stamp]
 
 
 class LivePlanEvidenceRegistry:
@@ -457,17 +521,19 @@ class LivePlanEvidenceRegistry:
                 owner.observe_point(market, payload)
 
     def observe_candle(self, market, candle):
+        accepted = False
         for scope, owner in self._owners.items():
             if scope[:2] == (market, getattr(candle, 'symbol', None)) and scope[2] is not None:
-                owner.observe_candle(market, candle)
+                accepted = bool(owner.observe_candle(market, candle)) or accepted
+        return accepted
 
 
-def live_plan_trigger(row):
+def live_plan_trigger(row, *, committed_handoff=False):
     """Create the non-scalar subscription key from a durable reviewed row, not Redis input."""
     from capitalguard.domain.entry_plan import reviewed_plan_terms
 
     kind = getattr(row, 'native_order_kind', None)
-    if kind != 'PLAN':
+    if kind != 'PLAN' or (getattr(row, 'is_shadow', False) and not committed_handoff):
         return None
     plan = reviewed_plan_terms(kind, row.native_acceptance_revision, row.entry_plan_terms)
     market, symbol = row.market, row.asset

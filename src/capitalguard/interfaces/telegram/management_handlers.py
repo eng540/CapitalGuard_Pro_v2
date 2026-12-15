@@ -53,6 +53,7 @@ from capitalguard.infrastructure.db.models import User, UserTradeStatusEnum
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from capitalguard.domain.entities import UserType as UserTypeEntity
 from capitalguard.application.services.trade_service import TradeService
+from capitalguard.application.services.plan_source_access import authorize_plan_source, carries_plan
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.lifecycle_service import LifecycleService, CARD_UPDATE_FAILED_KEY
@@ -330,7 +331,9 @@ class PortfolioController:
             target = "CLOSED"
             filtered = [i for i in items if getattr(i, 'unified_status', None) == target]
         else:
-            items = trade.get_open_positions_for_user(db_session, str(db_user.telegram_user_id))
+            private = getattr(getattr(update, 'effective_chat', None), 'type', None) == 'private'
+            items = (trade.get_open_positions_for_user(db_session, str(db_user.telegram_user_id), plan_monitor_links=True)
+                     if private else trade.get_open_positions_for_user(db_session, str(db_user.telegram_user_id)))
             target = {"activated": "ACTIVE", "watchlist": "WATCHLIST"}.get(list_type)
             filtered = [i for i in items if getattr(i, 'unified_status', None) == target]
             if list_type in {"direct", "tracked"}:
@@ -403,7 +406,13 @@ class PortfolioController:
         p_type, p_id = callback.get_str(0), callback.get_int(1)
         source, page = callback.get_str(2) or "activated", callback.get_int(3) or 1
         trade = get_service(context, "trade_service", TradeService)
-        pos = trade.get_position_details_for_user(db_session, str(db_user.telegram_user_id), p_type, p_id)
+        chat = getattr(update, 'effective_chat', None)
+        actor_id = getattr(getattr(update, 'effective_user', None), 'id', None)
+        if (p_type == 'trade' and type(actor_id) is int and getattr(chat, 'type', None) == 'private'
+                and getattr(chat, 'id', None) == actor_id == db_user.telegram_user_id):
+            pos = await trade.get_position_details_for_telegram(db_session, str(actor_id), p_type, p_id, bot=context.bot)
+        else:
+            pos = trade.get_position_details_for_user(db_session, str(db_user.telegram_user_id), p_type, p_id)
         if not pos:
             await update.callback_query.answer("⚠️ Not found.")
             return
@@ -643,12 +652,27 @@ class PortfolioController:
                 await query.answer("⚠️ Signal Not Found")
                 return
             
+            grant = None
+            if carries_plan(rec_orm):
+                chat = update.effective_chat
+                message = getattr(query, 'message', None)
+                actor_id = getattr(getattr(update, 'effective_user', None), 'id', None)
+                if (getattr(chat, 'type', None) != 'channel' or not db_user or not db_user.is_active
+                        or type(actor_id) is not int or actor_id != db_user.telegram_user_id
+                        or getattr(message, 'chat_id', None) != chat.id):
+                    await query.answer("⚠️ Signal Not Found")
+                    return
+                grant = await authorize_plan_source(db_session, context.bot, actor_telegram_id=actor_id,
+                                                    message_scope=(rec_id, chat.id, message.message_id))
+                if grant is None:
+                    await query.answer("⚠️ Signal Not Found")
+                    return
             rec_entity = lifecycle.repo._to_entity(rec_orm)
-            
             text = await _render_observed_card(context, rec_entity)
 
-            # Public Keyboard (No Edit Buttons)
-            kb = public_channel_keyboard(rec_id, context.bot.username)
+            # Refresh uses only the existing, verified destination.
+            kb = (public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id)
+                  if grant else public_channel_keyboard(rec_id, context.bot.username))
             
             outcome = await _edit_message_outcome(context.bot, query.message.chat_id, query.message.message_id, text, kb)
             has_price = getattr(rec_entity, "live_price", None) is not None

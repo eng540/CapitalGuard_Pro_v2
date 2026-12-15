@@ -292,6 +292,9 @@ def find_ordered_entry_plan_effects(*, plan, series, eligible_at_ms, after, thro
         stop_hit = plan.close_interval_ms is None and _stop_reached(side, point.price, stop)
         hits = [(i, p, q) for i, p, q in pending_targets if point.price >= p] if side == 'LONG' else [
             (i, p, q) for i, p, q in pending_targets if point.price <= p]
+        if hits and not state.fills:
+            # This is not an exit or cancellation: no funded entry exists in this prefix.
+            return EntryPlanAssessment('ORDER_UNPROVED', reason='TARGET_BEFORE_ANY_PROVED_FILL')
         fills = []
         for index in pending:
             leg = plan.legs[index]

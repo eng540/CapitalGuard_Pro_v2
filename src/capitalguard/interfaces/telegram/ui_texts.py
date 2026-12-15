@@ -304,7 +304,10 @@ def _build_header(rec: Recommendation, bot_username: str) -> str:
         # Header Line 1: #SYMBOL • SIDE • LEVERAGE
         # Example: #BTCUSDT • LONG • 20x
         side_icon = "🟢" if side == "LONG" else "🔴"
-        header_line = f"{side_icon} <a href='{_h(link)}'><b>#{_h(symbol)}</b></a> • {_h(side)}{lev_str}"
+        label = f'<b>#{_h(symbol)}</b>'
+        if not _has_plan_terms(rec):
+            label = f"<a href='{_h(link)}'>{label}</a>"
+        header_line = f"{side_icon} {label} • {_h(side)}{lev_str}"
         
         return header_line
     except Exception:
@@ -363,18 +366,27 @@ def _build_plan_strategy_block(rec: Recommendation, plan: EntryPlan | None) -> s
 def _recorded_plan_basis_line(rec) -> str:
     revision = getattr(rec, 'native_acceptance_revision', None)
     events = getattr(rec, 'events', None) or ()
-    for event in reversed(events):
+    verified = []
+    for event in events:
         data = getattr(event, 'event_data', None)
         if (not isinstance(revision, str) or not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN'
                 or data.get('revision') != revision or not isinstance(data.get('plan_effect'), dict)):
             continue
         try:
+            position = data['plan_effect']['position']
             basis, funded = Decimal(data['entry_basis']), Decimal(data['funded_share'])
-            if basis.is_finite() and basis > 0 and funded.is_finite() and 0 < funded <= 100:
-                return f'\nأساس الدخول المثبت: <code>{_plan_decimal_text(basis)}</code> · الحصة المثبتة <code>{_plan_decimal_text(funded)}%</code>'
+            if (type(position) is int and position >= 0 and basis.is_finite() and basis > 0
+                    and funded.is_finite() and 0 < funded <= 100):
+                verified.append((position, basis, funded))
         except (ArithmeticError, TypeError, KeyError, ValueError) as exc:
             _log_swallowed(log, 'ui_texts:plan_basis_data', exc, level=logging.DEBUG)
             continue
+    if verified:
+        newest_position = max(item[0] for item in verified)
+        candidates = {(basis, funded) for position, basis, funded in verified if position == newest_position}
+        if len(candidates) == 1:
+            basis, funded = next(iter(candidates))
+            return f'\nأساس الدخول المثبت: <code>{_plan_decimal_text(basis)}</code> · الحصة المثبتة <code>{_plan_decimal_text(funded)}%</code>'
     return ''
 
 
@@ -397,8 +409,8 @@ def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) ->
         from capitalguard.application.services.position_returns import recorded_recommendation_result
 
         native, weighted = recorded_recommendation_result(rec) if plan is not None else (False, None)
-        shown = _format_pnl_display(float(weighted)) if native and weighted is not None else '⚪ غير متاح'
-        return f'🏁 <b>أُغلقت</b>\nالعائد السعري الموزون: <b>{shown}</b>' + _recorded_plan_basis_line(rec)
+        wrapped = f'<code>\u2066{weighted:+.2f}%\u2069</code>' if native and weighted is not None else '⚪ غير متاح'
+        return f'🏁 <b>أُغلقت</b>\nالعائد السعري الموزون: <b>{wrapped}</b>' + _recorded_plan_basis_line(rec)
     if status_str == 'ACTIVE':
         price = getattr(rec, 'live_price', None)
         observed = f'<code>{_format_price_clean(price)}</code>' if price else '⚪ غير متاح'
@@ -631,8 +643,9 @@ async def build_trade_card_text(
             parts.append(timeline)
             
         # 7. Footer Link
-        link = _get_webapp_link(getattr(rec, 'id', 0), bot_username)
-        parts.append(f"\n🔍 <a href='{_h(link)}'><b>Open Analytics</b></a>")
+        if not uses_plan:
+            link = _get_webapp_link(getattr(rec, 'id', 0), bot_username)
+            parts.append(f"\n🔍 <a href='{_h(link)}'><b>Open Analytics</b></a>")
         
         return "\n".join(parts)
     except Exception as e:

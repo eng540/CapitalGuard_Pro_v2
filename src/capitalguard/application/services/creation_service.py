@@ -889,7 +889,11 @@ class CreationService:
                     try:
                         # إعادة جلب الكائن لضمان البيانات الطازجة في جلسة جديدة (أو نفس الجلسة المجددة)
                         rec_orm_fresh = self.repo.get(session, rec_id) 
-                        trigger_data = self.alert_service.build_trigger_data_from_orm(rec_orm_fresh)
+                        if getattr(rec_orm_fresh, 'native_order_kind', None) == 'PLAN':
+                            trigger_data = self.alert_service.build_trigger_data_from_orm(
+                                rec_orm_fresh, committed_plan_handoff=True)
+                        else:
+                            trigger_data = self.alert_service.build_trigger_data_from_orm(rec_orm_fresh)
                         if not trigger_data:
                             indexed = False
                             logger.error(f"[BG Rec {rec_id}]: No trigger data built; the trade would not be tracked.")
@@ -1161,7 +1165,7 @@ class CreationService:
             db_session.rollback()
             return {'success': False, 'error': 'Internal error saving trade.'}
 
-    async def create_trade_from_recommendation(self, user_id: str, rec_id: int, db_session: Session) -> Dict[str, Any]:
+    async def create_trade_from_recommendation(self, user_id: str, rec_id: int, db_session: Session, *, plan_source_grant=None) -> Dict[str, Any]:
         """Core Algorithm: Trader Activate Rec"""
         trader_user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not trader_user: return {'success': False, 'error': 'User not found'}
@@ -1170,10 +1174,20 @@ class CreationService:
         rec_orm = self.repo.get_for_update(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
         is_plan = getattr(rec_orm, 'native_order_kind', None) == 'PLAN'
-        from capitalguard.domain.entry_plan import reviewed_plan_terms
-        if is_plan and (reviewed_plan_terms(rec_orm.native_order_kind, rec_orm.native_acceptance_revision,
-                rec_orm.entry_plan_terms) is None or not self.repo.get_published_messages(db_session, rec_id)):
-            return {'success': False, 'error': 'Structured recommendations cannot be copied into a scalar position.'}
+        plan_source = None
+        if is_plan:
+            from capitalguard.application.services.plan_source_access import PlanSourceGrant, resolve_plan_source
+            from capitalguard.domain.entry_plan import reviewed_plan_terms
+
+            if (not trader_user.is_active or type(plan_source_grant) is not PlanSourceGrant
+                    or plan_source_grant.actor_telegram_id != trader_user.telegram_user_id
+                    or plan_source_grant.source.recommendation_id != rec_id
+                    or reviewed_plan_terms(rec_orm.native_order_kind, rec_orm.native_acceptance_revision,
+                                            rec_orm.entry_plan_terms) is None):
+                return {'success': False, 'error': 'The specific published source is not available for following.'}
+            plan_source = resolve_plan_source(db_session, plan_source_grant.source.delivery_id)
+            if plan_source != plan_source_grant.source:
+                return {'success': False, 'error': 'The specific published source is not available for following.'}
         if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
             return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
@@ -1201,22 +1215,22 @@ class CreationService:
             source_channel = None
             if rec_orm.channel_id:
                 source_channel = db_session.query(Channel).filter(Channel.id == rec_orm.channel_id).first()
-            if source_channel and source_channel.telegram_channel_id:
-                channel_catalog = IdentityService.ensure_channel_catalog(
-                    db_session, source_channel.telegram_channel_id, title=source_channel.title
-                )
+            exact_channel = plan_source.channel_id if plan_source is not None else getattr(source_channel, 'telegram_channel_id', None)
+            channel_title = getattr(source_channel, 'title', None) if getattr(source_channel, 'telegram_channel_id', None) == exact_channel else None
+            if exact_channel:
+                channel_catalog = IdentityService.ensure_channel_catalog(db_session, exact_channel, title=channel_title)
                 watched_channel = db_session.execute(
                     select(WatchedChannel).filter_by(
                         user_id=trader_user.id,
-                        telegram_channel_id=source_channel.telegram_channel_id,
+                        telegram_channel_id=exact_channel,
                     )
                 ).scalar_one_or_none()
                 if not watched_channel:
                     watched_channel = WatchedChannel(
                         user_id=trader_user.id,
                         channel_catalog_id=channel_catalog.id,
-                        telegram_channel_id=source_channel.telegram_channel_id,
-                        channel_title=source_channel.title,
+                        telegram_channel_id=exact_channel,
+                        channel_title=channel_title,
                         is_active=True,
                     )
                     db_session.add(watched_channel)
@@ -1267,7 +1281,8 @@ class CreationService:
                     "source_recommendation_id": rec_orm.id,
                     "source_public_ref": rec_orm.public_ref,
                     "source_status": rec_status.value,
-                    **({'copied_source_plan': True, 'revision': rec_orm.native_acceptance_revision} if is_plan else {}),
+                    **({'copied_source_plan': True, 'revision': rec_orm.native_acceptance_revision,
+                        'plan_source_delivery_id': plan_source.delivery_id} if is_plan else {}),
                     "channel_code": getattr(channel_catalog, "channel_code", None),
                 },
             ))
