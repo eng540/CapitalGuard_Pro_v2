@@ -1224,7 +1224,7 @@ class LifecycleService:
         # BE guard: fetch the Binance price BEFORE taking the row lock (no network call under the lock).
         pre = db_session.query(Recommendation.asset, Recommendation.market, Recommendation.native_order_kind).filter(
             Recommendation.id == rec_id).first()
-        if pre and pre[2] == 'PLAN':
+        if pre and getattr(pre, 'native_order_kind', None) == 'PLAN':
             raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
         pre_asset, pre_market = (pre[0], pre[1]) if pre else (None, None)
         be_price = await self._fetch_breakeven_price(pre_asset, pre_market or "Futures")
@@ -1232,9 +1232,10 @@ class LifecycleService:
         rec = self.repo.get_for_update(db_session, rec_id)
         if rec:
             _require_rec_owner(db_session, rec, user_id)
-        if (not rec or rec.status != RecommendationStatusEnum.ACTIVE
-                or getattr(rec, 'native_order_kind', None) == 'PLAN'):
-            raise ValueError("Only ACTIVE scalar trades.")
+        if not rec or rec.status != RecommendationStatusEnum.ACTIVE:
+            raise ValueError("Only ACTIVE trades.")
+        if getattr(rec, 'native_order_kind', None) == 'PLAN':
+            raise ValueError('Structured plan terms are immutable after their reviewed acceptance.')
 
         entry = _to_decimal(rec.entry)
         try:

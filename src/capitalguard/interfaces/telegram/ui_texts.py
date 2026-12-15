@@ -372,7 +372,8 @@ def _recorded_plan_basis_line(rec) -> str:
             basis, funded = Decimal(data['entry_basis']), Decimal(data['funded_share'])
             if basis.is_finite() and basis > 0 and funded.is_finite() and 0 < funded <= 100:
                 return f'\nأساس الدخول المثبت: <code>{_plan_decimal_text(basis)}</code> · الحصة المثبتة <code>{_plan_decimal_text(funded)}%</code>'
-        except (ArithmeticError, TypeError, KeyError, ValueError):
+        except (ArithmeticError, TypeError, KeyError, ValueError) as exc:
+            _log_swallowed(log, 'ui_texts:plan_basis_data', exc, level=logging.DEBUG)
             continue
     return ''
 
