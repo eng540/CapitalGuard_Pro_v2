@@ -77,7 +77,8 @@ def test_source_binding_does_not_remove_a_stop_or_verify_ambiguous_percent_or_en
 
 
 @pytest.mark.parametrize("auto_open", [False, True])
-def test_actual_handler_uses_existing_study_receipt_and_provider_without_financial_events(db_session, monkeypatch, auto_open):
+@pytest.mark.parametrize("with_stop", [False, True])
+def test_actual_handler_measures_authorized_target_terms_on_existing_or_auto_open_study(db_session, monkeypatch, auto_open, with_stop):
     import asyncio
     from inspect import unwrap
     from types import SimpleNamespace
@@ -86,6 +87,7 @@ def test_actual_handler_uses_existing_study_receipt_and_provider_without_financi
     from telegram import Chat, MessageOriginChannel
     from capitalguard.application.services.frictionless_ingestion_service import FrictionlessIngestionService
     from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService
+    from capitalguard.domain.coverage import calculate_historical_coverage
     from capitalguard.infrastructure.db.models import (
         Channel, ChannelCatalog, HistoricalForwardReceipt, HistoricalImportBatch, HistoricalReplayRun, HistoricalSignal, HistoricalSignalEvent,
         HistoricalSignalMaterialization,
@@ -107,7 +109,8 @@ def test_actual_handler_uses_existing_study_receipt_and_provider_without_financi
         source = intake.discover_source(db_session, telegram_channel_id=channel.id, title="Fixture", username=None,
                                         discovered_by_user_id=owner.id)
         batch = intake.start_or_reuse_auto_batch(db_session, source=source, requested_by_user_id=owner.id)
-    message = SimpleNamespace(chat_id=owner.telegram_user_id, message_id=31, text=SOURCE, caption=None, date=T0,
+    text, candidate = (STOPPED_SOURCE, STOPPED_CANDIDATE) if with_stop else (SOURCE, CANDIDATE)
+    message = SimpleNamespace(chat_id=owner.telegram_user_id, message_id=31, text=text, caption=None, date=T0,
                               edit_date=None, reply_to_message=None, photo=None, reply_text=AsyncMock(),
                               forward_origin=MessageOriginChannel(T0, channel, 78))
     update = SimpleNamespace(message=message, effective_chat=SimpleNamespace(type="private"))
@@ -115,7 +118,7 @@ def test_actual_handler_uses_existing_study_receipt_and_provider_without_financi
     if batch is not None:
         h._auto_slots(context)[batch.id] = {"last_ts": h.time.monotonic()}
     async def read(_text):
-        return {"status": "error", "error_code": "historical_target_observation", "historical_target_observation": CANDIDATE}
+        return {"status": "error", "error_code": "historical_target_observation", "historical_target_observation": candidate}
     transport = Mock(return_value=read)
     materialize = AsyncMock(side_effect=AssertionError("target-only must never materialize a signal"))
     output = AsyncMock()
@@ -136,25 +139,29 @@ def test_actual_handler_uses_existing_study_receipt_and_provider_without_financi
         assert batch.metadata_json["source_title"] is None and catalog.title == "Fixture"
     else:
         assert receipt.batch_id == batch.id
-    assert receipt.metadata_json["target_observation_terms"] == CANDIDATE
+    assert receipt.metadata_json["target_observation_terms"] == candidate
     transport.assert_called_once_with("https://fixture.test", owner.id, ai_only=True, historical_study=True)
     materialize.assert_not_awaited()
     output.assert_awaited_once()
 
-    candles = [bar(0, 105, 106, 104, 105), bar(1, 97, 108, 96, 106)]
-    provider = SimpleNamespace(fetch_with_coverage=Mock(return_value=(candles, "fixture", SimpleNamespace(status=SimpleNamespace(value="FULL")))))
+    candles = [bar(0, 105, 106, 104, 105), bar(1, 97, 108, 96, 106), bar(2, 106, 107, 105, 106)]
+    end = T0 + timedelta(minutes=2)
+    coverage = calculate_historical_coverage(requested_start=T0, requested_end=end, interval=timedelta(minutes=1),
+                                             candle_times=[c.open_time for c in candles])
+    provider = SimpleNamespace(fetch_with_coverage=Mock(return_value=(candles, "fixture", coverage)))
     service = HistoricalForwardingService()
-    kwargs = dict(batch_id=batch.id, replay_end=T0 + timedelta(minutes=2), provider=provider)
+    kwargs = dict(batch_id=batch.id, replay_end=end, provider=provider)
     first = service.auto_progress_canonical_batch(db_session, **kwargs)
     retry = service.auto_progress_canonical_batch(db_session, **kwargs)
-    assert first["progressed"] == 0 and first["channel_message_cohort"]["counts"] == {"PERCENT_TARGET": 1}
+    assert first["progressed"] == int(with_stop) and first["channel_message_cohort"]["counts"] == {"PERCENT_TARGET": 1}
     report = first["items"][0]["target_study"]
     assert report == retry["items"][0]["target_study"] and provider.fetch_with_coverage.call_count == 1
     assert report["targets"][0]["price"] == "106.7" and report["targets"][0]["status"] == "OBSERVED"
     assert "106.7" in h._target_study_display(report)
     assert batch.metadata_json["auto_progression"]["items"] == []
-    for model in (HistoricalSignal, HistoricalSignalMaterialization, HistoricalSignalEvent, HistoricalReplayRun):
-        assert db_session.scalar(select(func.count()).select_from(model)) == 0
+    for model in (HistoricalSignal, HistoricalSignalMaterialization, HistoricalReplayRun):
+        assert db_session.scalar(select(func.count()).select_from(model)) == int(with_stop)
+    assert db_session.scalar(select(func.count()).select_from(HistoricalSignalEvent)) == (2 if with_stop else 0)
 
 
 def test_existing_ai_api_carries_partial_terms_only_for_the_opted_in_historical_text_request(monkeypatch):
