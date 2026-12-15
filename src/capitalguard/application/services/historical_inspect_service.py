@@ -626,7 +626,9 @@ def inspect_q9_signal_inputs(session, signal_id: int, *, actor_telegram_id: int)
     from sqlalchemy import and_, func, select
     from sqlalchemy.orm import aliased
     from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
-    from capitalguard.application.services.simulation_completion_service import INTERVAL, SimulationCompletionService
+    from capitalguard.application.services.simulation_completion_service import (
+        INTERVAL, SimulationCompletionService, entry_rejected_clause,
+    )
     from capitalguard.application.services.web_command_service import WebCommandService
     from capitalguard.infrastructure.db.models import (
         HistoricalForwardReceipt as Receipt, HistoricalImportBatch as Batch,
@@ -650,7 +652,8 @@ def inspect_q9_signal_inputs(session, signal_id: int, *, actor_telegram_id: int)
         owner = WebCommandService().require_owner(session, actor_telegram_id)
         signal = session.execute(
             select(Signal.id, Signal.asset, Signal.side, Signal.entry, Signal.market,
-                   Signal.decision_timestamp, last_event.label('latest_event'))
+                   Signal.decision_timestamp, last_event.label('latest_event'),
+                   entry_rejected_clause(Signal.id).label('entry_rejected'))
             .join(Evidence, Evidence.id == Signal.evidence_id)
             .join(Batch, Batch.id == Evidence.batch_id)
             .join(Materialization, and_(Materialization.signal_id == Signal.id,
@@ -682,5 +685,6 @@ def inspect_q9_signal_inputs(session, signal_id: int, *, actor_telegram_id: int)
         f"السوق المحفوظ: {label(signal.market, r'[A-Z0-9 _-]{1,32}') if signal.market else 'غير محدد'} | سلسلة ق-9 الأساسية الآن: {label(primary, r'[A-Z0-9 _-]{1,32}') if primary else 'MARKET_UNPROVEN'} | الفاصل: {INTERVAL}",
         f"يسمح بالرجوع إلى SPOT عند غياب بيانات FUTURES: {'نعم' if SimulationCompletionService._allows_spot_fallback(signal, primary) else 'لا'}",
         f"وقت آخر حدث مثبت UTC: {last_event}",
+        *(('حالة ق-9: رفض نهائي للدخول غير المعقول، بلا صفقة أو نتيجة تداول.',) if signal.entry_rejected else ()),
         "هذه ليست سلسلة الجلب السابقة ولا شمعة الرفض الأصلية. الرفض لا يحفظ شمعة المقارنة. لم يُطلب سعر أو تُعد محاكاة أو يُعدّل سجل.",
     ))

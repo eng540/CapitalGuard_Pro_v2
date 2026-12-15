@@ -95,6 +95,20 @@ def test_reads_current_owned_inputs_and_latest_only_without_provider_or_mutation
     fetch.assert_not_called()
 
 
+def test_terminal_rejection_is_distinct_from_no_events_and_respects_existing_owner_scope(owned_data, db_session):
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    owned, foreign, *_ = owned_data
+    label = 'رفض نهائي للدخول غير المعقول'
+    assert label not in inspect_q9_signal_inputs(db_session, owned.id, actor_telegram_id=OWNER_ID)
+    db_session.add_all([HistoricalCompletionAttempt(signal_id=row.id, attempted_at=LAST, outcome='ENTRY_REJECTED')
+                        for row in (owned, foreign)])
+    db_session.flush()
+    result = inspect_q9_signal_inputs(db_session, owned.id, actor_telegram_id=OWNER_ID)
+    assert label in result and 'لا حدث مثبت' in result and 'ENTRY_REJECTED' not in result
+    assert inspect_q9_signal_inputs(db_session, foreign.id, actor_telegram_id=OWNER_ID) == Q9_SIGNAL_UNAVAILABLE
+
+
 def test_both_ownership_mismatches_absent_provenance_and_missing_are_identical(owned_data, db_session):
     owned, *denied = owned_data
     for signal_id in [s.id for s in denied] + [99_999_999]:

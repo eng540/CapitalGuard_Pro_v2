@@ -44,6 +44,35 @@ def _signal(s, n, *, activated=False, closed=False, asset="BTCUSDT", market="Fut
     return sig
 
 
+def _g5_signal(s, n, statement):
+    from sqlalchemy import select
+    from capitalguard.application.services.historical_adjudication_service import HistoricalAdjudicationService
+    from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
+    from capitalguard.application.services.historical_signal_materialization_service import HistoricalSignalMaterializationService
+    from capitalguard.infrastructure.db.models import (HistoricalCanonicalMessage, HistoricalFinancialCandidate,
+        HistoricalMessageRevision, HistoricalRecommendationDraft)
+
+    analyst, _ = _analyst(s, tg=881000 + n)
+    text = f'#BTCUSDT {statement} LONG Entry 100 SL 90 TP1 110'
+    evidence = HistoricalSignalService().ingest_evidence(s, source_kind='AUTHORIZED_USER_HISTORY',
+                                                         message_timestamp=PUB, raw_text=text)
+    message = HistoricalCanonicalMessage(source_kind='TELEGRAM_FORWARD', source_chat_id=1,
+                                         external_message_id=n, first_observed_at=PUB)
+    s.add(message); s.flush()
+    revision = HistoricalMessageRevision(message_id=message.id, revision_number=1, observed_at=PUB,
+                                        source_timestamp=PUB, evidence_id=evidence.id, source_origin_type='CHANNEL',
+                                        content_hash=str(n).zfill(64), raw_text=text)
+    s.add(revision); s.flush()
+    projection = HistoricalSemanticMaterializationService().materialize_revision(s, revision_id=revision.id)
+    draft = s.scalar(select(HistoricalRecommendationDraft).where(HistoricalRecommendationDraft.revision_id == revision.id))
+    candidate_ids = HistoricalSignalMaterializationService._flatten_candidate_ids(draft.evidence_chain_json)
+    for candidate in s.scalars(select(HistoricalFinancialCandidate).where(HistoricalFinancialCandidate.id.in_(candidate_ids))):
+        candidate.review_status = 'ACCEPTED'
+    HistoricalAdjudicationService().review(s, draft_id=draft.id, reviewer_user_id=analyst.id,
+                                             decision='ACCEPTED', note='synthetic source review')
+    return HistoricalSignalMaterializationService().materialize(s, draft_id=draft.id), projection, draft, revision, analyst
+
+
 def _c(t, lo, hi, asset="BTCUSDT"):
     return MarketCandle(asset, "Futures", t, D(str(lo)), D(str(hi)), D(str(lo)), D(str(hi)), D(1), "t")
 
@@ -219,7 +248,6 @@ def test_still_forming_candle_at_replay_end_produces_no_effect(s):
 
 @pytest.mark.parametrize('scenario, reason', [
     ('short_wrong_side', 'SANITY_TARGET_WRONG_SIDE'),
-    ('implausible_entry', 'SANITY_ENTRY_IMPLAUSIBLE'),
     ('invalid_candle', 'INVALID_OHLCV_VALUES'),
     ('after_window', 'CANDLE_AFTER_REPLAY_END'),
     ('unknown_message', None),
@@ -243,7 +271,6 @@ def test_sweep_logs_only_a_fixed_validator_reason(s, caplog, monkeypatch, scenar
             raise HistoricalSignalValidationError(raw_refusal_text)
         monkeypatch.setattr(service.replay, '_signal_levels', fail)
     candle = {
-        'implausible_entry': _c(PUB, 5, 6),
         'invalid_candle': _c(PUB, 0, 101),
         'after_window': _c(now + M, 99, 101),
     }.get(scenario, _c(PUB, 99, 101))
@@ -255,3 +282,183 @@ def test_sweep_logs_only_a_fixed_validator_reason(s, caplog, monkeypatch, scenar
     prefix = f'q9 sweep: completion failed for signal {signal_id}: HistoricalSignalValidationError'
     assert caplog.messages == [prefix + (f' reason={reason}' if reason else '')]
     assert raw_refusal_text not in caplog.text
+
+
+@pytest.mark.parametrize("via_sweep", [True, False])
+def test_typed_entry_rejection_is_durable_without_trade_or_market_evidence(s, via_sweep):
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt, HistoricalSignalEvidence
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _complete_sim_result_text
+
+    sig, projection, *_ = _g5_signal(s, 920 + int(via_sweep), 'Futures')
+    assert projection['market_resolution']['source'] == 'EXPLICIT'
+    signal_id, original_status, original_entry = sig.id, sig.status, sig.entry
+    s.commit()
+    evidence_count = s.query(HistoricalSignalEvidence).count()
+    now = PUB + 3 * M
+    provider = _Provider([_c(PUB, 5, 6)])
+    service = SimulationCompletionService()
+    expected = {'signal_id': signal_id, 'status': 'ENTRY_REJECTED', 'new_events': 0,
+                'reason': 'SANITY_ENTRY_IMPLAUSIBLE'}
+    if via_sweep:
+        assert service.sweep(s, now=now, provider=provider) == [expected]
+    else:
+        assert service.complete_one(s, signal_id=signal_id, now=now, provider=provider) == expected
+        s.commit()
+    assert len(provider.calls) == 1
+    s.expire_all()
+    assert (sig.status, sig.entry) == (original_status, original_entry)
+    assert not sig.eligible_for_ranking and _events(s, signal_id) == []
+    assert s.query(HistoricalSignalEvidence).count() == evidence_count
+    marker = s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).one()
+    assert marker.outcome == 'ENTRY_REJECTED' and marker.attempted_at == now
+    assert 'رُفضت المحاكاة نهائيًا' in _complete_sim_result_text(expected)
+
+    provider = _Provider(error=AssertionError('a rejected signal cannot fetch again'))
+    later = now + timedelta(days=3)
+    with type(s)(bind=s.get_bind()) as fresh:
+        assert service.sweep(fresh, now=later, provider=provider) == []
+        assert service.complete_one(fresh, signal_id=signal_id, now=later, provider=provider) == expected
+        fresh.commit()
+        assert fresh.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == 1
+        assert _events(fresh, signal_id) == []
+    assert provider.calls == []
+
+
+def test_implausible_entry_in_assumed_market_is_not_terminal(s, monkeypatch):
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    sig = _signal(s, 93, market=None)
+    signal_id = sig.id
+    s.commit()
+    service = SimulationCompletionService()
+    monkeypatch.setattr(service.replay, '_assumed_market_policy', lambda: 'FUTURES')
+    now = PUB + 3 * M
+    assert service.sweep(s, now=now, provider=_Provider([_c(PUB, 5, 6)])) == [
+        {'signal_id': signal_id, 'status': 'FAILED', 'new_events': 0}]
+    assert not s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count()
+    assert signal_id in [r.id for r, _, _ in service.open_signals(s, now=now)[0]]
+
+
+@pytest.mark.parametrize('provider, expected', [
+    (_Provider(), 'OPEN'),
+    (_Provider(error=TimeoutError('synthetic provider outage')), 'PROVIDER_FAILED'),
+])
+def test_missing_and_retryable_provider_evidence_never_gets_a_terminal_marker(s, provider, expected):
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    sig = _signal(s, 94)
+    signal_id = sig.id
+    s.commit()
+    service = SimulationCompletionService()
+    now = PUB + 3 * M
+    assert service.sweep(s, now=now, provider=provider) == [
+        {'signal_id': signal_id, 'status': expected, 'new_events': 0}]
+    assert not s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count()
+    assert signal_id in [r.id for r, _, _ in service.open_signals(s, now=now)[0]]
+
+
+@pytest.mark.parametrize('case', ['inferred', 'legacy', 'ambiguous', 'disagreement', 'late_edit'])
+def test_persisted_market_without_original_explicit_proof_stays_retryable(s, case):
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    if case == 'legacy':
+        sig = _signal(s, 95, market='Futures')
+    else:
+        number = 950 + ('inferred', 'ambiguous', 'disagreement', 'late_edit').index(case)
+        sig, projection, draft, revision, _ = _g5_signal(
+            s, number, 'Leverage 5X' if case == 'inferred' else 'Futures',
+        )
+        if case == 'inferred':
+            assert projection['market_resolution']['source'] == 'INFERRED_FROM_LEVERAGE'
+        elif case == 'ambiguous':
+            # A contradictory original revision still protects against an explicit-looking projection.
+            revision.raw_text += ' and SPOT'
+        elif case == 'disagreement':
+            draft.evidence_chain_json = {**draft.evidence_chain_json,
+                'semantic_materialization': {**projection, 'image_disagreement': ['market']}}
+        else:
+            revision.source_edit_date = PUB + M
+    assert sig.market.upper() == 'FUTURES'
+    signal_id = sig.id
+    s.commit()
+    service = SimulationCompletionService()
+    now = PUB + 3 * M
+    assert service.sweep(s, now=now, provider=_Provider([_c(PUB, 5, 6)])) == [
+        {'signal_id': signal_id, 'status': 'FAILED', 'new_events': 0}]
+    assert not s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count()
+    assert [r.id for r, _, _ in service.open_signals(s, now=now)[0]] == [signal_id]
+
+
+def test_rejections_do_not_fill_candidate_pool_before_older_retryable_signal(s, monkeypatch):
+    import capitalguard.application.services.simulation_completion_service as q9
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    older = _signal(s, 96)
+    newer = [_signal(s, n) for n in (97, 98, 99)]
+    now = PUB + 3 * M
+    s.add_all([HistoricalCompletionAttempt(signal_id=row.id, attempted_at=now, outcome=q9.ENTRY_REJECTED)
+               for row in newer])
+    s.commit()
+    monkeypatch.setattr(q9, 'CANDIDATE_POOL', len(newer))
+    service = q9.SimulationCompletionService()
+    assert [r.id for r, _, _ in service.open_signals(s, now=now)[0]] == [older.id]
+    provider = _Provider([_c(PUB, 95, 101)])
+    assert service.sweep(s, now=now, provider=provider) == [
+        {'signal_id': older.id, 'status': 'OPEN', 'new_events': 1}]
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.parametrize('commit_fails', [True, False])
+def test_manual_rejection_is_only_acknowledged_after_the_real_commit(factory, monkeypatch, commit_fails):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from sqlalchemy import event
+    from sqlalchemy.orm import scoped_session
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt, HistoricalImportBatch
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import historical_preview_decision_callback
+
+    with factory() as prep:
+        signal, _, _, _, owner = _g5_signal(prep, 1000 + int(commit_fails), 'Futures')
+        batch = HistoricalImportBatch(batch_ref='synthetic-q9-button', source_kind='TELEGRAM_FORWARD',
+                                     manifest_hash='synthetic-q9-button', requested_by_user_id=owner.id,
+                                     metadata_json={'complete_sim_offer': {'signal_id': signal.id}})
+        prep.add(batch); prep.flush()
+        signal_id, batch_id, owner_id = signal.id, batch.id, owner.id
+        prep.commit()
+    monkeypatch.setattr(SimulationCompletionService, '_fetch_gap', lambda *_a, **_kw: [_c(PUB, 5, 6)])
+    sessions = scoped_session(factory)
+    monkeypatch.setattr(uow, 'SessionScoped', sessions)
+    if commit_fails:
+        @event.listens_for(sessions(), 'before_commit')
+        def fail_outer_commit(session):
+            if not session.in_nested_transaction():
+                raise RuntimeError('synthetic commit failure')
+
+    async def assert_already_persisted(text, *, show_alert):
+        assert show_alert and 'رُفضت المحاكاة نهائيًا' in text
+        with factory() as reader:
+            assert reader.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).one().outcome == 'ENTRY_REJECTED'
+            assert reader.get(HistoricalImportBatch, batch_id).metadata_json['complete_sim_result']['status'] == 'ENTRY_REJECTED'
+
+    query = SimpleNamespace(data=f'historical-preview:{batch_id}:COMPLETE_SIM',
+                            answer=AsyncMock(side_effect=assert_already_persisted))
+    error_reply = AsyncMock()
+    update = SimpleNamespace(effective_user=None, callback_query=query,
+                             effective_message=SimpleNamespace(reply_text=error_reply))
+    operation = historical_preview_decision_callback(update, SimpleNamespace(), db_user=SimpleNamespace(id=owner_id))
+    if commit_fails:
+        with pytest.raises(RuntimeError, match='synthetic commit failure'):
+            asyncio.run(operation)
+        query.answer.assert_not_awaited()
+        error_reply.assert_awaited_once_with(uow.SAFE_FAILURE_TEXT)
+    else:
+        asyncio.run(operation)
+        query.answer.assert_awaited_once()
+        error_reply.assert_not_awaited()
+    with factory() as reader:
+        assert reader.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == int(not commit_fails)
+        metadata = reader.get(HistoricalImportBatch, batch_id).metadata_json
+        assert ('complete_sim_result' in metadata) is not commit_fails
+        assert _events(reader, signal_id) == []

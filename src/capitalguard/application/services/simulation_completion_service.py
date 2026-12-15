@@ -23,13 +23,17 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 
 from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError, HistoricalValidationReason
-from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt, HistoricalSignal, HistoricalSignalEvent
+from capitalguard.infrastructure.db.models import (
+    HistoricalCompletionAttempt, HistoricalMessageRevision, HistoricalRecommendationDraft,
+    HistoricalSignal, HistoricalSignalEvent, HistoricalSignalMaterialization,
+)
 
 log = logging.getLogger(__name__)
 
 CYCLE_CAP = 10            # per-cycle cap (owner definition): at most this many signals complete per sweep
 CANDIDATE_POOL = 500      # newest signals examined per cycle to find the open ones (counts-only bound)
 MARKET_UNPROVEN = "MARKET_UNPROVEN"
+ENTRY_REJECTED = "ENTRY_REJECTED"  # fixed outcome code in the existing Q9 ledger, not a fill/close
 INTERVAL = "1m"           # the evaluator's interval; grouping is by (symbol, interval) with interval fixed
 ROUND_TIME_CAP_SECONDS = 60.0   # V5-03: one round stops starting new work once this much time has passed
 ATTEMPT_LIMIT_24H = 3           # V5-03: at most three completion attempts per item in any 24 hours
@@ -58,6 +62,19 @@ def _terminal_reached(events, total_targets: int) -> bool:
     return total_targets > 0 and len(_hit_target_indices(events)) >= total_targets
 
 
+def entry_rejected_clause(signal_id):
+    """The ledger entry is the Q9 disposition, independent of the attempt budget/window."""
+    return select(HistoricalCompletionAttempt.id).where(
+        HistoricalCompletionAttempt.signal_id == signal_id,
+        HistoricalCompletionAttempt.outcome == ENTRY_REJECTED,
+    ).exists()
+
+
+def _entry_rejection(signal_id):
+    return {"signal_id": signal_id, "status": ENTRY_REJECTED, "new_events": 0,
+            "reason": HistoricalValidationReason.ENTRY_IMPLAUSIBLE.value}
+
+
 class SimulationCompletionService:
     """Selects open simulations, completes them through the one evaluator, and reports counts."""
 
@@ -80,7 +97,7 @@ class SimulationCompletionService:
         """The newest `cap` signals whose simulation has no terminal outcome yet, oldest-candidate first.
 
         Signals without an approved market are returned separately and do not take an evaluation slot.
-        Open means: no SL event and not all targets hit. A signal with no events at all is open too
+        Open means: no SL, not all targets hit, and no durable entry rejection. A signal with no events can be open
         (nobody ever pressed it; the completion runs from its decision timestamp). A signal that
         already spent its attempt budget (ATTEMPT_LIMIT_24H attempts inside the last 24 hours) waits
         for the budget to reopen: no expiry, no inferred outcome, just no repeated attempt.
@@ -94,9 +111,10 @@ class SimulationCompletionService:
                 .group_by(HistoricalCompletionAttempt.signal_id)
             ).all()
             exhausted = {signal_id for signal_id, count in rows if count >= ATTEMPT_LIMIT_24H}
-        candidates = session.execute(
-            select(HistoricalSignal).order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
-        ).scalars().all()
+        candidates = session.scalars(
+            select(HistoricalSignal).where(~entry_rejected_clause(HistoricalSignal.id))
+            .order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
+        ).all()
         picked, unproven = [], []
         for signal in candidates:
             if signal.id in exhausted:
@@ -113,6 +131,47 @@ class SimulationCompletionService:
             if len(picked) >= cap:
                 break
         return picked, unproven
+
+    def _has_explicit_market_at_decision(self, session, signal, market):
+        """Verify the original source revision, not a current market column or an inferred label."""
+        from .claimed_post_time import SOURCE_FORWARD
+        from .historical_ai_first_adapter import stated_market
+
+        root, revision, draft = HistoricalSignalMaterialization, HistoricalMessageRevision, HistoricalRecommendationDraft
+        roots = session.execute(
+            select(root, revision, draft)
+            .join(revision, revision.id == root.revision_id).join(draft, draft.id == root.draft_id)
+            .where(root.signal_id == signal.id, root.related_materialization_id.is_(None)).limit(2)
+        ).all()
+        if len(roots) != 1:
+            return False
+        original, source, accepted = roots[0]
+        decision = self.replay._utc(signal.decision_timestamp)
+        provenance = original.provenance_json
+        if (original.evidence_id != signal.evidence_id or source.evidence_id != signal.evidence_id
+                or accepted.revision_id != source.id or accepted.status != 'ACCEPTED'
+                or accepted.draft_kind != 'NEW_RECOMMENDATION' or original.materialization_kind != 'NEW_RECOMMENDATION'
+                or source.revision_number != 1 or source.source_timestamp is None
+                or self.replay._utc(source.source_timestamp) != decision
+                or self.replay._utc(original.source_timestamp) != decision
+                or (source.source_edit_date is not None and self.replay._utc(source.source_edit_date) > decision)
+                or not isinstance(provenance, dict) or provenance.get('decision_time_source') != SOURCE_FORWARD):
+            return False
+        chain = accepted.evidence_chain_json
+        projection = chain.get('semantic_materialization') if isinstance(chain, dict) else None
+        if not isinstance(projection, dict) or projection.get('status') != 'SUCCESS':
+            return False
+        resolution, canonical = projection.get('market_resolution'), projection.get('canonical')
+        if (not isinstance(resolution, dict) or not isinstance(canonical, dict)
+                or resolution.get('source') != 'EXPLICIT' or resolution.get('stated_in') not in ('TEXT', 'CAPTION')
+                or resolution.get('note') or projection.get('conflicting_fields')
+                or 'market' in (projection.get('image_disagreement') or [])
+                or str(resolution.get('value') or '').upper() != market
+                or str(canonical.get('market') or '').upper() != market):
+            return False
+        # The projection is not authority by itself. The immutable source text on that exact
+        # original revision must independently name this one market, not both or neither.
+        return stated_market(source.raw_text) == market
 
     @staticmethod
     def _allows_spot_fallback(signal, market):
@@ -158,7 +217,7 @@ class SimulationCompletionService:
         worker sees it under the row lock and refuses instead of double-writing. The check is on
         committed ledger rows, so it holds across processes and restarts; the advisory lock remains
         the cooperative fast path that keeps overlapping workers from fetching at all. The manual
-        press (ledger_attempt=False) is an explicit authorized request: neither checked nor ledgered.
+        press (ledger_attempt=False) is not budgeted. Both paths persist a confirmed entry rejection once.
         A visit with no new candles evaluates nothing and is not an attempt: no ledger row."""
         from capitalguard.application.services.adaptive_historical_replay import LifecycleState
 
@@ -171,6 +230,8 @@ class SimulationCompletionService:
         )
         if locked is None:
             return {"signal_id": signal_id, "status": "MISSING", "new_events": 0}
+        if session.scalar(select(entry_rejected_clause(signal_id))):
+            return _entry_rejection(signal_id)
         signal, _entry, stop, levels = self.replay._signal_levels(session, signal_id)
         events = self._events(session, signal_id)
         if _terminal_reached(events, len(levels)):
@@ -218,10 +279,30 @@ class SimulationCompletionService:
             gap = [c for c in candles if self.replay._utc(c.open_time) >= start]
         if not gap:
             return {"signal_id": signal_id, "status": "OPEN", "new_events": 0}
-        new_events = self.replay.replay_candles(
-            session, signal_id=signal_id, candles=gap, replay_end=now, interval=INTERVAL,
-            fetched_at=now, initial_state=state,
+        # Only the typed pre-fill price guard can produce this terminal disposition. An assumed
+        # market or an unlabelled/mismatched series is not sufficient evidence for a durable refusal.
+        market = str(signal.market or "").upper()
+        proven_series = not events and market in {"FUTURES", "SPOT"} and all(
+            str(c.market or "").upper() == market
+            and str(c.asset or "").upper() == self.replay._provider_symbol(signal).upper()
+            for c in gap
         )
+        try:
+            with session.begin_nested():
+                new_events = self.replay.replay_candles(
+                    session, signal_id=signal_id, candles=gap, replay_end=now, interval=INTERVAL,
+                    fetched_at=now, initial_state=state,
+                )
+        except HistoricalSignalValidationError as exc:
+            if (exc.reason is not HistoricalValidationReason.ENTRY_IMPLAUSIBLE or not proven_series
+                    or not self._has_explicit_market_at_decision(session, signal, market)):
+                raise
+            # Undo evaluator work, keep the outer signal lock, then commit only the fixed audit
+            # outcome with the existing caller's transaction. No candle, execution or ranking event.
+            session.add(HistoricalCompletionAttempt(signal_id=signal_id, attempted_at=now,
+                                                     outcome=ENTRY_REJECTED))
+            session.flush()
+            return _entry_rejection(signal_id)
         closed = _terminal_reached(self._events(session, signal_id), len(levels))
         status = "CLOSED" if closed else "OPEN"
         if ledger_attempt:
