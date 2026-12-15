@@ -40,6 +40,15 @@ ATTEMPT_WINDOW = timedelta(hours=24)
 # Rounds are hourly. A committed attempt younger than this is the same logical round - or an
 # overlapping handoff after lock loss - and the later worker must refuse, not write again.
 ROUND_MIN_SPACING = timedelta(minutes=55)
+DEFERRED_DEADLINE = "DEFERRED_DEADLINE"   # audit outcome: picked, but the round ended before its market check
+TRANSPORT_RETRY_DEFERRED = "TRANSPORT_RETRY_DEFERRED"   # audit outcome: the group's transport retry did not fit
+# Durable ledger codes for deferrals (the ledger column is String(16), so the audit labels above
+# map to these compact codes). A deferral is NOT an attempt: it never spends the 24h attempt
+# budget and never triggers the round spacing. It exists so the next round reprioritizes on it.
+LEDGER_DEFERRED = "DEFERRED"
+LEDGER_RETRY_DEFERRED = "RETRY_DEFERRED"
+REAL_ATTEMPT_OUTCOMES = ("OPEN", "CLOSED", ENTRY_REJECTED)   # a market check actually happened
+DEFERRAL_LEDGER_OUTCOMES = (LEDGER_DEFERRED, LEDGER_RETRY_DEFERRED)
 # Cross-worker round admission: a PostgreSQL advisory lock on a dedicated pooled connection,
 # held for the whole sweep, so two overlapping sweeps (second process, restart overlap) can
 # never admit the same work. It dies with the connection on a crash.
@@ -78,18 +87,39 @@ def _entry_rejection(signal_id):
             "reason": HistoricalValidationReason.ENTRY_IMPLAUSIBLE.value}
 
 
-def _hourly_execution_order(picked: list, now: datetime) -> list:
-    """Rotate precedence only within the admitted set, including the leader of a shared fetch.
+def _starvation_key(signal_id, entry):
+    """Within the deferred: a never-served signal outranks a served-then-redeferred one;
+    ties go longest-waiting first (first deferral), then least-recently-served, then newest."""
+    last_attempt, first_deferral, _last_deferral = entry
+    if last_attempt is None:
+        return (0, first_deferral, -signal_id)
+    return (1, last_attempt, -signal_id)
 
-    New rounds must not restart at the same candidate when a prior group exhausted the round.
-    The UTC hourly slot keeps this deterministic across workers/restarts without a mutable cursor.
-    This grants first opportunity over consecutive hourly rounds with a stable cohort, not a
-    guarantee of a usable provider window, continued eligibility, or a future result.
+
+def _service_order(picked: list, history: dict) -> list:
+    """Order the admitted set by durable service history, most-starved first.
+
+    A signal a previous round picked but never reached (a ledgered deferral newer than its last
+    real attempt) leads, longest-waiting first; a signal with no ledger row at all (admitted for
+    the first time) is next, newest first; an already-served signal waits behind them,
+    least-recently-served first. This replaces the old hour-slot rotation: the rotation advanced
+    one position per round regardless of who was actually deferred, so a signal near the lead
+    could be re-served while a deferred one waited, and a fresh admission could shift the
+    alignment entirely. The deferral ledger is what makes the priority deterministic across
+    workers and restarts. First opportunity only: never a guarantee of a usable provider
+    window, continued eligibility, or a future result.
     """
-    if len(picked) < 2:
-        return picked
-    first = (int(now.timestamp()) // 3600) % len(picked)
-    return picked[first:] + picked[:first]
+    def key(item):
+        signal, _start, _market = item
+        entry = history.get(signal.id, (None, None, None))
+        last_attempt, _first_deferral, last_deferral = entry
+        if last_deferral is not None and (last_attempt is None or last_deferral > last_attempt):
+            return (0,) + _starvation_key(signal.id, entry)
+        if last_attempt is None:
+            return (1, None, -signal.id)
+        return (2, last_attempt, -signal.id)
+
+    return sorted(picked, key=key)
 
 
 class SimulationCompletionService:
@@ -110,30 +140,69 @@ class SimulationCompletionService:
             .all()
         )
 
+    def _service_history(self, session, signal_ids, now: datetime):
+        """(last real attempt, first deferral, last deferral) per signal inside the attempt window.
+
+        The deferral memory has the same bound as the attempt budget (ATTEMPT_WINDOW) and the
+        candidate scan below (CANDIDATE_POOL): a deferral older than 24 hours or a signal outside
+        the newest candidates no longer claims priority.
+        """
+        window_start = self.replay._utc(now) - ATTEMPT_WINDOW
+        real = HistoricalCompletionAttempt.outcome.in_(REAL_ATTEMPT_OUTCOMES)
+        defer = HistoricalCompletionAttempt.outcome.in_(DEFERRAL_LEDGER_OUTCOMES)
+        query = (
+            select(
+                HistoricalCompletionAttempt.signal_id,
+                func.max(HistoricalCompletionAttempt.attempted_at).filter(real),
+                func.min(HistoricalCompletionAttempt.attempted_at).filter(defer),
+                func.max(HistoricalCompletionAttempt.attempted_at).filter(defer),
+            )
+            .where(HistoricalCompletionAttempt.attempted_at >= window_start)
+            .group_by(HistoricalCompletionAttempt.signal_id)
+        )
+        if signal_ids is not None:
+            query = query.where(HistoricalCompletionAttempt.signal_id.in_(signal_ids))
+        return {signal_id: (last_attempt, first_deferral, last_deferral)
+                for signal_id, last_attempt, first_deferral, last_deferral in session.execute(query).all()}
+
     def open_signals(self, session, *, cap: int = CYCLE_CAP, now: datetime | None = None):
-        """Admit the newest `cap` eligible signals whose simulation has no terminal outcome yet.
+        """Admit up to `cap` eligible signals whose simulation has no terminal outcome yet.
 
         Signals without an approved market are returned separately and do not take an evaluation slot.
         Open means: no SL, not all targets hit, and no durable entry rejection. A signal with no events can be open
         (nobody ever pressed it; the completion runs from its decision timestamp). A signal that
-        already spent its attempt budget (ATTEMPT_LIMIT_24H attempts inside the last 24 hours) waits
+        already spent its attempt budget (ATTEMPT_LIMIT_24H real attempts inside the last 24 hours) waits
         for the budget to reopen: no expiry, no inferred outcome, just no repeated attempt.
+
+        Admission order: a signal a previous round picked but never reached (ledgered deferral,
+        same bounded memory as the budget) is admitted first, longest-waiting first, so cohort
+        growth cannot push it out of the next round; the remaining slots keep the owner-defined
+        newest-first order.
         """
-        exhausted = set()
+        exhausted, deferred_first = set(), []
         if now is not None:
             window_start = self.replay._utc(now) - ATTEMPT_WINDOW
             rows = session.execute(
                 select(HistoricalCompletionAttempt.signal_id, func.count())
-                .where(HistoricalCompletionAttempt.attempted_at >= window_start)
+                .where(HistoricalCompletionAttempt.attempted_at >= window_start,
+                       HistoricalCompletionAttempt.outcome.in_(REAL_ATTEMPT_OUTCOMES))
                 .group_by(HistoricalCompletionAttempt.signal_id)
             ).all()
             exhausted = {signal_id for signal_id, count in rows if count >= ATTEMPT_LIMIT_24H}
+            for signal_id, entry in self._service_history(session, None, now).items():
+                last_attempt, _first_deferral, last_deferral = entry
+                if last_deferral is not None and (last_attempt is None or last_deferral > last_attempt):
+                    deferred_first.append((_starvation_key(signal_id, entry), signal_id))
+            deferred_first.sort()
         candidates = session.scalars(
             select(HistoricalSignal).where(~entry_rejected_clause(HistoricalSignal.id))
             .order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
         ).all()
+        by_id = {signal.id: signal for signal in candidates}
+        ordered = [by_id.pop(signal_id) for _key, signal_id in deferred_first if signal_id in by_id]
+        ordered.extend(signal for signal in candidates if signal.id in by_id)
         picked, unproven = [], []
-        for signal in candidates:
+        for signal in ordered:
             if signal.id in exhausted:
                 continue
             events = self._events(session, signal.id)
@@ -261,7 +330,8 @@ class SimulationCompletionService:
             recent = (
                 session.query(HistoricalCompletionAttempt)
                 .filter(HistoricalCompletionAttempt.signal_id == signal_id,
-                        HistoricalCompletionAttempt.attempted_at >= window_start)
+                        HistoricalCompletionAttempt.attempted_at >= window_start,
+                        HistoricalCompletionAttempt.outcome.in_(REAL_ATTEMPT_OUTCOMES))
                 .all()
             )
             if len(recent) >= ATTEMPT_LIMIT_24H:
@@ -339,6 +409,11 @@ class SimulationCompletionService:
         recorded only when its own transaction commits, so a provider failure never burns budget;
         no item is retried inside the round; and once the round is ROUND_TIME_CAP_SECONDS old the
         sweep stops starting new work - provider waits already in flight are honored, never cut.
+
+        Fair scheduling (2026-12-16): a picked signal the round never reached is ledgered as a
+        deferral (a durable, non-budgeted disposition) and the next round's admission and
+        execution order put ledgered-deferred signals first, so a picked signal cannot be
+        deferred round after round without its market check while fresher work goes ahead.
         The manual button calls complete_one directly: an explicit authorized request (the batch
         owner's own card, enforced by the caller's ownership check), unbounded by the sweep budget
         and never ledgered here.
@@ -399,16 +474,40 @@ class SimulationCompletionService:
         if audit_records is not None:
             audit_records.append(("q9 selection: round=%s picked=%s", round_at,
                                   ",".join(map(str, picked_ids)) or "none"))
-        recorded = set()
+        recorded: set[int] = set()
+        fetched: set[int] = set()
+        noledger: set[int] = set()
+        # Per-stage attribution: the round's cumulative seconds in market-data fetches versus
+        # per-item evaluation/commits. Every evidence line carries the split, so a deferred
+        # signal's line names the phase the round was consumed in (stage=FETCH when no candles
+        # for its series ever arrived, stage=COMPLETE when its fetch landed but the round ended before its evaluation). Timings only.
+        elapsed = {"fetch": 0.0, "eval": 0.0}
 
-        def observe(signal_id, explicit_market, outcome):
+        def observe(signal_id, explicit_market, outcome, stage):
+            recorded.add(signal_id)
             if audit_records is not None:
-                audit_records.append(("q9 evidence: round=%s signal=%d explicit_market=%s outcome=%s",
-                                      round_at, signal_id, explicit_market, outcome))
-                recorded.add(signal_id)
+                audit_records.append((
+                    "q9 evidence: round=%s signal=%d explicit_market=%s outcome=%s stage=%s fetch_s=%.1f eval_s=%.1f",
+                    round_at, signal_id, explicit_market, outcome, stage,
+                    elapsed["fetch"], elapsed["eval"]))
 
+        def record_deferrals(signal_ids, outcome):
+            """Durable, non-budgeted deferral disposition: what the next round reprioritizes on.
+
+            Written only by this sweep (the completion owner); the manual press never ledgers a
+            deferral, and these rows never feed the attempt budget or the round spacing.
+            """
+            for deferred_id in signal_ids:
+                session.add(HistoricalCompletionAttempt(signal_id=deferred_id, attempted_at=now, outcome=outcome))
+            try:
+                session.commit()
+            except Exception as exc:   # the evidence line still drains; the next round just cannot see it
+                session.rollback()
+                log.warning("q9 sweep: deferral ledger commit failed: %s", type(exc).__name__)
+
+        history = self._service_history(session, picked_ids, now)
         groups: dict[tuple[str, str, bool], list] = {}
-        for signal, start, stated_or_assumed_market in _hourly_execution_order(picked, now):
+        for signal, start, stated_or_assumed_market in _service_order(picked, history):
             market = str(stated_or_assumed_market).upper()
             key = (self.replay._provider_symbol(signal), market, self._allows_spot_fallback(signal, market))
             groups.setdefault(key, []).append((signal, start))
@@ -418,29 +517,40 @@ class SimulationCompletionService:
             if self._clock() - round_started >= ROUND_TIME_CAP_SECONDS:
                 break   # round budget spent: the rest wait for the next cycle, untouched
             earliest = min(start for _signal, start in items)
+            fetch_started = self._clock()
             try:
                 candles = self._fetch_gap(session, items[0][0], start=earliest, end=now, provider=provider)
             except _RoundTransportRetryDoesNotFit:
+                elapsed["fetch"] += self._clock() - fetch_started
                 # This fetch did not finish. Do not replay a partial prefix or charge a budget slot.
+                record_deferrals([item.id for item, _ in items], LEDGER_RETRY_DEFERRED)
                 for item, _ in items:
-                    observe(item.id, "NOT_CHECKED", "TRANSPORT_RETRY_DEFERRED")
+                    observe(item.id, "NOT_CHECKED", TRANSPORT_RETRY_DEFERRED, "FETCH")
                 continue
             except _RoundDeadlineReached:
-                # Do not replay a truncated window, charge an attempt, or switch markets.
+                elapsed["fetch"] += self._clock() - fetch_started
+                # Do not replay a truncated window, charge an attempt, or switch markets. This
+                # group's fetch itself consumed the round: the evidence line says so, but it
+                # earns no deferral priority - the signals that never got any budget lead next.
+                noledger.update(item.id for item, _ in items)
                 log.info("q9 sweep: round deadline reached before market-data request; remaining work deferred")
                 break
             except Exception as exc:
+                elapsed["fetch"] += self._clock() - fetch_started
                 log.warning("q9 sweep: provider failed for %s/%s: %s", _symbol, _market, type(exc).__name__)
                 results.extend({"signal_id": s.id, "status": "PROVIDER_FAILED", "new_events": 0} for s, _st in items)
                 for item, _ in items:
-                    observe(item.id, "NOT_CHECKED", "PROVIDER_FAILED")
+                    observe(item.id, "NOT_CHECKED", "PROVIDER_FAILED", "FETCH")
                 continue
+            elapsed["fetch"] += self._clock() - fetch_started
+            fetched.update(item.id for item, _ in items)
             for signal, start in items:
                 if self._clock() - round_started >= ROUND_TIME_CAP_SECONDS:
                     break
                 signal_id = signal.id  # retain the ID before commit/rollback can expire the row
                 sweep_evidence = {"explicit_market": "NOT_CHECKED"}
                 commit_started = False
+                item_started = self._clock()
                 try:
                     result = self.complete_one(
                         session, signal_id=signal_id, now=now, candles=candles, ledger_attempt=True,
@@ -456,8 +566,15 @@ class SimulationCompletionService:
                     log.warning("q9 sweep: completion failed for signal %s: %s%s", signal_id, type(exc).__name__, reason_field)
                     results.append({"signal_id": signal_id, "status": "FAILED", "new_events": 0})
                     audit_outcome = "COMMIT_UNCONFIRMED" if commit_started else "FAILED"
-                observe(signal_id, sweep_evidence["explicit_market"], audit_outcome)
-        for signal_id in picked_ids:
-            if signal_id not in recorded:
-                observe(signal_id, "NOT_CHECKED", "DEFERRED_DEADLINE")
+                finally:
+                    elapsed["eval"] += self._clock() - item_started
+                observe(signal_id, sweep_evidence["explicit_market"], audit_outcome, "COMPLETE")
+        remaining = [signal_id for signal_id in picked_ids if signal_id not in recorded]
+        if remaining:
+            deferrable = [signal_id for signal_id in remaining if signal_id not in noledger]
+            if deferrable:
+                record_deferrals(deferrable, LEDGER_DEFERRED)
+            for signal_id in remaining:
+                observe(signal_id, "NOT_CHECKED", DEFERRED_DEADLINE,
+                        "COMPLETE" if signal_id in fetched else "FETCH")
         return results

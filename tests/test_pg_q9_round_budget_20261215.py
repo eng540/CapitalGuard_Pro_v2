@@ -13,6 +13,7 @@ import requests
 
 from capitalguard.application.services.simulation_completion_service import (
     ATTEMPT_LIMIT_24H,
+    LEDGER_DEFERRED,
     ROUND_TIME_CAP_SECONDS,
     SimulationCompletionService,
 )
@@ -65,7 +66,7 @@ def test_provider_failure_ledgers_nothing_and_retries_nothing_in_round(s):
 def test_round_time_cap_stops_starting_new_work(s):
     sigs = [_signal(s, 64 + i, asset=f"A{i}USDT") for i in range(3)]   # distinct symbols: one group each
     provider = _Provider([_c(PUB + M, 101, 105)])
-    ticks = iter([0.0, 0.0, 0.0])                                 # round start + first group checks, then the round is spent
+    ticks = iter([0.0] * 7)  # round start, group boundary, fetch bracket, item bracket; then the round is spent
     svc = SimulationCompletionService(clock=lambda: next(ticks, ROUND_TIME_CAP_SECONDS + 1))
     out = svc.sweep(s, now=PUB + 2 * M, provider=provider)
     assert len(out) == 1                                               # one group started, the rest untouched
@@ -73,7 +74,9 @@ def test_round_time_cap_stops_starting_new_work(s):
     waiting = [sig for sig in sigs if sig.id not in done]
     assert len(waiting) == 2
     for sig in waiting:
-        assert _events(s, sig.id) == [] and _attempts(s, sig.id) == []
+        assert _events(s, sig.id) == []
+        rows = _attempts(s, sig.id)
+        assert [r.outcome for r in rows] == [LEDGER_DEFERRED]          # deferred durably, never a real attempt
 
 
 def test_manual_complete_one_is_an_authorized_request_outside_the_budget(s):
@@ -268,7 +271,7 @@ def test_scheduled_round_stops_new_http_sends_at_deadline(s, monkeypatch, first_
     out = SimulationCompletionService(clock=lambda: monotonic_now).sweep(s, now=PUB + 1002 * M)
     assert len(outbound) == 1
     assert out == []
-    assert _events(s, sig.id) == [] and _attempts(s, sig.id) == []
+    assert _events(s, sig.id) == [] and _attempts(s, sig.id) == []   # its own fetch spent the round: no attempt, no deferral credit
 
 
 def test_manual_completion_does_not_inherit_the_scheduled_http_deadline(s, monkeypatch):
