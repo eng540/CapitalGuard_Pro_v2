@@ -74,18 +74,34 @@ class NativeSpotSequenceDispatch:
             await asyncio.wait((writer,))
 
     def acceptance_order_verified_any(self):
-        """True only when at least one paper case carries a durable acceptance-order marker
-        matching its current acceptance revision. Read-side aggregation for /ready; never a write."""
+        """True only for a durable v2 marker with full sequence-path provenance: by-sequence
+        origin, fence matching the stored sequence_fence, revision matching the current
+        acceptance, AND a committed lifecycle event carrying the same revision and the
+        marker's recorded effect sequence (event type must match unless EXIT_BATCH).
+        Legacy markers without 'v' never count. Read-side aggregation; never a write."""
         from sqlalchemy import select
-        from capitalguard.infrastructure.db.models import Recommendation
+        from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
 
+        progress = Recommendation.native_entry_progress
+        marker = progress['acceptance_order']
+        effect_kind = marker['effect']['event'].as_string()
+        matching_event = select(RecommendationEvent.id).where(
+            RecommendationEvent.recommendation_id == Recommendation.id,
+            RecommendationEvent.event_data['revision'].as_string() == Recommendation.native_acceptance_revision,
+            RecommendationEvent.event_data['sequence'].as_string() == marker['effect']['sequence'].as_string(),
+            ((effect_kind == 'EXIT_BATCH') & (RecommendationEvent.event_type == 'FINAL_CLOSE'))
+            | ((effect_kind != 'EXIT_BATCH') & (RecommendationEvent.event_type == effect_kind)),
+        ).exists()
         with self.read_scope() as session:
             self._bound_transaction(session)
             row = session.execute(
                 select(Recommendation.id).where(
                     Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
-                    Recommendation.native_entry_progress['acceptance_order']['revision'].as_string()
-                    == Recommendation.native_acceptance_revision,
+                    marker['v'].as_string() == '2',
+                    marker['by_sequence'].as_string() == 'true',
+                    marker['revision'].as_string() == Recommendation.native_acceptance_revision,
+                    marker['fence_sequence'].as_string() == progress['sequence_fence']['point']['sequence'].as_string(),
+                    matching_event,
                 ).limit(1)).first()
             return row is not None
 
@@ -159,20 +175,8 @@ class NativeSpotSequenceDispatch:
                                                          evidence_item_id=item_id, stored=stored,
                                                          window=window, points=suffix,
                                                          paper_analyst=self.paper_analyst)
-                # Persist the per-case acceptance-order proof in the same fenced transaction:
-                # the exact fence was re-proven on a later contiguous page and this writer
-                # held the gate claim. The /ready indicator reads only these durable markers.
-                # Skip the marker if the stage's refresh showed the case no longer matches.
-                from capitalguard.infrastructure.db.models import RecommendationStatusEnum as _RSE
-                if (rec.status in (_RSE.PENDING, _RSE.ACTIVE)
-                        and rec.native_acceptance_revision == revision):
-                    updated = dict(rec.native_entry_progress or {})
-                    updated['acceptance_order'] = {
-                        'revision': revision,
-                        'fence_sequence': stored.original.prior.sequence,
-                        'verified_through': window.through,
-                    }
-                    rec.native_entry_progress = updated
+                # The acceptance-order marker is written inside stage_native_stage_b only
+                # on an explicit staged outcome under its lock; a rejection writes nothing.
         except SQLAlchemyError:
             # A conflicting or unavailable row must not stop another acceptance.
             return

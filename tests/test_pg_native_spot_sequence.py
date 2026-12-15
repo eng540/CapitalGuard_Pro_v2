@@ -91,18 +91,215 @@ def test_acceptance_order_marker_persists_per_case_and_aggregates(factory):
     # Fence bound only; no later contiguous page yet, so no marker.
     assert owner().acceptance_order_verified_any() is False
     later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    # First pass performs the structural bind (a no-effect outcome): no marker.
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), later))
+    with factory() as session:
+        bound = session.get(Recommendation, rid).native_entry_progress
+    assert 'cut' in bound and 'acceptance_order' not in bound
+    assert owner().acceptance_order_verified_any() is False
+    # Second pass stages the activation effect: the v2 marker lands, tied to the event.
     restarted = owner()
     asyncio.run(restarted.apply(restarted.snapshot(), later))
     with factory() as session:
         progress = session.get(Recommendation, rid).native_entry_progress
-    assert progress['acceptance_order']['revision'] == revision
-    assert progress['acceptance_order']['fence_sequence'] == 10
-    assert progress['acceptance_order']['verified_through'] == 13
+    marker = progress['acceptance_order']
+    assert marker['v'] == 2 and marker['revision'] == revision
+    assert marker['fence_sequence'] == 10 and marker['verified_through'] == 13
+    assert marker['effect'] == {'event': 'ACTIVATED', 'sequence': 13}
     assert owner().acceptance_order_verified_any() is True
+    # An ACTIVE no-effect replay of the same page changes nothing and keeps one marker.
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), later))
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress == progress
+    # A legacy-shaped marker (no 'v', the brief #731 dispatch write) never counts.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        legacy = {k: v for k, v in rec.native_entry_progress.items()}
+        legacy['acceptance_order'] = {k: v for k, v in marker.items() if k != 'v'}
+        rec.native_entry_progress = legacy
+    assert owner().acceptance_order_verified_any() is False
+    # An unrelated event on the same revision cannot satisfy the aggregation: the
+    # recorded effect sequence must match a committed event.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        rec.native_entry_progress = {**rec.native_entry_progress,
+                                     'acceptance_order': {**marker, 'effect': {'event': 'ACTIVATED', 'sequence': 12}}}
+    assert owner().acceptance_order_verified_any() is False
+    # Non-sequence provenance never counts for this indicator.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        rec.native_entry_progress = {**rec.native_entry_progress,
+                                     'acceptance_order': {**marker, 'by_sequence': False}}
+    assert owner().acceptance_order_verified_any() is False
     # A marker whose revision no longer matches the current acceptance does not count.
     with factory.begin() as session:
         rec = session.get(Recommendation, rid)
+        rec.native_entry_progress = {**rec.native_entry_progress, 'acceptance_order': marker}
         rec.native_acceptance_revision = revision + '-moved'
+    assert owner().acceptance_order_verified_any() is False
+
+
+def test_genuine_pending_and_active_rejections_write_nothing(factory):
+    rid = _accept(factory, paper=True)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    def progress():
+        with factory() as session:
+            return session.get(Recommendation, rid).native_entry_progress
+
+    def event_count():
+        from capitalguard.infrastructure.db.models import RecommendationEvent
+        with factory() as session:
+            return session.query(RecommendationEvent).filter_by(recommendation_id=rid).count()
+
+    # PENDING, a conflicting page after the fence bind: rejected, no effect, no new events.
+    baseline = event_count()
+    early = (_point(9, '97'), _point(10, '100'))
+    first = owner()
+    asyncio.run(first.apply(first.snapshot(), early))
+    bound = progress()
+    asyncio.run(owner().apply(owner().snapshot(), (_point(10, '99'), _point(11, '97'), _point(12, '103'))))
+    assert progress() == bound and event_count() == baseline
+    # Activate through the real two-pass flow.
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    for _ in range(2):
+        restarted = owner()
+        asyncio.run(restarted.apply(restarted.snapshot(), later))
+    assert event_count() == baseline + 1
+    settled = progress()
+    # ACTIVE, a malformed page (gap at the consumed checkpoint): rejected, no new event.
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), (*early, _point(11, '103'), _point(13, '105'))))
+    assert progress() == settled and event_count() == baseline + 1
+
+
+
+def test_rejection_leaves_state_without_acceptance_order_marker(factory):
+    rid = _accept(factory, paper=True)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    def progress():
+        with factory() as session:
+            return session.get(Recommendation, rid).native_entry_progress
+
+    first = owner()
+    frozen = first.snapshot()
+    early = (_point(9, '97'), _point(10, '100'))
+    asyncio.run(first.apply(frozen, early))
+    bound = progress()
+    assert 'acceptance_order' not in bound
+    # The case moves out of scope before the later page arrives: the stage must reject
+    # and leave every stored field, including the absence of the marker, unchanged.
+    with factory.begin() as session:
+        session.get(Recommendation, rid).status = RecommendationStatusEnum.CLOSED
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    restarted = owner()
+    asyncio.run(restarted.apply(((rid, revision),), later))
+    assert progress() == bound
+    assert owner().acceptance_order_verified_any() is False
+
+
+
+def test_exit_marker_names_the_committed_close_not_the_page_end(factory):
+    rid = _accept(factory, paper=True)  # LONG Spot: entry 100, stop 90, TP1 120
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    early = (_point(9, '97'), _point(10, '100'))
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    asyncio.run(owner().apply(owner().snapshot(), early))
+    for _ in range(2):
+        restarted = owner()
+        asyncio.run(restarted.apply(restarted.snapshot(), later))
+    # Stop 90 is crossed at sequence 15; the page runs on to 16.
+    exit_page = (*later, _point(14, '99'), _point(15, '89'), _point(16, '95'))
+    restarted = owner()
+    asyncio.run(restarted.apply(restarted.snapshot(), exit_page))
+    with factory() as session:
+        progress = session.get(Recommendation, rid).native_entry_progress
+    marker = progress['acceptance_order']
+    assert marker['effect'] == {'event': 'EXIT_BATCH', 'sequence': 15}
+    assert marker['verified_through'] == 16
+    assert owner().acceptance_order_verified_any() is True
+    # A same-sequence event that is not a close cannot satisfy EXIT_BATCH: the
+    # ACTIVATED event sits at 13 with the same revision.
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        rec.native_entry_progress = {**rec.native_entry_progress,
+                                     'acceptance_order': {**marker, 'effect': {'event': 'EXIT_BATCH', 'sequence': 13}}}
+    assert owner().acceptance_order_verified_any() is False
+
+
+def test_scope_rejection_under_lock_writes_nothing_and_no_event(factory):
+    rid = _accept(factory, paper=True)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    def progress():
+        with factory() as session:
+            return session.get(Recommendation, rid).native_entry_progress
+
+    def event_count():
+        from capitalguard.infrastructure.db.models import RecommendationEvent
+        with factory() as session:
+            return session.query(RecommendationEvent).filter_by(recommendation_id=rid).count()
+
+    early = (_point(9, '97'), _point(10, '100'))
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    asyncio.run(owner().apply(owner().snapshot(), early))
+    bound = progress()
+    baseline = event_count()
+    # The case leaves the sequence scope before the well-formed page arrives.
+    with factory.begin() as session:
+        session.get(Recommendation, rid).native_order_kind = 'LIMIT'
+    restarted = owner()
+    asyncio.run(restarted.apply(((rid, revision),), later))
+    assert progress() == bound
+    assert event_count() == baseline
     assert owner().acceptance_order_verified_any() is False
 
 
