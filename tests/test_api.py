@@ -9,6 +9,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123:fake_token")
 os.environ.setdefault("ENV", "test")
 
+from capitalguard.interfaces.api import main as api_main
 from capitalguard.interfaces.api.main import app
 
 
@@ -46,7 +47,12 @@ def test_liveness_is_available_before_external_dependencies_start(client: TestCl
     assert response.json() == {"status": "ok", "runtime_status": "starting"}
 
 
-def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestClient):
+def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestClient, monkeypatch):
+    # A previous ready request can have filled the cache; starting must still report unknown.
+    monkeypatch.setattr(api_main, "_STUCK_CACHE", {
+        "value": 0, "left": 2, "dup_events": 0, "shadow_stuck": 1,
+        "at": None, "running": True,
+    })
     app.state.runtime_status = "starting"
     app.state.ready = False
     app.state.ptb_app = None

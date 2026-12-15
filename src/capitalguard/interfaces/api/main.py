@@ -646,8 +646,9 @@ def readiness_check():
         }
         spot_red = spot_blind
     feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_feed_enabled() else None))
+    startup_complete = bool(app.state.ready)
     checks = {
-        "startup_complete": bool(app.state.ready),
+        "startup_complete": startup_complete,
         "telegram": bool(app.state.ptb_app),
         "services": bool(app.state.services),
         "background_tasks": sorted(app.state.degraded_tasks),
@@ -664,12 +665,12 @@ def readiness_check():
         "alert_feed_blind": feed_blind,
         **spot_checks,
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
-        "historical_stuck_receipts": _stuck_receipt_count(),
-        "historical_ai_left_receipts": _STUCK_CACHE.get("left"),
+        "historical_stuck_receipts": _stuck_receipt_count() if startup_complete else None,
+        "historical_ai_left_receipts": _STUCK_CACHE.get("left") if startup_complete else None,
         # Informational: single-fire trade events recorded twice for one trade in 7 days (0 = healthy). Counts only.
-        "duplicate_trade_events_7d": _STUCK_CACHE.get("dup_events"),
+        "duplicate_trade_events_7d": _STUCK_CACHE.get("dup_events") if startup_complete else None,
         # Informational (F-44): recommendations still shadow (unmonitored) 15+ minutes after creation (0 = healthy). Counts only.
-        "stuck_shadow_recommendations": _STUCK_CACHE.get("shadow_stuck"),
+        "stuck_shadow_recommendations": _STUCK_CACHE.get("shadow_stuck") if startup_complete else None,
         # Informational: plan-meter lock waits that timed out and failed open since process start (0 = healthy; always 0
         # while PLAN_LIMITS_ENFORCED is false). Count only.
         "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
