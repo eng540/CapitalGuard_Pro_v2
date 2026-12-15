@@ -32,6 +32,7 @@ def test_gate_keeps_its_contract_and_logs_only_fixed_transitions(caplog, fault, 
         assert (gate.claim() is not None) is matched
     assert [r.getMessage() for r in caplog.records if r.name == log.name] == [
         f'native_spot gate operation=claim outcome={expected}',
+        *(['native_spot gate operation=post_nonmatch_snapshot outcome=row_missing'] if fault == 'no_match' else []),
     ]
 
 

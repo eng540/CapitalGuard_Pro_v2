@@ -175,3 +175,38 @@ async def test_unconfirmed_observation_handoff_never_contacts_provider(gate, mon
     owner = LiveSpotEvidenceOwner(gate)
     assert not await owner.probe_once(None)
     assert owner.diagnostics()['native_spot_probe_attempts'] == 0
+
+
+@pytest.mark.parametrize('shape,expected', [
+    ('DELETE FROM native_spot_probe_gate WHERE id=1', 'row_missing'),
+    ("UPDATE native_spot_probe_gate SET not_before=clock_timestamp()+interval '1 day' WHERE id=1", 'provider_cooldown'),
+    ("UPDATE native_spot_probe_gate SET claim='fixture-secret' WHERE id=1", 'unbounded_claim'),
+    ("UPDATE native_spot_probe_gate SET claim='fixture-secret', claim_expires_at=clock_timestamp()+interval '1 day' WHERE id=1", 'bounded_claim'),
+])
+def test_committed_nonmatch_snapshot_is_read_only_and_never_promotes_attempt(gate, caplog, monkeypatch, shape, expected):
+    import logging
+    from capitalguard.infrastructure.db.native_spot_probe_gate import log
+
+    def contents():
+        with gate.engine.connect() as c:
+            return c.execute(text('SELECT * FROM native_spot_probe_gate')).all()
+
+    with gate.engine.begin() as c:
+        c.execute(text(shape))
+    before = contents()
+    calls = []
+    read = gate._read_nonmatch_snapshot
+
+    def recorded():
+        calls.append(True)
+        return read()
+
+    monkeypatch.setattr(gate, "_read_nonmatch_snapshot", recorded)
+    with caplog.at_level(logging.INFO, logger=log.name):
+        assert gate.claim() is None
+        assert gate.claim() is None
+    assert contents() == before and len(calls) == 1
+    assert [r.message for r in caplog.records if r.name == log.name] == [
+        'native_spot gate operation=claim outcome=committed_no_match',
+        f'native_spot gate operation=post_nonmatch_snapshot outcome={expected}',
+    ]

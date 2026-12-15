@@ -1,5 +1,6 @@
 """A durable admission gate for one credential-free market data probe."""
 import logging
+import time
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -9,8 +10,26 @@ from sqlalchemy.exc import SQLAlchemyError
 log = logging.getLogger("uvicorn.error.capitalguard.native_spot")
 
 
+_NONMATCH_SNAPSHOT = text("""
+    SELECT CASE
+      WHEN claim IS NOT NULL AND claim_expires_at IS NULL THEN
+        CASE WHEN not_before > statement_timestamp() THEN 'unbounded_claim_and_cooldown' ELSE 'unbounded_claim' END
+      WHEN claim IS NOT NULL AND claim_expires_at > statement_timestamp() THEN
+        CASE WHEN not_before > statement_timestamp() THEN 'bounded_claim_and_cooldown' ELSE 'bounded_claim' END
+      WHEN not_before > statement_timestamp() THEN 'provider_cooldown'
+      ELSE 'eligible_on_read'
+    END
+    FROM native_spot_probe_gate WHERE id = 1
+""")
+_SNAPSHOT_STATES = frozenset({
+    'unbounded_claim_and_cooldown', 'unbounded_claim', 'bounded_claim_and_cooldown',
+    'bounded_claim', 'provider_cooldown', 'eligible_on_read',
+})
+
+
 class PostgresSpotProbeGate:
     CLAIM_SECONDS = 120
+    NONMATCH_SNAPSHOT_INTERVAL_SECONDS = 300
     # Bounded observation hold: an in-flight or ambiguous provider outcome bars any
     # takeover for the full window, but a dead process's claim recovers automatically.
     OBSERVATION_HOLD_SECONDS = 3600
@@ -18,6 +37,7 @@ class PostgresSpotProbeGate:
     def __init__(self, engine):
         self.engine = engine
         self._last_log_outcome = {}
+        self._next_nonmatch_snapshot = 0.0
 
     def _report(self, operation, outcome):
         # One entry per transition and operation, rather than a recurring
@@ -43,7 +63,28 @@ class PostgresSpotProbeGate:
             self._report(operation, 'commit_unconfirmed' if awaiting_commit else 'sql_failed_before_commit')
             return False
         self._report(operation, 'committed_match' if changed == 1 else 'committed_no_match')
+        if operation == 'claim' and changed != 1:
+            now = time.monotonic()
+            if now >= self._next_nonmatch_snapshot:
+                self._next_nonmatch_snapshot = now + self.NONMATCH_SNAPSHOT_INTERVAL_SECONDS
+                self._report('post_nonmatch_snapshot', self._read_nonmatch_snapshot())
+        elif operation == 'claim' and changed == 1:
+            self._last_log_outcome.pop('post_nonmatch_snapshot', None)
         return changed == 1
+
+    def _read_nonmatch_snapshot(self):
+        # A separate read-only transaction cannot change admission, even if it
+        # sees a different state from the UPDATE. Never log persisted values.
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text('SET TRANSACTION READ ONLY'))
+                conn.execute(text("SET LOCAL lock_timeout = '100ms'"))
+                conn.execute(text("SET LOCAL statement_timeout = '500ms'"))
+                state = conn.execute(_NONMATCH_SNAPSHOT).scalar_one_or_none()
+        except SQLAlchemyError:
+            return 'read_unavailable'
+        return ('row_missing' if state is None else state if isinstance(state, str) and state in _SNAPSHOT_STATES
+                else 'read_unavailable')
 
     def claim(self):
         claim = uuid4().hex
