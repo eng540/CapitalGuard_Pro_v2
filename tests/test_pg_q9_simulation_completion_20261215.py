@@ -146,3 +146,30 @@ def test_same_series_signals_share_one_grouped_fetch(s):
     assert provider.calls[0]["start"] == PUB                         # the union window starts at the earliest need
     assert [e.event_type for e in _events(s, a.id)] == ["ACTIVATED", "SL"]     # activated: the stop candle closes it
     assert _events(s, b.id) == []                                    # pending: a stop before the entry is not a trade
+
+
+def test_assumed_market_fallback_cannot_supply_explicit_futures(s, monkeypatch):
+    from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+
+    explicit = _signal(s, 61, activated=True)
+    assumed = _signal(s, 62, activated=True)
+    assumed.market = None
+    s.flush()
+    service = SimulationCompletionService()
+    monkeypatch.setattr(service.replay, '_assumed_market_policy', lambda: 'FUTURES')
+
+    class Provider(_Provider):
+        def fetch(self, **kw):
+            self.calls.append(kw['market'].upper())
+            if kw['market'].upper() == 'FUTURES':
+                raise HistoricalMarketProviderError('futures unavailable')
+            return [MarketCandle('BTCUSDT', 'SPOT', PUB + 2 * M,
+                                 D('95'), D('96'), D('89'), D('90'), D('1'), 't')], 'fixture'
+
+    provider = Provider()
+    results = service.sweep(s, now=PUB + 3 * M, provider=provider)
+    assert {r['signal_id']: r['status'] for r in results} == {
+        assumed.id: 'CLOSED', explicit.id: 'PROVIDER_FAILED',
+    }
+    assert provider.calls == ['FUTURES', 'SPOT', 'FUTURES']
+    assert [e.event_type for e in _events(s, explicit.id)] == ['ACTIVATED']
