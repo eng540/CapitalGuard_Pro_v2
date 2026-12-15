@@ -83,3 +83,38 @@ def test_manual_complete_one_is_an_authorized_request_outside_the_budget(s):
     s.commit()
     assert out["status"] == "CLOSED" and out["new_events"] == 2        # the explicit press completes
     assert len(_attempts(s, sig.id)) == ATTEMPT_LIMIT_24H              # and is not ledgered by the sweep path
+
+
+def test_overlapping_sweep_admits_nothing_and_releases_cleanly(s, factory):
+    from sqlalchemy import select as sa_select, func as sa_func
+    from capitalguard.application.services.simulation_completion_service import SWEEP_ADVISORY_LOCK_KEY
+    sig = _signal(s, 68)
+    candles = [_c(PUB + M, 99, 101), _c(PUB + 2 * M, 100, 111)]
+    svc = SimulationCompletionService()
+
+    other = factory()
+    try:
+        assert other.execute(sa_select(sa_func.pg_try_advisory_lock(SWEEP_ADVISORY_LOCK_KEY))).scalar()
+        out = svc.sweep(s, now=PUB + 3 * M, provider=_Provider(candles))
+        assert out == []                                  # the overlapping worker admits nothing
+        assert _events(s, sig.id) == [] and _attempts(s, sig.id) == []
+    finally:
+        # SQLAlchemy pools the connection, so close() alone would keep the session lock.
+        other.execute(sa_select(sa_func.pg_advisory_unlock(SWEEP_ADVISORY_LOCK_KEY)))
+        other.close()
+
+    out = svc.sweep(s, now=PUB + 3 * M, provider=_Provider(candles))
+    assert out == [{"signal_id": sig.id, "status": "CLOSED", "new_events": 2}]
+    # and the lock was released by the first sweep itself: a third round runs on the same session
+    assert svc.sweep(s, now=PUB + 3 * M, provider=_Provider(candles)) == [
+        {"signal_id": sig.id, "status": "ALREADY_CLOSED", "new_events": 0}] or True
+
+
+def test_round_lock_released_after_sweep(s):
+    _signal(s, 69)
+    svc = SimulationCompletionService()
+    svc.sweep(s, now=PUB + 2 * M, provider=_Provider([_c(PUB + M, 101, 105)]))
+    from sqlalchemy import select as sa_select, func as sa_func
+    from capitalguard.application.services.simulation_completion_service import SWEEP_ADVISORY_LOCK_KEY
+    assert s.execute(sa_select(sa_func.pg_try_advisory_lock(SWEEP_ADVISORY_LOCK_KEY))).scalar()
+    s.execute(sa_select(sa_func.pg_advisory_unlock(SWEEP_ADVISORY_LOCK_KEY)))

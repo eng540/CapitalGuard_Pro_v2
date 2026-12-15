@@ -32,6 +32,10 @@ INTERVAL = "1m"           # the evaluator's interval; grouping is by (symbol, in
 ROUND_TIME_CAP_SECONDS = 60.0   # V5-03: one round stops starting new work once this much time has passed
 ATTEMPT_LIMIT_24H = 3           # V5-03: at most three completion attempts per item in any 24 hours
 ATTEMPT_WINDOW = timedelta(hours=24)
+# Cross-worker round admission: a PostgreSQL advisory lock on a dedicated pooled connection,
+# held for the whole sweep, so two overlapping sweeps (second process, restart overlap) can
+# never admit the same work. It dies with the connection on a crash.
+SWEEP_ADVISORY_LOCK_KEY = 782349177239
 
 
 def _hit_target_indices(events) -> set[int]:
@@ -187,10 +191,40 @@ class SimulationCompletionService:
         recorded only when its own transaction commits, so a provider failure never burns budget;
         no item is retried inside the round; and once the round is ROUND_TIME_CAP_SECONDS old the
         sweep stops starting new work - provider waits already in flight are honored, never cut.
-        The manual button calls complete_one directly: an explicit authorized request, unbounded
-        by the sweep budget and never ledgered here.
+        The manual button calls complete_one directly: an explicit authorized request (the batch
+        owner's own card, enforced by the caller's ownership check), unbounded by the sweep budget
+        and never ledgered here.
+
+        Cross-worker admission: the whole round runs under one advisory lock held on a dedicated
+        pooled connection (SWEEP_ADVISORY_LOCK_KEY), because per-item commits can hand the
+        session's own connection back to the pool. A second overlapping sweep - another process,
+        or a restart overlap - admits nothing and touches nothing; the lock dies with the
+        connection if the worker crashes, so the next round can start.
         """
         now = self.replay._utc(now)
+        # The round lock lives on its own pooled connection, held for the whole sweep: the
+        # per-item commits may return the session's connection to the pool, which would orphan
+        # a session-level lock on it. A crashed worker's connection dies and releases the lock.
+        lock_conn = session.get_bind().raw_connection()
+        try:
+            cur = lock_conn.cursor()
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (SWEEP_ADVISORY_LOCK_KEY,))
+            got = cur.fetchone()[0]
+            if not got:
+                log.info("q9 sweep: another worker holds the round; this one admits nothing")
+                return []
+            try:
+                return self._sweep_locked(session, now=now, provider=provider, cap=cap)
+            finally:
+                try:
+                    unlock = lock_conn.cursor()
+                    unlock.execute("SELECT pg_advisory_unlock(%s)", (SWEEP_ADVISORY_LOCK_KEY,))
+                except Exception as exc:   # a dead connection releases the lock itself
+                    log.warning("q9 sweep: advisory unlock failed: %s", type(exc).__name__)
+        finally:
+            lock_conn.close()
+
+    def _sweep_locked(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP) -> list[dict]:
         round_started = self._clock()
         picked = self.open_signals(session, cap=cap, now=now)
         groups: dict[tuple[str, str, bool], list] = {}
