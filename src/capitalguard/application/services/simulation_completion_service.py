@@ -17,17 +17,28 @@ Counts only, no content. A provider failure fails the group, never the cycle.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from capitalguard.infrastructure.db.models import HistoricalSignal, HistoricalSignalEvent
+from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt, HistoricalSignal, HistoricalSignalEvent
 
 log = logging.getLogger(__name__)
 
 CYCLE_CAP = 10            # per-cycle cap (owner definition): at most this many signals complete per sweep
 CANDIDATE_POOL = 500      # newest signals examined per cycle to find the open ones (counts-only bound)
 INTERVAL = "1m"           # the evaluator's interval; grouping is by (symbol, interval) with interval fixed
+ROUND_TIME_CAP_SECONDS = 60.0   # V5-03: one round stops starting new work once this much time has passed
+ATTEMPT_LIMIT_24H = 3           # V5-03: at most three completion attempts per item in any 24 hours
+ATTEMPT_WINDOW = timedelta(hours=24)
+# Rounds are hourly. A committed attempt younger than this is the same logical round - or an
+# overlapping handoff after lock loss - and the later worker must refuse, not write again.
+ROUND_MIN_SPACING = timedelta(minutes=55)
+# Cross-worker round admission: a PostgreSQL advisory lock on a dedicated pooled connection,
+# held for the whole sweep, so two overlapping sweeps (second process, restart overlap) can
+# never admit the same work. It dies with the connection on a crash.
+SWEEP_ADVISORY_LOCK_KEY = 782349177239
 
 
 def _hit_target_indices(events) -> set[int]:
@@ -44,9 +55,11 @@ def _terminal_reached(events, total_targets: int) -> bool:
 class SimulationCompletionService:
     """Selects open simulations, completes them through the one evaluator, and reports counts."""
 
-    def __init__(self, replay_service=None):
+    def __init__(self, replay_service=None, clock=None):
         from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
         self.replay = replay_service or HistoricalMarketReplayService()
+        # Monotonic clock, injectable so the round cap is testable without sleeping.
+        self._clock = clock or time.monotonic
 
     @staticmethod
     def _events(session, signal_id: int):
@@ -57,17 +70,30 @@ class SimulationCompletionService:
             .all()
         )
 
-    def open_signals(self, session, *, cap: int = CYCLE_CAP):
+    def open_signals(self, session, *, cap: int = CYCLE_CAP, now: datetime | None = None):
         """The newest `cap` signals whose simulation has no terminal outcome yet, oldest-candidate first.
 
         Open means: no SL event and not all targets hit. A signal with no events at all is open too
-        (nobody ever pressed it; the completion runs from its decision timestamp).
+        (nobody ever pressed it; the completion runs from its decision timestamp). A signal that
+        already spent its attempt budget (ATTEMPT_LIMIT_24H attempts inside the last 24 hours) waits
+        for the budget to reopen: no expiry, no inferred outcome, just no repeated attempt.
         """
+        exhausted = set()
+        if now is not None:
+            window_start = self.replay._utc(now) - ATTEMPT_WINDOW
+            rows = session.execute(
+                select(HistoricalCompletionAttempt.signal_id, func.count())
+                .where(HistoricalCompletionAttempt.attempted_at >= window_start)
+                .group_by(HistoricalCompletionAttempt.signal_id)
+            ).all()
+            exhausted = {signal_id for signal_id, count in rows if count >= ATTEMPT_LIMIT_24H}
         candidates = session.execute(
             select(HistoricalSignal).order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
         ).scalars().all()
         picked = []
         for signal in candidates:
+            if signal.id in exhausted:
+                continue
             events = self._events(session, signal.id)
             if _terminal_reached(events, len(signal.targets or [])):
                 continue
@@ -108,9 +134,19 @@ class SimulationCompletionService:
             raise primary_error
         return list(candles or [])
 
-    def complete_one(self, session, *, signal_id: int, now: datetime, candles=None, provider=None) -> dict:
+    def complete_one(self, session, *, signal_id: int, now: datetime, candles=None, provider=None,
+                     ledger_attempt: bool = False) -> dict:
         """Complete one signal's simulation up to `now`, committing the new events. Row-locked: concurrent
-        sweep/manual presses serialize, and the second one sees the terminal state and no-ops."""
+        sweep/manual presses serialize, and the second one sees the terminal state and no-ops.
+
+        With ledger_attempt=True (the sweep path) the attempt budget is enforced HERE, inside the
+        row-locked transaction that also writes the events and the ledger row: even if the round's
+        advisory lock is lost mid-cycle and a takeover worker already committed an attempt, this
+        worker sees it under the row lock and refuses instead of double-writing. The check is on
+        committed ledger rows, so it holds across processes and restarts; the advisory lock remains
+        the cooperative fast path that keeps overlapping workers from fetching at all. The manual
+        press (ledger_attempt=False) is an explicit authorized request: neither checked nor ledgered.
+        A visit with no new candles evaluates nothing and is not an attempt: no ledger row."""
         from capitalguard.application.services.adaptive_historical_replay import LifecycleState
 
         locked = (
@@ -125,6 +161,18 @@ class SimulationCompletionService:
         events = self._events(session, signal_id)
         if _terminal_reached(events, len(levels)):
             return {"signal_id": signal_id, "status": "ALREADY_CLOSED", "new_events": 0}
+        if ledger_attempt:
+            window_start = self.replay._utc(now) - ATTEMPT_WINDOW
+            recent = (
+                session.query(HistoricalCompletionAttempt)
+                .filter(HistoricalCompletionAttempt.signal_id == signal_id,
+                        HistoricalCompletionAttempt.attempted_at >= window_start)
+                .all()
+            )
+            if len(recent) >= ATTEMPT_LIMIT_24H:
+                return {"signal_id": signal_id, "status": "BUDGET_EXHAUSTED", "new_events": 0}
+            if recent and self.replay._utc(now) - max(a.attempted_at for a in recent) < ROUND_MIN_SPACING:
+                return {"signal_id": signal_id, "status": "ROUND_ALREADY_ATTEMPTED", "new_events": 0}
         if events:
             hit = _hit_target_indices(events)
             activated = bool(hit) or any(e.event_type == "ACTIVATED" for e in events)
@@ -158,13 +206,55 @@ class SimulationCompletionService:
             fetched_at=now, initial_state=state,
         )
         closed = _terminal_reached(self._events(session, signal_id), len(levels))
-        return {"signal_id": signal_id, "status": "CLOSED" if closed else "OPEN", "new_events": len(new_events)}
+        status = "CLOSED" if closed else "OPEN"
+        if ledger_attempt:
+            session.add(HistoricalCompletionAttempt(signal_id=signal_id, attempted_at=now, outcome=status))
+        return {"signal_id": signal_id, "status": status, "new_events": len(new_events)}
 
     def sweep(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP) -> list[dict]:
         """One hourly cycle: the newest `cap` open simulations, grouped by (symbol, interval) so one fetch
-        serves every signal of the same series, each completed in its own transaction."""
+        serves every signal of the same series, each completed in its own transaction.
+
+        Round bounds (V5-03): one attempt per item per round is inherent; an item's attempt is
+        recorded only when its own transaction commits, so a provider failure never burns budget;
+        no item is retried inside the round; and once the round is ROUND_TIME_CAP_SECONDS old the
+        sweep stops starting new work - provider waits already in flight are honored, never cut.
+        The manual button calls complete_one directly: an explicit authorized request (the batch
+        owner's own card, enforced by the caller's ownership check), unbounded by the sweep budget
+        and never ledgered here.
+
+        Cross-worker admission: the whole round runs under one advisory lock held on a dedicated
+        pooled connection (SWEEP_ADVISORY_LOCK_KEY), because per-item commits can hand the
+        session's own connection back to the pool. A second overlapping sweep - another process,
+        or a restart overlap - admits nothing and touches nothing; the lock dies with the
+        connection if the worker crashes, so the next round can start.
+        """
         now = self.replay._utc(now)
-        picked = self.open_signals(session, cap=cap)
+        # The round lock lives on its own pooled connection, held for the whole sweep: the
+        # per-item commits may return the session's connection to the pool, which would orphan
+        # a session-level lock on it. A crashed worker's connection dies and releases the lock.
+        lock_conn = session.get_bind().raw_connection()
+        try:
+            cur = lock_conn.cursor()
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (SWEEP_ADVISORY_LOCK_KEY,))
+            got = cur.fetchone()[0]
+            if not got:
+                log.info("q9 sweep: another worker holds the round; this one admits nothing")
+                return []
+            try:
+                return self._sweep_locked(session, now=now, provider=provider, cap=cap)
+            finally:
+                try:
+                    unlock = lock_conn.cursor()
+                    unlock.execute("SELECT pg_advisory_unlock(%s)", (SWEEP_ADVISORY_LOCK_KEY,))
+                except Exception as exc:   # a dead connection releases the lock itself
+                    log.warning("q9 sweep: advisory unlock failed: %s", type(exc).__name__)
+        finally:
+            lock_conn.close()
+
+    def _sweep_locked(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP) -> list[dict]:
+        round_started = self._clock()
+        picked = self.open_signals(session, cap=cap, now=now)
         groups: dict[tuple[str, str, bool], list] = {}
         for signal, start in picked:
             market = str(self.replay._fetch_market(signal) or "FUTURES").upper()
@@ -172,6 +262,8 @@ class SimulationCompletionService:
             groups.setdefault(key, []).append((signal, start))
         results = []
         for (_symbol, _market, _fallback), items in groups.items():
+            if self._clock() - round_started >= ROUND_TIME_CAP_SECONDS:
+                break   # round budget spent: the rest wait for the next cycle, untouched
             earliest = min(start for _signal, start in items)
             try:
                 candles = self._fetch_gap(session, items[0][0], start=earliest, end=now, provider=provider)
@@ -180,8 +272,11 @@ class SimulationCompletionService:
                 results.extend({"signal_id": s.id, "status": "PROVIDER_FAILED", "new_events": 0} for s, _st in items)
                 continue
             for signal, start in items:
+                if self._clock() - round_started >= ROUND_TIME_CAP_SECONDS:
+                    break
                 try:
-                    result = self.complete_one(session, signal_id=signal.id, now=now, candles=candles)
+                    result = self.complete_one(
+                        session, signal_id=signal.id, now=now, candles=candles, ledger_attempt=True)
                     session.commit()
                     results.append(result)
                 except Exception as exc:
