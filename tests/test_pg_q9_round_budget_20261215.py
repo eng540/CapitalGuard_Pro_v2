@@ -156,3 +156,56 @@ def test_attempt_older_than_the_round_spacing_is_a_new_round(s):
     out = SimulationCompletionService().sweep(s, now=PUB + 3 * M, provider=_Provider(candles))
     assert out == [{"signal_id": sig.id, "status": "CLOSED", "new_events": 2}]
     assert len(_attempts(s, sig.id)) == 2
+
+
+class _HookProvider:
+    """Grouped-fetch stub that fires a hook inside the first fetch (mid-cycle, lock already held)."""
+
+    def __init__(self, candles, hook):
+        self.candles = list(candles)
+        self.hook = hook
+        self.calls = []
+
+    def fetch(self, *, asset, market, interval, start, end, limit):
+        self.calls.append({"asset": asset, "market": market})
+        if len(self.calls) == 1:
+            self.hook()
+        return list(self.candles), "stub"
+
+
+def test_real_lock_disconnect_takeover_original_worker_writes_nothing(s, factory, engine):
+    """The sweep's lock backend is actually killed mid-cycle (pg_terminate_backend); PostgreSQL
+    releases the advisory lock; a takeover sweep commits an attempt; the original worker, still
+    running with dead lock, reaches the item and refuses under the row lock: no duplicated
+    evaluation, no second ledger row. Committed effects are what the invariant protects; the
+    takeover's own fetch (a read) may legitimately have repeated in the loss window."""
+    from sqlalchemy import text
+    sig = _signal(s, 73)
+    s.commit()
+    now = PUB + 2 * M
+    quiet = [_c(PUB + M, 101, 105)]
+    outcome = {}
+
+    def takeover():
+        ctl = factory()
+        try:
+            pid = ctl.execute(text(
+                "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND pid <> pg_backend_pid() LIMIT 1"
+            )).scalar()
+            assert pid is not None, "original sweep should be holding its advisory lock by now"
+            assert ctl.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid}).scalar()
+        finally:
+            ctl.close()
+        other = factory()
+        try:
+            outcome["takeover"] = SimulationCompletionService().sweep(
+                other, now=now, provider=_Provider(quiet))
+        finally:
+            other.close()
+
+    svc = SimulationCompletionService()
+    out = svc.sweep(s, now=now, provider=_HookProvider(quiet, takeover))
+    assert outcome["takeover"] == [{"signal_id": sig.id, "status": "OPEN", "new_events": 0}]
+    assert out == [{"signal_id": sig.id, "status": "ROUND_ALREADY_ATTEMPTED", "new_events": 0}]
+    assert _events(s, sig.id) == []
+    assert len(_attempts(s, sig.id)) == 1                 # only the takeover's committed attempt
