@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from capitalguard.infrastructure.cache import InMemoryCache
+from capitalguard.infrastructure.market.market_venue import SPOT, venue_for_market
 from capitalguard.infrastructure.pricing.binance import BinancePricing
 from capitalguard.infrastructure.pricing.coingecko_client import CoinGeckoClient
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -183,6 +184,12 @@ class PriceService:
         if not symbol:
             return None
 
+        # Select one venue before either cache lookup or the provider request.
+        # The live index's existing NULL-market policy is Futures; unknown
+        # venues are not eligible to query or populate either market's cache.
+        market = venue_for_market(market)
+        if market is None:
+            return None
         normalized = self._normalize_symbol(symbol)
 
         # ── L0: InMemoryCache (sync — بلا event loop) ─────────────
@@ -219,7 +226,7 @@ class PriceService:
 
         if provider_env == "binance":
             try:
-                is_spot = str(market or "Spot").lower().startswith("spot")
+                is_spot = market == SPOT
                 # ✅ async مباشرة — BinancePricing.get_price أصبحت async
                 live_price = await BinancePricing.get_price(normalized, is_spot)
             except Exception as e:
