@@ -248,7 +248,7 @@ class PortfolioController:
             direct_items = [i for i in items if getattr(i, 'source_type', '') == 'DIRECT_INPUT']
             tracked_items = [i for i in items if getattr(i, 'source_type', '') == 'TRACKED_RECOMMENDATION']
             data = {
-                "user_name": db_user.username,
+                "user_name": db_user.first_name or db_user.username,
                 "report": report,
                 "active_count": active_count,
                 "watchlist_count": watchlist_count,
