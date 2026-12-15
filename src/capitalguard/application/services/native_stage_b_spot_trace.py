@@ -42,7 +42,8 @@ class Write(str, Enum):
 
 
 class ProbeTrace:
-    def __init__(self, eligible):
+    def __init__(self, eligible, *, observation_deadline=None):
+        self.observation_deadline = observation_deadline
         self._singleton = eligible is not None and len(eligible) == 1
         self._multi = eligible is not None and len(eligible) > 1
         self._seen = set()

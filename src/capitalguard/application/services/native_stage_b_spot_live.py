@@ -18,6 +18,11 @@ from capitalguard.application.services.native_stage_b_spot_trace import _ACTIVE,
 WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
 REST = 'https://data-api.binance.vision/api/v3/trades'
 _MAX_PAYLOAD = 262144
+_OBSERVATION_SECONDS = 12
+_EXTENSION_READ_SECONDS = 2
+# Reserve part of the existing observation deadline to hand a proven prefix
+# to the bounded writer; this does not extend the probe or the provider hold.
+_EXTENSION_WRITE_RESERVE_SECONDS = 2
 _PROBE_CLAIM = ContextVar("native_spot_probe_claim", default=None)
 _log = logging.getLogger("uvicorn.error.capitalguard.native_spot")
 
@@ -142,7 +147,10 @@ class LiveSpotEvidenceOwner:
         # Stay on the same WS already corroborated by REST. Never use the
         # discarded REST tail or turn an ID gap into a new acceptance cut.
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 2
+        deadline = loop.time() + _EXTENSION_READ_SECONDS
+        trace = _ACTIVE.get()
+        if trace is not None and trace.observation_deadline is not None:
+            deadline = min(deadline, trace.observation_deadline - _EXTENSION_WRITE_RESERVE_SECONDS)
         rows = []
         for _ in range(source.MAX_PAGE_ROWS):
             remaining = deadline - loop.time()
@@ -216,11 +224,13 @@ class LiveSpotEvidenceOwner:
         observation = self._probe_log_sequence
         self._log_observation("native_spot observation started epoch=%s seq=%d", observation)
         claim_context = _PROBE_CLAIM.set(claim)
-        trace = ProbeTrace(eligible)
+        loop = asyncio.get_running_loop()
+        observation_deadline = loop.time() + _OBSERVATION_SECONDS
+        trace = ProbeTrace(eligible, observation_deadline=observation_deadline)
         trace_token = _ACTIVE.set(trace)
         try:
             observe = self._observe(client, eligible) if eligible else self._observe(client)
-            page = await asyncio.wait_for(observe, timeout=12)
+            page = await asyncio.wait_for(observe, timeout=observation_deadline - loop.time())
             ok = bool(page)
             result = 'page_verified' if ok else 'page_unverified'
         except websockets.InvalidStatusCode as exc:

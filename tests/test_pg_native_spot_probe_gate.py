@@ -447,3 +447,90 @@ async def test_verified_unconfirmed_probe_releases_only_settled_gate_and_next_cy
     assert stages[2]['stage'] == 'ACTIVATION_PROVED' and stages[2]['activation_sequence'] == 24
     assert [event['sequence'] for event in _events(factory, new_id)[2]] == [24]
     assert owner.diagnostics()['native_spot_acceptance_order_verified'] is True
+
+
+@pytest.mark.asyncio
+async def test_extension_reserves_time_to_persist_verified_suffix_before_observation_deadline(gate, factory, monkeypatch):
+    import json
+    from contextlib import asynccontextmanager
+
+    from capitalguard.application.services import native_stage_b_spot_live as live
+    from capitalguard.application.services.audit_service import AuditService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+    from tests.test_pg_stage_b_native_evaluator import _accept, _events
+
+    rid = await asyncio.to_thread(_accept, factory, paper=True)
+    repo = RecommendationRepository()
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(repo, None), factory, factory.begin,
+                                          paper_analyst=3696045, writer_fence=gate.fences_writer)
+    owner = LiveSpotEvidenceOwner(gate, dispatch)
+    # Scale the duration of the real observation deadline only. The real gate,
+    # transport parser, dispatcher and PostgreSQL transactions are still used.
+    if hasattr(live, '_OBSERVATION_SECONDS'):
+        monkeypatch.setattr(live, '_OBSERVATION_SECONDS', 1.0)
+        monkeypatch.setattr(live, '_EXTENSION_WRITE_RESERVE_SECONDS', 0.5)
+    else:
+        wait_for = asyncio.wait_for
+
+        async def scaled_wait_for(awaitable, timeout):
+            return await wait_for(awaitable, 1.0 if timeout == 12 else timeout)
+
+        monkeypatch.setattr(live.asyncio, 'wait_for', scaled_wait_for)
+
+    epoch = 1797182130123000
+    prices = {10: '105', 11: '100', 12: '103', 13: '97', 14: '103'}
+    consumed = []
+    stages = []
+    blocked = asyncio.Event()
+
+    class Socket:
+        closed = False
+
+        async def recv(self):
+            if len(consumed) == len(prices):
+                await blocked.wait()  # no later packet during the collection window
+            sequence = 10 + len(consumed)
+            consumed.append(sequence)
+            return json.dumps({'e': 'trade', 's': 'BTCUSDT', 't': sequence, 'T': epoch + sequence, 'p': prices[sequence]})
+
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        socket = Socket()
+        try:
+            yield socket
+        finally:
+            socket.closed = True
+
+    def response(request):
+        return httpx.Response(200, json=[{'id': n, 'time': epoch + n, 'price': price} for n, price in prices.items()])
+
+    read_proof = AuditService(repo, UserRepository)
+
+    def proof():
+        with factory() as session:
+            _, flags = read_proof.get_recommendation_events_with_basis_for_user(rid, '3696045', session=session,
+                                                                               paper_proof=True)
+            return flags['paper_proof']
+
+    apply = dispatch.apply
+
+    async def record_stages(*args, **kwargs):
+        await apply(*args, **kwargs)
+        stages.append(proof())
+
+    monkeypatch.setattr(dispatch, 'apply', record_stages)
+    monkeypatch.setattr(live.websockets, 'connect', connect)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response), trust_env=False) as client:
+        matched = await owner.probe_once(client)
+    assert consumed == [10, 11, 12, 13, 14]
+    assert stages == [
+        {'stage': 'FENCE_ONLY', 'fence': 11},
+        {'stage': 'CUT_BOUND', 'fence': 11, 'first': 12, 'bound': 14},
+        {'stage': 'ACTIVATION_PROVED', 'fence': 11, 'first': 12, 'bound': 14, 'through': 14,
+         'activation_sequence': 14, 'venue_ms': (epoch + 14) // 1000,
+         'contract_price': '100.00000000', 'observed_price': '103'},
+    ]
+    assert matched
+    assert [event['sequence'] for event in _events(factory, rid)[2]] == [14]
