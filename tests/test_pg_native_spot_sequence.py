@@ -91,8 +91,10 @@ def test_acceptance_order_marker_persists_per_case_and_aggregates(factory):
     # Fence bound only; no later contiguous page yet, so no marker.
     assert owner().acceptance_order_verified_any() is False
     later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
-    restarted = owner()
-    asyncio.run(restarted.apply(restarted.snapshot(), later))
+    # First pass performs the structural bind; the second stages the activation effect.
+    for _ in range(2):
+        restarted = owner()
+        asyncio.run(restarted.apply(restarted.snapshot(), later))
     with factory() as session:
         progress = session.get(Recommendation, rid).native_entry_progress
     assert progress['acceptance_order']['revision'] == revision
@@ -103,6 +105,43 @@ def test_acceptance_order_marker_persists_per_case_and_aggregates(factory):
     with factory.begin() as session:
         rec = session.get(Recommendation, rid)
         rec.native_acceptance_revision = revision + '-moved'
+    assert owner().acceptance_order_verified_any() is False
+
+
+
+def test_rejection_leaves_state_without_acceptance_order_marker(factory):
+    rid = _accept(factory, paper=True)
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = False
+    with factory() as session:
+        revision = session.get(Recommendation, rid).native_acceptance_revision
+
+    @contextmanager
+    def read():
+        with factory() as session:
+            yield session
+
+    def owner():
+        return NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), read, factory.begin, paper_analyst=3696045)
+
+    def progress():
+        with factory() as session:
+            return session.get(Recommendation, rid).native_entry_progress
+
+    first = owner()
+    frozen = first.snapshot()
+    early = (_point(9, '97'), _point(10, '100'))
+    asyncio.run(first.apply(frozen, early))
+    bound = progress()
+    assert 'acceptance_order' not in bound
+    # The case moves out of scope before the later page arrives: the stage must reject
+    # and leave every stored field, including the absence of the marker, unchanged.
+    with factory.begin() as session:
+        session.get(Recommendation, rid).status = RecommendationStatusEnum.CLOSED
+    later = (*early, _point(11, '103'), _point(12, '97'), _point(13, '103'))
+    restarted = owner()
+    asyncio.run(restarted.apply(((rid, revision),), later))
+    assert progress() == bound
     assert owner().acceptance_order_verified_any() is False
 
 

@@ -159,20 +159,8 @@ class NativeSpotSequenceDispatch:
                                                          evidence_item_id=item_id, stored=stored,
                                                          window=window, points=suffix,
                                                          paper_analyst=self.paper_analyst)
-                # Persist the per-case acceptance-order proof in the same fenced transaction:
-                # the exact fence was re-proven on a later contiguous page and this writer
-                # held the gate claim. The /ready indicator reads only these durable markers.
-                # Skip the marker if the stage's refresh showed the case no longer matches.
-                from capitalguard.infrastructure.db.models import RecommendationStatusEnum as _RSE
-                if (rec.status in (_RSE.PENDING, _RSE.ACTIVE)
-                        and rec.native_acceptance_revision == revision):
-                    updated = dict(rec.native_entry_progress or {})
-                    updated['acceptance_order'] = {
-                        'revision': revision,
-                        'fence_sequence': stored.original.prior.sequence,
-                        'verified_through': window.through,
-                    }
-                    rec.native_entry_progress = updated
+                # The acceptance-order marker is written inside stage_native_stage_b only
+                # on an explicit staged outcome under its lock; a rejection writes nothing.
         except SQLAlchemyError:
             # A conflicting or unavailable row must not stop another acceptance.
             return

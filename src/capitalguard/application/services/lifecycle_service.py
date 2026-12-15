@@ -1240,6 +1240,13 @@ class LifecycleService:
                     and not session.query(UserTrade.id).filter_by(source_recommendation_id=rec.id).first())
 
     @staticmethod
+    @staticmethod
+    def _native_acceptance_order_marker(revision, stored, window):
+        """Boundary validation (fence re-proven) plus durable effect commit, recorded together."""
+        return {'revision': revision, 'fence_sequence': stored.original.prior.sequence,
+                'verified_through': window.through}
+
+    @staticmethod
     def _native_stage_b_point_record(point):
         price = format(point.price, 'f')
         if '.' in price:
@@ -1363,10 +1370,17 @@ class LifecycleService:
                 # A late follower range refusal must also discard any staged TP,
                 # outbox row and source close from this same candidate batch.
                 with session.begin_nested():
-                    return await self._stage_native_ordinary_exits(
+                    staged = await self._stage_native_ordinary_exits(
                         session, rec, revision, previous, window.through, prefix_digest(window.through),
                         suffix.points, checkpoint, point_record, find_stage_b_exit_evidence,
                     )
+                if staged:
+                    # The one place the acceptance-order marker may be written: an explicit
+                    # staged outcome under this lock, in the caller's commit. Guard
+                    # rejections above never reach it.
+                    rec.native_entry_progress = {**(rec.native_entry_progress or previous),
+                                                 'acceptance_order': self._native_acceptance_order_marker(revision, stored, window)}
+                return staged
             except _NativeFollowerResultOutOfRange as exc:
                 session.info.pop(FOLLOWER_NOTICES_KEY, None)
                 logger.warning('Native Stage B exit batch held: follower accounting cannot be persisted (%s)', exc)
@@ -1391,7 +1405,8 @@ class LifecycleService:
         terminal_point = stop if stop is not None else evidence.observation
         rec.native_entry_progress = {**previous, 'verified_through': window.through,
                                      'verified_prefix_sha256': prefix_digest(window.through),
-                                     'checkpoint': point_record(terminal_point)}
+                                     'checkpoint': point_record(terminal_point),
+                                     'acceptance_order': self._native_acceptance_order_marker(revision, stored, window)}
         if stop is not None:
             self._stage_pending_recommendation_invalidation(session, rec, {
                 'mode': 'NATIVE_LIMIT', 'revision': revision, 'sequence': stop.sequence,
