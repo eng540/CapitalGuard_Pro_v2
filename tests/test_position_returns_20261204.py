@@ -62,3 +62,61 @@ def test_close_fields_no_partial_equals_old_value_and_gaps_keep_old_pnl():
     assert g["pnl_basis"] == INCOMPLETE and g["pnl_percentage"] == D(20)
     h = close_fields(D(100), "LONG", [NS(event_type="TP1_HIT", event_data={}, event_timestamp=None, id=1)], D(120), D(100), current_pnl=D(20))
     assert h["pnl_basis"] == INCOMPLETE and h["pnl_percentage"] == D(20)
+
+
+
+def test_weighted_exit_rejects_unknown_side_instead_of_treating_it_as_long():
+    r = pr('100', 'UNKNOWN', [{'price': '110', 'pct': 100}])
+    assert r['basis'] == INCOMPLETE
+    assert r['weighted_price_return_pct'] is None and r['last_exit_price_return_pct'] is None
+
+
+def test_strict_ledger_does_not_change_the_legacy_price_fallback():
+    from capitalguard.application.services.position_returns import price_return_pct as ledger_return
+    from capitalguard.domain.financial_metrics import price_return_pct as legacy_return
+
+    assert ledger_return('100', '0', 'LONG') is None
+    assert legacy_return('100', '0', 'LONG') == D('-100')
+    assert ledger_return('100', '111', 'SHORT') == D('-11')
+
+
+def test_analyst_views_use_saved_native_weighted_return_and_do_not_reprice_old_native_rows():
+    from capitalguard.application.services.analyst_comparison_service import AnalystComparisonService
+    from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
+
+    old_native = NS(event_type='FINAL_CLOSE', event_data={'mode': 'NATIVE_BREAKOUT', 'revision': 'r1', 'price': '90'})
+    new_native = NS(event_type='FINAL_CLOSE', event_data={**old_native.event_data, 'result_basis': WEIGHTED,
+                                                           'weighted_price_return_pct': '0.5'})
+    for service in (AnalystComparisonService, AnalystDiscoveryService):
+        row = NS(entry=D(100), side='LONG', exit_price=D(90), events=[new_native],
+                 native_order_kind='BREAKOUT', native_acceptance_revision='r1')
+        assert service._pnl_pct(row) == D('0.5')
+        row.events = [old_native]
+        assert service._pnl_pct(row) is None
+        row.events = [new_native, old_native]
+        assert service._pnl_pct(row) is None
+        row.events = [NS(event_type='FINAL_CLOSE', event_data={'price': '90'})]
+        assert service._pnl_pct(row) is None
+        row.events = []
+        assert service._pnl_pct(row) is None
+        row.events = [new_native]
+        row.native_acceptance_revision = 'r2'
+        assert service._pnl_pct(row) is None
+        row.native_order_kind = row.native_acceptance_revision = None
+        assert service._pnl_pct(row) == D('-10')
+
+
+def test_native_result_writer_and_reader_use_the_same_rounding_and_sign():
+    from capitalguard.application.services.position_returns import quantize_native_return, recorded_recommendation_result
+
+    native = NS(native_order_kind='LIMIT', native_acceptance_revision='r1', events=[NS(event_type='FINAL_CLOSE', event_data={
+        'mode': 'NATIVE_LIMIT', 'revision': 'r1', 'result_basis': WEIGHTED,
+    })])
+    data = native.events[0].event_data
+    for raw, expected in [('0.00005', '0.0000'), ('0.00015', '0.0002'), ('-0.00015', '-0.0002')]:
+        written = quantize_native_return(D(raw))
+        assert str(written) == expected
+        data['weighted_price_return_pct'] = str(written)
+        assert recorded_recommendation_result(native) == (True, D(expected))
+    data['weighted_price_return_pct'] = '0.50000'
+    assert recorded_recommendation_result(native) == (True, D('0.5'))

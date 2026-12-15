@@ -3,12 +3,23 @@ price return apart from margin return. Pure functions, no I/O. A position withou
 its stored percentage is never relabelled as weighted."""
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Any, Optional, Sequence
+
+from capitalguard.domain.financial_metrics import price_return_pct as _canonical_price_return_pct
 
 LEGACY = "LEGACY_NO_EXITS"
 WEIGHTED = "WEIGHTED_EXITS"
 INCOMPLETE = "EXITS_INCOMPLETE"
+NATIVE_RETURN_QUANTUM = Decimal('0.0001')  # same persisted precision as follower price returns
+
+
+def quantize_native_return(value: Decimal) -> Decimal:
+    """Fixed native ledger scale; use the same rounding at write and read."""
+    with localcontext() as ctx:
+        ctx.prec = 32  # numeric(20,8) price pairs plus four result decimals
+        return value.quantize(NATIVE_RETURN_QUANTUM, rounding=ROUND_HALF_EVEN)
+
 
 
 def _d(v: Any) -> Optional[Decimal]:
@@ -20,11 +31,8 @@ def _d(v: Any) -> Optional[Decimal]:
 
 
 def price_return_pct(entry: Any, exit_price: Any, side: str) -> Optional[Decimal]:
-    e, x = _d(entry), _d(exit_price)
-    if not e or e <= 0 or x is None or x <= 0:
-        return None
-    r = (x - e) / e * 100
-    return -r if str(side).upper() == "SHORT" else r
+    """Ledger prices use the canonical strict price-return contract."""
+    return _canonical_price_return_pct(entry, exit_price, side, strict=True)
 
 
 def position_result(entry: Any, side: str, exits: Optional[Sequence[dict]], leverage: Any = None) -> dict:
@@ -64,6 +72,8 @@ def exits_from_events(events: Sequence[Any], final_price: Any, final_pct: Any) -
             continue
         data = getattr(e, "event_data", None) or {}
         pct = data.get("lifecycle_close_percent", data.get("amount"))
+        if data.get("mode") in ("NATIVE_BREAKOUT", "NATIVE_LIMIT"):
+            pct = data.get("original_close_percent", pct)
         rows.append({"price": data.get("price"), "pct": pct})
     rows.append({"price": final_price, "pct": final_pct})
     return rows
@@ -80,3 +90,35 @@ def close_fields(entry: Any, side: str, events: Sequence[Any], final_price: Any,
     if ok:
         return {"pnl_percentage": q(res["weighted_price_return_pct"]), "last_exit_pnl_percentage": q(last), "pnl_basis": WEIGHTED}
     return {"pnl_percentage": None if current_pnl is None else current_pnl, "last_exit_pnl_percentage": q(last), "pnl_basis": INCOMPLETE}
+
+
+def recorded_recommendation_result(recommendation: Any) -> tuple[bool, Optional[Decimal]]:
+    """Read the result of the persisted cohort, not the mode of a possibly missing event.
+
+    The flag distinguishes a legacy row from a native row with incomplete
+    accounting. Only the former may use the existing legacy result path.
+    """
+    kind = getattr(recommendation, 'native_order_kind', None)
+    revision = getattr(recommendation, 'native_acceptance_revision', None)
+    if kind is None and revision is None:
+        return False, None
+    if kind not in ('BREAKOUT', 'LIMIT') or not isinstance(revision, str) or not revision:
+        return True, None
+    events = getattr(recommendation, 'events', None) or ()
+    closes = [getattr(e, 'event_data', None) for e in events if getattr(e, 'event_type', None) == 'FINAL_CLOSE']
+    if len(closes) != 1 or not isinstance(closes[0], dict):
+        return True, None
+    close = closes[0]
+    if (close.get('mode') != f'NATIVE_{kind}' or close.get('revision') != revision
+            or close.get('result_basis') != WEIGHTED):
+        return True, None
+    raw = close.get('weighted_price_return_pct')
+    # This writer serializes exact decimal text. Recommendation entry/exit
+    # are numeric(20,8), so even min entry to max exit at a full allocation
+    # is below 1e22 percent. Reject values outside that domain before UI
+    # floats, leveraged display, summation, or ranking can consume them.
+    weighted = _d(raw) if isinstance(raw, str) else None
+    if (weighted is None or weighted.copy_abs() >= Decimal('1e22')
+            or weighted != quantize_native_return(weighted)):
+        return True, None
+    return True, weighted

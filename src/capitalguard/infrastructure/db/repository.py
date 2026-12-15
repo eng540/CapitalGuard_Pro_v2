@@ -352,6 +352,8 @@ class RecommendationRepository:
                 is_shadow=row.is_shadow,
                 entry_activation_price=getattr(row, "entry_activation_price", None),
                 entry_activation_late=getattr(row, "entry_activation_late", None),
+                native_order_kind=getattr(row, "native_order_kind", None),
+                native_acceptance_revision=getattr(row, "native_acceptance_revision", None),
                 events=list(row.events or []),
                 exit_strategy=ExitStrategyEntity(row.exit_strategy.value),
             )
@@ -469,6 +471,15 @@ class RecommendationRepository:
         except Exception as e:
             logger.error("Error translating ORM UserTrade ID %s: error_type=%s", getattr(trade, 'id', 'N/A'), type(e).__name__)
             return None
+
+    def list_all_for_user(self, session: Session, user_telegram_id: int) -> List[RecommendationEntity]:
+        """Recommendation analytics read only the analyst's own published lifecycle."""
+        rows = (session.query(Recommendation)
+                .join(Recommendation.analyst)
+                .options(joinedload(Recommendation.analyst), selectinload(Recommendation.events))
+                .filter(User.telegram_user_id == user_telegram_id, Recommendation.is_shadow.is_(False))
+                .order_by(Recommendation.id).all())
+        return [entity for row in rows if (entity := self._to_entity(row)) is not None]
 
     def get(self, session: Session, rec_id: int) -> Optional[Recommendation]:
         return session.query(Recommendation).options(joinedload(Recommendation.analyst), selectinload(Recommendation.events)).filter(Recommendation.id == rec_id).first()

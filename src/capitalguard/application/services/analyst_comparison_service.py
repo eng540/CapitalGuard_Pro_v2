@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from capitalguard.domain.entities import RecommendationStatus
+from capitalguard.application.services.position_returns import recorded_recommendation_result
 from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
@@ -26,6 +27,9 @@ class AnalystComparisonService:
 
     @staticmethod
     def _pnl_pct(recommendation: Recommendation) -> Decimal | None:
+        native, weighted = recorded_recommendation_result(recommendation)
+        if native:
+            return weighted
         base = effective_entry(recommendation)
         if recommendation.exit_price is None or base is None:
             return None
