@@ -61,14 +61,19 @@ class BinanceHistoricalOhlcvProvider:
         for _ in range(self.max_pages):
             if cursor > end_utc:
                 break
+            # The client rejects a start==end request, so an exact page-multiple gap used to
+            # fail here instead of completing. Ask for one extra interval and keep only the
+            # candles inside the requested window (inclusive boundary contract preserved).
+            request_end = end_utc if cursor < end_utc else end_utc + interval_duration
             records = self.client.get_historical_ohlcv(
                 symbol=asset,
                 interval=interval,
                 start=cursor,
-                end=end_utc,
+                end=request_end,
                 market=market_kind,
                 limit=request_limit,
             )
+            records = [r for r in records if r.open_time <= end_utc]
             if not records:
                 break
 

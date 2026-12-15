@@ -203,3 +203,15 @@ def test_completion_never_uses_partial_first_candle_or_replays_resume_candle(s):
                            candles=[_c(PUB + M, 100, 111), _c(PUB + 2 * M, 101, 109)])
     assert out['new_events'] == 0
     assert [e.event_type for e in _events(s, resumed.id)] == ['ACTIVATED']
+
+
+def test_still_forming_candle_at_replay_end_produces_no_effect(s):
+    # Caller/evaluator contract: the provider's inclusive bound may retain the candle opening
+    # exactly at `end`; the evaluator must never let a still-forming candle decide anything.
+    sig = _signal(s, 80)
+    now = PUB + 2 * M + timedelta(seconds=30)      # the PUB+2M candle is still forming
+    candles = [_c(PUB + M, 99, 101), _c(PUB + 2 * M, 100, 111)]   # second one would hit the target
+    out = SimulationCompletionService().complete_one(s, signal_id=sig.id, now=now, candles=candles)
+    s.commit()
+    assert out["status"] == "OPEN" and out["new_events"] == 1      # activation from the closed candle only
+    assert [e.event_type for e in _events(s, sig.id)] == ["ACTIVATED"]
