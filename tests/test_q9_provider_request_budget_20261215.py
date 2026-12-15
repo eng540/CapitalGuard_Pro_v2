@@ -1,10 +1,4 @@
-"""Q9/V5-03 evidence harness: measure the ACTUAL outbound request weight of the historical
-candle path with a scripted HTTP boundary and frozen sleeps. No live provider, no policy change.
-
-This pins current behavior as evidence, including two known plan gaps it does NOT fix:
-- a Retry-After longer than 30s is slept only as 30s (cap), and the wait dies with the process;
-- HTTP 418 is not in the retryable set and escapes as a raw HTTPError, not a typed provider error.
-"""
+"""Offline historical market-data request counts and cooldown behavior at the HTTP boundary."""
 from datetime import datetime, timedelta, timezone
 
 import pytest

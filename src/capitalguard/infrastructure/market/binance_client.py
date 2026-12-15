@@ -241,9 +241,10 @@ class BinanceClient:
             raise HistoricalMarketProviderError("Aggregate trade market is unsupported")
         endpoint = FUTURES_AGG_TRADES if normalized_market == "FUTURES" else SPOT_AGG_TRADES
         params = {"symbol": normalized_symbol, "startTime": int(start_utc.timestamp() * 1000), "endTime": int(end_utc.timestamp() * 1000), "limit": limit}
-        self._gate_check("aggregate trades")
         rows = None
         for attempt in range(max_retries + 1):
+            # Another worker may have persisted a wait while this call backed off.
+            self._gate_check("aggregate trades")
             try:
                 response = requests.get(endpoint, params=params, timeout=timeout_seconds)
                 if response.status_code in THROTTLE_STATUS_CODES:
@@ -291,10 +292,11 @@ class BinanceClient:
             raise HistoricalMarketProviderError("Historical candle max_retries is out of range")
         endpoint = FUTURES_KLINES if normalized_market == "FUTURES" else SPOT_KLINES
         params = {"symbol": normalized_symbol, "interval": normalized_interval, "startTime": int(start_utc.timestamp() * 1000), "endTime": int(end_utc.timestamp() * 1000), "limit": limit}
-        self._gate_check("historical OHLCV")
         response = None
         rows = None
         for attempt in range(max_retries + 1):
+            # Another worker may have persisted a wait while this call backed off.
+            self._gate_check("historical OHLCV")
             try:
                 response = requests.get(endpoint, params=params, timeout=timeout_seconds)
                 status_code = getattr(response, "status_code", 200)
