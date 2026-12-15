@@ -93,7 +93,7 @@ async def test_invalid_quote_is_unavailable_without_io(monkeypatch, market, sour
 async def test_live_client_to_real_notifier_paths_are_venue_isolated_and_do_not_fetch(monkeypatch):
     import asyncio
     from capitalguard.infrastructure.sched import price_streamer as ps
-    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.boot import build_services
     from capitalguard.application.services.price_service import PriceService
     from capitalguard.infrastructure.notify.telegram import TelegramNotifier
 
@@ -109,13 +109,15 @@ async def test_live_client_to_real_notifier_paths_are_venue_isolated_and_do_not_
     monkeypatch.setattr(streamer, '_startup_sequence', AsyncMock())
     streamer.start(asyncio.get_running_loop())
     await asyncio.sleep(0)
-    notifier = TelegramNotifier.__new__(TelegramNotifier)
+    monkeypatch.setattr(TelegramNotifier, '_init_bot_info', AsyncMock())
+    services = build_services()
+    notifier = services['notifier']
+    alert = services['alert_service']
+    assert services['publication_outbox_service'].notifier is notifier
+    assert notifier.card_quote_reader.__self__ is alert
     notifier._bot_username = 'TestBot'
-    notifier.ptb_app = None
     notifier._send_text = AsyncMock(return_value=(-301, 42))
     notifier._edit_text = AsyncMock(return_value=True)
-    alert = AlertService.__new__(AlertService)
-    notifier.card_quote_reader = alert.observed_card_quote
     spot, futures = _rec(market='Spot'), _rec(market='Futures')
     stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
     assert await notifier.edit_recommendation_card_by_ids(-301, 42, spot)
