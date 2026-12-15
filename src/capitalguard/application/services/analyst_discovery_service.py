@@ -14,6 +14,7 @@ from capitalguard.domain.entities import RecommendationStatus, UserType
 from capitalguard.application.services.position_returns import recorded_recommendation_result
 from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
 from capitalguard.infrastructure.db.models import AnalystProfile, Recommendation, User
+from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
 
 
 class AnalystDiscoveryService:
@@ -156,6 +157,7 @@ class AnalystDiscoveryService:
             .where(
                 Recommendation.analyst_id == analyst_id,
                 Recommendation.is_shadow.is_(False),
+                scalar_recommendation_projection(),
                 (Recommendation.native_acceptance_revision.is_(None)
                  | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
             )

@@ -28,6 +28,9 @@ from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services.performance_service import PerformanceService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
+from capitalguard.infrastructure.db.plan_projection import (
+    is_scalar_recommendation_projection, scalar_recommendation_projection, scalar_user_trade_projection,
+)
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
@@ -36,7 +39,6 @@ from capitalguard.application.services.historical_web_intake_service import Hist
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
 from capitalguard.application.services.creation_service import RecommendationValidationError
 from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
-from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebMarketReviewChanged
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
@@ -346,6 +348,7 @@ def _find_owned_user_trade_by_public_ref(session: Any, user_id: int, public_ref:
         select(UserTrade).where(
             UserTrade.user_id == user_id,
             UserTrade.public_ref == public_ref,
+            scalar_user_trade_projection(),
             UserTrade.is_personal,  # M3: a tracked (WATCH) item is not a personal trade; 404 like the list, until a watch view exists
         )
     ).scalar_one_or_none()
@@ -734,7 +737,7 @@ async def get_user_portfolio(initData: str, request: Request):
              return {"ok": False, "error": "System unavailable"}
 
         with session_scope() as session:
-            items = [p for p in trade_service.get_open_positions_for_user(session, str(telegram_id)) if not carries_plan(p)]
+            items = [p for p in trade_service.get_open_positions_for_user(session, str(telegram_id)) if is_scalar_recommendation_projection(p)]
             assets = set((getattr(i.asset, 'value'), getattr(i, 'market', 'Futures')) for i in items)
             tasks = [price_service.get_cached_price(a, m) for a, m in assets]
             prices = await asyncio.gather(*tasks, return_exceptions=True)
@@ -791,7 +794,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
         if not user:
             raise HTTPException(status_code=404, detail="Trader identity was not found")
 
-        positions = [p for p in trade_service.get_open_positions_for_user(session, str(telegram_id)) if not carries_plan(p)]
+        positions = [p for p in trade_service.get_open_positions_for_user(session, str(telegram_id)) if is_scalar_recommendation_projection(p)]
         price_requests = [
             price_service.get_cached_price(
                 getattr(getattr(position, "asset", None), "value", ""),
@@ -831,7 +834,7 @@ async def get_trader_recommendation_read_model(telegram_id: int, request: Reques
         if not user:
             raise HTTPException(status_code=404, detail="Trader identity was not found")
         trades = session.execute(
-            select(UserTrade).where(UserTrade.user_id == user.id, UserTrade.is_personal).order_by(UserTrade.created_at.desc(), UserTrade.id.desc()).limit(100)
+            select(UserTrade).where(UserTrade.user_id == user.id, UserTrade.is_personal, scalar_user_trade_projection()).order_by(UserTrade.created_at.desc(), UserTrade.id.desc()).limit(100)
         ).scalars().all()
         return {
             "ok": True,
@@ -954,6 +957,7 @@ async def get_public_signal_discovery(request: Request, asset: Optional[str] = N
     with session_scope() as session:
         query = select(Recommendation, User).join(User, User.id == Recommendation.analyst_id).outerjoin(AnalystProfile, AnalystProfile.user_id == User.id).where(
             Recommendation.is_shadow.is_(False),
+            scalar_recommendation_projection(),
             (Recommendation.native_acceptance_revision.is_(None)
              | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
             User.user_type == "ANALYST",
@@ -1619,7 +1623,7 @@ async def get_signal_details(rec_id: int, request: Request):
 
         with session_scope() as session:
             rec_orm = lifecycle.repo.get(session, rec_id)
-            if (not rec_orm or carries_plan(rec_orm)
+            if (not rec_orm or not is_scalar_recommendation_projection(rec_orm)
                     or is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None))):
                 return {"ok": False, "error": "Signal not found"}
 

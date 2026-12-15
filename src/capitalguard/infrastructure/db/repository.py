@@ -486,10 +486,13 @@ class RecommendationRepository:
 
     def list_all_for_user(self, session: Session, user_telegram_id: int) -> List[RecommendationEntity]:
         """Recommendation analytics read only the analyst's own published lifecycle."""
+        from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
+
         rows = (session.query(Recommendation)
                 .join(Recommendation.analyst)
                 .options(joinedload(Recommendation.analyst), selectinload(Recommendation.events))
-                .filter(User.telegram_user_id == user_telegram_id, Recommendation.is_shadow.is_(False))
+                .filter(User.telegram_user_id == user_telegram_id, Recommendation.is_shadow.is_(False),
+                        scalar_recommendation_projection())
                 .order_by(Recommendation.id).all())
         return [entity for row in rows if (entity := self._to_entity(row)) is not None]
 
@@ -621,11 +624,13 @@ class RecommendationRepository:
         return session.query(RecommendationEvent).filter(RecommendationEvent.recommendation_id == rec_id).order_by(RecommendationEvent.event_timestamp.asc()).all()
 
     def get_watched_channels_summary(self, session: Session, user_id: int) -> List[Dict[str, Any]]:
+        from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
+
         try:
             active_statuses = [UserTradeStatusEnum.ACTIVATED, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.WATCHLIST]
             subquery = (
                 select(UserTrade.watched_channel_id, func.count(UserTrade.id).label("active_trade_count"))
-                .where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status.in_(active_statuses))
+                .where(UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), UserTrade.status.in_(active_statuses))
                 .group_by(UserTrade.watched_channel_id).subquery()
             )
             stmt = (
@@ -637,7 +642,7 @@ class RecommendationRepository:
             results = session.execute(stmt).all()
             direct_input_count_stmt = (
                 select(func.count(UserTrade.id))
-                .where(UserTrade.user_id == user_id, UserTrade.is_personal, UserTrade.status.in_(active_statuses), UserTrade.watched_channel_id.is_(None))
+                .where(UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), UserTrade.status.in_(active_statuses), UserTrade.watched_channel_id.is_(None))
             )
             direct_input_count = session.execute(direct_input_count_stmt).scalar() or 0
             summary_list = [{"id": r.id, "title": r.channel_title, "count": r.active_trade_count} for r in results]
