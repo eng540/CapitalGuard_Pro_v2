@@ -11,7 +11,7 @@ from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
-from telegram import ReplyParameters, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import ReplyParameters, InlineKeyboardButton, InlineKeyboardMarkup, MessageOriginChannel, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters
 
 from capitalguard.application.services.closed_result import classify_closed_result
@@ -1452,6 +1452,28 @@ async def direct_historical_forward_handler(
             if verdict_already_sent(db_session):
                 return
             mark_retry_done(db_session)
+            # Only a positive completed analysis verdict in the currently open, private
+            # study can retain a minimal receipt. Generic NON_SIGNAL can also mean
+            # ambiguous input; it does not establish this classification.
+            if (decision.outcome == NON_SIGNAL and decision.failure_class == "AI_NON_TRADE_ANALYSIS"
+                    and isinstance(details["origin"], MessageOriginChannel)):
+                study_id = context.user_data.get(BATCH_KEY) or _reusable_auto_batch(context)
+                if study_id:
+                    try:
+                        receipt = HistoricalForwardingService().stage_clean_analysis(
+                            db_session, batch_id=study_id, message=forwarded_input,
+                        )
+                    except HistoricalSignalValidationError:
+                        receipt = None  # existing identity/cap restriction; retain nothing
+                    if receipt is not None:
+                        async def acknowledge_analysis():
+                            await message.reply_text(
+                                "ℹ️ تحليل بلا أرقام. حُفظ معرّف الرسالة وتصنيفها فقط ضمن الدراسة، دون النص أو المحاكاة.",
+                                reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+                            )
+                        if not queue_telegram_after_commit(db_session, acknowledge_analysis):
+                            await acknowledge_analysis()
+                        return
             await _reject_unstaged(message, decision.outcome, decision.failure_class)
             return
     image_result = None

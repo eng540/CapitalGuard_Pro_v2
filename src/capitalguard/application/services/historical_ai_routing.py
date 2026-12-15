@@ -343,6 +343,9 @@ async def route_text_ai_first(
             # One message = one recommendation; the handler tells the sender to send them separately. Nothing is saved.
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_MULTIPLE_SIGNALS")
         code = str(reply.get("error_code") or "").strip().lower()
+        if reply.get("status") == "error" and not reply.get("data") and code == "non_trade_analysis":
+            # Positive commentary classification, not an AI/provider failure and never a trade input.
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_ANALYSIS")
         # ai-service contract (tests/test_ai_service_error_contract.py): a "no recognisable signal" answer is
         # status=error with NO error_code (or error_code=no_signal); every real failure carries a code.
         answered_no_signal = (reply.get("status") == "success" and not reply.get("data")) or code == "no_signal" \

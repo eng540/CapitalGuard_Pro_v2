@@ -55,6 +55,8 @@ Mapping Rules:
   INITIAL (a new plan starting at the post; when the post carries a full plan, event_kind is INITIAL even if it also
   reports that an earlier trade closed), LIVE_UPDATE (the trade is still open; a list of hit targets does not close it),
   TARGET_HIT, CLOSED (the trade is finished and the post carries no new usable plan).
+- When the text is genuine market commentary with no numbers, no actionable plan, no result claim, and not a
+  test or showcase, return only {"message_kind":"ANALYSIS"}. Never manufacture price terms for commentary.
 - Values basis: "values_basis" is STATED when every price is written in the post, and CHART when the entry, stop and targets
   are levels read off a chart or drawing that the post shows or describes (an analysis with visible levels). Never invent a
   price that has no basis in the post or its chart: use null for it.
@@ -218,7 +220,7 @@ def _all_null(data: Dict[str, Any]) -> bool:
 
 
 def _classify_llm_output(raw: str):
-    """("ok", data) | ("content", None) | ("malformed", None).
+    """("ok", data) | ("analysis", None) | ("content", None) | ("malformed", None).
     content = the model answered "no signal": plain prose without a JSON object, [], {"error": ...} or an all-null
     object. malformed = text that holds a JSON object that does not parse or breaks the types: the next route answers
     (this is not a provider failure and does not feed the circuit)."""
@@ -234,7 +236,11 @@ def _classify_llm_output(raw: str):
         return "malformed", None
     if not isinstance(data, dict):
         return "malformed", None
-    if data.get("error") or _all_null(data):
+    if data.get("error"):
+        return "content", None
+    if data == {"message_kind": "ANALYSIS"}:
+        return "analysis", None  # explicit content-only verdict; no trade terms or model prose to pass along
+    if _all_null(data):
         return "content", None
     if _is_number(data.get("signal_count")) and float(data["signal_count"]) >= 2:
         return "multiple", None  # the model saw several plans: never answered with the first one as if it were the whole post
@@ -270,6 +276,9 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
                 log.warning("AI text route returned malformed output route=%s status=%s", route.route_name, status)
                 malformed_seen = True
                 continue
+            if verdict == "analysis":
+                router.record_success(route)
+                return {"__error_code__": "non_trade_analysis"}
             if verdict == "multiple":
                 router.record_success(route)  # a content verdict, not provider ill-health
                 log.info("AI text route found several signals route=%s status=%s", route.route_name, status)

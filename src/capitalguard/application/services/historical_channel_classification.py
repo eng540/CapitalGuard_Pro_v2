@@ -15,6 +15,7 @@ from .closed_result import classify_closed_result
 
 ANALYSIS_WITHOUT_NUMBERS = "ANALYSIS_WITHOUT_NUMBERS"
 REVIEW_REQUIRED = "REVIEW_REQUIRED"
+CLASSIFIED_ONLY = "CLASSIFIED_ONLY"
 _MISSING = object()
 _ANALYSIS = re.compile(r"^\s*(?:market\s+|technical\s+)?(?:analysis|outlook|تحليل|نظرة)(?!\w)", re.I)
 _CLAIM = re.compile(r"^\s*(?:tp\s*\d*\s*hit|target\s+(?:hit|reached)|(?:تم\s+تحقيق|تحقق)\s+الهدف)\s*[.!]?\s*$", re.I | re.M)
@@ -23,7 +24,7 @@ _TARGET_PERCENT = re.compile(
 )
 _STOP = re.compile(r"(?:\b(?:sl|stop(?:\s+loss)?)\b|(?<!\w)(?:ال)?وقف(?!\w)|ستوب)", re.I)
 _CATEGORIES = frozenset({ANALYSIS_WITHOUT_NUMBERS, REVIEW_REQUIRED, "COMPLETE", "ENTRY_ZONE", "NO_STATED_STOP", "PERCENT_TARGET", "SUCCESS_CLAIM"})
-_ELIGIBLE_RECEIPTS = frozenset({"STAGED", "INGESTED", "DUPLICATE", "AWAITING_AI_READ"})
+_ELIGIBLE_RECEIPTS = frozenset({"STAGED", "INGESTED", "DUPLICATE", "AWAITING_AI_READ", CLASSIFIED_ONLY})
 
 
 def _positive(value: object) -> Decimal | None:

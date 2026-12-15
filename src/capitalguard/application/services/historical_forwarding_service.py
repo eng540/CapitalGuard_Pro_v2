@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import logging
@@ -23,7 +23,9 @@ from capitalguard.infrastructure.db.models import (
     HistoricalSignalMaterialization,
 )
 
-from .historical_channel_classification import classify_message, summarize_observed_receipts
+from .historical_channel_classification import (
+    ANALYSIS_WITHOUT_NUMBERS, CLASSIFIED_ONLY, classify_message, summarize_observed_receipts,
+)
 from .historical_evidence_ingestion_service import (
     HistoricalEvidenceIngestionError,
     HistoricalEvidenceIngestionService,
@@ -103,6 +105,7 @@ class ForwardingPreview:
     hidden_origin_records: int
     manifest: dict[str, Any]
     trace_ref: str | None = None
+    channel_message_cohort: dict | None = None
 
 
 class _StaticCandleProvider:
@@ -566,12 +569,48 @@ class HistoricalForwardingService:
             raise HistoricalSignalValidationError("Forwarding receipt identity could not be verified")
         return source
 
+    def stage_clean_analysis(
+        self,
+        session: Session,
+        *,
+        batch_id: int,
+        message: ForwardedMessageInput,
+    ) -> HistoricalForwardReceipt | None:
+        """Store only confirmed numeric-free text analysis in an existing owned study.
+
+        Call only after a clean non-signal routing decision. The original remains
+        transient; no source discovery, parsing artifact, signal or replay is created.
+        """
+        if classify_message(message.raw_text, has_media=bool((message.metadata or {}).get("media")))["kind"] != ANALYSIS_WITHOUT_NUMBERS:
+            return None
+        batch = session.execute(select(HistoricalImportBatch).where(
+            HistoricalImportBatch.id == batch_id,
+            HistoricalImportBatch.requested_by_user_id == message.forwarding_user_id,
+            HistoricalImportBatch.source_kind == self.SOURCE_KIND,
+            HistoricalImportBatch.status == "STAGING",
+        )).scalar_one_or_none() if message.forwarding_user_id else None
+        if batch is None:
+            return None
+        stored = batch.metadata_json or {}
+        expected_channel = self._normalize_chat_id(stored.get("expected_source_chat_id"))
+        channel = self._normalize_chat_id(message.source_chat_id)
+        source_time = self._utc(message.source_message_timestamp)
+        if (not expected_channel or channel != expected_channel or message.source_origin_type != "CHANNEL"
+                or not isinstance(message.source_message_id, int) or isinstance(message.source_message_id, bool)
+                or message.source_message_id <= 0 or source_time is None or source_time > datetime.now(timezone.utc)):
+            return None
+        # Only existing necessary identity fields and enum. The hash is the empty
+        # input's structural sentinel required by the existing receipt schema.
+        sanitized = replace(message, raw_text=None, metadata=None, source_reply_to_message_id=None)
+        return self.stage_message(session, batch_id=batch.id, message=sanitized, _clean_analysis=True)
+
     def stage_message(
         self,
         session: Session,
         *,
         batch_id: int,
         message: ForwardedMessageInput,
+        _clean_analysis: bool = False,
     ) -> HistoricalForwardReceipt:
         batch = session.execute(select(HistoricalImportBatch).where(
             HistoricalImportBatch.id == batch_id,
@@ -622,7 +661,7 @@ class HistoricalForwardingService:
             rejection_reason = "Source message timestamp is in the future"
 
         duplicate_resolution = None
-        if validation_status == "STAGED" and source_chat_id is not None and message.source_message_id is not None:
+        if not _clean_analysis and validation_status == "STAGED" and source_chat_id is not None and message.source_message_id is not None:
             duplicate_resolution = self._duplicate_resolution(
                 session,
                 source_chat_id=source_chat_id,
@@ -634,6 +673,14 @@ class HistoricalForwardingService:
                 validation_status = "DUPLICATE"
                 rejection_reason = "SOURCE_MESSAGE_ALREADY_REGISTERED"
                 metadata["duplicate_resolution"] = duplicate_resolution
+
+        if _clean_analysis:
+            if message.raw_text is not None or message.metadata is not None or message.source_reply_to_message_id is not None:
+                raise HistoricalSignalValidationError("Classification-only receipt must omit source content")
+            if validation_status != "STAGED":
+                raise HistoricalSignalValidationError("Classification receipt identity could not be verified")
+            validation_status = CLASSIFIED_ONLY
+            metadata = {"channel_message_classification": {"kind": ANALYSIS_WITHOUT_NUMBERS}}
 
         receipt = HistoricalForwardReceipt(
             batch_id=batch_id,
@@ -683,6 +730,8 @@ class HistoricalForwardingService:
             if receipt.validation_status == "DUPLICATE"
             else "NEW"
             if receipt.validation_status == "STAGED"
+            else "CLASSIFIED_ONLY"
+            if receipt.validation_status == CLASSIFIED_ONLY
             else "BLOCKED"
         )
         self._log_receipt_decision(receipt, item={}, decision=decision)
@@ -746,6 +795,10 @@ class HistoricalForwardingService:
             hidden_origin_records=len(hidden),
             manifest=manifest,
             trace_ref=batch.batch_ref,
+            channel_message_cohort=summarize_observed_receipts(
+                receipts, source_chat_id=self._normalize_chat_id((batch.metadata_json or {}).get("expected_source_chat_id")),
+                owner_id=batch.requested_by_user_id,
+            ) if batch.source_kind == self.SOURCE_KIND else None,
         )
 
     def apply_preview_decision(
