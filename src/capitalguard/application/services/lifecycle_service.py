@@ -1373,14 +1373,14 @@ class LifecycleService:
                 **({'venue_ts_us': point.venue_ts_us} if point.venue_ts_us is not None else {})}
 
     async def stage_native_stage_b(self, session: Session, item_id: int, *, revision: str,
-                                        evidence_item_id: int, stored, window, points, paper_analyst=None) -> bool:
+                                        evidence_item_id: int, stored, window, points, paper_analyst=None, final_candle=None) -> bool:
         """Bind the cut first, then stage ordered effects on a later committed read.
 
         `True` means a lifecycle transition was staged; `False` may have staged a no-effect bind.
         The caller commits the bind before the next evaluation, as for other writes.
         """
         from capitalguard.application.services.native_stage_b_evidence import (
-            find_stage_b_entry_evidence, find_stage_b_pre_entry_stop, find_stage_b_exit_evidence,
+            find_stage_b_entry_evidence, find_stage_b_pre_entry_stop, find_stage_b_exit_evidence, find_ordered_entry_plan_effects,
         )
         from capitalguard.application.services.native_stage_b_recovery import (
             recover_stage_b_acceptance, StageBStoredAcceptance, StageBEligibilityBoundary,
@@ -1400,7 +1400,8 @@ class LifecycleService:
                                                'stop_loss', 'targets', 'open_size_percent', 'exit_strategy', 'profit_stop_mode', 'analyst_id',
                                               'profit_stop_active'])
         if (rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) or rec.is_shadow
-                or rec.native_order_kind not in ('BREAKOUT', 'LIMIT') or rec.native_price_policy != 'WRITTEN_FIXED'
+                or rec.native_order_kind not in ('BREAKOUT', 'LIMIT', 'PLAN')
+                or rec.native_price_policy != ('ENGINE_PLAN' if rec.native_order_kind == 'PLAN' else 'WRITTEN_FIXED')
                 or not isinstance(stored, StageBStoredAcceptance)
                 or not revision or rec.native_acceptance_revision != revision or stored.revision != revision):
             return False
@@ -1469,6 +1470,38 @@ class LifecycleService:
         if item_id in bound_here:
             return False
         cut = previous['cut']
+        if rec.native_order_kind == 'PLAN':
+            from capitalguard.domain.entry_plan import EntryPlan
+            if (not isinstance(rec.entry_plan_terms, dict) or rec.native_price_policy != 'ENGINE_PLAN'
+                    or cut['eligible_at_ms'] is None):
+                return False
+            verified = previous.get('verified_through')
+            if verified is not None and (type(verified) is not int or verified > window.through
+                    or previous.get('verified_prefix_sha256') != prefix_digest(verified)):
+                return False
+            try:
+                terms = rec.entry_plan_terms
+                plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+                levels = tuple((i, _to_decimal(t['price']), _to_decimal(t['close_percent']))
+                               for i, t in enumerate(rec.targets, 1))
+                assessment = find_ordered_entry_plan_effects(
+                    plan=plan, series=stored.series, eligible_at_ms=cut['eligible_at_ms'], after=cut['prior']['sequence'],
+                    through=window.through, points=recovered.points, side=rec.side, stop=rec.stop_loss,
+                    targets=levels, final_candle=final_candle,
+                )
+            except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+                return False
+            if assessment.status == 'ORDER_UNPROVED':
+                if previous.get('last_unproven_reason') != assessment.reason:
+                    rec.native_entry_progress = {**previous, 'last_unproven_reason': assessment.reason}
+                return False
+            if assessment.status != 'PROVED' or not self._stage_ordered_entry_plan_locked(session, rec, revision, assessment.effects):
+                return False
+            # Preserve the verified prefix binding. No advance for a rejected or effect-free window.
+            rec.native_entry_progress = {**{k: v for k, v in previous.items() if k != 'last_unproven_reason'},
+                                         'verified_through': window.through,
+                                         'verified_prefix_sha256': prefix_digest(window.through)}
+            return True
         if rec.status is RecommendationStatusEnum.ACTIVE:
             consumed = previous['checkpoint']
             last_through = previous.get('verified_through')
@@ -1673,6 +1706,104 @@ class LifecycleService:
         # Durable follower rows/events are staged; private delivery is not yet
         # wired for this disabled native path. Never send pre-commit.
         session.info.pop(FOLLOWER_NOTICES_KEY, None)
+        return True
+
+    def _stage_ordered_entry_plan_locked(self, session, rec, revision, effects):
+        """Stage one pre-verified effect suffix on the existing recommendation writer.
+
+        The caller holds the same recommendation row lock as the other native
+        lifecycle actions, after binding a complete venue order to acceptance.
+        Plan allocations are reconstructed from the committed lifecycle events.
+        """
+        from capitalguard.domain.entry_plan import EntryPlan, EntryPlanEffect, ordered_entry_plan
+        from capitalguard.application.services.native_stage_b_recovery import stage_b_eligibility_limits
+
+        if (rec is None or rec.native_order_kind != 'PLAN' or not revision or rec.native_acceptance_revision != revision
+                or rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE,
+                                      RecommendationStatusEnum.CLOSED)
+                or rec.profit_stop_active or rec.profit_stop_mode != 'NONE'
+                or rec.is_shadow or not isinstance(rec.entry_plan_terms, dict) or not isinstance(effects, tuple)
+                or not all(isinstance(e, EntryPlanEffect) for e in effects)):
+            return False
+        # Do not represent advanced terms through followers/channel notices that still carry only scalar entry.
+        if (self.repo.get_published_messages(session, rec.id)
+                or session.query(UserTrade.id).filter_by(source_recommendation_id=rec.id).first()):
+            return False
+        limits = stage_b_eligibility_limits(rec.native_eligible_at)
+        if limits is None:
+            return False
+        terms = rec.entry_plan_terms
+        try:
+            plan = EntryPlan.from_terms(terms['legs'], terms['close_interval_ms'], terms['close_inclusive'])
+            levels = {index: (_to_decimal(t['price']), _to_decimal(t['close_percent']))
+                      for index, t in enumerate(rec.targets, 1)}
+            if (not levels or any(not p.is_finite() or not w.is_finite() or p <= 0 or not 0 < w <= 100
+                                  for p, w in levels.values())
+                    or sum(w for _, w in levels.values()) != Decimal(100)):
+                return False
+            prior = []
+            for event in sorted(rec.events or [], key=lambda row: row.id):
+                data = event.event_data or {}
+                if 'plan_effect' not in data:
+                    if event.event_type != 'CREATED_PENDING' and not (
+                            event.event_type.startswith('TP') and event.event_type.endswith('_HIT') and data.get('mode') == 'NATIVE_PLAN'):
+                        return False
+                    continue
+                if data.get('mode') != 'NATIVE_PLAN' or data.get('revision') != revision:
+                    return False
+                prior.append(EntryPlanEffect.from_record(data['plan_effect']))
+            for event in effects:
+                if event.kind == 'TARGET' and levels.get(event.target) != (event.price, event.close_share):
+                    return False
+            bound = dict(symbol=rec.asset, market=rec.market, side=rec.side, stop=rec.stop_loss, eligible_at_ms=limits[1])
+            initial = ordered_entry_plan(plan, tuple(prior), **bound)
+            outcome = ordered_entry_plan(plan, (*prior, *effects), **bound)
+            if initial is None or outcome is None or initial.events == outcome.events:
+                return False
+            expected = (RecommendationStatusEnum.CLOSED if initial.closed_share == 100
+                        else RecommendationStatusEnum.ACTIVE if initial.fills else RecommendationStatusEnum.PENDING)
+            if rec.status != expected or rec.open_size_percent != Decimal(100) - initial.closed_share:
+                return False
+            staged = []
+            for prefix_end in range(len(initial.events) + 1, len(outcome.events) + 1):
+                event = outcome.events[prefix_end - 1]
+                state = ordered_entry_plan(plan, outcome.events[:prefix_end], **bound)
+                remaining = Decimal(100) - state.closed_share
+                if remaining != _stored_open_size(remaining):  # Never let the scalar column round a planned effect.
+                    return False
+                accounting = {}
+                if state.exits:
+                    result = position_result(state.entry_basis, rec.side, [{'price': p, 'pct': q} for p, q in state.exits])
+                    if result['basis'] != WEIGHTED or result['open_pct'] != remaining:
+                        return False
+                    accounting.update(result_basis=WEIGHTED,
+                                      weighted_price_return_pct=str(quantize_native_return(result['weighted_price_return_pct'])),
+                                      last_exit_price_return_pct=str(quantize_native_return(result['last_exit_price_return_pct'])))
+                detail = {'revision': revision, 'plan_effect': event.as_record(), 'price': str(event.price),
+                          'entry_basis': str(state.entry_basis), 'funded_share': str(state.funded_share),
+                          'cancelled_entry_legs': list(state.cancelled), **accounting}
+                staged.append((event, state, detail))
+        except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+            return False
+        # The complete prefix was valid. Only now stage the existing lifecycle transitions.
+        for event, state, detail in staged:
+            if event.kind == 'FILL':
+                if rec.status == RecommendationStatusEnum.PENDING:
+                    self._stage_pending_recommendation_activation(session, rec, {'mode': 'NATIVE_PLAN', **detail})
+                else:
+                    session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ENTRY_LEG_FILLED',
+                                                    event_data={'mode': 'NATIVE_PLAN', **detail}))
+                continue
+            if event.kind == 'TARGET':
+                self._stage_recommendation_target(session, rec, event.target, event.price, 'NATIVE_PLAN')
+            if state.closed_share == 100:
+                self._stage_recommendation_close(session, rec, event.price,
+                    reason='SL_HIT' if event.kind == 'STOP' else 'AUTO_FINAL', mode='NATIVE_PLAN', evidence=detail)
+            else:
+                self._stage_recommendation_partial(session, rec, event.close_share, event.price,
+                                                    mode='NATIVE_PLAN', evidence={**detail, 'observed_return_pct':
+                                                        float(price_return_pct(state.entry_basis, event.price, rec.side))})
+        session.flush()
         return True
 
     def _enqueue_native_exit_notice(self, session, rec, channels, item, operation):

@@ -95,6 +95,7 @@ class Recommendation:
     events: Optional[List[Any]] = field(default_factory=list, repr=False)
     native_order_kind: Optional[str] = None
     native_acceptance_revision: Optional[str] = None
+    entry_plan_terms: Optional[dict] = None
 
     def activate(self) -> None:
         """

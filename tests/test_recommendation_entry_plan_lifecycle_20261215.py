@@ -1,0 +1,250 @@
+"""Synthetic proofs for the owner's ordered weighted-entry policy; no live conclusions."""
+from dataclasses import replace
+from decimal import Decimal
+
+import pytest
+
+from capitalguard.application.services.position_returns import position_result
+from capitalguard.domain.entry_plan import EntryPlan, EntryPlanEffect as Effect, FinalCandle, ordered_entry_plan
+
+D = Decimal
+PLAN = EntryPlan.from_terms([{'price': '100', 'weight': '50'}, {'price': '95', 'weight': '50'}])
+FIRST = Effect('venue-fill-a', 1, 'FILL', D(100), leg=0)
+SECOND = Effect('venue-fill-b', 2, 'FILL', D(95), leg=1)
+TARGET = Effect('venue-target', 3, 'TARGET', D(110), target=1, close_share=D(50))
+STOP = Effect('venue-stop', 4, 'STOP', D(80))
+
+
+def test_first_target_cancels_unfilled_leg_and_uses_only_activated_quantity():
+    state = ordered_entry_plan(PLAN, (FIRST, TARGET))
+    assert state.cancelled == (1,) and state.funded_share == 50
+    assert state.entry_basis == 100 and state.remaining_planned_share == 25
+    assert ordered_entry_plan(PLAN, (FIRST, TARGET, replace(SECOND, position=8))) is None
+    assert state.exits == ((D(110), D(50)),)  # 50% of 50%, not all 50% originally planned
+    closed = ordered_entry_plan(PLAN, (FIRST, TARGET, STOP))
+    assert closed.exits[-1] == (D(80), D(50)) and closed.funded_share == 50
+
+
+def test_deeper_stop_uses_proven_second_fill_or_holds_without_exception_order():
+    assert ordered_entry_plan(PLAN, (FIRST, STOP)) is None
+    full = ordered_entry_plan(PLAN, (FIRST, SECOND, STOP))
+    assert full.cancelled == () and full.funded_share == 100 and full.entry_basis == D('97.5')
+    proven_gap = replace(STOP, unfilled_at_stop=(1,), stop_exception='ORDERED_GAP')
+    partial = ordered_entry_plan(PLAN, (FIRST, proven_gap))
+    assert partial.funded_share == 50 and partial.cancelled == (1,) and partial.entry_basis == D(100)
+    assert ordered_entry_plan(PLAN, (FIRST, replace(proven_gap, unfilled_at_stop=(0,)))) is None
+
+
+def test_final_candle_alone_does_not_prove_an_unfilled_second_leg():
+    plan = EntryPlan.from_terms([{'price': '100', 'weight': 50}, {'price': '95', 'weight': 50}], 3_600_000)
+    bar = FinalCandle('BTCUSDT', 'Futures', 3_600_000, 7_200_000, 7_200_001, True, D(79))
+    stop = replace(STOP, price=D(79), final_candle=bar)
+    bound = dict(symbol='BTCUSDT', market='Futures', side='LONG', stop=D(80), eligible_at_ms=4_000_000)
+    assert ordered_entry_plan(plan, (FIRST, stop), **bound) is None
+    assert ordered_entry_plan(plan, (FIRST, SECOND, stop), **bound).funded_share == 100
+    qualified = replace(stop, unfilled_at_stop=(1,), stop_exception='ORDERED_CANDLE_CLOSE')
+    assert ordered_entry_plan(plan, (FIRST, qualified), **bound).funded_share == 50
+
+
+def test_two_fills_before_first_exit_use_quantity_weighted_basis():
+    state = ordered_entry_plan(PLAN, (FIRST, SECOND, TARGET, STOP))
+    assert state.cancelled == () and state.funded_share == state.closed_share == 100
+    assert state.entry_basis == D('97.5') and state.remaining_planned_share == 0
+    result = position_result(state.entry_basis, 'LONG', [{'price': price, 'pct': pct} for price, pct in state.exits])
+    assert result['closed_pct'] == 100 and result['weighted_price_return_pct'].quantize(D('.0001')) == D('-2.5641')
+
+
+def test_uncertain_order_or_changed_evidence_rejects_entire_prefix_but_exact_retry_is_idempotent():
+    confirmed = ordered_entry_plan(PLAN, (FIRST, TARGET))
+    assert ordered_entry_plan(PLAN, (FIRST, TARGET, FIRST, TARGET)) == confirmed
+    assert ordered_entry_plan(PLAN, (FIRST, replace(FIRST, price=D(95)), TARGET)) is None
+    assert ordered_entry_plan(PLAN, (FIRST, SECOND, replace(TARGET, position=SECOND.position))) is None
+    assert ordered_entry_plan(PLAN, (TARGET, FIRST)) is None
+
+
+def test_entry_range_is_one_resolved_edge_never_two_fills_or_midpoint():
+    range_plan = EntryPlan.from_terms([{'price': '95', 'price_to': '100'}])
+    assert ordered_entry_plan(range_plan, (FIRST,)).entry_basis == 100
+    assert ordered_entry_plan(range_plan, (replace(FIRST, price=D(95)),)).entry_basis == 95
+    assert ordered_entry_plan(range_plan, (replace(FIRST, price=D('97.5')),)) is None
+    assert ordered_entry_plan(range_plan, (FIRST, SECOND)) is None
+
+
+@pytest.mark.parametrize('wrong', [dict(market='Spot'), dict(symbol='ETHUSDT'), dict(is_final=False),
+    dict(end_ms=7_260_000), dict(open_ms=3_599_999), dict(sealed_market_through_ms=7_200_000), dict(close=D(81))])
+def test_conditional_stop_requires_matching_final_candle_and_actual_close(wrong):
+    conditioned = EntryPlan.from_terms([{'price':'100'},], close_interval_ms=3_600_000)
+    candle = FinalCandle('BTCUSDT', 'Futures', 3_600_000, 7_200_000, 7_200_001, True, D(79))
+    exit_effect = replace(STOP, price=D(79), final_candle=candle)
+    bound = dict(symbol='BTCUSDT', market='Futures', side='LONG', stop=D(80), eligible_at_ms=4_000_000)
+    result = ordered_entry_plan(conditioned, (FIRST, exit_effect), **bound)
+    assert result.exits == ((D(79), D(100)),)
+    assert ordered_entry_plan(conditioned, (FIRST, STOP), **bound) is None
+    assert ordered_entry_plan(conditioned, (FIRST, replace(exit_effect, final_candle=replace(candle, **wrong))), **bound) is None
+
+
+@pytest.fixture(scope='module')
+def plan_pg_session(tmp_path_factory):
+    pgserver = pytest.importorskip('pgserver')
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from capitalguard.infrastructure.db.models.base import Base
+
+    server = pgserver.get_server(tmp_path_factory.mktemp('cg_plan_pg'), cleanup_mode='stop')
+    engine = create_engine(server.get_uri().replace('postgresql://', 'postgresql+psycopg://', 1))
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            yield session
+    finally:
+        engine.dispose()
+        server.cleanup()
+
+
+def _accepted_plan(session, asset, plan=PLAN):
+    from datetime import datetime, timezone
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+
+    user = UserRepository(session).find_or_create(telegram_id=990311, first_name='Synthetic plan tester')
+    service = LifecycleService.__new__(LifecycleService)
+    service.repo = RecommendationRepository()
+    rec = Recommendation(analyst_id=user.id, asset=asset, side='LONG', entry=D(100), stop_loss=D(80), market='Futures',
+                         targets=[{'price':'110','close_percent':50}, {'price':'120','close_percent':50}],
+                         native_order_kind='PLAN', native_price_policy='ENGINE_PLAN', native_acceptance_revision='synthetic-accepted-plan', is_shadow=False,
+                         native_eligible_at=datetime.fromtimestamp(4_000, tz=timezone.utc), entry_plan_terms=plan.as_terms())
+    session.add(rec)
+    session.flush()
+    session.add(RecommendationEvent(recommendation_id=rec.id, event_type='CREATED_PENDING', event_data={}))
+    rec_id = rec.id
+    session.commit()
+    return service, rec_id, 'synthetic-accepted-plan'
+
+
+@pytest.mark.parametrize('both_before_stop', [True, False])
+def test_existing_writer_canonical_saved_events_survive_reload(plan_pg_session, both_before_stop):
+    from capitalguard.application.services.position_returns import recorded_recommendation_result
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    db = plan_pg_session
+    service, rec_id, revision = _accepted_plan(db, 'ETHUSDT' if both_before_stop else 'BTCUSDT')
+    assert service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, (FIRST,))
+    db.commit()
+    # A stop with no demonstrated second fill must not write a close, checkpoint or cancelled leg.
+    assert not service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, (STOP,))
+    before = db.get(Recommendation, rec_id)
+    assert [ev.event_type for ev in before.events] == ['CREATED_PENDING', 'ACTIVATED']
+    events = (SECOND, STOP) if both_before_stop else (TARGET, STOP)
+    assert service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, events)
+    db.commit()
+    row = db.get(Recommendation, rec_id)
+    assert row.entry_plan_terms == PLAN.as_terms() and row.entry == 100  # written scalar is never rewritten
+    assert row.status.value == 'CLOSED' and row.open_size_percent == 0
+    assert recorded_recommendation_result(row) == (True, D('-17.9487') if both_before_stop else D('-5.0000'))
+    final = [ev for ev in row.events if ev.event_type == 'FINAL_CLOSE']
+    assert len(final) == 1
+    assert final[0].event_data['cancelled_entry_legs'] == ([] if both_before_stop else [1])
+    assert final[0].event_data['funded_share'] == ('100' if both_before_stop else '50')
+    assert not service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, (*events, *events))
+    assert not service._stage_ordered_entry_plan_locked(db, service.repo.get_for_update(db, rec_id), revision, (replace(SECOND, position=6),))
+    db.rollback()
+
+
+def _evidence(prices, times=None, **kwargs):
+    from capitalguard.application.services.native_stage_b_evidence import find_ordered_entry_plan_effects
+    from capitalguard.application.services.native_stage_b_recovery import StageBPoint, StageBSeries
+
+    source = StageBSeries('binance-um-futures-aggtrade', 'Futures', 'BNBUSDT', 'TRADE', 0)
+    points = tuple(StageBPoint(source, i, D(price), (times[i-1] if times else 4_000_000 + 20 * i))
+                   for i, price in enumerate(prices, 1))
+    request = dict(plan=PLAN, series=source, eligible_at_ms=4_000_000, after=0, through=len(points), stop=D(80),
+                   targets=((1, D(110), D(50)), (2, D(120), D(50))), side='LONG', points=points)
+    request.update(kwargs)
+    return find_ordered_entry_plan_effects(**request)
+
+
+def test_venue_evidence_deeper_stop_requires_proved_touch_on_second_entry():
+    direct = _evidence([100, 95, 80])
+    assert direct.status == 'PROVED'
+    assert [(event.kind, event.leg, event.price) for event in direct.effects] == [
+        ('FILL', 0, D(100)), ('FILL', 1, D(95)), ('STOP', None, D(80))]
+    jump = _evidence([100, 80])
+    assert jump.status == 'ORDER_UNPROVED' and jump.effects == ()
+    missing = _evidence([100, 95, 80], through=4)
+    assert missing.status == 'ORDER_UNPROVED' and missing.effects == ()
+
+
+def test_venue_target_before_second_leg_keeps_frozen_funded_size_on_later_stop():
+    found = _evidence([100, 110, 95, 80])
+    assert found.status == 'PROVED' and [effect.kind for effect in found.effects] == ['FILL', 'TARGET', 'STOP']
+    result = ordered_entry_plan(PLAN, found.effects)
+    assert result.cancelled == (1,) and result.funded_share == 50 and result.entry_basis == 100
+    assert result.exits == ((D(110), D(50)), (D(80), D(50)))
+
+
+def test_venue_range_remains_single_edge_and_cmp_uses_observed_price():
+    zone = EntryPlan.from_terms([{'price':95,'price_to':100}])
+    first = _evidence([105, 100, 95], plan=zone)
+    assert first.status == 'PROVED' and len(first.effects) == 1 and first.effects[0].price == D(100)
+    gap = _evidence([105, 95], plan=zone)
+    assert gap.status == 'ORDER_UNPROVED' and gap.effects == ()
+    cmp_plan = EntryPlan.from_terms([{'kind':'CMP','price':100,'weight':50}, {'price':95,'weight':50}])
+    observed = _evidence([101, 95, 80], plan=cmp_plan)
+    assert observed.status == 'PROVED' and observed.effects[0].price == D(101)
+
+
+def test_close_proof_needs_the_final_close_bracket_and_no_order_collision():
+    close_plan = EntryPlan.from_terms([{'price':100,'weight':50}, {'price':95,'weight':50}], 3_600_000)
+    bar = FinalCandle('BNBUSDT', 'Futures', 3_600_000, 7_200_000, 7_200_001, True, D(79))
+    ordered = _evidence([100, 95, 79, 79], [4_100_000,7_100_000,7_190_000,7_200_002], plan=close_plan, final_candle=bar)
+    assert ordered.status == 'PROVED' and [effect.kind for effect in ordered.effects] == ['FILL','FILL','STOP']
+    assert ordered.effects[-1].price == D(79) and ordered.effects[-1].stop_exception is None
+    collision = _evidence([100, 95, 79, 78], [4_100_000,7_200_000,7_200_002,7_200_003], plan=close_plan, final_candle=bar)
+    assert collision.status == 'ORDER_UNPROVED' and collision.effects == ()
+    wrong = _evidence([100, 95, 79], [4_100_000,7_100_000,7_200_002], plan=close_plan, final_candle=replace(bar, market='Spot'))
+    assert wrong.status == 'ORDER_UNPROVED' and wrong.effects == ()
+    contradicts_close = _evidence([100, 96, 79], [4_100_000,7_100_000,7_200_002], plan=close_plan, final_candle=bar)
+    assert contradicts_close.status == 'ORDER_UNPROVED' and contradicts_close.effects == ()
+    gap_at_close = _evidence([100, 96, 79, 79], [4_100_000,7_100_000,7_190_000,7_200_002], plan=close_plan, final_candle=bar)
+    assert gap_at_close.status == 'ORDER_UNPROVED' and gap_at_close.effects == ()
+
+
+def test_close_plan_never_advances_past_an_unproved_candle_boundary():
+    plan = EntryPlan.from_terms([{'price':'100'}], 3_600_000)
+    first = FinalCandle('BNBUSDT', 'Futures', 3_600_000, 7_200_000, 7_200_001, True, D(105))
+    second = FinalCandle('BNBUSDT', 'Futures', 7_200_000, 10_800_000, 10_800_001, True, D(79))
+    prices = [100, 105, 101, 79, 79]
+    times = [4_100_000, 7_190_000, 7_210_000, 10_790_000, 10_800_002]
+    for missing in (None, first, second):
+        hold = _evidence(prices, times, plan=plan, final_candle=missing)
+        assert hold.status == 'ORDER_UNPROVED' and not hold.effects
+    verified = _evidence(prices, times, plan=plan, final_candle=(first, second))
+    assert verified.status == 'PROVED' and [event.kind for event in verified.effects] == ['FILL', 'STOP']
+
+
+@pytest.mark.asyncio
+async def test_verified_point_series_flows_through_existing_cut_and_locked_writer(plan_pg_session):
+    from capitalguard.application.services.native_stage_b_recovery import (
+        StageBEligibilityBoundary, StageBPoint, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
+    )
+    from capitalguard.application.services.position_returns import recorded_recommendation_result
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    db = plan_pg_session
+    service, rec_id, revision = _accepted_plan(db, 'BNBUSDT')
+    series = StageBSeries('binance-um-futures-aggtrade', 'Futures', 'BNBUSDT', 'TRADE', 0)
+    points = tuple(StageBPoint(series, seq, D(price), 4_000_000 + 20 * seq) for seq, price in enumerate([100,95,80], 1))
+    anchor_before = StageBPoint(series, 0, D(101), 3_999_999)
+    stored = StageBStoredAcceptance(revision, 4_000_000, series, StageBEligibilityBoundary(anchor_before, points[0]))
+    window = StageBRecoveryWindow(revision, 4_000_000, series, 3)
+    request = dict(revision=revision, evidence_item_id=rec_id, stored=stored, window=window, points=points)
+    assert not await service.stage_native_stage_b(db, rec_id, **request)
+    assert not await service.stage_native_stage_b(db, rec_id, **request)  # uncommitted cut cannot write effects
+    db.commit()
+    assert await service.stage_native_stage_b(db, rec_id, **request)
+    db.commit()
+    row = db.get(Recommendation, rec_id)
+    assert recorded_recommendation_result(row) == (True, D('-17.9487'))
+    assert [ev.event_type for ev in row.events] == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
+    assert not await service.stage_native_stage_b(db, rec_id, **request)

@@ -179,3 +179,141 @@ def find_stage_b_exit_evidence(*, points: tuple[StageBPoint, ...], side: str, st
             result.append(StageBExitEvidence('TARGET', point, price, idx))
             next_target += 1
     return tuple(result)
+
+
+@dataclass(frozen=True)
+class EntryPlanAssessment:
+    status: str
+    effects: tuple = ()
+    reason: str | None = None
+
+
+def find_ordered_entry_plan_effects(*, plan, series, eligible_at_ms, after, through, points, stop, targets,
+                                    side, prior=(), checkpoint=None, final_candle=None):
+    """Use the existing ordered evidence boundary for structured recommendations.
+
+    `after` is the acceptance cut, never a progress cursor. No caller may derive
+    a venue point from a candle or a collapsed replay window. A price jump across
+    an unfilled entry is not an execution. This function stages no effects.
+    """
+    from capitalguard.domain.entry_plan import EntryPlan, EntryPlanEffect, FinalCandle, close_is_proved, ordered_entry_plan
+
+    series_markets = {'binance-spot-individual-trade': 'Spot', 'binance-spot-aggtrade': 'Spot',
+                      'binance-um-futures-aggtrade': 'Futures'}
+    hold = EntryPlanAssessment('ORDER_UNPROVED', reason='EFFECT_ORDER_UNPROVED')
+    bad_candle = EntryPlanAssessment('ORDER_UNPROVED', reason='FINAL_CANDLE_PROOF_UNAVAILABLE')
+    if (not isinstance(plan, EntryPlan) or side not in ('LONG', 'SHORT')
+            or not isinstance(series, StageBSeries) or series.price_type != 'TRADE'
+            or series_markets.get(series.source) != series.market):
+        return hold
+    coverage = verify_stage_b_continuity(series=series, eligible_at_ms=eligible_at_ms, after=after,
+                                         through=through, points=points, checkpoint=checkpoint)
+    if coverage is None:
+        return EntryPlanAssessment('ORDER_UNPROVED', reason='MARKET_SEQUENCE_GAP')
+    bound = dict(symbol=series.symbol, market=series.market, side=side, stop=stop, eligible_at_ms=eligible_at_ms)
+    state = ordered_entry_plan(plan, prior, **bound)
+    if state is None:
+        return hold
+    if state.closed_share == 100:
+        return EntryPlanAssessment('NO_EFFECT')
+    pending_targets = [(i, p, q) for i, p, q in targets if not any(ev.target == i for ev in prior)]
+    out = []
+    prev = coverage.predecessor
+    # Check every venue interval before consuming anything after its boundary.
+    # A later authenticated candle cannot stand in for a missing earlier one.
+    candles = final_candle if isinstance(final_candle, tuple) else ((final_candle,) if final_candle is not None else ())
+    due_stops = []
+    all_points = ((prev,) if prev else ()) + coverage.points
+    if plan.close_interval_ms is not None:
+        if type(eligible_at_ms) is not int or not all_points:
+            return bad_candle
+        step = plan.close_interval_ms
+        begin = max(eligible_at_ms, prev.venue_ts_ms if prev else eligible_at_ms)
+        first_end = (begin // step + 1) * step
+        last_end = all_points[-1].venue_ts_ms // step * step
+        n_due = max(0, (last_end - first_end) // step + 1)
+        if len(candles) != n_due:
+            return bad_candle
+        venue_times = {point.venue_ts_ms for point in all_points}
+        bar_closes = {point.venue_ts_ms // step * step: point.price for point in all_points}
+        for index, candle in enumerate(candles):
+            # Require points on each side and a new enough qualified watermark
+            # to place the official bar close between actual venue points.
+            if (not isinstance(candle, FinalCandle) or not candle.matches(symbol=series.symbol, market=series.market,
+                                   interval_ms=step, eligible_at_ms=eligible_at_ms)):
+                return bad_candle
+            if candle.end_ms != first_end + step * index or candle.end_ms in venue_times:
+                return bad_candle
+            if (bar_closes.get(candle.open_ms) != candle.close
+                    or all_points[-1].venue_ts_ms < candle.sealed_market_through_ms):
+                return bad_candle  # The final bar and the sealed trade series must describe the same final trade.
+            if close_is_proved(plan=plan, candle=candle, **bound):
+                due_stops.append(candle)
+    elif candles:
+        return bad_candle
+    stop_candle_due = due_stops[0] if due_stops else None
+
+    def append(effect):
+        nonlocal state
+        proposed = ordered_entry_plan(plan, (*prior, *out, effect), **bound)
+        if proposed is None:
+            return False
+        out.append(effect)
+        state = proposed
+        return True
+
+    for point in coverage.points:
+        if stop_candle_due and point.venue_ts_ms > stop_candle_due.end_ms:
+            if not state.fills or prev is None:
+                return hold
+            unfilled = tuple(i for i in range(len(plan.legs)) if i not in dict(state.fills) and i not in state.cancelled)
+            effect = EntryPlanEffect(f'{series.source}:close:{stop_candle_due.end_ms}', prev.sequence * 2 + 1,
+                                     'STOP', stop_candle_due.close, final_candle=stop_candle_due,
+                                     unfilled_at_stop=unfilled, stop_exception='ORDERED_CANDLE_CLOSE' if unfilled else None)
+            if not append(effect):
+                return hold
+            break
+        pending = [i for i in range(len(plan.legs)) if i not in dict(state.fills) and i not in state.cancelled]
+        stop_hit = plan.close_interval_ms is None and _stop_reached(side, point.price, stop)
+        hits = [(i, p, q) for i, p, q in pending_targets if point.price >= p] if side == 'LONG' else [
+            (i, p, q) for i, p, q in pending_targets if point.price <= p]
+        fills = []
+        for index in pending:
+            leg = plan.legs[index]
+            if leg.kind == 'CMP':
+                if prev is not None or checkpoint is not None or len(prior) or point.sequence != after + 1:
+                    return hold
+                fills.append((index, point.price))
+                continue
+            edges = (leg.price,) if leg.price_to is None else (leg.price, leg.price_to)
+            if point.price in edges:
+                if (len(edges) == 2 and prev is not None and not (min(edges) <= prev.price <= max(edges))
+                        and point.price != (max(edges) if prev.price > max(edges) else min(edges))):
+                    return hold  # Opposite edge first observed after jumping over the nearer edge.
+                fills.append((index, point.price))
+            elif prev is not None and any(min(prev.price, point.price) < edge < max(prev.price, point.price) for edge in edges):
+                return EntryPlanAssessment('ORDER_UNPROVED', reason='UNPROVED_GAP_ACROSS_ENTRY')
+            elif prev is None and (point.price < min(edges) if side == 'LONG' else point.price > max(edges)):
+                return hold  # The accepted horizon begins beyond a pending entry; no order to infer.
+        if len(fills) > 1 or (fills and (stop_hit or (hits and state.fills))) or (state.fills and len(hits) > 1):
+            return hold
+        key = f'{series.source}:trade:{point.sequence}'
+        if fills:
+            index, price = fills[0]
+            if not append(EntryPlanEffect(key, point.sequence * 2, 'FILL', price, leg=index)):
+                return hold
+        elif state.fills and stop_hit:
+            if not append(EntryPlanEffect(key, point.sequence * 2, 'STOP', stop)):
+                return hold
+            break
+        elif state.fills and hits:
+            index, price, quantity = hits[0]
+            if not append(EntryPlanEffect(key, point.sequence * 2, 'TARGET', price, target=index, close_share=quantity)):
+                return hold
+            pending_targets = [t for t in pending_targets if t[0] != index]
+        elif stop_hit:
+            return hold  # Pending-order invalidation has not been proved as an exit.
+        if state.closed_share == 100:
+            break
+        prev = point
+    return EntryPlanAssessment('PROVED' if out else 'NO_EFFECT', tuple(out))

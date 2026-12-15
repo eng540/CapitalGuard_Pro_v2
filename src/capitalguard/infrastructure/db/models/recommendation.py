@@ -92,6 +92,8 @@ class Recommendation(Base):
     native_acceptance_revision = deferred(Column(String(64), nullable=True))
     native_eligible_at = deferred(Column(DateTime(timezone=True), nullable=True))
     native_entry_progress = deferred(Column(JSON_TYPE, nullable=True))
+    # Set only on an explicitly accepted structured recommendation. Legacy rows remain NULL.
+    entry_plan_terms = deferred(Column(JSON_TYPE, nullable=True))
     closed_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 

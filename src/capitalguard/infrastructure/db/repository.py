@@ -354,6 +354,7 @@ class RecommendationRepository:
                 entry_activation_late=getattr(row, "entry_activation_late", None),
                 native_order_kind=getattr(row, "native_order_kind", None),
                 native_acceptance_revision=getattr(row, "native_acceptance_revision", None),
+                entry_plan_terms=getattr(row, "entry_plan_terms", None) if getattr(row, "native_order_kind", None) == "PLAN" else None,
                 events=list(row.events or []),
                 exit_strategy=ExitStrategyEntity(row.exit_strategy.value),
             )
