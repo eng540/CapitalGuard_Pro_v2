@@ -21,7 +21,8 @@ from capitalguard.application.services.closed_result import classify_closed_resu
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
-from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
+from capitalguard.interfaces.telegram.historical_forward_diagnostic import ForwardDiagnostic
+from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, RETRY_STATE, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
 from capitalguard.application.services.historical_ai_routing import AI_PARSED, CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, TARGET_OBSERVATION, RoutingDecision, make_http_ai_call, route_image, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
 from capitalguard.application.services import market_entry as market_entry_mod
@@ -1140,18 +1141,25 @@ def _all_empty(data) -> bool:
     return not (d.get("asset") or d.get("side") or d.get("entry") is not None or d.get("stop_loss") is not None or d.get("targets"))
 
 
-async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_signal: bool = False) -> None:
+async def _reject_unstaged(message, outcome: str, failure_class=None, text_not_signal: bool = False,
+                           *, diagnostic=None, diagnostic_reason="UNSTAGED_OTHER") -> None:
     if outcome == PROVIDER_FAILURE:
         if failure_class in ("AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED"):
             reason = "خدمة الذكاء الاصطناعي مشغولة مؤقتًا"
         else:
             reason = "خدمة التحليل غير متاحة"
         extra = " نص الرسالة لا يحتوي توصية، لكن لم أتمكن من قراءة الصورة." if text_not_signal else ""
-        await message.reply_text(f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+        text = f"⚠️ تعذّر تحليل الرسالة الآن ({reason}).{extra} لم يُحفظ شيء. أعد إرسالها بعد دقائق."
     elif failure_class == "AI_MULTIPLE_SIGNALS":
-        await message.reply_text("ℹ️ هذه الرسالة تحتوي أكثر من توصية. أرسل كل توصية في رسالة منفصلة لأقرأها وتُضاف. لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+        text = "ℹ️ هذه الرسالة تحتوي أكثر من توصية. أرسل كل توصية في رسالة منفصلة لأقرأها وتُضاف. لم يُحفظ شيء."
     else:
-        await message.reply_text("ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+        text = "ℹ️ هذه الرسالة لا تحتوي توصية تداول قابلة للتحليل. لم يُحفظ شيء."
+    if diagnostic is not None:
+        await diagnostic.reply(message, text, diagnostic_reason)
+    else:
+        await message.reply_text(text, reply_parameters=ReplyParameters(
+            message_id=message.message_id, allow_sending_without_reply=True,
+        ))
 
 
 _CONTROLLED_ERRORS = (HistoricalSignalValidationError, HistoricalOwnerReviewError, HistoricalEvidenceIngestionError)
@@ -1409,6 +1417,10 @@ async def direct_historical_forward_handler(
         # A previous SINGLE transaction already owns this exact receiver update.
         # Do not read, stage, finalize or send a second result through Direct.
         return
+    diagnostic = ForwardDiagnostic(
+        channel_origin=isinstance(details.get("origin"), MessageOriginChannel),
+        immediate=RETRY_STATE.get() is None,
+    )
     decision = None
     ai_url = None
     live_rec = None
@@ -1418,9 +1430,9 @@ async def direct_historical_forward_handler(
         if verdict_already_sent(db_session):
             return
         mark_retry_done(db_session)
-        await message.reply_text(
+        await diagnostic.reply(message,
             "ℹ️ لا يوجد في هذه الرسالة نص ولا صورة لأقرأها. أعد توجيه التوصية كنص أو كصورة. لم يُحفظ شيء.",
-            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+            "EMPTY_FORWARD",
         )
         return
     if single_truth_live() and ((forwarded_input.metadata or {}).get("media") or {}).get("file_id"):
@@ -1429,7 +1441,7 @@ async def direct_historical_forward_handler(
         if verdict_already_sent(db_session):
             return
         mark_retry_done(db_session)
-        await message.reply_text("⚠️ قراءة صور التوصيات بنمط القراءة الموحّدة غير جاهزة بعد. لم يُحفظ شيء؛ أرسل نص التوصية فقط.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+        await diagnostic.reply(message, "⚠️ قراءة صور التوصيات بنمط القراءة الموحّدة غير جاهزة بعد. لم يُحفظ شيء؛ أرسل نص التوصية فقط.", "IMAGE_UNSUPPORTED_READER")
         return
     if forwarded_input.raw_text:
         ai_url = os.getenv("AI_SERVICE_URL")
@@ -1453,6 +1465,7 @@ async def direct_historical_forward_handler(
                 _study = {"historical_study": True} if history_scope or preauthorized_auto_study else {}
                 _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True, **_study))
                 decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call, **_study)
+                diagnostic.read("text", decision.outcome, decision.failure_class)
                 _market_entry = None
                 _d = decision.data if isinstance(decision.data, dict) else {}
                 from capitalguard.application.services.historical_structured_review import source_review
@@ -1479,7 +1492,7 @@ async def direct_historical_forward_handler(
                         if verdict_already_sent(db_session):
                             return
                         mark_retry_done(db_session)
-                        await message.reply_text("⚠️ الدخول في الرسالة بالسعر الحالي دون رقم، وتعذّر الحصول على سعر شمعة وقت النشر (الشمعة غير متاحة بعد أو الرمز غير معروف في البورصة). لم تُحفظ توصية ولم تُشغّل محاكاة؛ أعد التوجيه بعد دقيقتين.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                        await diagnostic.reply(message, "⚠️ الدخول في الرسالة بالسعر الحالي دون رقم، وتعذّر الحصول على سعر شمعة وقت النشر (الشمعة غير متاحة بعد أو الرمز غير معروف في البورصة). لم تُحفظ توصية ولم تُشغّل محاكاة؛ أعد التوجيه بعد دقيقتين.", "TEXT_MARKET_ENTRY_UNAVAILABLE")
                         return
                 _text_for_check = market_entry_mod.augmented_text(forwarded_input.raw_text, _market_entry)
                 if decision.outcome != TARGET_OBSERVATION:
@@ -1494,7 +1507,7 @@ async def direct_historical_forward_handler(
                     from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
                     live_rec["entry_legs"] = sorted(entry_leg_numbers(live_rec, forwarded_input.raw_text))
                     live_rec["needs_review"] = True
-        log.info("Historical text routed: outcome=%s failure_class=%s", decision.outcome, decision.failure_class)
+        diagnostic.read("text", decision.outcome, decision.failure_class)
         if live_rec and not decision.stage and decision.failure_class == "SINGLE_TRUTH_REVIEW":
             # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.
             mark_retry_done(db_session)
@@ -1508,7 +1521,8 @@ async def direct_historical_forward_handler(
             if verdict_already_sent(db_session):
                 return
             mark_retry_done(db_session)
-            await _reject_unstaged(message, NON_SIGNAL)
+            await _reject_unstaged(message, NON_SIGNAL, diagnostic=diagnostic,
+                                   diagnostic_reason="TEXT_EMPTY_EXTRACTION")
             return
         if not decision.stage and not (forwarded_input.metadata or {}).get("media"):
             if decision.failure_class == "SINGLE_TRUTH_READER_DISABLED":
@@ -1516,13 +1530,13 @@ async def direct_historical_forward_handler(
                 if verdict_already_sent(db_session):
                     return
                 mark_retry_done(db_session)
-                await message.reply_text("⚠️ خدمة القراءة الذكية غير مفعّلة حالياً، فلم أستطع قراءة الرسالة. لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                await diagnostic.reply(message, "⚠️ خدمة القراءة الذكية غير مفعّلة حالياً، فلم أستطع قراءة الرسالة. لم يُحفظ شيء.", "TEXT_READER_DISABLED")
                 return
             if decision.failure_class == "SINGLE_TRUTH_NOT_CONFIGURED":
                 if verdict_already_sent(db_session):
                     return
                 mark_retry_done(db_session)
-                await message.reply_text("⚠️ خدمة القراءة الذكية غير مهيّأة بعد (عنوان الخدمة غير مضبوط). لم يُحفظ شيء.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+                await diagnostic.reply(message, "⚠️ خدمة القراءة الذكية غير مهيّأة بعد (عنوان الخدمة غير مضبوط). لم يُحفظ شيء.", "TEXT_READER_NOT_CONFIGURED")
                 return
             if decision.outcome == PROVIDER_FAILURE and await defer_provider_failure(update, db_session, decision.failure_class):
                 return
@@ -1551,7 +1565,8 @@ async def direct_historical_forward_handler(
                 if receipt is not None:
                     await _acknowledge_classified_analysis(db_session, message)
                     return
-            await _reject_unstaged(message, decision.outcome, decision.failure_class)
+            await _reject_unstaged(message, decision.outcome, decision.failure_class, diagnostic=diagnostic,
+                                   diagnostic_reason="TEXT_READER_REFUSAL")
             return
     image_result = None
     file_id = ((forwarded_input.metadata or {}).get("media") or {}).get("file_id")
@@ -1561,7 +1576,7 @@ async def direct_historical_forward_handler(
             lambda: ImageParsingService().parse_image_from_file_id(db_user.id, str(file_id), caption=getattr(forwarded_input, "raw_text", None)),
             chart_levels_allowed=chart_levels_allowed_for(message.chat_id),  # lab review chats only; decision layer
         )
-        log.info("Historical image routed: outcome=%s failure_class=%s", image_decision.outcome, image_decision.failure_class)
+        diagnostic.read("image", image_decision.outcome, image_decision.failure_class)
         if image_decision.outcome == CHART_LEVELS:
             # Same lifecycle as the no-signal verdict path (reviewer MEDIUM 2): a background retry whose shortened
             # verdict already went out ends quietly; otherwise the retry job (if any) is DONE with this reply.
@@ -1573,7 +1588,8 @@ async def direct_historical_forward_handler(
                 log.warning("chart levels card failed, falling back to the plain verdict: error_type=%s", type(exc).__name__)
                 db_session.rollback()
                 mark_retry_done(db_session)
-                await _reject_unstaged(message, NON_SIGNAL)
+                await _reject_unstaged(message, NON_SIGNAL, diagnostic=diagnostic,
+                                       diagnostic_reason="IMAGE_CHART_REVIEW_FAILED")
                 return
             mark_retry_done(db_session)
             return
@@ -1592,6 +1608,7 @@ async def direct_historical_forward_handler(
                 image_decision.outcome,
                 image_decision.failure_class,
                 text_not_signal=bool(decision is not None and decision.outcome == NON_SIGNAL),
+                diagnostic=diagnostic, diagnostic_reason="IMAGE_READER_REFUSAL",
             )
             return
         image_result = image_decision.image_result
@@ -1652,7 +1669,8 @@ async def direct_historical_forward_handler(
                     return
             await message.reply_text(unverified_reading_text(reading), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
         else:
-            await _reject_unstaged(message, NON_SIGNAL)
+            await _reject_unstaged(message, NON_SIGNAL, diagnostic=diagnostic,
+                                   diagnostic_reason="SOURCE_ORIGIN_UNVERIFIED_NO_READING")
         return
     mark_retry_done(db_session)  # same transaction as the staging below: a committed result can never be re-run
     service = FrictionlessIngestionService()
@@ -1788,6 +1806,7 @@ async def _acknowledge_classified_analysis(db_session, message):
             "ℹ️ تحليل بلا أرقام. حُفظ معرّف الرسالة وتصنيفها فقط ضمن الدراسة، دون النص أو المحاكاة.",
             reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
         )
+
     if not queue_telegram_after_commit(db_session, acknowledge):
         await acknowledge()
 

@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from inspect import unwrap
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
 from sqlalchemy import func, select
@@ -101,7 +101,8 @@ def test_only_positive_clean_text_analysis_reaches_existing_private_study(db_ses
         assert tuple(backup) == (None, None)
     else:
         assert db_session.scalar(select(HistoricalForwardReceipt)) is None
-        reject.assert_awaited_once_with(mock_message, outcome, failure)
+        reject.assert_awaited_once_with(mock_message, outcome, failure, diagnostic=ANY,
+                                        diagnostic_reason="TEXT_READER_REFUSAL")
     for model in (HistoricalMessageRevision, HistoricalSignal, HistoricalReplayRun):
         assert db_session.scalar(select(func.count()).select_from(model)) == 0
 
