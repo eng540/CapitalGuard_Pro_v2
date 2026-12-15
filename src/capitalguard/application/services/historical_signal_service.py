@@ -6,6 +6,7 @@ import json
 import re
 from datetime import datetime, timezone
 from decimal import Decimal
+from enum import Enum
 from typing import Any
 from uuid import uuid4
 
@@ -21,8 +22,21 @@ from capitalguard.infrastructure.db.models import (
 )
 
 
+class HistoricalValidationReason(Enum):
+    """Fixed labels safe for the Q9 operator log, without prices or input text."""
+
+    TARGET_WRONG_SIDE = "SANITY_TARGET_WRONG_SIDE"
+    ENTRY_IMPLAUSIBLE = "SANITY_ENTRY_IMPLAUSIBLE"
+    INVALID_OHLCV_VALUES = "INVALID_OHLCV_VALUES"
+    CANDLE_AFTER_REPLAY_END = "CANDLE_AFTER_REPLAY_END"
+
+
 class HistoricalSignalValidationError(ValueError):
     """Raised when historical evidence would be ambiguous or temporally invalid."""
+
+    def __init__(self, *args, reason: HistoricalValidationReason | None = None):
+        super().__init__(*args)
+        self.reason = reason
 
 
 class HistoricalSignalService:

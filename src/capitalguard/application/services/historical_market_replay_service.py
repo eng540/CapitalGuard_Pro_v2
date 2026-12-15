@@ -34,7 +34,9 @@ from capitalguard.infrastructure.db.models import (
 from .adaptive_historical_replay import AdaptiveHistoricalReplayPlanner, LifecycleState
 from .historical_replay_decision_service import HistoricalReplayDecisionAuthority
 from .historical_replay_version import REPLAY_POLICY_VERSION, REPLAY_VERSION
-from .historical_signal_service import HistoricalSignalService, HistoricalSignalValidationError
+from .historical_signal_service import (
+    HistoricalSignalService, HistoricalSignalValidationError, HistoricalValidationReason,
+)
 
 
 NO_EVIDENCE_REASON = "Historical candle provider returned no evidence"
@@ -421,9 +423,15 @@ class HistoricalMarketReplayService:
         _side = str(signal.side or "").upper()
         if entry is not None and target_levels:
             if _side == "LONG" and any(level <= entry for level in target_levels):
-                raise HistoricalSignalValidationError("SANITY_TARGET_WRONG_SIDE: a LONG target at or below the entry is never simulated (owner #171 rule)")
+                raise HistoricalSignalValidationError(
+                    "SANITY_TARGET_WRONG_SIDE: a LONG target at or below the entry is never simulated (owner #171 rule)",
+                    reason=HistoricalValidationReason.TARGET_WRONG_SIDE,
+                )
             if _side == "SHORT" and any(level >= entry for level in target_levels):
-                raise HistoricalSignalValidationError("SANITY_TARGET_WRONG_SIDE: a SHORT target at or above the entry is never simulated (owner #171 rule)")
+                raise HistoricalSignalValidationError(
+                    "SANITY_TARGET_WRONG_SIDE: a SHORT target at or above the entry is never simulated (owner #171 rule)",
+                    reason=HistoricalValidationReason.TARGET_WRONG_SIDE,
+                )
         return signal, entry, stop, target_levels
 
     @staticmethod
@@ -1368,14 +1376,20 @@ class HistoricalMarketReplayService:
             stop = initial_state.current_stop if initial_state.current_stop is not None else stop
         for candle in candles:
             timestamp=self._utc(candle.open_time)
-            if timestamp > end_time: raise HistoricalSignalValidationError("Market candle is after replay_end")
+            if timestamp > end_time:
+                raise HistoricalSignalValidationError(
+                    "Market candle is after replay_end", reason=HistoricalValidationReason.CANDLE_AFTER_REPLAY_END,
+                )
             if candle.asset.upper() != self._provider_symbol(signal).upper(): continue
             if signal.market and candle.market and candle.market.upper() != signal.market.upper(): continue
             values=[self._decimal(value) for value in (candle.open,candle.high,candle.low,candle.close)]
             volume=self._decimal(candle.volume)
             # Prices must be positive. A minute with no trades is a real candle with volume 0 (the provider returns them
             # as they are); only a missing or negative volume is invalid.
-            if any(value is None or value <= 0 for value in values) or volume is None or volume < 0: raise HistoricalSignalValidationError("OHLCV candle values must be positive")
+            if any(value is None or value <= 0 for value in values) or volume is None or volume < 0:
+                raise HistoricalSignalValidationError(
+                    "OHLCV candle values must be positive", reason=HistoricalValidationReason.INVALID_OHLCV_VALUES,
+                )
             normalized.append(candle)
         normalized.sort(key=lambda item:self._utc(item.open_time))
         # Only completed candles decide anything: a candle still forming (its close is after the fetch time) carries a
@@ -1398,7 +1412,10 @@ class HistoricalMarketReplayService:
         if entry is not None and reference_price is not None and reference_price > 0:
             ratio = entry / reference_price
             if ratio > 10 or ratio < self._decimal("0.1"):
-                raise HistoricalSignalValidationError("SANITY_ENTRY_IMPLAUSIBLE: the entry is 10x or more away from the post-time price; a dropped-zero or wrong-series reading is never simulated")
+                raise HistoricalSignalValidationError(
+                    "SANITY_ENTRY_IMPLAUSIBLE: the entry is 10x or more away from the post-time price; a dropped-zero or wrong-series reading is never simulated",
+                    reason=HistoricalValidationReason.ENTRY_IMPLAUSIBLE,
+                )
         decision_candle_time = (self._utc(_first.open_time) if _in_window else None) if not (initial_state is not None and initial_state.reference_price is not None) else None
         eligible_candles=sorted(eligible_source, key=lambda item:self._utc(item.open_time)) if initial_state is not None and initial_state.activated else self._coarse_to_fine_candles(eligible_source, side=signal.side, entry=entry, stop=stop, target_levels=target_levels, reference_price=reference_price); ambiguity_status="NONE"
         market_evidence=self._record_market_evidence(session, signal_id=signal.id, asset=signal.asset, market=signal.market, interval=interval, candles=normalized, replay_end=end_time, provider_endpoint=provider_endpoint, replay_run_id=replay_run_id, fetched_at=fetched_at, data_as_of_status=data_as_of_status, ambiguity_status=ambiguity_status, quality_status="UNASSESSED")

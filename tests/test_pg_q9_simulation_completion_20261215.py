@@ -215,3 +215,43 @@ def test_still_forming_candle_at_replay_end_produces_no_effect(s):
     s.commit()
     assert out["status"] == "OPEN" and out["new_events"] == 1      # activation from the closed candle only
     assert [e.event_type for e in _events(s, sig.id)] == ["ACTIVATED"]
+
+
+@pytest.mark.parametrize('scenario, reason', [
+    ('short_wrong_side', 'SANITY_TARGET_WRONG_SIDE'),
+    ('implausible_entry', 'SANITY_ENTRY_IMPLAUSIBLE'),
+    ('invalid_candle', 'INVALID_OHLCV_VALUES'),
+    ('after_window', 'CANDLE_AFTER_REPLAY_END'),
+    ('unknown_message', None),
+])
+def test_sweep_logs_only_a_fixed_validator_reason(s, caplog, monkeypatch, scenario, reason):
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    sig = _signal(s, 72)
+    if scenario == 'short_wrong_side':
+        sig.side = 'SHORT'  # the existing long target is now on the wrong side
+        sig.stop_loss = D('115')
+    signal_id = sig.id
+    s.commit()
+    now = PUB + 3 * M
+    service = SimulationCompletionService()
+    raw_refusal_text = 'SANITY_TARGET_WRONG_SIDE: RAW_FIXTURE_TEXT_MUST_NOT_APPEAR'
+    if scenario == 'unknown_message':
+        # Even text resembling an allowlisted code, without a typed reason, never enters logs.
+        def fail(*args, **kwargs):
+            raise HistoricalSignalValidationError(raw_refusal_text)
+        monkeypatch.setattr(service.replay, '_signal_levels', fail)
+    candle = {
+        'implausible_entry': _c(PUB, 5, 6),
+        'invalid_candle': _c(PUB, 0, 101),
+        'after_window': _c(now + M, 99, 101),
+    }.get(scenario, _c(PUB, 99, 101))
+
+    result = service.sweep(s, now=now, provider=_Provider([candle]))
+    assert result == [{'signal_id': signal_id, 'status': 'FAILED', 'new_events': 0}]
+    assert _events(s, signal_id) == []
+    assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == 0
+    prefix = f'q9 sweep: completion failed for signal {signal_id}: HistoricalSignalValidationError'
+    assert caplog.messages == [prefix + (f' reason={reason}' if reason else '')]
+    assert raw_refusal_text not in caplog.text

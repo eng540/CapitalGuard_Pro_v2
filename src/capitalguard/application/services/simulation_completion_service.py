@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
 
+from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError, HistoricalValidationReason
 from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt, HistoricalSignal, HistoricalSignalEvent
 
 log = logging.getLogger(__name__)
@@ -300,6 +301,8 @@ class SimulationCompletionService:
                     results.append(result)
                 except Exception as exc:
                     session.rollback()
-                    log.warning("q9 sweep: completion failed for signal %s: %s", signal.id, type(exc).__name__)
+                    reason = exc.reason if isinstance(exc, HistoricalSignalValidationError) else None
+                    reason_field = f" reason={reason.value}" if isinstance(reason, HistoricalValidationReason) else ""
+                    log.warning("q9 sweep: completion failed for signal %s: %s%s", signal.id, type(exc).__name__, reason_field)
                     results.append({"signal_id": signal.id, "status": "FAILED", "new_events": 0})
         return results
