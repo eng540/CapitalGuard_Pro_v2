@@ -11,7 +11,11 @@ from sqlalchemy import event
 from capitalguard.application.services.historical_inspect_service import Q9_SIGNAL_UNAVAILABLE, inspect_q9_signal_inputs
 from capitalguard.application.services.web_command_service import WebCommandError
 from capitalguard.config import settings
-from capitalguard.infrastructure.db.models import HistoricalImportBatch, HistoricalSignal, HistoricalSignalEvent, HistoricalSignalEvidence, User
+from capitalguard.infrastructure.db.models import (
+    HistoricalCanonicalMessage, HistoricalForwardReceipt, HistoricalImportBatch,
+    HistoricalMessageRevision, HistoricalRecommendationDraft, HistoricalSignal, HistoricalSignalEvent,
+    HistoricalSignalEvidence, HistoricalSignalMaterialization, User,
+)
 from capitalguard.interfaces.telegram.admin_commands import inspect_receipt_cmd
 
 OWNER_ID = 649001
@@ -26,26 +30,45 @@ def owned_data(db_session, monkeypatch):
     owner, other = User(telegram_user_id=OWNER_ID), User(telegram_user_id=OTHER_ID)
     db_session.add_all([owner, other]); db_session.flush()
 
-    def make(tag, account):
+    def make(tag, batch_owner, forwarder, lineage=True):
         batch = HistoricalImportBatch(batch_ref=f'batch-{tag}', source_kind='TELEGRAM_FORWARD',
-                                      requested_by_user_id=account, manifest_hash=f'manifest-{tag}')
+                                      requested_by_user_id=batch_owner, manifest_hash=f'manifest-{tag}')
         db_session.add(batch); db_session.flush()
         source = HistoricalSignalEvidence(batch_id=batch.id, source_kind='TELEGRAM_FORWARD',
                     message_timestamp=DECISION, content_hash=f'hash-{tag}', dedup_key=f'source-{tag}',
                     raw_text='private source content not needed by Q9')
-        db_session.add(source); db_session.flush()
+        canonical = HistoricalCanonicalMessage(source_kind='TELEGRAM_FORWARD', source_chat_id=1,
+                         external_message_id=tag, first_observed_at=DECISION)
+        db_session.add_all([source, canonical]); db_session.flush()
         signal = HistoricalSignal(public_ref=f'HIST-DIAG-{tag}', evidence_id=source.id,
                                   analyst_id=owner.id, asset='BTC', side='LONG', entry=Decimal('1234.567'),
                                   decision_timestamp=DECISION)
-        db_session.add(signal); db_session.flush()
+        receipt = HistoricalForwardReceipt(batch_id=batch.id, evidence_id=source.id, forwarding_user_id=forwarder,
+                          receiver_chat_id=1, receiver_message_id=tag, source_origin_type='CHANNEL', content_hash=f'hash-{tag}')
+        db_session.add_all([signal, receipt]); db_session.flush()
+        if lineage:
+            revision = HistoricalMessageRevision(message_id=canonical.id, revision_number=1, observed_at=DECISION,
+                          source_origin_type='CHANNEL', content_hash=f'hash-{tag}', receipt_id=receipt.id,
+                          evidence_id=source.id)
+            db_session.add(revision); db_session.flush()
+            draft = HistoricalRecommendationDraft(revision_id=revision.id, draft_kind='NEW_RECOMMENDATION',
+                          confidence_score=1, evidence_chain_json={})
+            db_session.add(draft); db_session.flush()
+            root = HistoricalSignalMaterialization(draft_id=draft.id, signal_id=signal.id, revision_id=revision.id,
+                        evidence_id=source.id, materialization_kind='NEW_RECOMMENDATION', source_timestamp=DECISION,
+                        provenance_json={})
+            db_session.add(root); db_session.flush()
         return signal
 
-    return make(1, owner.id), make(2, other.id), make(3, None)
+    return (
+        make(1, owner.id, owner.id), make(2, owner.id, other.id), make(3, other.id, owner.id),
+        make(4, None, owner.id), make(5, owner.id, None), make(6, owner.id, owner.id, lineage=False),
+    )
 
 
 def test_reads_current_owned_inputs_and_latest_only_without_provider_or_mutation(owned_data, db_session, monkeypatch):
     from capitalguard.application.services.simulation_completion_service import SimulationCompletionService
-    signal, _, _ = owned_data
+    signal = owned_data[0]
     db_session.add(HistoricalSignalEvent(signal_id=signal.id, event_type='TP1', event_timestamp=LAST,
                      event_data={'debug': 'private event content'}, dedup_key='q9-diag-tp1'))
     db_session.flush()
@@ -63,6 +86,8 @@ def test_reads_current_owned_inputs_and_latest_only_without_provider_or_mutation
     finally:
         event.remove(connection, 'before_cursor_execute', capture)
     assert statements and all(s.lstrip().upper().startswith('SELECT') for s in statements)
+    assert len(statements) == 2  # owner lookup, then ONE projected SELECT for both authorizers and data
+    assert 'raw_text' not in statements[-1] and 'metadata_json' not in statements[-1]
     assert '1234.567' in result and DECISION.isoformat() in result and LAST.isoformat() in result
     assert 'BTCUSDT' in result and 'LONG' in result and 'FUTURES' in result and 'SPOT' in result
     assert 'الفاصل: 1m' in result and 'شمعة الرفض الأصلية' in result
@@ -70,12 +95,21 @@ def test_reads_current_owned_inputs_and_latest_only_without_provider_or_mutation
     fetch.assert_not_called()
 
 
-def test_foreign_missing_and_unowned_are_indistinguishable_even_with_analyst_match(owned_data, db_session):
-    owned, foreign, no_requester = owned_data
-    for signal_id in (foreign.id, no_requester.id, 99_999_999):
+def test_both_ownership_mismatches_absent_provenance_and_missing_are_identical(owned_data, db_session):
+    owned, *denied = owned_data
+    for signal_id in [s.id for s in denied] + [99_999_999]:
+        # All the fixture signals claim this analyst; that identity is insufficient.
         assert inspect_q9_signal_inputs(db_session, signal_id, actor_telegram_id=OWNER_ID) == Q9_SIGNAL_UNAVAILABLE
     with pytest.raises(WebCommandError):
         inspect_q9_signal_inputs(db_session, owned.id, actor_telegram_id=OTHER_ID)
+
+
+def test_ambiguous_roots_fail_closed_even_with_one_exact_owner_match(owned_data, db_session):
+    owned, foreign_receipt, *_ = owned_data
+    foreign = db_session.query(HistoricalSignalMaterialization).filter_by(signal_id=foreign_receipt.id).one()
+    foreign.signal_id = owned.id
+    db_session.flush()
+    assert inspect_q9_signal_inputs(db_session, owned.id, actor_telegram_id=OWNER_ID) == Q9_SIGNAL_UNAVAILABLE
 
 
 def test_reader_refuses_missing_core_owner(owned_data, db_session, monkeypatch):

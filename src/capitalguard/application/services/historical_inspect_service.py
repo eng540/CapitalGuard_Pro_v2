@@ -623,28 +623,47 @@ def inspect_q9_signal_inputs(session, signal_id: int, *, actor_telegram_id: int)
     """One owned historical signal's current inputs; no replay, writes or use of source content."""
     import re
 
-    from sqlalchemy import select
+    from sqlalchemy import and_, func, select
+    from sqlalchemy.orm import aliased
     from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
     from capitalguard.application.services.simulation_completion_service import INTERVAL, SimulationCompletionService
     from capitalguard.application.services.web_command_service import WebCommandService
-    from capitalguard.infrastructure.db.models import HistoricalImportBatch, HistoricalSignal, HistoricalSignalEvent, HistoricalSignalEvidence
+    from capitalguard.infrastructure.db.models import (
+        HistoricalForwardReceipt as Receipt, HistoricalImportBatch as Batch,
+        HistoricalMessageRevision as Revision, HistoricalSignal as Signal,
+        HistoricalSignalEvent as Event, HistoricalSignalEvidence as Evidence,
+        HistoricalSignalMaterialization as Materialization,
+    )
+
+    # G5's original materialization ties the signal to its immutable source revision.
+    # The revision's exact receipt has the authenticated forwarding Core user (not a
+    # displayed analyst). Do not infer ownership from another receipt sharing evidence.
+    root = aliased(Materialization)
+    root_count = select(func.count(root.id)).where(
+        root.signal_id == Signal.id, root.related_materialization_id.is_(None),
+    ).correlate(Signal).scalar_subquery()
+    last_event = select(Event.event_timestamp).where(Event.signal_id == Signal.id).order_by(
+        Event.event_timestamp.desc(), Event.id.desc(),
+    ).limit(1).correlate(Signal).scalar_subquery()
 
     with session.no_autoflush:
         owner = WebCommandService().require_owner(session, actor_telegram_id)
         signal = session.execute(
-            select(HistoricalSignal)
-            .join(HistoricalSignalEvidence, HistoricalSignalEvidence.id == HistoricalSignal.evidence_id)
-            .join(HistoricalImportBatch, HistoricalImportBatch.id == HistoricalSignalEvidence.batch_id)
-            .where(HistoricalSignal.id == signal_id, HistoricalImportBatch.requested_by_user_id == owner.id)
-        ).scalar_one_or_none()
+            select(Signal.id, Signal.asset, Signal.side, Signal.entry, Signal.market,
+                   Signal.decision_timestamp, last_event.label('latest_event'))
+            .join(Evidence, Evidence.id == Signal.evidence_id)
+            .join(Batch, Batch.id == Evidence.batch_id)
+            .join(Materialization, and_(Materialization.signal_id == Signal.id,
+                                       Materialization.evidence_id == Evidence.id,
+                                       Materialization.related_materialization_id.is_(None)))
+            .join(Revision, and_(Revision.id == Materialization.revision_id, Revision.evidence_id == Evidence.id))
+            .join(Receipt, and_(Receipt.id == Revision.receipt_id, Receipt.batch_id == Batch.id,
+                                Receipt.evidence_id == Evidence.id))
+            .where(Signal.id == signal_id, root_count == 1, Batch.requested_by_user_id == owner.id,
+                   Receipt.forwarding_user_id == owner.id)
+        ).one_or_none()
         if signal is None:
             return Q9_SIGNAL_UNAVAILABLE
-        latest = session.scalar(
-            select(HistoricalSignalEvent.event_timestamp)
-            .where(HistoricalSignalEvent.signal_id == signal.id)
-            .order_by(HistoricalSignalEvent.event_timestamp.desc(), HistoricalSignalEvent.id.desc())
-            .limit(1)
-        )
 
     def label(value, pattern):
         text = str(value or "").upper()
@@ -655,7 +674,7 @@ def inspect_q9_signal_inputs(session, signal_id: int, *, actor_telegram_id: int)
     replay = HistoricalMarketReplayService
     primary = signal.market or replay._assumed_market_policy()
     decision = replay._utc(signal.decision_timestamp).isoformat()
-    last_event = replay._utc(latest).isoformat() if latest is not None else "لا حدث مثبت"
+    last_event = replay._utc(signal.latest_event).isoformat() if signal.latest_event is not None else "لا حدث مثبت"
     return "\n".join((
         f"ق-9 #{signal.id} | قراءة المدخلات الحالية فقط",
         f"الأصل: {label(signal.asset, r'[A-Z0-9/_-]{1,40}')} | رمز المزود: {label(replay._provider_symbol(signal), r'[A-Z0-9]{1,40}')} | الاتجاه: {label(signal.side, r'LONG|SHORT')}",
