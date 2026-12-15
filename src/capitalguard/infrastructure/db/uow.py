@@ -45,16 +45,18 @@ def _mark_user_notified(exc: BaseException) -> None:
 
 try:
     log.info("Initializing database engine.")
+    # TCP keepalives are a PostgreSQL driver option; passing them to SQLite breaks every
+    # connection in test/dev environments.
+    _connect_args = (
+        {"keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 5}
+        if settings.DATABASE_URL.startswith(("postgres://", "postgresql"))
+        else {}
+    )
     engine = create_engine(
         settings.DATABASE_URL,
         pool_pre_ping=True,
         pool_recycle=3600,
-        connect_args={
-            "keepalives": 1,
-            "keepalives_idle": 30,
-            "keepalives_interval": 10,
-            "keepalives_count": 5,
-        },
+        connect_args=_connect_args,
     )
     
     # Scope sessions by asyncio task when running async code. A thread-only

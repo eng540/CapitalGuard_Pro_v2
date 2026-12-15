@@ -42,6 +42,34 @@ class HistoricalMarketProviderError(RuntimeError):
     """Raised when a historical candle source is unavailable or violates its contract."""
 
 
+class HistoricalProviderThrottled(HistoricalMarketProviderError):
+    """The provider asked us to wait (429/418, or an active shared gate). Carries the full
+    requested wait in seconds; never retried in-process. The shared durable gate
+    (ProviderThrottleStore) owns the wait across workers and restarts."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None, from_shared_gate: bool = False,
+                 gate_unavailable: bool = False):
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.from_shared_gate = from_shared_gate
+        self.gate_unavailable = gate_unavailable
+
+
+_THROTTLE_STORE = None
+
+
+def _throttle_store():
+    """Lazy shared gate; tests monkeypatch this accessor. Read failures fail open (no wait)."""
+    global _THROTTLE_STORE
+    if _THROTTLE_STORE is None:
+        from capitalguard.infrastructure.market.provider_throttle import ProviderThrottleStore
+        _THROTTLE_STORE = ProviderThrottleStore()
+    return _THROTTLE_STORE
+
+
+THROTTLE_STATUS_CODES = {429, 418}
+
+
 @dataclass(frozen=True)
 class BinanceHistoricalCandle:
     symbol: str
@@ -100,6 +128,45 @@ class BinanceClient:
         if not decimal.is_finite() or decimal < 0:
             raise HistoricalMarketProviderError("Historical candle contains negative numeric value")
         return decimal
+
+    def _gate_check(self, operation: str) -> None:
+        """Refuse to start a request while the shared gate is active - and refuse blind sends when
+        the cooldown state itself is unreadable: zero outbound calls either way (fail closed)."""
+        from capitalguard.infrastructure.market.provider_throttle import ProviderThrottleUnavailable
+        try:
+            remaining = _throttle_store().remaining_seconds()
+        except ProviderThrottleUnavailable as exc:
+            raise HistoricalProviderThrottled(
+                f"{operation} deferred: provider throttle state unavailable",
+                retry_after=None, from_shared_gate=True, gate_unavailable=True) from exc
+        if remaining is not None:
+            raise HistoricalProviderThrottled(
+                f"{operation} deferred: provider throttle active", retry_after=remaining, from_shared_gate=True)
+
+    def _record_throttle(self, operation: str, status_code: int, retry_after_header: str | None, attempt: int) -> None:
+        """Honor the provider's FULL wait durably, then defer - never an in-process capped retry."""
+        seconds = None
+        if retry_after_header:
+            try:
+                seconds = max(0.0, float(retry_after_header))
+            except ValueError:
+                try:   # HTTP-date form (RFC 9110): absolute, so no local-clock ambiguity
+                    from email.utils import parsedate_to_datetime
+                    parsed = parsedate_to_datetime(retry_after_header.strip())
+                    if parsed is not None:
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        seconds = max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+                except (TypeError, ValueError, OverflowError):
+                    seconds = None
+        if seconds is None:
+            seconds = self._retry_delay(attempt)   # same value the old path would have slept; never shorter
+        try:
+            _throttle_store().record_wait(seconds, f"HTTP {status_code}")
+        except Exception as exc:   # a store failure must not mask the provider's wait
+            logger.error("provider throttle record failed: %s", type(exc).__name__)
+        raise HistoricalProviderThrottled(
+            f"{operation} throttled by provider (HTTP {status_code})", retry_after=seconds)
 
     @staticmethod
     def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
@@ -174,10 +241,13 @@ class BinanceClient:
             raise HistoricalMarketProviderError("Aggregate trade market is unsupported")
         endpoint = FUTURES_AGG_TRADES if normalized_market == "FUTURES" else SPOT_AGG_TRADES
         params = {"symbol": normalized_symbol, "startTime": int(start_utc.timestamp() * 1000), "endTime": int(end_utc.timestamp() * 1000), "limit": limit}
+        self._gate_check("aggregate trades")
         rows = None
         for attempt in range(max_retries + 1):
             try:
                 response = requests.get(endpoint, params=params, timeout=timeout_seconds)
+                if response.status_code in THROTTLE_STATUS_CODES:
+                    self._record_throttle("aggregate trades", response.status_code, (response.headers or {}).get("Retry-After"), attempt)
                 if response.status_code == 404:
                     return sorted(self._fetch_vision_agg_trades(symbol=normalized_symbol, start=start_utc, end=end_utc, market=normalized_market), key=lambda x: (x["timestamp"], x.get("trade_id") or 0))
                 if response.status_code in RETRYABLE_STATUS_CODES:
@@ -221,12 +291,15 @@ class BinanceClient:
             raise HistoricalMarketProviderError("Historical candle max_retries is out of range")
         endpoint = FUTURES_KLINES if normalized_market == "FUTURES" else SPOT_KLINES
         params = {"symbol": normalized_symbol, "interval": normalized_interval, "startTime": int(start_utc.timestamp() * 1000), "endTime": int(end_utc.timestamp() * 1000), "limit": limit}
+        self._gate_check("historical OHLCV")
         response = None
         rows = None
         for attempt in range(max_retries + 1):
             try:
                 response = requests.get(endpoint, params=params, timeout=timeout_seconds)
                 status_code = getattr(response, "status_code", 200)
+                if status_code in THROTTLE_STATUS_CODES:
+                    self._record_throttle("historical OHLCV", status_code, (getattr(response, "headers", {}) or {}).get("Retry-After"), attempt)
                 if status_code in RETRYABLE_STATUS_CODES:
                     if attempt >= max_retries:
                         response.raise_for_status()

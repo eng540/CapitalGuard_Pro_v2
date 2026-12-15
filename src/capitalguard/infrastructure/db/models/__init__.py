@@ -44,6 +44,7 @@ from .historical_signal import (
     HistoricalSignalAttribution,
     HistoricalCompletionAttempt,
 )
+from .provider_throttle import ProviderThrottle
 from .historical_forwarding import HistoricalForwardReceipt
 from .historical_message import HistoricalCanonicalMessage, HistoricalMessageRevision, HistoricalMessageRelationship
 from .historical_content_interpretation import HistoricalContentInterpretation
