@@ -9,6 +9,7 @@ import re
 from html import escape
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 
@@ -22,10 +23,10 @@ from capitalguard.application.services.frictionless_ingestion_service import (
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
-from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, TARGET_OBSERVATION, RoutingDecision, make_http_ai_call, route_image, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
+from capitalguard.application.services.historical_ai_routing import AI_PARSED, CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, TARGET_OBSERVATION, RoutingDecision, make_http_ai_call, route_image, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
 from capitalguard.application.services import market_entry as market_entry_mod
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
-from capitalguard.application.services.historical_ai_shadow import store_record, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
+from capitalguard.application.services.historical_ai_shadow import AI_FIRST, store_record, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
 from capitalguard.application.services.historical_parser_service import HistoricalParserService
 from capitalguard.application.services.historical_semantic_materialization_service import HistoricalSemanticMaterializationService
 from capitalguard.application.services.image_parsing_service import ImageParsingService
@@ -1707,6 +1708,30 @@ async def direct_historical_forward_handler(
         if not queue_telegram_after_commit(db_session, present_target_study):
             await present_target_study()
         return
+    # Allocation provenance is a receipt-side fact, not a reader decision. Keep it out of generic
+    # previews, source eligibility, and both pre-stage market lookups. Never upgrade an unresolved entry.
+    if (decision is not None and decision.outcome == AI_PARSED and decision.stage and live_rec
+            and live_rec.get("mode") == AI_FIRST and live_rec.get("needs_review") is False
+            and not live_rec.get("market_entry") and decision.data.get("entry") is not None
+            and (decision.data.get("financial_consistency") or {}).get("is_consistent") is True
+            and not forwarded_input.metadata.get("media")
+            and isinstance(details.get("origin"), MessageOriginChannel)
+            and receipt.validation_status == "STAGED" and receipt.forwarding_user_id == db_user.id
+            and receipt.source_chat_id == forwarded_input.source_chat_id
+            and receipt.source_message_id is not None and receipt.source_message_id == forwarded_input.source_message_id
+            and receipt.raw_text == forwarded_input.raw_text):
+        from capitalguard.application.services.historical_structured_review import (
+            single_full_target_share_is_stated, source_review,
+        )
+
+        targets = decision.data.get("targets") or []
+        if single_full_target_share_is_stated(receipt.raw_text, targets):
+            reading_with_share = {**decision.data, "targets": [{**targets[0], "pct_observed": True}]}
+            if not source_review({"final_reading": reading_with_share}, receipt.raw_text)["issues"]:
+                verified_decision = replace(decision, data=reading_with_share)
+                verified_record = live_record(verified_decision, receipt.raw_text, NO_LOCAL, _model_info, _contract)
+                if verified_record is not None:
+                    decision, live_rec = verified_decision, verified_record
     if decision is not None and decision.stage and decision.data and getattr(receipt, "id", None):
         reading = _json_safe_reading(decision.data)
         if reading:
