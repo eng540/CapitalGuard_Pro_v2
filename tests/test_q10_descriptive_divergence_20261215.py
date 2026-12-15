@@ -70,3 +70,16 @@ def test_divergence_is_measured_and_performance_numbers_do_not_move(db_session):
     assert after.pnl_sum_percent == base.pnl_sum_percent
     assert after.win_rate_percent == base.win_rate_percent
     assert after.total_signals == base.total_signals
+
+
+def test_divergence_count_is_surfaced_in_the_quality_report(db_session):
+    """ق-10/ق-11 completion: a measurement nobody can read is not a measurement - the owner quality
+    report (the consumed surface: webapp + trust release) carries the divergence count."""
+    sig = _eligible_signal(db_session)
+    HistoricalSignalService().refresh_ranking_eligibility(db_session, sig.id)
+    base = HistoricalReputationService.quality_report(db_session)
+    assert base.descriptive_divergence_signals == 0
+    _stamp_divergence(db_session, sig)
+    after = HistoricalReputationService.quality_report(db_session)
+    assert after.descriptive_divergence_signals == 1
+    assert after.rank_eligible_signals == base.rank_eligible_signals   # the report's gate numbers never read it
