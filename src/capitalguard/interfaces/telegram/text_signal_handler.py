@@ -292,6 +292,38 @@ def _level_blockers(preview: Dict[str, Any]) -> List[str]:
     return []
 
 
+def canonical_entry_plan_from_preview(preview: Dict[str, Any]):
+    """Map the existing creation preview into Core terms without granting acceptance.
+
+    The caller must still obtain an exact review revision and qualified evidence.
+    No old history/follow flow or incomplete source may create a canonical plan.
+    """
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close
+    from capitalguard.domain.entry_plan import EntryPlan
+
+    if (_is_forward(preview) or preview.get("review_only") is True or preview.get("entry_unread")
+            or preview.get("stop_condition_unread") or str(preview.get("order_type")).upper() != "LIMIT"):
+        raise ValueError("Entry terms or evidence are unavailable for this creation preview.")
+    side = str(preview.get("side") or "").upper()
+    direction = preview.get("stop_direction")
+    if direction and direction != {"LONG": "BELOW", "SHORT": "ABOVE"}.get(side):
+        raise ValueError("The written stop direction conflicts with the selected side.")
+    terms = preview.get("entry_terms") or []
+    if not terms:
+        terms = [{"price": preview.get("entry"), "price_to": preview.get("entry_high")}]
+    if str(preview.get("entry_kind") or "").upper() == "LADDER" and len(terms) != 2:
+        raise ValueError("Both weighted entry terms must be present.")
+    if str(preview.get("entry_kind") or "").upper() == "ZONE" and (len(terms) != 1 or not terms[0].get("price_to")):
+        raise ValueError("Both range edges must be present.")
+    interval_ms = None
+    if preview.get("stop_close"):
+        tf = normalize_stop_close(preview["stop_close"])
+        if tf is None:
+            raise ValueError("The stop timeframe is not representable.")
+        interval_ms = int(tf[:-1]) * {"m":60_000, "h":3_600_000, "d":86_400_000}[tf[-1]]
+    return EntryPlan.from_terms(terms, interval_ms, close_inclusive=direction is None)
+
+
 def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
     """The complete draft written into DRAFT_KEY by the approve entry point. order_type and market
     are always present (approval is blocked until both are chosen). leverage_x only when stated."""

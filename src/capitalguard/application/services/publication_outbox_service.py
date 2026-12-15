@@ -117,10 +117,10 @@ class PublicationOutboxService:
         event_key: str,
         payload: Optional[Dict[str, Any]] = None,
     ) -> List[PublicationDelivery]:
-        revision = session.query(Recommendation.native_acceptance_revision).filter(
+        cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind).filter(
             Recommendation.id == recommendation_id
-        ).scalar()
-        if is_native_spot_paper_revision(revision):
+        ).one_or_none()
+        if cohort is not None and (is_native_spot_paper_revision(cohort[0]) or cohort[1] == 'PLAN'):
             return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
         if operation != PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
@@ -233,10 +233,15 @@ class PublicationOutboxService:
             if delivery.status == PublicationDeliveryStatus.SENT.value:
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="SKIPPED").inc()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id, "reason": "Already sent"}}
-            revision = session.query(Recommendation.native_acceptance_revision).filter(
+            cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind).filter(
                 Recommendation.id == delivery.recommendation_id
-            ).scalar()
-            if is_native_spot_paper_revision(revision):
+            ).one_or_none()
+            if cohort is not None and cohort[1] == 'PLAN':
+                self._fail_before_send(delivery, 'STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD')
+                session.commit()
+                return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,
+                        "reason": "Structured entry terms cannot be delivered in a scalar card"}}
+            if cohort is not None and is_native_spot_paper_revision(cohort[0]):
                 self._fail_before_send(delivery, 'NATIVE_SPOT_PAPER_ONLY')
                 session.commit()
                 return {"bucket": "skipped", "item": {"channel_id": delivery.telegram_channel_id,

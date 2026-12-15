@@ -321,3 +321,46 @@ async def test_gap_is_saved_as_a_hold_reason_without_activation_or_progress(plan
     assert pending.native_entry_progress['last_unproven_reason'] == 'UNPROVED_GAP_ACROSS_ENTRY'
     assert pending.native_entry_progress['checkpoint'] is None and 'verified_through' not in pending.native_entry_progress
     assert [e.event_type for e in pending.events] == ['CREATED_PENDING']
+
+
+def test_canonical_preview_handoff_retains_terms_and_stop_predicate():
+    from capitalguard.interfaces.telegram.text_signal_handler import canonical_entry_plan_from_preview, new_preview_state
+
+    preview = new_preview_state('', dict(asset='BTCUSDT', side='LONG', market='Futures', entry=100,
+        entry_terms=[{'price':'100','weight':'50'}, {'price':'95','weight':'50'}], entry_kind='LADDER',
+        stop_loss=80, stop_close='1h', stop_direction='BELOW', targets=[{'price':110,'close_percent':100}]), 1, None)
+    preview['order_type'] = 'LIMIT'
+    plan = canonical_entry_plan_from_preview(preview)
+    assert plan.legs[0].price == 100 and plan.legs[1].price == 95
+    assert plan.close_interval_ms == 3_600_000 and plan.close_inclusive is False
+    for rejected in (dict(preview, entry_unread=True), dict(preview, stop_condition_unread=True),
+                     dict(preview, source='forward'), dict(preview, review_only=True),
+                     dict(preview, stop_direction='ABOVE')):
+        with pytest.raises(ValueError):
+            canonical_entry_plan_from_preview(rejected)
+
+
+@pytest.mark.asyncio
+async def test_compatibility_writers_cannot_copy_or_publish_a_structured_plan(plan_pg_session):
+    import asyncio
+
+    from capitalguard.application.services.creation_service import CreationService
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.infrastructure.db.models import PublicationDelivery, UserTrade
+
+    db = plan_pg_session
+    service, rec_id, _revision = _accepted_plan(db, 'DOGEUSDT')
+    creator = CreationService.__new__(CreationService)
+    creator.repo = service.repo
+    creator._publication_lock = asyncio.Lock()
+    outcome = await creator.create_trade_from_recommendation('990311', rec_id, db)
+    assert not outcome['success'] and 'scalar position' in outcome['error']
+    assert db.query(UserTrade).filter_by(source_recommendation_id=rec_id).count() == 0
+    supplier = PublicationOutboxService.__new__(PublicationOutboxService)
+    assert supplier.enqueue_create_deliveries(db, rec_id, [99]) == []
+    assert db.query(PublicationDelivery).filter_by(recommendation_id=rec_id).count() == 0
+    rec = creator.repo.get(db, rec_id)
+    entity = creator.repo._to_entity(rec)
+    _, report = await creator._publish_recommendation(db, entity, 1, {99})
+    assert report['success'] == []
+    db.rollback()

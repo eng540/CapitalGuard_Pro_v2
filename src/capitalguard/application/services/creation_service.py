@@ -367,7 +367,8 @@ class CreationService:
         report = {"success": [], "failed": [], "skipped": []}
         async with self._publication_lock:
             row = self.repo.get(session, rec_entity.id)
-            if row is not None and is_native_spot_paper_revision(getattr(row, 'native_acceptance_revision', None)):
+            if row is not None and (is_native_spot_paper_revision(getattr(row, 'native_acceptance_revision', None))
+                    or getattr(row, 'native_order_kind', None) == 'PLAN'):
                 return rec_entity, report
             channels = ChannelRepository(session).list_by_analyst(user_db_id, only_active=True)
             if target_channel_ids:
@@ -1127,6 +1128,8 @@ class CreationService:
         # Serialize follower creation with source closure. A waiting follower reads the committed status.
         rec_orm = self.repo.get_for_update(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
+        if getattr(rec_orm, 'native_order_kind', None) == 'PLAN':
+            return {'success': False, 'error': 'Structured recommendations cannot be copied into a scalar position.'}
         if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
             return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}
 
