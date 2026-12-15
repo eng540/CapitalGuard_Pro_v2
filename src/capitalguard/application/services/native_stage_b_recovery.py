@@ -282,7 +282,7 @@ class BoundedLivePlanEvidence:
         key = market, symbol
         if key != self.key or self.held_reason is not None:
             return
-        if (payload.get('control') in {'resync_start', 'unsubscribed'} or payload.get('replay')
+        if (payload.get('control') in {'resync_start', 'unsubscribed', 'plan_connection_lost'} or payload.get('replay')
                 or payload.get('window') or payload.get('venue_ts_end') is not None):
             self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
             return  # No historical replay serves as an authenticated live acceptance prefix.

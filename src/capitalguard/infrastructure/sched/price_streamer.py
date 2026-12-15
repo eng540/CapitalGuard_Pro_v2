@@ -77,17 +77,22 @@ class PriceStreamer:
       3. Safety Sweep: كل 5 دقائق من الذاكرة (بدون DB)
     """
 
-    def __init__(self, price_queue: asyncio.Queue, repo: RecommendationRepository):
+    def __init__(self, price_queue: asyncio.Queue, repo: RecommendationRepository, *, plan_evidence=None):
         self.price_queue = price_queue
         self.repo = repo
         self.client = BinanceWSClient()
         self.card_quotes = StreamCardQuotes()
-        # Optional for an approved scope; never starts a subscription or a request.
-        self.plan_evidence = None
+        self.plan_evidence = plan_evidence
         # Spot venue: only exists when ALERT_SPOT_FEED_ENABLED is on. Off = exactly the Futures-only behaviour.
         self.spot_enabled: bool = spot_feed_enabled()
         self.spot_client: Optional[BinanceSpotWSClient] = BinanceSpotWSClient() if self.spot_enabled else None
         self._subscribed_spot: Set[str] = set()
+        if plan_evidence is not None:
+            market, symbol = plan_evidence.key
+            client = self.spot_client if market == SPOT else self.client
+            if client is None:
+                raise ValueError('PLAN Spot evidence needs the existing Spot connection')
+            client.set_plan_kline_scope(symbol, plan_evidence.interval)
 
         # مجموعة الرموز المُشترَك بها حالياً
         self._subscribed_symbols: Set[str] = set()
@@ -456,6 +461,8 @@ class PriceStreamer:
             owner.observe_point(source_market, payload)
         if source_market is not None and payload.get("market", FUTURES) == source_market:
             self.card_quotes.observe(source_market, payload)
+        if payload.get("control") == "plan_connection_lost":
+            return  # PLAN-only control never changes unrelated trigger or quote state.
         if "control" in payload:
             await self.price_queue.put(payload)
             return

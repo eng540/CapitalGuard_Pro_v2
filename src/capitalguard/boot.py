@@ -32,6 +32,7 @@ from capitalguard.application.services import (
 from capitalguard.application.services.parsing_service import ParsingService
 from capitalguard.application.services.native_stage_b_spot import OfflineSpotEvidenceReader
 from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
+from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
 
 # R3 Strategy engine v4.0
 from capitalguard.application.strategy.engine import StrategyEngine
@@ -134,6 +135,12 @@ def build_services(ptb_app: Optional[Application] = None, *,
             repo=recommendation_repo,
             strategy_engine=strategy_engine,
         )
+
+        if settings.NATIVE_PLAN_WATCH_SCOPE:
+            scope = settings.NATIVE_PLAN_WATCH_SCOPE.split(':')
+            if len(scope) != 3:
+                raise ValueError('NATIVE_PLAN_WATCH_SCOPE must be market:symbol:interval')
+            alert_service.plan_evidence_owner = BoundedLivePlanEvidence(*scope)
 
         if offline_spot_evidence is not None:
             if type(offline_spot_evidence) is not OfflineSpotEvidenceReader:

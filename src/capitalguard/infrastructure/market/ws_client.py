@@ -121,6 +121,9 @@ class BinanceWSClient:
         self._running = False
         self._connected: bool = False
         self._subscription_lock = asyncio.Lock()
+        self._plan_kline_scope = None
+        self._plan_kline_current = False
+        self._plan_request_id = 30
 
         # Per-symbol stream integrity state.
         self._last_agg_id: Dict[str, int] = {}
@@ -211,6 +214,25 @@ class BinanceWSClient:
             "id": request_id,
         }))
 
+    def set_plan_kline_scope(self, symbol: str, interval: str) -> None:
+        if self._running or self._plan_kline_scope is not None or interval not in _PLAN_INTERVAL_MS:
+            raise ValueError('PLAN kline scope is fixed before the existing socket starts')
+        self._plan_kline_scope = symbol.lower(), interval
+
+    async def _sync_plan_kline(self, ws, *, fresh: bool = False) -> None:
+        if self._plan_kline_scope is None:
+            return
+        symbol, interval = self._plan_kline_scope
+        if fresh:
+            self._plan_kline_current = False
+        wanted = symbol in self.current_symbols
+        if wanted == self._plan_kline_current:
+            return
+        self._plan_request_id += 1
+        await ws.send(json.dumps({"method": "SUBSCRIBE" if wanted else "UNSUBSCRIBE",
+                                  "params": [f"{symbol}@kline_{interval}"], "id": self._plan_request_id}))
+        self._plan_kline_current = wanted
+
     async def update_subscriptions(self, new_symbols_list: List[str]) -> None:
         """Diff and apply live SUBSCRIBE/UNSUBSCRIBE without reconnecting."""
         new_symbols = {s.lower() for s in new_symbols_list}
@@ -234,6 +256,12 @@ class BinanceWSClient:
                         await self._send_subscription(ws, method, symbols, request_id)
                     except Exception as exc:
                         log.warning("%s send failed (%s)", method, type(exc).__name__)
+            try:
+                await self._sync_plan_kline(ws)
+            except Exception as exc:
+                log.warning("PLAN kline sync failed (%s)", type(exc).__name__)
+                symbol = self._plan_kline_scope[0].upper()
+                await self._emit({"control": "plan_connection_lost", "symbol": symbol, "market": self.MARKET})
 
     def _clear_symbol_state(self, symbol_lower: str) -> None:
         key = symbol_lower.upper()
@@ -272,6 +300,12 @@ class BinanceWSClient:
                         # desired set kept across reconnects for gap recovery.
                         if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT and self.current_symbols:
                             await self._send_subscription(ws, "SUBSCRIBE", self.current_symbols, 1)
+                        try:
+                            await self._sync_plan_kline(ws, fresh=True)
+                        except Exception as exc:
+                            log.warning("PLAN kline subscribe failed (%s)", type(exc).__name__)
+                            symbol = self._plan_kline_scope[0].upper()
+                            await self._emit({"control": "plan_connection_lost", "symbol": symbol, "market": self.MARKET})
                         self.ws = ws
                         self._connected = True
                     log.info("BinanceWSClient: connected (UM Futures aggTrade).")
@@ -305,7 +339,8 @@ class BinanceWSClient:
 
                         kline = parse_binance_final_kline(data, self.MARKET)
                         if kline is not None:
-                            if kline.symbol.lower() in self.current_symbols:
+                            if (self._plan_kline_current and self._plan_kline_scope == (kline.symbol.lower(), kline.interval)
+                                    and kline.symbol.lower() in self.current_symbols):
                                 await self._emit({"symbol": kline.symbol, "market": self.MARKET, "plan_kline": kline})
                             continue
                         body = data.get("data", {})
@@ -318,6 +353,8 @@ class BinanceWSClient:
                                 and body.get("s") == tick["symbol"] and isinstance(body.get("p"), str)
                                 and type(body.get("a")) is int and type(body.get("T")) is int):
                             tick["plan_price"] = body["p"]
+                            if type(body.get("f")) is int and type(body.get("l")) is int:
+                                tick["plan_first_trade_id"], tick["plan_last_trade_id"] = body["f"], body["l"]
                         await self._route_tick(tick)
 
             except websockets.exceptions.ConnectionClosed as e:
@@ -330,6 +367,10 @@ class BinanceWSClient:
             finally:
                 self._connected = False
                 self.ws = None
+                if self._plan_kline_scope and self._plan_kline_current:
+                    self._plan_kline_current = False
+                    await self._emit({"control": "plan_connection_lost", "symbol": self._plan_kline_scope[0].upper(),
+                                      "market": self.MARKET})
                 # The gap starts at disconnect time for every subscribed symbol
                 # with a watermark; triggers created after this moment are
                 # outside the replay horizon.
@@ -427,8 +468,9 @@ class BinanceWSClient:
         self._last_agg_id[symbol] = agg_id
         out = {"symbol": symbol, "price": tick["price"], "venue_ts": tick["venue_ts"],
                "agg_id": agg_id, "replay": False}
-        if "plan_price" in tick:
-            out["plan_price"] = tick["plan_price"]  # No float round-trip in a bound evidence prefix.
+        for key in ("plan_price", "plan_first_trade_id", "plan_last_trade_id"):
+            if key in tick:
+                out[key] = tick[key]  # Preserve venue price precision and the individual ID interval.
         await self._emit(out)
 
     def _start_resync(self, symbol: str) -> None:

@@ -448,3 +448,55 @@ async def test_passive_socket_final_frame_and_distinct_trade_prefix_join_at_exis
     assert [event.event_type for event in final.events] == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
     assert final.events[-1].event_data['funded_share'] == '100'
     assert not await stage()  # Retry is idempotent.
+
+
+@pytest.mark.asyncio
+async def test_boot_sets_one_plan_scope_on_existing_socket_and_consumes_only_selected_final_frame(monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from functools import partial
+    import json
+    from capitalguard.boot import build_services, settings
+    from capitalguard.infrastructure.market import ws_client
+
+    monkeypatch.setattr(settings, 'NATIVE_PLAN_WATCH_SCOPE', 'Futures:BNBUSDT:1h')
+    alert = build_services()['alert_service']
+    alert.price_queue = asyncio.Queue()
+    streamer = alert._build_price_streamer()
+    assert streamer.plan_evidence is alert.plan_evidence_owner
+    client = streamer.client
+    client.handler = partial(streamer._handle_price, source_market='Futures')
+    sent, connections = [], []
+    seen = []
+    bars = [('15m', True, 6_300_000), ('1h', False, 3_600_000), ('1h', True, 3_600_000)]
+
+    class Socket:
+        async def send(self, raw):
+            sent.append(json.loads(raw))
+
+        async def recv(self):
+            if not bars:
+                seen.extend(streamer.plan_evidence._bars.values())
+                await client.update_subscriptions(['BTCUSDT'])
+                client._running = False
+                return '{"result":null,"id":31}'
+            interval, final, opened = bars.pop(0)
+            return json.dumps(dict(stream=f'bnbusdt@kline_{interval}', data=dict(e='kline', E=7_200_002,
+                s='BNBUSDT', k=dict(s='BNBUSDT', i=interval, t=opened, T=7_199_999, c='79', x=final))))
+
+    @asynccontextmanager
+    async def connect(url, **_):
+        connections.append(url)
+        yield Socket()
+
+    monkeypatch.setattr(ws_client.websockets, 'connect', connect)
+    await client.update_subscriptions(['BNBUSDT'])
+    client._running = True
+    await asyncio.wait_for(client._listen_loop(), timeout=2)
+    assert connections == [client.BASE]
+    assert [item['params'] for item in sent] == [
+        ['bnbusdt@aggTrade'], ['bnbusdt@kline_1h'], ['btcusdt@aggTrade'], ['bnbusdt@aggTrade'], ['bnbusdt@kline_1h']]
+    assert [item['method'] for item in sent] == ['SUBSCRIBE', 'SUBSCRIBE', 'SUBSCRIBE', 'UNSUBSCRIBE', 'UNSUBSCRIBE']
+    assert len(seen) == 1 and seen[0].end_ms == 7_200_000
+    assert streamer.plan_evidence.held_reason == 'PLAN_STREAM_DISCONTINUITY'
+    assert streamer.price_queue.qsize() == 1  # Only the ordinary removal control reached the scalar pipeline.

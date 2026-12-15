@@ -187,6 +187,7 @@ class AlertService:
         self._streamer_arg = streamer
         # Candidate seam: no provider is registered until provenance and fencing are proven.
         self.native_stage_b_evidence_owner = None
+        self.plan_evidence_owner = None
 
         # ── Tier 1: Router Queue ───────────────────────────────────────────
         # تستقبل كل التيكات — PriceStreamer يكتب هنا (interface بدون تغيير)
@@ -460,6 +461,11 @@ class AlertService:
     # Background runner
     # ─────────────────────────────────────────────────────────────────────────
 
+    def _build_price_streamer(self):
+        if self._streamer_arg is not None:
+            return self._streamer_arg
+        return PriceStreamer(self.price_queue, self.repo, plan_evidence=self.plan_evidence_owner)
+
     def start(self) -> None:
         self._started_mono = time.monotonic()
         if self._bg_thread and self._bg_thread.is_alive():
@@ -479,11 +485,7 @@ class AlertService:
                 log.info("AlertService: queues and locks created.")
 
                 # ── PriceStreamer ──────────────────────────────────────────
-                if self._streamer_arg is not None:
-                    self.streamer = self._streamer_arg
-                else:
-                    self.streamer = PriceStreamer(self.price_queue, self.repo)
-                    log.info("AlertService: PriceStreamer created.")
+                self.streamer = self._build_price_streamer()
 
                 # ✅ P1-FIX: نُمرِّر مرجع active_triggers للـ PriceStreamer
                 # يُستخدم في Safety Sweep لمعرفة الرموز النشطة بدون DB
