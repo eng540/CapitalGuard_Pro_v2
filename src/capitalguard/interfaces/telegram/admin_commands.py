@@ -806,20 +806,47 @@ async def extract_eval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def inspect_receipt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin only, read-only. /inspect_receipt <source_message_id>: stored AI reading, contract status and simulated events.
-    /inspect_receipt r:<receipt_id>: ops state of one receipt by its own id (numbers, keys, hash prefix only)."""
+    """Admin only: old receipt reads, or /inspect_receipt q9:<signal_id> for one owned Q9 row."""
+    import asyncio
+    raw_args = list(context.args or [])
+    if raw_args and raw_args[0].lower().startswith("q9:"):
+        if not _is_admin_private_user(update) or update.effective_chat.id != update.effective_user.id:
+            return
+        import re
+        from capitalguard.application.services.historical_inspect_service import Q9_SIGNAL_UNAVAILABLE, inspect_q9_signal_inputs
+        from capitalguard.application.services.web_command_service import WebCommandError
+        from capitalguard.infrastructure.db.uow import independent_read_session
+
+        signal_ref = re.fullmatch(r"q9:([1-9][0-9]{0,8})", raw_args[0], re.IGNORECASE | re.ASCII)
+        if len(raw_args) != 1 or signal_ref is None:
+            await update.effective_message.reply_text("الاستخدام: /inspect_receipt q9:<رقم الإشارة التاريخية>", protect_content=True)
+            return
+        actor = update.effective_user.id
+        signal_id = int(signal_ref[1])
+
+        def _read_q9():
+            with independent_read_session() as s:
+                return inspect_q9_signal_inputs(s, signal_id, actor_telegram_id=actor)
+
+        try:
+            text = await asyncio.to_thread(_read_q9)
+        except WebCommandError:
+            text = Q9_SIGNAL_UNAVAILABLE
+        except Exception as exc:
+            log.warning("inspect_receipt q9 read failed: error_type=%s", type(exc).__name__)
+            text = "تعذّرت قراءة المدخلات. لم يُعدّل أي سجل."
+        await update.effective_message.reply_text(text, protect_content=True)
+        return
     if not _is_admin(update.effective_chat.id):
         return
-    import asyncio
     from capitalguard.application.services.historical_inspect_service import inspect_receipt, inspect_receipt_state
     from capitalguard.infrastructure.db.uow import session_scope
-    raw_args = list(context.args or [])
     state_id = None
     if raw_args and raw_args[0].lower().startswith("r:") and raw_args[0][2:].isdigit():
         state_id = int(raw_args[0][2:])
     args = [a for a in raw_args if a.isdigit()]
     if state_id is None and not args:
-        await update.message.reply_text("الاستخدام: /inspect_receipt <معرّف الرسالة في المصدر> أو /inspect_receipt r:<معرّف الإيصال>")
+        await update.message.reply_text("الاستخدام: /inspect_receipt <معرّف الرسالة في المصدر> أو r:<معرّف الإيصال> أو q9:<رقم الإشارة التاريخية>")
         return
 
     def _run():

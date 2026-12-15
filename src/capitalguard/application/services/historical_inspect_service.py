@@ -614,3 +614,54 @@ def verify_sample(session, check: str, n: int = 10, days: int = 7, scan_limit: i
         nums_txt = ", ".join(str(x) for x in nums[:40])
         out.append(f"إيصال {rid} | {created} | مخزن: {'; '.join(stored) or '-'} | أرقام النص: {nums_txt or '-'} | السبب: {check} {label}")
     return "\n".join(out)
+
+
+Q9_SIGNAL_UNAVAILABLE = "إشارة ق-9 غير متاحة في دفعاتك."
+
+
+def inspect_q9_signal_inputs(session, signal_id: int, *, actor_telegram_id: int) -> str:
+    """One owned historical signal's current inputs; no replay, writes or use of source content."""
+    import re
+
+    from sqlalchemy import select
+    from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+    from capitalguard.application.services.simulation_completion_service import INTERVAL, SimulationCompletionService
+    from capitalguard.application.services.web_command_service import WebCommandService
+    from capitalguard.infrastructure.db.models import HistoricalImportBatch, HistoricalSignal, HistoricalSignalEvent, HistoricalSignalEvidence
+
+    with session.no_autoflush:
+        owner = WebCommandService().require_owner(session, actor_telegram_id)
+        signal = session.execute(
+            select(HistoricalSignal)
+            .join(HistoricalSignalEvidence, HistoricalSignalEvidence.id == HistoricalSignal.evidence_id)
+            .join(HistoricalImportBatch, HistoricalImportBatch.id == HistoricalSignalEvidence.batch_id)
+            .where(HistoricalSignal.id == signal_id, HistoricalImportBatch.requested_by_user_id == owner.id)
+        ).scalar_one_or_none()
+        if signal is None:
+            return Q9_SIGNAL_UNAVAILABLE
+        latest = session.scalar(
+            select(HistoricalSignalEvent.event_timestamp)
+            .where(HistoricalSignalEvent.signal_id == signal.id)
+            .order_by(HistoricalSignalEvent.event_timestamp.desc(), HistoricalSignalEvent.id.desc())
+            .limit(1)
+        )
+
+    def label(value, pattern):
+        text = str(value or "").upper()
+        return text if re.fullmatch(pattern, text, flags=re.ASCII) else "غير متاح"
+
+    # No transient per-request series override and no provider call: this is current policy,
+    # not evidence for the series historically fetched by an earlier (rolled back) attempt.
+    replay = HistoricalMarketReplayService
+    primary = signal.market or replay._assumed_market_policy()
+    decision = replay._utc(signal.decision_timestamp).isoformat()
+    last_event = replay._utc(latest).isoformat() if latest is not None else "لا حدث مثبت"
+    return "\n".join((
+        f"ق-9 #{signal.id} | قراءة المدخلات الحالية فقط",
+        f"الأصل: {label(signal.asset, r'[A-Z0-9/_-]{1,40}')} | رمز المزود: {label(replay._provider_symbol(signal), r'[A-Z0-9]{1,40}')} | الاتجاه: {label(signal.side, r'LONG|SHORT')}",
+        f"الدخول المحفوظ: {signal.entry if signal.entry is not None else 'غير متاح'} | وقت القرار UTC: {decision}",
+        f"السوق المحفوظ: {label(signal.market, r'[A-Z0-9 _-]{1,32}') if signal.market else 'غير محدد'} | سلسلة ق-9 الأساسية الآن: {label(primary, r'[A-Z0-9 _-]{1,32}') if primary else 'MARKET_UNPROVEN'} | الفاصل: {INTERVAL}",
+        f"يسمح بالرجوع إلى SPOT عند غياب بيانات FUTURES: {'نعم' if SimulationCompletionService._allows_spot_fallback(signal, primary) else 'لا'}",
+        f"وقت آخر حدث مثبت UTC: {last_event}",
+        "هذه ليست سلسلة الجلب السابقة ولا شمعة الرفض الأصلية. الرفض لا يحفظ شمعة المقارنة. لم يُطلب سعر أو تُعد محاكاة أو يُعدّل سجل.",
+    ))
