@@ -307,6 +307,9 @@ def test_scope_rejection_under_lock_writes_nothing_and_no_event(factory):
 def test_uncommitted_or_relatched_recommendation_cannot_bind_sampled_horizon(factory):
     rid = _accept(factory, paper=True)
     dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), notifier=None), factory, factory.begin, paper_analyst=3696045)
+    # Simulate an existing shadow row. New paper rows are admitted atomically on creation.
+    with factory.begin() as session:
+        session.get(Recommendation, rid).is_shadow = True
     with factory.begin() as session:
         rec = session.get(Recommendation, rid)
         rec.is_shadow = False

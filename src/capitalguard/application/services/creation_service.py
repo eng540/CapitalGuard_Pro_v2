@@ -612,9 +612,10 @@ class CreationService:
         market, side = _validate_market_and_side(kwargs.get('market', 'Futures'), kwargs['side'])
         explicit_order = kwargs['order_type'].upper()
         native = explicit_order == 'BREAKOUT'
+        paper_native = native and getattr(self, 'native_spot_sequence_only', False)
         if native and not getattr(self, 'native_stage_b_acceptance_enabled', False):
             raise RecommendationValidationError('Native BREAKOUT evidence is unavailable.')
-        if explicit_order == 'BREAKOUT' and getattr(self, 'native_spot_sequence_only', False):
+        if paper_native:
             if user.telegram_user_id != getattr(self, 'native_spot_paper_analyst', None):
                 raise RecommendationValidationError('Native Spot is limited to its dedicated paper analyst.')
             if (market, asset) != ('Spot', 'BTCUSDT'):
@@ -627,7 +628,7 @@ class CreationService:
             raise RecommendationValidationError('Invalid venue MARKET confirmation.')
         leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
-        if native and getattr(self, 'native_spot_sequence_only', False) and target_channel_ids:
+        if paper_native and target_channel_ids:
             raise RecommendationValidationError('Paper-only native Spot recommendations cannot publish to channels.')
         if target_channel_ids:
             active_channel_ids = {
@@ -702,10 +703,12 @@ class CreationService:
             targets=targets_db, order_type=order_type, status=status, market=market,
             notes=kwargs.get('notes'), leverage_x=leverage_x, exit_strategy=ExitStrategyEnum.CLOSE_AT_FINAL_TP,
             activated_at=datetime.now(timezone.utc) if status == RecommendationStatusEnum.ACTIVE else None,
-            is_shadow=True,  # Existing no-effect handoff latch, not a separate evaluator or rollout.
+            # Paper sequence admission needs no feed announcement or outbox handoff. It becomes
+            # visible to the independent sequence snapshot only on this transaction's commit;
+            # an ephemeral post-commit task must not strand an already accepted paper row.
+            is_shadow=not paper_native,
             **({'native_order_kind': 'BREAKOUT', 'native_price_policy': 'WRITTEN_FIXED',
-                'native_acceptance_revision': (PAPER_REVISION_PREFIX
-                    if getattr(self, 'native_spot_sequence_only', False) else '') + uuid4().hex,
+                'native_acceptance_revision': (PAPER_REVISION_PREFIX if paper_native else '') + uuid4().hex,
                 'native_eligible_at': datetime.now(timezone.utc)}
                if native else ({'native_order_kind': 'PLAN', 'native_price_policy': 'ENGINE_PLAN',
                     'native_acceptance_revision': 'telegram-plan:' + _telegram_plan_revision,

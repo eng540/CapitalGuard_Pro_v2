@@ -8,7 +8,7 @@ from sqlalchemy import text
 
 from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
 from capitalguard.infrastructure.db.native_spot_probe_gate import PostgresSpotProbeGate
-from tests.test_pg_locking import engine, pytestmark  # noqa: F401
+from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
 
 
 @pytest.fixture
@@ -210,3 +210,118 @@ def test_committed_nonmatch_snapshot_is_read_only_and_never_promotes_attempt(gat
         'native_spot gate operation=claim outcome=committed_no_match',
         f'native_spot gate operation=post_nonmatch_snapshot outcome={expected}',
     ]
+
+
+@pytest.mark.asyncio
+async def test_committed_private_web_breakout_reaches_existing_sequence_writer_without_ephemeral_handoff(
+    gate, factory, monkeypatch,
+):
+    import json
+    from contextlib import asynccontextmanager
+    from decimal import Decimal
+    from unittest.mock import AsyncMock, Mock
+
+    from capitalguard.application.services import creation_service, native_stage_b_spot_live as live
+    from capitalguard.application.services.creation_service import CreationService
+    from capitalguard.application.services.audit_service import AuditService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.application.services.web_command_service import WebCommandService
+    from capitalguard.domain.entities import UserType
+    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage, Recommendation, UserTrade
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+    from tests.test_pg_stage_b_native_evaluator import _events
+
+    analyst_tg = 771925
+    repo = RecommendationRepository()
+    creator = CreationService(repo, None, None, None)
+    creator.native_stage_b_acceptance_enabled = True
+    creator.native_spot_sequence_only = True
+    creator.native_spot_paper_analyst = analyst_tg
+    creator.outbox_service = Mock()
+    creator.alert_service = Mock()
+    # Simulate losing all in-process activation tasks after the committed save.
+    dropped = AsyncMock(return_value=False)
+    monkeypatch.setattr(creator, 'background_publish_and_index', dropped)
+    monkeypatch.setattr(creation_service, 'session_scope', factory.begin)
+    dispatcher = NativeSpotSequenceDispatch(
+        LifecycleService(repo, None), factory, factory.begin,
+        paper_analyst=analyst_tg, writer_fence=gate.fences_writer,
+    )
+    epoch = 1797182130123000
+    prices = {10: '103', 11: '100', 12: '103', 13: '97', 14: '103'}
+    stream_ids = iter(prices)
+
+    class Socket:
+        async def recv(self):
+            sequence = next(stream_ids, None)
+            if sequence is None:
+                raise TimeoutError
+            return json.dumps({'e': 'trade', 's': 'BTCUSDT', 't': sequence,
+                               'T': epoch + sequence, 'p': prices[sequence]})
+
+    @asynccontextmanager
+    async def connect(url, **kwargs):
+        assert url == live.WS
+        yield Socket()
+
+    def response(req):
+        assert req.url.params['symbol'] == 'BTCUSDT'
+        assert req.headers['X-MBX-TIME-UNIT'] == 'MICROSECOND'
+        return httpx.Response(200, json=[{'id': n, 'time': epoch + n, 'price': prices[n]} for n in prices])
+
+    monkeypatch.setattr(live.websockets, 'connect', connect)
+    opts = {'asset': 'BTCUSDT', 'market': 'Spot', 'side': 'LONG', 'order_type': 'BREAKOUT',
+            'entry': Decimal('100'), 'stop_loss': Decimal('90'), 'targets': [{'price': Decimal('120'), 'close_percent': 100}]}
+    with factory.begin() as session:
+        analyst = UserRepository(session).find_or_create(telegram_id=analyst_tg, first_name='Synthetic analyst')
+        analyst.user_type = UserType.ANALYST
+        analyst.is_active = True
+    with factory.begin() as session:
+        result = await WebCommandService().confirm_analyst_recommendation(
+            session, actor_telegram_id=analyst_tg, idempotency_key='paper-atomic-confirm-regression',
+            creation_service=creator, recommendation=opts,
+        )
+        assert result['publication'] == {'state': 'SAVED', 'queued_delivery_count': 0}
+        record = session.query(Recommendation).filter_by(public_ref=result['public_ref']).one()
+        rid, revision = record.id, record.native_acceptance_revision
+        assert dispatcher.snapshot() == ()  # uncommitted case cannot use a venue observation
+    if creator.__dict__.get('_activation_tasks'):
+        await asyncio.gather(*creator._activation_tasks)
+
+    audit = AuditService(repo, UserRepository)
+
+    def proof():
+        with factory() as session:
+            _, flags = audit.get_recommendation_events_with_basis_for_user(
+                rid, str(analyst_tg), session=session, paper_proof=True,
+            )
+            return flags['paper_proof']
+
+    assert proof() == {'stage': 'NO_FENCE'}
+    observed_stages = []
+    apply = dispatcher.apply
+
+    async def read_after_write(*args, **kwargs):
+        await apply(*args, **kwargs)
+        observed_stages.append(proof())
+
+    monkeypatch.setattr(dispatcher, 'apply', read_after_write)
+    owner = LiveSpotEvidenceOwner(gate, dispatcher)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response), trust_env=False) as client:
+        assert await owner.probe_once(client)
+    status, _, effects = _events(factory, rid)
+    assert status.value == 'ACTIVE', proof()
+    assert [stage['stage'] for stage in observed_stages] == ['FENCE_ONLY', 'CUT_BOUND', 'ACTIVATION_PROVED']
+    assert observed_stages[0] == {'stage': 'FENCE_ONLY', 'fence': 11}
+    assert observed_stages[1] == {'stage': 'CUT_BOUND', 'fence': 11, 'first': 12, 'bound': 14}
+    assert proof()['activation_sequence'] == 14
+    assert [(ev['revision'], ev['sequence']) for ev in effects] == [(revision, 14)]
+    assert owner.diagnostics()['native_spot_acceptance_order_verified'] is True
+    with factory() as session:
+        record = session.get(Recommendation, rid)
+        assert record.native_entry_progress['sequence_fence']['point']['sequence'] == 11
+        assert record.native_entry_progress['cut']['first_eligible']['sequence'] == 12
+        assert not repo.list_all_active_triggers_data(session)
+        assert all(session.query(model).count() == 0 for model in (PublicationDelivery, PublishedMessage, UserTrade))
+    assert creator.outbox_service.mock_calls == creator.alert_service.mock_calls == []
