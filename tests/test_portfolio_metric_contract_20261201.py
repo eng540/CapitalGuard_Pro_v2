@@ -54,3 +54,14 @@ def test_summary_query_is_personal_closed_activated_not_channel_recommendations(
     assert 'user_trades.pnl_percentage IS NOT NULL' in q
     assert 'CLOSED' in q and 'recommendations' not in q
     assert out['total_trades']==0
+
+
+def test_combined_navigation_counts_are_not_presented_as_personal_trades():
+    text, kw = render(report(), personal_pending_count=0, personal_active_count=0)
+    assert 'Personal trades — pending: <b>0</b> · active: <b>0</b>' in text
+    assert 'your own recommendations if you are an analyst' in text
+    buttons = [b for row in kw['reply_markup'].inline_keyboard for b in row]
+    assert buttons[0].text == '🚀 All active items (0)'
+    assert buttons[1].text == '👁️ All watchlist items (3)'
+    assert buttons[0].callback_data.endswith(':activated:1')
+    assert buttons[1].callback_data.endswith(':watchlist:1')

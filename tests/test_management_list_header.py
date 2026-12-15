@@ -3,7 +3,7 @@ from capitalguard.interfaces.telegram import management_handlers as mh
 
 
 @pytest.mark.parametrize("lt,expected", [
-    ("activated", "📋 <b>🚀 Active Trades</b>"),
+    ("activated", "📋 <b>🚀 All active items</b>"),
     ("tracked", "📋 <b>📡 Tracked Analyst Signals</b>"),
 ])
 def test_known_list_types_keep_titles(lt, expected):
@@ -53,6 +53,6 @@ async def test_handler_hostile_list_type_reaches_edit_escaped(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_handler_known_list_type_header_unchanged(monkeypatch):
+async def test_handler_watchlist_heading_matches_hub_scope(monkeypatch):
     sent = await _drive(monkeypatch, "watchlist")
-    assert sent == ["📋 <b>👁️ Watchlist</b>"]
+    assert sent == ["📋 <b>👁️ All watchlist items</b>"]

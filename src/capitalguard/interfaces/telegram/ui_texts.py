@@ -587,12 +587,13 @@ class PortfolioViews:
                 f"🟡 Personal trades — pending: <b>{personal_pending_count}</b> · active: <b>{personal_active_count}</b>\n"
                 f"📡 Tracked recommendations — active: <b>{tracked_active_count}</b> · watchlist: <b>{tracked_watchlist_count}</b>\n"
                 "────────────────\n"
-                "<b>Quick Access:</b>"
+                "<b>Quick Access:</b>\n"
+                "<i>All items includes personal trades, tracked recommendations, and your own recommendations if you are an analyst.</i>"
             )
             ns = CallbackNamespace.MGMT
             keyboard = [
-                [InlineKeyboardButton(f"🚀 Active ({active_count})", callback_data=CallbackBuilder.create(ns, "show_list", "activated", 1))],
-                [InlineKeyboardButton(f"👁️ Watchlist ({watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "watchlist", 1))],
+                [InlineKeyboardButton(f"🚀 All active items ({active_count})", callback_data=CallbackBuilder.create(ns, "show_list", "activated", 1))],
+                [InlineKeyboardButton(f"👁️ All watchlist items ({watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "watchlist", 1))],
                 [InlineKeyboardButton(f"📝 My Logs ({direct_active_count + direct_watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "direct", 1))],
                 [InlineKeyboardButton(f"📡 Tracked Signals ({tracked_active_count + tracked_watchlist_count})", callback_data=CallbackBuilder.create(ns, "show_list", "tracked", 1))],
                 [InlineKeyboardButton("📜 History", callback_data=CallbackBuilder.create(ns, "show_list", "history", 1))]

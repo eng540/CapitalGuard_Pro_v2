@@ -81,8 +81,8 @@ async def safe_edit_message(
         return False
 
 _LIST_HEADER_TITLES = {
-    "activated": "🚀 Active Trades",
-    "watchlist": "👁️ Watchlist",
+    "activated": "🚀 All active items",
+    "watchlist": "👁️ All watchlist items",
     "history": "📜 Closed History",
     "direct": "📝 My Trader Logs",
     "tracked": "📡 Tracked Analyst Signals",
