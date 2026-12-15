@@ -82,6 +82,8 @@ class BinanceHistoricalCandle:
     close: Decimal
     volume: Decimal
     provider_endpoint: str
+    # Binance kline field 6, inclusive. Metadata only; this alone does not prove finality.
+    close_time_ms: int | None = None
 
 
 class BinanceClient:
@@ -362,5 +364,6 @@ class BinanceClient:
             if not start_utc <= open_time <= end_utc or open_time in seen:
                 raise HistoricalMarketProviderError("Historical candle range is inconsistent")
             seen.add(open_time)
-            candles.append(BinanceHistoricalCandle(symbol=normalized_symbol, market=normalized_market, interval=normalized_interval, open_time=open_time, open=self._positive_decimal(row[1]), high=self._positive_decimal(row[2]), low=self._positive_decimal(row[3]), close=self._positive_decimal(row[4]), volume=self._non_negative_decimal(row[5]), provider_endpoint=endpoint))
+            close_time_ms = row[6] if len(row) > 6 and type(row[6]) is int and row[6] >= int(row[0]) else None
+            candles.append(BinanceHistoricalCandle(symbol=normalized_symbol, market=normalized_market, interval=normalized_interval, open_time=open_time, open=self._positive_decimal(row[1]), high=self._positive_decimal(row[2]), low=self._positive_decimal(row[3]), close=self._positive_decimal(row[4]), volume=self._non_negative_decimal(row[5]), provider_endpoint=endpoint, close_time_ms=close_time_ms))
         return sorted(candles, key=lambda candle: candle.open_time)

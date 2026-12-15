@@ -188,6 +188,36 @@ class EntryPlanAssessment:
     reason: str | None = None
 
 
+def bind_plan_venue_candle(candle, *, series, last_ordered_point, interval_ms):
+    """Qualify an already fetched Binance row against the sealed trade series.
+
+    Never fetches, polls or substitutes a timestamp. A REST row can be the
+    current unfinished bar; its own close timestamp is not a finality flag.
+    """
+    from capitalguard.domain.entry_plan import FinalCandle
+    from capitalguard.infrastructure.market.binance_client import BinanceHistoricalCandle, FUTURES_KLINES, SPOT_KLINES
+
+    approved = {'Futures': FUTURES_KLINES, 'Spot': SPOT_KLINES}
+    if (not isinstance(candle, BinanceHistoricalCandle) or not isinstance(last_ordered_point, StageBPoint)
+            or last_ordered_point.series != series or approved.get(series.market) != candle.provider_endpoint
+            or candle.symbol != series.symbol or candle.market != series.market.upper()
+            or type(candle.close_time_ms) is not int or type(interval_ms) is not int or interval_ms <= 0
+            or candle.open_time.tzinfo is None):
+        return None
+    interval = candle.interval
+    if (not isinstance(interval, str) or interval[-1:] not in ('m', 'h', 'd')
+            or len(interval) > 4 or not interval[:-1].isascii() or not interval[:-1].isdecimal()):
+        return None
+    minutes = int(interval[:-1]) * {'m':1, 'h':60, 'd':1440}[interval[-1]]
+    opening = int(candle.open_time.timestamp() * 1000)
+    ending = candle.close_time_ms + 1
+    if interval_ms != minutes * 60_000 or ending - opening != interval_ms or opening % interval_ms:
+        return None
+    if last_ordered_point.venue_ts_ms <= ending:
+        return None
+    return FinalCandle(candle.symbol, series.market, opening, ending, last_ordered_point.venue_ts_ms, True, candle.close)
+
+
 def find_ordered_entry_plan_effects(*, plan, series, eligible_at_ms, after, through, points, stop, targets,
                                     side, prior=(), checkpoint=None, final_candle=None):
     """Use the existing ordered evidence boundary for structured recommendations.
@@ -237,6 +267,8 @@ def find_ordered_entry_plan_effects(*, plan, series, eligible_at_ms, after, thro
         venue_times = {point.venue_ts_ms for point in all_points}
         bar_closes = {point.venue_ts_ms // step * step: point.price for point in all_points}
         for index, candle in enumerate(candles):
+            if not isinstance(candle, FinalCandle):
+                candle = bind_plan_venue_candle(candle, series=series, last_ordered_point=all_points[-1], interval_ms=step)
             # Require points on each side and a new enough qualified watermark
             # to place the official bar close between actual venue points.
             if (not isinstance(candle, FinalCandle) or not candle.matches(symbol=series.symbol, market=series.market,

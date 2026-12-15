@@ -564,6 +564,11 @@ class CreationService:
                     or reviewed.terms != financial_terms(kwargs)):
                 raise TelegramMarketReviewRequired()
         
+        # This caller cannot certify the accepted market plan or its evidence owner.
+        # Never silently accept a structured request as the legacy scalar recommendation.
+        if kwargs.get('entry_plan_terms') is not None:
+            raise RecommendationValidationError('Structured entry execution is not available from this creation path.')
+
         # تحضير البيانات
         entry = _to_decimal(kwargs['entry'])
         sl = _to_decimal(kwargs['stop_loss'])

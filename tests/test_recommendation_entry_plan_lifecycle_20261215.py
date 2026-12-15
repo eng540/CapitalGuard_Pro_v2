@@ -248,3 +248,50 @@ async def test_verified_point_series_flows_through_existing_cut_and_locked_write
     assert recorded_recommendation_result(row) == (True, D('-17.9487'))
     assert [ev.event_type for ev in row.events] == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
     assert not await service.stage_native_stage_b(db, rec_id, **request)
+
+
+def test_existing_provider_result_qualifies_only_after_ordered_market_watermark(monkeypatch):
+    from datetime import datetime, timezone
+    from unittest.mock import Mock
+
+    from capitalguard.infrastructure.market import binance_client as bc
+
+    reply = Mock(status_code=200, headers={})
+    reply.json.return_value = [[3_600_000, '100', '100', '79', '79', '900', 7_199_999]]
+    transport = Mock(return_value=reply)
+    monkeypatch.setattr(bc.requests, 'get', transport)
+    get = bc.BinanceClient().get_historical_ohlcv
+    bar, = get(symbol='BNBUSDT', market='Futures', interval='1h',
+              start=datetime.fromtimestamp(3600,tz=timezone.utc), end=datetime.fromtimestamp(7200,tz=timezone.utc))
+    assert bar.close_time_ms == 7_199_999 and transport.call_count == 1
+    plan = EntryPlan.from_terms([{'price':100,'weight':50}, {'price':95,'weight':50}], 3_600_000)
+    ticks = [100, 95, 79, 79]
+    clock = [4_100_000,7_100_000,7_190_000,7_200_002]
+    valid = _evidence(ticks, clock, plan=plan, final_candle=bar)
+    assert valid.status == 'PROVED' and valid.effects[-1].final_candle.end_ms == 7_200_000
+    for invalid in (replace(bar, provider_endpoint=bc.SPOT_KLINES), replace(bar, interval='15m'),
+                    replace(bar, close_time_ms=None), replace(bar, close_time_ms=7_200_000), replace(bar, symbol='BTCUSDT')):
+        refused = _evidence(ticks, clock, plan=plan, final_candle=invalid)
+        assert refused.status == 'ORDER_UNPROVED' and refused.reason == 'FINAL_CANDLE_PROOF_UNAVAILABLE'
+    no_watermark = _evidence(ticks[:-1], clock[:-1], plan=plan, final_candle=bar)
+    assert no_watermark.status == 'ORDER_UNPROVED'
+    assert transport.call_count == 1  # Qualification never calls the provider a second time.
+
+
+@pytest.mark.asyncio
+async def test_existing_creation_cannot_silently_reduce_structured_contract(db_session):
+    from capitalguard.application.services.creation_service import CreationService, RecommendationValidationError
+    from capitalguard.domain.entities import UserType
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.repository import UserRepository
+
+    user = UserRepository(db_session).find_or_create(telegram_id=990321, first_name='Synthetic creator')
+    user.user_type = UserType.ANALYST
+    db_session.flush()
+    before = db_session.query(Recommendation).count()
+    creator = CreationService.__new__(CreationService)
+    with pytest.raises(RecommendationValidationError, match='Structured entry execution'):
+        await creator.create_and_publish_recommendation_async(str(user.telegram_user_id), db_session,
+             asset='ETHUSDT', market='Futures', side='LONG', order_type='LIMIT', entry=D(100), stop_loss=D(80),
+             targets=[{'price':D(110),'close_percent':100}], entry_plan_terms=PLAN.as_terms())
+    assert db_session.query(Recommendation).count() == before
