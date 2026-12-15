@@ -19,6 +19,7 @@ SECRET = "S3cr:et@pw%40/x"  # contains ':' '@' '%' '/' on purpose
 ENC = "S3cr%3Aet%40pw%2540%2Fx"
 URL = f"postgresql://cguser:{ENC}@db.example.internal:6543/cgdb?sslmode=require"
 HOST_MARK = "db.example.internal"
+GENERATED_HEADER = b"-- PostgreSQL database dump\n-- Dumped from database version 15.20\n-- Dumped by pg_dump version 15.20\n\nSET statement_timeout = 0;\n"
 
 
 class _Proc:
@@ -26,7 +27,8 @@ class _Proc:
         self.returncode = rc
         self._captured = captured
 
-    async def communicate(self):
+    async def communicate(self, input=None):
+        self._captured["stdin"] = input
         return b"", b""
 
 
@@ -38,8 +40,9 @@ def _patch_exec(monkeypatch, rc=0):
         captured["env"] = kwargs.get("env")
         captured["stdout"] = kwargs.get("stdout")
         captured["stderr"] = kwargs.get("stderr")
-        if "-f" in args:
-            open(args[args.index("-f") + 1], "w").write("partial")
+        if args[0].endswith("pg_dump") and "-f" in args:
+            with open(args[args.index("-f") + 1], "wb") as stream:
+                stream.write(GENERATED_HEADER if rc == 0 else b"partial")
         pf = (kwargs.get("env") or {}).get("PGPASSFILE")
         if pf:
             captured["pf_exists"] = os.path.exists(pf)
@@ -55,6 +58,8 @@ def _patch_exec(monkeypatch, rc=0):
 @pytest.fixture
 def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(bs, "BACKUP_DIR", tmp_path / "b")
+    monkeypatch.setattr(bs, "_backup_server_major", AsyncMock(return_value=15))
+    monkeypatch.setattr(bs, "_backup_client", lambda major, tool: tool)
     monkeypatch.setattr(bs.settings, "DATABASE_URL", "postgresql+psycopg://" + URL.split("://", 1)[1], raising=False)
     monkeypatch.setenv("PGPASSWORD", "leftover-env-secret")
     monkeypatch.setenv("DATABASE_URL", URL)
@@ -142,12 +147,13 @@ async def test_restore_secret_not_in_argv_and_error_fixed(setup, monkeypatch, ca
     caplog.set_level(logging.DEBUG)
     with pytest.raises(bs.BackupError) as ei:
         dump = setup / "x.sql"
-        dump.write_bytes(b"--\n-- PostgreSQL database dump\n--\n")
+        dump.write_bytes(GENERATED_HEADER)
         await bs.BackupService.restore_backup(str(dump))
     assert str(ei.value) == "psql restore failed"
     argv = cap["argv"]
     assert argv[0] == "psql" and "-d" not in argv
     assert "-X" in argv and "--single-transaction" in argv
+    assert argv[-4:-1] == ["-f", "-", "-f"] and b"server_version_num" in cap["stdin"]
     assert "ON_ERROR_STOP=1" in argv and "ON_ERROR_STOP=0" not in argv
     assert not any(SECRET in a or ENC in a or HOST_MARK in a or "postgresql" in a for a in argv)
     assert SECRET not in caplog.text and HOST_MARK not in caplog.text
@@ -347,7 +353,7 @@ async def test_restore_error_replies_failure_only_and_cleans_staging(setup, monk
 async def test_ambiguous_psql_exit_does_not_assert_rollback(setup, monkeypatch, caplog, rc):
     _patch_exec(monkeypatch, rc=rc)
     dump = setup / 'synthetic.sql'
-    dump.write_bytes(b'-- PostgreSQL database dump\n')
+    dump.write_bytes(GENERATED_HEADER)
     with pytest.raises(bs.RestoreOutcomeUnknown, match='^psql restore outcome unconfirmed$') as exc:
         await bs.BackupService.restore_backup(str(dump))
     assert exc.value.returncode == rc
@@ -358,7 +364,7 @@ async def test_ambiguous_psql_exit_does_not_assert_rollback(setup, monkeypatch, 
 @pytest.mark.asyncio
 async def test_client_wait_exception_is_ambiguous_and_not_echoed(setup, monkeypatch, caplog):
     dump = setup / 'synthetic.sql'
-    dump.write_bytes(b'-- PostgreSQL database dump\n')
+    dump.write_bytes(GENERATED_HEADER)
     process = SimpleNamespace(communicate=AsyncMock(side_effect=OSError(SECRET)))
     monkeypatch.setattr(bs.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
     with pytest.raises(bs.RestoreOutcomeUnknown, match='^psql restore outcome unconfirmed$') as exc:
@@ -397,3 +403,41 @@ async def test_restore_delivery_separate_and_never_retries(setup, monkeypatch, c
     await ac.handle_restore_confirmation(SimpleNamespace(callback_query=query), context)
     restore.assert_awaited_once_with(str(path))
     assert reply.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('header', [b'-- PostgreSQL database dump\n',
+        GENERATED_HEADER.replace(b'pg_dump version 15.20', b'pg_dump version 18.7'),
+        GENERATED_HEADER.replace(b'15.20', b'16.2'), GENERATED_HEADER * 2])
+async def test_missing_or_mismatched_generated_header_denies_before_target_lookup(setup, monkeypatch, header):
+    dump = setup / 'synthetic.sql'
+    dump.write_bytes(header if header != GENERATED_HEADER * 2 else header.replace(b'SET statement_timeout = 0;\n', b''))
+    execute = AsyncMock()
+    monkeypatch.setattr(bs.asyncio, 'create_subprocess_exec', execute)
+    with pytest.raises(bs.BackupError, match='generated backup'):
+        await bs.BackupService.restore_backup(str(dump))
+    bs._backup_server_major.assert_not_awaited()
+    execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_known_target_mismatch_denies_before_starting_restore(setup, monkeypatch):
+    dump = setup / 'synthetic.sql'
+    dump.write_bytes(GENERATED_HEADER)
+    bs._backup_server_major.return_value = 18
+    execute = AsyncMock()
+    monkeypatch.setattr(bs.asyncio, 'create_subprocess_exec', execute)
+    with pytest.raises(bs.BackupError, match='does not match target PostgreSQL version'):
+        await bs.BackupService.restore_backup(str(dump))
+    execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_version_probe_uses_only_read_only_command(monkeypatch):
+    monkeypatch.setattr(bs, '_backup_client', lambda major, tool: f'client-{major}-{tool}')
+    command = AsyncMock(return_value=SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b'150020\n', b''))))
+    monkeypatch.setattr(bs.asyncio, 'create_subprocess_exec', command)
+    assert await bs._backup_server_major({'PGDATABASE': 'synthetic'}) == 15
+    args = command.await_args.args
+    assert args[0] == 'client-18-psql' and args[-2:] == ('-c', 'SHOW server_version_num') and '-f' not in args
+    assert command.await_args.kwargs['stderr'] == asyncio.subprocess.DEVNULL

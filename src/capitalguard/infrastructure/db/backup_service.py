@@ -30,6 +30,7 @@ import os
 import asyncio
 import datetime
 import logging
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -211,6 +212,79 @@ def _libpq_env(url: str) -> Iterator[Dict[str, str]]:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+_SUPPORTED_BACKUP_MAJORS = frozenset({15, 18})
+_BACKUP_CLIENT_ROOT = Path("/usr/lib/postgresql")
+_BACKUP_VERSION_TIMEOUT = 8
+
+
+def _backup_client(major: int, tool: str) -> str:
+    if major not in _SUPPORTED_BACKUP_MAJORS or tool not in ('pg_dump', 'psql'):
+        raise BackupError("unsupported PostgreSQL backup version")
+    path = _BACKUP_CLIENT_ROOT / str(major) / 'bin' / tool
+    if not os.access(path, os.X_OK):
+        raise BackupError("matching PostgreSQL backup client unavailable")
+    return str(path)
+
+
+def _generated_dump_major(path: str) -> int:
+    """Generated plain dump header only; never load or log its SQL or rows."""
+    try:
+        with open(path, 'rb') as handle:
+            prefix = handle.read(_PG_DUMP_HEAD_BYTES)
+    except OSError:
+        raise BackupError("generated backup header could not be read") from None
+    header = prefix.split(b'\nSET ', 1)[0]
+    if _PG_DUMP_MARKER not in header:
+        raise BackupError("restore refused: not a pg_dump file")
+    server = re.findall(rb'^-- Dumped from database version ([0-9]{1,2})\.[0-9]+\b[^\r\n]*$', header, re.MULTILINE)
+    writer = re.findall(rb'^-- Dumped by pg_dump version ([0-9]{1,2})\.[0-9]+\b[^\r\n]*$', header, re.MULTILINE)
+    if len(server) != 1 or len(writer) != 1:
+        raise BackupError("generated backup version header is incomplete")
+    major = int(server[0])
+    if major not in _SUPPORTED_BACKUP_MAJORS or major != int(writer[0]):
+        raise BackupError("generated backup client and source versions are incompatible")
+    return major
+
+
+async def _backup_server_major(env: Dict[str, str]) -> int:
+    """The bootstrap client only reads the configured server version; it never runs a dump."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            _backup_client(18, 'psql'), '-X', '-w', '-Atq', '-v', 'ON_ERROR_STOP=1',
+            '-c', 'SHOW server_version_num', stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env=env,
+        )
+    except OSError:
+        raise BackupError("PostgreSQL backup version check could not start") from None
+    try:
+        raw, _ = await asyncio.wait_for(proc.communicate(), timeout=_BACKUP_VERSION_TIMEOUT)
+    except (TimeoutError, OSError):
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+        raise BackupError("PostgreSQL backup version could not be verified") from None
+    value = (raw or b'').strip()
+    if proc.returncode != 0 or not value.isdigit() or not 5 <= len(value) <= 6:
+        raise BackupError("PostgreSQL backup version could not be verified")
+    major = int(value) // 10000
+    if major not in _SUPPORTED_BACKUP_MAJORS:
+        raise BackupError("unsupported PostgreSQL backup version")
+    return major
+
+
+def _same_session_version_guard(major: int) -> str:
+    # Runs before the dump's first statement on the exact restore connection.
+    # The earlier read cannot certify the connection after a routing/upgrade change.
+    assert major in _SUPPORTED_BACKUP_MAJORS
+    return (
+        "SELECT 1 / ((current_setting('server_version_num')::integer / 10000 "
+        f"= {major})::integer);\n"
+    )
+
+
 async def _read_file_bytes(path: str) -> bytes:
     """✅ BUG-B6 FIX: قراءة الملف في thread منفصل لتجنب blocking."""
     def _read() -> bytes:
@@ -229,7 +303,7 @@ class BackupService:
     async def create_backup() -> str:
         """
         ✅ ينشئ نسخة احتياطية كاملة لـ PostgreSQL (Supabase) بشكل غير متزامن.
-        يستخدم pg_dump v17 المُثبَّت في Dockerfile.
+        يستخدم عميل pg_dump المطابق لإصدار الخادم المدعوم.
         يُنظِّف النسخ القديمة تلقائياً بعد النجاح.
 
         Returns:
@@ -246,24 +320,15 @@ class BackupService:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = backup_dir / f"backup_pg_{timestamp}.sql"
 
-        # ✅ BUG-B3 FIX: إضافة -d flag الصريح قبل الـ connection string
-        cmd = [
-            "pg_dump",
-            "-f", str(backup_path),
-            "-c",                       # clean (DROP قبل CREATE)
-            "--no-owner",               # متوافق مع Supabase
-            "--no-privileges",          # متوافق مع Supabase
-            "--if-exists",              # تجنب أخطاء DROP على جداول غير موجودة
-        ]
-
-        logger.info(f"Starting pg_dump → {backup_path.name}")
-
         with _libpq_env(connection) as env:
+            major = await _backup_server_major(env)
+            cmd = [
+                _backup_client(major, 'pg_dump'), '-w', '-f', str(backup_path),
+                '-c', '--no-owner', '--no-privileges', '--if-exists',
+            ]
+            logger.info("Starting pg_dump for PostgreSQL major %d", major)
             process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                env=env,
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=env,
             )
             await process.communicate()
 
@@ -274,6 +339,13 @@ class BackupService:
             except OSError as unlink_exc:
                 logger.warning("partial backup cleanup failed (%s)", type(unlink_exc).__name__)
             raise BackupError("pg_dump failed", process.returncode)
+
+        try:
+            if _generated_dump_major(str(backup_path)) != major:
+                raise BackupError("generated backup version changed during dump")
+        except BackupError:
+            backup_path.unlink(missing_ok=True)
+            raise
 
         file_size = backup_path.stat().st_size
         logger.info(
@@ -295,28 +367,22 @@ class BackupService:
         Raises:
             Exception: عند فشل psql مع تفاصيل الخطأ.
         """
-        # F-47 (B14): refuse anything that is not a plain pg_dump script before touching psql.
-        if not is_pg_dump(backup_file_path):
-            logger.error("psql restore refused: not a pg_dump file")
-            raise BackupError("restore refused: not a pg_dump file")
-
+        major = _generated_dump_major(backup_file_path)
         connection = _get_pg_url()
         _parse_pg_url(connection)
 
-        cmd = [
-            "psql",
-            "-X",                       # do not load operator-local psql startup settings
-            "--single-transaction",     # apply the entire logical dump or none of it
-            "-v", "ON_ERROR_STOP=1",   # SQL errors are a nonzero exit, not a success notice
-            "-f", backup_file_path,
-        ]
-
-        logger.info("Starting psql restore")
-
         with _libpq_env(connection) as env:
+            if await _backup_server_major(env) != major:
+                raise BackupError("generated backup does not match target PostgreSQL version")
+            cmd = [
+                _backup_client(major, 'psql'), '-X', '-w', '--single-transaction',
+                '-v', 'ON_ERROR_STOP=1', '-f', '-', '-f', backup_file_path,
+            ]
+            logger.info("Starting psql restore for PostgreSQL major %d", major)
             try:
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
+                    stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                     env=env,
@@ -325,7 +391,7 @@ class BackupService:
                 # No psql process started, so the target was not touched here.
                 raise BackupError("psql restore could not start") from None
             try:
-                await process.communicate()
+                await process.communicate(input=_same_session_version_guard(major).encode("ascii"))
             except Exception:
                 logger.error("psql restore outcome unconfirmed: client wait failed")
                 raise RestoreOutcomeUnknown("psql restore outcome unconfirmed") from None

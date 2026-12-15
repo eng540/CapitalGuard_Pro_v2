@@ -1,4 +1,4 @@
-name: Generated backup restore / PostgreSQL 18
+name: Generated backup restore versions
 
 on:
   push:
@@ -22,12 +22,17 @@ permissions:
   contents: read
 
 jobs:
-  generated-restore-pg18:
+  generated-restore:
+    name: Generated restore PostgreSQL ${{ matrix.major }}
+    strategy:
+      fail-fast: false
+      matrix:
+        major: [15, 18]
     runs-on: ubuntu-latest
     timeout-minutes: 12
     services:
       postgres:
-        image: postgres:18
+        image: postgres:${{ matrix.major }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -41,7 +46,7 @@ jobs:
           --health-retries 8
     env:
       CG_TEST_PG_URL: postgresql+psycopg://postgres@127.0.0.1:5432/cg_test_generated_restore
-      CG_BACKUP_EXPECT_CLIENT_MAJOR: '18'
+      CG_BACKUP_EXPECT_CLIENT_MAJOR: '${{ matrix.major }}'
       PYTHONPATH: src:.
     steps:
       - uses: actions/checkout@v4
@@ -50,16 +55,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Verify Core image client major and select matching CI client
+      - name: Verify Core image includes both supported client majors
         run: |
-          grep -q 'apt-get install -y --no-install-recommends postgresql-client-18' Dockerfile
-          if ! test -x /usr/lib/postgresql/18/bin/psql; then
-            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-            sudo apt-get install -y postgresql-client-18
-          fi
-          test -x /usr/lib/postgresql/18/bin/psql
-          test -x /usr/lib/postgresql/18/bin/pg_dump
-          printf '%s\n' /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+          grep -q 'apt-get install -y --no-install-recommends postgresql-client-15 postgresql-client-18' Dockerfile
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-15 postgresql-client-18
+          for major in 15 18; do
+            test -x "/usr/lib/postgresql/$major/bin/psql"
+            test -x "/usr/lib/postgresql/$major/bin/pg_dump"
+          done
+          printf '%s\n' '/usr/lib/postgresql/${{ matrix.major }}/bin' >> "$GITHUB_PATH"
       - name: Install test dependencies
         run: pip install -r requirements.txt
       - name: Verify exact client, isolated generated dump, rollback and failure notice
