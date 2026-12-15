@@ -1341,6 +1341,7 @@ async def get_historical_trust_quality(actor_telegram_id: int, request: Request,
                     "reviewed_attributions": report.reviewed_attributions,
                     "pending_attributions": report.pending_attributions,
                     "confidence_weighted_sample": float(report.confidence_weighted_sample),
+                    "descriptive_divergence_signals": report.descriptive_divergence_signals,
                 },
                 "commercial_enabled": False,
             }

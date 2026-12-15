@@ -44,6 +44,7 @@ class HistoricalTrustQualityReport:
     reviewed_attributions: int
     pending_attributions: int
     confidence_weighted_sample: Decimal
+    descriptive_divergence_signals: int = 0   # ق-10/ق-11: the measured divergence, surfaced read-only
 
 
 class HistoricalReputationService:
@@ -208,6 +209,7 @@ class HistoricalReputationService:
                 reviewed_attributions=0,
                 pending_attributions=0,
                 confidence_weighted_sample=Decimal("0"),
+                descriptive_divergence_signals=summary.descriptive_divergence_signals,
             )
         artifacts = list(session.execute(select(HistoricalMarketEvidence).where(HistoricalMarketEvidence.signal_id.in_(signal_ids))).scalars().all())
         artifact_signals = {artifact.signal_id for artifact in artifacts}
@@ -231,4 +233,5 @@ class HistoricalReputationService:
             reviewed_attributions=len(reviewed),
             pending_attributions=sum(item.status in {"PROPOSED", "PENDING_REVIEW"} for item in attributions),
             confidence_weighted_sample=summary.confidence_weighted_sample,
+            descriptive_divergence_signals=summary.descriptive_divergence_signals,
         )
