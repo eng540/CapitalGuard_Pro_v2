@@ -153,7 +153,11 @@ class RedisPersistence(BasePersistence):
         return {int(k): _load_persistence(v) for k, v in data.items()}
 
     async def update_user_data(self, user_id: int, data: Dict[str, Any]) -> None:
-        self.redis_client.hset(self.user_data_key, str(user_id), _dump_persistence(data))
+        from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
+        snapshot = dict(data)
+        if (snapshot.get(PREVIEW_KEY) or {}).get("form_actor"):
+            snapshot.pop(PREVIEW_KEY)  # An in-flight private card has one owning bot process.
+        self.redis_client.hset(self.user_data_key, str(user_id), _dump_persistence(snapshot))
 
     async def get_conversations(self, name: str) -> Dict:
         data = self.redis_client.hget(self.conversations_key, name)
@@ -195,7 +199,11 @@ class RedisPersistence(BasePersistence):
     async def refresh_user_data(self, user_id: int, user_data: Dict) -> None:
         data = self.redis_client.hget(self.user_data_key, str(user_id))
         if data:
-            user_data.update(_load_persistence(data))
+            from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
+            loaded = _load_persistence(data)
+            if (user_data.get(PREVIEW_KEY) or {}).get("form_actor") or (loaded.get(PREVIEW_KEY) or {}).get("form_actor"):
+                loaded.pop(PREVIEW_KEY, None)
+            user_data.update(loaded)
 
     async def flush(self) -> None:
         pass
@@ -767,6 +775,8 @@ def health_check():
 # ✅ WEBAPP SUPPORT: Include WebApp router
 app.include_router(auth_router.router)
 app.include_router(webapp_router.router)
+from capitalguard.interfaces.api.routers import preview_values as preview_values_router
+app.include_router(preview_values_router.router)
 app.include_router(v1_router.router)
 app.include_router(metrics_router)
 from capitalguard.interfaces.api.routers import diagnostics as diagnostics_router  # noqa: E402
@@ -780,6 +790,14 @@ async def serve_dashboard():
 @app.get("/new")
 async def serve_creator():
     return FileResponse("src/capitalguard/interfaces/api/static/create_trade.html")
+
+@app.get("/preview/values", include_in_schema=False)
+async def serve_preview_values():
+    return FileResponse("src/capitalguard/interfaces/api/static/preview_values.html", headers={
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; script-src 'self' https://telegram.org; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+    })
+
 
 @app.get("/portfolio")
 async def serve_portfolio():

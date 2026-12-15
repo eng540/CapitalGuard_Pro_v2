@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>تعديل قيم المعاينة</title>
+  <link rel="stylesheet" href="/static/preview-values.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="/static/preview-values.js"></script>
+</head>
+<body>
+<main class="wrap">
+  <header class="hero"><p class="eyebrow">CapitalGuard · معاينة التوصية</p><h1>تعديل قيم المعاينة</h1>
+    <p>عدّل ما تحتاجه، ثم احفظ التغييرات على بطاقة المعاينة نفسها. لن تُنشر توصية من هنا.</p></header>
+  <p id="status" class="message" role="status" aria-live="polite">جارٍ تحميل قيم المعاينة…</p>
+  <form id="editor" hidden novalidate>
+    <section aria-labelledby="basic"><h2 id="basic">بيانات التوصية</h2><div class="grid">
+      <label>العملة<input id="asset" dir="ltr" autocomplete="off" maxlength="20"></label>
+      <label>الاتجاه<select id="side"><option value="">لم يُحدّد</option><option value="LONG">شراء (LONG)</option><option value="SHORT">بيع (SHORT)</option></select></label>
+      <label>السوق<select id="market"><option value="">لم يُحدّد</option><option value="Spot">فوري (Spot)</option><option value="Futures">عقود (Futures)</option></select></label>
+      <label>نوع الطلب<select id="order_type"><option value="">لم يُحدّد</option><option value="LIMIT">محدد (LIMIT)</option><option value="MARKET">سوق (MARKET)</option><option value="STOP_MARKET">وقف سوق (STOP MARKET)</option></select></label>
+    </div></section>
+    <section aria-labelledby="entry-title"><div class="section-line"><h2 id="entry-title">الدخول</h2><p id="entry-sum" class="pill" hidden></p></div>
+      <p id="entry-warning" class="caption" hidden></p>
+      <label>شكل الدخول<select id="entry-mode"><option value="single">سعر واحد</option><option value="weighted">دخولان موزّعان</option><option value="range">نطاق سعري</option></select></label>
+      <div id="entry-fields" class="levels"></div>
+    </section>
+    <section aria-labelledby="stop-title"><h2 id="stop-title">الوقف وشرطه</h2><div class="grid">
+      <label>سعر الوقف<input id="stop" dir="ltr" inputmode="decimal" maxlength="48" autocomplete="off"></label>
+      <label>شرط الوقف<select id="stop-condition"><option value="">لم يُحدّد</option><option value="touch">لمس السعر</option><option value="close">إغلاق الشمعة</option></select></label>
+    </div><label id="time-label" hidden>إطار الشمعة<select id="stop-frame"></select></label><p id="stop-note" class="caption" hidden></p></section>
+    <section aria-labelledby="targets-title"><div class="section-line"><h2 id="targets-title">الأهداف ونسبها</h2><p id="target-sum" class="pill"></p></div>
+      <p class="caption">أدخل الأهداف من الأقرب إلى الأبعد حسب الاتجاه.</p>
+      <div id="target-fields" class="levels"></div><button id="add-target" type="button" class="secondary">+ إضافة هدف</button>
+    </section>
+    <section aria-labelledby="extra"><h2 id="extra">تفاصيل إضافية</h2>
+      <label>الرافعة <span class="optional">اختياري</span><input id="leverage" dir="ltr" inputmode="decimal" maxlength="48" autocomplete="off"></label>
+      <label>الملاحظات <span class="optional">اختياري</span><textarea id="notes" rows="3" maxlength="500"></textarea></label>
+    </section>
+    <details id="fallback"><summary>خيارات احتياطية</summary>
+      <label>التعديل النصي<textarea id="fallback-text" dir="ltr" rows="5" maxlength="2000" disabled></textarea></label>
+      <p class="caption">استخدم هذا الخيار بدلاً من الحقول أعلاه، وليس معها.</p>
+    </details>
+    <div class="save-box"><p id="validation" role="status" aria-live="polite"></p><button id="save" type="submit" disabled>حفظ التغييرات في المعاينة</button></div>
+  </form>
+</main>
+</body>
+</html>
