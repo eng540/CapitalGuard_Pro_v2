@@ -37,7 +37,6 @@ def verified_closure_window(*, candles, symbol, market, start, end):
     return tuple(rows)
 
 
-
 def verified_market_window(*, candles, symbol, market, start, end, endpoint):
     """Only the named trade-price series qualifies. Never substitute Spot/Futures."""
     from capitalguard.infrastructure.market.binance_client import FUTURES_KLINES, SPOT_KLINES
@@ -90,3 +89,87 @@ def terminal_replay_plan(alert, trigger, terms, candles, remaining):
     # This command's only effect is closure. The ordinary live writer still
     # owns open records; a walk without a terminal effect writes nothing.
     return (), None
+
+
+def verified_replay_plan(alert, trigger, terms, candles, remaining, effective_start):
+    """A first candle that contains no possible effect proves its own suffix.
+
+    If that candle touches any live rule, don't guess which side of the
+    eligibility boundary contained the touch. The complete candle is still
+    hash-bound as evidence, and no close can be staged on it.
+    """
+    if terms['profit_stop_active'] or terms['order_type'] == 'STOP_MARKET':
+        return None, 'PRICE_PATH_REQUIRES_ORDERED_POINTS'
+    if candles[0].open_time < effective_start:
+        first = candles[0]
+        if tuple(alert.recommendation_window_effects(trigger, first.high, first.low, first.close, historical=True)):
+            return None, 'INITIAL_PARTIAL_CANDLE_REQUIRES_ORDERED_POINTS'
+        candles = candles[1:]
+    return terminal_replay_plan(alert, trigger, terms, candles, remaining)
+
+
+class StaleRecommendationClosureService:
+    """Admin-invoked evidence acquisition, transaction and readback. No direct writer."""
+
+    def __init__(self, lifecycle, provider=None):
+        from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+
+        self.lifecycle = lifecycle
+        self.provider = provider if provider is not None else BinanceHistoricalOhlcvProvider(max_pages=5)
+
+    async def close_one(self, rec_id, *, end):
+        import asyncio
+        from sqlalchemy import select
+        from capitalguard.application.services.recommendation_audit_evidence import reconstruct_initial_terms
+        from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+        from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent, RecommendationStatusEnum as Status
+        from capitalguard.infrastructure.db.uow import independent_read_session, independent_write_session
+
+        with independent_read_session() as s:
+            rec = s.get(Recommendation, rec_id)
+            if rec is None:
+                return {'status': 'MISSING'}
+            if rec.status not in (Status.PENDING, Status.ACTIVE):
+                return {'status': 'ALREADY_TERMINAL'}
+            if rec.is_shadow or rec.native_order_kind is not None or is_native_spot_paper_revision(rec.native_acceptance_revision):
+                return {'status': 'REFUSED', 'reason': 'EXISTING_OWNER_OR_HANDOFF_NOT_COMPLETE'}
+            proof, refusal = reconstruct_initial_terms(rec, rec.events)
+            if refusal:
+                return {'status': 'REFUSED', 'reason': refusal}
+        start, terms, _origin = proof
+        grid_start = start.replace(second=0, microsecond=0)
+        if start >= end or end - grid_start > 5000 * MINUTE:
+            return {'status': 'REFUSED', 'reason': 'WINDOW_OUTSIDE_COMPLETE_ACQUISITION_LIMIT'}
+        market = terms['market']
+        if market not in ('Spot', 'Futures'):
+            return {'status': 'REFUSED', 'reason': 'ORIGINAL_PRICE_SOURCE_UNPROVEN'}
+        try:
+            candles, endpoint = await asyncio.to_thread(self.provider.fetch, asset=terms['asset'], market=market,
+                                                         interval='1m', start=grid_start, end=end - timedelta(microseconds=1))
+        except Exception:
+            return {'status': 'REFUSED', 'reason': 'PRICE_PROVIDER_UNAVAILABLE'}
+        staged = None
+        try:
+            with independent_write_session() as s:
+                staged = await self.lifecycle.stage_verified_recommendation_closure(s, rec_id, proof, candles, endpoint, end)
+                if staged['status'] != 'STAGED':
+                    return staged
+        except Exception:
+            if not staged or staged['status'] != 'STAGED':
+                return {'status': 'FAILED', 'reason': 'TRANSACTION_STAGING_FAILED'}
+            # An interrupted acknowledgement may mean COMMIT was accepted. Do
+            # not retry an unconfirmed commit or send undeduplicated private DMs.
+            try:
+                with independent_read_session() as s:
+                    event = s.scalars(select(RecommendationEvent).where(
+                        RecommendationEvent.recommendation_id == rec_id,
+                        RecommendationEvent.event_type == 'VERIFIED_REPLAY_CLOSURE',
+                    )).one_or_none()
+                    if event and event.event_data.get('audit_key') == staged['audit_key']:
+                        return {'status': 'CLOSED_COMMIT_RECONCILED', 'audit_key': staged['audit_key']}
+            except Exception:
+                pass
+            return {'status': 'COMMIT_UNCONFIRMED', 'audit_key': staged['audit_key']}
+        if self.lifecycle.alert_service:
+            self.lifecycle.alert_service.schedule_rebuild_index()
+        return {'status': 'CLOSED', 'audit_key': staged['audit_key']}

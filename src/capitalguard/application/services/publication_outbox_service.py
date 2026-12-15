@@ -123,7 +123,8 @@ class PublicationOutboxService:
         if is_native_spot_paper_revision(revision):
             return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
-        self._ensure_channel_refs(session, recommendation_id, normalized_channel_ids)
+        if operation != PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
+            self._ensure_channel_refs(session, recommendation_id, normalized_channel_ids)
         deliveries: List[PublicationDelivery] = []
         for channel_id in normalized_channel_ids:
             key = self._key(recommendation_id, channel_id, operation, event_key)
@@ -349,6 +350,18 @@ class PublicationOutboxService:
                 if not isinstance(result, tuple) or len(result) != 2:
                     raise RuntimeError("Telegram notifier returned no message identifier")
                 target_message_id = result[1]
+            elif operation == PublicationDeliveryOperation.FOLLOWER_NOTICE.value:
+                text = str(payload.get('text') or '')
+                if not text:
+                    raise RuntimeError('Follower notice has no text')
+                fn = self.notifier.send_private_text
+                if inspect.iscoroutinefunction(fn):
+                    sent = await fn(channel_id, text)
+                else:
+                    sent = await asyncio.get_running_loop().run_in_executor(None, fn, channel_id, text)
+                if not isinstance(sent, tuple) or len(sent) != 2:
+                    raise TelegramNotConfirmed('follower notice not confirmed')
+                target_message_id = sent[1]
             elif operation == PublicationDeliveryOperation.UPDATE.value:
                 if target_message_id is None:
                     raise RuntimeError("Cannot update a channel without a published message")

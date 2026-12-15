@@ -890,6 +890,49 @@ async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     await msg.reply_text("الاستخدام: /purge_forwarded (جرد) أو /purge_forwarded execute <المجموع>")
 
 
+async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """One explicit private admin review. No automatic processing or age cutoff."""
+    if not _is_admin_private_user(update):
+        return
+    from datetime import datetime, timezone
+    from sqlalchemy import select
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.stale_recommendation_closure_service import StaleRecommendationClosureService
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum as Status
+    from capitalguard.infrastructure.db.uow import independent_read_session
+    from capitalguard.interfaces.telegram.helpers import get_service
+
+    try:
+        if not context.args or len(context.args) != 1:
+            await update.effective_message.reply_text('الاستخدام: /close_stale_recommendations <رقم التوصية أو after:رقم>')
+            return
+        arg = context.args[0]
+        with independent_read_session() as session:
+            if arg.startswith('after:') and arg[6:].isdigit() and len(arg[6:]) <= 9:
+                ids = list(session.scalars(select(Recommendation.id).where(
+                    Recommendation.id > int(arg[6:]), Recommendation.status.in_((Status.PENDING, Status.ACTIVE)),
+                ).order_by(Recommendation.id).limit(10)))
+            elif arg.isdigit() and len(arg) <= 9 and int(arg) > 0:
+                ids = [int(arg)]
+            else:
+                await update.effective_message.reply_text('أرسل رقماً صالحاً أو after:رقم. لم تُعدّل أي توصية.')
+                return
+        service = StaleRecommendationClosureService(get_service(context, 'lifecycle_service', LifecycleService))
+        end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        results = [(rid, await service.close_one(rid, end=end)) for rid in ids]
+        lines = ['نتائج الإغلاق بالدليل التاريخي؛ لا إثبات لتنفيذ صفقة:']
+        lines.extend(f'#{rid}: {result["status"]}' + (f' ({result["reason"]})' if result.get('reason') else '')
+                     for rid, result in results)
+        if not results:
+            lines.append('لا توجد توصيات مفتوحة في هذه الصفحة.')
+        elif arg.startswith('after:'):
+            lines.append(f'للصفحة التالية: /close_stale_recommendations after:{ids[-1]}')
+        await update.effective_message.reply_text('\n'.join(lines))
+    except Exception as exc:
+        log.warning('Verified recommendation review interrupted: %s', type(exc).__name__)
+        await update.effective_message.reply_text('توقفت المراجعة قبل اكتمال الصفحة. تحقّق من حالة كل توصية قبل إعادة الطلب.')
+
+
 async def ops_counters_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin only, read-only. /ops_counters prints retry-queue, publication-delivery and silent-zero counters."""
     if not _is_admin(update.effective_chat.id):
@@ -1071,6 +1114,7 @@ def register_admin_commands(app: Application) -> None:
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("close_stale_recommendations", close_stale_recommendations_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("watch_items", watch_items_cmd, filters=admin_filter))

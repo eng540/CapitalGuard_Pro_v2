@@ -19,6 +19,7 @@ class PublicationDeliveryOperation(str, Enum):
     UPDATE = "UPDATE"
     REPLY = "REPLY"
     CLOSE = "CLOSE"
+    FOLLOWER_NOTICE = "FOLLOWER_NOTICE"
 
 
 class PublicationDelivery(Base):

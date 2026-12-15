@@ -84,3 +84,22 @@ def test_plan_discards_prefix_when_later_candle_order_is_ambiguous():
     plan, refusal = terminal_replay_plan(alert, trigger, terms, (enter, partial, replace(last, low=D(89))), D(100))
     assert plan is None and refusal == 'AMBIGUOUS_INTRACANDLE_ORDER'
     assert not trigger['processed_events'] and trigger['status'] == Status.PENDING
+
+
+def test_partial_first_candle_is_usable_only_when_it_proves_no_effect_at_all():
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.services.stale_recommendation_closure_service import verified_replay_plan
+    from capitalguard.infrastructure.db.models import RecommendationStatusEnum as Status
+
+    alert = AlertService.__new__(AlertService)
+    targets = [{'price': '110', 'close_percent': '100'}]
+    trigger = dict(side='LONG', entry=D(100), stop_loss=D(90), order_type='LIMIT', targets=targets,
+                   status=Status.ACTIVE, processed_events=set())
+    terms = dict(order_type='LIMIT', exit_strategy='CLOSE_AT_FINAL_TP', targets=targets, profit_stop_active=False)
+    start = START + timedelta(seconds=17)
+    no_touch = replace(C0, low=D(96), high=D(104))
+    final = replace(C1, low=D(96), high=D(113))
+    plan, refusal = verified_replay_plan(alert, trigger, terms, (no_touch, final), D(100), start)
+    assert refusal is None and all(effect[3] == final.open_time for effect in plan)
+    plan, refusal = verified_replay_plan(alert, trigger, terms, (replace(no_touch, high=D(111)), final), D(100), start)
+    assert plan is None and refusal == 'INITIAL_PARTIAL_CANDLE_REQUIRES_ORDERED_POINTS'

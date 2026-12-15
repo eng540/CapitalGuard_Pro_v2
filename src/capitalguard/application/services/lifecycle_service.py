@@ -843,7 +843,7 @@ class LifecycleService:
         """Recheck a complete plan under the existing writer's row lock; no commit or send here."""
         from capitalguard.application.services.recommendation_audit_evidence import reconstruct_initial_terms
         from capitalguard.application.services.stale_recommendation_closure_service import (
-            MINUTE, terminal_replay_plan, verified_market_window,
+            MINUTE, verified_market_window, verified_replay_plan,
         )
         rec = self.repo.get_for_update(session, rec_id)
         if rec is None:
@@ -857,18 +857,21 @@ class LifecycleService:
         if refusal or proof != candidate:
             return {'status': 'REFUSED', 'reason': refusal or 'EVIDENCE_CHANGED_UNDER_LOCK'}
         start, terms, origin = proof
+        grid_start = start.replace(second=0, microsecond=0)
         rows = verified_market_window(candles=candles, symbol=terms['asset'], market=terms['market'],
-                                      start=start, end=end, endpoint=endpoint)
+                                      start=grid_start, end=end, endpoint=endpoint)
         if rows is None:
             return {'status': 'REFUSED', 'reason': 'PRICE_WINDOW_UNVERIFIED'}
         trigger = self.alert_service.build_trigger_data_from_orm(rec) if self.alert_service else None
         if trigger is None:
             return {'status': 'REFUSED', 'reason': 'LIVE_TRIGGER_UNAVAILABLE'}
-        plan, refusal = terminal_replay_plan(self.alert_service, trigger, terms, rows, rec.open_size_percent)
+        plan, refusal = verified_replay_plan(self.alert_service, trigger, terms, rows, rec.open_size_percent, start)
         if refusal or not plan:
             return {'status': 'REFUSED', 'reason': refusal} if refusal else {'status': 'OPEN_NO_TERMINAL_EVIDENCE'}
         channels = [msg.telegram_channel_id for msg in self.repo.get_published_messages(session, rec.id)]
-        if channels and not self.outbox_service:
+        if not self.outbox_service and (channels or session.query(UserTrade.id).filter(
+                UserTrade.source_recommendation_id == rec.id, UserTrade.source_type == 'TRACKED_RECOMMENDATION',
+                UserTrade.status != UserTradeStatusEnum.CLOSED).first()):
             return {'status': 'REFUSED', 'reason': 'DURABLE_DELIVERY_UNAVAILABLE'}
         inputs = [[c.open_time.isoformat(), str(c.open), str(c.high), str(c.low), str(c.close)] for c in rows]
         digest = hashlib.sha256(json.dumps(inputs, separators=(',', ':')).encode()).hexdigest()
@@ -890,13 +893,14 @@ class LifecycleService:
                     await self._sync_tracked_trades_from_recommendation(session, rec, 'SOURCE_PARTIAL', partial,
                                                                        mode=mode, defer_index=True)
             else:
-                reason = 'STOP_LOSS' if kind == 'STOP' else 'AUTO_FINAL'
+                reason = 'SL_HIT' if kind == 'STOP' else ('PARTIAL_FINAL' if rec.open_size_percent < Decimal('0.1') else 'AUTO_FINAL')
                 close = self._stage_recommendation_close(session, rec, price, reason=reason, mode=mode, evidence=evidence)
                 await self._sync_tracked_trades_from_recommendation(session, rec, 'SOURCE_CLOSED', close,
                                                                    mode=mode, defer_index=True)
         session.add(RecommendationEvent(recommendation_id=rec.id, event_type='VERIFIED_REPLAY_CLOSURE', event_data={
             'audit_key': evidence_key, 'origin_event_id': origin, 'market': terms['market'], 'symbol': terms['asset'],
-            'endpoint': endpoint, 'window_start': start.isoformat(), 'window_end': end.isoformat(),
+            'endpoint': endpoint, 'eligibility_at': start.isoformat(),
+            'window_start': grid_start.isoformat(), 'window_end': end.isoformat(),
             'candles_sha256': digest, 'count': len(rows), 'execution_evidence': False,
         }))
         if channels:
@@ -904,7 +908,17 @@ class LifecycleService:
             self.outbox_service.enqueue_operation(session, rec.id, channels, 'CLOSE', evidence_key,
                                                   payload={'text': text})
             self.outbox_service.enqueue_operation(session, rec.id, channels, 'UPDATE', evidence_key)
-        # Private followers currently use a post-commit queue, not the channel outbox.
+        for sequence, (trade, title, detail, _mode) in enumerate(session.info.pop(FOLLOWER_NOTICES_KEY, [])):
+            # Resolve the actual verified follower relationship inside the
+            # locked transaction. No Telegram calls from this transaction.
+            user = session.get(User, trade.user_id)
+            if user is None or not user.telegram_user_id:
+                raise ValueError('Tracked follower notification destination missing')
+            identity = self._trade_identity_context(session, trade)
+            text = (f'{title}\nUserTrade: <code>{identity["trade_ref"]}</code>\n'
+                    f'Historical review (no execution verified)\n{detail}')
+            self.outbox_service.enqueue_operation(session, rec.id, [user.telegram_user_id], 'FOLLOWER_NOTICE',
+                                                  f'{evidence_key}:{trade.id}:{sequence}', payload={'text': text})
         return {'status': 'STAGED', 'audit_key': evidence_key}
 
     # --- Recommendation Updates ---

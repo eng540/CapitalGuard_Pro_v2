@@ -79,3 +79,129 @@ def test_versioned_amendment_retains_original_terms_and_does_not_erase_gap(facto
         assert changed.event_data['terms'] == effective_terms(rec)
         assert origin.event_data['terms'] != changed.event_data['terms']
         assert reconstruct_initial_terms(rec, rec.events) == (None, 'UNRECONCILED_AMENDMENT_OR_LIFECYCLE_HISTORY')
+
+
+def _close_fixture(factory, monkeypatch):
+    from datetime import timedelta
+    from unittest.mock import MagicMock
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.stale_recommendation_closure_service import StaleRecommendationClosureService
+    from capitalguard.application.services.historical_market_replay_service import MarketCandle
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    from capitalguard.infrastructure.market.binance_client import SPOT_KLINES
+
+    monkeypatch.setattr(uow, '_session_factory', factory)
+    rid = _setup(factory, True)
+    start = datetime(2026, 12, 15, 3, tzinfo=timezone.utc)
+    with factory.begin() as s:
+        rec = _locked(s, rid)
+        rec.native_acceptance_revision = None
+        stage_latch_release(s, rec)
+        s.flush()
+        from capitalguard.infrastructure.db.models import RecommendationEvent
+        origin = s.query(RecommendationEvent).filter_by(recommendation_id=rid, event_type=ELIGIBLE).one()
+        origin.event_data = dict(origin.event_data, effective_at=start.isoformat())
+    c0 = MarketCandle('BTCUSDT', 'Spot', start, Decimal(100), Decimal(101), Decimal(99), Decimal(100), Decimal(1), 'BINANCE_SPOT')
+    c1 = MarketCandle('BTCUSDT', 'Spot', start + timedelta(minutes=1), Decimal(110), Decimal(122), Decimal(105), Decimal(122), Decimal(1), 'BINANCE_SPOT')
+    lifecycle = LifecycleService(RecommendationRepository(), MagicMock())
+    alert = AlertService.__new__(AlertService)
+    alert.schedule_rebuild_index = MagicMock()
+    lifecycle.alert_service = alert
+    provider = MagicMock()
+    provider.fetch.return_value = ([c0, c1], SPOT_KLINES)
+    return rid, start + timedelta(minutes=2), StaleRecommendationClosureService(lifecycle, provider)
+
+
+async def _status(factory, rid):
+    with factory() as s:
+        rec = s.get(Recommendation, rid)
+        return rec.status, [e.event_type for e in sorted(rec.events, key=lambda e: e.id)]
+
+
+def test_terminal_replay_is_atomic_and_restart_never_reopens(factory, monkeypatch):
+    import asyncio
+    fixture = _close_fixture(factory, monkeypatch)
+
+    async def run():
+        rid, end, svc = fixture
+        result = await svc.close_one(rid, end=end)
+        assert result['status'] == 'CLOSED', result
+        status, events = await _status(factory, rid)
+        assert status == RecommendationStatusEnum.CLOSED
+        assert events == ['CREATED_PENDING', ELIGIBLE, 'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE', 'VERIFIED_REPLAY_CLOSURE']
+        again = type(svc)(svc.lifecycle, svc.provider)
+        assert (await again.close_one(rid, end=end))['status'] == 'ALREADY_TERMINAL'
+        assert (await _status(factory, rid))[1] == events
+
+    asyncio.run(run())
+
+
+def test_version_change_during_acquisition_refuses_without_effect(factory, monkeypatch):
+    import asyncio
+    fixture = _close_fixture(factory, monkeypatch)
+
+    async def run():
+        rid, end, svc = fixture
+        prices = svc.provider.fetch.return_value
+
+        def fetch(**_kw):
+            with factory.begin() as s:
+                rec = _locked(s, rid)
+                before = effective_terms(rec)
+                rec.stop_loss -= Decimal(1)
+                stage_terms_amendment(s, rec, before, 'SL_UPDATED')
+            return prices
+
+        svc.provider.fetch.side_effect = fetch
+        result = await svc.close_one(rid, end=end)
+        assert result == {'status': 'REFUSED', 'reason': 'UNRECONCILED_AMENDMENT_OR_LIFECYCLE_HISTORY'}
+        assert await _status(factory, rid) == (RecommendationStatusEnum.PENDING, ['CREATED_PENDING', ELIGIBLE, AMENDED])
+
+    asyncio.run(run())
+
+
+def test_unknown_ack_reconciles_committed_close_without_a_retry(factory, monkeypatch):
+    import asyncio
+    from contextlib import contextmanager
+    from capitalguard.infrastructure.db import uow
+
+    rid, end, svc = _close_fixture(factory, monkeypatch)
+    original = uow.independent_write_session
+
+    @contextmanager
+    def ack_lost():
+        with original() as s:
+            yield s
+        raise ConnectionError('simulated lost acknowledgement after commit')
+
+    monkeypatch.setattr(uow, 'independent_write_session', ack_lost)
+    result = asyncio.run(svc.close_one(rid, end=end))
+    assert result['status'] == 'CLOSED_COMMIT_RECONCILED', result
+    assert asyncio.run(svc.close_one(rid, end=end))['status'] == 'ALREADY_TERMINAL'
+    assert asyncio.run(_status(factory, rid))[1].count('VERIFIED_REPLAY_CLOSURE') == 1
+    assert svc.provider.fetch.call_count == 1
+
+
+def test_transaction_failure_rolls_back_entire_plan(factory, monkeypatch):
+    import asyncio
+    from contextlib import contextmanager
+    from capitalguard.infrastructure.db import uow
+
+    rid, end, svc = _close_fixture(factory, monkeypatch)
+    original = uow.independent_write_session
+
+    @contextmanager
+    def rollback_before_commit():
+        with original() as s:
+            yield s
+            s.flush()
+            raise ConnectionError('simulated interruption before DB accepts commit')
+
+    monkeypatch.setattr(uow, 'independent_write_session', rollback_before_commit)
+    result = asyncio.run(svc.close_one(rid, end=end))
+    assert result['status'] == 'COMMIT_UNCONFIRMED', result
+    assert asyncio.run(_status(factory, rid)) == (RecommendationStatusEnum.PENDING, ['CREATED_PENDING', ELIGIBLE])
+    assert svc.provider.fetch.call_count == 1
+    svc.lifecycle.alert_service.schedule_rebuild_index.assert_not_called()
