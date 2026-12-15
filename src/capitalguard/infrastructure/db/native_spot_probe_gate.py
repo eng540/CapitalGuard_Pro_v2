@@ -7,6 +7,8 @@ from uuid import uuid4
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
 
 log = logging.getLogger("uvicorn.error.capitalguard.native_spot")
 
@@ -60,9 +62,9 @@ class PostgresSpotProbeGate:
             checked_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
             log.info('native_spot gate operation=claim_check outcome=%s snapshot=%s checked_at=%s',
                      outcome, snapshot, checked_at)
-        except Exception:
+        except Exception as exc:
             # An unavailable diagnostics clock or sink must not change admission.
-            pass
+            _log_swallowed(log, 'native_spot_probe_gate:claim_check_log', exc, level=logging.DEBUG)
 
     def _update(self, operation, sql, **params):
         if self.engine.dialect.name != 'postgresql':

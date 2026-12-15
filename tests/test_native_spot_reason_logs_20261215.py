@@ -42,7 +42,7 @@ def test_gate_keeps_its_contract_and_logs_fixed_claim_results(caplog, fault, exp
     assert 'sensitive' not in caplog.text
 
 
-def test_periodic_log_sink_failure_keeps_successful_gate_claim(monkeypatch):
+def test_periodic_log_sink_failure_keeps_successful_gate_claim(monkeypatch, caplog):
     conn = MagicMock()
     conn.execute.return_value.scalar_one_or_none.return_value = 1
 
@@ -59,9 +59,15 @@ def test_periodic_log_sink_failure_keeps_successful_gate_claim(monkeypatch):
 
     gate = PostgresSpotProbeGate(SimpleNamespace(dialect=SimpleNamespace(name='postgresql'), begin=tx))
     monkeypatch.setattr(log, 'info', bad_periodic_sink)
-    assert gate.claim() is not None
-    assert gate.claim() is not None
+    with caplog.at_level(logging.DEBUG, logger=log.name):
+        assert gate.claim() is not None
+        assert gate.claim() is not None
     assert len(attempted) == 1
+    assert [record.getMessage() for record in caplog.records if record.name == log.name] == [
+        'swallowed exception at native_spot_probe_gate:claim_check_log: OSError',
+    ]
+    assert all(record.exc_info is None for record in caplog.records)
+    assert 'fixture log sink unavailable' not in caplog.text
 
 
 @pytest.mark.asyncio
