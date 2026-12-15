@@ -280,7 +280,8 @@ def test_sweep_logs_only_a_fixed_validator_reason(s, caplog, monkeypatch, scenar
     assert _events(s, signal_id) == []
     assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == 0
     prefix = f'q9 sweep: completion failed for signal {signal_id}: HistoricalSignalValidationError'
-    assert caplog.messages == [prefix + (f' reason={reason}' if reason else '')]
+    warnings = [r.getMessage() for r in caplog.records if r.name == "capitalguard.application.services.simulation_completion_service"]
+    assert warnings == [prefix + (f' reason={reason}' if reason else '')]
     assert raw_refusal_text not in caplog.text
 
 
@@ -499,3 +500,84 @@ def test_sweep_correlates_selection_and_actual_market_proof_without_raw_content(
                        f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market={proof} outcome={outcome}']
     assert not _events(s, signal_id)
     assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == int(mode == 'explicit')
+
+
+def test_slow_failing_audit_sink_runs_after_all_candidates_and_advisory_unlock(s, monkeypatch):
+    from capitalguard.application.services import simulation_completion_service as q9
+
+    ids = {_signal(s, 1110).id, _signal(s, 1111).id}
+    s.commit()
+    elapsed = [0.0]
+    observations = []
+
+    def slow_sink(*_message):
+        # Advancing by more than the whole round would have starved candidates if still under lock.
+        elapsed[0] += q9.ROUND_TIME_CAP_SECONDS + 1
+        connection = s.get_bind().raw_connection()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_try_advisory_lock(%s)', (q9.SWEEP_ADVISORY_LOCK_KEY,))
+                available = cursor.fetchone()[0]
+                if available:
+                    cursor.execute('SELECT pg_advisory_unlock(%s)', (q9.SWEEP_ADVISORY_LOCK_KEY,))
+            observations.append(available)
+        finally:
+            connection.close()
+        raise OSError('synthetic failing sink')
+
+    monkeypatch.setattr(q9.audit_log, 'info', slow_sink)
+    now = PUB + 3 * M
+    results = q9.SimulationCompletionService(clock=lambda: elapsed[0]).sweep(s, now=now, provider=_Provider([_c(PUB, 95, 101)]))
+    assert {out['signal_id'] for out in results} == ids
+    assert all(out['status'] == 'OPEN' and out['new_events'] == 1 for out in results)
+    assert observations == [True, True, True]
+    assert all([event.event_type for event in _events(s, signal_id)] == ['ACTIVATED'] for signal_id in ids)
+
+
+def test_audit_distinguishes_between_item_deadline_from_completed_item(s, caplog):
+    import logging
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    older, newer = _signal(s, 1112), _signal(s, 1113)
+    older_id, newer_id = older.id, newer.id
+    s.commit()
+    # Start, group admission, first item admission, then expire the budget between items.
+    ticks = iter([0., 0., 0., q9.ROUND_TIME_CAP_SECONDS])
+    now = PUB + 3 * M
+    with caplog.at_level(logging.INFO, logger=q9.audit_log.name):
+        out = q9.SimulationCompletionService(clock=lambda: next(ticks)).sweep(s, now=now, provider=_Provider([_c(PUB, 95, 101)]))
+    assert out == [{'signal_id': newer_id, 'status': 'OPEN', 'new_events': 1}]
+    assert [m.getMessage() for m in caplog.records if m.name == q9.audit_log.name] == [
+        f'q9 selection: round={now.isoformat()} picked={newer_id},{older_id}',
+        f'q9 evidence: round={now.isoformat()} signal={newer_id} explicit_market=NOT_CHECKED outcome=OPEN',
+        f'q9 evidence: round={now.isoformat()} signal={older_id} explicit_market=NOT_CHECKED outcome=DEFERRED_DEADLINE',
+    ]
+    assert not _events(s, older_id)
+    assert not s.query(HistoricalCompletionAttempt).filter_by(signal_id=older_id).count()
+
+
+@pytest.mark.parametrize('lands', [False, True])
+def test_sweep_audit_distinguishes_a_checked_market_from_unconfirmed_commit(s, caplog, monkeypatch, lands):
+    import logging
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    sig, _, *_ = _g5_signal(s, 1114 + int(lands), 'Futures')
+    signal_id = sig.id
+    s.commit()
+    commit = s.commit
+
+    def missing_confirmation():
+        if lands:
+            commit()
+        raise OSError('synthetic commit confirmation lost')
+
+    monkeypatch.setattr(s, 'commit', missing_confirmation)
+    now = PUB + 3 * M
+    with caplog.at_level(logging.INFO, logger=q9.audit_log.name):
+        out = q9.SimulationCompletionService().sweep(s, now=now, provider=_Provider([_c(PUB, 5, 6)]))
+    assert out == [{'signal_id': signal_id, 'status': 'FAILED', 'new_events': 0}]
+    messages = [r.getMessage() for r in caplog.records if r.name == q9.audit_log.name]
+    assert messages[-1] == f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market=PROVEN outcome=COMMIT_UNCONFIRMED'
+    assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == int(lands)
