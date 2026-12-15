@@ -1,4 +1,7 @@
 """Read-only verdict on the exact committed paper activation, not current market health."""
+from decimal import Decimal
+import re
+
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
 
 
@@ -65,3 +68,81 @@ def paper_activation_horizon_verdict(rec, events):
             or effect['sequence'] != sequence):
         return UNAVAILABLE
     return PROVED
+
+
+def _proof_point(point):
+    """Only a durable, self-consistent individual-trade point can supply a sequence."""
+    return (isinstance(point, dict) and all(_int(point.get(k)) for k in ('sequence', 'venue_ts_ms', 'venue_ts_us'))
+            and point['venue_ts_us'] > 0 and point['venue_ts_ms'] == point['venue_ts_us'] // 1000
+            and _proof_price(point.get('price')) is not None)
+
+
+def _proof_price(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,20}(?:\.[0-9]{1,12})?', value, re.ASCII):
+        return None
+    return value if Decimal(value) > 0 else None
+
+
+def _proof_hash(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in '0123456789abcdef' for c in value))
+
+
+def paper_acceptance_details(rec, events, verdict):
+    """Project exact owner-requested durable paper stages, not venue or process diagnostics.
+
+    A cut binding is not an activation. Do not echo private revision/record IDs, hashes,
+    arbitrary JSON or provider text. Inconsistent or mixed state never supplies a sequence.
+    """
+    unavailable = {'stage': 'UNAVAILABLE'}
+    if verdict is None:
+        return None
+    if verdict not in (NOT_PROVED, PROVED):
+        return unavailable
+    progress = getattr(rec, 'native_entry_progress', None)
+    if progress is None:
+        return {'stage': 'NO_FENCE'} if verdict == NOT_PROVED else unavailable
+    revision = rec.native_acceptance_revision
+    fence = _dict(_dict(progress).get('sequence_fence'))
+    point = fence.get('point')
+    if fence.get('revision') != revision or not _proof_point(point):
+        return unavailable
+    fence_seq = point['sequence']
+    if progress.keys() == {'sequence_fence'}:
+        return {'stage': 'FENCE_ONLY', 'fence': fence_seq} if verdict == NOT_PROVED else unavailable
+    cut = _dict(progress.get('cut'))
+    first = cut.get('first_eligible')
+    bound = progress.get('bound_through')
+    series = _dict(cut.get('series'))
+    if (type(cut.get('version')) is not int or cut['version'] != 2 or type(cut.get('recommendation_id')) is not int
+            or cut['recommendation_id'] != rec.id or cut.get('revision') != revision or cut.get('prior') != point
+            or 'eligible_at_ms' not in cut or cut['eligible_at_ms'] is not None
+            or type(series.get('generation')) is not int
+            or series != {'source': 'binance-spot-individual-trade', 'market': 'Spot',
+                          'symbol': 'BTCUSDT', 'price_type': 'TRADE', 'generation': 0}
+            or not _proof_point(first) or first['sequence'] != fence_seq + 1 or first['venue_ts_us'] < point['venue_ts_us']
+            or not _int(bound) or bound < first['sequence'] or not _proof_hash(progress.get('bound_prefix_sha256'))
+            or 'checkpoint' not in progress):
+        return unavailable
+    details = {'fence': fence_seq, 'first': first['sequence'], 'bound': bound}
+    if verdict == NOT_PROVED:
+        # For paper BREAKOUT the existing writer does not persist a no-match scan.
+        # A pre-effect bind proves the stored prefix only, not later evaluation or no touch.
+        if (progress['checkpoint'] is not None or any(k in progress for k in
+                ('acceptance_order', 'verified_through', 'verified_prefix_sha256'))):
+            return unavailable
+        return {'stage': 'CUT_BOUND', **details}
+    activated = next((event for event in events if event.event_type == 'ACTIVATED'), None)
+    data = _dict(getattr(activated, 'event_data', None))
+    checkpoint = progress['checkpoint']
+    through = data.get('verified_through')
+    contract = _proof_price(data.get('contract_price'))
+    observed = _proof_price(data.get('observation_price'))
+    if (not contract or not observed or not _proof_point(checkpoint)
+            or checkpoint['sequence'] != data.get('sequence') or checkpoint['venue_ts_ms'] != data.get('venue_ts_ms')
+            or Decimal(checkpoint['price']) != Decimal(observed) or Decimal(contract) != getattr(rec, 'entry', None)
+            or through != progress.get('verified_through') or not _proof_hash(progress.get('verified_prefix_sha256'))):
+        return unavailable
+    return {'stage': 'ACTIVATION_PROVED', **details, 'through': through,
+            'activation_sequence': checkpoint['sequence'], 'venue_ms': checkpoint['venue_ts_ms'],
+            'contract_price': contract, 'observed_price': observed}

@@ -40,11 +40,11 @@ class AuditService:
         """Retrieve the owning analyst's event log."""
         return self._read_recommendation_events(rec_id, user_telegram_id, session)[0]
 
-    def get_recommendation_events_with_basis_for_user(self, rec_id: int, user_telegram_id: str, session=None):
+    def get_recommendation_events_with_basis_for_user(self, rec_id: int, user_telegram_id: str, session=None, *, paper_proof=False):
         """Read events and diagnostic flags from the same owner-scoped snapshot."""
-        return self._read_recommendation_events(rec_id, user_telegram_id, session, include_basis=True)
+        return self._read_recommendation_events(rec_id, user_telegram_id, session, include_basis=True, paper_proof=paper_proof)
 
-    def _read_recommendation_events(self, rec_id, user_telegram_id, session, *, include_basis=False):
+    def _read_recommendation_events(self, rec_id, user_telegram_id, session, *, include_basis=False, paper_proof=False):
         with _use_session(session) as session:
             # Instantiate the UserRepository using the class reference
             user_repo = self.user_repo_class(session)
@@ -71,7 +71,12 @@ class AuditService:
                     "type": event.event_type,
                     "data": event.event_data or {}
                 })
-            return formatted_events, self._basis_flags(rec, events_orm) if include_basis else None
+            flags = self._basis_flags(rec, events_orm) if include_basis else None
+            if paper_proof and flags and 'paper_horizon' in flags:
+                from capitalguard.application.services.native_spot_horizon_audit import paper_acceptance_details
+
+                flags['paper_proof'] = paper_acceptance_details(rec, events_orm, flags['paper_horizon'])
+            return formatted_events, flags
 
     def get_user_trade_events_for_user(self, trade_id: int, user_telegram_id: str, session=None) -> List[Dict[str, Any]]:
         """Retrieve a trader's own UserTrade event history for transparent tracking."""
