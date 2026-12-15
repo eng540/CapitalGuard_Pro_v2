@@ -3,6 +3,8 @@ import asyncio
 from datetime import datetime, timezone
 from inspect import unwrap
 import json
+import logging
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,6 +16,7 @@ from telegram import Chat, MessageOriginChannel
 from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalReplayRun, Recommendation
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.interfaces.telegram import historical_forwarding_handler as handler
+from capitalguard.interfaces.telegram.historical_forward_diagnostic import REF_FIELD
 
 
 PAPER_PLAN = "\n".join((
@@ -58,7 +61,7 @@ def model_service(monkeypatch):
     (PAPER_PLAN, {**MODEL_READING, "signal_count": 2}, True, False),
 ])
 def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
-    db_session, monkeypatch, model_service, text, model_output, verified, stages,
+    db_session, monkeypatch, model_service, caplog, text, model_output, verified, stages,
 ):
     llm_parser, request, parse_trade_text = model_service
     owner = UserRepository(db_session).find_or_create(telegram_id=12340, first_name="Private fixture")
@@ -103,7 +106,10 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
         return reply.model_dump(mode="json")
 
     monkeypatch.setattr(handler, "make_http_ai_call", lambda *_, **__: reader)
-    asyncio.run(unwrap(handler.direct_historical_forward_handler)(update, context, db_session, owner))
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.capitalguard.forward_diagnostic"):
+        asyncio.run(unwrap(handler.direct_historical_forward_handler)(update, context, db_session, owner))
+    trace = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.capitalguard.forward_diagnostic"]
+    assert all("BTCUSDT" not in row and str(source.id) not in row for row in trace)
     assert transport.await_count >= 1
     for call in transport.await_args_list:
         assert call.args[2]["messages"][1]["content"] == text
@@ -135,11 +141,26 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
         assert projection["market_resolution"]["source"] == "EXPLICIT"
         assert receipt.metadata_json["ai_routing"]["resolution"] == "RESOLVED", receipt.metadata_json["ai_routing"]
         queue.assert_awaited_once()  # existing history workflow only; the test does not press any confirmation
+        ref = receipt.metadata_json[REF_FIELD]
+        assert re.fullmatch(r"[a-f0-9]{32}", ref) and queue.await_args.kwargs["diagnostic"].ref == ref
+        assert trace == [f"historical_forward ref={ref} reason=DIRECT_STAGED_RECEIPT channel_origin=True "
+                         "text=AI_PARSED/NONE image=NOT_RUN/NONE"]
     else:
         assert db_session.scalar(select(HistoricalForwardReceipt)) is None
         queue.assert_not_called()
         assert not staged_payloads
-        if not verified:
+        if verified:
+            message.reply_text.assert_awaited_once()
+            reply = message.reply_text.await_args
+            assert reply.kwargs["reply_parameters"].message_id == message.message_id
+            ref = reply.args[0].rsplit(" ", 1)[-1]
+            assert re.fullmatch(r"[a-f0-9]{32}", ref)
+            assert len(trace) == 1 and f"ref={ref} reason=TEXT_READER_REFUSAL_" in trace[0]
+            if model_output.get("message_kind") == "TEST" and model_output.get("entry"):
+                assert "TEXT_READER_REFUSAL_AI_NON_TRADE_TEST" in trace[0]
+            if "error" in model_output:
+                assert "TEXT_READER_REFUSAL_AI_NO_SIGNAL" in trace[0]
+        else:
             editor.assert_awaited_once()
             unverified_preview = editor.await_args.args[2]
             assert not unverified_preview["targets"][0].get("pct_observed")
