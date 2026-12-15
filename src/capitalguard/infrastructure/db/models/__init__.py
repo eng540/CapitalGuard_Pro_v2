@@ -42,6 +42,7 @@ from .historical_signal import (
     HistoricalSignal,
     HistoricalSignalEvent,
     HistoricalSignalAttribution,
+    HistoricalCompletionAttempt,
 )
 from .historical_forwarding import HistoricalForwardReceipt
 from .historical_message import HistoricalCanonicalMessage, HistoricalMessageRevision, HistoricalMessageRelationship
