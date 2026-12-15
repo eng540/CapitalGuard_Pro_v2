@@ -74,6 +74,20 @@ def _entry_rejection(signal_id):
             "reason": HistoricalValidationReason.ENTRY_IMPLAUSIBLE.value}
 
 
+def _hourly_execution_order(picked: list, now: datetime) -> list:
+    """Rotate precedence only within the admitted set, including the leader of a shared fetch.
+
+    New rounds must not restart at the same candidate when a prior group exhausted the round.
+    The UTC hourly slot keeps this deterministic across workers/restarts without a mutable cursor.
+    This grants first opportunity over consecutive hourly rounds with a stable cohort, not a
+    guarantee of a usable provider window, continued eligibility, or a future result.
+    """
+    if len(picked) < 2:
+        return picked
+    first = (int(now.timestamp()) // 3600) % len(picked)
+    return picked[first:] + picked[:first]
+
+
 class SimulationCompletionService:
     """Selects open simulations, completes them through the one evaluator, and reports counts."""
 
@@ -93,7 +107,7 @@ class SimulationCompletionService:
         )
 
     def open_signals(self, session, *, cap: int = CYCLE_CAP, now: datetime | None = None):
-        """The newest `cap` signals whose simulation has no terminal outcome yet, oldest-candidate first.
+        """Admit the newest `cap` eligible signals whose simulation has no terminal outcome yet.
 
         Signals without an approved market are returned separately and do not take an evaluation slot.
         Open means: no SL, not all targets hit, and no durable entry rejection. A signal with no events can be open
@@ -383,7 +397,7 @@ class SimulationCompletionService:
                 recorded.add(signal_id)
 
         groups: dict[tuple[str, str, bool], list] = {}
-        for signal, start, stated_or_assumed_market in picked:
+        for signal, start, stated_or_assumed_market in _hourly_execution_order(picked, now):
             market = str(stated_or_assumed_market).upper()
             key = (self.replay._provider_symbol(signal), market, self._allows_spot_fallback(signal, market))
             groups.setdefault(key, []).append((signal, start))
