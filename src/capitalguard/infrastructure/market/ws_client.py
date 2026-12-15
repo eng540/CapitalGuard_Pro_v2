@@ -20,6 +20,8 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Set
 
 import websockets
@@ -27,6 +29,52 @@ import websockets
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class BinanceFinalKline:
+    symbol: str
+    market: str
+    interval: str
+    open_ms: int
+    end_ms: int  # exclusive, unlike Binance k.T
+    emitted_at_ms: int
+    close: Decimal
+
+
+_PLAN_INTERVAL_MS = {"1m":60_000, "3m":180_000, "5m":300_000, "15m":900_000,
+                     "30m":1_800_000, "1h":3_600_000, "2h":7_200_000, "4h":14_400_000,
+                     "6h":21_600_000, "8h":28_800_000, "12h":43_200_000, "1d":86_400_000}
+
+
+def parse_binance_final_kline(packet, market):
+    """Decode final UTC klines delivered by the existing venue socket, not tick prices."""
+    if market not in {"Futures", "Spot"} or not isinstance(packet, dict):
+        return None
+    body = packet.get("data")
+    if not isinstance(body, dict) or body.get("e") != "kline":
+        return None
+    kline = body.get("k")
+    if not isinstance(kline, dict) or kline.get("x") is not True:
+        return None
+    symbol, interval = body.get("s"), kline.get("i")
+    if (not isinstance(symbol, str) or not symbol.isascii() or not 5 <= len(symbol) <= 20 or not symbol.isalnum()
+            or symbol != symbol.upper() or symbol != kline.get("s") or not isinstance(interval, str)
+            or interval not in _PLAN_INTERVAL_MS or packet.get("stream") != f"{symbol.lower()}@kline_{interval}"):
+        return None
+    opened, closed, emitted = kline.get("t"), kline.get("T"), body.get("E")
+    if any(type(value) is not int for value in (opened, closed, emitted)):
+        return None
+    step = _PLAN_INTERVAL_MS[interval]
+    if opened < 0 or opened % step or closed + 1 != opened + step or emitted < closed:
+        return None
+    try:
+        close = Decimal(kline.get("c"))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not close.is_finite() or close <= 0:
+        return None
+    return BinanceFinalKline(symbol, market, interval, opened, closed + 1, emitted, close)
 
 
 class BinanceWSClient:
@@ -39,6 +87,7 @@ class BinanceWSClient:
                 "symbol", "gap_started_mono"?}
     """
 
+    MARKET = "Futures"
     BASE = "wss://fstream.binance.com/market/stream"
     AGGTRADES_REST = "https://fapi.binance.com/fapi/v1/aggTrades"
     _BACKFILL_PAGE_LIMIT = 1000          # request size; the loop follows actual rows returned
@@ -249,12 +298,26 @@ class BinanceWSClient:
                             _log_swallowed(log, "ws_client:parse", _exc, level=logging.DEBUG)
                             continue
 
+                        if not isinstance(data, dict):
+                            continue
                         if "result" in data and "id" in data:
                             continue  # SUBSCRIBE/UNSUBSCRIBE confirmation
 
-                        tick = self._parse_agg_trade(data.get("data", {}))
+                        kline = parse_binance_final_kline(data, self.MARKET)
+                        if kline is not None:
+                            if kline.symbol.lower() in self.current_symbols:
+                                await self._emit({"symbol": kline.symbol, "market": self.MARKET, "plan_kline": kline})
+                            continue
+                        body = data.get("data", {})
+                        if isinstance(body, dict) and body.get("e") == "kline":
+                            continue  # Valid or not, a candle is never an aggregate trade.
+                        tick = self._parse_agg_trade(body)
                         if tick is None:
                             continue
+                        if (data.get("stream") == f"{tick['symbol'].lower()}@aggTrade"
+                                and body.get("s") == tick["symbol"] and isinstance(body.get("p"), str)
+                                and type(body.get("a")) is int and type(body.get("T")) is int):
+                            tick["plan_price"] = body["p"]
                         await self._route_tick(tick)
 
             except websockets.exceptions.ConnectionClosed as e:
@@ -362,13 +425,11 @@ class BinanceWSClient:
                 self._buffer_tick(symbol, tick)
                 return
         self._last_agg_id[symbol] = agg_id
-        await self._emit({
-            "symbol": symbol,
-            "price": tick["price"],
-            "venue_ts": tick["venue_ts"],
-            "agg_id": agg_id,
-            "replay": False,
-        })
+        out = {"symbol": symbol, "price": tick["price"], "venue_ts": tick["venue_ts"],
+               "agg_id": agg_id, "replay": False}
+        if "plan_price" in tick:
+            out["plan_price"] = tick["plan_price"]  # No float round-trip in a bound evidence prefix.
+        await self._emit(out)
 
     def _start_resync(self, symbol: str) -> None:
         """Enter resync state for a symbol and launch one bounded backfill task."""

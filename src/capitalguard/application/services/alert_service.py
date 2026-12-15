@@ -1760,16 +1760,23 @@ class AlertService:
                 if trigger.get("native_order_kind") is not None:
                     # Native records never fall back to OHLC/legacy H2 or LIMIT.
                     # Keep all other native effects held until their evidence path is reviewed.
-                    owner = getattr(self, "native_stage_b_evidence_owner", None)
+                    is_plan = trigger.get("native_order_kind") == "PLAN"
+                    owner = (getattr(getattr(self, "streamer", None), "plan_evidence", None) if is_plan
+                             else getattr(self, "native_stage_b_evidence_owner", None))
                     if status in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) and owner is not None:
                         revision = trigger.get("native_acceptance_revision")
                         evidence = await owner.recover(item_id, revision)
                         if evidence is not None:
-                            evidence_item_id, stored, window, points = evidence
+                            if is_plan:
+                                evidence_item_id, stored, window, points, final_bars = evidence
+                                options = {"final_candle": final_bars}
+                            else:
+                                evidence_item_id, stored, window, points = evidence
+                                options = {}
                             with session_scope() as session:
                                 applied = await self.lifecycle_service.stage_native_stage_b(
                                     session, item_id, revision=revision, evidence_item_id=evidence_item_id,
-                                    stored=stored, window=window, points=points)
+                                    stored=stored, window=window, points=points, **options)
                             if applied:
                                 self._mark_mutated(trigger)
                     return actions

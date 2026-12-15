@@ -189,33 +189,16 @@ class EntryPlanAssessment:
 
 
 def bind_plan_venue_candle(candle, *, series, last_ordered_point, interval_ms):
-    """Qualify an already fetched Binance row against the sealed trade series.
-
-    Never fetches, polls or substitutes a timestamp. A REST row can be the
-    current unfinished bar; its own close timestamp is not a finality flag.
-    """
+    """Bind an explicit socket-final frame to a distinct, later ordered trade watermark."""
     from capitalguard.domain.entry_plan import FinalCandle
-    from capitalguard.infrastructure.market.binance_client import BinanceHistoricalCandle, FUTURES_KLINES, SPOT_KLINES
+    from capitalguard.infrastructure.market.ws_client import BinanceFinalKline, _PLAN_INTERVAL_MS
 
-    approved = {'Futures': FUTURES_KLINES, 'Spot': SPOT_KLINES}
-    if (not isinstance(candle, BinanceHistoricalCandle) or not isinstance(last_ordered_point, StageBPoint)
-            or last_ordered_point.series != series or approved.get(series.market) != candle.provider_endpoint
-            or candle.symbol != series.symbol or candle.market != series.market.upper()
-            or type(candle.close_time_ms) is not int or type(interval_ms) is not int or interval_ms <= 0
-            or candle.open_time.tzinfo is None):
+    if (not isinstance(candle, BinanceFinalKline) or not isinstance(last_ordered_point, StageBPoint)
+            or last_ordered_point.series != series or candle.symbol != series.symbol or candle.market != series.market
+            or _PLAN_INTERVAL_MS.get(candle.interval) != interval_ms or last_ordered_point.venue_ts_ms <= candle.end_ms):
         return None
-    interval = candle.interval
-    if (not isinstance(interval, str) or interval[-1:] not in ('m', 'h', 'd')
-            or len(interval) > 4 or not interval[:-1].isascii() or not interval[:-1].isdecimal()):
-        return None
-    minutes = int(interval[:-1]) * {'m':1, 'h':60, 'd':1440}[interval[-1]]
-    opening = int(candle.open_time.timestamp() * 1000)
-    ending = candle.close_time_ms + 1
-    if interval_ms != minutes * 60_000 or ending - opening != interval_ms or opening % interval_ms:
-        return None
-    if last_ordered_point.venue_ts_ms <= ending:
-        return None
-    return FinalCandle(candle.symbol, series.market, opening, ending, last_ordered_point.venue_ts_ms, True, candle.close)
+    return FinalCandle(candle.symbol, candle.market, candle.open_ms, candle.end_ms,
+                       last_ordered_point.venue_ts_ms, True, candle.close)
 
 
 def find_ordered_entry_plan_effects(*, plan, series, eligible_at_ms, after, through, points, stop, targets,

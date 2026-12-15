@@ -237,3 +237,124 @@ def recover_stage_b_acceptance(
     if not 0 <= offset < len(ordered.points) or checkpoint != ordered.points[offset]:
         return None
     return StageBContinuity(ordered.points[offset + 1:], checkpoint)
+
+
+class BoundedLivePlanEvidence:
+    """Passive intake for an already approved set of existing connections.
+
+    This source never creates subscriptions or requests. `bind` must receive
+    the durable Core recommendation's qualified acceptance time, not a browser
+    time or an arbitrary tick. Lost prefix, discontinuity and pressure hold.
+    """
+    SOURCES = {'Futures': 'binance-um-futures-aggtrade', 'Spot': 'binance-spot-aggtrade'}
+
+    def __init__(self, market, symbol, interval, *, point_limit=4096, bar_limit=8):
+        from capitalguard.infrastructure.market.ws_client import _PLAN_INTERVAL_MS
+
+        if (market not in self.SOURCES or not isinstance(symbol, str) or not symbol.isascii()
+                or not 5 <= len(symbol) <= 20 or symbol != symbol.upper() or not symbol.isalnum()
+                or not isinstance(interval, str) or interval not in _PLAN_INTERVAL_MS
+                or not 2 <= point_limit <= 4096 or not 1 <= bar_limit <= 8):
+            raise ValueError('Unsupported or excessive plan evidence scope')
+        self.key, self.interval = (market, symbol), interval
+        self.step = _PLAN_INTERVAL_MS[interval]
+        self.point_limit, self.bar_limit = point_limit, bar_limit
+        self._points = {}
+        self._bars = {}
+        self.held_reason = None
+        self._accepted = {}
+
+    def bind(self, item_id, revision, market, symbol, eligible_at_ms, interval_ms=None):
+        key = market, symbol
+        if (key != self.key or self.held_reason is not None or type(item_id) is not int or item_id <= 0
+                or not isinstance(revision, str) or not revision or type(eligible_at_ms) is not int or eligible_at_ms <= 0
+                or (interval_ms is not None and (type(interval_ms) is not int or interval_ms != self.step))
+                or (item_id not in self._accepted and self._accepted)):
+            return False
+        binding = revision, key, eligible_at_ms, interval_ms
+        if item_id in self._accepted and self._accepted[item_id] != binding:
+            return False
+        self._accepted[item_id] = binding
+        return True
+
+    def observe_point(self, market, payload):
+        symbol = payload.get('symbol')
+        key = market, symbol
+        if key != self.key or self.held_reason is not None:
+            return
+        if (payload.get('control') in {'resync_start', 'unsubscribed'} or payload.get('replay')
+                or payload.get('window') or payload.get('venue_ts_end') is not None):
+            self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
+            return  # No historical replay serves as an authenticated live acceptance prefix.
+        if payload.get('control'):
+            return
+        rows = self._points
+        try:
+            exact = payload['plan_price']
+            if not isinstance(exact, str):
+                raise ValueError('not exact source price')
+            price = Decimal(exact)
+        except (ArithmeticError, TypeError, ValueError, KeyError):
+            self.held_reason = 'PLAN_POINT_PROVENANCE_MISSING'
+            return
+        series = StageBSeries(self.SOURCES[market], market, symbol, 'TRADE', 0)
+        point = StageBPoint(series, payload.get('agg_id'), price, payload.get('venue_ts'))
+        if not _point_matches_series(point, series):
+            self.held_reason = 'PLAN_POINT_PROVENANCE_MISSING'
+            return
+        if point.sequence in rows:
+            if rows[point.sequence] != point:
+                self.held_reason = 'PLAN_CONFLICTING_POINT'
+            return
+        tail = next(reversed(rows.values()), None)
+        if tail and (point.sequence != tail.sequence + 1 or point.venue_ts_ms < tail.venue_ts_ms):
+            self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
+            return
+        if len(rows) >= self.point_limit:
+            if self._accepted:
+                self.held_reason = 'PLAN_POINT_CAP_REACHED'
+                return
+            rows.pop(next(iter(rows)))
+        rows[point.sequence] = point
+
+    def observe_candle(self, market, candle):
+        from capitalguard.infrastructure.market.ws_client import BinanceFinalKline
+
+        if not isinstance(candle, BinanceFinalKline) or candle.market != market:
+            return
+        key = market, candle.symbol
+        if key != self.key or candle.interval != self.interval or self.held_reason is not None:
+            return
+        rows = self._bars
+        stamp = candle.interval, candle.end_ms
+        prior = rows.get(stamp)
+        if prior is not None:
+            if (prior.open_ms, prior.close) != (candle.open_ms, candle.close):
+                self.held_reason = 'PLAN_CONFLICTING_CANDLE'
+            return
+        if len(rows) >= self.bar_limit:
+            if self._accepted:
+                self.held_reason = 'PLAN_CANDLE_CAP_REACHED'
+                return
+            rows.pop(next(iter(rows)))
+        rows[stamp] = candle
+
+    async def recover(self, item_id, revision):
+        binding = self._accepted.get(item_id)
+        if binding is None or binding[0] != revision or self.held_reason is not None:
+            return None
+        _, _, eligible, interval_ms = binding
+        points = tuple(self._points.values())
+        index = next((i for i, point in enumerate(points) if point.venue_ts_ms >= eligible), None)
+        if index is None or index == 0:
+            return None  # No retained pre-acceptance witness to establish the original cut.
+        previous, first = points[index - 1], points[index]
+        boundary = verify_stage_b_eligibility_boundary(series=first.series, eligible_at_ms=eligible,
+                                                       prior=previous, first_eligible=first)
+        if boundary is None:
+            return None
+        stored = StageBStoredAcceptance(revision, eligible, first.series, boundary)
+        window = StageBRecoveryWindow(revision, eligible, first.series, points[-1].sequence)
+        bars = tuple(sorted((b for b in self._bars.values() if interval_ms == self.step
+                             and eligible < b.end_ms < points[-1].venue_ts_ms), key=lambda b: b.end_ms))
+        return item_id, stored, window, points[index:], bars

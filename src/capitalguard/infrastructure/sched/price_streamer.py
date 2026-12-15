@@ -82,6 +82,8 @@ class PriceStreamer:
         self.repo = repo
         self.client = BinanceWSClient()
         self.card_quotes = StreamCardQuotes()
+        # Optional for an approved scope; never starts a subscription or a request.
+        self.plan_evidence = None
         # Spot venue: only exists when ALERT_SPOT_FEED_ENABLED is on. Off = exactly the Futures-only behaviour.
         self.spot_enabled: bool = spot_feed_enabled()
         self.spot_client: Optional[BinanceSpotWSClient] = BinanceSpotWSClient() if self.spot_enabled else None
@@ -445,6 +447,13 @@ class PriceStreamer:
         """
         # Only the two actual Binance client callbacks bind source_market.
         # Routing below is unchanged; the sidecar does not write the scalar cache.
+        owner = getattr(self, "plan_evidence", None)
+        if "plan_kline" in payload:
+            if owner is not None and source_market is not None and payload.get("market") == source_market:
+                owner.observe_candle(source_market, payload["plan_kline"])
+            return  # A finalized bar can never masquerade as a live scalar tick or update its cache.
+        if owner is not None and source_market is not None and payload.get("market", FUTURES) == source_market:
+            owner.observe_point(source_market, payload)
         if source_market is not None and payload.get("market", FUTURES) == source_market:
             self.card_quotes.observe(source_market, payload)
         if "control" in payload:

@@ -250,7 +250,7 @@ async def test_verified_point_series_flows_through_existing_cut_and_locked_write
     assert not await service.stage_native_stage_b(db, rec_id, **request)
 
 
-def test_existing_provider_result_qualifies_only_after_ordered_market_watermark(monkeypatch):
+def test_rest_close_time_does_not_prove_finality_even_after_ordered_market_watermark(monkeypatch):
     from datetime import datetime, timezone
     from unittest.mock import Mock
 
@@ -267,15 +267,9 @@ def test_existing_provider_result_qualifies_only_after_ordered_market_watermark(
     plan = EntryPlan.from_terms([{'price':100,'weight':50}, {'price':95,'weight':50}], 3_600_000)
     ticks = [100, 95, 79, 79]
     clock = [4_100_000,7_100_000,7_190_000,7_200_002]
-    valid = _evidence(ticks, clock, plan=plan, final_candle=bar)
-    assert valid.status == 'PROVED' and valid.effects[-1].final_candle.end_ms == 7_200_000
-    for invalid in (replace(bar, provider_endpoint=bc.SPOT_KLINES), replace(bar, interval='15m'),
-                    replace(bar, close_time_ms=None), replace(bar, close_time_ms=7_200_000), replace(bar, symbol='BTCUSDT')):
-        refused = _evidence(ticks, clock, plan=plan, final_candle=invalid)
-        assert refused.status == 'ORDER_UNPROVED' and refused.reason == 'FINAL_CANDLE_PROOF_UNAVAILABLE'
-    no_watermark = _evidence(ticks[:-1], clock[:-1], plan=plan, final_candle=bar)
-    assert no_watermark.status == 'ORDER_UNPROVED'
-    assert transport.call_count == 1  # Qualification never calls the provider a second time.
+    refused = _evidence(ticks, clock, plan=plan, final_candle=bar)
+    assert refused.status == 'ORDER_UNPROVED' and refused.reason == 'FINAL_CANDLE_PROOF_UNAVAILABLE'
+    assert transport.call_count == 1  # The verifier never polls or treats REST close time as finality.
 
 
 @pytest.mark.asyncio
@@ -364,3 +358,93 @@ async def test_compatibility_writers_cannot_copy_or_publish_a_structured_plan(pl
     _, report = await creator._publish_recommendation(db, entity, 1, {99})
     assert report['success'] == []
     db.rollback()
+
+
+def _live_candle(**changes):
+    from capitalguard.infrastructure.market.ws_client import parse_binance_final_kline
+
+    market = changes.pop('market', 'Futures')
+    stream = changes.pop('stream', 'bnbusdt@kline_1h')
+    kline = {'s': 'BNBUSDT', 'i': '1h', 't': 3_600_000, 'T': 7_199_999, 'x': True, 'c': '79'}
+    return parse_binance_final_kline({'stream': stream, 'data': {'e': 'kline', 's': 'BNBUSDT', 'E': 7_200_004,
+                                       'k': {**kline, **changes}}}, market)
+
+
+@pytest.mark.parametrize('changes', [dict(x=False), dict(x=1), dict(T=7_200_000), dict(t=3_599_999),
+    dict(stream='bnbusdt@kline_1h@+08:00'), dict(s='BTCUSDT'), dict(c='NaN'), dict(i='3d'), dict(market='Unknown')])
+def test_passive_frame_rejects_nonfinal_malformed_and_wrong_stream(changes):
+    assert _live_candle(**changes) is None
+
+
+def _point(seq, when, price):
+    return {'agg_id': seq, 'venue_ts': when, 'price': float(price), 'plan_price': str(price), 'symbol': 'BNBUSDT'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad', [dict(agg_id=8), dict(replay=True, window=200), dict(control='resync_start'),
+                                dict(control='unsubscribed'), dict(plan_price=None)])
+async def test_passive_source_holds_on_loss_or_broken_provenance(bad):
+    from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+
+    owner = BoundedLivePlanEvidence('Futures', 'BNBUSDT', '1h')
+    owner.observe_point('Futures', _point(1, 3_999_999, 101))
+    assert owner.bind(1, 'qualified', 'Futures', 'BNBUSDT', 4_000_000, 3_600_000)
+    owner.observe_point('Futures', {**_point(2, 4_100_000, 100), **bad})
+    owner.observe_point('Futures', _point(3, 7_100_000, 95))
+    assert owner.held_reason and await owner.recover(1, 'qualified') is None
+
+
+@pytest.mark.asyncio
+async def test_passive_source_holds_without_original_cut_or_when_bounded_history_is_exhausted():
+    from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+
+    owner = BoundedLivePlanEvidence('Futures', 'BNBUSDT', '1h', point_limit=2)
+    assert not owner.bind(1, 'rev', 'Spot', 'BNBUSDT', 4_000_000)
+    assert not owner.bind(1, 'rev', 'Futures', 'BNBUSDT', 4_000_000, 60_000)
+    assert owner.bind(1, 'rev', 'Futures', 'BNBUSDT', 4_000_000)
+    assert not owner.bind(2, 'rev', 'Futures', 'BNBUSDT', 4_000_000)
+    owner.observe_point('Futures', _point(5, 4_000_001, 100))
+    owner.observe_point('Futures', _point(6, 4_000_002, 95))
+    assert await owner.recover(1, 'rev') is None
+    owner.observe_point('Futures', _point(7, 4_000_003, 91))
+    assert owner.held_reason == 'PLAN_POINT_CAP_REACHED'
+    assert await owner.recover(1, 'rev') is None
+
+
+@pytest.mark.asyncio
+async def test_passive_socket_final_frame_and_distinct_trade_prefix_join_at_existing_pg_writer(plan_pg_session):
+    import asyncio
+    from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
+
+    db = plan_pg_session
+    plan = EntryPlan.from_terms(PLAN.as_terms()['legs'], 3_600_000)
+    service, rec_id, rev = _accepted_plan(db, 'BNBUSDT', plan)
+    streamer = PriceStreamer(asyncio.Queue(), None)
+    owner = BoundedLivePlanEvidence('Futures', 'BNBUSDT', '1h')
+    streamer.plan_evidence = owner
+    await streamer._handle_price(_point(1, 3_999_999, 101), source_market='Futures')
+    assert owner.bind(rec_id, rev, 'Futures', 'BNBUSDT', 4_000_000, 3_600_000)
+    for seq, when, price in [(2, 4_100_000, 100), (3, 7_100_000, 95), (4, 7_190_000, 79), (5, 7_200_002, 78)]:
+        await streamer._handle_price(_point(seq, when, price), source_market='Futures')
+
+    async def stage():
+        evidence_id, stored, window, points, bars = await owner.recover(rec_id, rev)
+        changed = await service.stage_native_stage_b(db, rec_id, revision=rev, evidence_item_id=evidence_id,
+                                                     stored=stored, window=window, points=points, final_candle=bars)
+        db.commit()
+        return changed
+
+    assert not await stage()  # Durable cut bind is not an effect.
+    await streamer._handle_price(dict(plan_kline=_live_candle(market='Spot'), market='Futures'), source_market='Futures')
+    assert not await stage()
+    assert [event.event_type for event in db.get(Recommendation, rec_id).events] == ['CREATED_PENDING']
+    assert streamer.price_queue.qsize() == 5  # Wrong or valid bars cannot appear in the scalar queue.
+    await streamer._handle_price(dict(plan_kline=_live_candle(), market='Futures'), source_market='Futures')
+    assert streamer.price_queue.qsize() == 5
+    assert await stage()
+    final = db.get(Recommendation, rec_id)
+    assert [event.event_type for event in final.events] == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
+    assert final.events[-1].event_data['funded_share'] == '100'
+    assert not await stage()  # Retry is idempotent.
