@@ -48,8 +48,12 @@ async def test_counted_outcome_correlates_only_after_original_counter_update(
     assert len(rows) == 2
     start = re.fullmatch(r'native_spot observation started epoch=([a-f0-9]{16}) seq=1', rows[0])
     assert start is not None
+    receipt = ('unconfirmed' if sample == 'timeout' else
+               'rest_rejected' if sample in ('throttle', 'throttle_unknown', 'reject') else 'not_observed')
     assert rows[1] == (f'native_spot observation counted epoch={start[1]} seq=1 attempt=1 '
-                       f'match={int(expected_match)} result={result} finish={finish}')
+                       f'match={int(expected_match)} result={result} finish={finish} '
+                       f'receipt={receipt} '
+                       'coverage=not_observed entry_match=not_observed write=not_observed')
     assert owner.diagnostics()['native_spot_probe_attempts'] == 1
     assert owner.diagnostics()['native_spot_probe_matches'] == int(expected_match)
     assert 'must-not-appear' not in caplog.text
@@ -110,3 +114,19 @@ async def test_observability_failure_cannot_change_gate_or_diagnostics(monkeypat
     assert stats['native_spot_transport_verified'] is True
     assert stats['native_spot_acceptance_order_verified'] is False
     assert seen == (['started', 'counted'] if fault == 'logging_sink' else [])
+
+
+def test_branch_summary_is_bounded_and_does_not_mix_candidate_outcomes():
+    from capitalguard.application.services.native_stage_b_spot_trace import Coverage, Match, ProbeTrace, Receipt, Write
+
+    singleton = ProbeTrace(((94556, 'fixture-private-revision'),))
+    many = ProbeTrace(((94556, 'fixture-private-revision'), (94557, 'other-private-revision')))
+    for _ in range(50):
+        for trace in (singleton, many):
+            trace.note(Receipt.VERIFIED)
+            trace.note(Coverage.FENCE_COMMITTED)
+            trace.note(Match.ORDERED_CROSS_STAGED)
+            trace.note(Write.ACTIVATION_COMMIT_CONFIRMED)
+            trace.note('private-raw-payload')
+    assert singleton.summary() == ('verified', 'fence_committed', 'ordered_cross_staged', 'activation_commit_confirmed')
+    assert many.summary() == ('verified', 'multi_candidate', 'multi_candidate', 'multi_candidate')

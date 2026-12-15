@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
 from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
+from capitalguard.application.services.native_stage_b_spot_trace import _ACTIVE, Coverage, ProbeTrace, Receipt, note
 
 
 WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
@@ -96,9 +97,11 @@ class LiveSpotEvidenceOwner:
             for _ in range(2):
                 payload = json.loads(await ws.recv())
                 if not source.observe_stream_trade(payload, generation=self._generation, time_unit='us'):
+                    note(Receipt.WS_REJECTED)
                     return False
             observed = source.freeze_horizon()
             if observed is None or len(observed[1]) < 2:
+                note(Receipt.WS_ANCHOR_INCOMPLETE)
                 return False
             async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': source.MAX_PAGE_ROWS},
                                      headers={'X-MBX-TIME-UNIT': 'MICROSECOND'}) as response:
@@ -108,16 +111,21 @@ class LiveSpotEvidenceOwner:
                 raw = bytearray()
                 async for chunk in response.aiter_bytes(8192):
                     if len(raw) + len(chunk) > _MAX_PAYLOAD:
+                        note(Receipt.REST_REJECTED)
                         return False
                     raw.extend(chunk)
             checked = source.verify_frozen_page(observed, json.loads(raw))
             if checked is None or not all(checked[1][0]['id'] <= seq <= checked[0] for seq in observed[1]):
+                note(Receipt.WS_REST_UNVERIFIED)
                 return False
+            note(Receipt.VERIFIED)
             if eligible:
                 points = verified_sequence_points('BTCUSDT', checked)
                 if points:
                     await self._apply_verified(eligible, points)
                     await self._continue_verified_stream(ws, source, eligible, points)
+                else:
+                    note(Coverage.POINTS_UNAVAILABLE)
             return checked
 
     async def _apply_verified(self, eligible, points):
@@ -145,6 +153,7 @@ class LiveSpotEvidenceOwner:
             expected = points[-1].sequence + len(rows) + 1
             if (not isinstance(payload, dict) or payload.get('t') != expected
                     or not source.observe_stream_trade(payload, generation=self._generation, time_unit='us')):
+                note(Coverage.EXTENSION_REJECTED)
                 return
             rows.append(source.freeze_horizon()[0])
         if rows:
@@ -204,6 +213,8 @@ class LiveSpotEvidenceOwner:
         observation = self._probe_log_sequence
         self._log_observation("native_spot observation started epoch=%s seq=%d", observation)
         claim_context = _PROBE_CLAIM.set(claim)
+        trace = ProbeTrace(eligible)
+        trace_token = _ACTIVE.set(trace)
         try:
             observe = self._observe(client, eligible) if eligible else self._observe(client)
             page = await asyncio.wait_for(observe, timeout=12)
@@ -217,6 +228,7 @@ class LiveSpotEvidenceOwner:
             ok = False
         except httpx.HTTPStatusError as exc:
             result = 'provider_rejected'
+            note(Receipt.REST_REJECTED)
             if exc.response.status_code in (418, 429):
                 result = 'provider_throttled'
                 delay = self._back_off(exc.response.headers)
@@ -226,7 +238,9 @@ class LiveSpotEvidenceOwner:
             delay = None
             ok = False
             result = 'observation_unconfirmed'
+            note(Receipt.UNCONFIRMED)
         finally:
+            _ACTIVE.reset(trace_token)
             _PROBE_CLAIM.reset(claim_context)
         finalization = 'not_attempted'
         if delay is not None:
@@ -239,8 +253,9 @@ class LiveSpotEvidenceOwner:
         # Only advertise a counted attempt after the original counter update.
         # No terminal is emitted if the operation was interrupted before counting.
         self._log_observation(
-            "native_spot observation counted epoch=%s seq=%d attempt=%d match=%d result=%s finish=%s",
-            observation, self._checks[0], int(ok), result, finalization,
+            "native_spot observation counted epoch=%s seq=%d attempt=%d match=%d result=%s finish=%s "
+            "receipt=%s coverage=%s entry_match=%s write=%s",
+            observation, self._checks[0], int(ok), result, finalization, *trace.summary(),
         )
         return ok
 
