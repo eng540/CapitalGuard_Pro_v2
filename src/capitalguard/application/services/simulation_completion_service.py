@@ -145,8 +145,12 @@ class SimulationCompletionService:
             start = self.replay._utc(signal.decision_timestamp)
         if candles is None:
             candles = self._fetch_gap(session, signal, start=start, end=now, provider=provider)
-        # Resume discipline: nothing at or before the last processed minute is replayed again.
-        gap = [c for c in candles if self.replay._utc(c.open_time) > start]
+        # A persisted event excludes its entire minute. A first run instead
+        # admits a complete candle opening exactly on the decision boundary.
+        if events:
+            gap = [c for c in candles if self.replay._utc(c.open_time) > start]
+        else:
+            gap = [c for c in candles if self.replay._utc(c.open_time) >= start]
         if not gap:
             return {"signal_id": signal_id, "status": "OPEN", "new_events": 0}
         new_events = self.replay.replay_candles(
