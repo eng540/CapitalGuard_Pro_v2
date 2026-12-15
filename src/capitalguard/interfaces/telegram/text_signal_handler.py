@@ -24,8 +24,9 @@ from decimal import Decimal
 from html import escape as _h
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.ext import Application, ApplicationHandlerStop, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ log = logging.getLogger(__name__)
 PREVIEW_KEY = "txtsig_preview"
 PREVIEW_TTL_SECONDS = 1800  # matches CONVERSATION_TIMEOUT_CREATION
 CALLBACK_PREFIX = "txtrec"
+_VALUE_SAVES: set[str] = set()
 
 _EDITABLE_FIELDS = ("asset", "side", "entry", "stop_loss", "targets", "leverage", "notes")
 _FIELD_LABELS = {
@@ -61,7 +63,7 @@ def _unregister_edit_prompt(chat_id: int, message_id: int) -> None:
 
 
 def preview_edit_in_progress(pid: str) -> bool:
-    return any(prompt.get("pid") == pid and prompt.get("saving") for prompt in _EDIT_REGISTRY.values())
+    return pid in _VALUE_SAVES or any(prompt.get("pid") == pid and prompt.get("saving") for prompt in _EDIT_REGISTRY.values())
 
 
 def _unregister_pid(pid: str) -> None:
@@ -473,6 +475,37 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _preview_form_url(preview):
+    from capitalguard.config import settings
+
+    webhook = urlsplit(settings.TELEGRAM_WEBHOOK_URL or "")
+    if preview.get("form_actor") and webhook.scheme == "https" and webhook.hostname and not webhook.username:
+        return f"https://{webhook.netloc}/preview/values?draft={preview['pid']}"
+    return None
+
+
+async def send_creation_preview(message, context, preview, **reply_kwargs):
+    """Install exactly one existing private preview and bind the returned Telegram card."""
+    previous = get_preview(context)
+    if previous and preview_edit_in_progress(previous["pid"]):
+        await message.reply_text("انتظر حتى يكتمل حفظ المعاينة الحالية.")
+        return
+    actor = _private_editor_actor(getattr(message, "from_user", None), message)
+    if actor:
+        preview["form_actor"] = actor  # private chat ID is the same Telegram ID
+        if not _preview_form_url(preview):
+            preview.pop("form_actor")
+    clear_preview(context)
+    context.user_data[PREVIEW_KEY] = preview
+    try:
+        sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview), **reply_kwargs)
+    except Exception:
+        if get_preview(context) is preview:
+            clear_preview(context)
+        raise
+    preview["card_message_id"] = getattr(sent, "message_id", None)
+
+
 def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     pid = preview["pid"]
     mk = str(preview.get("market") or "").strip().lower()
@@ -480,7 +513,9 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     edit_rows = ([
         [InlineKeyboardButton(f"✏️ {_FIELD_LABELS[f]}", callback_data=f"txtrec:ed:{f}:{pid}") for f in chunk]
         for chunk in (_EDITABLE_FIELDS[:4], _EDITABLE_FIELDS[4:])
-    ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]])
+    ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم", web_app=WebAppInfo(url=form_url))]]
+        if (form_url := _preview_form_url(preview)) else
+        [[InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]])
     cancel_btn = InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")
     if preview.get("review_only") is True:
         stop_btn = InlineKeyboardButton("✏️ شرط الوقف", callback_data=f"txtrec:ed:stop_close:{pid}")
@@ -626,10 +661,7 @@ async def try_text_signal_preview_for_analyst(update: Update, context: ContextTy
         preview = await build_preview_from_text(raw_text, db_user.id, message.message_id, message.date)
         if preview is None:
             return False  # unreadable / reader not configured: historical honest states handle it
-        clear_preview(context)
-        context.user_data[PREVIEW_KEY] = preview
-        sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
-        preview["card_message_id"] = getattr(sent, "message_id", None)
+        await send_creation_preview(message, context, preview)
         return True
     except Exception as exc:
         log.warning("text-signal preview failed: error_type=%s", type(exc).__name__)
@@ -771,6 +803,9 @@ _FOLLOW_REFUSALS = {
 
 async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, preview: Dict[str, Any]) -> None:
     """The one place a forwarded draft card is shown (built from the stored reading of a failed simulation)."""
+    if (current := get_preview(context)) and preview_edit_in_progress(current["pid"]):
+        await message.reply_text("انتظر حتى يكتمل حفظ المعاينة الحالية.")
+        return
     clear_preview(context)
     context.user_data[PREVIEW_KEY] = preview
     sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
@@ -1008,8 +1043,6 @@ def _weights(raw, *, max_rows):
 
 
 def _apply_values_text(preview, text):
-    from capitalguard.application.services.stop_close_evidence import normalize_stop_close
-
     if len(text or "") > 2000:
         raise ValueError("رسالة التعديل طويلة.")
     parts = {}
@@ -1021,6 +1054,15 @@ def _apply_values_text(preview, text):
         if not sep or key not in _VALUE_FIELDS or key in parts:
             raise ValueError("استخدم حقلاً واحدًا في كل سطر دون تكرار: field=value.")
         parts[key] = value.strip()
+    return apply_preview_value_fields(preview, parts)
+
+
+def apply_preview_value_fields(preview, parts):
+    """One existing draft validator for both Web controls and the hidden text fallback."""
+    from capitalguard.application.services.stop_close_evidence import normalize_stop_close
+
+    if not parts or any(key not in _VALUE_FIELDS or not isinstance(val, str) for key, val in parts.items()):
+        raise ValueError("لا توجد حقول صالحة للتعديل.")
     base = _value_terms(preview)
     changes = {key: val for key, val in parts.items() if val and val != _template_value(base[key])}
     if not changes:
@@ -1128,6 +1170,34 @@ async def _open_values_prompt(update, context, db_user, preview):
         _EDIT_REGISTRY[(query.message.chat_id, prompt.message_id)].update(actor=actor, snapshot=values)
 
 
+async def save_preview_values(user_data, bot, actor, preview, changed, *, replacement=None):
+    """Edit the current Telegram card once. No recommendation or publication is written."""
+    old_pid = preview["pid"]
+    if user_data.get(PREVIEW_KEY) is not preview or preview_edit_in_progress(old_pid):
+        return False
+    _VALUE_SAVES.add(old_pid)
+    try:
+        changed.update(pid=uuid.uuid4().hex[:12], awaiting_field=None)
+        body, keyboard = render_preview_card(changed), preview_keyboard(changed)
+        try:
+            await bot.edit_message_text(chat_id=actor, message_id=preview["card_message_id"],
+                                        text=body, parse_mode="HTML", reply_markup=keyboard)
+        except Exception as exc:
+            log.debug("text-signal card re-render failed: error_type=%s", type(exc).__name__)
+            if replacement is None or user_data.get(PREVIEW_KEY) is not preview:
+                raise
+            sent = await replacement(body, reply_markup=keyboard)
+            changed["card_message_id"] = sent.message_id
+        if user_data.get(PREVIEW_KEY) is not preview or not pid_matches(preview, old_pid):
+            return False
+        _unregister_pid(old_pid)
+        preview.clear()
+        preview.update(changed)
+        return True
+    finally:
+        _VALUE_SAVES.discard(old_pid)
+
+
 async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """The reply filter guarantees only replies to a registered edit prompt
     arrive here, so plain typed text stays unowned. Updates the preview field and re-renders ONLY the
@@ -1162,34 +1232,14 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
             reason = str(exc) if isinstance(exc, ValueError) else "القيم الرقمية غير صالحة."
             await message.reply_text(f"❌ {reason} ردّ مرة أخرى على رسالة التعديل.")
             return
-        changed.update(pid=uuid.uuid4().hex[:12], awaiting_field=None)
-        card_text = render_preview_card(changed)
-        keyboard = preview_keyboard(changed)
-        entry["saving"] = True  # Webhook requests can overlap in this process.
-        old_pid = preview["pid"]
         try:
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=message.chat_id, message_id=preview["card_message_id"],
-                    text=card_text, parse_mode="HTML", reply_markup=keyboard)
-            except Exception as exc:
-                log.debug("text-signal card re-render failed: error_type=%s", type(exc).__name__)
-                if get_preview(context) is not preview or not pid_matches(preview, old_pid):
-                    return
-                try:
-                    sent = await message.reply_html(card_text, reply_markup=keyboard)
-                    changed["card_message_id"] = sent.message_id
-                except Exception as fallback_exc:
-                    log.debug("text-signal card replacement failed: error_type=%s", type(fallback_exc).__name__)
-                    await message.reply_text("لم تُحفظ القيم لأن البطاقة لم تتحدّث. ردّ مرة أخرى للمحاولة.")
-                    return
-            if get_preview(context) is not preview or not pid_matches(preview, old_pid):
+            if not await save_preview_values(context.user_data, context.bot, message.chat_id, preview, changed,
+                                             replacement=message.reply_html):
                 return
-            _unregister_pid(old_pid)
-            preview.clear()
-            preview.update(changed)
-        finally:
-            entry.pop("saving", None)
+        except Exception as exc:
+            log.debug("text-signal card save failed: error_type=%s", type(exc).__name__)
+            await message.reply_text("لم تُحفظ القيم لأن البطاقة لم تتحدّث. ردّ مرة أخرى للمحاولة.")
+            return
         try:
             await context.bot.delete_message(chat_id=message.chat_id, message_id=reply_to.message_id)
         except Exception as exc:

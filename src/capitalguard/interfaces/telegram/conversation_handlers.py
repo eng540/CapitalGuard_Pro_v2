@@ -459,10 +459,7 @@ async def received_signal_text(update: Update, context: ContextTypes.DEFAULT_TYP
     if preview is None:
         await update.message.reply_text("⚠️ تعذّرت قراءة النص كتوصية. أعد الإرسال بصيغة أوضح، أو /cancel للخروج.")
         return AWAIT_SIGNAL_TEXT
-    tsh.clear_preview(context)
-    context.user_data[tsh.PREVIEW_KEY] = preview
-    sent = await update.message.reply_html(tsh.render_preview_card(preview), reply_markup=tsh.preview_keyboard(preview))
-    preview["card_message_id"] = getattr(sent, "message_id", None)
+    await tsh.send_creation_preview(update.message, context, preview)
     return AWAIT_SIGNAL_TEXT
 
 

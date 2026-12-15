@@ -1,0 +1,185 @@
+"""Signed Telegram Mini App adapter for the current bot-owned draft; never a recommendation writer."""
+import json
+import logging
+import re
+from decimal import Decimal
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from capitalguard.config import settings
+from capitalguard.infrastructure.db.models import UserType
+from capitalguard.infrastructure.db.repository import UserRepository
+from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.interfaces.api.routers.webapp import validate_telegram_data
+from capitalguard.interfaces.telegram import text_signal_handler as editor
+
+router = APIRouter(prefix="/api/webapp", tags=["WebApp"])
+log = logging.getLogger(__name__)
+_NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+_ERROR = "تعذّر فتح المعاينة الحالية. ارجع إلى البوت وافتح أحدث بطاقة."
+_VALUE_ERROR = "راجع القيم المدخلة في النموذج."
+
+
+def _deny(status, message):
+    raise HTTPException(status_code=status, detail=message, headers=_NO_STORE)
+
+
+async def _input(request):
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/json":
+        _deny(415, _VALUE_ERROR)
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 16_384:
+            _deny(413, _VALUE_ERROR)
+        data.extend(chunk)
+    try:
+        parsed = json.loads(data)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        _deny(422, _VALUE_ERROR)
+    if not isinstance(parsed, dict):
+        _deny(422, _VALUE_ERROR)
+    return parsed
+
+
+def _current_draft(request, body):
+    init_data, pid = body.get("initData"), body.get("draft")
+    if not isinstance(init_data, str) or not 0 < len(init_data) <= 10_000:
+        _deny(403, "افتح المحرر من محادثة البوت في تيليجرام.")
+    try:
+        actor = validate_telegram_data(init_data, settings.TELEGRAM_BOT_TOKEN).get("id")
+    except (HTTPException, AttributeError):
+        _deny(403, "افتح المحرر من محادثة البوت في تيليجرام.")
+    if type(actor) is not int or actor <= 0:
+        _deny(403, _ERROR)
+    if not isinstance(pid, str) or not re.fullmatch(r"[a-f0-9]{12}", pid):
+        _deny(404, _ERROR)
+    app = getattr(request.app.state, "ptb_app", None)
+    if not app or not getattr(request.app.state, "ready", False):
+        _deny(503, _ERROR)
+    user_data = app.user_data.get(actor) or {}
+    preview = user_data.get(editor.PREVIEW_KEY)
+    if (not editor.pid_matches(preview, pid) or preview.get("form_actor") != actor
+            or editor._is_forward(preview) or preview.get("review_only")
+            or type(preview.get("card_message_id")) is not int or preview["card_message_id"] <= 0
+            or not editor.preview_is_fresh(preview)):
+        _deny(404, _ERROR)
+    if editor.preview_edit_in_progress(pid):
+        _deny(409, "انتظر حتى يكتمل حفظ المعاينة الحالية.")
+    with session_scope() as session:
+        user = UserRepository(session).find_by_telegram_id(actor)
+        if not user or not user.is_active or user.user_type != UserType.ANALYST:
+            _deny(403, "التعديل للمحلّل النشط في محادثته الخاصة فقط.")
+    return app, actor, user_data, preview
+
+
+def _number(value):
+    return format(value, "f") if isinstance(value, Decimal) else str(value) if value is not None else ""
+
+
+def form_snapshot(preview):
+    base = editor._value_terms(preview)
+    levels = preview.get("entry_terms") or []
+    if len(levels) == 2 and all(isinstance(x, dict) and not x.get("price_to") for x in levels):
+        entry = {"mode": "weighted", "rows": [{"price": _number(x.get("price")), "share": _number(x.get("weight"))} for x in levels]}
+    elif len(levels) == 1 and isinstance(levels[0], dict) and levels[0].get("price_to") is not None:
+        entry = {"mode": "range", "price": _number(levels[0].get("price")), "other": _number(levels[0]["price_to"])}
+    elif preview.get("entry_high") is not None:
+        entry = {"mode": "range", "price": _number(preview.get("entry")), "other": _number(preview["entry_high"])}
+    else:
+        entry = {"mode": "single", "price": _number(preview.get("entry"))}
+    return {**{key: _number(base[key]) for key in ("asset", "side", "market", "order_type", "stop", "stop_condition", "leverage", "notes")},
+            "entry": entry,
+            "targets": [{"price": _number(x.get("price")), "share": _number(x.get("close_percent"))}
+                        for x in (preview.get("targets") or []) if isinstance(x, dict)],
+            "entry_unread": bool(preview.get("entry_unread")), "stop_unread": bool(preview.get("stop_condition_unread")),
+            "stop_direction": preview.get("stop_direction"), "market_derived_entry": bool(preview.get("entry_resolved_from_market"))}
+
+
+def _scalar(value):
+    if not isinstance(value, str) or len(value) > 48 or any(ch.isspace() for ch in value):
+        raise ValueError(_VALUE_ERROR)
+    return value
+
+
+def _levels(value, limit):
+    if not isinstance(value, list) or not 1 <= len(value) <= limit:
+        raise ValueError(_VALUE_ERROR)
+    out = []
+    for row in value:
+        if not isinstance(row, dict) or set(row) != {"price", "share"}:
+            raise ValueError(_VALUE_ERROR)
+        price, share = _scalar(row["price"]), _scalar(row["share"])
+        if not price or not share or "@" in price or "@" in share:
+            raise ValueError(_VALUE_ERROR)
+        out.append(f"{price}@{share}")
+    return " ".join(out)
+
+
+def _form_changes(fields):
+    if not isinstance(fields, dict) or not fields or set(fields) - set(editor._VALUE_FIELDS):
+        raise ValueError(_VALUE_ERROR)
+    parts = {}
+    for key, value in fields.items():
+        if key == "entry":
+            if not isinstance(value, dict):
+                raise ValueError(_VALUE_ERROR)
+            mode = value.get("mode")
+            if mode == "single" and set(value) == {"mode", "price"}:
+                price = _scalar(value["price"])
+                if not price or any(symbol in price for symbol in ("@", "..")):
+                    raise ValueError(_VALUE_ERROR)
+                parts[key] = f"{price}@100"
+            elif mode == "range" and set(value) == {"mode", "price", "other"}:
+                values = [_scalar(value["price"]), _scalar(value["other"])]
+                if any(not item or ".." in item or "@" in item for item in values):
+                    raise ValueError(_VALUE_ERROR)
+                parts[key] = "..".join(values)
+            elif mode == "weighted" and set(value) == {"mode", "rows"} and isinstance(value["rows"], list) and len(value["rows"]) == 2:
+                parts[key] = _levels(value["rows"], 2)
+            else:
+                raise ValueError(_VALUE_ERROR)
+        elif key == "targets":
+            parts[key] = _levels(value, 12)
+        elif key == "notes":
+            if not isinstance(value, str) or len(value) > 500:
+                raise ValueError(_VALUE_ERROR)
+            parts[key] = value.strip() or "-"
+        else:
+            scalar = _scalar(value)
+            if not scalar and key != "leverage":
+                raise ValueError(_VALUE_ERROR)
+            parts[key] = scalar or "-"
+    return parts
+
+
+@router.post("/preview-values")
+async def read_preview_values(request: Request):
+    body = await _input(request)
+    _, _, _, preview = _current_draft(request, body)
+    return JSONResponse(form_snapshot(preview), headers=_NO_STORE)
+
+
+@router.put("/preview-values")
+async def write_preview_values(request: Request):
+    body = await _input(request)
+    app, actor, user_data, preview = _current_draft(request, body)
+    try:
+        if set(body) == {"initData", "draft", "fields"}:
+            changes = editor.apply_preview_value_fields(preview, _form_changes(body["fields"]))
+        elif set(body) == {"initData", "draft", "fallback"} and isinstance(body["fallback"], str):
+            changes = editor._apply_values_text(preview, body["fallback"])
+        else:
+            raise ValueError(_VALUE_ERROR)
+    except ValueError as exc:
+        _deny(422, str(exc))
+    except (TypeError, ArithmeticError):
+        _deny(422, _VALUE_ERROR)
+    try:
+        saved = await editor.save_preview_values(user_data, app.bot, actor, preview, changes)
+    except Exception as exc:
+        log.warning("Preview card edit not confirmed (%s)", type(exc).__name__)
+        _deny(502, "لم يؤكّد تيليجرام تحديث البطاقة. ارجع إلى المعاينة وتحقق منها قبل المحاولة.")
+    if not saved:
+        _deny(409, _ERROR)
+    return JSONResponse({"ok": True}, headers=_NO_STORE)
