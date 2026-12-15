@@ -1466,13 +1466,7 @@ async def direct_historical_forward_handler(
                     except HistoricalSignalValidationError:
                         receipt = None  # existing identity/cap restriction; retain nothing
                     if receipt is not None:
-                        async def acknowledge_analysis():
-                            await message.reply_text(
-                                "ℹ️ تحليل بلا أرقام. حُفظ معرّف الرسالة وتصنيفها فقط ضمن الدراسة، دون النص أو المحاكاة.",
-                                reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
-                            )
-                        if not queue_telegram_after_commit(db_session, acknowledge_analysis):
-                            await acknowledge_analysis()
+                        await _acknowledge_classified_analysis(db_session, message)
                         return
             await _reject_unstaged(message, decision.outcome, decision.failure_class)
             return
@@ -1654,6 +1648,17 @@ async def direct_historical_forward_handler(
 
     if not queue_telegram_after_commit(db_session, present):
         await present()
+
+
+async def _acknowledge_classified_analysis(db_session, message):
+    """This terminal receipt owns a post-commit reply, never the normal replay queue."""
+    async def acknowledge():
+        await message.reply_text(
+            "ℹ️ تحليل بلا أرقام. حُفظ معرّف الرسالة وتصنيفها فقط ضمن الدراسة، دون النص أو المحاكاة.",
+            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+        )
+    if not queue_telegram_after_commit(db_session, acknowledge):
+        await acknowledge()
 
 
 async def _queue_direct_intake_result(context, message, batch_id):
