@@ -462,3 +462,40 @@ def test_manual_rejection_is_only_acknowledged_after_the_real_commit(factory, mo
         metadata = reader.get(HistoricalImportBatch, batch_id).metadata_json
         assert ('complete_sim_result' in metadata) is not commit_fails
         assert _events(reader, signal_id) == []
+
+
+@pytest.mark.parametrize(('mode', 'proof', 'outcome'), [
+    ('explicit', 'PROVEN', 'ENTRY_REJECTED'),
+    ('inferred', 'NOT_PROVEN', 'FAILED'),
+    ('provider-failure', 'NOT_CHECKED', 'PROVIDER_FAILED'),
+    ('no-candle', 'NOT_CHECKED', 'OPEN'),
+])
+def test_sweep_correlates_selection_and_actual_market_proof_without_raw_content(s, caplog, mode, proof, outcome):
+    import logging
+    from capitalguard.application.services import simulation_completion_service as q9
+    from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt
+
+    excluded = _signal(s, 1100)
+    if mode in ('explicit', 'inferred'):
+        n = 1101 if mode == 'explicit' else 1102
+        sig, projection, *_ = _g5_signal(s, n, 'Futures' if mode == 'explicit' else 'Leverage 5X')
+        assert projection['market_resolution']['source'] == ('EXPLICIT' if mode == 'explicit' else 'INFERRED_FROM_LEVERAGE')
+    else:
+        sig = _signal(s, 1103)
+    signal_id = sig.id
+    now = PUB + 3 * M
+    # Mark the older fixture already terminal to cover proving exclusion from the complete picked set.
+    s.add(HistoricalCompletionAttempt(signal_id=excluded.id, attempted_at=now, outcome=q9.ENTRY_REJECTED))
+    s.commit()
+    provider = (_Provider(error=RuntimeError('provider-data-must-stay-private')) if mode == 'provider-failure'
+                else _Provider([] if mode == 'no-candle' else [_c(PUB, 5, 6)]))
+    with caplog.at_level(logging.INFO, logger=q9.audit_log.name):
+        result = q9.SimulationCompletionService().sweep(s, now=now, provider=provider)
+    assert [r['status'] for r in result] == [outcome]
+    for row in result:
+        assert 'explicit_market' not in row  # not a new outward result field
+    records = [record.getMessage() for record in caplog.records if record.name == q9.audit_log.name]
+    assert records == [f'q9 selection: round={now.isoformat()} picked={signal_id}',
+                       f'q9 evidence: round={now.isoformat()} signal={signal_id} explicit_market={proof} outcome={outcome}']
+    assert not _events(s, signal_id)
+    assert s.query(HistoricalCompletionAttempt).filter_by(signal_id=signal_id).count() == int(mode == 'explicit')
