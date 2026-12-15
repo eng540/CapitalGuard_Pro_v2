@@ -185,16 +185,20 @@ def _basis_flags_line(flags: dict) -> str:
     path = _BASIS_PATH_TEXT.get(flags.get("result_path"), "غير معروف")
     line = f"🧭 تشخيص أساس النتيجة: {path} · سعر التفعيل: {activation}"
     horizon = _PAPER_HORIZON_TEXT.get(flags.get("paper_horizon"))
+    proof = flags.get('paper_proof')
+    if proof and proof['stage'] != 'ACTIVATION_PROVED' and flags.get("paper_horizon") == 'PROVED':
+        # The proof stage is the stronger same-revision structural check; the legacy horizon
+        # heading must never claim proof beside its failure.
+        horizon = None
     if horizon is not None:
         line += f"\nأفق قبول Spot الورقي: {horizon}"
-    proof = flags.get('paper_proof')
     if proof:
         stage = proof['stage']
         labels = {
             'NO_FENCE': 'لا حد قبول محفوظ في هذا السجل',
             'FENCE_ONLY': 'حد قبول محفوظ؛ لم يُحفظ حد أول تسلسل مؤهل',
             'CUT_BOUND': 'حُفظ نطاق لاحق للحد؛ لا تفعيل مثبت ولا حكم على معالجة نقاط لاحقة',
-            'ACTIVATION_PROVED': 'تفعيل أصيل مثبت وفق التسلسل المحفوظ',
+            'ACTIVATION_PROVED': 'تفعيل أصيل محفوظ متسق مع حد القبول والنطاق المربوط لهذه المراجعة',
             'UNAVAILABLE': 'الدليل المحفوظ غير كافٍ أو غير متسق',
         }
         line += "\nدليل الحالة الورقية: " + labels.get(stage, labels['UNAVAILABLE'])
@@ -205,7 +209,8 @@ def _basis_flags_line(flags: dict) -> str:
         if stage == 'ACTIVATION_PROVED':
             line += (f"\nالتفعيل: التسلسل {_h(proof['activation_sequence'])} · أفق التحقق {_h(proof['through'])}"
                      f" · وقت الوسيط UTC ms: {_h(proof['venue_ms'])}\n"
-                     f"سعر الدخول المكتوب: {_h(proof['contract_price'])} · سعر الملاحظة: {_h(proof['observed_price'])}")
+                     f"سعر الدخول المكتوب: {_h(proof['contract_price'])} · سعر الملاحظة: {_h(proof['observed_price'])}\n"
+                     "نطاق الإثبات: تطابق الحقول المحفوظة للكاتب لهذه المراجعة فقط؛ لا شهادة على استمرارية مصدر الوسيط أو حالة السوق")
     return line
 
 

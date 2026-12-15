@@ -132,7 +132,15 @@ def test_exact_owner_proof_distinguishes_fence_from_eligible_suffix_and_effect(f
                        'contract_price': '100.00000000', 'observed_price': '103.00000000'}
     assert len(_events(factory, rid)[2]) == 1
     out = reply()
-    assert 'تفعيل أصيل مثبت' in out and 'أول تسلسل مؤهل: 11' in out and 'سعر الملاحظة: 103' in out
+    expected_proof_block = (
+        'دليل الحالة الورقية: تفعيل أصيل محفوظ متسق مع حد القبول والنطاق المربوط لهذه المراجعة\n'
+        'الحد المستبعد: 10 · أول تسلسل مؤهل: 11 · نهاية النطاق المربوط: 13\n'
+        f'التفعيل: التسلسل 13 · أفق التحقق 13 · وقت الوسيط UTC ms: {later[-1].venue_ts_ms}\n'
+        'سعر الدخول المكتوب: 100.00000000 · سعر الملاحظة: 103.00000000\n'
+        'نطاق الإثبات: تطابق الحقول المحفوظة للكاتب لهذه المراجعة فقط؛ لا شهادة على استمرارية مصدر الوسيط أو حالة السوق'
+    )
+    assert expected_proof_block in out
+    assert 'أفق قبول Spot الورقي: مثبت' in out  # consistent legacy heading stays in proof mode
     assert 'أول تسلسل مؤهل' not in reply(kind='group')
     with factory() as session:
         rec = session.get(Recommendation, rid)
@@ -143,3 +151,17 @@ def test_exact_owner_proof_distinguishes_fence_from_eligible_suffix_and_effect(f
         rec.native_entry_progress = evidence
         _, flags = audit.get_recommendation_events_with_basis_for_user(rid, '3696045', session=session, paper_proof=True)
         assert flags['paper_proof'] == {'stage': 'UNAVAILABLE'}
+        # The stronger structural failure suppresses the conflicting legacy horizon heading
+        # across the entire proof reply; ordinary /events is unchanged.
+        user = UserRepository(session).find_by_telegram_id(3696045)
+        msg = SimpleNamespace(reply_html=AsyncMock())
+        update = SimpleNamespace(message=msg, effective_chat=SimpleNamespace(type='private', id=3696045))
+        asyncio.run(inspect.unwrap(commands.events_cmd)(update, SimpleNamespace(args=[public_ref, 'proof']), db_session=session, db_user=user))
+        failure = msg.reply_html.await_args.args[0]
+        assert 'الدليل المحفوظ غير كافٍ أو غير متسق' in failure
+        assert 'أفق قبول Spot الورقي' not in failure
+        assert 'الحد المستبعد' not in failure
+        asyncio.run(inspect.unwrap(commands.events_cmd)(update, SimpleNamespace(args=[public_ref]), db_session=session, db_user=user))
+        ordinary = msg.reply_html.await_args.args[0]
+        assert 'أفق قبول Spot الورقي: مثبت' in ordinary
+        assert 'دليل الحالة الورقية' not in ordinary
