@@ -393,3 +393,29 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
     svc.price_service.get_cached_price.assert_not_awaited()
     announced.assert_not_awaited()
     session.rollback()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/api/webapp/create','/api/webapp/recommendations/confirm'])
+async def test_small_exact_venue_price_review_matches_database(monkeypatch, app, registry, path):
+    from contextlib import nullcontext
+    from capitalguard.infrastructure.db.models import Recommendation
+    from tests.test_p1_unified_activation_20261206 import _service, _analyst
+    session=registry()
+    svc,_=_service(monkeypatch)
+    actor,_=_analyst(session)
+    exact='0.00012345'
+    quote=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal(exact),datetime.now(timezone.utc))
+    svc.alert_service.observed_card_quote.return_value=quote
+    app.state.services={'alert_service':svc.alert_service,'price_service':svc.price_service,'creation_service':svc}
+    monkeypatch.setattr(webapp,'resolve_webapp_actor',lambda *_:actor.telegram_user_id)
+    monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
+    body=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
+              stop_loss=0.0001, targets_raw='0.00015@100', idempotency_key='small-venue-price-fixture')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
+        price=(await client.get('/api/webapp/price?symbol=BTCUSDT&market=Spot&quote_scope=venue')).json()['price_exact']
+        reviewed=(await client.post('/api/webapp/recommendations/preview',json=body)).json()['preview']['entry']
+        assert price == reviewed == exact
+        response=(await client.post(path,json={**body,'reviewed_market_entry':reviewed})).json()
+    assert response['ok'] and session.query(Recommendation).one().entry==Decimal(exact)
+    session.rollback()

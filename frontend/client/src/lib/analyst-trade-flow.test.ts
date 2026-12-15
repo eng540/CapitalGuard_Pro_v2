@@ -29,3 +29,13 @@ it("uses venue time for MARKET and never treats a fresh local receipt as a trade
   expect(analystVenueView(timed, "BTCUSDT", "Futures", stamp + 2000, stamp + 4000)).toBeNull();
   expect(analystVenueView({ ...timed, observed_at: null }, "BTCUSDT", "Spot", stamp + 2000, stamp + 4000)).toBeNull();
 });
+
+
+it("carries the exact venue decimal for human review instead of rounding a small price to zero", () => {
+  const stamp = Date.parse("2026-01-01T00:00:00Z");
+  const exact = "0.00012345";
+  const result = analystVenueView({ symbol: "BTCUSDT", market: "Spot", source: "venue_only", remaining_ms: 9000,
+    status: "available", clock_basis: "venue", price: Number(exact), price_exact: exact,
+    observed_at: new Date(stamp).toISOString() }, "BTCUSDT", "Spot", stamp + 1000, stamp + 1000);
+  expect(result).toMatchObject({ timed: true, exact });
+});

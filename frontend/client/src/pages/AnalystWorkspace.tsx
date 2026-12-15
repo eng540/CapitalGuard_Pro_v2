@@ -78,7 +78,7 @@ export default function AnalystWorkspace() {
     return () => window.clearTimeout(id);
   }, [priceView?.expires]);
   const marketQuoteIsUsable = () => !isMarket || analystVenueView(price.data, symbol, market, price.dataUpdatedAt, Date.now())?.timed === true;
-  const priceText = priceView ? (priceView.timed ? priceView.value.toLocaleString() :
+  const priceText = priceView ? (priceView.timed ? (priceView.exact ?? "الدقة غير متاحة") :
     `${priceView.value.toLocaleString()} · عرض فقط، وقت الاستلام ${new Date(priceView.stamp).toISOString().slice(11,19)} UTC`)
     : price.isLoading ? "جارٍ التحميل…" : "غير متاح";
   const parsedTargets = useMemo(() => targets.map(target => ({ price: normalizeFinancialNumber(target.price), percent: normalizeFinancialNumber(target.percent) })), [targets]);

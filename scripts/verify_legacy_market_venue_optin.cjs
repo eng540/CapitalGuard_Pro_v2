@@ -129,6 +129,12 @@ const advance = (dt, serviceTimers=true) => {
   assert.equal(alerts.at(-1),'Review again. Nothing was saved.');
   await ctx.publish();
   assert.equal(sent.length,2); // can't resubmit the stale review
+  poll=ctx.fetchPrice();
+  const exact='0.0001234500';
+  deliver(awaiting.shift(),{...quote('ETHUSDT','Spot',Number(exact)),price_exact:exact});
+  await poll;
+  assert.equal(elements.livePrice.innerText,exact);
+  assert.equal(ctx.getBasePrice(),0.00012345);
   assert.equal(errors.length,0);
   console.log('Legacy JS isolated: timed observation expiry, no retry/poll, generation-bound calculations, untimed rejection and guarded MARKET POST.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

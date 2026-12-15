@@ -330,7 +330,7 @@
                 if (version !== quoteRequest || quoteKey(scope) !== quoteKey(quoteScope())) return;
             }
             const quote = activeVenueQuote();
-            display.innerText = quote?.price ?? "N/A";
+            display.innerText = quote?.priceExact ?? "N/A";
             if (quote) display.classList.remove('is-missing');
             if (currentType === 'MARKET') runFullValidation();
         }

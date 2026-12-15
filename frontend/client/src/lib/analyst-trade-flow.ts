@@ -29,5 +29,7 @@ export function analystVenueView(raw: unknown, symbol: string, market: AnalystMa
   const stamp = typeof rawStamp === "string" ? Date.parse(rawStamp) : Number.NaN;
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || !Number.isFinite(stamp) || stamp > now) return null;
   const expires = Math.min(stamp + 10_000, fetchedAt + q.remaining_ms);
-  return expires > now ? { value, timed, stamp, expires } : null;
+  const exact = timed && typeof q.price_exact === "string" && /^[0-9]+(?:\.[0-9]+)?$/.test(q.price_exact) &&
+    Number(q.price_exact) === value ? q.price_exact : null;
+  return expires > now ? { value, timed, stamp, expires, exact } : null;
 }
