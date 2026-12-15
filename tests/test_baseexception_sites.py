@@ -82,12 +82,13 @@ async def test_show_hub_cache_read_ordinary_error_falls_through_to_rebuild(monke
     monkeypatch.setattr(mh.PortfolioViews, "render_hub", staticmethod(render_hub))
     monkeypatch.setattr(mh, "SessionContext", lambda c: SimpleNamespace(touch=lambda: None, get_input_state=lambda: None))
     perf = SimpleNamespace(get_trader_performance_report=lambda s, i: {})
-    trade = SimpleNamespace(get_open_positions_for_user=lambda s, t: [])
+    trade = SimpleNamespace(get_open_positions_for_user=lambda s, t: [],
+                            repo=SimpleNamespace(get_open_trades_for_trader=lambda s, i: []))
     monkeypatch.setattr(mh, "get_service", lambda c, name, *a, **k: perf if name == "performance_service" else trade)
     import inspect
     fn = inspect.unwrap(mh.PortfolioController.show_hub)
     await fn(_upd(), SimpleNamespace(user_data={}, bot=SimpleNamespace(username="b")), None,
-             SimpleNamespace(id=1, telegram_user_id=1, username="u", user_type=None))
+             SimpleNamespace(id=1, telegram_user_id=1, username="u", first_name=None, user_type=None))
     assert seen and seen[0]["active_count"] == 0
 
 
