@@ -301,8 +301,10 @@ class BackupService:
 
         cmd = [
             "psql",
+            "-X",                       # do not load operator-local psql startup settings
+            "--single-transaction",     # apply the entire logical dump or none of it
+            "-v", "ON_ERROR_STOP=1",   # SQL errors are a nonzero exit, not a success notice
             "-f", backup_file_path,
-            "-v", "ON_ERROR_STOP=0",    # استمر رغم الأخطاء البسيطة (صلاحيات Supabase)
         ]
 
         logger.info("Starting psql restore")

@@ -147,6 +147,8 @@ async def test_restore_secret_not_in_argv_and_error_fixed(setup, monkeypatch, ca
     assert str(ei.value) == "psql restore failed"
     argv = cap["argv"]
     assert argv[0] == "psql" and "-d" not in argv
+    assert "-X" in argv and "--single-transaction" in argv
+    assert "ON_ERROR_STOP=1" in argv and "ON_ERROR_STOP=0" not in argv
     assert not any(SECRET in a or ENC in a or HOST_MARK in a or "postgresql" in a for a in argv)
     assert SECRET not in caplog.text and HOST_MARK not in caplog.text
 
@@ -315,3 +317,26 @@ async def test_grant_alpha_replies_never_echo_exception(monkeypatch, caplog, exc
     assert SECRET not in sent and HOST_MARK not in sent
     assert msg.reply_text.await_args_list[-1].args[0] == expected
     assert SECRET not in caplog.text and HOST_MARK not in caplog.text and "Traceback" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_restore_error_replies_failure_only_and_cleans_staging(setup, monkeypatch):
+    monkeypatch.chdir(setup)
+    from pathlib import Path
+    path = Path('backups/restore_0123456789abcdef0123456789abcdef.sql')
+    path.parent.mkdir()
+    path.write_text('-- PostgreSQL database dump\n')
+    failure = bs.BackupError('psql restore failed', 3)
+    monkeypatch.setattr(ac, '_is_admin', lambda _user: True)
+    restore = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(bs.BackupService, 'restore_backup', restore)
+    reply = AsyncMock()
+    query = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock(), from_user=SimpleNamespace(id=1),
+                           data=ac._CB_CONFIRM_RESTORE, message=SimpleNamespace(reply_text=reply))
+    context = SimpleNamespace(user_data={'pending_restore_path': str(path), 'pending_restore_file': 'synthetic.sql'})
+    await ac.handle_restore_confirmation(SimpleNamespace(callback_query=query), context)
+    restore.assert_awaited_once_with(str(path))
+    assert not path.exists() and not context.user_data
+    text = reply.await_args.args[0]
+    assert reply.await_count == 1 and 'فشل الاسترجاع' in text and 'بنجاح' not in text
+    assert 'code 3' in text and 'synthetic.sql' not in text
