@@ -567,7 +567,8 @@ class PortfolioViews:
     async def render_hub(update: Update, user_name: str, report: Dict[str, Any],
                         active_count: int, watchlist_count: int, is_analyst: bool,
                         direct_active_count: int = 0, tracked_active_count: int = 0,
-                        direct_watchlist_count: int = 0, tracked_watchlist_count: int = 0):
+                        direct_watchlist_count: int = 0, tracked_watchlist_count: int = 0,
+                        personal_pending_count: int = 0, personal_active_count: int = 0):
         try:
             from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
             header = f"📊 <b>CapitalGuard Portfolio</b>\nWelcome, {_h(user_name)}."
@@ -583,7 +584,8 @@ class PortfolioViews:
                 f"• Closed activated personal trades: <b>{sample_text}</b>\n"
                 "<i>Additive, unleveraged trade returns. Not portfolio PnL.</i>\n"
                 f"{PortfolioViews._basis_note(report)}"
-                f"• Active Trades: <b>{active_count}</b>\n"
+                f"🟡 Personal trades — pending: <b>{personal_pending_count}</b> · active: <b>{personal_active_count}</b>\n"
+                f"📡 Tracked recommendations — active: <b>{tracked_active_count}</b> · watchlist: <b>{tracked_watchlist_count}</b>\n"
                 "────────────────\n"
                 "<b>Quick Access:</b>"
             )
