@@ -32,7 +32,9 @@ def test_explicit_zero_is_not_omitted_shorthand(raw):
 @pytest.mark.parametrize('raw, message', [
     ('0.00015@0 0.00@100','Target 2 must have a positive price and a valid percentage.'),
     ('0.00015@0 0.00017@0','Explicit target percentages require at least one positive share.'),
+    ('0.00015@50 0.00017@-20','Target 2 must have a positive price and a valid percentage.'),
 ])
+
 async def test_each_existing_web_form_rejects_invalid_derived_row_before_command(monkeypatch, path, raw, message):
     app=FastAPI(); app.include_router(webapp.router)
     app.state.services={'creation_service':object()}
@@ -46,4 +48,10 @@ async def test_each_existing_web_form_rejects_invalid_derived_row_before_command
         response=(await client.post(path,json=order)).json()
     assert response['error']=={'code':'VALIDATION_ERROR','message':message}
     create.assert_not_awaited()
-    assert parse_targets_list(order['targets_raw'].split())[-1]['close_percent']==100.0
+    if '@-' not in raw:  # non-strict legacy defaulting is only exercised by the zero-share cases
+        assert parse_targets_list(order['targets_raw'].split())[-1]['close_percent']==100.0
+
+@pytest.mark.parametrize('raw', ['0.00015@-20', '0.00015@50 0.00017@-20', '0.00015@-0.5'])
+def test_strict_rejects_negative_share(raw):
+    with pytest.raises(ValueError, match='must have a positive price and a valid percentage'):
+        parse_targets_list(raw.split(), strict=True)

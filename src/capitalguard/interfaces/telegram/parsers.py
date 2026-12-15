@@ -88,7 +88,7 @@ def parse_targets_list(tokens: List[str], *, strict: bool = False) -> List[Dict[
             price = parse_number(price_str)
             close_pct = parse_number(close_pct_str) if close_pct_str else Decimal("0")
 
-            if strict and (price is None or price <= 0 or close_pct is None or close_pct > 100):
+            if strict and (price is None or price <= 0 or close_pct is None or close_pct > 100 or close_pct < 0):
                 raise ValueError('invalid target price or percentage')
             # ✅ THE FIX: price must be > 0, but close_pct can be >= 0
             if price is not None and price > 0 and close_pct is not None:
