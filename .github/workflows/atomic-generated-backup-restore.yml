@@ -1,0 +1,95 @@
+name: Generated backup restore versions
+
+on:
+  push:
+    paths:
+      - 'src/capitalguard/infrastructure/db/backup_service.py'
+      - 'src/capitalguard/interfaces/telegram/admin_commands.py'
+      - 'tests/test_pg_generated_backup_restore_atomic.py'
+      - 'tests/test_backup_secret_safety.py'
+      - 'Dockerfile'
+      - 'scripts/verify_core_release_image_boot.sh'
+      - '.github/workflows/atomic-generated-backup-restore.yml'
+  pull_request:
+    paths:
+      - 'src/capitalguard/infrastructure/db/backup_service.py'
+      - 'src/capitalguard/interfaces/telegram/admin_commands.py'
+      - 'tests/test_pg_generated_backup_restore_atomic.py'
+      - 'tests/test_backup_secret_safety.py'
+      - 'Dockerfile'
+      - 'scripts/verify_core_release_image_boot.sh'
+      - '.github/workflows/atomic-generated-backup-restore.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  generated-restore:
+    name: Generated restore PostgreSQL ${{ matrix.major }}
+    strategy:
+      fail-fast: false
+      matrix:
+        major: [15, 18]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:${{ matrix.major }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: cg_test_generated_restore
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d cg_test_generated_restore"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 8
+    env:
+      CG_TEST_PG_URL: postgresql+psycopg://postgres@127.0.0.1:5432/cg_test_generated_restore
+      CG_BACKUP_EXPECT_CLIENT_MAJOR: '${{ matrix.major }}'
+      PYTHONPATH: src:.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify Core image includes both supported client majors
+        run: |
+          grep -q 'apt-get install -y --no-install-recommends postgresql-client-15 postgresql-client-18' Dockerfile
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-15 postgresql-client-18
+          for major in 15 18; do
+            test -x "/usr/lib/postgresql/$major/bin/psql"
+            test -x "/usr/lib/postgresql/$major/bin/pg_dump"
+          done
+          printf '%s\n' '/usr/lib/postgresql/${{ matrix.major }}/bin' >> "$GITHUB_PATH"
+      - name: Install test dependencies
+        run: pip install -r requirements.txt
+      - name: Verify exact client, isolated generated dump, rollback and failure notice
+        run: |
+          set -euo pipefail
+          cluster_id=$(psql -X -v ON_ERROR_STOP=1 -U postgres -h 127.0.0.1 \
+            -d cg_test_generated_restore -Atc 'SELECT system_identifier FROM pg_control_system()')
+          test -n "$cluster_id"
+          export CG_TEST_PG_CLUSTER_ID="$cluster_id"
+          pytest -q -s tests/test_pg_generated_backup_restore_atomic.py tests/test_backup_secret_safety.py
+
+  backup-core-release-image-boot:
+    name: Generated backup Core image boot / PG15
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CG_BOOT_POSTGRES_MAJOR: '15'
+      CG_BOOT_EXPECTED_ALEMBIC_HEAD: '20261215d_rec_entry_plan'
+      CG_BOOT_VERIFY_BACKUP_CLIENTS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build actual Core image and boot on internal synthetic PG15
+        run: bash scripts/verify_core_release_image_boot.sh

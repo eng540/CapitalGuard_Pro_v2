@@ -36,9 +36,8 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
-# ── تثبيت أدوات النظام + postgresql-client-18 ────────────────────
-# postgresql-client-18 مطلوب لمطابقة إصدار خادم Postgres على Railway (18.4)
-# pg_dump يرفض العمل ضد نسخة خادم أحدث منه (server version mismatch)
+# Install the supported PostgreSQL backup clients. BackupService selects the
+# matching major from a read-only server version check.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     gcc \
@@ -54,7 +53,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
     > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends postgresql-client-18 \
+ && apt-get install -y --no-install-recommends postgresql-client-15 postgresql-client-18 \
  && rm -rf /var/lib/apt/lists/*
 
 # ── مستخدم التشغيل (بدون root) ───────────────────────────────────
