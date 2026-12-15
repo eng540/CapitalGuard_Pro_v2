@@ -1,0 +1,181 @@
+"""ق-9: completion of open simulations, the single owner of the completion write.
+
+Phase definition (owner, 2026-12-15): an hourly sweep completes the simulation of open
+recommendations nobody pressed, until closure; ONE owner performs completion; a per-cycle
+cap; grouping by symbol and interval; a manual «إكمال المحاكاة» button runs the same path.
+
+This service is that single owner: the hourly sweeper (simulation_completion_sweeper) and
+the manual card action (_complete_sim_press in historical_forwarding_handler) both call
+`complete_one`, and no other writer completes simulations. The completion itself reuses the
+ONE evaluator, HistoricalMarketReplayService.replay_candles, resuming from the state the
+stored events give (the same initial_state mechanism evaluate_follow_gap uses for its
+read-only verdict) - but this path COMMITS, which is the point of the phase.
+
+Counts only, no content. A provider failure fails the group, never the cycle.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+
+from capitalguard.infrastructure.db.models import HistoricalSignal, HistoricalSignalEvent
+
+log = logging.getLogger(__name__)
+
+CYCLE_CAP = 10            # per-cycle cap (owner definition): at most this many signals complete per sweep
+CANDIDATE_POOL = 500      # newest signals examined per cycle to find the open ones (counts-only bound)
+INTERVAL = "1m"           # the evaluator's interval; grouping is by (symbol, interval) with interval fixed
+
+
+def _hit_target_indices(events) -> set[int]:
+    return {int(e.event_type[2:]) for e in events if e.event_type.startswith("TP") and e.event_type[2:].isdigit()}
+
+
+def _terminal_reached(events, total_targets: int) -> bool:
+    """A simulation is closed when the stop was touched or every target was hit (the evaluator's own terminal rule)."""
+    if any(e.event_type == "SL" for e in events):
+        return True
+    return total_targets > 0 and len(_hit_target_indices(events)) >= total_targets
+
+
+class SimulationCompletionService:
+    """Selects open simulations, completes them through the one evaluator, and reports counts."""
+
+    def __init__(self, replay_service=None):
+        from capitalguard.application.services.historical_market_replay_service import HistoricalMarketReplayService
+        self.replay = replay_service or HistoricalMarketReplayService()
+
+    @staticmethod
+    def _events(session, signal_id: int):
+        return (
+            session.query(HistoricalSignalEvent)
+            .filter(HistoricalSignalEvent.signal_id == signal_id)
+            .order_by(HistoricalSignalEvent.event_timestamp, HistoricalSignalEvent.id)
+            .all()
+        )
+
+    def open_signals(self, session, *, cap: int = CYCLE_CAP):
+        """The newest `cap` signals whose simulation has no terminal outcome yet, oldest-candidate first.
+
+        Open means: no SL event and not all targets hit. A signal with no events at all is open too
+        (nobody ever pressed it; the completion runs from its decision timestamp).
+        """
+        candidates = session.execute(
+            select(HistoricalSignal).order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
+        ).scalars().all()
+        picked = []
+        for signal in candidates:
+            events = self._events(session, signal.id)
+            if _terminal_reached(events, len(signal.targets or [])):
+                continue
+            last_ts = events[-1].event_timestamp if events else signal.decision_timestamp
+            picked.append((signal, self.replay._utc(last_ts)))
+            if len(picked) >= cap:
+                break
+        return picked
+
+    def _fetch_gap(self, session, signal, *, start: datetime, end: datetime, provider=None):
+        """Fetch the gap candles with the replay service's own series decision (its market, SPOT fallback)."""
+        if provider is None:
+            from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+            provider = BinanceHistoricalOhlcvProvider()
+        fetch_args = dict(
+            asset=self.replay._provider_symbol(signal), interval=INTERVAL,
+            start=self.replay._utc(start), end=self.replay._utc(end), limit=1500,
+        )
+        market = self.replay._fetch_market(signal)
+        primary_failed = False
+        try:
+            candles, _endpoint = provider.fetch(market=market, **fetch_args)
+        except Exception as exc:
+            from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+            if not isinstance(exc, HistoricalMarketProviderError):
+                raise
+            primary_failed = True
+        # The replay service's own fallback (replay_from_binance): an unset market retries on SPOT,
+        # whether the primary failed or returned nothing.
+        if (primary_failed or not candles) and not signal.market and market == "FUTURES":
+            candles, _endpoint = provider.fetch(market="SPOT", **fetch_args)
+        elif primary_failed:
+            raise
+        return list(candles or [])
+
+    def complete_one(self, session, *, signal_id: int, now: datetime, candles=None, provider=None) -> dict:
+        """Complete one signal's simulation up to `now`, committing the new events. Row-locked: concurrent
+        sweep/manual presses serialize, and the second one sees the terminal state and no-ops."""
+        from capitalguard.application.services.adaptive_historical_replay import LifecycleState
+
+        locked = (
+            session.query(HistoricalSignal)
+            .filter(HistoricalSignal.id == signal_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if locked is None:
+            return {"signal_id": signal_id, "status": "MISSING", "new_events": 0}
+        signal, _entry, stop, levels = self.replay._signal_levels(session, signal_id)
+        events = self._events(session, signal_id)
+        if _terminal_reached(events, len(levels)):
+            return {"signal_id": signal_id, "status": "ALREADY_CLOSED", "new_events": 0}
+        if events:
+            hit = _hit_target_indices(events)
+            activated = bool(hit) or any(e.event_type == "ACTIVATED" for e in events)
+            state = LifecycleState(
+                activated=activated, hit_target_indices=frozenset(hit),
+                remaining_target_indices=frozenset(set(range(1, len(levels) + 1)) - hit),
+                current_stop=stop,
+                lifecycle_state="ACTIVE_POSITION" if activated else "PENDING_ORDER",
+                last_processed_timestamp=self.replay._utc(events[-1].event_timestamp),
+            )
+            start = state.last_processed_timestamp
+        else:
+            state = LifecycleState(
+                activated=False, hit_target_indices=frozenset(),
+                remaining_target_indices=frozenset(range(1, len(levels) + 1)),
+                current_stop=stop, lifecycle_state="PENDING_ORDER", last_processed_timestamp=None,
+            )
+            start = self.replay._utc(signal.decision_timestamp)
+        if candles is None:
+            candles = self._fetch_gap(session, signal, start=start, end=now, provider=provider)
+        # Resume discipline: nothing at or before the last processed minute is replayed again.
+        gap = [c for c in candles if self.replay._utc(c.open_time) > start]
+        if not gap:
+            return {"signal_id": signal_id, "status": "OPEN", "new_events": 0}
+        new_events = self.replay.replay_candles(
+            session, signal_id=signal_id, candles=gap, replay_end=now, interval=INTERVAL,
+            fetched_at=now, initial_state=state,
+        )
+        closed = _terminal_reached(self._events(session, signal_id), len(levels))
+        return {"signal_id": signal_id, "status": "CLOSED" if closed else "OPEN", "new_events": len(new_events)}
+
+    def sweep(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP) -> list[dict]:
+        """One hourly cycle: the newest `cap` open simulations, grouped by (symbol, interval) so one fetch
+        serves every signal of the same series, each completed in its own transaction."""
+        now = self.replay._utc(now)
+        picked = self.open_signals(session, cap=cap)
+        groups: dict[tuple[str, str], list] = {}
+        for signal, start in picked:
+            key = (self.replay._provider_symbol(signal), str(self.replay._fetch_market(signal) or "FUTURES").upper())
+            groups.setdefault(key, []).append((signal, start))
+        results = []
+        for (_symbol, _market), items in groups.items():
+            earliest = min(start for _signal, start in items)
+            try:
+                candles = self._fetch_gap(session, items[0][0], start=earliest, end=now, provider=provider)
+            except Exception as exc:
+                log.warning("q9 sweep: provider failed for %s/%s: %s", _symbol, _market, type(exc).__name__)
+                results.extend({"signal_id": s.id, "status": "PROVIDER_FAILED", "new_events": 0} for s, _st in items)
+                continue
+            for signal, start in items:
+                try:
+                    result = self.complete_one(session, signal_id=signal.id, now=now, candles=candles)
+                    session.commit()
+                    results.append(result)
+                except Exception as exc:
+                    session.rollback()
+                    log.warning("q9 sweep: completion failed for signal %s: %s", signal.id, type(exc).__name__)
+                    results.append({"signal_id": signal.id, "status": "FAILED", "new_events": 0})
+        return results

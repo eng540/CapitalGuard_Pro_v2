@@ -1,0 +1,148 @@
+"""ق-9: the simulation completion sweep (the single owner of completion). Disposable PG, real commits.
+
+Proves: an open simulation completes to closure through the one evaluator and the events persist; a second
+run no-ops; a never-pressed signal runs from its decision timestamp; the per-cycle cap holds; an already
+closed signal is never touched; a provider failure fails the group, never the cycle; and same-series
+signals share one grouped fetch."""
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal as D
+
+import pytest
+
+from capitalguard.application.services.historical_market_replay_service import MarketCandle
+from capitalguard.application.services.historical_signal_service import HistoricalSignalService
+from capitalguard.application.services.simulation_completion_service import SimulationCompletionService
+from capitalguard.infrastructure.db.models import HistoricalSignalEvent
+from tests.test_pg_locking import engine, factory, pytestmark  # noqa: F401
+from tests.test_p1_unified_activation_20261206 import _analyst
+
+
+@pytest.fixture
+def s(factory):
+    sess = factory()
+    yield sess
+    sess.close()   # never leak an open transaction into the next test's TRUNCATE
+
+M = timedelta(minutes=1)
+PUB = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+
+
+def _signal(s, n, *, activated=False, closed=False, asset="BTCUSDT", market="Futures"):
+    analyst, _channel = _analyst(s, tg=881000 + n)
+    svc = HistoricalSignalService()
+    ev = svc.ingest_evidence(s, source_kind="AUTHORIZED_USER_HISTORY", message_timestamp=PUB, raw_text=f"q9 {n}")
+    sig = svc.create_signal(s, evidence_id=ev.id, decision_timestamp=PUB, analyst_id=analyst.id, asset=asset, side="LONG",
+                            entry=D("100"), stop_loss=D("90"), targets=[{"price": "110", "close_percent": 100}],
+                            market=market)
+    if activated:
+        svc.record_event(s, signal_id=sig.id, event_type="ACTIVATED", event_timestamp=PUB + M, dedup_key=f"act{n}",
+                         market_as_of=PUB + M, data_source="t", price=D("100"))
+    if closed:
+        svc.record_event(s, signal_id=sig.id, event_type="SL", event_timestamp=PUB + 2 * M, dedup_key=f"sl{n}",
+                         market_as_of=PUB + 2 * M, data_source="t", price=D("90"))
+    s.flush()
+    return sig
+
+
+def _c(t, lo, hi, asset="BTCUSDT"):
+    return MarketCandle(asset, "Futures", t, D(str(lo)), D(str(hi)), D(str(lo)), D(str(hi)), D(1), "t")
+
+
+def _events(s, signal_id):
+    return (s.query(HistoricalSignalEvent).filter(HistoricalSignalEvent.signal_id == signal_id)
+            .order_by(HistoricalSignalEvent.event_timestamp, HistoricalSignalEvent.id).all())
+
+
+class _Provider:
+    """Grouped-fetch stub: records calls, returns the given candles for any window."""
+
+    def __init__(self, candles=(), error=None):
+        self.candles = list(candles)
+        self.error = error
+        self.calls = []
+
+    def fetch(self, *, asset, market, interval, start, end, limit):
+        self.calls.append({"asset": asset, "market": market, "start": start, "end": end})
+        if self.error is not None:
+            raise self.error
+        return list(self.candles), "stub"
+
+
+def test_open_simulation_completes_to_closure_and_persists(s):
+    sig = _signal(s, 1, activated=True)
+    now = PUB + 4 * M
+    candles = [_c(PUB + 2 * M, 95, 105), _c(PUB + 3 * M, 89, 105)]   # stop touched in the second candle
+    out = SimulationCompletionService().complete_one(s, signal_id=sig.id, now=now, candles=candles)
+    s.commit()
+    assert out["status"] == "CLOSED" and out["new_events"] == 1
+    types = [e.event_type for e in _events(s, sig.id)]
+    assert types == ["ACTIVATED", "SL"] and _events(s, sig.id)[-1].event_timestamp == PUB + 3 * M
+
+
+def test_second_completion_after_closure_is_a_noop(s):
+    sig = _signal(s, 2, activated=True)
+    svc = SimulationCompletionService()
+    now = PUB + 4 * M
+    svc.complete_one(s, signal_id=sig.id, now=now, candles=[_c(PUB + 2 * M, 95, 105), _c(PUB + 3 * M, 89, 105)])
+    s.commit()
+    count = s.query(HistoricalSignalEvent).count()
+    out = svc.complete_one(s, signal_id=sig.id, now=now + 5 * M, candles=[_c(PUB + 4 * M, 95, 105)])
+    s.commit()
+    assert out == {"signal_id": sig.id, "status": "ALREADY_CLOSED", "new_events": 0}
+    assert s.query(HistoricalSignalEvent).count() == count
+
+
+def test_never_pressed_signal_runs_from_its_decision_time(s):
+    sig = _signal(s, 3)   # no events at all: nobody ever pressed it
+    now = PUB + 4 * M
+    candles = [_c(PUB + M, 99, 101), _c(PUB + 2 * M, 100, 111)]      # entry fills, then the target
+    out = SimulationCompletionService().complete_one(s, signal_id=sig.id, now=now, candles=candles)
+    s.commit()
+    assert out["status"] == "CLOSED"
+    types = [e.event_type for e in _events(s, sig.id)]
+    assert types == ["ACTIVATED", "TP1"]
+
+
+def test_per_cycle_cap_leaves_the_rest_untouched(s):
+    sigs = [_signal(s, 10 + i) for i in range(12)]                   # 12 open, never pressed
+    quiet = [_c(PUB + M, 101, 105)]                                  # nothing touches entry or stop
+    provider = _Provider(quiet)
+    results = SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=provider)
+    assert len(results) == 10                                        # the cap: two signals wait for the next cycle
+    assert all(r["status"] == "OPEN" for r in results)
+    completed_ids = {r["signal_id"] for r in results}
+    waiting = [sig.id for sig in sigs if sig.id not in completed_ids]
+    assert len(waiting) == 2
+    for sig_id in waiting:
+        assert _events(s, sig_id) == []                              # untouched, not even read as failed
+
+
+def test_already_closed_signal_is_never_selected(s):
+    closed_sig = _signal(s, 30, activated=True, closed=True)
+    open_sig = _signal(s, 31, activated=True)
+    provider = _Provider([_c(PUB + 2 * M, 89, 95)])                  # stop for the open one
+    results = SimulationCompletionService().sweep(s, now=PUB + 3 * M, provider=provider)
+    ids = {r["signal_id"] for r in results}
+    assert open_sig.id in ids and closed_sig.id not in ids
+    assert [e.event_type for e in _events(s, closed_sig.id)] == ["ACTIVATED", "SL"]   # unchanged
+
+
+def test_provider_failure_fails_the_group_not_the_cycle(s):
+    from capitalguard.infrastructure.market.binance_client import HistoricalMarketProviderError
+    sig = _signal(s, 40, activated=True)                             # market="Futures": no SPOT fallback
+    provider = _Provider(error=HistoricalMarketProviderError("down"))
+    results = SimulationCompletionService().sweep(s, now=PUB + 3 * M, provider=provider)
+    assert results == [{"signal_id": sig.id, "status": "PROVIDER_FAILED", "new_events": 0}]
+    assert [e.event_type for e in _events(s, sig.id)] == ["ACTIVATED"]
+
+
+def test_same_series_signals_share_one_grouped_fetch(s):
+    a = _signal(s, 50, activated=True)
+    b = _signal(s, 51)                                               # never pressed: its window starts at PUB
+    provider = _Provider([_c(PUB + 2 * M, 89, 95)])                  # stop for both
+    results = SimulationCompletionService().sweep(s, now=PUB + 3 * M, provider=provider)
+    assert {r["signal_id"] for r in results} == {a.id, b.id}
+    assert len(provider.calls) == 1                                  # grouped by (symbol, interval): one fetch
+    assert provider.calls[0]["start"] == PUB                         # the union window starts at the earliest need
+    assert [e.event_type for e in _events(s, a.id)] == ["ACTIVATED", "SL"]     # activated: the stop candle closes it
+    assert _events(s, b.id) == []                                    # pending: a stop before the entry is not a trade

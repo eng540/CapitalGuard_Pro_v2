@@ -318,6 +318,20 @@ def _follow_allowed(progression_items) -> bool:
     return lifecycle in _OPEN_LIFECYCLES
 
 
+def _complete_sim_offer_for_single_card(progression_items) -> dict | None:
+    """ق-9: the manual «إكمال المحاكاة الآن» choice, offered on exactly the cards whose simulation is still OPEN
+    (the same gate as «متابعة»). The offer stores the signal id so the press completes exactly what the card showed;
+    it is stored on the batch like watch_offer, and the press runs the same single-owner path as the hourly sweep."""
+    if not _follow_allowed(progression_items):
+        return None
+    item = list(progression_items)[0]
+    try:
+        signal_id = int(item.get("signal_id"))
+    except (TypeError, ValueError):
+        return None
+    return {"signal_id": signal_id}
+
+
 _FAILED_SIMULATION_STATUSES = {"REVIEW_REQUIRED", "REPLAY_FAILED", "FAILED", "PROGRESSION_FAILED", "NOT_MATERIALIZED"}
 
 
@@ -798,6 +812,11 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     allowed_actions = ["EDIT", "DISMISS"]
                     if batch:
                         batch.metadata_json = {**dict(batch.metadata_json or {}), "edit_offer": edit_offer}
+            complete_offer = _complete_sim_offer_for_single_card(progression_items)
+            if complete_offer is not None:
+                allowed_actions = [*allowed_actions, "COMPLETE_SIM"]   # ق-9: the manual completion choice rides with whatever else the card offers
+                if batch:
+                    batch.metadata_json = {**dict(batch.metadata_json or {}), "complete_sim_offer": complete_offer}
             replay_completed = sum(
                 1 for item in progression_items
                 if str(item.get("replay_status") or "").upper()
@@ -1898,6 +1917,53 @@ async def confirm_deferred_follow(db_session, db_user, trade_id: int, batch_id: 
     return marker, state
 
 
+def _complete_sim_result_text(result: dict) -> str:
+    status = str(result.get("status") or "")
+    new_events = int(result.get("new_events") or 0)
+    if status == "CLOSED":
+        return f"✅ اكتملت المحاكاة حتى الإغلاق. أحداث جديدة: {new_events}."
+    if status == "ALREADY_CLOSED":
+        return "المحاكاة مغلقة أصلًا؛ لا حاجة للإكمال."
+    if status == "OPEN":
+        return f"أُكملت المحاكاة حتى الآن وما زالت مفتوحة. أحداث جديدة: {new_events}."
+    return "تعذر إكمال المحاكاة الآن."
+
+
+async def _complete_sim_press(query, context, db_session, db_user, batch_id: int) -> None:
+    """ق-9: the manual completion press. Runs the SAME single-owner path as the hourly sweep
+    (SimulationCompletionService.complete_one), under the batch row lock like the WATCH press.
+    The press is repeatable by design: while the simulation stays OPEN, a later press completes the new gap
+    (complete_one no-ops when there is nothing new, and answers ALREADY_CLOSED once a terminal event exists).
+    The latest outcome is recorded on the batch for observability; the batch status never changes.
+    Tradeoff, declared: the provider fetch runs inline while the batch lock is held (the same tradeoff the
+    WATCH press documents); the provider client's own timeout bounds it."""
+    from capitalguard.application.services.simulation_completion_service import SimulationCompletionService
+    batch = db_session.execute(
+        select(HistoricalImportBatch).where(HistoricalImportBatch.id == batch_id).with_for_update()
+    ).scalar_one_or_none()
+    if batch is None or not db_user or batch.requested_by_user_id != db_user.id:
+        await query.answer("تعذر تطبيق القرار", show_alert=True)
+        return
+    metadata = dict(batch.metadata_json or {})
+    offer = metadata.get("complete_sim_offer") or {}
+    signal_id = offer.get("signal_id")
+    if signal_id is None:
+        await query.answer("انتهت صلاحية البطاقة، أعد فتحها", show_alert=True)
+        return
+    now = datetime.now(timezone.utc)
+    try:
+        result = SimulationCompletionService().complete_one(db_session, signal_id=int(signal_id), now=now)
+    except Exception as exc:
+        log.warning("q9 manual completion failed for signal %s: %s", signal_id, type(exc).__name__)
+        db_session.rollback()
+        await query.answer("تعذر إكمال المحاكاة الآن", show_alert=True)
+        return
+    batch.metadata_json = {**metadata, "complete_sim_result": {**result, "at": now.isoformat()}}
+    # no explicit commit: the uow_transaction decorator commits this handler's transaction, so the new
+    # simulation events and the press record land in one commit (the same pattern as mark_retry_done).
+    await query.answer(_complete_sim_result_text(result), show_alert=True)
+
+
 async def _watch_press(query, context, db_session, db_user, batch_id: int) -> None:
     """M3 caller of the WATCH adapter from the historical result card. One press creates at most one WATCH row per batch:
     the batch row is locked, and the outcome is recorded on it so a second press (or a double tap) answers from the record.
@@ -2418,6 +2484,9 @@ async def historical_preview_decision_callback(update: Update, context: ContextT
         if action == "EDIT":
             await _edit_press(query, context, db_session, db_user, batch_id)
             return
+        if action == "COMPLETE_SIM":
+            await _complete_sim_press(query, context, db_session, db_user, batch_id)
+            return
         batch = HistoricalForwardingService().apply_preview_decision(
             db_session,
             batch_id=batch_id,
@@ -2801,6 +2870,8 @@ def register_historical_forwarding_handlers(application: Application):
     register_ai_retry_sweeper(application)
     from capitalguard.interfaces.telegram.historical_receipt_retry import register_receipt_retry_sweeper
     register_receipt_retry_sweeper(application)  # dark unless HISTORICAL_AI_RECEIPT_RETRY_ENABLED=1
+    from capitalguard.interfaces.telegram.simulation_completion_sweeper import register_simulation_completion_sweeper
+    register_simulation_completion_sweeper(application)  # ق-9: hourly, always on (no dark flag per the phase)
     conversation = ConversationHandler(
         entry_points=[
             CommandHandler("historical_forward_start", historical_forward_start_cmd),
