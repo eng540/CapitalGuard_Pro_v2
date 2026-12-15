@@ -1,4 +1,4 @@
-"""A Direct intake trace: a random receipt/reply reference, never a Telegram or provider identifier."""
+"""Trace one existing immediate private no-save reply, not staged or scheduled intake."""
 from __future__ import annotations
 
 import logging
@@ -22,13 +22,12 @@ _READER_FAILURES = frozenset({
 _READER_OUTCOMES = frozenset({
     "NON_SIGNAL", "PROVIDER_FAILURE", "AI_PARSED", "AI_UNVERIFIED", "TARGET_OBSERVATION", "CHART_LEVELS",
 })
-REF_FIELD = "forward_diagnostic_ref"
 
 
 class ForwardDiagnostic:
-    def __init__(self, *, channel_origin: bool):
-        self.ref = uuid4().hex
+    def __init__(self, *, channel_origin: bool, immediate: bool = True):
         self.channel_origin = channel_origin
+        self.immediate = immediate
         self.readers: dict[str, tuple[str, str]] = {}
 
     def read(self, modality: str, outcome, failure_class) -> None:
@@ -38,7 +37,7 @@ class ForwardDiagnostic:
             else ("NONE" if failure_class is None else "OTHER"),
         )
 
-    def emit(self, reason: str) -> None:
+    def _emit(self, ref: str, reason: str) -> None:
         text_outcome, text_failure = self.readers.get("text", ("NOT_RUN", "NONE"))
         image_outcome, image_failure = self.readers.get("image", ("NOT_RUN", "NONE"))
         if reason == "TEXT_READER_REFUSAL":
@@ -47,15 +46,17 @@ class ForwardDiagnostic:
             reason += "_" + image_failure
         try:
             log.info("historical_forward ref=%s reason=%s channel_origin=%s text=%s/%s image=%s/%s",
-                     self.ref, reason, self.channel_origin, text_outcome, text_failure, image_outcome, image_failure)
+                     ref, reason, self.channel_origin, text_outcome, text_failure, image_outcome, image_failure)
         except Exception:
             pass  # telemetry must not change the selected decision or its delivery
 
-    def suffix(self) -> str:
-        return "\nمرجع التشخيص: " + self.ref
-
     async def reply(self, message, text: str, reason: str) -> None:
-        self.emit(reason)  # selected outcome, not a claim that its reply was delivered
-        await message.reply_text(text + self.suffix(), reply_parameters=ReplyParameters(
-            message_id=message.message_id, allow_sending_without_reply=True,
-        ))
+        # The exact reference is in this one Telegram reply; no rows, duplicate replies,
+        # or deferred job bookkeeping. Leave an unsuccessful send uncorrelated.
+        ref = uuid4().hex if self.immediate else None
+        await message.reply_text(
+            text + ("\nمرجع التشخيص: " + ref if ref else ""),
+            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+        )
+        if ref:
+            self._emit(ref, reason)

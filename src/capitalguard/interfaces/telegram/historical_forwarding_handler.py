@@ -21,8 +21,8 @@ from capitalguard.application.services.closed_result import classify_closed_resu
 from capitalguard.application.services.frictionless_ingestion_service import (
     FrictionlessIngestionService,
 )
-from capitalguard.interfaces.telegram.historical_forward_diagnostic import ForwardDiagnostic, REF_FIELD
-from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
+from capitalguard.interfaces.telegram.historical_forward_diagnostic import ForwardDiagnostic
+from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, RETRY_STATE, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
 from capitalguard.application.services.historical_ai_routing import AI_PARSED, CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, TARGET_OBSERVATION, RoutingDecision, make_http_ai_call, route_image, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
 from capitalguard.application.services import market_entry as market_entry_mod
@@ -1417,7 +1417,10 @@ async def direct_historical_forward_handler(
         # A previous SINGLE transaction already owns this exact receiver update.
         # Do not read, stage, finalize or send a second result through Direct.
         return
-    diagnostic = ForwardDiagnostic(channel_origin=isinstance(details.get("origin"), MessageOriginChannel))
+    diagnostic = ForwardDiagnostic(
+        channel_origin=isinstance(details.get("origin"), MessageOriginChannel),
+        immediate=RETRY_STATE.get() is None,
+    )
     decision = None
     ai_url = None
     live_rec = None
@@ -1509,7 +1512,7 @@ async def direct_historical_forward_handler(
             # A suspect NOT_SIGNAL is a review notice, not a new recommendation. Nothing is staged, even with empty values.
             mark_retry_done(db_session)
             reasons = review_reasons_ar(live_rec)
-            await diagnostic.reply(message, "⚠️ تحتاج الرسالة مراجعة:\n" + "\n".join("• " + r for r in reasons) + "\nلم تُنشأ توصية ولم تُشغّل محاكاة.", "TEXT_REVIEW_REQUIRED")
+            await message.reply_text("⚠️ تحتاج الرسالة مراجعة:\n" + "\n".join("• " + r for r in reasons) + "\nلم تُنشأ توصية ولم تُشغّل محاكاة.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
             return
         if decision.stage and not (forwarded_input.metadata or {}).get("media") and _all_empty(decision.data):
             # Never save an extraction with nothing in it: it is "the reader did not read it", not a recommendation.
@@ -1560,7 +1563,7 @@ async def direct_historical_forward_handler(
                 except HistoricalSignalValidationError:
                     receipt = None  # existing identity/cap restriction; retain nothing
                 if receipt is not None:
-                    await _acknowledge_classified_analysis(db_session, message, diagnostic=diagnostic)
+                    await _acknowledge_classified_analysis(db_session, message)
                     return
             await _reject_unstaged(message, decision.outcome, decision.failure_class, diagnostic=diagnostic,
                                    diagnostic_reason="TEXT_READER_REFUSAL")
@@ -1633,8 +1636,7 @@ async def direct_historical_forward_handler(
                     if verdict_already_sent(db_session):
                         return
                     mark_retry_done(db_session)
-                    await diagnostic.reply(message, current_price_entry_review_text(image_result.get("data")),
-                                               "IMAGE_MARKET_ENTRY_UNAVAILABLE")
+                    await message.reply_text(current_price_entry_review_text(image_result.get("data")), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
                     return
     if details.get("source_chat_id") is None:
         # No verifiable channel origin: never stage (staging rejects it and the card came out empty). Show the reading.
@@ -1665,7 +1667,7 @@ async def direct_historical_forward_handler(
                                  stop_close=decision.data.get("stop_close"))
                     await _open_forward_editor(message, context, draft)
                     return
-            await diagnostic.reply(message, unverified_reading_text(reading), "SOURCE_ORIGIN_UNVERIFIED")
+            await message.reply_text(unverified_reading_text(reading), reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
         else:
             await _reject_unstaged(message, NON_SIGNAL, diagnostic=diagnostic,
                                    diagnostic_reason="SOURCE_ORIGIN_UNVERIFIED_NO_READING")
@@ -1702,7 +1704,6 @@ async def direct_historical_forward_handler(
     )
     if not created:
         return
-    receipt.metadata_json = {**(receipt.metadata_json or {}), REF_FIELD: diagnostic.ref}
     if decision is not None and decision.outcome == TARGET_OBSERVATION:
         from capitalguard.application.services.historical_channel_classification import TARGET_STUDY
         from capitalguard.application.services.historical_target_study_contract import validate_target_study_candidate
@@ -1720,8 +1721,7 @@ async def direct_historical_forward_handler(
         db_session.flush()
 
         async def present_target_study():
-            diagnostic.emit("TARGET_STUDY_RECEIPT")
-            await _queue_direct_intake_result(context, message, batch.id, diagnostic=diagnostic)
+            await _queue_direct_intake_result(context, message, batch.id)
 
         if not queue_telegram_after_commit(db_session, present_target_study):
             await present_target_study()
@@ -1793,28 +1793,25 @@ async def direct_historical_forward_handler(
     batch_id = batch.id
 
     async def present():
-        diagnostic.emit("DIRECT_STAGED_RECEIPT")
-        await _queue_direct_intake_result(context, message, batch_id, diagnostic=diagnostic)
+        await _queue_direct_intake_result(context, message, batch_id)
 
     if not queue_telegram_after_commit(db_session, present):
         await present()
 
 
-async def _acknowledge_classified_analysis(db_session, message, *, diagnostic=None):
+async def _acknowledge_classified_analysis(db_session, message):
     """This terminal receipt owns a post-commit reply, never the normal replay queue."""
     async def acknowledge():
-        text = "ℹ️ تحليل بلا أرقام. حُفظ معرّف الرسالة وتصنيفها فقط ضمن الدراسة، دون النص أو المحاكاة."
-        if diagnostic is not None:
-            await diagnostic.reply(message, text, "TEXT_ANALYSIS_CLASSIFIED_ONLY")
-        else:
-            await message.reply_text(text, reply_parameters=ReplyParameters(
-                message_id=message.message_id, allow_sending_without_reply=True,
-            ))
+        await message.reply_text(
+            "ℹ️ تحليل بلا أرقام. حُفظ معرّف الرسالة وتصنيفها فقط ضمن الدراسة، دون النص أو المحاكاة.",
+            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+        )
+
     if not queue_telegram_after_commit(db_session, acknowledge):
         await acknowledge()
 
 
-async def _queue_direct_intake_result(context, message, batch_id, *, diagnostic=None):
+async def _queue_direct_intake_result(context, message, batch_id):
     context.user_data[AUTO_BATCH_KEY] = batch_id
     _slots = _auto_slots(context)
     _slot = _slots.setdefault(batch_id, {})
@@ -1822,10 +1819,7 @@ async def _queue_direct_intake_result(context, message, batch_id, *, diagnostic=
     if not _slot.get("progress"):
         _slot["reply_to"] = message.message_id
         try:
-            progress = "📥 جارٍ استخراج القيم وتجهيز النتيجة…"
-            if diagnostic is not None:
-                progress += diagnostic.suffix()
-            progress_message = await message.reply_text(progress, reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+            progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
             _slot["progress"] = progress_message.message_id
         except Exception as exc:
             log.warning("Historical progress notice failed: error_type=%s", type(exc).__name__)

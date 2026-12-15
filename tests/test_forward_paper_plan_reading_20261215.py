@@ -7,7 +7,7 @@ import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select
@@ -16,7 +16,6 @@ from telegram import Chat, MessageOriginChannel
 from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalReplayRun, Recommendation
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.interfaces.telegram import historical_forwarding_handler as handler
-from capitalguard.interfaces.telegram.historical_forward_diagnostic import REF_FIELD
 
 
 PAPER_PLAN = "\n".join((
@@ -50,6 +49,8 @@ def model_service(monkeypatch):
 
 @pytest.mark.parametrize("text,model_output,verified,stages", [
     (PAPER_PLAN, MODEL_READING, True, True),
+    (PAPER_PLAN, MODEL_READING, True, "rollback"),
+    (PAPER_PLAN, {"error": "Could not recognize a valid signal"}, True, "scheduled"),
     (PAPER_PLAN, MODEL_READING, False, False),
     (PAPER_PLAN.replace("Entry: 45000", "Entry: at market"),
      {**MODEL_READING, "entry": None, "entry_kind": "MARKET"}, True, "pending"),
@@ -106,8 +107,31 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
         return reply.model_dump(mode="json")
 
     monkeypatch.setattr(handler, "make_http_ai_call", lambda *_, **__: reader)
+    core = unwrap(handler.direct_historical_forward_handler)
+
+    async def run_core():
+        token = handler.RETRY_STATE.set({"job_id": 700, "attempts": 2} if stages == "scheduled" else None)
+        try:
+            await core(update, context, db_session, owner)
+        finally:
+            handler.RETRY_STATE.reset(token)
+
     with caplog.at_level(logging.INFO, logger="uvicorn.error.capitalguard.forward_diagnostic"):
-        asyncio.run(unwrap(handler.direct_historical_forward_handler)(update, context, db_session, owner))
+        if stages == "rollback":
+            from capitalguard.infrastructure.db import uow
+
+            update.effective_message = message
+            update.effective_user = None
+            monkeypatch.setattr(uow, "SessionScoped", Mock(return_value=db_session))
+            monkeypatch.setattr(db_session, "commit", Mock(side_effect=RuntimeError("fixture commit failure")))
+            monkeypatch.setattr(handler, "queue_telegram_after_commit", uow.queue_telegram_after_commit)
+            with pytest.raises(RuntimeError, match="fixture commit failure"):
+                asyncio.run(uow.uow_transaction(core)(update, context, db_session=db_session, db_user=owner))
+        else:
+            asyncio.run(run_core())
+            if stages is True:
+                assert len(staged_payloads) == 1
+                asyncio.run(run_core())  # real duplicate receiver/receipt guard; no second presentation/token
     trace = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.capitalguard.forward_diagnostic"]
     assert all("BTCUSDT" not in row and str(source.id) not in row for row in trace)
     assert transport.await_count >= 1
@@ -115,7 +139,13 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
         assert call.args[2]["messages"][1]["content"] == text
     market_entry.assert_not_awaited()  # the original pre-entry source hold continues to prevent lookups
     market_snapshot.assert_not_awaited()  # this is an old forward, not a recent live snapshot
-    if stages == "pending":
+    if stages == "rollback":
+        assert db_session.scalar(select(HistoricalForwardReceipt)) is None
+        assert not trace
+        queue.assert_not_awaited()
+        message.reply_text.assert_awaited_once()
+        assert "مرجع التشخيص" not in message.reply_text.await_args.args[0]
+    elif stages == "pending":
         receipt = db_session.scalar(select(HistoricalForwardReceipt))
         assert receipt is not None and receipt.validation_status == "STAGED"
         assert "entry" not in receipt.metadata_json["decision_reading"]
@@ -123,7 +153,8 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
         assert receipt.metadata_json["semantic_projection"]["status"] != "SUCCESS"
         assert staged_payloads[0]["entry"] is None
         assert staged_payloads[0]["targets"][0]["pct_observed"] is False
-    elif stages:
+        assert "forward_diagnostic_ref" not in receipt.metadata_json and not trace
+    elif stages is True:
         assert staged_payloads[0]["targets"][0]["pct_observed"] is False  # no stage eligibility change
         receipt = db_session.scalar(select(HistoricalForwardReceipt))
         assert receipt is not None and receipt.source_chat_id == source.id and receipt.source_message_id == 87
@@ -141,10 +172,8 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
         assert projection["market_resolution"]["source"] == "EXPLICIT"
         assert receipt.metadata_json["ai_routing"]["resolution"] == "RESOLVED", receipt.metadata_json["ai_routing"]
         queue.assert_awaited_once()  # existing history workflow only; the test does not press any confirmation
-        ref = receipt.metadata_json[REF_FIELD]
-        assert re.fullmatch(r"[a-f0-9]{32}", ref) and queue.await_args.kwargs["diagnostic"].ref == ref
-        assert trace == [f"historical_forward ref={ref} reason=DIRECT_STAGED_RECEIPT channel_origin=True "
-                         "text=AI_PARSED/NONE image=NOT_RUN/NONE"]
+        assert "forward_diagnostic_ref" not in receipt.metadata_json and not trace
+        message.reply_text.assert_not_awaited()
     else:
         assert db_session.scalar(select(HistoricalForwardReceipt)) is None
         queue.assert_not_called()
@@ -153,13 +182,16 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
             message.reply_text.assert_awaited_once()
             reply = message.reply_text.await_args
             assert reply.kwargs["reply_parameters"].message_id == message.message_id
-            ref = reply.args[0].rsplit(" ", 1)[-1]
-            assert re.fullmatch(r"[a-f0-9]{32}", ref)
-            assert len(trace) == 1 and f"ref={ref} reason=TEXT_READER_REFUSAL_" in trace[0]
-            if model_output.get("message_kind") == "TEST" and model_output.get("entry"):
-                assert "TEXT_READER_REFUSAL_AI_NON_TRADE_TEST" in trace[0]
-            if "error" in model_output:
-                assert "TEXT_READER_REFUSAL_AI_NO_SIGNAL" in trace[0]
+            if stages == "scheduled":
+                assert "مرجع التشخيص" not in reply.args[0] and not trace
+            else:
+                ref = reply.args[0].rsplit(" ", 1)[-1]
+                assert re.fullmatch(r"[a-f0-9]{32}", ref)
+                assert len(trace) == 1 and f"ref={ref} reason=TEXT_READER_REFUSAL_" in trace[0]
+                if model_output.get("message_kind") == "TEST" and model_output.get("entry"):
+                    assert "TEXT_READER_REFUSAL_AI_NON_TRADE_TEST" in trace[0]
+                if "error" in model_output:
+                    assert "TEXT_READER_REFUSAL_AI_NO_SIGNAL" in trace[0]
         else:
             editor.assert_awaited_once()
             unverified_preview = editor.await_args.args[2]

@@ -2,6 +2,8 @@
 import asyncio
 import logging
 import re
+
+import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,7 +20,7 @@ def test_generic_no_save_words_are_unchanged_but_same_text_has_distinct_exact_tr
         message.reply_text.assert_awaited_once()
         reply = message.reply_text.await_args
         assert reply.kwargs["reply_parameters"].message_id == mid
-        return trace.ref, reply.args[0]
+        return reply.args[0].rsplit(" ", 1)[-1], reply.args[0]
 
     with caplog.at_level(logging.INFO, logger=diag.log.name):
         first, first_reply = asyncio.run(answer(226349, "NON_SIGNAL", "AI_NO_SIGNAL"))
@@ -33,3 +35,16 @@ def test_generic_no_save_words_are_unchanged_but_same_text_has_distinct_exact_tr
     assert f"ref={third} reason=TEXT_READER_REFUSAL_OTHER" in msg
     for private in ("226349", "226350", "226351", "fixture_private_outcome", "fixture_private_failure", "new_line"):
         assert private not in msg
+
+
+def test_immediate_transport_rejection_does_not_log_a_delivered_reference(caplog):
+    delivery = AsyncMock(side_effect=RuntimeError("fixture delivery failure"))
+    msg = SimpleNamespace(message_id=668899, reply_text=delivery)
+    diagnostic = diag.ForwardDiagnostic(channel_origin=True)
+    diagnostic.read("text", "NON_SIGNAL", "AI_NO_SIGNAL")
+    with caplog.at_level(logging.INFO, logger=diag.log.name):
+        with pytest.raises(RuntimeError, match="fixture delivery failure"):
+            asyncio.run(_reject_unstaged(msg, "NON_SIGNAL", diagnostic=diagnostic,
+                                         diagnostic_reason="TEXT_READER_REFUSAL"))
+    delivery.assert_awaited_once()
+    assert not [r for r in caplog.records if r.name == diag.log.name]
