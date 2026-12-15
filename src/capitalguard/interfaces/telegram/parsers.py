@@ -58,16 +58,17 @@ def parse_number(token: str) -> Optional[Decimal]:
         log.debug("Failed to parse number (%s)", type(e).__name__)
         return None
 
-def parse_targets_list(tokens: List[str]) -> List[Dict[str, Any]]:
+def parse_targets_list(tokens: List[str], *, strict: bool = False) -> List[Dict[str, Any]]:
     """
     Parses a list of target tokens, e.g., ['60000@50', '62000'].
     Assigns 100% close percentage to the last target if no percentages are specified.
+    In strict mode an invalid submitted row must be corrected, never dropped or reallocated.
     """
     parsed_targets = []
     if not tokens:
         return parsed_targets
         
-    for token in tokens:
+    for index, token in enumerate(tokens, 1):
         if not token or not token.strip():
             continue
             
@@ -79,10 +80,14 @@ def parse_targets_list(tokens: List[str]) -> List[Dict[str, Any]]:
                     price_str, close_pct_str = parts[0].strip(), "0"
                 else:
                     price_str, close_pct_str = parts[0].strip(), parts[1].strip().replace('%','')
+                    if strict and not close_pct_str:
+                        raise ValueError('missing target percentage')
 
             price = parse_number(price_str)
             close_pct = parse_number(close_pct_str) if close_pct_str else Decimal("0")
 
+            if strict and (price is None or price <= 0 or close_pct is None or close_pct > 100):
+                raise ValueError('invalid target price or percentage')
             # ✅ THE FIX: price must be > 0, but close_pct can be >= 0
             if price is not None and price > 0 and close_pct is not None:
                 parsed_targets.append({
@@ -93,6 +98,8 @@ def parse_targets_list(tokens: List[str]) -> List[Dict[str, Any]]:
                  log.warning("Ignoring invalid target price")
                 
         except Exception as e:
+            if strict:
+                raise ValueError(f"Target {index} must have a positive price and a valid percentage.") from None
             log.warning("Failed to parse target token (%s)", type(e).__name__)
             continue
 
