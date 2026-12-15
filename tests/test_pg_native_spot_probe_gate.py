@@ -263,7 +263,12 @@ async def test_committed_private_web_breakout_reaches_existing_sequence_writer_w
     @asynccontextmanager
     async def connect(url, **kwargs):
         assert url == live.WS
-        yield Socket()
+        socket = Socket()
+        socket.closed = False
+        try:
+            yield socket
+        finally:
+            socket.closed = True
 
     def response(req):
         assert req.url.params['symbol'] == 'BTCUSDT'
@@ -328,9 +333,12 @@ async def test_committed_private_web_breakout_reaches_existing_sequence_writer_w
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('uncertainty', [None, 'open_transport', 'pending_writer', 'sql_unconfirmed'])
+@pytest.mark.parametrize('uncertainty, malformed', [
+    (None, True), ('open_transport', True), ('pending_writer', True), ('sql_unconfirmed', True),
+    ('open_transport', False), ('pending_writer', False), ('sql_unconfirmed', False),
+])
 async def test_verified_unconfirmed_probe_releases_only_settled_gate_and_next_cycle_writes_fence(
-    gate, factory, monkeypatch, uncertainty,
+    gate, factory, monkeypatch, uncertainty, malformed,
 ):
     import json
     from contextlib import asynccontextmanager
@@ -372,7 +380,9 @@ async def test_verified_unconfirmed_probe_releases_only_settled_gate_and_next_cy
                         dispatch._writer = pending
                     elif uncertainty == 'sql_unconfirmed':
                         note(Write.SQL_UNCONFIRMED)
-                    return 'malformed-after-corroboration'
+                    if malformed:
+                        return 'malformed-after-corroboration'
+                # End the extension normally, so _observe returns its verified page.
                 raise TimeoutError
             return json.dumps({'e': 'trade', 's': 'BTCUSDT', 't': seq, 'T': epoch + seq, 'p': samples[seq]})
 

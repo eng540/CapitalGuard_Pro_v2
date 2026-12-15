@@ -54,11 +54,14 @@ class ProbeTrace:
         # Only after the corroborating REST stream has fully exited.
         self._verified_socket = socket
 
-    def settled_transport_and_write(self):
-        socket = self._verified_socket
-        # A failed or interrupted close without a closed protocol is not proof.
-        if socket is None or getattr(socket, 'closed', None) is not True:
-            return False
+    def has_verified_transport(self):
+        return self._verified_socket is not None
+
+    def verified_transport_settled(self):
+        # If sampled, a context unwinding without a closed protocol is not proof.
+        return self._verified_socket is None or getattr(self._verified_socket, 'closed', None) is True
+
+    def write_settled(self):
         with self._lock:
             return not self._write_unconfirmed
 

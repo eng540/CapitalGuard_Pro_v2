@@ -27,7 +27,12 @@ async def test_public_spot_probe_has_no_execution_authority(monkeypatch, fault):
             if fault == 'ws_duplicate':
                 headers = Headers([('Retry-After', '180'), ('Retry-After', '60')])
             raise live.websockets.InvalidStatusCode(429 if fault == 'ws_throttled' else 418, headers)
-        yield Socket()
+        socket = Socket()
+        socket.closed = False
+        try:
+            yield socket
+        finally:
+            socket.closed = True
 
     def response(request):
         assert request.method == 'GET' and str(request.url).startswith(live.REST + '?')

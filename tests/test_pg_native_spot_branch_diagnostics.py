@@ -68,7 +68,12 @@ def test_fault_diagnosis(factory, monkeypatch, caplog, scenario):
                 v=next(it,None)
                 if v is None: raise TimeoutError
                 return json.dumps(v)
-        yield Socket()
+        socket = Socket()
+        socket.closed = False
+        try:
+            yield socket
+        finally:
+            socket.closed = True
     def mock_rest(request):
         assert request.method=='GET' and request.url.params['symbol']=='BTCUSDT'
         requested=first if stage_state['phase']==0 else rest
@@ -80,7 +85,7 @@ def test_fault_diagnosis(factory, monkeypatch, caplog, scenario):
             with factory() as s:
                 assert s.get(Recommendation,rid).native_entry_progress['sequence_fence']['point']['sequence']==10
             stage_state['phase']=1; refuse[0]=scenario=='writer_refused'
-            assert await owner.probe_once(client) == (scenario not in ('receipt_mismatch','wrong_pair','gap'))
+            assert await owner.probe_once(client) == (scenario not in ('receipt_mismatch','wrong_pair','gap','writer_rollback','commit_ack_lost'))
     with caplog.at_level(logging.INFO, logger=live._log.name):
         asyncio.run(exercise())
     counted = [row.message for row in caplog.records if 'native_spot observation counted' in row.message]
@@ -94,6 +99,8 @@ def test_fault_diagnosis(factory, monkeypatch, caplog, scenario):
         'qualified_touch': 'entry_match=exact_touch_staged',
     }[scenario]
     assert expected_label in terminal
+    if scenario in ('writer_rollback', 'commit_ack_lost'):
+        assert 'match=0 result=observation_unconfirmed finish=not_attempted receipt=verified+unconfirmed' in terminal
     assert ('activation_commit_confirmed' in terminal) == scenario.startswith('qualified')
     assert 'synthetic-claim' not in terminal and rev not in terminal
     assert '1797182130123' not in terminal
