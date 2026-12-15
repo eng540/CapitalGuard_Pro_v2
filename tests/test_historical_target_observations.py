@@ -140,7 +140,7 @@ def test_actual_handler_measures_authorized_target_terms_on_existing_or_auto_ope
     else:
         assert receipt.batch_id == batch.id
     assert receipt.metadata_json["target_observation_terms"] == candidate
-    transport.assert_called_once_with("https://fixture.test", owner.id, ai_only=True, historical_study=True)
+    transport.assert_called_once_with("https://fixture.test", owner.id, ai_only=True, historical_study=True, direct_historical_text=True)
     materialize.assert_not_awaited()
     output.assert_awaited_once()
 

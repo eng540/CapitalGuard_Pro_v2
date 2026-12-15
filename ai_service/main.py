@@ -126,7 +126,7 @@ async def parse_trade_text(request: ParseRequest):
     log.info("Received text parse request user_id=%s chars=%s", request.user_id, len(request.text))
     try:
         manager = ParsingManager(user_id=request.user_id, text=request.text, ai_only=request.ai_only,
-                                 historical_study=request.historical_study)
+                                 historical_study=request.historical_study, direct_historical_text=request.direct_historical_text)
         result_dict = await manager.analyze()
         
         if result_dict.get("status") == "success":
