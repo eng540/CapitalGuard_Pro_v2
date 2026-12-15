@@ -162,6 +162,21 @@ def _h(value) -> str:
     return html.escape(str(value if value is not None else ""))
 
 
+_BASIS_ACTIVATION_TEXT = {"NONE": "غير مخزن", "ZERO_OR_INVALID": "صفر أو غير صالح", "STORED": "مخزن"}
+_BASIS_PATH_TEXT = {
+    "LEGACY": "قياسي",
+    "NATIVE_WEIGHTED": "دليل عائد أصيل موزون صالح",
+    "NATIVE_INCOMPLETE_ACCOUNTING": "دليل العائد الأصيل غير كافٍ",
+}
+
+
+def _basis_flags_line(flags: dict) -> str:
+    """One line of non-sensitive basis flags (prospective diagnostic, not a PnL statement)."""
+    activation = _BASIS_ACTIVATION_TEXT.get(flags.get("activation_price_flag"), "غير معروف")
+    path = _BASIS_PATH_TEXT.get(flags.get("result_path"), "غير معروف")
+    return f"🧭 تشخيص أساس النتيجة: {path} · سعر التفعيل: {activation}"
+
+
 # --- Commands ---
 
 @uow_transaction
@@ -622,16 +637,25 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         return
     audit_service = get_service(context, "audit_service", AuditService)
     try:
+        basis_flags = None
         if db_user.user_type == UserType.ANALYST:
-            events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
+            if getattr(getattr(update, "effective_chat", None), "type", None) == "private":
+                events, basis_flags = audit_service.get_recommendation_events_with_basis_for_user(
+                    record_id, str(db_user.telegram_user_id), session=db_session,
+                )
+            else:
+                events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
             title = f"📜 Recommendation #{record_id} Events"
         else:
             events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
             title = f"📜 UserTrade #{record_id} Events"
+        basis_line = _basis_flags_line(basis_flags) if basis_flags else None
         if not events:
-            await update.message.reply_html(f"{title}\nلا توجد أحداث مسجلة بعد.")
+            await update.message.reply_html(f"{title}\nلا توجد أحداث مسجلة بعد." + (f"\n{basis_line}" if basis_line else ""))
             return
         lines = [f"<b>{title}</b>"]
+        if basis_line:
+            lines.append(basis_line)
         for event in events:
             mode = (event.get("data") or {}).get("mode") or "SYSTEM"
             lines.append(f"• <b>{_h(event['type'])}</b> · {_h(mode)} · {_h(event['timestamp'])}")

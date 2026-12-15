@@ -39,10 +39,10 @@ class _Msg:
         self.sent.append(text)
 
 
-async def _run(c, monkeypatch, session, user, arg):
+async def _run(c, monkeypatch, session, user, arg, chat_type="private"):
     monkeypatch.setattr(c, "get_service", lambda *a, **k: AuditService(RecommendationRepository(), UserRepository))
     msg = _Msg()
-    await inspect.unwrap(c.events_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[arg]), db_session=session, db_user=user)
+    await inspect.unwrap(c.events_cmd)(types.SimpleNamespace(message=msg, effective_chat=types.SimpleNamespace(type=chat_type)), types.SimpleNamespace(args=[arg]), db_session=session, db_user=user)
     return "\n".join(msg.sent)
 
 
@@ -130,3 +130,24 @@ async def test_usage_text_prefers_the_displayed_reference(registry, monkeypatch)
     msg = _Msg()
     await inspect.unwrap(c.events_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]), db_session=object(), db_user=types.SimpleNamespace(user_type=UserType.ANALYST, telegram_user_id=1, id=1))
     assert "R-000013" in msg.sent[0] and "المعرّف الداخلي" in msg.sent[0]
+
+
+async def test_basis_flags_only_in_the_owning_analysts_private_chat(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+    s = registry()
+    rec, owner = _analyst(s, 8110)
+    rec.native_order_kind = "LIMIT"
+    rec.native_acceptance_revision = "synthetic-private-revision"
+    rec.entry_activation_price = Decimal("0")
+    s.commit()
+    ref = rec.public_ref
+    other = UserRepository(s).find_or_create(telegram_id=8111, first_name="O")
+    other.user_type = UserType.ANALYST
+    s.commit()
+    own = await _run(c, monkeypatch, s, owner, ref)
+    assert "دليل العائد الأصيل غير كافٍ" in own and "صفر أو غير صالح" in own
+    assert "synthetic-private-revision" not in own
+    group = await _run(c, monkeypatch, s, owner, ref, chat_type="group")
+    assert "CREATED_PENDING" in group and "تشخيص أساس النتيجة" not in group
+    denied = await _run(c, monkeypatch, s, other, ref)
+    assert "لم أجد" in denied and "تشخيص أساس النتيجة" not in denied
