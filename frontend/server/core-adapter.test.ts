@@ -66,6 +66,18 @@ describe("CapitalGuard Core adapter", () => {
     expect(payload).toMatchObject({ symbol: "BTCUSDT" });
   });
 
+  it("uses the existing price URL with an explicit market for the analyst workspace", async () => {
+    let requestUrl = "";
+    const fakeFetch = async (input: string | URL | Request) => {
+      requestUrl = String(input);
+      return new Response(JSON.stringify({ status: "display_only", price: null, display_price: 104 }), { status: 200 });
+    };
+    const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "synthetic-service-key" };
+    const result = await coreGetPrice("BTCUSDT", fakeFetch as typeof fetch, env, "Spot");
+    expect(requestUrl).toBe("https://core.example/api/webapp/price?symbol=BTCUSDT&market=Spot&quote_scope=venue");
+    expect(result).toMatchObject({ status: "display_only", price: null });
+  });
+
   it("returns stable timeout and unavailable errors for Core read calls", async () => {
     const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "private-service-key", CAPITALGUARD_CORE_TIMEOUT_MS: "100" };
     const hangingFetch = async (_input: string | URL | Request, init?: RequestInit) => {

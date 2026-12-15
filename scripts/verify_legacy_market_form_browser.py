@@ -93,8 +93,10 @@ class CDP:
             path.write_bytes(base64.b64decode(result['data']))
 
 
-def quote(symbol, market, value, scope='venue_only'):
-    return dict(symbol=symbol, market=market, price=value, source=scope,
+def quote(symbol, market, value, scope='venue_only', remaining_ms=2500):
+    return dict(symbol=symbol, market=market, price=value, source=scope, clock_basis='venue',
+                observed_at='2026-01-01T00:00:00+00:00' if value is not None else None,
+                remaining_ms=remaining_ms if value is not None else 0,
                 status='available' if value is not None else 'unavailable')
 
 
@@ -103,7 +105,9 @@ async def run(chrome, capture):
     Fixture.requests.clear()
     Fixture.posts.clear()
     Fixture.quotes.extend([quote('BTCUSDT', 'Futures', 88, 'aggregate'), quote('BTCUSDT', 'Spot', 104),
-                           quote('ETHUSDT', 'Spot', 108), quote('SOLUSDT', 'Spot', None)])
+                           quote('ETHUSDT', 'Spot', 108), {**quote('SOLUSDT', 'Spot', None),
+                               'status':'display_only', 'clock_basis':'local_receipt', 'display_price':19,
+                               'received_at':'2026-01-01T00:00:00Z', 'remaining_ms':2500}])
     origin = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
     server = Thread(target=origin.serve_forever, daemon=True)
     server.start()
@@ -150,6 +154,14 @@ async def run(chrome, capture):
                     await asyncio.sleep(.1)
                 assert len(Fixture.posts) == 1 and Fixture.posts[0]['entry'] == 0
                 assert Fixture.posts[0]['targets_raw'] == '152.00@100'
+                await cdp.until("document.querySelector('#livePrice').innerText === 'N/A' && document.querySelector('#submitBtn').disabled")
+                await cdp.js("calcRR(2); publish();")
+                assert await cdp.js("document.querySelectorAll('.tp-price')[1].value") == '152.00'
+                assert await cdp.js("document.querySelector('#riskLabel').textContent") == 'Risk unavailable'
+                assert len(Fixture.posts) == 1 and len(Fixture.requests) == 2
+                assert await cdp.js("document.querySelectorAll('.target-row')[1].classList.contains('error') && [...document.querySelectorAll('[data-venue-calc]')].every(x => x.getAttribute('aria-disabled')==='true')")
+                await cdp.screenshot(capture / 'legacy-market-expired-fixture.png' if capture else None)
+
 
                 await cdp.js("document.querySelector('#asset').value='ETHUSDT'; document.querySelector('#asset').dispatchEvent(new Event('input'))")
                 await cdp.until("document.querySelector('#livePrice').innerText === '108'")
@@ -160,13 +172,25 @@ async def run(chrome, capture):
                     if len(Fixture.requests) == 4:
                         break
                     await asyncio.sleep(.1)
+                await cdp.until("document.querySelector('#livePrice').innerText.includes('display only')")
+                await cdp.js("calcRR(2); publish();")
+                assert await cdp.js("document.querySelector('#submitBtn').disabled && getBasePrice() === 0")
+                assert len(Fixture.posts) == 1
+                await cdp.call('Emulation.setDeviceMetricsOverride', width=390, height=850, deviceScaleFactor=1, mobile=True)
+                assert await cdp.js("document.querySelector('#priceCaption').textContent === 'PRICE OBSERVATION'")
+                assert await cdp.js("getComputedStyle(document.querySelector('#submitBtn')).position === 'static'")
+                assert await cdp.js("document.querySelector('#submitBtn').getBoundingClientRect().top > document.querySelector('.smart-chips').getBoundingClientRect().bottom")
+                assert await cdp.js("document.querySelector('#asset').getBoundingClientRect().right < document.querySelector('#livePrice').getBoundingClientRect().left")
+                await cdp.screenshot(capture / 'legacy-spot-receipt-display-only.png' if capture else None)
+                await cdp.js("window.scrollTo(0,document.querySelector('.smart-chips').getBoundingClientRect().top - 130)")
+                await cdp.screenshot(capture / 'legacy-spot-no-controls-overlap.png' if capture else None)
                 await cdp.until("document.querySelector('#livePrice').innerText === 'N/A'")
                 assert await cdp.js("document.querySelector('#submitBtn').disabled") and len(Fixture.posts) == 1
                 assert Fixture.requests == [
                     {'symbol':[symbol], 'market':[market], 'quote_scope':['venue']}
                     for symbol, market in [('BTCUSDT','Futures'),('BTCUSDT','Spot'),('ETHUSDT','Spot'),('SOLUSDT','Spot')]
                 ]
-                print('Local Chrome: aggregate and missing quotes block calculation and submission, Spot quote works, stale targets do not cross scope, original create payload unchanged.')
+                print('Local Chrome: fresh timed Spot works, quote expires without polling, calc and POST stop on expiry, stale targets remain reviewable, and MARKET uses the existing guarded server path.')
         finally:
             browser.terminate()
             browser.wait(timeout=10)

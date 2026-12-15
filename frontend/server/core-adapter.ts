@@ -247,8 +247,8 @@ function query(path: string, params: Record<string, string>) {
   return `${path}?${search.toString()}`;
 }
 
-export async function coreGetPrice(symbol: string, fetchImpl: typeof fetch = fetch, env = process.env) {
-  return coreReadOnlyFetch(query("/api/webapp/price", { symbol }), {}, fetchImpl, env);
+export async function coreGetPrice(symbol: string, fetchImpl: typeof fetch = fetch, env = process.env, market?: "Spot" | "Futures") {
+  return coreReadOnlyFetch(query("/api/webapp/price", market ? { symbol, market, quote_scope: "venue" } : { symbol }), {}, fetchImpl, env);
 }
 
 export async function coreGetSignal(recId: number, fetchImpl: typeof fetch = fetch, env = process.env) {

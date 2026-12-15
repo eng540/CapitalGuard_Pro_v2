@@ -194,7 +194,7 @@ export const capitalguardRouter = router({
   smartAnalyze: protectedProcedure.input(smartAnalysisInput).mutation(async ({ input }) => analyzeForwardText(input.text)),
   core: router({
     health: protectedProcedure.query(() => probeCoreHealth()),
-    price: protectedProcedure.input(z.object({ symbol: z.string().trim().min(3).max(24).regex(/^[A-Z0-9]+$/) })).query(({ input }) => coreGetPrice(input.symbol)),
+    price: protectedProcedure.input(z.object({ symbol: z.string().trim().min(3).max(24).regex(/^[A-Z0-9]+$/), market: z.enum(["Spot", "Futures"]).optional() })).query(({ input }) => coreGetPrice(input.symbol, undefined, undefined, input.market)),
     signal: protectedProcedure.input(z.object({ recId: z.number().int().positive() })).query(({ input }) => coreGetSignal(input.recId)),
     traderSnapshot: protectedProcedure.query(({ ctx }) => coreGetTraderReadModel(telegramIdFromWebSession(ctx.user.openId))),
   }),

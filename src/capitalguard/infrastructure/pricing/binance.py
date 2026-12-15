@@ -18,9 +18,14 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Optional, Dict, ClassVar
 
 import httpx
+from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
+from capitalguard.infrastructure.market.market_venue import FUTURES
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -29,6 +34,13 @@ BINANCE_SPOT_TICKER = "https://api.binance.com/api/v3/ticker/price"
 BINANCE_FUT_TICKER  = "https://fapi.binance.com/fapi/v1/ticker/price"
 
 BINANCE_BLOCKED_CODES = {418, 429, 451, 403}  # 418=IP Ban, 429=Rate Limit, 451=Geo-Block, 403=Forbidden
+
+
+@dataclass(frozen=True)
+class SpotReceiptQuote:
+    symbol: str
+    price: Decimal
+    received_at: datetime
 
 
 class BinancePricing:
@@ -51,21 +63,11 @@ class BinancePricing:
         return cls._client
 
     @classmethod
-    async def get_price(
-        cls,
-        symbol: str,
-        spot: bool = True,
-        timeout: float = 4.0,
-    ) -> Optional[float]:
-        """✅ ASYNC: جلب سعر رمز واحد — Global Client."""
+    async def _request_symbol_ticker(cls, symbol: str, spot: bool, timeout: float) -> Optional[dict]:
+        """One request to the existing endpoint, without interpreting observation provenance."""
         url = BINANCE_SPOT_TICKER if spot else BINANCE_FUT_TICKER
         try:
-            client = cls._get_client()
-            r = await client.get(
-                url,
-                params={"symbol": symbol.upper()},
-                timeout=timeout,
-            )
+            r = await cls._get_client().get(url, params={"symbol": symbol.upper()}, timeout=timeout)
             if r.status_code in BINANCE_BLOCKED_CODES:
                 log.warning("Binance REST blocked for %s (HTTP %s).", symbol, r.status_code)
                 return None
@@ -73,21 +75,68 @@ class BinancePricing:
                 log.warning("Binance price fetch failed for %s: %s", symbol, r.text[:200])
                 return None
             data = r.json()
-            price_val = data.get("price")
-            if price_val is not None:
-                return float(price_val)
-            log.warning("Binance price for %s: no 'price' key. Response: %s", symbol, data)
-            return None
+            return data if isinstance(data, dict) else None
         except httpx.TimeoutException:
             log.warning("Binance REST timeout for %s", symbol)
-            return None
         except httpx.RequestError as e:
             log.error("Binance REST request error for %s (%s)", symbol, type(e).__name__)
-            cls._client = None  # أعد الإنشاء في الطلب التالي
-            return None
+            cls._client = None
         except Exception as e:
-            log.warning("Binance REST unexpected error for %s (%s)", symbol, type(e).__name__)
+            log.warning("Binance REST unexpected error for %s: %s", symbol, type(e).__name__)
+        return None
+
+    @classmethod
+    async def get_price(cls, symbol: str, spot: bool = True, timeout: float = 4.0) -> Optional[float]:
+        """Unchanged scalar contract for existing callers, independently of timestamps."""
+        data = await cls._request_symbol_ticker(symbol, spot, timeout)
+        if data is None:
             return None
+        try:
+            value = data.get("price")
+            if value is not None:
+                return float(value)
+            log.warning("Binance price for %s: no 'price' key. Response: %s", symbol, data)
+        except (TypeError, ValueError, OverflowError) as exc:
+            log.warning("Binance REST unexpected error for %s: %s", symbol, type(exc).__name__)
+        return None
+
+    @classmethod
+    async def get_timed_futures_price(cls, symbol: str, timeout: float = 4.0) -> Optional[CardObservedQuote]:
+        """The same one-symbol Futures request, keeping Binance's transaction timestamp.
+
+        Never call Spot here: the existing Spot response does not contain trade time.
+        The final caller gates age, so a delayed response cannot rebase the observation.
+        """
+        data = await cls._request_symbol_ticker(symbol, False, timeout)
+        if not data or data.get("symbol") != symbol.upper() or type(data.get("time")) is not int or data["time"] <= 0:
+            return None
+        if not isinstance(data.get("price"), str):
+            return None
+        try:
+            observed = datetime.fromtimestamp(data["time"] / 1000, timezone.utc)
+            price = Decimal(data["price"])
+        except (InvalidOperation, ValueError, OverflowError, OSError):
+            return None
+        if not price.is_finite() or price <= 0:
+            return None
+        return CardObservedQuote(symbol.upper(), FUTURES, 'BINANCE_REST', price, observed)
+
+    @classmethod
+    async def get_spot_display_price(cls, symbol: str, timeout: float = 4.0) -> Optional[SpotReceiptQuote]:
+        """Display only. This endpoint's scalar price does not prove transaction time."""
+        data = await cls._request_symbol_ticker(symbol, True, timeout)
+        received_at = datetime.now(timezone.utc)
+        if not data or data.get("symbol") != symbol.upper() or "time" in data or "timestamp" in data:
+            return None  # Never reinterpret a present timestamp as untimed.
+        if not isinstance(data.get("price"), str):
+            return None
+        try:
+            price = Decimal(data["price"])
+        except InvalidOperation:
+            return None
+        if not price.is_finite() or price <= 0:
+            return None
+        return SpotReceiptQuote(symbol.upper(), price, received_at)
 
     @classmethod
     async def get_all_prices(

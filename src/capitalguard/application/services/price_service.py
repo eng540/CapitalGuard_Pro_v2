@@ -47,8 +47,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 from capitalguard.infrastructure.cache import InMemoryCache
+from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.infrastructure.market.market_venue import SPOT, venue_for_market
-from capitalguard.infrastructure.pricing.binance import BinancePricing
+from capitalguard.infrastructure.pricing.binance import BinancePricing, SpotReceiptQuote
 from capitalguard.infrastructure.pricing.coingecko_client import CoinGeckoClient
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -148,6 +149,37 @@ class PriceService:
     # ─────────────────────────────────────────────────────────────
     # Public API
     # ─────────────────────────────────────────────────────────────
+
+    async def get_timed_futures_quote(self, symbol: str, *, cached_only: bool = False) -> Optional[CardObservedQuote]:
+        """Opt-in only. Bound sequential REST calls without renewing the venue timestamp.
+
+        This is not a shared single-flight claim and does not update the scalar cache used by Core.
+        The browser-facing reader independently checks the original timestamp on every response.
+        """
+        if os.getenv("MARKET_DATA_PROVIDER", "binance").lower() != "binance":
+            return None
+        normalized = self._normalize_symbol(symbol)
+        key = f"price:venue-observed:futures:{normalized}"
+        cached = price_cache.get(key)
+        if cached is not None:
+            return cached if isinstance(cached, CardObservedQuote) else None
+        if cached_only:
+            return None
+        quote = await BinancePricing.get_timed_futures_price(normalized)
+        price_cache.set(key, quote if quote is not None else False, ttl_seconds=10)
+        return quote
+
+    async def get_spot_display_quote(self, symbol: str) -> Optional[SpotReceiptQuote]:
+        if os.getenv("MARKET_DATA_PROVIDER", "binance").lower() != "binance":
+            return None
+        normalized = self._normalize_symbol(symbol)
+        key = f"price:spot-display-receipt:{normalized}"
+        cached = price_cache.get(key)
+        if cached is not None:
+            return cached if isinstance(cached, SpotReceiptQuote) else None
+        quote = await BinancePricing.get_spot_display_price(normalized)
+        price_cache.set(key, quote if quote is not None else False, ttl_seconds=10)
+        return quote
 
     async def get_cached_price(
         self,
