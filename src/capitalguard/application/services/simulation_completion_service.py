@@ -166,7 +166,7 @@ class SimulationCompletionService:
             try:
                 candles = self._fetch_gap(session, items[0][0], start=earliest, end=now, provider=provider)
             except Exception as exc:
-                log.warning("q9 sweep: provider failed for %s/%s: %s", _symbol, _market, exc)
+                log.warning("q9 sweep: provider failed for %s/%s: %s", _symbol, _market, type(exc).__name__)
                 results.extend({"signal_id": s.id, "status": "PROVIDER_FAILED", "new_events": 0} for s, _st in items)
                 continue
             for signal, start in items:
@@ -176,6 +176,6 @@ class SimulationCompletionService:
                     results.append(result)
                 except Exception as exc:
                     session.rollback()
-                    log.warning("q9 sweep: completion failed for signal %s: %s", signal.id, exc)
+                    log.warning("q9 sweep: completion failed for signal %s: %s", signal.id, type(exc).__name__)
                     results.append({"signal_id": signal.id, "status": "FAILED", "new_events": 0})
         return results

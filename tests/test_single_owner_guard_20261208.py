@@ -43,6 +43,7 @@ T = "interfaces/telegram/text_signal_handler.py"
 ROUTING = "application/services/historical_ai_routing.py"
 REPLAY = "application/services/historical_market_replay_service.py"
 LIFE = "application/services/lifecycle_service.py"
+SIM_COMPLETE = "application/services/simulation_completion_service.py"
 ADAPTER = "interfaces/telegram/presentation_adapter.py"
 
 # name -> (approved definitions, approved callers)
@@ -51,7 +52,7 @@ OWNERS = {
     "route_text_ai_first": ({ROUTING: 1}, {ROUTING: 1}),
     "route_text_ai_first_verified": ({ROUTING: 1}, {H: 1, T: 1, "application/services/historical_ai_shadow.py": 1}),
     # historical engine: one full evaluator
-    "replay_candles": ({REPLAY: 1}, {REPLAY: 4, LIFE: 1}),   # LIFE: the Follow gap fill (evaluate_follow_gap), the same evaluator, rolled back
+    "replay_candles": ({REPLAY: 1}, {REPLAY: 4, LIFE: 1, SIM_COMPLETE: 1}),   # LIFE: the Follow gap fill (evaluate_follow_gap), rolled back; SIM_COMPLETE: the ق-9 completion owner, the same evaluator, committing
     # PR3+M4: the second WATCH evaluator is deleted; a followed item adopts the historical run's boundary (no definition, no caller)
     "replay_watch_candles": ({}, {}),
     "replay_watch_item_async": ({}, {}),

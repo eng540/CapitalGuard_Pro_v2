@@ -1954,7 +1954,7 @@ async def _complete_sim_press(query, context, db_session, db_user, batch_id: int
     try:
         result = SimulationCompletionService().complete_one(db_session, signal_id=int(signal_id), now=now)
     except Exception as exc:
-        log.warning("q9 manual completion failed for signal %s: %s", signal_id, exc)
+        log.warning("q9 manual completion failed for signal %s: %s", signal_id, type(exc).__name__)
         db_session.rollback()
         await query.answer("تعذر إكمال المحاكاة الآن", show_alert=True)
         return

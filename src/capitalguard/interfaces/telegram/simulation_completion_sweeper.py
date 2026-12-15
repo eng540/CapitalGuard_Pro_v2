@@ -29,7 +29,7 @@ async def simulation_completion_sweep_callback(context) -> None:
     try:
         results = await asyncio.to_thread(_run_cycle)
     except Exception as exc:
-        log.warning("q9 simulation completion sweep failed: %s", exc)
+        log.warning("q9 simulation completion sweep failed: %s", type(exc).__name__)
         return
     closed = sum(1 for r in results if r.get("status") == "CLOSED")
     failed = sum(1 for r in results if r.get("status") in {"FAILED", "PROVIDER_FAILED"})
