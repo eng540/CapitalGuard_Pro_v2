@@ -22,6 +22,7 @@ from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandl
 
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .helpers import get_service
+from .handler_flow import EventsRouteStage, set_events_route_stage
 from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .auth import require_active_user, require_analyst_user
 from . import role_menu
@@ -625,15 +626,26 @@ def _resolve_events_target(session, user, raw):
     return session.execute(select(model.id).where(owner_col == user.id, cond).order_by(model.id).limit(1)).scalar_one_or_none()
 
 # ✅ RESTORED: Events Command
+async def _events_reply(message, text, *, result=False):
+    try:
+        await message.reply_html(text)
+    except Exception:
+        set_events_route_stage(EventsRouteStage.REPLY_FAILED)
+        raise
+    set_events_route_stage(EventsRouteStage.RESULT_ACCEPTED_BY_TELEGRAM if result
+                           else EventsRouteStage.STATUS_ACCEPTED_BY_TELEGRAM)
+
+
 @uow_transaction
 @require_active_user
 async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
+    set_events_route_stage(EventsRouteStage.AUTHORIZED_HANDLER_ENTERED)
     if not context.args:
-        await update.message.reply_html("الاستخدام: <code>/events R-000013</code> (المعرّف كما يظهر في البطاقة، وهو المفضّل). الرقم المجرّد هو المعرّف الداخلي.")
+        await _events_reply(update.message, "الاستخدام: <code>/events R-000013</code> (المعرّف كما يظهر في البطاقة، وهو المفضّل). الرقم المجرّد هو المعرّف الداخلي.")
         return
     record_id = _resolve_events_target(db_session, db_user, context.args[0])
     if record_id is None:
-        await update.message.reply_html("⚠️ لم أجد سجلاً بهذا المعرّف ضمن سجلاتك. استخدم المعرّف كما يظهر في البطاقة (مثل <code>R-000013</code> أو <code>REC-...</code>) أو الرقم.")
+        await _events_reply(update.message, "⚠️ لم أجد سجلاً بهذا المعرّف ضمن سجلاتك. استخدم المعرّف كما يظهر في البطاقة (مثل <code>R-000013</code> أو <code>REC-...</code>) أو الرقم.")
         return
     audit_service = get_service(context, "audit_service", AuditService)
     try:
@@ -651,7 +663,7 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
             title = f"📜 UserTrade #{record_id} Events"
         basis_line = _basis_flags_line(basis_flags) if basis_flags else None
         if not events:
-            await update.message.reply_html(f"{title}\nلا توجد أحداث مسجلة بعد." + (f"\n{basis_line}" if basis_line else ""))
+            await _events_reply(update.message, f"{title}\nلا توجد أحداث مسجلة بعد." + (f"\n{basis_line}" if basis_line else ""), result=True)
             return
         lines = [f"<b>{title}</b>"]
         if basis_line:
@@ -675,12 +687,17 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
             out += "\n" + line
         if omitted:
             out += marker
-        await update.message.reply_html(out)
+        await _events_reply(update.message, out, result=True)
     except ValueError as exc:
-        await update.message.reply_html(f"⚠️ {_h(_safe_value_error_text(exc, _EVENTS_ERROR_PATTERNS))}")
+        await _events_reply(update.message, f"⚠️ {_h(_safe_value_error_text(exc, _EVENTS_ERROR_PATTERNS))}")
     except Exception as exc:
-        log.error("Events command failed for user %s (%s)", db_user.id, type(exc).__name__)
-        await update.message.reply_html("⚠️ تعذر تحميل سجل الأحداث الآن. حاول مرة أخرى بعد لحظات.")
+        log.error("Events command failed (%s)", type(exc).__name__)
+        await _events_reply(update.message, "⚠️ تعذر تحميل سجل الأحداث الآن. حاول مرة أخرى بعد لحظات.")
+
+async def _dispatch_events(update, context):
+    set_events_route_stage(EventsRouteStage.DISPATCHED)
+    return await events_cmd(update, context)
+
 
 # ✅ IMPLEMENTED: Real CSV Export
 @uow_transaction
@@ -849,7 +866,7 @@ def register_commands(app: Application):
     app.add_handler(CommandHandler("channelportfolios", channel_portfolios_command_entry))
     app.add_handler(CommandHandler("portfolio", portfolio_webapp_handler))
     app.add_handler(CommandHandler("channels", channels_cmd))
-    app.add_handler(CommandHandler("events", events_cmd))
+    app.add_handler(CommandHandler("events", _dispatch_events))
     app.add_handler(CommandHandler("analyst_profile", analyst_profile_cmd))
     app.add_handler(CommandHandler("find_analysts", find_analysts_cmd))
     app.add_handler(CommandHandler("compare_analyst", compare_analyst_cmd))

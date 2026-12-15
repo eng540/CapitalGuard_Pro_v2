@@ -30,7 +30,7 @@ from telegram.ext import Application, ContextTypes, BasePersistence
 from capitalguard.config import settings, validate_r5_noncommercial_controls
 from capitalguard.boot import bootstrap_app, build_services
 from capitalguard.interfaces.telegram.handlers import register_all_handlers
-from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler
+from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler, track_private_events_dispatch
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
 from capitalguard.interfaces.api.routers import v1 as v1_router
@@ -745,7 +745,8 @@ async def telegram_webhook(
             if _prefix:
                 log.info("webhook: update kind=%s data_prefix=%s duplicate_skipped=False", _kind, _prefix)
             update = Update.de_json(data, ptb_app.bot)
-            await ptb_app.process_update(update)
+            with track_private_events_dispatch(update):
+                await ptb_app.process_update(update)
         except Exception as _e:
             log.error("Error processing Telegram update in webhook. (%s) kind=%s data_prefix=%s", type(_e).__name__, locals().get("_kind"), locals().get("_prefix"))
     return {"status": "ok"}
