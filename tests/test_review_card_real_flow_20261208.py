@@ -35,7 +35,7 @@ class FakeRedis:
     def hdel(self, n, k): self.h.get(n, {}).pop(k, None)
 
 
-def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, via_preview_clicks=False, stale_state=None):
+def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, via_editor=False, stale_state=None):
     builder = Application.builder().token("123456:TESTTOKEN")
     if persist:
         builder = builder.persistence(RedisPersistence(FakeRedis()))
@@ -44,7 +44,8 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
     now = datetime.now(timezone.utc)
     preview = tsh.new_preview_state("BTC long", {"asset": "BTCUSDT", "side": "LONG", "entry": Decimal("47000"),
                                                  "stop_loss": Decimal("46000"), "targets": [{"price": Decimal("48000")}]}, 5, now)
-    if not via_preview_clicks:
+    preview["card_message_id"] = 99
+    if not via_editor:
         preview.update(order_type="LIMIT", market="Futures")
     user, _ = base._wire(monkeypatch, db_session, app, preview)
     user.user_type = UserType.ANALYST
@@ -77,9 +78,19 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
             if stale_state is not None:  # a creation conversation left in some earlier state in this process
                 conv = next(h for h in app.handlers[0] if getattr(h, "name", None) == "recommendation_creation")
                 conv._conversations[(555, 555)] = stale_state
-            if via_preview_clicks:  # the user's exact sequence: Futures, MARKET, then create
-                await app.process_update(cb(app, 20, f"txtrec:mk:Futures:{preview['pid']}"))
-                await app.process_update(cb(app, 21, f"txtrec:ot:MARKET:{preview['pid']}"))
+            if via_editor:
+                old_token = preview["pid"]
+                await app.process_update(cb(app, 20, f"txtrec:ed:values:{old_token}"))
+                chat = Chat(id=555, type="private")
+                prompt = Message(message_id=99, date=now, chat=chat, from_user=User(id=1, first_name="b", is_bot=True))
+                reply = Message(message_id=100, date=now, chat=chat,
+                                from_user=User(id=555, first_name="T", is_bot=False), reply_to_message=prompt,
+                                text="market=Futures\norder_type=MARKET\ntargets=48000@100")
+                reply.set_bot(app.bot)
+                await app.process_update(Update(update_id=21, message=reply))
+                assert preview["pid"] != old_token and preview["market"] == "Futures" and preview["order_type"] == "MARKET"
+                assert [endpoint for endpoint, _ in calls].count("editMessageText") == 1
+                assert "rec_creation_draft" not in app.user_data[555]
             await app.process_update(cb(app, 2, f"txtrec:ok:{preview['pid']}"))
             token = app.user_data[555]["rec_creation_draft"]["token"][:12]
             calls.append(("MARK", "review"))
@@ -108,7 +119,7 @@ def test_a_failed_card_edit_alerts_instead_of_looking_dead(monkeypatch, db_sessi
 
 @pytest.mark.parametrize("action,expected", [("cancel", "إلغاء العملية"), ("add_notes", "أضف ملاحظاتك"), ("choose_channels", "اختر القنوات")])
 def test_review_buttons_after_choosing_futures_and_market_on_the_preview(monkeypatch, db_session, action, expected):
-    calls = _run(monkeypatch, db_session, True, action, via_preview_clicks=True)
+    calls = _run(monkeypatch, db_session, True, action, via_editor=True)
     edits = [d for e, d in calls if e == "editMessageText"]
     assert edits and expected in edits[0], calls
 
@@ -116,7 +127,7 @@ def test_review_buttons_after_choosing_futures_and_market_on_the_preview(monkeyp
 @pytest.mark.parametrize("state", [ch.SELECT_METHOD, ch.AWAIT_TEXT_INPUT, ch.AWAITING_ASSET, ch.AWAITING_SIDE, ch.AWAITING_TYPE,
                                    ch.AWAITING_PRICES, ch.AWAIT_SIGNAL_TEXT, ch.AWAITING_REVIEW, ch.AWAITING_NOTES, ch.AWAITING_CHANNELS])
 def test_review_buttons_work_whatever_creation_state_was_left_in_the_process(monkeypatch, db_session, state):
-    calls = _run(monkeypatch, db_session, True, "cancel", via_preview_clicks=True, stale_state=state)
+    calls = _run(monkeypatch, db_session, True, "cancel", via_editor=True, stale_state=state)
     edits = [d for e, d in calls if e == "editMessageText"]
     assert edits and "إلغاء العملية" in edits[0], (state, calls)
 

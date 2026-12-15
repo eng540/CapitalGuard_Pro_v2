@@ -31,11 +31,12 @@ def test_forward_card_has_follow_edit_cancel_and_no_publish_or_order_type_or_his
     assert not any(d.startswith(("txtrec:ok:", "txtrec:ot:", "txtrec:hist:")) for d in data)
 
 
-def test_typed_creation_has_no_simulation_and_keeps_approval():
+def test_typed_creation_has_one_values_editor_no_simulation_and_keeps_approval():
     p = fp(); p["source"] = None
     data = buttons(p)
-    assert any(d.startswith("txtrec:ok:") for d in data) and any(d.startswith("txtrec:ot:") for d in data)
-    assert not any(d.startswith(("txtrec:fw:", "txtrec:rr:", "txtrec:hist:")) for d in data)
+    assert any(d.startswith("txtrec:ok:") for d in data)
+    assert sum(d.startswith("txtrec:ed:values:") for d in data) == 1
+    assert not any(d.startswith(("txtrec:fw:", "txtrec:rr:", "txtrec:hist:", "txtrec:ot:", "txtrec:mk:")) for d in data)
     assert any("نوع الطلب" in b for b in tsh.preview_blockers(p))
 
 

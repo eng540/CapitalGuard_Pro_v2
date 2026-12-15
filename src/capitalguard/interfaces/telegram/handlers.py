@@ -52,7 +52,7 @@ def register_all_handlers(application: Application):
     register_forward_parsing_handlers(application) # (Group 1)
 
     from .text_signal_handler import register_text_signal_handlers
-    register_text_signal_handlers(application) # (Group 1: txtrec preview callbacks + field corrections)
+    register_text_signal_handlers(application) # (Group 1: preview callbacks, group -2: exact preview replies)
 
     # --- PRIORITY GROUP 1: STATELESS CALLBACK HANDLERS ---
     # (R2): This now *only* registers stateless navigation and
