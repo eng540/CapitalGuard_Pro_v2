@@ -119,6 +119,9 @@ class LiveSpotEvidenceOwner:
                 note(Receipt.WS_REST_UNVERIFIED)
                 return False
             note(Receipt.VERIFIED)
+            trace = _ACTIVE.get()
+            if trace is not None:
+                trace.mark_verified_socket(ws)
             if eligible:
                 points = verified_sequence_points('BTCUSDT', checked)
                 if points:
@@ -233,15 +236,31 @@ class LiveSpotEvidenceOwner:
                 result = 'provider_throttled'
                 delay = self._back_off(exc.response.headers)
             ok = False
-        except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException):
-            # Network outcome is ambiguous. Leave the durable observation hold in place.
-            delay = None
+        except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException) as exc:
+            # An incomplete observation can use the normal cooldown only if
+            # first corroborated. The shared settlement check below still applies.
+            corroborated = (not isinstance(exc, (SQLAlchemyError, httpx.HTTPError))
+                            and trace.has_verified_transport())
+            delay = 60 if corroborated else None
             ok = False
             result = 'observation_unconfirmed'
             note(Receipt.UNCONFIRMED)
         finally:
             _ACTIVE.reset(trace_token)
             _PROBE_CLAIM.reset(claim_context)
+        if delay is not None:
+            # Every admitted observation, even a normal page return, must prove
+            # the writer settled before the matching token can finish and allow
+            # another worker. Check future completion before the trace, so a
+            # final worker report cannot race this check.
+            dispatch = self._on_verified_page
+            writer_settled = getattr(dispatch, 'writer_settled', None)
+            if ((dispatch is not None and (writer_settled is None or not writer_settled()))
+                    or not trace.write_settled() or not trace.verified_transport_settled()):
+                delay = None
+                ok = False
+                result = 'observation_unconfirmed'
+                trace.note(Receipt.UNCONFIRMED)
         finalization = 'not_attempted'
         if delay is not None:
             if await asyncio.to_thread(self._gate.finish, claim, delay):
