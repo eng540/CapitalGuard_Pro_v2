@@ -7,8 +7,54 @@ update calls `consumes_update` so the update has exactly one outcome.
 """
 import functools
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
+from enum import Enum
+
+from telegram import Update
 
 from telegram.ext import ApplicationHandlerStop
+
+
+class EventsRouteStage(Enum):
+    NOT_DISPATCHED = "not_dispatched"
+    DISPATCHED = "dispatched"
+    AUTHORIZED_HANDLER_ENTERED = "authorized_handler_entered"
+    REPLY_FAILED = "reply_failed"
+    RESULT_REPLY_FAILED_FALLBACK_ACCEPTED = "result_reply_failed_fallback_accepted"
+    RESULT_ACCEPTED_BY_TELEGRAM = "result_accepted_by_telegram"
+    STATUS_ACCEPTED_BY_TELEGRAM = "status_accepted_by_telegram"
+
+
+_events_stage: ContextVar[EventsRouteStage | None] = ContextVar("events_route_stage", default=None)
+
+
+def set_events_route_stage(stage: EventsRouteStage) -> None:
+    current = _events_stage.get()
+    if current is None:
+        return
+    if current is EventsRouteStage.REPLY_FAILED and stage is EventsRouteStage.STATUS_ACCEPTED_BY_TELEGRAM:
+        stage = EventsRouteStage.RESULT_REPLY_FAILED_FALLBACK_ACCEPTED
+    _events_stage.set(stage)
+
+
+@contextmanager
+def track_private_events_dispatch(update: Update):
+    """Trace a fixed command class within an authenticated webhook; persist no IDs or arguments."""
+    msg = getattr(update, "message", None)
+    if (msg is None or msg.chat.type != "private" or not msg.text
+            or msg.text.split(maxsplit=1)[0:1] != ["/events"]
+            or not any(e.type == "bot_command" and e.offset == 0 and e.length == 7 for e in msg.entities)):
+        yield
+        return
+    token = _events_stage.set(EventsRouteStage.NOT_DISPATCHED)
+    try:
+        yield
+    finally:
+        try:
+            log.info("private_events_route stage=%s", _events_stage.get().value)
+        finally:
+            _events_stage.reset(token)
 
 
 def consumes_update(callback):
