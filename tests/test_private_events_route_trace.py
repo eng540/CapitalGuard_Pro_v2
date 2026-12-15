@@ -102,6 +102,8 @@ async def test_real_webhook_checks_auth_first_and_traces_only_once(caplog, monke
 
 
 def test_marker_is_visible_under_default_uvicorn_startup_without_root_or_transport_info():
+    import os
+    from pathlib import Path
     import subprocess
     import sys
 
@@ -123,7 +125,10 @@ update = Update.de_json({"update_id": 123, "message": {"message_id": 123, "date"
 with flow.track_private_events_dispatch(update):
     flow.set_events_route_stage(flow.EventsRouteStage.DISPATCHED)
 """
-    r = subprocess.run([sys.executable, "-c", script], text=True, capture_output=True, check=True, timeout=15)
+    # pytest amends sys.path only in its own process; the container exports PYTHONPATH=/app/src.
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    r = subprocess.run([sys.executable, "-c", script], env=env, text=True, capture_output=True, timeout=15)
+    assert r.returncode == 0, r.stderr
     assert r.stderr.count("private_events_route stage=dispatched") == 1
     assert "unrelated-not-emitted" not in r.stderr + r.stdout
     assert "SYNTHETIC_REF" not in r.stderr + r.stdout
@@ -173,3 +178,5 @@ async def test_sink_failure_does_not_change_webhook_or_reply(monkeypatch, caplog
     process.assert_awaited_once()
     assert flow._events_stage.get() is None
     assert "Error processing Telegram update" not in caplog.text
+    assert "private_events_route:emit: RuntimeError" in caplog.text
+    assert "synthetic-sink-failure" not in caplog.text

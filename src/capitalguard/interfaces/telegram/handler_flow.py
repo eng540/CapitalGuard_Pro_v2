@@ -15,6 +15,8 @@ from telegram import Update
 
 from telegram.ext import ApplicationHandlerStop
 
+from capitalguard.infrastructure.observability.swallow import log_swallowed
+
 
 class EventsRouteStage(Enum):
     NOT_DISPATCHED = "not_dispatched"
@@ -57,8 +59,9 @@ def track_private_events_dispatch(update: Update):
         try:
             _events_route_log.info("private_events_route stage=%s", _events_stage.get().value)
         except Exception:
-            # A failing optional log sink must not change the command or mask its exception.
-            pass
+            # Count and report a fixed failure class, never a sink exception payload.
+            # The shared helper cannot mask the original handler exception.
+            log_swallowed(_events_route_log, "private_events_route:emit", RuntimeError())
         finally:
             _events_stage.reset(token)
 
