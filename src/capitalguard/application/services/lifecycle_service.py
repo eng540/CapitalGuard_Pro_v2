@@ -869,9 +869,21 @@ class LifecycleService:
         if refusal or not plan:
             return {'status': 'REFUSED', 'reason': refusal} if refusal else {'status': 'OPEN_NO_TERMINAL_EVIDENCE'}
         channels = [msg.telegram_channel_id for msg in self.repo.get_published_messages(session, rec.id)]
-        if not self.outbox_service and (channels or session.query(UserTrade.id).filter(
-                UserTrade.source_recommendation_id == rec.id, UserTrade.source_type == 'TRACKED_RECOMMENDATION',
-                UserTrade.status != UserTradeStatusEnum.CLOSED).first()):
+        followers = session.query(UserTrade).filter(
+            UserTrade.source_recommendation_id == rec.id, UserTrade.source_type == 'TRACKED_RECOMMENDATION',
+            UserTrade.status.notin_((UserTradeStatusEnum.CLOSED, UserTradeStatusEnum.CANCELLED)),
+        ).order_by(UserTrade.id).with_for_update().populate_existing().all()
+        # A follower's position cannot inherit effects from before it existed
+        # or before it independently entered. Its live/event history is not a
+        # reconstruction of where it was inside the source observation window.
+        first_effect = plan[0][3]
+        for follower in followers:
+            if (not follower.created_at or follower.created_at > first_effect
+                    or (follower.status == UserTradeStatusEnum.ACTIVATED
+                        and (not follower.activated_at or follower.activated_at > first_effect))
+                    or any(event.event_timestamp > first_effect for event in follower.events)):
+                return {'status': 'REFUSED', 'reason': 'FOLLOWER_TIMELINE_UNPROVEN'}
+        if not self.outbox_service and (channels or followers):
             return {'status': 'REFUSED', 'reason': 'DURABLE_DELIVERY_UNAVAILABLE'}
         inputs = [[c.open_time.isoformat(), str(c.open), str(c.high), str(c.low), str(c.close)] for c in rows]
         digest = hashlib.sha256(json.dumps(inputs, separators=(',', ':')).encode()).hexdigest()

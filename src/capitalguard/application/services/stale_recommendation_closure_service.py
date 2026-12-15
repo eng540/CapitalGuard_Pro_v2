@@ -166,10 +166,19 @@ class StaleRecommendationClosureService:
                         RecommendationEvent.event_type == 'VERIFIED_REPLAY_CLOSURE',
                     )).one_or_none()
                     if event and event.event_data.get('audit_key') == staged['audit_key']:
+                        self._rebuild_after_commit()
                         return {'status': 'CLOSED_COMMIT_RECONCILED', 'audit_key': staged['audit_key']}
             except Exception:
                 pass
             return {'status': 'COMMIT_UNCONFIRMED', 'audit_key': staged['audit_key']}
-        if self.lifecycle.alert_service:
-            self.lifecycle.alert_service.schedule_rebuild_index()
+        self._rebuild_after_commit()
         return {'status': 'CLOSED', 'audit_key': staged['audit_key']}
+
+    def _rebuild_after_commit(self):
+        if self.lifecycle.alert_service:
+            try:
+                self.lifecycle.alert_service.schedule_rebuild_index()
+            except Exception:
+                # The scheduled index reconciliation remains available. A
+                # confirmed closure must not be returned as a failed write.
+                pass

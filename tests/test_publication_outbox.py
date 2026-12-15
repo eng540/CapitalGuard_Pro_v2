@@ -215,3 +215,29 @@ def test_outbox_allows_multiple_update_events_for_same_channel(db_session):
         telegram_channel_id=-1001,
         operation="UPDATE",
     ).count() == 2
+
+
+@pytest.mark.asyncio
+async def test_follower_notice_goes_only_to_the_private_destination(db_session, monkeypatch):
+    from capitalguard.infrastructure.db.models import RecommendationChannelRef
+
+    rec = _recommendation(db_session)
+    repo = RecommendationRepository()
+    notifier = MagicMock()
+    notifier.send_private_text = AsyncMock(return_value=(123456, 21))
+    notifier.post_notification_reply = AsyncMock()
+    service = PublicationOutboxService(repo, notifier)
+    delivery = service.enqueue_operation(db_session, rec.id, [123456], 'FOLLOWER_NOTICE', 'fixture',
+                                         {'text': 'Historical review; no execution verified'})[0]
+    same = service.enqueue_operation(db_session, rec.id, [123456], 'FOLLOWER_NOTICE', 'fixture',
+                                     {'text': 'Historical review; no execution verified'})[0]
+    assert delivery.id == same.id
+    assert db_session.query(RecommendationChannelRef).filter_by(recommendation_id=rec.id).count() == 0
+    monkeypatch.setattr('capitalguard.application.services.publication_outbox_service.session_scope',
+                        lambda: _session_scope_for(db_session))
+    result = await service._deliver_one(delivery.id, repo._to_entity(rec))
+    assert result['bucket'] == 'success'
+    notifier.send_private_text.assert_awaited_once_with(123456, 'Historical review; no execution verified')
+    notifier.post_notification_reply.assert_not_awaited()
+    assert delivery.status == PublicationDeliveryStatus.SENT.value
+    assert db_session.query(PublishedMessage).filter_by(recommendation_id=rec.id).count() == 0

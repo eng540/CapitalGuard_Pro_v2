@@ -123,4 +123,4 @@ def reconstruct_initial_terms(rec, events):
             or data.get('remaining') != _scalar(rec.open_size_percent)
             or initial[0].event_type != f"CREATED_{data.get('status')}"):
         return None, 'ORIGINAL_TERMS_OR_STATE_CONFLICT'
-    return (start, data['terms'], origin.id), None
+    return (start.astimezone(timezone.utc), data['terms'], origin.id), None

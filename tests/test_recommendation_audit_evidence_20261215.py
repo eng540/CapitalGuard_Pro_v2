@@ -205,3 +205,55 @@ def test_transaction_failure_rolls_back_entire_plan(factory, monkeypatch):
     assert asyncio.run(_status(factory, rid)) == (RecommendationStatusEnum.PENDING, ['CREATED_PENDING', ELIGIBLE])
     assert svc.provider.fetch.call_count == 1
     svc.lifecycle.alert_service.schedule_rebuild_index.assert_not_called()
+
+
+def test_follower_effects_and_durable_notices_commit_before_any_send(factory, monkeypatch):
+    import asyncio
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.infrastructure.db.models import (PublicationDelivery, RecommendationChannelRef,
+                                                       UserTrade, UserTradeStatusEnum)
+    from capitalguard.infrastructure.db.repository import UserRepository
+
+    rid, end, svc = _close_fixture(factory, monkeypatch)
+    svc.lifecycle.notifier.send_private_text = AsyncMock(return_value=(123, 11))
+    svc.lifecycle.outbox_service = PublicationOutboxService(svc.lifecycle.repo, svc.lifecycle.notifier)
+    with factory.begin() as s:
+        follower = UserRepository(s).find_or_create(telegram_id=123, first_name='Fixture follower')
+        rec = s.get(Recommendation, rid)
+        row = UserTrade(user_id=follower.id, source_recommendation_id=rid, asset=rec.asset,
+                        side=rec.side, entry=rec.entry, stop_loss=rec.stop_loss, targets=rec.targets,
+                        status=UserTradeStatusEnum.ACTIVATED, source_type='TRACKED_RECOMMENDATION',
+                        activated_at=end - timedelta(minutes=3), created_at=end - timedelta(minutes=4),
+                        open_size_percent=Decimal(100))
+        s.add(row)
+        s.flush()
+        follower_id = row.id
+    result = asyncio.run(svc.close_one(rid, end=end))
+    assert result['status'] == 'CLOSED', result
+    svc.lifecycle.notifier.send_private_text.assert_not_awaited()
+    with factory() as s:
+        assert s.get(UserTrade, follower_id).status == UserTradeStatusEnum.CLOSED
+        queue = s.query(PublicationDelivery).filter_by(recommendation_id=rid).order_by(PublicationDelivery.id).all()
+        assert [r.operation for r in queue] == ['FOLLOWER_NOTICE', 'FOLLOWER_NOTICE']
+        assert all(r.status == 'PENDING' and r.telegram_channel_id == 123 and 'no execution verified' in r.payload_json['text'] for r in queue)
+        assert s.query(RecommendationChannelRef).filter_by(recommendation_id=rid).count() == 0
+
+
+def test_live_closure_wins_race_and_is_not_reopened(factory, monkeypatch):
+    import asyncio
+
+    rid, end, svc = _close_fixture(factory, monkeypatch)
+    prices = svc.provider.fetch.return_value
+
+    def fetch(**_kw):
+        with factory.begin() as s:
+            rec = _locked(s, rid)
+            svc.lifecycle._stage_pending_recommendation_invalidation(s, rec, {'mode': 'AUTO'})
+        return prices
+
+    svc.provider.fetch.side_effect = fetch
+    assert asyncio.run(svc.close_one(rid, end=end)) == {'status': 'ALREADY_TERMINAL'}
+    assert asyncio.run(_status(factory, rid)) == (RecommendationStatusEnum.CLOSED,
+                                                   ['CREATED_PENDING', ELIGIBLE, 'INVALIDATED'])
