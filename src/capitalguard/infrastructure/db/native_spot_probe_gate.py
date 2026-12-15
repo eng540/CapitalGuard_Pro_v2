@@ -1,10 +1,13 @@
 """A durable admission gate for one credential-free market data probe."""
+from datetime import datetime, timezone
 import logging
 import time
 from uuid import uuid4
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 
 log = logging.getLogger("uvicorn.error.capitalguard.native_spot")
@@ -30,6 +33,7 @@ _SNAPSHOT_STATES = frozenset({
 class PostgresSpotProbeGate:
     CLAIM_SECONDS = 120
     NONMATCH_SNAPSHOT_INTERVAL_SECONDS = 300
+    CLAIM_CHECK_LOG_INTERVAL_SECONDS = 300
     # Bounded observation hold: an in-flight or ambiguous provider outcome bars any
     # takeover for the full window, but a dead process's claim recovers automatically.
     OBSERVATION_HOLD_SECONDS = 3600
@@ -38,6 +42,7 @@ class PostgresSpotProbeGate:
         self.engine = engine
         self._last_log_outcome = {}
         self._next_nonmatch_snapshot = 0.0
+        self._next_claim_check_log = 0.0
 
     def _report(self, operation, outcome):
         # One entry per transition and operation, rather than a recurring
@@ -46,9 +51,26 @@ class PostgresSpotProbeGate:
             self._last_log_outcome[operation] = outcome
             log.info("native_spot gate operation=%s outcome=%s", operation, outcome)
 
+    def _report_claim_check(self, outcome, snapshot='not_sampled'):
+        # A dated periodic readout of completed checks, not a separate task or
+        # database read. Do not replay an older nonmatch snapshot as current.
+        try:
+            now = time.monotonic()
+            if now < self._next_claim_check_log:
+                return
+            self._next_claim_check_log = now + self.CLAIM_CHECK_LOG_INTERVAL_SECONDS
+            checked_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+            log.info('native_spot gate operation=claim_check outcome=%s snapshot=%s checked_at=%s',
+                     outcome, snapshot, checked_at)
+        except Exception as exc:
+            # An unavailable diagnostics clock or sink must not change admission.
+            _log_swallowed(log, 'native_spot_probe_gate:claim_check_log', exc, level=logging.DEBUG)
+
     def _update(self, operation, sql, **params):
         if self.engine.dialect.name != 'postgresql':
             self._report(operation, 'unsupported_database')
+            if operation == 'claim':
+                self._report_claim_check('unsupported_database')
             return False
         awaiting_commit = False
         try:
@@ -60,16 +82,24 @@ class PostgresSpotProbeGate:
                 awaiting_commit = True
             # Never start network I/O on an unconfirmed COMMIT.
         except SQLAlchemyError:
-            self._report(operation, 'commit_unconfirmed' if awaiting_commit else 'sql_failed_before_commit')
+            outcome = 'commit_unconfirmed' if awaiting_commit else 'sql_failed_before_commit'
+            self._report(operation, outcome)
+            if operation == 'claim':
+                self._report_claim_check(outcome)
             return False
-        self._report(operation, 'committed_match' if changed == 1 else 'committed_no_match')
-        if operation == 'claim' and changed != 1:
-            now = time.monotonic()
-            if now >= self._next_nonmatch_snapshot:
-                self._next_nonmatch_snapshot = now + self.NONMATCH_SNAPSHOT_INTERVAL_SECONDS
-                self._report('post_nonmatch_snapshot', self._read_nonmatch_snapshot())
-        elif operation == 'claim' and changed == 1:
-            self._last_log_outcome.pop('post_nonmatch_snapshot', None)
+        outcome = 'committed_match' if changed == 1 else 'committed_no_match'
+        self._report(operation, outcome)
+        if operation == 'claim':
+            snapshot = 'not_sampled'
+            if changed != 1:
+                now = time.monotonic()
+                if now >= self._next_nonmatch_snapshot:
+                    self._next_nonmatch_snapshot = now + self.NONMATCH_SNAPSHOT_INTERVAL_SECONDS
+                    snapshot = self._read_nonmatch_snapshot()
+                    self._report('post_nonmatch_snapshot', snapshot)
+            else:
+                self._last_log_outcome.pop('post_nonmatch_snapshot', None)
+            self._report_claim_check(outcome, snapshot)
         return changed == 1
 
     def _read_nonmatch_snapshot(self):
