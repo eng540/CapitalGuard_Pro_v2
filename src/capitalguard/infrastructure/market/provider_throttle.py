@@ -132,7 +132,8 @@ class ProviderThrottleStore:
                     if current.tzinfo is None:
                         current = current.replace(tzinfo=timezone.utc)
                     return current
-            except IntegrityError:
+            except IntegrityError as exc:
+                log.info("provider throttle: singleton row created concurrently; extending it (%s)", type(exc).__name__)
                 continue   # the other worker created the singleton row; extend it under its lock
             except Exception as exc:
                 last_error = exc

@@ -513,6 +513,12 @@ def _refresh_stuck_receipts() -> None:
     """Background thread: /ready never waits for the DB. A 1s statement timeout bounds the query on Postgres."""
     import time
     cache = _STUCK_CACHE  # bound at start: a late thread never writes into a different cache
+    # Before startup completes the counters are unknown, not zero: keep them None until the app is ready.
+    if not getattr(app.state, "ready", False):
+        cache["value"] = cache["left"] = cache["dup_events"] = cache["shadow_stuck"] = None
+        cache["at"] = time.monotonic()
+        cache["running"] = False
+        return
     try:
         from capitalguard.infrastructure.db.uow import session_scope
         from sqlalchemy import text
