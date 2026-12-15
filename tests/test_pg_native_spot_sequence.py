@@ -640,3 +640,41 @@ def test_exhausted_marked_handoff_never_notifies_but_ordinary_failure_does(facto
     assert not asyncio.run(creator.background_publish_and_index(ordinary, 42))
     creator._notify_user_trade_update.assert_awaited_once()
     assert creator._activate_once.await_count == 6
+
+
+def test_snapshot_fence_is_only_a_negative_hint_and_does_not_grant_writer_scope(factory, monkeypatch):
+    from copy import deepcopy
+    from uuid import uuid4
+    from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+
+    stale = _accept(factory, paper=True)
+    uncertain = _accept(factory, paper=True)
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory, factory.begin,
+                                          paper_analyst=3696045)
+    asyncio.run(dispatch.apply(dispatch.snapshot(), (_point(10, '97'), _point(11, '100'))))
+    with factory.begin() as session:
+        row = session.get(Recommendation, uncertain)
+        corrupted = deepcopy(row.native_entry_progress)
+        corrupted['sequence_fence']['revision'] = PAPER_REVISION_PREFIX + uuid4().hex
+        row.native_entry_progress = corrupted
+    frozen = dispatch.snapshot()
+    with factory.begin() as session:
+        row = session.get(Recommendation, stale)
+        row.native_acceptance_revision = PAPER_REVISION_PREFIX + uuid4().hex
+        row.native_entry_progress = None
+    entered = []
+    apply_one = dispatch._apply_sync
+
+    def capture(item_id, *args):
+        entered.append(item_id)
+        return apply_one(item_id, *args)
+
+    monkeypatch.setattr(dispatch, '_apply_sync', capture)
+    # The formerly valid hint is present in this page, so the locked writer
+    # must check the revision again. The unrecognized hint is never a skip.
+    asyncio.run(dispatch.apply(frozen, (_point(11, '100'), _point(12, '103'))))
+    assert entered == [stale, uncertain]
+    with factory() as session:
+        assert session.get(Recommendation, stale).native_entry_progress is None
+        assert session.get(Recommendation, uncertain).native_entry_progress == corrupted
+    assert all(_events(factory, item_id) == (RecommendationStatusEnum.PENDING, None, []) for item_id in entered)

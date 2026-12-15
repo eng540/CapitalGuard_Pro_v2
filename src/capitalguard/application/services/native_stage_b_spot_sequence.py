@@ -1,21 +1,50 @@
 """Sequence evidence for the existing native Spot evaluator, not an execution clock."""
 import asyncio
 from dataclasses import replace
+from decimal import Decimal, InvalidOperation
+from types import MappingProxyType
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from capitalguard.domain.entities import UserType
-from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 
 from capitalguard.application.services.native_stage_b_input import parse_stage_b_trade
 from capitalguard.application.services.native_stage_b_spot_trace import (
     _ACTIVATION_STAGED, _ACTIVE, Coverage, Match, Write, note,
 )
 from capitalguard.application.services.native_stage_b_recovery import (
-    StageBEligibilityBoundary, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
+    StageBEligibilityBoundary, StageBPoint, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
     is_native_spot_sequence_fence, recover_stage_b_acceptance,
 )
+
+
+_SPOT_SERIES = StageBSeries('binance-spot-individual-trade', 'Spot', 'BTCUSDT', 'TRADE', 0)
+
+
+class _SequenceSnapshot(tuple):
+    def __new__(cls, identities, fences):
+        snapshot = super().__new__(cls, identities)
+        snapshot.fences = MappingProxyType(fences)
+        return snapshot
+
+
+def _snapshot_fence_sequence(revision, marker):
+    if (not is_native_spot_paper_revision(revision) or not isinstance(marker, dict)
+            or marker.get('revision') != revision):
+        return None
+    point = marker.get('point')
+    if not isinstance(point, dict) or point.keys() != {'sequence', 'venue_ts_ms', 'venue_ts_us', 'price'}:
+        return None
+    price = point['price']
+    if not isinstance(price, str) or len(price) > 40:
+        return None
+    try:
+        value = StageBPoint(_SPOT_SERIES, point['sequence'], Decimal(price), point['venue_ts_ms'], point['venue_ts_us'])
+    except InvalidOperation:
+        return None
+    return value.sequence if is_native_spot_sequence_fence(value, _SPOT_SERIES.symbol) else None
 
 
 def verified_sequence_points(symbol, verified_page):
@@ -144,22 +173,39 @@ class NativeSpotSequenceDispatch:
 
         with self.read_scope() as session:
             self._bound_transaction(session)
-            return tuple(session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision)
+            rows = session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision,
+                                          Recommendation.native_entry_progress['sequence_fence'])
                 .join(User, User.id == Recommendation.analyst_id)
                 .where(User.telegram_user_id == self.paper_analyst, User.user_type == UserType.ANALYST,
                        Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX), Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
                        Recommendation.native_order_kind == 'BREAKOUT', Recommendation.is_shadow.is_(False),
                        Recommendation.status.in_((RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE)))
-                .order_by(Recommendation.id)).tuples().all())
+                .order_by(Recommendation.id)).tuples().all()
+            identities = [(item_id, revision) for item_id, revision, _ in rows]
+            fences = {}
+            for item_id, revision, marker in rows:
+                sequence = _snapshot_fence_sequence(revision, marker)
+                if sequence is not None:
+                    fences[item_id, revision] = sequence
+            return _SequenceSnapshot(identities, fences)
 
     async def apply(self, committed, points, *, claim=None):
         if not points:
             return
         loop = asyncio.get_running_loop()
+        # A valid, committed fence cannot change within its revision. If that
+        # exact sequence is not in this proven series, the locked writer cannot
+        # construct a successor, so don't spend writer time or acquire its lock.
+        # A missing/uncertain hint is not authority: keep the existing checks.
+        fences = committed.fences if isinstance(committed, _SequenceSnapshot) else {}
+        present = {p.sequence for p in points} if fences and all(p.series == _SPOT_SERIES for p in points) else None
         for item_id, revision in committed:
             if self._closing or (self._writer is not None and not self._writer.done()):
                 note(Write.WRITER_BUSY)
                 return
+            if present is not None and (item_id, revision) in fences and fences[item_id, revision] not in present:
+                note(Coverage.FENCE_OUTSIDE_PAGE)
+                continue
             # One independently committed writer at a time. Timing out the
             # network/probe await does not give another page ownership of it.
             self._writer = loop.run_in_executor(None, self._apply_sync, item_id, revision, points, claim, _ACTIVE.get())

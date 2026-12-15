@@ -534,3 +534,87 @@ async def test_extension_reserves_time_to_persist_verified_suffix_before_observa
     ]
     assert matched
     assert [event['sequence'] for event in _events(factory, rid)[2]] == [14]
+
+
+@pytest.mark.asyncio
+async def test_evicted_old_fences_do_not_spend_suffix_writer_deadline(gate, factory, monkeypatch):
+    import json
+    import time
+    from contextlib import asynccontextmanager
+
+    from capitalguard.application.services import native_stage_b_spot_live as live
+    from capitalguard.application.services.audit_service import AuditService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+    from tests.test_pg_native_spot_sequence import _point
+    from tests.test_pg_stage_b_native_evaluator import _accept, _events
+
+    old_ids = [await asyncio.to_thread(_accept, factory, paper=True) for _ in range(3)]
+    repo = RecommendationRepository()
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(repo, None), factory, factory.begin,
+                                          paper_analyst=3696045, writer_fence=gate.fences_writer)
+    old_claim = await asyncio.to_thread(gate.claim)
+    assert await asyncio.to_thread(gate.begin_observation, old_claim)
+    await dispatch.apply(dispatch.snapshot(), (_point(9, '99'), _point(10, '100')), claim=old_claim)
+    assert await asyncio.to_thread(gate.finish, old_claim, 60)
+    with gate.engine.begin() as c:
+        c.execute(text("UPDATE native_spot_probe_gate SET not_before=clock_timestamp() - interval '1s'"))
+    rid = await asyncio.to_thread(_accept, factory, paper=True)
+    monkeypatch.setattr(live, '_OBSERVATION_SECONDS', 1.0)
+    monkeypatch.setattr(live, '_EXTENSION_WRITE_RESERVE_SECONDS', 0.4)
+
+    epoch = 1797182130123000
+    prices = {100: '105', 101: '100', 102: '103', 103: '97', 104: '103'}
+    entered = []
+    write_one = dispatch._apply_sync
+
+    def slow_obsolete_candidate(item_id, revision, points, claim=None, trace=None):
+        entered.append(item_id)
+        if item_id in old_ids and points[-1].sequence == 104:
+            time.sleep(0.4)  # controlled per-candidate commit path delay, outside verified reads
+        return write_one(item_id, revision, points, claim, trace)
+
+    class Socket:
+        closed = False
+
+        def __init__(self):
+            self.seq = iter(prices)
+
+        async def recv(self):
+            sequence = next(self.seq, None)
+            if sequence is None:
+                raise TimeoutError
+            return json.dumps({'e': 'trade', 's': 'BTCUSDT', 't': sequence, 'T': epoch + sequence, 'p': prices[sequence]})
+
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        socket = Socket()
+        try:
+            yield socket
+        finally:
+            socket.closed = True
+
+    def response(request):
+        return httpx.Response(200, json=[{'id': n, 'time': epoch + n, 'price': price} for n, price in prices.items()])
+
+    audit = AuditService(repo, UserRepository)
+
+    def proof(item_id):
+        with factory() as session:
+            _, flags = audit.get_recommendation_events_with_basis_for_user(item_id, '3696045', session=session,
+                                                                          paper_proof=True)
+            return flags['paper_proof']
+
+    monkeypatch.setattr(dispatch, '_apply_sync', slow_obsolete_candidate)
+    monkeypatch.setattr(live.websockets, 'connect', connect)
+    owner = LiveSpotEvidenceOwner(gate, dispatch)
+    assert proof(rid) == {'stage': 'NO_FENCE'}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response), trust_env=False) as client:
+        matched = await owner.probe_once(client)
+    await dispatch.drain()
+    assert proof(rid)['stage'] == 'ACTIVATION_PROVED', proof(rid)
+    assert proof(rid)['fence'] == 101 and proof(rid)['first'] == 102
+    assert [effect['sequence'] for effect in _events(factory, rid)[2]] == [104]
+    assert matched and entered == [rid, rid, rid]
+    assert all(proof(item_id) == {'stage': 'FENCE_ONLY', 'fence': 10} for item_id in old_ids)
