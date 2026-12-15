@@ -317,6 +317,13 @@ class TradeService:
         return entity
 
     # --- 4. READ OPERATIONS (FIXED) ---
+    @staticmethod
+    def count_open_trades(trades) -> dict:
+        """One bucket definition for personal open trades, shared by the portfolio hub and «صفقاتي»."""
+        pending = sum(1 for t in trades if t.status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION))
+        active = sum(1 for t in trades if t.status == UserTradeStatusEnum.ACTIVATED)
+        return {"pending": pending, "active": active}
+
     def get_open_positions_for_user(self, db_session: Session, user_telegram_id: str) -> List[RecommendationEntity]:
         user_id_int = self._parse_user_id(user_telegram_id)
         if not user_id_int: return []

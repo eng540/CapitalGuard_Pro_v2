@@ -241,6 +241,8 @@ class PortfolioController:
         try:
             report = perf.get_trader_performance_report(db_session, db_user.id)
             items = trade.get_open_positions_for_user(db_session, tg_id) or []
+            personal_counts = TradeService.count_open_trades(
+                trade.repo.get_open_trades_for_trader(db_session, db_user.id))
             active_count = sum(1 for i in items if getattr(i, 'unified_status', None) == "ACTIVE")
             watchlist_count = sum(1 for i in items if getattr(i, 'unified_status', None) == "WATCHLIST")
             direct_items = [i for i in items if getattr(i, 'source_type', '') == 'DIRECT_INPUT']
@@ -250,6 +252,8 @@ class PortfolioController:
                 "report": report,
                 "active_count": active_count,
                 "watchlist_count": watchlist_count,
+                "personal_pending_count": personal_counts["pending"],
+                "personal_active_count": personal_counts["active"],
                 "direct_active_count": sum(1 for i in direct_items if getattr(i, 'unified_status', None) == 'ACTIVE'),
                 "direct_watchlist_count": sum(1 for i in direct_items if getattr(i, 'unified_status', None) == 'WATCHLIST'),
                 "tracked_active_count": sum(1 for i in tracked_items if getattr(i, 'unified_status', None) == 'ACTIVE'),
@@ -865,8 +869,8 @@ async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_
     not beside a channel name. Reads only: open personal trades (WATCH items are excluded
     by UserTrade.is_personal) and the closed-activated performance summary. Nothing is written."""
     open_trades = RecommendationRepository().get_open_trades_for_trader(db_session, db_user.id)
-    pending = sum(1 for t in open_trades if t.status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION))
-    active = sum(1 for t in open_trades if t.status == UserTradeStatusEnum.ACTIVATED)
+    counts = TradeService.count_open_trades(open_trades)
+    pending, active = counts["pending"], counts["active"]
     report = get_service(context, "performance_service", PerformanceService).get_trader_performance_report(db_session, db_user.id)
     closed = report.get("total_trades", 0)
     if not open_trades and not closed:
