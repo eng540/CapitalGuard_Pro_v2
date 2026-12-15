@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from capitalguard.infrastructure.db.models import (
     HistoricalCanonicalMessage,
     HistoricalForwardReceipt,
+    HistoricalImportBatch,
     HistoricalMessageRelationship,
     HistoricalMessageRevision,
 )
@@ -47,7 +48,16 @@ class HistoricalMessageFoundationService:
 
     def record_receipt(self, session: Session, *, receipt: HistoricalForwardReceipt) -> HistoricalMessageRevision:
         metadata = receipt.metadata_json or {}
-        is_telegram_source = receipt.source_chat_id is not None and receipt.source_message_id is not None
+        batch = session.get(HistoricalImportBatch, receipt.batch_id)
+        # The stored ingress, not caller-supplied source coordinates or labels,
+        # determines whether a receipt may join Telegram canonical history.
+        is_telegram_source = (
+            batch is not None
+            and batch.source_kind == "TELEGRAM_FORWARD"
+            and receipt.source_origin_type == "CHANNEL"
+            and receipt.source_chat_id is not None
+            and receipt.source_message_id is not None
+        )
         canonical_source_kind = "TELEGRAM" if is_telegram_source else "WEB_UNVERIFIED"
         canonical_source_chat_id = receipt.source_chat_id if is_telegram_source else -(receipt.forwarding_user_id or 1)
         canonical_external_message_id = receipt.source_message_id if is_telegram_source else receipt.receiver_message_id

@@ -14,7 +14,7 @@ vi.mock("@/components/finance-ui", () => ({
 }));
 vi.mock("@/components/ui/button", () => ({ Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button> }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
-vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: {
+vi.mock("@/lib/trpc", () => ({ trpc: { auth: { me: { useQuery: () => ({ data: { openId: "fixture-owner" } }) } }, capitalguard: {
   historicalWallet: { useQuery: () => historicalState },
   historicalIntakeList: { useQuery: () => intakeListState },
   historicalIntake: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },

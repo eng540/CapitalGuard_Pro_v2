@@ -419,9 +419,14 @@ export async function coreUpdatePendingUserTradeEntry(input: CorePendingUserTrad
   return result as unknown as CorePendingUserTradeEntryConfirmation;
 }
 
-export async function coreCreateHistoricalIntake(input: { actorTelegramId: number; sourceKind: "TELEGRAM_EXPORT" | "MANUAL_ADMIN_IMPORT"; inputMode: "PASTE" | "UPLOAD" | "TELEGRAM_EXPORT"; items: CoreHistoricalIntakeItem[]; isPartial: boolean; batchLabel?: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreHistoricalIntakeResponse> {
+export const HISTORICAL_INTAKE_KEY_REQUIRED = "يلزم مفتاح للعملية. حدّث الصفحة وراجع دفعاتك الأخيرة قبل إعادة إرسال طلب لم تتأكد من نتيجته. لم ينشئ هذا الطلب دفعة.";
+
+export async function coreCreateHistoricalIntake(input: { actorTelegramId: number; sourceKind: "TELEGRAM_EXPORT" | "MANUAL_ADMIN_IMPORT"; inputMode: "PASTE" | "UPLOAD" | "TELEGRAM_EXPORT"; items: CoreHistoricalIntakeItem[]; isPartial: boolean; batchLabel?: string; idempotencyKey: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreHistoricalIntakeResponse> {
   if (!Number.isSafeInteger(input.actorTelegramId) || input.actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
   if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > 5000) throw new Error("CAPITALGUARD_HISTORICAL_ITEMS_INVALID");
+  if (typeof input.idempotencyKey !== "string" || !/^[a-zA-Z0-9._:-]{16,128}$/.test(input.idempotencyKey) || /\s/.test(input.idempotencyKey)) {
+    throw new Error(HISTORICAL_INTAKE_KEY_REQUIRED);
+  }
   const items = input.items.map(item => ({
     item_key: item.itemKey,
     raw_text: item.rawText,
@@ -442,6 +447,7 @@ export async function coreCreateHistoricalIntake(input: { actorTelegramId: numbe
     items,
     is_partial: input.isPartial,
     batch_label: input.batchLabel,
+    idempotency_key: input.idempotencyKey,
   }, fetchImpl, env);
   if (!result.batch || typeof result.batch !== "object" || !Array.isArray((result.batch as { items?: unknown }).items)) throw new Error("CAPITALGUARD_HISTORICAL_INTAKE_INVALID");
   return result as unknown as CoreHistoricalIntakeResponse;

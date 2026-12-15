@@ -87,6 +87,50 @@ async def _run(app, *updates):
         await app.process_update(u)
 
 
+
+def test_legacy_forward_registration_keeps_saved_template_and_explains_expired_buttons():
+    from telegram.ext import CallbackQueryHandler
+    from unittest.mock import AsyncMock
+    app = Application.builder().token("123456:TEST-TOKEN-NOT-REAL").build()
+    fwd.register_forward_parsing_handlers(app)
+    expired, saved = app.handlers[1]
+    assert all(isinstance(h, CallbackQueryHandler) for h in (expired, saved))
+    assert expired.pattern.match('fwd_parse:1') and not expired.pattern.match('save_template:1')
+    assert saved.callback is fwd.save_template_confirm_handler and saved.pattern.match('save_template:1')
+    query = SimpleNamespace(answer=AsyncMock())
+    asyncio.run(expired.callback(SimpleNamespace(callback_query=query), None))
+    query.answer.assert_awaited_once()
+    assert query.answer.await_args.kwargs == {'show_alert': True}
+
+
+@pytest.mark.parametrize('raises', [False, True])
+def test_active_staging_retains_state_and_consumes_forward_even_on_error(monkeypatch, raises):
+    from telegram.ext import MessageHandler, filters
+    errors = []
+
+    async def start(update, context):
+        return hist.STAGING
+
+    async def staged(update, context):
+        CALLS.append('batch_stage')
+        if raises:
+            raise RuntimeError('fixture')
+        return hist.STAGING
+
+    async def downstream(update, context):
+        CALLS.append('unexpected_downstream')
+
+    monkeypatch.setattr(hist, 'historical_forward_start_cmd', start)
+    monkeypatch.setattr(hist, 'historical_forward_message_handler', staged)
+    app = _mk_app(monkeypatch, errors=errors)
+    app.add_handler(MessageHandler(filters.FORWARDED, downstream), group=2)
+    asyncio.run(_run(app, _update(app, '/historical_forward_start', forwarded=False, update_id=1),
+                     _update(app, 'private test forward', update_id=2),
+                     _update(app, photo=True, update_id=3)))
+    assert CALLS == ['batch_stage', 'batch_stage']
+    assert errors == (['RuntimeError', 'RuntimeError'] if raises else [])
+
+
 def test_link_forward_has_only_the_link_outcome(monkeypatch):
     app = _mk_app(monkeypatch)
     asyncio.run(_run(app, _update(app, "/link_channel", forwarded=False, update_id=1),

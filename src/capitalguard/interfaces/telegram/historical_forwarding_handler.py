@@ -56,7 +56,7 @@ from capitalguard.infrastructure.db.models import (
     UserType,
 )
 from capitalguard.infrastructure.db.repository import ParsingRepository
-from capitalguard.infrastructure.db.uow import session_scope, uow_transaction
+from capitalguard.infrastructure.db.uow import queue_telegram_after_commit, session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
 from capitalguard.interfaces.telegram.handler_flow import consumes_update
@@ -100,7 +100,7 @@ def _origin_details(message):
     }
 
 
-def _forwarded_input(message, *, user_id: int, details: dict) -> ForwardedMessageInput:
+def _forwarded_input(message, *, user_id: int, details: dict, direct: bool = True) -> ForwardedMessageInput:
     origin = details["origin"]
     photos = list(getattr(message, "photo", None) or [])
     largest_photo = photos[-1] if photos else None
@@ -129,9 +129,11 @@ def _forwarded_input(message, *, user_id: int, details: dict) -> ForwardedMessag
                 getattr(message, "reply_to_message", None), "message_id", None
             ),
             "origin_author_signature": getattr(origin, "author_signature", None) if origin else None,
-            "source_title": details["source_title"],
-            "source_username": details["source_username"],
-            "intake_mode": "DIRECT_AUTO",
+            **({
+                "source_title": details["source_title"],
+                "source_username": details["source_username"],
+                "intake_mode": "DIRECT_AUTO",
+            } if direct else {}),
             "media": media,
         },
     )
@@ -529,6 +531,14 @@ def closed_label_and_warnings(record, semantic_projection):
     return closed, warnings
 
 
+def _intake_trace_suffix(trace_ref, *, html: bool = True) -> str:
+    # Only platform-generated opaque batch refs, never Telegram IDs or input text.
+    if not isinstance(trace_ref, str) or re.fullmatch(r"HIMP-[0-9A-F]{24}", trace_ref) is None:
+        return ""
+    safe = f"<code>{trace_ref}</code>" if html else trace_ref
+    return f"\n\nمرجع الاستلام: {safe}"
+
+
 async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     batch_id = data.get("batch_id")
@@ -882,7 +892,9 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 )
             if _cancel.is_set():
                 raise RuntimeError("finalize cancelled after timeout")
-            return summary_view.text, summary_view.reply_markup
+            trace_ref = getattr(preview, "trace_ref", None)
+            suffix = _intake_trace_suffix(trace_ref)
+            return summary_view.text + suffix, summary_view.reply_markup
 
     try:
         text, markup = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
@@ -1264,6 +1276,10 @@ async def direct_historical_forward_handler(
 
     details = _origin_details(message)
     forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
+    if HistoricalForwardingService().is_finished_single_redelivery(db_session, forwarded_input):
+        # A previous SINGLE transaction already owns this exact receiver update.
+        # Do not read, stage, finalize or send a second result through Direct.
+        return
     decision = None
     ai_url = None
     live_rec = None
@@ -1466,19 +1482,6 @@ async def direct_historical_forward_handler(
         return
     mark_retry_done(db_session)  # same transaction as the staging below: a committed result can never be re-run
     service = FrictionlessIngestionService()
-    source = service.discover_source(
-        db_session,
-        telegram_channel_id=details["source_chat_id"],
-        title=details["source_title"],
-        username=details["source_username"],
-        discovered_by_user_id=db_user.id,
-    )
-    batch = service.start_or_reuse_auto_batch(
-        db_session,
-        source=source,
-        requested_by_user_id=db_user.id,
-        existing_batch_id=_reusable_auto_batch(context),
-    )
     parsed_payload = None
     current_price = None
     market_data_available = False
@@ -1500,15 +1503,13 @@ async def direct_historical_forward_handler(
             )
             market_data_available = current_price is not None
             market_snapshot_time = datetime.now(timezone.utc)
-    receipt = service.stage_direct_message(
-        db_session,
-        batch_id=batch.id,
-        message=forwarded_input,
-        parsed_payload=parsed_payload,
-        current_price=current_price,
-        market_data_available=market_data_available,
-        market_snapshot_time=market_snapshot_time,
+    batch, receipt, created = service.stage_owned_direct_intake(
+        db_session, message=forwarded_input, existing_batch_id=_reusable_auto_batch(context),
+        parsed_payload=parsed_payload, current_price=current_price,
+        market_data_available=market_data_available, market_snapshot_time=market_snapshot_time,
     )
+    if not created:
+        return
     if decision is not None and decision.stage and decision.data and getattr(receipt, "id", None):
         reading = _json_safe_reading(decision.data)
         if reading:
@@ -1549,22 +1550,35 @@ async def direct_historical_forward_handler(
                 db_session.flush()
             except Exception as exc:
                 log.warning("Live AI-first review flag failed: error_type=%s", type(exc).__name__)
-    context.user_data[AUTO_BATCH_KEY] = batch.id
+    batch_id = batch.id
+
+    async def present():
+        await _queue_direct_intake_result(context, message, batch_id)
+
+    if not queue_telegram_after_commit(db_session, present):
+        await present()
+
+
+async def _queue_direct_intake_result(context, message, batch_id):
+    context.user_data[AUTO_BATCH_KEY] = batch_id
     _slots = _auto_slots(context)
-    _slot = _slots.setdefault(batch.id, {})
+    _slot = _slots.setdefault(batch_id, {})
     _slot["last_ts"] = time.monotonic()
     if not _slot.get("progress"):
-        progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
-        _slot["progress"] = progress_message.message_id
         _slot["reply_to"] = message.message_id
+        try:
+            progress_message = await message.reply_text("📥 جارٍ استخراج القيم وتجهيز النتيجة…", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
+            _slot["progress"] = progress_message.message_id
+        except Exception as exc:
+            log.warning("Historical progress notice failed: error_type=%s", type(exc).__name__)
 
-    job_name = _auto_job_name(message.chat_id, batch.id)
+    job_name = _auto_job_name(message.chat_id, batch_id)
     for job in context.job_queue.get_jobs_by_name(job_name):
         job.schedule_removal()
     context.job_queue.run_once(
         _finalize_auto_batch_job,
         when=AUTO_DEBOUNCE_SECONDS,
-        data={"batch_id": batch.id, "chat_id": message.chat_id},
+        data={"batch_id": batch_id, "chat_id": message.chat_id},
         name=job_name,
         chat_id=message.chat_id,
         user_id=message.from_user.id if message.from_user else None,
@@ -2627,48 +2641,10 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
             )
         return STAGING
 
-    origin = getattr(message, "forward_origin", None)
-    origin_chat = getattr(origin, "chat", None) if origin else None
-    origin_type = type(origin).__name__.upper() if origin else "UNKNOWN"
-    if "CHANNEL" in origin_type:
-        normalized_origin_type = "CHANNEL"
-    else:
-        normalized_origin_type = origin_type
-    source_timestamp = getattr(origin, "date", None) if origin else None
-    source_message_id = getattr(origin, "message_id", None) if origin else None
-    source_chat_id = getattr(origin_chat, "id", None) if origin_chat else None
-    raw_text = message.text or message.caption or ""
-    photos = list(getattr(message, "photo", None) or [])
-    largest_photo = photos[-1] if photos else None
-    media = {
-        "media_type": "PHOTO",
-        "file_id": getattr(largest_photo, "file_id", None),
-        "media_unique_id": getattr(largest_photo, "file_unique_id", None),
-        "width": getattr(largest_photo, "width", None),
-        "height": getattr(largest_photo, "height", None),
-    } if largest_photo is not None else None
     receipt = HistoricalForwardingService().stage_message(
         db_session,
         batch_id=batch_id,
-        message=ForwardedMessageInput(
-            receiver_chat_id=message.chat_id,
-            receiver_message_id=message.message_id,
-            forwarding_user_id=db_user.id,
-            source_chat_id=source_chat_id,
-            source_message_id=source_message_id,
-            source_origin_type=normalized_origin_type,
-            source_message_timestamp=source_timestamp,
-            source_edit_date=getattr(message, "edit_date", None),
-            raw_text=raw_text,
-            metadata={
-                "receiver_date": message.date.astimezone(timezone.utc).isoformat() if message.date else None,
-                "receiver_reply_to_message_id": getattr(
-                    getattr(message, "reply_to_message", None), "message_id", None
-                ),
-                "origin_author_signature": getattr(origin, "author_signature", None) if origin else None,
-                "media": media,
-            },
-        ),
+        message=_forwarded_input(message, user_id=db_user.id, details=_origin_details(message), direct=False),
     )
     await _materialize_historical_content(db_session, db_user, receipt)
     batch = db_session.get(HistoricalImportBatch, batch_id)
@@ -2706,16 +2682,22 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
             f"source_message={receipt.source_message_id}\n"
             f"receipt_id={receipt.id}"
         )
-    await message.reply_text(reply)
-    if batch and (batch.metadata_json or {}).get("mode") == "SINGLE":   # the mode lives on the batch (start_batch), not on the receipt
+    trace = _intake_trace_suffix(getattr(batch, "batch_ref", None), html=False)
+    single = bool(batch and (batch.metadata_json or {}).get("mode") == "SINGLE")
+    summary = None
+    if single:
         preview = HistoricalForwardingService().preview_batch(db_session, batch_id=batch_id)
-        await message.reply_text(
-            f"Dry-run ready: accepted={preview.accepted_records}, rejected={preview.rejected_records}. "
-            "No live recommendation was created."
-        )
-        context.user_data.pop(BATCH_KEY, None)
-        return ConversationHandler.END
-    return STAGING
+        summary = (f"Dry-run ready: accepted={preview.accepted_records}, rejected={preview.rejected_records}. "
+                   "No live recommendation was created.")
+
+    async def present():
+        if single:
+            context.user_data.pop(BATCH_KEY, None)
+        await message.reply_text(reply + trace + (f"\n\n{summary}" if summary else ""))
+
+    if not queue_telegram_after_commit(db_session, present):
+        await present()
+    return ConversationHandler.END if single else STAGING
 
 
 @uow_transaction
@@ -2828,7 +2810,7 @@ def register_historical_forwarding_handlers(application: Application):
             STAGING: [
                 MessageHandler(
                     filters.FORWARDED & ~filters.COMMAND & filters.ChatType.PRIVATE,
-                    historical_forward_message_handler,
+                    consumes_update(historical_forward_message_handler),
                 ),
                 CommandHandler("historical_forward_status", historical_forward_status_cmd),
                 CommandHandler("historical_forward_finish", historical_forward_finish_cmd),

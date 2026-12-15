@@ -138,7 +138,8 @@ def test_handler_decision_path_is_ai_only_and_never_the_local_reader():
     src = inspect.getsource(h.direct_historical_forward_handler)
     # Owner 50594998: the text decision comes from the verified AI reader only; route_text (local-first) is not on the path.
     assert "route_text_ai_first_verified(" in src and "decision = await route_text(" not in src
-    assert src.index("stage_direct_message") < src.index("run_once(")
+    assert src.index("stage_owned_direct_intake") < src.index("queue_telegram_after_commit(")
+    assert "run_once(" in inspect.getsource(h._queue_direct_intake_result)
 
 
 def _patch_store_env(monkeypatch, results, sleeps):
@@ -224,6 +225,7 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
     from types import SimpleNamespace
     from capitalguard.application.services.historical_ai_routing import RoutingDecision, AI_PARSED
 
+    monkeypatch.setattr(h.HistoricalForwardingService, "is_finished_single_redelivery", lambda *args: False)
     raw = inspect.unwrap(h.direct_historical_forward_handler)
     local_probe = PARSER.parse(BARE)
     decision = RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", local_probe.data, failure_class)
@@ -232,17 +234,11 @@ def _run_handler(monkeypatch, mode, failure_class=None, decision_override=None, 
     rec = {"staged": [], "replies": [], "jobs": [], "shadow": [], "materialized": 0}
 
     class Fake:
-        def discover_source(self, session, **kw):
-            return SimpleNamespace(id=1)
-
-        def start_or_reuse_auto_batch(self, session, **kw):
-            return SimpleNamespace(id=11)
-
-        def stage_direct_message(self, session, **kw):
+        def stage_owned_direct_intake(self, session, **kw):
             rec["staged"].append({k: v for k, v in kw.items() if k != "message"} | {"text": kw["message"].raw_text})
             r = SimpleNamespace(id=21, validation_status="STAGED", metadata_json={})
             rec["receipt"] = r
-            return r
+            return SimpleNamespace(id=11), r, True
 
     async def materialize(*a, **k):
         rec["materialized"] += 1

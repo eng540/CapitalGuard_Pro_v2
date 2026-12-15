@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { telegramIdFromWebSession } from "./capitalguard";
+import { HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
 
@@ -26,6 +27,25 @@ describe("CapitalGuard Core tRPC routes", () => {
   it("rejects malformed symbols before any request is sent to Core", async () => {
     const caller = appRouter.createCaller(coreContext());
     await expect(caller.capitalguard.core.price({ symbol: "BTC/USDT" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  });
+
+  it("rejects a legacy Historical caller before Core and preserves the keyed caller identity", async () => {
+    const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response(JSON.stringify({ ok: true, batch: { id: 7, items: [] } }), { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456" } });
+    const input = { sourceKind: "MANUAL_ADMIN_IMPORT", inputMode: "PASTE", items: [{ rawText: "synthetic" }] } as const;
+    // Old bundles compiled before the key was required can still make this call over the wire.
+    const legacy = caller.capitalguard.historicalIntake as (payload: unknown) => Promise<unknown>;
+    await expect(legacy(input)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(legacy(input)).rejects.toThrow(HISTORICAL_INTAKE_KEY_REQUIRED);
+    expect(fetch).not.toHaveBeenCalled();
+    const key = "1a000000-0000-4000-8000-000000000001";
+    await expect(caller.capitalguard.historicalIntake({ ...input, items: [...input.items], idempotencyKey: key })).resolves.toMatchObject({ batch: { id: 7 } });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(String(fetch.mock.calls[0][0])).toBe("https://core.example/api/webapp/historical/intake");
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({ actor_telegram_id: 123456, idempotency_key: key });
   });
 
   it("derives the Core identity only from a signed Telegram Web session", () => {

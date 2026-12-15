@@ -159,6 +159,14 @@ def independent_write_session() -> Generator[Session, None, None]:
         except Exception as exc:
             log.debug("Independent write session close failed: error_type=%s", type(exc).__name__)
 
+def queue_telegram_after_commit(session: Session, callback: Callable[[], Any]) -> bool:
+    """Queue presentation after storage commits. Returns false for non-session callers."""
+    if not isinstance(session, Session):
+        return False
+    session.info.setdefault("telegram_after_commit", []).append(callback)
+    return True
+
+
 # --- PTB Handler Decorator ---
 
 def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -195,6 +203,13 @@ def uow_transaction(func: Callable[..., Any]) -> Callable[..., Any]:
             
             session.commit()
             log.debug(f"UoW Decorator: Session {id(session)} committed for handler {func.__name__}.")
+            info = getattr(session, "info", None)
+            for callback in info.pop("telegram_after_commit", []) if isinstance(info, dict) else ():
+                try:
+                    await callback()
+                except Exception as exc:
+                    # A delivery error cannot roll back or turn committed storage into a failure.
+                    log.warning("Post-commit Telegram presentation failed: error_type=%s", type(exc).__name__)
             return result
         
         except Exception as e:

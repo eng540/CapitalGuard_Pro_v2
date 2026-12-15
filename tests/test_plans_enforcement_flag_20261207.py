@@ -125,6 +125,7 @@ def test_handler_reply_for_a_refused_forward(seeded, monkeypatch):
     ctx = SimpleNamespace(user_data={h.BATCH_KEY: b.id}, args=[])
     fn = inspect.unwrap(h.historical_forward_message_handler)
     asyncio.run(fn(SimpleNamespace(message=msg), ctx, db_session=seeded, db_user=u))
+    asyncio.run(seeded.info.pop("telegram_after_commit")[0]())  # wrapper post-commit dispatch is covered separately
     assert replies and replies[0].startswith("📥 REJECTED_PLAN_LIMIT")
     assert "limit reached (6/5)" in replies[0]
     assert "2026-12-" in replies[0] and "UTC" in replies[0]

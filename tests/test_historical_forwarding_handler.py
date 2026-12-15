@@ -61,3 +61,35 @@ def test_forwarded_input_preserves_photo_identity_for_historical_processing():
     assert item.raw_text == "BTC LONG"
     assert item.metadata["media"]["file_id"] == "large"
     assert item.metadata["media"]["media_unique_id"] == "large-u"
+
+
+def test_staged_forward_shares_transport_evidence_without_direct_metadata():
+    from datetime import datetime, timezone
+    from telegram import Chat, Message, MessageOriginChannel, PhotoSize
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _forwarded_input, _origin_details
+
+    now = datetime(2026, 8, 20, tzinfo=timezone.utc)
+    source = Chat(-100123, 'channel', title='Fixture', username='fixture')
+    message = Message(
+        700, now, Chat(500, 'private'), caption='fixture caption',
+        photo=(PhotoSize('large', 'large-u', 1000, 1000),),
+        forward_origin=MessageOriginChannel(now, source, 77, author_signature='fixture author'),
+    )
+    direct = _forwarded_input(message, user_id=99, details=_origin_details(message))
+    staged = _forwarded_input(message, user_id=99, details=_origin_details(message), direct=False)
+    assert staged.source_origin_type == 'CHANNEL'
+    assert staged.source_chat_id == direct.source_chat_id == -100123
+    assert staged.source_message_id == direct.source_message_id == 77
+    assert staged.raw_text == direct.raw_text == 'fixture caption'
+    assert staged.metadata == {key: val for key, val in direct.metadata.items()
+                               if key not in ('intake_mode', 'source_title', 'source_username')}
+    assert staged.metadata['origin_author_signature'] == 'fixture author'
+    assert staged.metadata['media']['media_unique_id'] == 'large-u'
+
+
+def test_intake_trace_uses_only_existing_opaque_batch_ref():
+    from capitalguard.interfaces.telegram.historical_forwarding_handler import _intake_trace_suffix
+    ref = 'HIMP-0123456789ABCDEF12345678'
+    assert _intake_trace_suffix(ref).endswith(f'<code>{ref}</code>')
+    assert _intake_trace_suffix(ref, html=False).endswith(ref)
+    assert _intake_trace_suffix('<raw input>') == _intake_trace_suffix(31) == ''

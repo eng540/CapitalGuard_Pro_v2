@@ -31,6 +31,7 @@ from capitalguard.application.services.analyst_discovery_service import AnalystD
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_native_spot_paper_revision
 from capitalguard.application.services.historical_reputation_service import HistoricalReputationService
 from capitalguard.application.services.historical_signal_query_service import HistoricalSignalQueryService
+from capitalguard.application.services.historical_web_intake_identity import is_historical_web_intake_key
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
 from capitalguard.application.services.creation_service import RecommendationValidationError
@@ -189,6 +190,7 @@ class HistoricalWebIntakeCommand(BaseModel):
     items: List[HistoricalWebIntakeItem]
     is_partial: bool = False
     batch_label: Optional[str] = None
+    idempotency_key: Optional[str] = None
 
 
 class HistoricalItemCorrectionCommand(BaseModel):
@@ -934,21 +936,22 @@ async def create_historical_web_intake(command: HistoricalWebIntakeCommand, requ
     require_core_service_key(request.headers.get("authorization"))
     if not command.items or len(command.items) > HistoricalWebIntakeService.MAX_ITEMS:
         raise HTTPException(status_code=422, detail="Historical intake requires between 1 and 5000 items")
+    key = command.idempotency_key
+    if not is_historical_web_intake_key(key):
+        raise HTTPException(status_code=422, detail=(
+            "Historical intake requires a valid operation key. Update or reload the client, check your recent "
+            "batches before retrying an uncertain submission, then reuse the same key for retries. "
+            "This request did not create a batch."
+        ))
     try:
         with session_scope() as session:
             user = UserRepository(session).find_by_telegram_id(command.actor_telegram_id)
             if not user:
                 raise HTTPException(status_code=404, detail="Historical intake actor was not found")
-            result = HistoricalWebIntakeService().create_batch(
-                session,
-                requested_by_user_id=user.id,
-                source_kind=command.source_kind,
-                input_mode=command.input_mode,
-                items=[item.model_dump() for item in command.items],
-                is_partial=command.is_partial,
-                batch_label=command.batch_label,
+            return HistoricalWebIntakeService().create_batch_once(
+                session, actor_id=user.id, operation_key=key,
+                payload=command.model_dump(mode="json", exclude={"actor_telegram_id", "idempotency_key"}),
             )
-            return result
     except HistoricalWebIntakeError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
