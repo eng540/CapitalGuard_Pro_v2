@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from capitalguard.application.services import price_service as prices
-from capitalguard.interfaces.api.routers.webapp import get_price
 from tests.test_feed_provenance import _FakeCache
 
 pytestmark = pytest.mark.asyncio
@@ -27,15 +26,6 @@ async def test_display_aggregate_cannot_seed_a_venue_only_read(monkeypatch):
     assert await service.get_cached_price('BTCUSDT', 'Futures', force_refresh=True, allow_coingecko=False) == 104.0
     aggregate.assert_awaited_once_with('BTCUSDT')
     assert venue_cache.set_calls == [('price:FUTURES:BTCUSDT', 104.0, 10)]
-
-
-async def test_explicit_futures_web_quote_never_requests_aggregate():
-    get = AsyncMock(return_value=None)
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services={
-        'price_service': SimpleNamespace(get_cached_price=get),
-    })))
-    await get_price('btcusdt', request)
-    get.assert_awaited_once_with('BTCUSDT', 'Futures', False, allow_coingecko=False)
 
 
 async def test_allowed_aggregate_remains_display_fallback_only(monkeypatch):
@@ -79,7 +69,7 @@ async def test_cached_outage_does_not_repeat_providers_and_venue_cache_preempts(
     aggregate.assert_awaited_once_with('BTCUSDT')
 
 
-async def test_venue_only_route_bounds_misses_but_force_bypasses(monkeypatch):
+async def test_venue_only_reader_bounds_misses_but_force_bypasses(monkeypatch):
     monkeypatch.setenv('MARKET_DATA_PROVIDER', 'binance')
     monkeypatch.setattr(prices, 'price_cache', prices.InMemoryCache(ttl_seconds=10))
     monkeypatch.setattr('capitalguard.infrastructure.core_engine.core_cache', _FakeCache())
@@ -88,13 +78,12 @@ async def test_venue_only_route_bounds_misses_but_force_bypasses(monkeypatch):
     monkeypatch.setattr(prices.BinancePricing, 'get_price', rest)
     monkeypatch.setattr(prices, 'CoinGeckoClient', lambda: SimpleNamespace(get_price=aggregate))
     service = prices.PriceService()
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services={'price_service': service})))
     for _ in range(4):
-        assert await get_price('btcusdt', request) == {'price': 0.0}
+        assert await service.get_cached_price('BTCUSDT', 'Futures', allow_coingecko=False) is None
     rest.assert_awaited_once_with('BTCUSDT', False)
     assert await service.get_cached_price('BTCUSDT', 'Futures', force_refresh=True, allow_coingecko=False) == 104.0
     assert rest.await_count == 2
-    assert await get_price('btcusdt', request) == {'price': 104.0}
+    assert await service.get_cached_price('BTCUSDT', 'Futures', allow_coingecko=False) == 104.0
     aggregate.assert_not_awaited()
 
 

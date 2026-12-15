@@ -21,6 +21,7 @@ from telegram.error import BadRequest
 
 # --- Internal Imports ---
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
+from capitalguard.application.services.telegram_market_entry import MANUAL, REVIEW_KEY, VENUE, TelegramMarketReview, positive_price
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE, CardObservedQuote
@@ -372,9 +373,16 @@ def _build_strategy_block(rec: Recommendation) -> str:
         s_val = _to_decimal(_get_attr(rec, 'stop_loss', 0))
         risk_pct = abs((e_val - s_val) / e_val * 100) if e_val > 0 else 0
         
-        # ✅ FIX: Better formatting
+        manual_entry = any(
+            getattr(event, 'event_type', None) == 'CREATED_ACTIVE'
+            and isinstance(data := getattr(event, 'event_data', None), dict)
+            and data.get('entry_source') == MANUAL and data.get('mode') == 'MARKET'
+            and positive_price(data.get('entry')) == e_val
+            for event in getattr(rec, 'events', ()) or ()
+        )
+        entry_source = ' · يدوي' if manual_entry else ''
         return (
-            f"🚪 Entry: <code>{entry}</code>\n"
+            f"🚪 Entry: <code>{entry}</code>{entry_source}\n"
             f"🛑 Stop : <code>{sl}</code> (Risk: -{risk_pct:.2f}%)"
         )
     except Exception:
@@ -537,11 +545,22 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
     sl = _to_decimal(draft.get("stop_loss", 0))
     icon = "🟢" if side == "LONG" else "🔴"
     
+    is_market = str(draft.get('order_type')).upper() == 'MARKET'
+    review = TelegramMarketReview.from_state(draft.get(REVIEW_KEY)) if is_market else None
+    entry_text = f"<code>{_format_price_clean(entry)}</code>"
+    if is_market:
+        if isinstance(review, TelegramMarketReview) and review.origin == MANUAL:
+            entry_text = f"<code>{_format_price_clean(review.entry)}</code> · يدوي، وليس سعر سوق مرصودًا"
+        elif isinstance(review, TelegramMarketReview) and review.origin == VENUE:
+            entry_text = f"<code>{_format_price_clean(review.entry)}</code> · Binance، قد يتغير عند التأكيد"
+        else:
+            entry_text = 'غير متاح، يلزم إدخال الأسعار من جديد'
+
     text = (
         f"🛡️ <b>CONFIRM SIGNAL</b>\n\n"
         f"💎 <b>#{_h(asset)}</b>\n"
         f"Direction: {icon} <b>{_h(side)}</b>\n"
-        f"Entry Price: <code>{_format_price_clean(entry)}</code>\n"
+        f"Entry Price: {entry_text}\n"
         f"Stop Loss: <code>{_format_price_clean(sl)}</code>\n"
     )
 
@@ -549,7 +568,7 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
     if isinstance(leverage_x, int) and not isinstance(leverage_x, bool) and leverage_x > 0:
         text += f"الرافعة: <b>{leverage_x}x</b>\n"
     
-    if preview_price:
+    if preview_price and not is_market:
          text += f"Market Price: <code>{_format_price_clean(preview_price)}</code>\n"
 
     targets = draft.get("targets", [])
