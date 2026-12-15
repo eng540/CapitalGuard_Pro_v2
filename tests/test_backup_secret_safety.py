@@ -441,3 +441,22 @@ async def test_version_probe_uses_only_read_only_command(monkeypatch):
     args = command.await_args.args
     assert args[0] == 'client-18-psql' and args[-2:] == ('-c', 'SHOW server_version_num') and '-f' not in args
     assert command.await_args.kwargs['stderr'] == asyncio.subprocess.DEVNULL
+
+
+@pytest.mark.asyncio
+async def test_version_probe_exit_during_timeout_cleanup_still_fails_closed(monkeypatch, caplog):
+    monkeypatch.setattr(bs, '_backup_client', lambda major, tool: f'client-{major}-{tool}')
+    process = SimpleNamespace(returncode=None, communicate=AsyncMock(side_effect=TimeoutError(SECRET)),
+                              wait=AsyncMock(return_value=0))
+
+    def already_exited():
+        raise ProcessLookupError(SECRET)
+
+    process.kill = already_exited
+    monkeypatch.setattr(bs.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(bs.BackupError, match='PostgreSQL backup version could not be verified') as exc:
+        await bs._backup_server_major({'PGDATABASE': 'synthetic'})
+    process.wait.assert_awaited_once()
+    assert 'version probe exited before cleanup' in caplog.text
+    assert SECRET not in str(exc.value) and SECRET not in caplog.text

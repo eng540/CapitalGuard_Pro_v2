@@ -263,7 +263,7 @@ async def _backup_server_major(env: Dict[str, str]) -> int:
             try:
                 proc.kill()
             except ProcessLookupError:
-                pass
+                logger.debug("PostgreSQL backup version probe exited before cleanup")
             await proc.wait()
         raise BackupError("PostgreSQL backup version could not be verified") from None
     value = (raw or b'').strip()
