@@ -293,3 +293,57 @@ def test_missing_follower_destination_rolls_back_entire_closure(factory, monkeyp
         queue = s.query(PublicationDelivery).filter_by(recommendation_id=rid).order_by(PublicationDelivery.id).all()
         assert queue == []
         assert s.query(RecommendationChannelRef).filter_by(recommendation_id=rid).count() == 0
+
+
+def test_lost_commit_ack_and_unavailable_audit_read_never_retry_or_send(factory, monkeypatch):
+    import asyncio
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+    from sqlalchemy.exc import OperationalError
+    from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
+
+    rid, end, svc = _close_fixture(factory, monkeypatch)
+    svc.lifecycle.notifier.post_notification_reply = AsyncMock()
+    svc.lifecycle.outbox_service = PublicationOutboxService(svc.lifecycle.repo, svc.lifecycle.notifier)
+    with factory.begin() as s:
+        s.add(PublishedMessage(recommendation_id=rid, telegram_channel_id=-100001, telegram_message_id=17))
+    original_write = uow.independent_write_session
+    original_read = uow.independent_read_session
+    calls = {'write': 0, 'read': 0}
+
+    @contextmanager
+    def lose_first_ack():
+        calls['write'] += 1
+        with original_write() as s:
+            yield s
+        if calls['write'] == 1:
+            raise ConnectionError('simulated lost acknowledgement after durable commit')
+
+    @contextmanager
+    def lose_audit_read():
+        calls['read'] += 1
+        if calls['read'] == 2:
+            raise OperationalError(None, None, ConnectionError('simulated audit lookup unavailable'))
+        with original_read() as s:
+            yield s
+
+    monkeypatch.setattr(uow, 'independent_write_session', lose_first_ack)
+    monkeypatch.setattr(uow, 'independent_read_session', lose_audit_read)
+    result = asyncio.run(svc.close_one(rid, end=end))
+    assert result['status'] == 'COMMIT_UNCONFIRMED', result
+    assert calls == {'write': 1, 'read': 2}
+    assert svc.provider.fetch.call_count == 1
+    assert asyncio.run(svc.close_one(rid, end=end))['status'] == 'ALREADY_TERMINAL'
+    assert calls == {'write': 1, 'read': 3}
+    svc.lifecycle.notifier.post_notification_reply.assert_not_awaited()
+    with factory() as s:
+        rec = s.get(Recommendation, rid)
+        assert rec.status == RecommendationStatusEnum.CLOSED
+        assert [e.event_type for e in rec.events].count('VERIFIED_REPLAY_CLOSURE') == 1
+        notices = s.query(PublicationDelivery).filter_by(recommendation_id=rid).all()
+        assert sorted((n.operation, n.status, n.attempts) for n in notices) == [
+            ('CLOSE', 'PENDING', 0), ('UPDATE', 'PENDING', 0),
+        ]
+        assert len({n.idempotency_key for n in notices}) == 2
