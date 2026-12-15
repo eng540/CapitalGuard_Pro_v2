@@ -1463,7 +1463,12 @@ async def direct_historical_forward_handler(
                 live_rec = None
             else:
                 _study = {"historical_study": True} if history_scope or preauthorized_auto_study else {}
-                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True, **_study))
+                reading_context = dict(_study)
+                if (isinstance(details.get("origin"), MessageOriginChannel) and details.get("source_chat_id") is not None
+                        and details.get("source_message_id") is not None and not (forwarded_input.metadata or {}).get("media")):
+                    # Context for the existing historical reader, not a change to its verdict or a source grant.
+                    reading_context["direct_historical_text"] = True
+                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True, **reading_context))
                 decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call, **_study)
                 diagnostic.read("text", decision.outcome, decision.failure_class)
                 _market_entry = None

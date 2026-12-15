@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import select
 from telegram import Chat, MessageOriginChannel
 
-from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalReplayRun, Recommendation
+from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalReplayRun, PublicationDelivery, Recommendation
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.interfaces.telegram import historical_forwarding_handler as handler
 
@@ -52,9 +52,12 @@ def model_service(monkeypatch):
     (PAPER_PLAN, MODEL_READING, True, "rollback"),
     (PAPER_PLAN, {"error": "Could not recognize a valid signal"}, True, "scheduled"),
     (PAPER_PLAN, MODEL_READING, False, False),
+    (PAPER_PLAN, {**MODEL_READING, "message_kind": "TEST"}, True, "photo"),
     (PAPER_PLAN.replace("Entry: 45000", "Entry: at market"),
      {**MODEL_READING, "entry": None, "entry_kind": "MARKET"}, True, "pending"),
-    ("System check only: this is not a recommendation.\n" + PAPER_PLAN, {"message_kind": "TEST"}, True, False),
+    ("System check only: these are dummy UI numbers, not a trade plan.\n" + PAPER_PLAN,
+     {**MODEL_READING, "message_kind": "TEST"}, True, False),
+    (PAPER_PLAN.replace("Stop: 44500\n", ""), {"message_kind": "TEST"}, True, False),
     ("Synthetic paper trade signal • QA lab only", {"message_kind": "TEST"}, True, False),
     (PAPER_PLAN, {**MODEL_READING, "message_kind": "TEST"}, True, False),
     (PAPER_PLAN, {"error": "Could not recognize a valid signal"}, True, False),
@@ -73,10 +76,28 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
         reply_to_message=None, photo=None, forward_origin=MessageOriginChannel(published, source, 87) if verified else None,
         reply_text=AsyncMock(), from_user=SimpleNamespace(id=owner.telegram_user_id),
     )
+    if stages == "photo":
+        from capitalguard.application.services.historical_ai_routing import ImageDecision
+
+        message.photo = [SimpleNamespace(file_id="fixture-photo", file_unique_id="fixture-unique", width=20, height=20)]
+        monkeypatch.setattr(handler, "route_image", AsyncMock(return_value=ImageDecision(
+            "NON_SIGNAL", False, None, "AI_NO_SIGNAL",
+        )))
+    expected_context = verified and stages != "photo"
     update = SimpleNamespace(message=message, effective_chat=SimpleNamespace(type="private"))
     context = SimpleNamespace(user_data={})
-    envelope = {"choices": [{"message": {"content": json.dumps(model_output)}}]}
-    transport = AsyncMock(return_value=(True, envelope, 200, None, None, {}))
+    async def model_provider(_url, _headers, payload):
+        prompt, source_message = payload["messages"]
+        assert source_message["content"] == text  # never rewrite, remove or hide the synthetic/lab label
+        scoped = "Use these rules to resolve SIGNAL versus TEST here" in prompt["content"]
+        assert scoped is expected_context
+        # Model boundary fixture, not a claim about real provider accuracy. The existing downstream classifier
+        # must hold on TEST even if all the numbers are present. Only the model's own SIGNAL is eligible.
+        response = model_output
+        envelope = {"choices": [{"message": {"content": json.dumps(response)}}]}
+        return True, envelope, 200, None, None, {}
+
+    transport = AsyncMock(side_effect=model_provider)
     monkeypatch.setattr(llm_parser, "_post_with_retries", transport)
     monkeypatch.setattr(llm_parser, "router_enabled", lambda: True)
     monkeypatch.setenv("AI_SERVICE_URL", "https://fixture.test")
@@ -102,11 +123,23 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
 
     monkeypatch.setattr(handler.FrictionlessIngestionService, "stage_owned_direct_intake", stage_spy)
 
-    async def reader(raw_text):
-        reply = await parse_trade_text(request(user_id=owner.id, text=raw_text, ai_only=True))
-        return reply.model_dump(mode="json")
+    # Keep the real bot HTTP request builder and AI-service request model/handler; fake only the two network legs.
+    async def ai_endpoint(_url, *, json, timeout):
+        assert json.get("ai_only") is True
+        assert json.get("direct_historical_text", False) is expected_context
+        reply = await parse_trade_text(request(**json))
+        return SimpleNamespace(status_code=200, json=lambda: reply.model_dump(mode="json"))
 
-    monkeypatch.setattr(handler, "make_http_ai_call", lambda *_, **__: reader)
+    import httpx
+
+    class OfflineClient:
+        async def __aenter__(self):
+            return SimpleNamespace(post=ai_endpoint)
+
+        async def __aexit__(self, *_):
+            pass
+
+    monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
     core = unwrap(handler.direct_historical_forward_handler)
 
     async def run_core():
@@ -184,6 +217,9 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
             assert reply.kwargs["reply_parameters"].message_id == message.message_id
             if stages == "scheduled":
                 assert "مرجع التشخيص" not in reply.args[0] and not trace
+            elif stages == "photo":
+                assert len(trace) == 1 and "reason=IMAGE_READER_REFUSAL_AI_NO_SIGNAL" in trace[0]
+                assert "text=NON_SIGNAL/AI_NON_TRADE_TEST image=NON_SIGNAL/AI_NO_SIGNAL" in trace[0]
             else:
                 ref = reply.args[0].rsplit(" ", 1)[-1]
                 assert re.fullmatch(r"[a-f0-9]{32}", ref)
@@ -196,7 +232,7 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
             editor.assert_awaited_once()
             unverified_preview = editor.await_args.args[2]
             assert not unverified_preview["targets"][0].get("pct_observed")
-    for table in (Recommendation, HistoricalReplayRun):
+    for table in (Recommendation, HistoricalReplayRun, PublicationDelivery):
         assert db_session.scalar(select(table)) is None
 
 
@@ -222,17 +258,33 @@ def test_full_share_requires_matching_source_price_index_and_weight(rows, price,
     assert targets == [{"price": price, "close_percent": share, "pct_observed": False}]
 
 
-def test_original_text_preview_keeps_shared_reader_allocation_unchanged(monkeypatch):
+def test_original_text_preview_keeps_shared_reader_allocation_unchanged(monkeypatch, model_service):
     from capitalguard.application.services import historical_ai_routing, historical_single_truth
     from capitalguard.interfaces.telegram import text_signal_handler
 
-    async def reader(text):
-        assert text == PAPER_PLAN
-        return {"status": "success", "data": MODEL_READING}
+    llm_parser, request, parse_trade_text = model_service
+
+    async def provider(_url, _headers, payload):
+        assert payload["messages"] == llm_parser._build_openai_payload(PAPER_PLAN)["messages"]
+        envelope = {"choices": [{"message": {"content": json.dumps(MODEL_READING)}}]}
+        return True, envelope, 200, None, None, {}
+
+    monkeypatch.setattr(llm_parser, "_post_with_retries", provider)
+    monkeypatch.setattr(llm_parser, "router_enabled", lambda: True)
+
+    def client(_url, _actor, **context):
+        assert context == {"ai_only": True}
+
+        async def reader(text):
+            assert text == PAPER_PLAN
+            reply = await parse_trade_text(request(user_id=1, text=text, **context))
+            return reply.model_dump(mode="json")
+
+        return reader
 
     monkeypatch.setenv("AI_SERVICE_URL", "https://fixture.test")
     monkeypatch.setattr(historical_single_truth, "single_truth_live", lambda: False)
-    monkeypatch.setattr(historical_ai_routing, "make_http_ai_call", lambda *_, **__: reader)
+    monkeypatch.setattr(historical_ai_routing, "make_http_ai_call", client)
     price_lookup = AsyncMock()
     monkeypatch.setattr(text_signal_handler, "_resolve_market_entry", price_lookup)
     preview = asyncio.run(text_signal_handler.build_preview_from_text(PAPER_PLAN, 1, 2, None))
