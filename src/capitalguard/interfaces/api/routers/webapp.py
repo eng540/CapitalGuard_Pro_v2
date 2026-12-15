@@ -377,7 +377,7 @@ async def get_price(symbol: str, request: Request):
     if not price_svc: return {"price": 0.0}
     # Single-venue (Futures): no cross-venue fallback — a Spot price must
     # never be served as a Futures price or vice versa.
-    price = await price_svc.get_cached_price(symbol.upper(), "Futures", False)
+    price = await price_svc.get_cached_price(symbol.upper(), "Futures", False, allow_coingecko=False)
     return {"price": price or 0.0}
 
 @router.get("/channels")
