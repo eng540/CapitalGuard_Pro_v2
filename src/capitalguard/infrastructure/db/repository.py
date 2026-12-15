@@ -590,18 +590,26 @@ class RecommendationRepository:
     def get_published_messages(self, session: Session, rec_id: int) -> List[PublishedMessage]:
         return session.query(PublishedMessage).filter(PublishedMessage.recommendation_id == rec_id).all()
 
-    def get_open_recs_for_analyst(self, session: Session, analyst_user_id: int) -> List[Recommendation]:
-        return session.query(Recommendation).filter(
+    def get_open_recs_for_analyst(self, session: Session, analyst_user_id: int, *, scalar_web_only: bool = False) -> List[Recommendation]:
+        query = session.query(Recommendation).filter(
             Recommendation.analyst_id == analyst_user_id,
             Recommendation.is_shadow.is_(False),
             Recommendation.status.in_([RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE]),
-        ).order_by(Recommendation.created_at.desc()).all()
+        )
+        if scalar_web_only:
+            from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
+            query = query.filter(scalar_recommendation_projection())
+        return query.order_by(Recommendation.created_at.desc()).all()
 
-    def get_open_trades_for_trader(self, session: Session, trader_user_id: int) -> List[UserTrade]:
-        return session.query(UserTrade).options(selectinload(UserTrade.watched_channel)).filter(
+    def get_open_trades_for_trader(self, session: Session, trader_user_id: int, *, scalar_web_only: bool = False) -> List[UserTrade]:
+        query = session.query(UserTrade).options(selectinload(UserTrade.watched_channel)).filter(
             UserTrade.user_id == trader_user_id, UserTrade.is_personal,
             UserTrade.status.in_([UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION, UserTradeStatusEnum.ACTIVATED]),
-        ).order_by(UserTrade.created_at.desc()).all()
+        )
+        if scalar_web_only:
+            from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
+            query = query.filter(scalar_user_trade_projection())
+        return query.order_by(UserTrade.created_at.desc()).all()
 
     def get_personal_trades_for_channel_portfolios(self, session: Session, trader_user_id: int) -> List[UserTrade]:
         """«محافظ القنوات» (policy PR slice C, v4.1): every personal trade of the trader that came from a channel, any state.

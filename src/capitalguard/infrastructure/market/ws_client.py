@@ -213,13 +213,15 @@ class BinanceWSClient:
     # Subscriptions
     # ─────────────────────────────────────────────────────────────
 
-    @staticmethod
-    async def _send_subscription(ws, method: str, symbols: Set[str], request_id: int) -> None:
-        await ws.send(json.dumps({
+    async def _send_json_control(self, ws, message) -> None:
+        await ws.send(json.dumps(message))
+
+    async def _send_subscription(self, ws, method: str, symbols: Set[str], request_id: int) -> None:
+        await self._send_json_control(ws, {
             "method": method,
             "params": [f"{symbol}@aggTrade" for symbol in sorted(symbols)],
             "id": request_id,
-        }))
+        })
 
     async def update_plan_kline_scopes(self, scopes, *, watched_symbols=None) -> None:
         desired = frozenset((symbol.lower(), interval) for symbol, interval in scopes)
@@ -262,15 +264,18 @@ class BinanceWSClient:
             self._plan_kline_verified.difference_update(delta)
             self._plan_kline_current = self._plan_kline_current | delta if add else self._plan_kline_current - delta
             try:
-                await ws.send(json.dumps({"method": "SUBSCRIBE" if add else "UNSUBSCRIBE",
-                                          "params": [f"{symbol}@kline_{interval}" for symbol, interval in sorted(delta)],
-                                          "id": req_id}))
+                await self._send_json_control(ws, {"method": "SUBSCRIBE" if add else "UNSUBSCRIBE",
+                                                  "params": [f"{symbol}@kline_{interval}" for symbol, interval in sorted(delta)],
+                                                  "id": req_id})
             except Exception as exc:
                 self._plan_requests.pop(req_id, None)
                 self._plan_kline_current = self._plan_kline_current - delta if add else self._plan_kline_current | delta
                 log.warning("PLAN kline sync failed (%s)", type(exc).__name__)
                 await self._mark_plan_socket_lost(delta)
                 return
+            finally:
+                if self.MARKET == 'Spot':
+                    self._plan_next_send = time.monotonic() + self._PLAN_REQUEST_SPACING
 
     async def _retry_plan_sync(self, ws):
         self._plan_retry = None
@@ -583,6 +588,20 @@ class BinanceWSClient:
         self._backfill_tasks.add(task)
         task.add_done_callback(self._backfill_tasks.discard)
 
+    def _plan_replay_payload(self, symbol, row, *, from_wire=False):
+        """Preserve exact IDs and Decimal text only on the existing non-collapsed Spot recovery path."""
+        if self.MARKET != 'Spot' or symbol.lower() not in self._plan_watch_symbols:
+            return {}
+        if from_wire:
+            price, first, last = row.get('plan_price'), row.get('plan_first_trade_id'), row.get('plan_last_trade_id')
+        else:
+            if type(row.get('a')) is not int or type(row.get('T')) is not int:
+                return {}
+            price, first, last = row.get('p'), row.get('f'), row.get('l')
+        if not isinstance(price, str) or type(first) is not int or type(last) is not int or not 0 <= first <= last:
+            return {}
+        return {'plan_price': price, 'plan_first_trade_id': first, 'plan_last_trade_id': last, 'plan_exact_replay': True}
+
     async def _backfill_symbol(self, symbol: str) -> None:
         """
         Fill the gap [watermark+1 .. head] via fapi aggTrades (fromId inclusive),
@@ -638,6 +657,7 @@ class BinanceWSClient:
                         "venue_ts": ts,
                         "agg_id": agg_id,
                         "replay": True,
+                        **self._plan_replay_payload(symbol, row),
                     })
                 if window is not None:
                     # One window per page: extremes of every trade in it, the
@@ -685,6 +705,7 @@ class BinanceWSClient:
                         "venue_ts": tick["venue_ts"],
                         "agg_id": agg_id,
                         "replay": True,  # streamed while degraded: snapshot-bounded
+                        **self._plan_replay_payload(symbol, tick, from_wire=True),
                     })
                 # No await between the drain ending and this deletion.
                 del buffer[:i]
@@ -707,7 +728,10 @@ class BinanceWSClient:
             if handle is not None:
                 handle.cancel()
             self._degraded.discard(symbol)
-            await self._emit({"control": "resync_done", "symbol": symbol})
+            complete = {"control": "resync_done", "symbol": symbol}
+            if self.MARKET == 'Spot' and symbol.lower() in self._plan_watch_symbols:
+                complete['plan_resync_through'] = self._last_agg_id.get(symbol)
+            await self._emit(complete)
 
             # Stragglers that arrived during the resync_done emit: emit them in
             # order (still chain-checked). The buffer key is gone afterwards.
@@ -731,6 +755,7 @@ class BinanceWSClient:
                     "venue_ts": tick["venue_ts"],
                     "agg_id": agg_id,
                     "replay": True,
+                    **self._plan_replay_payload(symbol, tick, from_wire=True),
                 })
             log.info("BinanceWSClient: %s resync complete.", symbol)
         except asyncio.CancelledError:
@@ -817,13 +842,29 @@ class BinanceSpotWSClient(BinanceWSClient):
     _BACKFILL_MAX_PAGES = 20
     _BACKFILL_MAX_PAGES_COLLAPSED = 300
     _BACKFILL_COLLAPSED_PAGE_PACE = 3.0   # <= 20 calls/min = 80 weight/min, ~1.3% of the 6000/min budget
-    _MIN_CALL_SPACING = 1.5               # seconds between ANY two Spot backfill calls (<= 40 weight/min sustained)
+    _MIN_CALL_SPACING = 1.5               # seconds between admissions (<= 40 requests/min sustained)
+    _JSON_CONTROL_SPACING = 0.36          # <= 3 JSON/rolling second, reserves 2 for regular ping/pong
     _DEFAULT_BAN_SECONDS = 120.0
 
     def __init__(self, rest_get: Optional[Callable] = None):
         super().__init__(rest_get=rest_get)
         self._rest_not_before: float = 0.0
         self._last_rest_call: float = 0.0
+        self._spot_rest_lock = asyncio.Lock()
+        self._spot_json_lock = asyncio.Lock()
+        self._spot_next_json = 0.0
+
+    async def _send_json_control(self, ws, message) -> None:
+        # Both aggTrade and kline controls use this one queue. Protocol ping and
+        # pong still belong to websockets; their normal cadence is unchanged.
+        async with self._spot_json_lock:
+            wait = self._spot_next_json - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                await super()._send_json_control(ws, message)
+            finally:
+                self._spot_next_json = time.monotonic() + self._JSON_CONTROL_SPACING
 
     async def _emit(self, payload: dict) -> None:
         out = dict(payload)
@@ -831,13 +872,17 @@ class BinanceSpotWSClient(BinanceWSClient):
         await super()._emit(out)
 
     async def _rest_gate(self) -> None:
-        now = time.monotonic()
-        if now < self._rest_not_before:
-            raise RuntimeError("spot REST paused until Retry-After has passed")
-        wait = self._MIN_CALL_SPACING - (now - self._last_rest_call)
-        if wait > 0:
-            await asyncio.sleep(wait)
-        self._last_rest_call = time.monotonic()
+        async with self._spot_rest_lock:
+            while True:
+                now = time.monotonic()
+                if now < self._rest_not_before:
+                    raise RuntimeError("spot REST paused until Retry-After has passed")
+                wait = self._MIN_CALL_SPACING - (now - self._last_rest_call)
+                if wait <= 0:
+                    self._last_rest_call = now
+                    return
+                # A concurrent response may extend Retry-After during this wait.
+                await asyncio.sleep(wait)
 
     def _note_rest_response(self, response: Any) -> None:
         status = getattr(response, "status_code", 200)
@@ -846,5 +891,5 @@ class BinanceSpotWSClient(BinanceWSClient):
                 wait = float(response.headers.get("Retry-After", self._DEFAULT_BAN_SECONDS))
             except (TypeError, ValueError):
                 wait = self._DEFAULT_BAN_SECONDS
-            self._rest_not_before = time.monotonic() + max(wait, 1.0)
+            self._rest_not_before = max(self._rest_not_before, time.monotonic() + max(wait, 1.0))
             log.critical("BinanceSpotWSClient: HTTP %s from Spot REST; all Spot backfill paused for %.0fs.", status, wait)

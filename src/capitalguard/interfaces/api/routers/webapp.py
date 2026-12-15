@@ -737,7 +737,7 @@ async def get_user_portfolio(initData: str, request: Request):
              return {"ok": False, "error": "System unavailable"}
 
         with session_scope() as session:
-            items = [p for p in trade_service.get_open_positions_for_user(session, str(telegram_id)) if is_scalar_recommendation_projection(p)]
+            items = trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
             assets = set((getattr(i.asset, 'value'), getattr(i, 'market', 'Futures')) for i in items)
             tasks = [price_service.get_cached_price(a, m) for a, m in assets]
             prices = await asyncio.gather(*tasks, return_exceptions=True)
@@ -794,7 +794,7 @@ async def get_trader_read_model(telegram_id: int, request: Request):
         if not user:
             raise HTTPException(status_code=404, detail="Trader identity was not found")
 
-        positions = [p for p in trade_service.get_open_positions_for_user(session, str(telegram_id)) if is_scalar_recommendation_projection(p)]
+        positions = trade_service.get_open_positions_for_user(session, str(telegram_id), scalar_web_only=True)
         price_requests = [
             price_service.get_cached_price(
                 getattr(getattr(position, "asset", None), "value", ""),

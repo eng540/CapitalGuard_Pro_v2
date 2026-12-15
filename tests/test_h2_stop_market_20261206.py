@@ -285,7 +285,8 @@ def test_webapp_portfolio_uses_activation_price(monkeypatch):
     monkeypatch.setattr(webapp, "session_scope", lambda: contextlib.nullcontext(object()))
     trade = _rec = None
     class TS:
-        def get_open_positions_for_user(self, session, uid):
+        def get_open_positions_for_user(self, session, uid, *, scalar_web_only=False):
+            assert scalar_web_only is True
             return [_ent(D("103"))]
     class PS:
         get_cached_price = AsyncMock(return_value=101.0)
@@ -293,7 +294,8 @@ def test_webapp_portfolio_uses_activation_price(monkeypatch):
     item = out["portfolio"]["items"][0]
     assert item["pnl_live"] == pytest.approx(-1.9417, abs=1e-3) and item["entry"] == 103.0
     class TS2(TS):
-        def get_open_positions_for_user(self, session, uid):
+        def get_open_positions_for_user(self, session, uid, *, scalar_web_only=False):
+            assert scalar_web_only is True
             return [_ent(None)]
     out2 = asyncio.run(webapp.get_user_portfolio("x", _req({"trade_service": TS2(), "price_service": PS()})))
     item2 = out2["portfolio"]["items"][0]

@@ -746,3 +746,66 @@ async def test_compact_checkpoint_handles_100k_exact_points_before_closed_bar_an
     assert holder.native_entry_progress['cut'] == original_cut
     finals = [event for event in holder.events if event.event_type == 'FINAL_CLOSE']
     assert len(finals) == 1 and finals[0].event_data['funded_share'] == '100'
+
+
+@pytest.mark.asyncio
+async def test_existing_spot_backfill_rejoins_exact_checkpoint_only_after_sealed_resync():
+    from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+    from capitalguard.infrastructure.market.ws_client import BinanceSpotWSClient
+
+    owner = BoundedLivePlanEvidence('Spot', 'BNBUSDT', '1h')
+    owner.observe_point('Spot', dict(_point(1, 3_999_999, 101), plan_first_trade_id=2, plan_last_trade_id=3))
+    fence = owner.live_fence_record('telegram-plan:resume', owner.live_fence())
+    assert owner.adopt_live_fence(4, 'telegram-plan:resume', fence, 3_600_000)
+    owner.observe_point('Spot', {'symbol': 'BNBUSDT', 'control': 'plan_connection_lost'})
+    assert await owner.recover_slice(4, 'telegram-plan:resume') is None
+    gets = []
+
+    async def existing_backfill(symbol, from_id, limit):
+        gets.append((symbol, from_id, limit))
+        assert await owner.recover_slice(4, 'telegram-plan:resume') is None
+        return [dict(a=2, T=4_100_000, p='100', f=4, l=5), dict(a=3, T=4_200_000, p='95', f=6, l=7)]
+
+    log = []
+    client = BinanceSpotWSClient(rest_get=existing_backfill)
+    await client.update_plan_kline_scopes([('BNBUSDT', '1h')])
+    client.current_symbols = {'bnbusdt'}
+    client._last_agg_id['BNBUSDT'] = 1
+    client._observed_head['BNBUSDT'] = 3
+
+    async def receive(payload):
+        owner.observe_point(payload['market'], payload)
+        log.append(payload)
+        if payload.get('control') != 'resync_done':
+            assert await owner.recover_slice(4, 'telegram-plan:resume') is None
+
+    client.handler = receive
+    await client._backfill_symbol('BNBUSDT')
+    assert gets == [('BNBUSDT', 2, client._BACKFILL_PAGE_LIMIT)]
+    assert log[-1]['plan_resync_through'] == 3
+    _item, accepted, window, points, bars, _checkpoint = await owner.recover_slice(4, 'telegram-plan:resume')
+    assert accepted.original.prior.sequence == 1 and window.through == 3
+    assert [(point.sequence, point.price, point.first_trade_id, point.last_trade_id) for point in points] == [
+        (2, D(100), 4, 5), (3, D(95), 6, 7)]
+    assert bars == () and owner.live_fence() is None  # No fresh acceptance on old replay alone.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['collapsed', 'missing_individual_trade', 'false_end'])
+async def test_spot_recovery_still_holds_when_replay_is_collapsed_incomplete_or_unsealed(case):
+    from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
+
+    owner = BoundedLivePlanEvidence('Spot', 'BNBUSDT', '1h')
+    owner.observe_point('Spot', dict(_point(1, 3_999_999, 101), plan_first_trade_id=2, plan_last_trade_id=3))
+    assert owner.bind(1, 'qualified', 'Spot', 'BNBUSDT', 4_000_000)
+    owner.observe_point('Spot', {'control': 'resync_start', 'symbol': 'BNBUSDT'})
+    data = dict(_point(2, 4_100_000, 100), plan_first_trade_id=4, plan_last_trade_id=5,
+                plan_exact_replay=True, replay=True)
+    if case == 'collapsed':
+        data['window'] = 2
+    if case == 'missing_individual_trade':
+        data['plan_first_trade_id'] = 5
+    owner.observe_point('Spot', data)
+    owner.observe_point('Spot', {'control': 'resync_done', 'symbol': 'BNBUSDT',
+                                 'plan_resync_through': 3 if case == 'false_end' else 2})
+    assert owner.held_reason is not None and await owner.recover_slice(1, 'qualified') is None

@@ -269,10 +269,13 @@ class BoundedLivePlanEvidence:
         self._individual_tail = None
         self._sealed = {}  # per plan: immutable stored acceptance plus last durably verified point
         self._writer_turns = {}
+        self._recovering = False
+        self._live_received = False
 
     @property
     def accepting_new(self):
-        return (self.key[0] == 'Spot' and self.held_reason is None and len(self._accepted) < self.MAX_PLAN_BINDINGS
+        return (self.key[0] == 'Spot' and self._live_received and not self._recovering
+                and self.held_reason is None and len(self._accepted) < self.MAX_PLAN_BINDINGS
                 and self._individual_tail is not None and bool(self._points))
 
     def live_fence(self):
@@ -323,11 +326,26 @@ class BoundedLivePlanEvidence:
         key = market, symbol
         if key != self.key or self.held_reason is not None:
             return
-        if (payload.get('control') in {'resync_start', 'unsubscribed', 'plan_connection_lost'} or payload.get('replay')
-                or payload.get('window') or payload.get('venue_ts_end') is not None):
+        ctrl = payload.get('control')
+        if ctrl in {'plan_connection_lost', 'resync_start'} and market == 'Spot':
+            self._recovering = bool(self._points)
+            self._live_received = False
+            return
+        if ctrl == 'resync_done' and market == 'Spot':
+            if self._recovering:
+                last = next(reversed(self._points), None)
+                if payload.get('plan_resync_through') != last or type(last) is not int:
+                    self.held_reason = 'PLAN_RECONNECT_PREFIX_UNPROVED'
+                    return
+                self._recovering = False
+            return
+        if (ctrl in {'resync_start', 'unsubscribed', 'plan_connection_lost'}
+                or payload.get('window') or payload.get('venue_ts_end') is not None
+                or (payload.get('replay') and (market != 'Spot' or payload.get('plan_exact_replay') is not True))
+                or (self._recovering and not payload.get('replay'))):
             self.held_reason = 'PLAN_STREAM_DISCONTINUITY'
-            return  # No historical replay serves as an authenticated live acceptance prefix.
-        if payload.get('control'):
+            return  # Neither collapsed windows nor an unsealed reconnection prove order.
+        if ctrl:
             return
         rows = self._points
         try:
@@ -365,6 +383,8 @@ class BoundedLivePlanEvidence:
                 return
             rows.pop(next(iter(rows)))
         rows[point.sequence] = point
+        if not payload.get('replay'):
+            self._live_received = True
 
     def observe_candle(self, market, candle):
         from capitalguard.infrastructure.market.ws_client import BinanceFinalKline
@@ -391,7 +411,7 @@ class BoundedLivePlanEvidence:
 
     async def recover(self, item_id, revision):
         binding = self._accepted.get(item_id)
-        if binding is None or binding[0] != revision or self.held_reason is not None:
+        if binding is None or binding[0] != revision or self.held_reason is not None or self._recovering:
             return None
         _, _, eligible, interval_ms = binding
         points = tuple(self._points.values())
@@ -412,7 +432,7 @@ class BoundedLivePlanEvidence:
 
     def due_for_write(self, item_id, now):
         tail = next(reversed(self._points), None)
-        if self.held_reason is not None or tail is None:
+        if self.held_reason is not None or self._recovering or tail is None:
             return False
         signature = tail, len(self._bars)
         prior = self._writer_turns.get(item_id)
@@ -429,7 +449,7 @@ class BoundedLivePlanEvidence:
             return None if first is None else (*first, None)
         stored, checkpoint = confirmed
         binding = self._accepted.get(item_id)
-        if (binding is None or revision != stored.revision or self.held_reason is not None
+        if (binding is None or revision != stored.revision or self.held_reason is not None or self._recovering
                 or self._points.get(checkpoint.sequence) != checkpoint):
             return None
         points = tuple(point for seq, point in self._points.items() if seq >= checkpoint.sequence)

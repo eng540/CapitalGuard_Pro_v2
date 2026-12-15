@@ -327,7 +327,8 @@ class TradeService:
         active = sum(1 for t in trades if t.status == UserTradeStatusEnum.ACTIVATED)
         return {"pending": pending, "active": active}
 
-    def get_open_positions_for_user(self, db_session: Session, user_telegram_id: str, *, plan_monitor_links: bool = False) -> List[RecommendationEntity]:
+    def get_open_positions_for_user(self, db_session: Session, user_telegram_id: str, *, plan_monitor_links: bool = False,
+                                    scalar_web_only: bool = False) -> List[RecommendationEntity]:
         user_id_int = self._parse_user_id(user_telegram_id)
         if not user_id_int: return []
         user = UserRepository(db_session).find_by_telegram_id(user_id_int)
@@ -335,7 +336,10 @@ class TradeService:
         all_items = []
         tracked_rec_ids = set()
 
-        trader_trades = self.repo.get_open_trades_for_trader(db_session, user.id)
+        # Apply Web's no-PLAN scope on ORM rows, before lossy scalar conversion. The
+        # other consumers retain their existing scoped Telegram/owner behavior.
+        projection = {'scalar_web_only': True} if scalar_web_only else {}
+        trader_trades = self.repo.get_open_trades_for_trader(db_session, user.id, **projection)
         for trade in trader_trades:
             if carries_plan(trade):
                 continue
@@ -347,7 +351,7 @@ class TradeService:
                 all_items.append(entity)
                 if rec_id: tracked_rec_ids.add(rec_id)
 
-        if plan_monitor_links:
+        if plan_monitor_links and not scalar_web_only:
             # WATCH stays outside all personal totals/read models. The owning private list receives only an open control.
             monitors = db_session.execute(select(UserTrade.id, UserTrade.created_at, UserTrade.entry_plan_terms)
                 .where(UserTrade.user_id == user.id, UserTrade.tracking_kind == 'WATCH',
@@ -359,7 +363,7 @@ class TradeService:
                              for rid, created, terms in monitors if isinstance(terms, dict))
 
         if user.user_type == UserTypeEntity.ANALYST:
-            analyst_recs = self.repo.get_open_recs_for_analyst(db_session, user.id)
+            analyst_recs = self.repo.get_open_recs_for_analyst(db_session, user.id, **projection)
             for rec in analyst_recs:
                 if rec.id in tracked_rec_ids: continue
                 entity = self.repo._to_entity(rec)
