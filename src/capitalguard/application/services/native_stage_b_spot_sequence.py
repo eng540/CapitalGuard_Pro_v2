@@ -85,6 +85,12 @@ class NativeSpotSequenceDispatch:
             # until its transaction has committed or rolled back and closed.
             await asyncio.wait((writer,))
 
+    def writer_settled(self):
+        # The async observing task can time out while the shielded executor still
+        # owns a transaction. A cancelled or exceptional future is not a witness.
+        writer = self._writer
+        return writer is None or (writer.done() and not writer.cancelled() and writer.exception() is None)
+
     def acceptance_order_verified_any(self):
         """True only for a durable v2 marker with full sequence-path provenance: by-sequence
         origin, fence matching the stored sequence_fence, revision matching the current

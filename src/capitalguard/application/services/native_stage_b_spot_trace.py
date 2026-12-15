@@ -47,10 +47,27 @@ class ProbeTrace:
         self._multi = eligible is not None and len(eligible) > 1
         self._seen = set()
         self._lock = Lock()
+        self._verified_socket = None
+        self._write_unconfirmed = False
+
+    def mark_verified_socket(self, socket):
+        # Only after the corroborating REST stream has fully exited.
+        self._verified_socket = socket
+
+    def settled_transport_and_write(self):
+        socket = self._verified_socket
+        # A failed or interrupted close without a closed protocol is not proof.
+        if socket is None or getattr(socket, 'closed', None) is not True:
+            return False
+        with self._lock:
+            return not self._write_unconfirmed
 
     def note(self, verdict):
-        if type(verdict) is Receipt or (self._singleton and type(verdict) in (Coverage, Match, Write)):
-            with self._lock:
+        with self._lock:
+            # Internal admission evidence must survive multi-candidate log redaction.
+            if verdict is Write.SQL_UNCONFIRMED:
+                self._write_unconfirmed = True
+            if type(verdict) is Receipt or (self._singleton and type(verdict) in (Coverage, Match, Write)):
                 self._seen.add(verdict)
 
     def summary(self):

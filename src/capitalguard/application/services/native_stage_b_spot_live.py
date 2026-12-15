@@ -119,6 +119,9 @@ class LiveSpotEvidenceOwner:
                 note(Receipt.WS_REST_UNVERIFIED)
                 return False
             note(Receipt.VERIFIED)
+            trace = _ACTIVE.get()
+            if trace is not None:
+                trace.mark_verified_socket(ws)
             if eligible:
                 points = verified_sequence_points('BTCUSDT', checked)
                 if points:
@@ -233,9 +236,16 @@ class LiveSpotEvidenceOwner:
                 result = 'provider_throttled'
                 delay = self._back_off(exc.response.headers)
             ok = False
-        except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException):
-            # Network outcome is ambiguous. Leave the durable observation hold in place.
-            delay = None
+        except (OSError, ValueError, TimeoutError, SQLAlchemyError, httpx.HTTPError, websockets.WebSocketException) as exc:
+            # Keep the durable hold unless the corroborated transport is now closed
+            # and every possible writer has returned without uncertain SQL. This
+            # does not reinterpret an incomplete observation as a match.
+            dispatch = self._on_verified_page
+            writer_settled = getattr(dispatch, 'writer_settled', None)
+            settled = (not isinstance(exc, (SQLAlchemyError, httpx.HTTPError))
+                       and (dispatch is None or (writer_settled is not None and writer_settled()))
+                       and trace.settled_transport_and_write())
+            delay = 60 if settled else None
             ok = False
             result = 'observation_unconfirmed'
             note(Receipt.UNCONFIRMED)

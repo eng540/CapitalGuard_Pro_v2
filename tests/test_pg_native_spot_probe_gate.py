@@ -325,3 +325,115 @@ async def test_committed_private_web_breakout_reaches_existing_sequence_writer_w
         assert not repo.list_all_active_triggers_data(session)
         assert all(session.query(model).count() == 0 for model in (PublicationDelivery, PublishedMessage, UserTrade))
     assert creator.outbox_service.mock_calls == creator.alert_service.mock_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('uncertainty', [None, 'open_transport', 'pending_writer', 'sql_unconfirmed'])
+async def test_verified_unconfirmed_probe_releases_only_settled_gate_and_next_cycle_writes_fence(
+    gate, factory, monkeypatch, uncertainty,
+):
+    import json
+    from contextlib import asynccontextmanager
+
+    from capitalguard.application.services import native_stage_b_spot_live as live
+    from capitalguard.application.services.audit_service import AuditService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.application.services.native_stage_b_spot_trace import Write, note
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+    from tests.test_pg_stage_b_native_evaluator import _accept, _events
+
+    prior_id = await asyncio.to_thread(_accept, factory, paper=True)
+    if uncertainty == 'sql_unconfirmed':
+        # The internal uncertainty must survive multi-candidate receipt redaction.
+        await asyncio.to_thread(_accept, factory, paper=True)
+    repo = RecommendationRepository()
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(repo, None), factory, factory.begin,
+                                          paper_analyst=3696045, writer_fence=gate.fences_writer)
+    owner = LiveSpotEvidenceOwner(gate, dispatch)
+    epoch = 1797182130123000
+    samples = {10: '97', 11: '99'}
+    open_sockets = []
+    pending = None
+
+    class Socket:
+        closed = False
+
+        def __init__(self):
+            self.packets = iter(samples)
+
+        async def recv(self):
+            nonlocal pending
+            seq = next(self.packets, None)
+            if seq is None:
+                if len(open_sockets) == 1:
+                    if uncertainty == 'pending_writer':
+                        pending = asyncio.get_running_loop().create_future()
+                        dispatch._writer = pending
+                    elif uncertainty == 'sql_unconfirmed':
+                        note(Write.SQL_UNCONFIRMED)
+                    return 'malformed-after-corroboration'
+                raise TimeoutError
+            return json.dumps({'e': 'trade', 's': 'BTCUSDT', 't': seq, 'T': epoch + seq, 'p': samples[seq]})
+
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        socket = Socket()
+        open_sockets.append(socket)
+        try:
+            yield socket
+        finally:
+            socket.closed = uncertainty != 'open_transport'
+
+    def response(request):
+        return httpx.Response(200, json=[{'id': n, 'time': epoch + n, 'price': p} for n, p in samples.items()])
+
+    def gate_state():
+        with gate.engine.begin() as c:
+            return c.execute(text('''SELECT claim IS NULL AS released,
+                extract(epoch FROM not_before - clock_timestamp()) AS cooldown,
+                extract(epoch FROM claim_expires_at - clock_timestamp()) AS hold
+                FROM native_spot_probe_gate WHERE id=1''')).one()
+
+    def proof(item_id):
+        with factory() as session:
+            audit = AuditService(repo, UserRepository)
+            _, flags = audit.get_recommendation_events_with_basis_for_user(item_id, '3696045', session=session,
+                                                                          paper_proof=True)
+            return flags['paper_proof']
+
+    monkeypatch.setattr(live.websockets, 'connect', connect)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response), trust_env=False) as client:
+        assert not await owner.probe_once(client)
+        assert owner.diagnostics()['native_spot_probe_matches'] == 0
+        assert proof(prior_id) == {'stage': 'FENCE_ONLY', 'fence': 11}
+        if pending is not None:
+            pending.set_result(None)  # release the controlled executor stand-in after observing the decision
+        state = gate_state()
+        if uncertainty:
+            assert not state.released and state.hold > 3500
+            assert not await owner.probe_once(client)
+            assert len(open_sockets) == 1
+            return
+        assert state.released and 0 < state.cooldown <= 60, state
+        new_id = await asyncio.to_thread(_accept, factory, paper=True)
+        assert proof(new_id) == {'stage': 'NO_FENCE'}
+        assert not await owner.probe_once(client)  # do not shorten or bypass the ordinary cooldown
+        with gate.engine.begin() as c:
+            c.execute(text("UPDATE native_spot_probe_gate SET not_before=clock_timestamp() - interval '1s'"))
+        samples = {20: '103', 21: '100', 22: '103', 23: '97', 24: '103'}
+        stages = []
+        apply = dispatch.apply
+
+        async def capture(*args, **kwargs):
+            await apply(*args, **kwargs)
+            stages.append(proof(new_id))
+
+        monkeypatch.setattr(dispatch, 'apply', capture)
+        assert await owner.probe_once(client)
+    assert len(open_sockets) == 2
+    assert stages[0] == {'stage': 'FENCE_ONLY', 'fence': 21}
+    assert stages[1] == {'stage': 'CUT_BOUND', 'fence': 21, 'first': 22, 'bound': 24}
+    assert stages[2]['stage'] == 'ACTIVATION_PROVED' and stages[2]['activation_sequence'] == 24
+    assert [event['sequence'] for event in _events(factory, new_id)[2]] == [24]
+    assert owner.diagnostics()['native_spot_acceptance_order_verified'] is True
