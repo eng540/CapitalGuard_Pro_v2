@@ -173,3 +173,33 @@ def test_assumed_market_fallback_cannot_supply_explicit_futures(s, monkeypatch):
     }
     assert provider.calls == ['FUTURES', 'SPOT', 'FUTURES']
     assert [e.event_type for e in _events(s, explicit.id)] == ['ACTIVATED']
+
+
+def test_first_cycle_includes_a_complete_candle_at_exact_decision_boundary(s):
+    sig = _signal(s, 70)
+    at_decision = _c(PUB, 100, 105)
+    later = _c(PUB + M, 102, 111)
+    provider = _Provider([at_decision, later])
+    out = SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=provider)
+    assert out == [{'signal_id': sig.id, 'status': 'CLOSED', 'new_events': 2}]
+    events = _events(s, sig.id)
+    assert [(e.event_type, e.event_timestamp) for e in events] == [('ACTIVATED', PUB), ('TP1', PUB + M)]
+    assert provider.calls[0]['start'] == PUB
+
+
+def test_completion_never_uses_partial_first_candle_or_replays_resume_candle(s):
+    sig = _signal(s, 71)
+    sig.decision_timestamp = PUB + timedelta(seconds=10)
+    s.commit()
+    svc = SimulationCompletionService()
+    # This candle straddles the original decision. Before-decision prices cannot fill.
+    out = svc.complete_one(s, signal_id=sig.id, now=PUB + 2 * M, candles=[_c(PUB, 100, 111), _c(PUB + M, 103, 108)])
+    assert out['new_events'] == 0 and _events(s, sig.id) == []
+
+    resumed = _signal(s, 72, activated=True)
+    # The resume minute contains a later recorded activation. Its earlier
+    # target touch may have preceded that activation, so don't replay it.
+    out = svc.complete_one(s, signal_id=resumed.id, now=PUB + 3 * M,
+                           candles=[_c(PUB + M, 100, 111), _c(PUB + 2 * M, 101, 109)])
+    assert out['new_events'] == 0
+    assert [e.event_type for e in _events(s, resumed.id)] == ['ACTIVATED']
