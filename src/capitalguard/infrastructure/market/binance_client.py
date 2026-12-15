@@ -85,6 +85,10 @@ class BinanceHistoricalCandle:
 
 
 class BinanceClient:
+    def __init__(self, *, before_ohlcv_send=None):
+        # Optional caller admission at the HTTP boundary. The default preserves every other path.
+        self._before_ohlcv_send = before_ohlcv_send
+
     def get_price(self, symbol: str) -> float:
         r = requests.get(f"{BASE}/ticker/price", params={"symbol": symbol}, timeout=10)
         r.raise_for_status()
@@ -297,6 +301,8 @@ class BinanceClient:
         for attempt in range(max_retries + 1):
             # Another worker may have persisted a wait while this call backed off.
             self._gate_check("historical OHLCV")
+            if self._before_ohlcv_send is not None:
+                self._before_ohlcv_send()
             try:
                 response = requests.get(endpoint, params=params, timeout=timeout_seconds)
                 status_code = getattr(response, "status_code", 200)

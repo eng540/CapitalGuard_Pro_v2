@@ -8,6 +8,9 @@ request, never blocked or ledgered by the sweep budget.
 """
 from datetime import datetime, timedelta, timezone
 
+import pytest
+import requests
+
 from capitalguard.application.services.simulation_completion_service import (
     ATTEMPT_LIMIT_24H,
     ROUND_TIME_CAP_SECONDS,
@@ -232,3 +235,58 @@ def test_set_market_never_pays_the_fallback_weight(s):
     provider = _Provider([])
     SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=provider)
     assert len(provider.calls) == 1 and provider.calls[0]["market"].upper() == "FUTURES"
+
+
+@pytest.mark.parametrize("first_response", ["page", "timeout"])
+def test_scheduled_round_stops_new_http_sends_at_deadline(s, monkeypatch, first_response):
+    from capitalguard.infrastructure.market import binance_client as client_module
+    from tests.test_q9_provider_request_budget_20261215 import _FakeStore, _Response, _page
+
+    sig = _signal(s, 83)
+    s.commit()
+    monotonic_now = 0.0
+    outbound = []
+    monkeypatch.setattr(client_module, "_throttle_store", lambda: _FakeStore())
+
+    def send(url, *, params, timeout):
+        nonlocal monotonic_now
+        outbound.append(params["startTime"])
+        if len(outbound) != 1:
+            pytest.fail("a new page or retry started after the scheduled round deadline")
+        if first_response == "timeout":
+            raise requests.Timeout("scripted in-flight provider timeout")
+        # A valid in-flight page finished successfully at the boundary, but left a gap.
+        monotonic_now = ROUND_TIME_CAP_SECONDS
+        return _Response(200, _page(PUB, 1000))
+
+    def backoff(_delay):
+        nonlocal monotonic_now
+        monotonic_now = ROUND_TIME_CAP_SECONDS
+
+    monkeypatch.setattr(client_module.requests, "get", send)
+    monkeypatch.setattr(client_module, "time", type("FrozenBackoff", (), {"sleep": staticmethod(backoff)}))
+    out = SimulationCompletionService(clock=lambda: monotonic_now).sweep(s, now=PUB + 1002 * M)
+    assert len(outbound) == 1
+    assert out == []
+    assert _events(s, sig.id) == [] and _attempts(s, sig.id) == []
+
+
+def test_manual_completion_does_not_inherit_the_scheduled_http_deadline(s, monkeypatch):
+    from capitalguard.infrastructure.market import binance_client as client_module
+    from tests.test_q9_provider_request_budget_20261215 import _FakeStore, _Response, _page
+
+    sig = _signal(s, 84)
+    s.commit()
+    sent = []
+    monkeypatch.setattr(client_module, "_throttle_store", lambda: _FakeStore())
+
+    def send(url, *, params, timeout):
+        sent.append(params["startTime"])
+        return _Response(200, _page(PUB, 1000) if len(sent) == 1 else [])
+
+    monkeypatch.setattr(client_module.requests, "get", send)
+    result = SimulationCompletionService(clock=lambda: ROUND_TIME_CAP_SECONDS).complete_one(
+        s, signal_id=sig.id, now=PUB + 1002 * M,
+    )
+    assert len(sent) == 2 and result["status"] == "OPEN"
+    assert _attempts(s, sig.id) == []

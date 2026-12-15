@@ -41,6 +41,10 @@ ROUND_MIN_SPACING = timedelta(minutes=55)
 SWEEP_ADVISORY_LOCK_KEY = 782349177239
 
 
+class _RoundDeadlineReached(RuntimeError):
+    """An automated sweep reached its limit before a new provider request."""
+
+
 def _hit_target_indices(events) -> set[int]:
     return {int(e.event_type[2:]) for e in events if e.event_type.startswith("TP") and e.event_type[2:].isdigit()}
 
@@ -254,6 +258,17 @@ class SimulationCompletionService:
 
     def _sweep_locked(self, session, *, now: datetime, provider=None, cap: int = CYCLE_CAP) -> list[dict]:
         round_started = self._clock()
+
+        def assert_time_remains():
+            if self._clock() - round_started >= ROUND_TIME_CAP_SECONDS:
+                raise _RoundDeadlineReached()
+
+        if provider is None:
+            from capitalguard.infrastructure.market.binance_client import BinanceClient
+            from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+
+            # Only automated Q9 has this deadline. The same paginator and venue gate remain in charge.
+            provider = BinanceHistoricalOhlcvProvider(client=BinanceClient(before_ohlcv_send=assert_time_remains))
         picked = self.open_signals(session, cap=cap, now=now)
         groups: dict[tuple[str, str, bool], list] = {}
         for signal, start in picked:
@@ -267,6 +282,10 @@ class SimulationCompletionService:
             earliest = min(start for _signal, start in items)
             try:
                 candles = self._fetch_gap(session, items[0][0], start=earliest, end=now, provider=provider)
+            except _RoundDeadlineReached:
+                # Do not replay a truncated window, charge an attempt, or switch markets.
+                log.info("q9 sweep: round deadline reached before market-data request; remaining work deferred")
+                break
             except Exception as exc:
                 log.warning("q9 sweep: provider failed for %s/%s: %s", _symbol, _market, type(exc).__name__)
                 results.extend({"signal_id": s.id, "status": "PROVIDER_FAILED", "new_events": 0} for s, _st in items)
