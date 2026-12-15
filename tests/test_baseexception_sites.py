@@ -94,21 +94,30 @@ async def test_show_hub_cache_read_ordinary_error_falls_through_to_rebuild(monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exc", [asyncio.CancelledError, KeyboardInterrupt])
-async def test_show_position_price_refresh_propagates_baseexception(monkeypatch, exc):
-    pos = SimpleNamespace(asset=SimpleNamespace(value="BTC"), market="Futures")
-
-    async def lp(*a, **k):
-        raise exc()
-
-    trade = SimpleNamespace(get_position_details_for_user=lambda *a: pos)
-    price = SimpleNamespace(get_cached_price=lp)
-    monkeypatch.setattr(mh, "get_service", lambda c, name, *a, **k: trade if name == "trade_service" else price)
+async def test_show_position_observed_quote_propagates_baseexception_without_price_service(monkeypatch, exc):
+    from capitalguard.infrastructure.notify.telegram import TelegramNotifier
     from capitalguard.interfaces.telegram.schemas import TypedCallback
     import inspect
+
+    pos = SimpleNamespace(asset=SimpleNamespace(value="BTC"), market="Futures")
+    trade = SimpleNamespace(get_position_details_for_user=lambda *a: pos)
+    notifier = TelegramNotifier.__new__(TelegramNotifier)
+
+    def interrupted_read(symbol, market):
+        assert symbol == "BTC" and market == "Futures"
+        raise exc()
+
+    notifier.card_quote_reader = interrupted_read
+
+    def service(context, name, *args):
+        assert name == "trade_service", "The callback must not query a price provider"
+        return trade
+
+    monkeypatch.setattr(mh, "get_service", service)
+    ctx = SimpleNamespace(user_data={}, bot=SimpleNamespace(username="b"), bot_data={"services": {"notifier": notifier}})
     fn = inspect.unwrap(mh.PortfolioController.show_position)
     with pytest.raises(exc):
-        await fn(_upd(), SimpleNamespace(user_data={}, bot=SimpleNamespace(username="b")), None,
-                 SimpleNamespace(id=1, telegram_user_id=1), TypedCallback("pos", "sh", ["rec", "1"]))
+        await fn(_upd(), ctx, None, SimpleNamespace(id=1, telegram_user_id=1), TypedCallback("pos", "sh", ["rec", "1"]))
 
 
 # ---- creation_service ----

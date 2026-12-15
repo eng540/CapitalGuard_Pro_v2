@@ -12,7 +12,7 @@ import html
 import re
 from typing import Optional, Dict, Any
 from decimal import Decimal, ROUND_HALF_EVEN
-from datetime import datetime
+from datetime import datetime, timezone
 
 # --- ✅ FIXED: Added Missing Telegram Imports ---
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -23,6 +23,8 @@ from telegram.error import BadRequest
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
+from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE, CardObservedQuote
+from capitalguard.infrastructure.market.market_venue import FUTURES, SPOT, canonical_market
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -196,6 +198,18 @@ async def get_live_price(symbol: str, market: str = "Futures") -> Optional[float
         return float(price) if price else None
     except Exception: return None
 
+
+def _available_card_price(rec, symbol: str, quote: CardObservedQuote | None) -> Decimal | None:
+    market = canonical_market(getattr(rec, 'market', None))
+    if (not isinstance(quote, CardObservedQuote) or market not in (SPOT, FUTURES)
+            or quote.market != market or quote.symbol != symbol or quote.source not in ('BINANCE_WS', 'BINANCE_REST')
+            or not isinstance(quote.observed_at, datetime) or quote.observed_at.utcoffset() is None):
+        return None
+    age_seconds = (datetime.now(timezone.utc) - quote.observed_at).total_seconds()
+    price = _to_decimal(quote.price)
+    return price if 0 <= age_seconds < CARD_QUOTE_MAX_AGE and price > 0 else None  # existing price-display cache's 10s TTL
+
+
 # --- CORE: Real PnL Calculator ---
 def calculate_real_pnl(rec: Recommendation) -> Dict[str, Any]:
     try:
@@ -317,7 +331,8 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
 
         if status_str == "CLOSED":
             pnl_data = calculate_real_pnl(rec)
-            exit_price = _to_decimal(_get_attr(rec, 'exit_price', 0))
+            exit_price = _to_decimal(_get_attr(rec, 'exit_price'))
+            exit_text = f"<code>{_format_price_clean(exit_price)}</code>" if exit_price > 0 else "⚪ غير متاح"
             duration = _calculate_duration(rec)
             dur_str = f" | ⏱️ {duration}" if duration else ""
             
@@ -325,12 +340,12 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             return (
                 f"🏁 <b>TRADE CLOSED</b>\n"
                 f"Result: <b>{_format_pnl_display(pnl_data['total_pnl'])}</b>{dur_str}\n"
-                f"Exit: <code>{_format_price_clean(exit_price)}</code>"
+                f"Exit: {exit_text}"
                 f"{_margin_return_line(rec)}"
             )
 
         if is_initial_publish:
-            return "⚡ <b>ACTIVE</b>\nPRICE OBSERVED"
+            return "⚡ <b>ACTIVE</b>" + ("\nPRICE OBSERVED" if live_price else "")
         
         if not live_price:
             # no live price: the entry is not a current price, so no result is shown (never a 0.00% that looks real)
@@ -380,17 +395,19 @@ def _build_targets_block(rec: Recommendation) -> str:
         
         lines = ["🎯 <b>TARGETS</b>"]
         for i, t in enumerate(t_list, 1):
-            price = _get_attr(t, 'price', 0)
+            raw_price = t.get('price') if isinstance(t, dict) else _get_attr(t, 'price')
+            price = _to_decimal(raw_price)
             icon = _get_target_icon(i, hit_targets, len(t_list))
-            p_fmt = _format_price_clean(price)
-            
+            p_fmt = _format_price_clean(price) if price > 0 else "⚪ غير متاح"
+
             # Strikethrough if hit
             if i in hit_targets: p_fmt = f"<s>{p_fmt}</s>"
-            
-            close_pct = t.get('close_percent', 0) if isinstance(t, dict) else getattr(t, 'close_percent', 0)
+
+            raw_pct = t.get('close_percent') if isinstance(t, dict) else getattr(t, 'close_percent', None)
+            close_pct = _to_decimal(raw_pct, default=Decimal('-1'))
             tag = ""
             if 0 <= close_pct <= 100:
-                pct_label = format(Decimal(str(close_pct)), "f")
+                pct_label = format(close_pct, "f")
                 if "." in pct_label:
                     pct_label = pct_label.rstrip("0").rstrip(".")
                 tag = f" ({pct_label}% allocated)"
@@ -414,7 +431,13 @@ def _build_clean_timeline(rec: Recommendation) -> str:
         
         lines = ["🕐 <b>Latest Updates:</b>"]
         for event in events:
-            ts = getattr(event, 'event_timestamp', datetime.now()).strftime("%H:%M")
+            when = getattr(event, 'event_timestamp', None)
+            if isinstance(when, datetime) and when.utcoffset() is not None:
+                ts = when.astimezone(timezone.utc).strftime("%H:%M UTC")
+            elif isinstance(when, datetime):
+                ts = when.strftime("%H:%M (zone unavailable)")
+            else:
+                ts = "Time unavailable"
             e_type = getattr(event, 'event_type', '').replace("_", " ").title()
             event_data = getattr(event, 'event_data', {}) or {}
             mode = event_data.get('mode')
@@ -439,21 +462,18 @@ async def build_trade_card_text(
     bot_username: str,
     is_initial_publish: bool = False,
     raise_on_error: bool = False,
+    *,
+    observed_quote: CardObservedQuote | None = None,
 ) -> str:
     """Build the trade card. With raise_on_error=True (public delivery) a build failure raises CardBuildError
     instead of returning the SIGNAL ERROR placeholder, so an error card is never published."""
     try:
         symbol = _get_attr(rec.asset, 'value', 'SYMBOL')
-        market = getattr(rec, 'market', 'Futures') or 'Futures'
-        
-        # Fetch Live Price
-        cached_price = getattr(rec, 'live_price', None)
-        if not cached_price:
-            cached_price = await get_live_price(symbol, market)
-        if not cached_price:
-            cached_price = float(_to_decimal(_get_attr(rec, 'entry', 0)))
-            
-        setattr(rec, 'live_price', cached_price)
+        # Rendering never reads caches or a provider. A scalar price is not
+        # proof of source, venue or age, and the entry is not a live quote.
+        status = _get_attr(rec, 'status')
+        price = _available_card_price(rec, symbol, observed_quote) if status != 'CLOSED' else None
+        setattr(rec, 'live_price', price)
         
         DIVIDER = "────────────────"
         parts = []

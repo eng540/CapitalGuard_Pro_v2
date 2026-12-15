@@ -38,12 +38,14 @@
 # Reviewed-by: Guardian Protocol v1 — 2026-03-17
 
 import asyncio
+from functools import partial
 import time
 import json
 import logging
 import os
 from typing import Set, Dict, Optional
 
+from capitalguard.infrastructure.market.card_quotes import StreamCardQuotes
 from capitalguard.infrastructure.market.ws_client import BinanceWSClient, BinanceSpotWSClient
 from capitalguard.infrastructure.market.market_venue import spot_feed_enabled, venue_for_market, venue_of_key, FUTURES, SPOT
 from capitalguard.infrastructure.db.uow import session_scope
@@ -79,6 +81,7 @@ class PriceStreamer:
         self.price_queue = price_queue
         self.repo = repo
         self.client = BinanceWSClient()
+        self.card_quotes = StreamCardQuotes()
         # Spot venue: only exists when ALERT_SPOT_FEED_ENABLED is on. Off = exactly the Futures-only behaviour.
         self.spot_enabled: bool = spot_feed_enabled()
         self.spot_client: Optional[BinanceSpotWSClient] = BinanceSpotWSClient() if self.spot_enabled else None
@@ -135,14 +138,14 @@ class PriceStreamer:
                 self._loop = asyncio.get_event_loop()
 
         if loop:
-            loop.create_task(self.client.start(self._handle_price))
+            loop.create_task(self.client.start(partial(self._handle_price, source_market=FUTURES)))
             if self.spot_client is not None:
-                loop.create_task(self.spot_client.start(self._handle_price))
+                loop.create_task(self.spot_client.start(partial(self._handle_price, source_market=SPOT)))
             loop.create_task(self._startup_sequence())
         else:
-            asyncio.create_task(self.client.start(self._handle_price))
+            asyncio.create_task(self.client.start(partial(self._handle_price, source_market=FUTURES)))
             if self.spot_client is not None:
-                asyncio.create_task(self.spot_client.start(self._handle_price))
+                asyncio.create_task(self.spot_client.start(partial(self._handle_price, source_market=SPOT)))
             asyncio.create_task(self._startup_sequence())
 
         log.info("PriceStreamer v8 (Pub/Sub mode) started.")
@@ -431,7 +434,7 @@ class PriceStreamer:
     # Price handler — بدون تغيير
     # ─────────────────────────────────────────────────────────────
 
-    async def _handle_price(self, payload: dict) -> None:
+    async def _handle_price(self, payload: dict, *, source_market: Optional[str] = None) -> None:
         """Feed AlertService with a stream payload from BinanceWSClient.
 
         Tick payloads carry a point price (low == high == close) from the UM
@@ -440,6 +443,10 @@ class PriceStreamer:
         venue-labelled cache write lives only in the AlertService router — a
         single writer, never dual-written across venues.
         """
+        # Only the two actual Binance client callbacks bind source_market.
+        # Routing below is unchanged; the sidecar does not write the scalar cache.
+        if source_market is not None and payload.get("market", FUTURES) == source_market:
+            self.card_quotes.observe(source_market, payload)
         if "control" in payload:
             await self.price_queue.put(payload)
             return

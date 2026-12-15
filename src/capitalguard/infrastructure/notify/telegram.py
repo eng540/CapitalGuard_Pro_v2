@@ -34,6 +34,7 @@ class TelegramNotifier:
         self.bot = Bot(token=self.bot_token, request=request)
         self._bot_username: Optional[str] = None
         self.ptb_app = None
+        self.card_quote_reader = None
 
         try:
             loop = asyncio.get_event_loop()
@@ -122,10 +123,20 @@ class TelegramNotifier:
                                 keyboard: Optional[InlineKeyboardMarkup] = None):
         return await self._send_text(chat_id, text, keyboard)
 
+    async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False):
+        quote = None
+        read = getattr(self, "card_quote_reader", None)
+        if read is not None and getattr(rec, "status", None) != RecommendationStatus.CLOSED:
+            asset = getattr(rec, "asset", None)
+            symbol = getattr(asset, "value", asset)
+            if isinstance(symbol, str):
+                quote = read(symbol, getattr(rec, "market", None))
+        return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error, observed_quote=quote)
+
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 
                             keyboard: Optional[InlineKeyboardMarkup] = None) -> Optional[Tuple[int, int]]:
         # ✅ CRITICAL FIX: Added 'await' here
-        text = await build_trade_card_text(rec, self.bot_username, is_initial_publish=True, raise_on_error=True)
+        text = await self.render_trade_card(rec, self.bot_username, is_initial_publish=True, raise_on_error=True)
         
         if keyboard is None:
             keyboard = public_channel_keyboard(rec.id, self.bot_username)
@@ -138,7 +149,7 @@ class TelegramNotifier:
         uname = bot_username or self.bot_username
         
         # ✅ CRITICAL FIX: Added 'await' here
-        text = await build_trade_card_text(rec, uname, is_initial_publish=False, raise_on_error=True)
+        text = await self.render_trade_card(rec, uname, is_initial_publish=False, raise_on_error=True)
         
         keyboard = None
         if rec.status != RecommendationStatus.CLOSED:

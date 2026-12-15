@@ -187,6 +187,7 @@ def build_services(ptb_app: Optional[Application] = None, *,
         services["lifecycle_service"] = lifecycle_service
         services["strategy_engine"] = strategy_engine
         services["alert_service"] = alert_service
+        notifier.card_quote_reader = alert_service.observed_card_quote
 
         log.info("Services built successfully (R3 Architecture).")
         return services
