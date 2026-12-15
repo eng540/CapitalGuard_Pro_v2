@@ -106,3 +106,85 @@ def test_id_lists_are_bounded_with_explicit_truncation(s, monkeypatch):
     assert len(terminal_lines) == 1
     expected = ",".join(str(sig.id) for sig in closed[::-1][:3])   # scan order is newest first
     assert terminal_lines[0].endswith(f'signals={expected} (+2 more)')
+
+
+def _set_focus(monkeypatch, ids):
+    from capitalguard.config import settings
+    monkeypatch.setattr(settings, "Q9_ADMISSION_FOCUS_SIGNAL_IDS", ",".join(map(str, ids)))
+
+
+def test_focus_classification_covers_every_observed_branch(s, monkeypatch):
+    from capitalguard.config import settings
+
+    terminal = _signal(s, 400, asset="F0USDT", activated=True, closed=True)
+    budgeted = _signal(s, 401, asset="F1USDT")
+    unproven = _signal(s, 402, asset="F2USDT", market=None)
+    picked = _signal(s, 403, asset="F3USDT")
+    rejected = _signal(s, 404, asset="F4USDT")
+    for k in range(q9.ATTEMPT_LIMIT_24H):
+        s.add(HistoricalCompletionAttempt(signal_id=budgeted.id, attempted_at=PUB - (k + 1) * H, outcome="OPEN"))
+    s.add(HistoricalCompletionAttempt(signal_id=rejected.id, attempted_at=PUB - H, outcome="ENTRY_REJECTED"))
+    s.commit()
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", False)
+    missing = 999999
+    _set_focus(monkeypatch, [picked.id, terminal.id, budgeted.id, unproven.id, rejected.id, missing])
+    now = PUB + 2 * M
+    audit = []
+    SimulationCompletionService().sweep(s, now=now, provider=_Provider([_c(PUB + M, 101, 105)]),
+                                        audit_records=audit)
+    lines = _lines(audit)
+    iso = now.isoformat()
+
+    def focus_line(sig_id):
+        return next(line for line in lines if line.startswith(f'q9 admission focus: round={iso} signal={sig_id} '))
+
+    assert focus_line(picked.id).endswith('classification=PICKED marker=NONE')
+    assert focus_line(terminal.id).endswith('classification=TERMINAL marker=NONE')
+    assert focus_line(budgeted.id).endswith('classification=BUDGET_WAIT marker=NONE')
+    assert focus_line(unproven.id).endswith('classification=MARKET_UNPROVEN marker=NONE')
+    assert focus_line(rejected.id).endswith('classification=ENTRY_REJECTED marker=NONE')
+    assert focus_line(missing).endswith('classification=NOT_FOUND marker=NONE')
+
+
+def test_focus_distinguishes_cap_unprocessed_from_not_in_pool_without_guessing(s, monkeypatch):
+    oldest = _signal(s, 410, asset="G0USDT")          # pushed outside the tiny scan below
+    rest = [_signal(s, 411 + i, asset=f"G{i + 1}USDT") for i in range(3)]
+    capped = rest[0]                                   # inside scan, but the cap fills before it
+    s.commit()
+    _set_focus(monkeypatch, [oldest.id, capped.id])
+    monkeypatch.setattr(q9, "CANDIDATE_POOL", 3)       # scan sees only the newest three
+    now = PUB + 2 * M
+    audit = []
+    SimulationCompletionService().sweep(s, now=now, cap=2, provider=_Provider([_c(PUB + M, 101, 105)]),
+                                        audit_records=audit)
+    lines = _lines(audit)
+    iso = now.isoformat()
+    by_id = {int(line.split(' signal=')[1].split(' ')[0]): line for line in lines if line.startswith('q9 admission focus:')}
+    assert by_id[oldest.id].endswith('classification=NOT_IN_POOL marker=NONE')
+    assert by_id[capped.id].endswith('classification=CAP_UNPROCESSED marker=NONE')
+
+
+def test_focus_reports_a_current_marker_even_outside_the_pool(s, monkeypatch):
+    marked_outside = _signal(s, 420, asset="H0USDT")
+    _signal(s, 421, asset="H1USDT")
+    _signal(s, 422, asset="H2USDT")
+    _signal(s, 423, asset="H3USDT")
+    s.add(HistoricalCompletionAttempt(signal_id=marked_outside.id, attempted_at=PUB - H, outcome=LEDGER_DEFERRED))
+    s.commit()
+    _set_focus(monkeypatch, [marked_outside.id])
+    monkeypatch.setattr(q9, "CANDIDATE_POOL", 3)
+    audit = []
+    SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=_Provider([_c(PUB + M, 101, 105)]),
+                                        audit_records=audit)
+    focus = [line for line in _lines(audit) if 'q9 admission focus:' in line]
+    assert focus == [line for line in focus if line.endswith(
+        f'classification=NOT_IN_POOL marker=CURRENT')] and len(focus) == 1
+
+
+def test_no_focus_ids_means_no_focus_lines(s):
+    _signal(s, 430)
+    s.commit()
+    audit = []
+    SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=_Provider([_c(PUB + M, 101, 105)]),
+                                        audit_records=audit)
+    assert not any('q9 admission focus:' in line for line in _lines(audit))
