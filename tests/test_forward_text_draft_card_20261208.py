@@ -31,11 +31,11 @@ def test_forward_card_has_follow_edit_cancel_and_no_publish_or_order_type_or_his
     assert not any(d.startswith(("txtrec:ok:", "txtrec:ot:", "txtrec:hist:")) for d in data)
 
 
-def test_typed_card_is_unchanged():
+def test_typed_creation_has_no_simulation_and_keeps_approval():
     p = fp(); p["source"] = None
     data = buttons(p)
     assert any(d.startswith("txtrec:ok:") for d in data) and any(d.startswith("txtrec:ot:") for d in data)
-    assert not any(d.startswith("txtrec:fw:") for d in data)
+    assert not any(d.startswith(("txtrec:fw:", "txtrec:rr:", "txtrec:hist:")) for d in data)
     assert any("نوع الطلب" in b for b in tsh.preview_blockers(p))
 
 
@@ -202,7 +202,7 @@ def test_hist_button_is_refused_on_a_forward_preview():
     q = _query(f"txtrec:hist:{p['pid']}")
     ctx = SimpleNamespace(user_data={tsh.PREVIEW_KEY: p})
     asyncio.run(tsh.text_signal_callback(SimpleNamespace(callback_query=q), ctx))
-    assert q.answer.call_args.kwargs.get("show_alert") is True and "تُتابَع فقط" in q.answer.call_args.args[0]
+    assert q.answer.call_args.kwargs.get("show_alert") is True and "المسار التاريخي فقط" in q.answer.call_args.args[0]
 
 
 def test_real_registration_an_automatic_retry_never_gets_the_forward_card(monkeypatch, db_session):
