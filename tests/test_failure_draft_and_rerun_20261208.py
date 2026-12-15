@@ -105,18 +105,18 @@ def test_rerun_without_a_stored_channel_is_refused_not_guessed(monkeypatch):
     ctx.bot.send_message.assert_awaited()
 
 
-def test_typed_text_handoff_is_unchanged(monkeypatch):
-    seen = {}
-
-    async def fake(update, context, db_session, db_user, **kw):
-        seen["origin"] = update.message.forward_origin
-        seen["text"] = update.message.text
-
-    monkeypatch.setattr(hfh, "direct_historical_forward_handler", fake)
+def test_typed_creation_preview_cannot_enter_historical_handoff(monkeypatch):
+    handoff = AsyncMock(side_effect=AssertionError("a new recommendation is not historical"))
+    monkeypatch.setattr(hfh, "direct_historical_forward_handler", handoff)
     p = tsh.new_preview_state("typed raw", {"asset": "BTCUSDT"}, 3, PUB)
     upd, q = _upd()
-    asyncio.run(tsh._handoff_to_historical(upd, _ctx(), MagicMock(), SimpleNamespace(id=1), p))
-    assert seen == {"origin": None, "text": "typed raw"}
+    ctx = _ctx()
+    ctx.user_data[tsh.PREVIEW_KEY] = p
+    asyncio.run(tsh._handoff_to_historical(upd, ctx, MagicMock(), SimpleNamespace(id=1), p))
+    handoff.assert_not_awaited()
+    q.edit_message_text.assert_not_awaited()
+    assert q.answer.await_args.kwargs.get("show_alert") is True
+    assert tsh.get_preview(ctx) is p
 
 
 def _press(action, p, ctx=None):

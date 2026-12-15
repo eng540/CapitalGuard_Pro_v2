@@ -346,13 +346,7 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
              InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
-    # The historical handoff replays the stored TEXT; an image draft has none, so it gets no such button.
-    last_row = [cancel_btn] if preview.get("source") == "image" else [
-        InlineKeyboardButton("🕓 تدقيق تاريخي", callback_data=f"txtrec:hist:{pid}"), cancel_btn]
-    actions = [
-        [InlineKeyboardButton("✅ إنشاء التوصية", callback_data=f"txtrec:ok:{pid}")],
-        last_row,
-    ]
+    actions = [[InlineKeyboardButton("✅ إنشاء التوصية", callback_data=f"txtrec:ok:{pid}")], [cancel_btn]]
     return InlineKeyboardMarkup([ot_row, mk_row] + edit_rows + actions)
 
 
@@ -569,14 +563,8 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             return
         await _handoff_to_historical(update, context, db_session, db_user, preview)
         return
-    if action == "hist":
-        if _is_forward(preview):
-            await query.answer("⚠️ الرسالة المحوّلة تُتابَع فقط.", show_alert=True)
-            return
-        if preview.get("source") == "image":
-            await query.answer("⚠️ المسودة من صورة ولا نص لها للتدقيق التاريخي.", show_alert=True)
-            return
-        await _handoff_to_historical(update, context, db_session, db_user, preview)
+    if action == "hist":  # Old cards may still carry this retired creation button.
+        await query.answer("⚠️ المحاكاة متاحة في المسار التاريخي فقط.", show_alert=True)
         return
     await query.answer()
 
@@ -685,9 +673,11 @@ async def _follow_forward_preview(query, context, db_session, db_user, preview: 
 
 async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, preview: Dict[str, Any]) -> None:
     """Explicit analyst choice: replay the stored text through today's historical audit path.
-    A minimal message/update proxy carries ONLY the stored fields; the historical handler is
-    not modified and runs exactly as it does for typed text."""
+    A minimal message/update proxy carries only the already verified forwarded fields."""
     query = update.callback_query
+    if not _is_forward(preview):
+        await query.answer("⚠️ المحاكاة متاحة في المسار التاريخي فقط.", show_alert=True)
+        return
     if db_session is None or db_user is None:
         await query.answer("⚠️ تعذّر التحويل الآن. أعد إرسال النص.", show_alert=True)
         return
@@ -708,16 +698,13 @@ async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_T
         async def _reply_text(text, **kw):
             return await bot.send_message(chat_id=chat.id, text=text, **kw)
 
-        origin = None
-        text = preview.get("raw_text") or ""
-        if _is_forward(preview):
-            ci = preview.get("channel_info") or {}
-            origin = _ChannelOrigin(ci.get("id"), ci.get("title"), msg_date) if ci.get("id") and msg_date else None
-            if origin is None:
-                raise ValueError("forward preview has no stored channel or publish time")
-            text = render_forward_text(preview)
-            from capitalguard.interfaces.telegram.historical_forwarding_handler import record_forward_edit
-            record_forward_edit(db_session, db_user, preview)
+        ci = preview.get("channel_info") or {}
+        if not ci.get("id") or not msg_date:
+            raise ValueError("forward preview has no stored channel or publish time")
+        origin = _ChannelOrigin(ci["id"], ci.get("title"), msg_date)
+        text = render_forward_text(preview)
+        from capitalguard.interfaces.telegram.historical_forwarding_handler import record_forward_edit
+        record_forward_edit(db_session, db_user, preview)
         proxy_message = SimpleNamespace(
             text=text,
             caption=None,

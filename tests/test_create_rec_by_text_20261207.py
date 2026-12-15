@@ -167,7 +167,8 @@ def test_keyboard_uses_txtrec_namespace_without_collisions():
     assert datas and all(d.startswith("txtrec:") for d in datas)
     assert not any(any(d.startswith(f + ":") or d == f for f in forbidden) for d in datas)
     actions = {d.split(":")[1] for d in datas}
-    assert {"ok", "ed", "ot", "mk", "hist", "no"} <= actions
+    assert {"ok", "ed", "ot", "mk", "no"} <= actions
+    assert {"hist", "rr"}.isdisjoint(actions)
 
 
 def test_main_creation_keyboard_has_text_signal_method():

@@ -58,7 +58,7 @@ def test_image_draft_keyboard_has_edit_buttons_and_no_historical():
     assert any(":ed:entry:" in x for x in d) and any(":ok:" in x for x in d) and any(":no:" in x for x in d)
     assert not any(":hist:" in x for x in d)
     typed = tsh.preview_keyboard(tsh.new_preview_state("t", {"asset": "BTCUSDT"}, 1, None))
-    assert any(":hist:" in x for x in _data(typed))
+    assert not any(":hist:" in x or ":rr:" in x for x in _data(typed))
 
 
 class Q:
