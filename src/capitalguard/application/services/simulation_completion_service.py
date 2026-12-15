@@ -54,6 +54,8 @@ DEFERRAL_LEDGER_OUTCOMES = (LEDGER_DEFERRED, LEDGER_RETRY_DEFERRED)
 # held for the whole sweep, so two overlapping sweeps (second process, restart overlap) can
 # never admit the same work. It dies with the connection on a crash.
 SWEEP_ADVISORY_LOCK_KEY = 782349177239
+# Per-category admission lines name at most this many signal ids, then "+N more": bounded log volume.
+ADMISSION_LINE_ID_BOUND = 50
 
 
 class _RoundDeadlineReached(RuntimeError):
@@ -179,6 +181,11 @@ class SimulationCompletionService:
         same bounded memory as the budget) is admitted first, longest-waiting first, so cohort
         growth cannot push it out of the next round; the remaining slots keep the owner-defined
         newest-first order.
+
+        Returns (picked, unproven, admission): admission names, per category and per signal id,
+        why each candidate seen in the bounded scan was not admitted (rejected / terminal /
+        budget wait / market unproven / never reached because the cap filled). Counts and ids
+        only; nothing outside the scan is classified.
         """
         exhausted, deferred_first = set(), []
         if now is not None:
@@ -195,6 +202,10 @@ class SimulationCompletionService:
                 if last_deferral is not None and (last_attempt is None or last_deferral > last_attempt):
                     deferred_first.append((_starvation_key(signal_id, entry), signal_id))
             deferred_first.sort()
+        # One bounded scan as before (same rows, same order, same filter): durably rejected
+        # signals never consume pool slots; their disposition was logged when it was written.
+        # Nothing outside this scan is seen: candidates beyond the newest CANDIDATE_POOL and
+        # rejected signals are never classified here.
         candidates = session.scalars(
             select(HistoricalSignal).where(~entry_rejected_clause(HistoricalSignal.id))
             .order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
@@ -203,11 +214,16 @@ class SimulationCompletionService:
         ordered = [by_id.pop(signal_id) for _key, signal_id in deferred_first if signal_id in by_id]
         ordered.extend(signal for signal in candidates if signal.id in by_id)
         picked, unproven = [], []
-        for signal in ordered:
+        excluded = {"TERMINAL": [], "BUDGET_WAIT": []}
+        processed_to = 0
+        for index, signal in enumerate(ordered):
+            processed_to = index + 1
             if signal.id in exhausted:
+                excluded["BUDGET_WAIT"].append(signal.id)
                 continue
             events = self._events(session, signal.id)
             if _terminal_reached(events, len(signal.targets or [])):
+                excluded["TERMINAL"].append(signal.id)
                 continue
             market = self.replay._fetch_market(signal)
             if not market:
@@ -217,7 +233,21 @@ class SimulationCompletionService:
             picked.append((signal, self.replay._utc(last_ts), market))
             if len(picked) >= cap:
                 break
-        return picked, unproven
+        # Signals past the break were never admission-checked this round because the cohort
+        # cap filled first; that is a capacity/order interaction, not a disqualification -
+        # eligibility is unknown for them, and a marker among them only means the cap filled
+        # with earlier-ordered markers first.
+        cap_unprocessed = [signal.id for signal in ordered[processed_to:]]
+        marker_ids = {signal_id for _key, signal_id in deferred_first}
+        admission = {
+            "terminal": excluded["TERMINAL"],
+            "budget_wait": excluded["BUDGET_WAIT"],
+            "unproven": list(unproven),
+            "cap_unprocessed": cap_unprocessed,
+            "cap_unprocessed_marker": [signal_id for signal_id in cap_unprocessed if signal_id in marker_ids],
+            "marker_picked": [signal.id for signal, _start, _market in picked if signal.id in marker_ids],
+        }
+        return picked, unproven, admission
 
     def _has_explicit_market_at_decision(self, session, signal, market):
         """Verify the original source revision, not a current market column or an inferred label."""
@@ -473,12 +503,30 @@ class SimulationCompletionService:
             provider = BinanceHistoricalOhlcvProvider(client=BinanceClient(
                 before_ohlcv_send=assert_time_remains, before_ohlcv_transport_retry=require_retry_time,
             ))
-        picked, unproven = self.open_signals(session, cap=cap, now=now)
+        picked, unproven, admission = self.open_signals(session, cap=cap, now=now)
         round_at = now.isoformat()
         picked_ids = [signal.id for signal, _, _ in picked]
         if audit_records is not None:
             audit_records.append(("q9 selection: round=%s picked=%s", round_at,
                                   ",".join(map(str, picked_ids)) or "none"))
+
+            def _id_list(ids):
+                shown = ",".join(map(str, ids[:ADMISSION_LINE_ID_BOUND]))
+                return f"{shown} (+{len(ids) - ADMISSION_LINE_ID_BOUND} more)" if len(ids) > ADMISSION_LINE_ID_BOUND else shown
+
+            # Named, verifiable admission diagnostics for the bounded scan only: why each seen
+            # candidate was not admitted. Candidates outside the newest CANDIDATE_POOL are never
+            # seen and never classified. Ids and category codes only, same operational audience.
+            for category, ids in (("TERMINAL", admission["terminal"]),
+                                  ("BUDGET_WAIT", admission["budget_wait"]),
+                                  ("MARKET_UNPROVEN", admission["unproven"])):
+                if ids:
+                    audit_records.append(("q9 admission: round=%s excluded=%s signals=%s",
+                                          round_at, category, _id_list(ids)))
+            if admission["cap_unprocessed"]:
+                audit_records.append(("q9 admission: round=%s not_admitted=CAP_UNPROCESSED signals=%s marker_signals=%s",
+                                      round_at, _id_list(admission["cap_unprocessed"]),
+                                      _id_list(admission["cap_unprocessed_marker"]) or "none"))
         recorded: set[int] = set()
         fetched: set[int] = set()
         # Per-stage attribution: the round's cumulative seconds in market-data fetches versus
