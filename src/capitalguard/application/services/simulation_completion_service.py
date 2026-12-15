@@ -125,6 +125,21 @@ def _service_order(picked: list, history: dict) -> list:
     return sorted(picked, key=key)
 
 
+FOCUS_SIGNAL_LIMIT = 20   # bounded: at most this many focus ids are classified per round
+
+
+def _focus_signal_ids() -> list[int]:
+    """The optional owner-set focus list (diagnostics only). Malformed entries are skipped."""
+    from capitalguard.config import settings
+
+    ids = []
+    for part in str(getattr(settings, "Q9_ADMISSION_FOCUS_SIGNAL_IDS", "") or "").split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.append(int(part))
+    return ids[:FOCUS_SIGNAL_LIMIT]
+
+
 class SimulationCompletionService:
     """Selects open simulations, completes them through the one evaluator, and reports counts."""
 
@@ -167,6 +182,32 @@ class SimulationCompletionService:
             query = query.where(HistoricalCompletionAttempt.signal_id.in_(signal_ids))
         return {signal_id: (last_attempt, first_deferral, last_deferral)
                 for signal_id, last_attempt, first_deferral, last_deferral in session.execute(query).all()}
+
+    def _classify_focus_signal(self, session, signal_id, *, picked_ids, admission, marker_ids):
+        """One focus id's observed admission classification for this round's bounded scan.
+
+        PICKED / TERMINAL / BUDGET_WAIT / MARKET_UNPROVEN come from the scan's own bookkeeping.
+        CAP_UNPROCESSED means the scan saw the signal but the cohort cap filled before its turn -
+        a capacity/order interaction, not an eligibility verdict. Only a focus id absent from all
+        of those gets ONE bounded primary-key read to separate ENTRY_REJECTED (its disposition was
+        logged when written) from NOT_IN_POOL (beyond the newest-CANDIDATE_POOL scan; eligibility
+        never examined) and NOT_FOUND. No eligibility is guessed anywhere.
+        """
+        if signal_id in picked_ids:
+            return "PICKED"
+        for classification, key in (("TERMINAL", "terminal"), ("BUDGET_WAIT", "budget_wait"),
+                                    ("MARKET_UNPROVEN", "unproven")):
+            if signal_id in admission[key]:
+                return classification
+        if signal_id in admission["cap_unprocessed"]:
+            return "CAP_UNPROCESSED"
+        row = session.execute(
+            select(HistoricalSignal.id, entry_rejected_clause(HistoricalSignal.id).label("rej"))
+            .where(HistoricalSignal.id == signal_id)
+        ).one_or_none()
+        if row is None:
+            return "NOT_FOUND"
+        return "ENTRY_REJECTED" if row.rej else "NOT_IN_POOL"
 
     def open_signals(self, session, *, cap: int = CYCLE_CAP, now: datetime | None = None):
         """Admit up to `cap` eligible signals whose simulation has no terminal outcome yet.
@@ -246,6 +287,9 @@ class SimulationCompletionService:
             "cap_unprocessed": cap_unprocessed,
             "cap_unprocessed_marker": [signal_id for signal_id in cap_unprocessed if signal_id in marker_ids],
             "marker_picked": [signal.id for signal, _start, _market in picked if signal.id in marker_ids],
+            # Every current marker in the deferral window (already loaded), including any whose
+            # signal sits outside the scan: a NOT_IN_POOL focus line must not imply marker absence.
+            "marker_ids": sorted(marker_ids),
         }
         return picked, unproven, admission
 
@@ -527,6 +571,14 @@ class SimulationCompletionService:
                 audit_records.append(("q9 admission: round=%s not_admitted=CAP_UNPROCESSED signals=%s marker_signals=%s",
                                       round_at, _id_list(admission["cap_unprocessed"]),
                                       _id_list(admission["cap_unprocessed_marker"]) or "none"))
+            marker_id_set = set(admission["marker_ids"])
+            for focus_id in _focus_signal_ids():
+                classification = self._classify_focus_signal(
+                    session, focus_id, picked_ids=set(picked_ids), admission=admission,
+                    marker_ids=marker_id_set)
+                audit_records.append(("q9 admission focus: round=%s signal=%d classification=%s marker=%s",
+                                      round_at, focus_id, classification,
+                                      "CURRENT" if focus_id in marker_id_set else "NONE"))
         recorded: set[int] = set()
         fetched: set[int] = set()
         # Per-stage attribution: the round's cumulative seconds in market-data fetches versus

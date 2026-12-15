@@ -86,6 +86,9 @@ class Settings(BaseSettings):
     # named below, always labelled "assumed" and never stored as the signal's market. Awaiting the user's choice.
     HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED: bool = False
     HISTORICAL_ASSUMED_MARKET: str = Field(default="FUTURES", pattern="^(FUTURES|SPOT)$")
+    # Optional comma-separated historical signal ids the hourly q9 sweep classifies explicitly in
+    # its admission log (diagnostics only; empty = off, no behaviour change). Bounded: first 20.
+    Q9_ADMISSION_FOCUS_SIGNAL_IDS: str = ""
     HISTORICAL_TRUST_MIN_SAMPLE_SIZE: int = Field(default=20, ge=1, le=100000)
     HISTORICAL_TRUST_MIN_REPLAY_COVERAGE_PERCENT: float = Field(default=95.0, ge=0.0, le=100.0)
 
