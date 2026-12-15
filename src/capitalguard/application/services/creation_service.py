@@ -1053,7 +1053,8 @@ class CreationService:
         trader_user = UserRepository(db_session).find_by_telegram_id(_parse_int_user_id(user_id))
         if not trader_user: return {'success': False, 'error': 'User not found'}
         
-        rec_orm = self.repo.get(db_session, rec_id)
+        # Serialize follower creation with source closure. A waiting follower reads the committed status.
+        rec_orm = self.repo.get_for_update(db_session, rec_id)
         if not rec_orm: return {'success': False, 'error': 'Signal not found'}
         if is_native_spot_paper_revision(getattr(rec_orm, 'native_acceptance_revision', None)):
             return {'success': False, 'error': 'Native Spot paper recommendations cannot be followed.'}

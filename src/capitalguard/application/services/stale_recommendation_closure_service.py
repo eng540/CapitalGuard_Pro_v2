@@ -68,10 +68,14 @@ def terminal_replay_plan(alert, trigger, terms, candles, remaining):
                 work, candle.high, candle.low, candle.close, historical=True):
             if kind == 'AMBIGUOUS':
                 return None, 'AMBIGUOUS_INTRACANDLE_ORDER'
-            if kind == 'STOP' and candle.low != candle.high:
-                # The end price can be later than the stop touch. Do not treat
-                # it, the low/high, or the written level as an observed fill.
-                return None, 'STOP_OBSERVATION_PRICE_UNPROVEN'
+            if kind == 'STOP':
+                stop = Decimal(terms['stop_loss'])
+                stopped_at_open = (candle.open <= stop if work['side'] == 'LONG' else candle.open >= stop)
+                if not stopped_at_open:
+                    # OHLC cannot prove the observed price of an intraminute
+                    # crossing. The first trade is usable only if already through.
+                    return None, 'STOP_OBSERVATION_PRICE_UNPROVEN'
+                price = alert._paper_stop_fill(work['side'], stop, candle.open)
             staged.append((kind, price, index, candle.open_time))
             if kind in ('INVALIDATE', 'STOP'):
                 return tuple(staged), None
@@ -115,7 +119,7 @@ class StaleRecommendationClosureService:
         from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
 
         self.lifecycle = lifecycle
-        self.provider = provider if provider is not None else BinanceHistoricalOhlcvProvider(max_pages=5)
+        self.provider = provider if provider is not None else BinanceHistoricalOhlcvProvider()
 
     async def close_one(self, rec_id, *, end):
         import asyncio
@@ -138,8 +142,8 @@ class StaleRecommendationClosureService:
                 return {'status': 'REFUSED', 'reason': refusal}
         start, terms, _origin = proof
         grid_start = start.replace(second=0, microsecond=0)
-        if start >= end or end - grid_start > 5000 * MINUTE:
-            return {'status': 'REFUSED', 'reason': 'WINDOW_OUTSIDE_COMPLETE_ACQUISITION_LIMIT'}
+        if start >= end:
+            return {'status': 'OPEN_NO_COMPLETE_PRICE_WINDOW'}
         market = terms['market']
         if market not in ('Spot', 'Futures'):
             return {'status': 'REFUSED', 'reason': 'ORIGINAL_PRICE_SOURCE_UNPROVEN'}

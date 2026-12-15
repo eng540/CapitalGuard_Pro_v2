@@ -262,7 +262,7 @@ async def test_create_trade_from_rec_generic_error_static(monkeypatch, caplog):
 
     svc = _svc()
     svc.repo = types.SimpleNamespace(
-        get=lambda session, rid: RecWithBoomStatus(),
+        get_for_update=lambda session, rid: RecWithBoomStatus(),
         find_user_trade_by_source_id=lambda session, uid, rid: None,
     )
     session, calls = _session()

@@ -103,3 +103,19 @@ def test_partial_first_candle_is_usable_only_when_it_proves_no_effect_at_all():
     assert refusal is None and all(effect[3] == final.open_time for effect in plan)
     plan, refusal = verified_replay_plan(alert, trigger, terms, (replace(no_touch, high=D(111)), final), D(100), start)
     assert plan is None and refusal == 'INITIAL_PARTIAL_CANDLE_REQUIRES_ORDERED_POINTS'
+
+
+def test_stop_uses_the_proven_open_price_not_a_later_close():
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.services.stale_recommendation_closure_service import terminal_replay_plan
+    from capitalguard.infrastructure.db.models import RecommendationStatusEnum as Status
+
+    alert = AlertService.__new__(AlertService)
+    trigger = dict(side='LONG', entry=D(100), stop_loss=D(90), order_type='LIMIT', targets=[],
+                   status=Status.ACTIVE, processed_events=set())
+    terms = dict(order_type='LIMIT', stop_loss='90', exit_strategy='CLOSE_AT_FINAL_TP', profit_stop_active=False)
+    candle = replace(C0, open=D(88), low=D(80), high=D(99), close=D(83))
+    plan, refusal = terminal_replay_plan(alert, trigger, terms, (candle,), D(100))
+    assert refusal is None and plan == (('STOP', D(88), None, START),)
+    plan, refusal = terminal_replay_plan(alert, trigger, terms, (replace(candle, open=D(95)),), D(100))
+    assert plan is None and refusal == 'STOP_OBSERVATION_PRICE_UNPROVEN'
