@@ -154,3 +154,17 @@ def test_failure_reason_consumer_gets_clean_str(monkeypatch):
     failure_reason = str(ei.value)[:500]
     assert isinstance(failure_reason, str)
     assert SECRET not in failure_reason
+
+
+def test_ohlcv_transport_retry_hook_does_not_intercept_http_backoff(monkeypatch):
+    start, end = _window()
+    sleeps, hooks = [], []
+    failed = FakeResponse(500, '{"code":-1000,"msg":"synthetic"}')
+    failed.headers = {"Retry-After": "12"}
+    responses = iter((failed, FakeResponse(200, _klines_body(start, end))))
+    monkeypatch.setattr(binance_client.requests, 'get', lambda *a, **k: next(responses))
+    monkeypatch.setattr(binance_client.time, 'sleep', sleeps.append)
+    client = binance_client.BinanceClient(before_ohlcv_transport_retry=hooks.append)
+    monkeypatch.setattr(client, '_gate_check', lambda *_: None)
+    assert len(client.get_historical_ohlcv(symbol='BTCUSDT', interval='1m', start=start, end=end, max_retries=1)) == 1
+    assert sleeps == [12.] and hooks == []

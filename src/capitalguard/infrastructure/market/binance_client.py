@@ -87,9 +87,10 @@ class BinanceHistoricalCandle:
 
 
 class BinanceClient:
-    def __init__(self, *, before_ohlcv_send=None):
+    def __init__(self, *, before_ohlcv_send=None, before_ohlcv_transport_retry=None):
         # Optional caller admission at the HTTP boundary. The default preserves every other path.
         self._before_ohlcv_send = before_ohlcv_send
+        self._before_ohlcv_transport_retry = before_ohlcv_transport_retry
 
     def get_price(self, symbol: str) -> float:
         r = requests.get(f"{BASE}/ticker/price", params={"symbol": symbol}, timeout=10)
@@ -345,7 +346,14 @@ class BinanceClient:
                     raise HistoricalMarketProviderError(
                         f"Historical candle provider is unavailable ({detail})"
                     ) from exc
-                time.sleep(self._retry_delay(attempt))
+                delay = self._retry_delay(attempt)
+                # A caller with a finite round may defer a transport-only retry that cannot
+                # fit. Provider cooldown/Retry-After handling above is unchanged.
+                if self._before_ohlcv_transport_retry is not None and isinstance(
+                    exc, (requests.Timeout, requests.ConnectionError)
+                ):
+                    self._before_ohlcv_transport_retry(delay)
+                time.sleep(delay)
             except ValueError as exc:
                 raise HistoricalMarketProviderError("Historical candle provider returned invalid JSON") from exc
         if response is None or rows is None:
