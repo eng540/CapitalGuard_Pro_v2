@@ -389,3 +389,17 @@ def test_notice_exactly_one_interval_old_is_listed_again(registry):
     ev.event_timestamp = NOW - interval + timedelta(seconds=1)
     s.commit()
     assert prs.due_pending_by_analyst(s, NOW, interval) == {}
+
+
+def test_stale_cancel_does_not_claim_an_already_closed_recommendation_was_cancelled(registry):
+    s = registry()
+    user, rec = _rec(s, 993052, status=RecommendationStatusEnum.CLOSED)
+    rec.exit_price = D('60950')
+    s.add(RecommendationEvent(recommendation_id=rec.id, event_type='FINAL_CLOSE'))
+    s.commit()
+    with pytest.raises(ValueError, match='already closed; no cancellation was recorded by this action'):
+        asyncio.run(resolve_pending_reminder_callback(
+            'cancel', rec.id, user, s, _lifecycle(RecommendationRepository())))
+    s.rollback()
+    assert s.get(Recommendation, rec.id).exit_price == D('60950')
+    assert [e.event_type for e in s.query(RecommendationEvent).filter_by(recommendation_id=rec.id)] == ['FINAL_CLOSE']
