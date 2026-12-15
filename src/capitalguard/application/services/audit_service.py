@@ -117,7 +117,13 @@ class AuditService:
             native_acceptance_revision=getattr(rec, "native_acceptance_revision", None),
             events=events,
         ))
-        return {
+        flags = {
             "activation_price_flag": cls._activation_price_flag(getattr(rec, "entry_activation_price", None)),
             "result_path": "LEGACY" if not native else ("NATIVE_WEIGHTED" if weighted is not None else "NATIVE_INCOMPLETE_ACCOUNTING"),
         }
+        from capitalguard.application.services.native_spot_horizon_audit import paper_activation_horizon_verdict
+
+        horizon = paper_activation_horizon_verdict(rec, events)
+        if horizon is not None:
+            flags['paper_horizon'] = horizon
+        return flags

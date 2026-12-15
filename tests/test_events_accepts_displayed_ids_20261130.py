@@ -151,3 +151,25 @@ async def test_basis_flags_only_in_the_owning_analysts_private_chat(registry, mo
     assert "CREATED_PENDING" in group and "تشخيص أساس النتيجة" not in group
     denied = await _run(c, monkeypatch, s, other, ref)
     assert "لم أجد" in denied and "تشخيص أساس النتيجة" not in denied
+
+
+async def test_paper_horizon_line_is_private_and_owner_only(registry, monkeypatch):
+    from capitalguard.interfaces.telegram import commands as c
+
+    s = registry()
+    rec, owner = _analyst(s, 8112)
+    rec.native_order_kind = 'BREAKOUT'
+    rec.native_price_policy = 'WRITTEN_FIXED'
+    rec.native_acceptance_revision = 'spot-paper-v1:' + 'a' * 32
+    rec.asset, rec.market = 'BTCUSDT', 'Spot'
+    events = RecommendationRepository().get_events_for_recommendation(s, rec.id)
+    assert len(events) == 1
+    events[0].event_data = {'explicit_order_kind': 'BREAKOUT'}
+    other = UserRepository(s).find_or_create(telegram_id=8113, first_name='Other')
+    other.user_type = UserType.ANALYST
+    s.commit()
+    own = await _run(c, monkeypatch, s, owner, rec.public_ref)
+    assert 'أفق قبول Spot الورقي: لم يثبت' in own
+    assert rec.native_acceptance_revision not in own
+    assert 'أفق قبول Spot الورقي' not in await _run(c, monkeypatch, s, owner, rec.public_ref, chat_type='group')
+    assert 'أفق قبول Spot الورقي' not in await _run(c, monkeypatch, s, other, rec.public_ref)
