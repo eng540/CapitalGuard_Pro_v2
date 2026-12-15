@@ -6,7 +6,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from capitalguard.infrastructure.db.models import HistoricalMarketEvidence, HistoricalSignal, HistoricalSignalAttribution, HistoricalSignalEvent
+from capitalguard.infrastructure.db.models import HistoricalMarketEvidence, HistoricalSignal, HistoricalSignalAttribution, HistoricalSignalEvent, HistoricalSignalEvidence
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,9 @@ class HistoricalReputationSummary:
     unfilled_signals: int = 0
     pnl_sum_percent: Decimal = Decimal("0")
     win_rate_percent: Decimal = Decimal("0")
+    # Measurement only: signals whose evidence carries a descriptive source difference.
+    # Performance accounting never reads this; it exists so divergences are measured.
+    descriptive_divergence_signals: int = 0
 
 
 @dataclass(frozen=True)
@@ -147,6 +150,17 @@ class HistoricalReputationService:
                 terminal_count += 1
                 pnl_sum += cls._pnl_percent(signal, events)
         win_rate = (Decimal(winning) / Decimal(terminal_count) * Decimal("100")) if terminal_count else Decimal("0")
+        # Divergence measurement (ق-10/ق-11): count signals whose evidence metadata carries a
+        # descriptive source difference. Counts only; never enters win/loss/PnL above.
+        divergence = 0
+        evidence_ids = [signal.evidence_id for signal in signals if signal.evidence_id]
+        if evidence_ids:
+            for row in session.execute(
+                    select(HistoricalSignalEvidence).where(HistoricalSignalEvidence.id.in_(evidence_ids))).scalars().all():
+                metadata = row.metadata_json or {}
+                if ((metadata.get("financial_outcome") or {}).get("status") == "MISMATCH"
+                        or (metadata.get("timeline_reconciliation") or {}).get("is_consistent") is False):
+                    divergence += 1
         return HistoricalReputationSummary(
             analyst_id=analyst_id,
             channel_id=channel_id,
@@ -161,6 +175,7 @@ class HistoricalReputationService:
             unfilled_signals=unfilled,
             pnl_sum_percent=pnl_sum.quantize(Decimal("0.0001")),
             win_rate_percent=win_rate.quantize(Decimal("0.0001")),
+            descriptive_divergence_signals=divergence,
         )
 
     @classmethod
