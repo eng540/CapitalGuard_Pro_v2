@@ -1,5 +1,7 @@
 # Verified recommendation closure
 
+**Scope:** This implementation can close only prospectively versioned, unamended recommendations with a provable window. It does not reconstruct recommendations created before versioned evidence was introduced, and it does not close amended histories. Those cases receive an explicit refusal and no writes. The older records cannot be claimed as closed by shipping this code.
+
 Use `/close_stale_recommendations <id>` in the owner's private bot chat. Use `after:0` and the returned cursor to review open recommendations without an age cutoff. This is not a scheduled expiration or a backfill. Native sequence-owned cases remain with their existing owner.
 
 The command will not close a row when it cannot prove the original eligibility boundary, the terms in effect there, or the intervening history. Existing creation/publication rows did not record those facts together. They are not reconstructed from today's terms, generic timestamps, or the latest amendment. New handoffs and amendments record versioned evidence in the existing recommendation event log. A documented change does not cancel an unresolved earlier gap. The command refuses that case rather than projecting current terms backward. Reconstructing still-missing original sources requires independent evidence for the specific row.

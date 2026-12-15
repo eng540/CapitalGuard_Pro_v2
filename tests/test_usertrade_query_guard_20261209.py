@@ -22,6 +22,8 @@ ALLOWED = {
     (A + "historical_inspect_service.py", "ops_counters"): "ADMIN: global CLOSED count; a WATCH row never reaches CLOSED (terminal state is CANCELLED)",
     (A + "lifecycle_service.py", "LifecycleService._native_spot_in_paper_scope"):
         "BY_REF: reject any follower linked to the exact locked paper recommendation; no UserTrade is changed",
+    (A + "lifecycle_service.py", "LifecycleService.stage_verified_recommendation_closure"):
+        "BY_REF: lock only followers of the same recommendation, prove their chronology, then use the existing mirror writer",
     (A + "lifecycle_service.py", "LifecycleService._sync_tracked_trades_from_recommendation"): "BY_REF: followers of one TRACKED_RECOMMENDATION",
     (A + "lifecycle_service.py", "LifecycleService.close_user_trade_async"): "INVARIANT: ACTIVATED-only; WATCH is never ACTIVATED",
     (A + "lifecycle_service.py", "LifecycleService.partial_close_user_trade_async"): "INVARIANT: ACTIVATED-only; WATCH is never ACTIVATED",

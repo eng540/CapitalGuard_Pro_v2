@@ -74,8 +74,13 @@ def _life_for_notice(rec):
 
 
 def _rec():
-    return SimpleNamespace(id=1, side="LONG", entry=D("100"), stop_loss=D("95"), profit_stop_mode="NONE",
-                           profit_stop_active=False, profit_stop_price=None, profit_stop_trailing_value=None)
+    return SimpleNamespace(id=1, asset="BTCUSDT", market="Futures", side="LONG", entry=D("100"),
+                           stop_loss=D("95"), targets=[{"price": "120", "close_percent": 100}],
+                           order_type="LIMIT", exit_strategy="CLOSE_AT_FINAL_TP", leverage_x=None,
+                           profit_stop_mode="NONE", profit_stop_active=False, profit_stop_price=None,
+                           profit_stop_trailing_value=None, profit_stop_trailing_unit=None,
+                           break_even_after_profit_pct=None, break_even_buffer=D("0"), is_shadow=False,
+                           native_order_kind=None)
 
 
 def test_set_trailing_notice_states_value_and_unit():

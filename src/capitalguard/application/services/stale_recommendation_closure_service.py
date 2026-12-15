@@ -1,9 +1,11 @@
 """Read-only evidence checks for recommendation closure. No legacy timestamps are inferred."""
+import logging
 from datetime import timedelta
 from decimal import Decimal
 
 from capitalguard.infrastructure.market.market_venue import canonical_market
 
+log = logging.getLogger(__name__)
 MINUTE = timedelta(minutes=1)
 
 
@@ -172,8 +174,8 @@ class StaleRecommendationClosureService:
                     if event and event.event_data.get('audit_key') == staged['audit_key']:
                         self._rebuild_after_commit()
                         return {'status': 'CLOSED_COMMIT_RECONCILED', 'audit_key': staged['audit_key']}
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning('Closure commit readback unavailable: %s', type(exc).__name__)
             return {'status': 'COMMIT_UNCONFIRMED', 'audit_key': staged['audit_key']}
         self._rebuild_after_commit()
         return {'status': 'CLOSED', 'audit_key': staged['audit_key']}
@@ -182,7 +184,6 @@ class StaleRecommendationClosureService:
         if self.lifecycle.alert_service:
             try:
                 self.lifecycle.alert_service.schedule_rebuild_index()
-            except Exception:
-                # The scheduled index reconciliation remains available. A
-                # confirmed closure must not be returned as a failed write.
-                pass
+            except Exception as exc:
+                # A confirmed closure must not be returned as a failed write.
+                log.warning('Closure index rebuild scheduling failed after commit: %s', type(exc).__name__)
