@@ -825,10 +825,6 @@ class CreationService:
         """One activation attempt. True only when the flip and the trigger indexing both succeeded."""
         logger.info(f"[BG Rec {rec_id}]: Starting background process...")
         
-        # تجهيز الخدمات (Fail-safe)
-        if not self.alert_service:
-            logger.critical(f"[BG Rec {rec_id}]: AlertService missing. Proceeding with DB update.")
-
         try:
             with session_scope() as session:
                 # 1. التحقق من وجود الصفقة
@@ -864,7 +860,9 @@ class CreationService:
                     current.is_shadow = False
                     return True
                 native_handoff = getattr(rec_orm, "native_order_kind", None) is not None
-                if native_handoff and not self.alert_service:
+                alert_service = self.alert_service
+                if not alert_service:
+                    logger.critical(f"[BG Rec {rec_id}]: AlertService missing. Monitoring handoff not completed.")
                     return False
                 if native_handoff:
                     status_str = rec_orm.status.value
@@ -884,34 +882,27 @@ class CreationService:
 
                 # 4. الفهرسة (Indexing) - بعد التأكد من التثبيت
                 # هذه الخطوة تعيد قراءة البيانات النظيفة من قاعدة البيانات
-                indexed = True
-                if self.alert_service:
-                    try:
-                        # إعادة جلب الكائن لضمان البيانات الطازجة في جلسة جديدة (أو نفس الجلسة المجددة)
-                        rec_orm_fresh = self.repo.get(session, rec_id) 
-                        if getattr(rec_orm_fresh, 'native_order_kind', None) == 'PLAN':
-                            trigger_data = self.alert_service.build_trigger_data_from_orm(
-                                rec_orm_fresh, committed_plan_handoff=True)
-                        else:
-                            trigger_data = self.alert_service.build_trigger_data_from_orm(rec_orm_fresh)
-                        if not trigger_data:
-                            indexed = False
-                            logger.error(f"[BG Rec {rec_id}]: No trigger data built; the trade would not be tracked.")
-                        else:
-                            # The existing retry must see an index failure for scalar handoffs too.
-                            await self.alert_service.add_trigger_data(trigger_data, required=True)
-                            if native_handoff:
-                                await _publish_symbol_event(trigger_data["asset"], trigger_data["market"], required=True)
-                            else:
-                                await _publish_symbol_event(trigger_data.get("asset", ""),
-                                                            trigger_data.get("market", "Futures"))
-                            logger.info(f"[BG Rec {rec_id}]: Added to Monitoring Index.")
-                    except Exception as e:
-                        indexed = False
-                        logger.error(f"[BG Rec {rec_id}]: Indexing failed (Non-fatal) ({type(e).__name__})")
-
-                if not indexed:
-                    return False  # live row without a trigger index must be retried, not announced as success
+                try:
+                    rec_orm_fresh = self.repo.get(session, rec_id)
+                    if getattr(rec_orm_fresh, 'native_order_kind', None) == 'PLAN':
+                        trigger_data = alert_service.build_trigger_data_from_orm(
+                            rec_orm_fresh, committed_plan_handoff=True)
+                    else:
+                        trigger_data = alert_service.build_trigger_data_from_orm(rec_orm_fresh)
+                    if not trigger_data:
+                        logger.error(f"[BG Rec {rec_id}]: No trigger data built; the trade would not be tracked.")
+                        return False
+                    # The existing retry must see an index failure for scalar handoffs too.
+                    await alert_service.add_trigger_data(trigger_data, required=True)
+                    if native_handoff:
+                        await _publish_symbol_event(trigger_data["asset"], trigger_data["market"], required=True)
+                    else:
+                        await _publish_symbol_event(trigger_data.get("asset", ""),
+                                                    trigger_data.get("market", "Futures"))
+                    logger.info(f"[BG Rec {rec_id}]: Added to Monitoring Index.")
+                except Exception as e:
+                    logger.error(f"[BG Rec {rec_id}]: Indexing failed (Non-fatal) ({type(e).__name__})")
+                    return False
 
                 if native_handoff:
                     session.execute(

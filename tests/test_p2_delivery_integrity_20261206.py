@@ -369,3 +369,72 @@ async def test_scalar_activation_cannot_report_an_index_insert_failure_as_succes
     assert ('تعذّر' in calls['notes'][0]) is not recover
     assert symbol_event.await_count == int(recover)
     assert sum('Added to Monitoring Index.' in r.message for r in caplog.records) == int(recover)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('recover', [True, False])
+async def test_scalar_index_publication_requires_real_engine_initialization(monkeypatch, caplog, recover):
+    from capitalguard.application.services import creation_service
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy import engine as engine_module
+
+    svc, calls = _act_svc(monkeypatch, [])
+    engine = engine_module.StrategyEngine(lifecycle_service=None)
+    alert = AlertService(None, None, None, engine)
+    trigger = {'id': 7, 'item_type': 'recommendation', 'asset': 'X',
+               'market': 'Futures', 'entry': Decimal('100')}
+    alert.build_trigger_data_from_orm = lambda _: trigger
+    svc.alert_service = alert
+    symbol_event = AsyncMock()
+    monkeypatch.setattr(creation_service, '_publish_symbol_event', symbol_event)
+    make_state = engine_module._EngineStateItem
+    attempts = []
+
+    def state(*args, **kwargs):
+        # Observe the actual indexes during real initialization, before it has
+        # returned. Neither the trigger nor its load stamp may appear yet.
+        attempts.append((list(alert.active_triggers.get('X:Futures', [])),
+                         ('recommendation', 7) in alert._trigger_loaded))
+        if len(attempts) == 1 or not recover:
+            raise RuntimeError('synthetic state construction failure')
+        return make_state(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, '_EngineStateItem', state)
+    with caplog.at_level('INFO'):
+        assert await svc.background_publish_and_index(7, 1) is recover
+
+    assert attempts == [([], False)] * (2 if recover else 4)
+    assert len(calls['notes']) == 1
+    assert ('تعذّر' in calls['notes'][0]) is not recover
+    assert symbol_event.await_count == int(recover)
+    assert ('Added to Monitoring Index.' in caplog.text) is recover
+    assert set(alert._trigger_loaded) == ({('recommendation', 7)} if recover else set())
+    assert alert.active_triggers == ({'X:Futures': [trigger]} if recover else {})
+    if recover:
+        assert engine._state[7].highest == engine._state[7].lowest == Decimal('100')
+        # An already initialized duplicate keeps the existing strategy state.
+        seeded = engine._state[7]
+        await alert.add_trigger_data(dict(trigger), required=True)
+        assert alert.active_triggers == {'X:Futures': [trigger]}
+        assert engine._state[7] is seeded
+        assert len(attempts) == 2
+    else:
+        assert 7 not in engine._state
+
+
+@pytest.mark.asyncio
+async def test_missing_alert_service_cannot_complete_scalar_handoff(monkeypatch, caplog):
+    from capitalguard.application.services import creation_service
+
+    svc, calls = _act_svc(monkeypatch, [])
+    svc.alert_service = None
+    symbol_event = AsyncMock()
+    monkeypatch.setattr(creation_service, '_publish_symbol_event', symbol_event)
+    with caplog.at_level('INFO'):
+        assert await svc.background_publish_and_index(7, 1) is False
+
+    assert sum('AlertService missing.' in r.message for r in caplog.records) == 4
+    assert calls['flip'] == 0  # No new latch release or eligibility write.
+    assert len(calls['notes']) == 1 and 'تعذّر' in calls['notes'][0]
+    assert 'Added to Monitoring Index.' not in caplog.text
+    symbol_event.assert_not_awaited()
