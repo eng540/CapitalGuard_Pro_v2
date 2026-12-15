@@ -36,3 +36,12 @@ def test_gaps_wrong_market_open_bar_and_same_candle_order_do_not_make_range():
               dict(evidence_end=T0 + timedelta(minutes=4, seconds=59)),
               dict(candles=bars[:-1]+[candle(4, 103, 122, 89, 121)]), dict(coverage="PARTIAL_WINDOW"), dict(stop_close=True)]:
         assert compare_entry_scenarios(**{**kw, **v})["r_range"] is None
+
+
+def test_signed_r_and_utc_timestamp_are_isolated_in_arabic_card():
+    result = compare_entry_scenarios(**args())
+    result["scenarios"][0]["r_multiple"] = "-0.6667"
+    result["r_range"]["low"] = "-0.6667"
+    card = "\n".join(zones_lines({"mode": "EDGE_ORDER", "status": "OK", "edge": "110", "scenario_comparison": result}))
+    assert "\u2066-0.67R\u2069" in card and "\u2066+1.33R\u2069" in card
+    assert "\u20662025-01-01 00:05 UTC\u2069" in card

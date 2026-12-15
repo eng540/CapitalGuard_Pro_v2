@@ -2,6 +2,7 @@
 simulation with equal weights (an assumption), never the channel's own accounting."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from html import escape
 from typing import Any
 
@@ -24,9 +25,13 @@ def _t(v: Any) -> str:
     return escape(str(v), quote=False)
 
 
+def _ltr(value: Any) -> str:
+    return "\u2066" + str(value) + "\u2069"  # Telegram HTML does not accept bdi/dir markup
+
+
 def _r(v: Any) -> str:
     try:
-        return f"{float(v):+.2f}R"
+        return _ltr(f"{float(v):+.2f}R")
     except (TypeError, ValueError):
         return "—"
 
@@ -123,7 +128,13 @@ def _scenario_lines(comparison: Any) -> list:
     else:
         lines.append("المدى غير قابل للتحقق على أساس سوقي مشترك مكتمل.")
     if comparison.get("evidence_to"):
-        lines.append(f"نهاية نافذة المقارنة: <code>{_t(comparison['evidence_to'])}</code>")
+        try:
+            end = datetime.fromisoformat(str(comparison["evidence_to"]))
+            if end.tzinfo is not None:
+                stamp = _ltr(end.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+                lines.append(f"نهاية نافذة المقارنة: <code>{_t(stamp)}</code>")
+        except (ValueError, TypeError):
+            return lines
     return lines
 
 
