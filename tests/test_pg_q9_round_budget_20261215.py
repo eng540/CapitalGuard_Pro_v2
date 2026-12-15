@@ -118,3 +118,41 @@ def test_round_lock_released_after_sweep(s):
     from capitalguard.application.services.simulation_completion_service import SWEEP_ADVISORY_LOCK_KEY
     assert s.execute(sa_select(sa_func.pg_try_advisory_lock(SWEEP_ADVISORY_LOCK_KEY))).scalar()
     s.execute(sa_select(sa_func.pg_advisory_unlock(SWEEP_ADVISORY_LOCK_KEY)))
+
+
+def test_takeover_worker_cannot_double_write(s, factory):
+    """Lock loss mid-cycle: the takeover worker committed an attempt; the original worker's
+    in-flight item sees it under the row lock and refuses instead of writing again."""
+    sig = _signal(s, 70)
+    s.commit()                                            # the signal must exist before the takeover's ledger row
+    candles = [_c(PUB + M, 99, 101), _c(PUB + 2 * M, 100, 111)]
+    other = factory()
+    other.add(HistoricalCompletionAttempt(signal_id=sig.id, attempted_at=PUB + 3 * M, outcome="OPEN"))
+    other.commit()
+    out = SimulationCompletionService().sweep(s, now=PUB + 3 * M, provider=_Provider(candles))
+    assert out == [{"signal_id": sig.id, "status": "ROUND_ALREADY_ATTEMPTED", "new_events": 0}]
+    assert _events(s, sig.id) == []                       # no duplicated evaluation committed
+    assert len(_attempts(s, sig.id)) == 1                 # only the takeover's row
+    other.close()
+
+
+def test_budget_guard_lives_inside_the_item_transaction(s):
+    sig = _signal(s, 71)
+    for k in range(ATTEMPT_LIMIT_24H):
+        s.add(HistoricalCompletionAttempt(signal_id=sig.id, attempted_at=PUB + M - (k + 1) * H, outcome="OPEN"))
+    s.commit()
+    out = SimulationCompletionService().complete_one(
+        s, signal_id=sig.id, now=PUB + 2 * M, candles=[_c(PUB + M, 99, 111)], ledger_attempt=True)
+    s.commit()
+    assert out["status"] == "BUDGET_EXHAUSTED" and out["new_events"] == 0
+    assert _events(s, sig.id) == [] and len(_attempts(s, sig.id)) == ATTEMPT_LIMIT_24H
+
+
+def test_attempt_older_than_the_round_spacing_is_a_new_round(s):
+    sig = _signal(s, 72)
+    s.add(HistoricalCompletionAttempt(signal_id=sig.id, attempted_at=PUB + 2 * M - timedelta(minutes=56), outcome="OPEN"))
+    s.commit()
+    candles = [_c(PUB + M, 99, 101), _c(PUB + 2 * M, 100, 111)]
+    out = SimulationCompletionService().sweep(s, now=PUB + 3 * M, provider=_Provider(candles))
+    assert out == [{"signal_id": sig.id, "status": "CLOSED", "new_events": 2}]
+    assert len(_attempts(s, sig.id)) == 2
