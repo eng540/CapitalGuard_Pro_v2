@@ -58,7 +58,9 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
             raise BadRequest("Message can't be edited")
         return {"message_id": 99, "date": 0, "chat": {"id": 555, "type": "private"}} if endpoint in ("sendMessage", "editMessageText") else True
     monkeypatch.setattr(ExtBot, "_post", lambda self, endpoint, data=None, *a, **k: post(self, endpoint, data))
-    monkeypatch.setattr(ch, "get_service", lambda c, n, t: type("S", (), {"get_cached_price": AsyncMock(return_value=47000.0)})())
+    creator = ch.CreationService.__new__(ch.CreationService)
+    price_service = type("S", (), {"get_cached_price": AsyncMock(return_value=47000.0)})()
+    monkeypatch.setattr(ch, "get_service", lambda c, n, t: creator if n == "creation_service" else price_service)
 
     def cb(app, i, data):
         m = Message(message_id=99, date=now, chat=Chat(id=555, type="private"), from_user=User(id=1, first_name="b", is_bot=True))

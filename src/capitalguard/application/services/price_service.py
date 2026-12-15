@@ -15,7 +15,7 @@
 #
 #   L0: InMemoryCache (price_cache)
 #       sync، بدون event loop، أسرع ما يكون
-#       يُخزِّن نتائج L1/L2/L3 لـ 60 ثانية لتجنب تكرار البحث
+#       Venue and aggregate entries use separate keys and a 10s TTL.
 #
 #   L1: core_cache (WebSocket)
 #       يقرأ مفاتيح "price:FUTURES:{symbol}" / "price:SPOT:{symbol}"
@@ -47,8 +47,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 from capitalguard.infrastructure.cache import InMemoryCache
+from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.infrastructure.market.market_venue import SPOT, venue_for_market
-from capitalguard.infrastructure.pricing.binance import BinancePricing
+from capitalguard.infrastructure.pricing.binance import BinancePricing, SpotReceiptQuote
 from capitalguard.infrastructure.pricing.coingecko_client import CoinGeckoClient
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -96,7 +97,7 @@ class PriceService:
 
     def _l0_key(self, symbol: str, market: str) -> str:
         """مفتاح L0 (InMemoryCache) — محلي لهذه الخدمة."""
-        return f"price:any:{(market or 'spot').lower()}:{symbol}"
+        return f"price:venue:{market.lower()}:{symbol}"
 
     async def _get_from_ws_cache(
         self, symbol: str, market: str
@@ -125,25 +126,12 @@ class PriceService:
             log.debug("WS cache lookup failed for %s (%s)", symbol, type(e).__name__)
         return None
 
-    async def _write_back_cache(
-        self, symbol: str, market: str, price: float, source: str
-    ) -> None:
-        """
-        Write-back with provenance discipline:
-          - Binance REST (venue-correct): L0 + L1 venue key.
-          - CoinGecko (aggregate, display-only): L0 only. NEVER the L1 venue
-            keys — those must contain only same-venue data so WS/display
-            readers never mistake an aggregate feed for the venue price.
-        """
-        # L0 — sync، لا يفشل
+    async def _write_back_cache(self, symbol: str, market: str, price: float) -> None:
+        """Store Binance REST only in the same-venue L0 and L1 keys."""
         try:
-            cache_key = self._l0_key(symbol, market)
-            price_cache.set(cache_key, price, ttl_seconds=10)
+            price_cache.set(self._l0_key(symbol, market), price, ttl_seconds=10)
         except Exception as _exc:
-            _log_swallowed(log, "price_service:132", _exc, level=logging.WARNING)
-
-        if source != "binance":
-            return
+            _log_swallowed(log, "price_service:write_back_venue_l0", _exc, level=logging.WARNING)
 
         # L1 — async، قد يفشل في بعض الـ loop contexts
         try:
@@ -161,6 +149,37 @@ class PriceService:
     # ─────────────────────────────────────────────────────────────
     # Public API
     # ─────────────────────────────────────────────────────────────
+
+    async def get_timed_futures_quote(self, symbol: str, *, cached_only: bool = False) -> Optional[CardObservedQuote]:
+        """Opt-in only. Bound sequential REST calls without renewing the venue timestamp.
+
+        This is not a shared single-flight claim and does not update the scalar cache used by Core.
+        The browser-facing reader independently checks the original timestamp on every response.
+        """
+        if os.getenv("MARKET_DATA_PROVIDER", "binance").lower() != "binance":
+            return None
+        normalized = self._normalize_symbol(symbol)
+        key = f"price:venue-observed:futures:{normalized}"
+        cached = price_cache.get(key)
+        if cached is not None:
+            return cached if isinstance(cached, CardObservedQuote) else None
+        if cached_only:
+            return None
+        quote = await BinancePricing.get_timed_futures_price(normalized)
+        price_cache.set(key, quote if quote is not None else False, ttl_seconds=10)
+        return quote
+
+    async def get_spot_display_quote(self, symbol: str) -> Optional[SpotReceiptQuote]:
+        if os.getenv("MARKET_DATA_PROVIDER", "binance").lower() != "binance":
+            return None
+        normalized = self._normalize_symbol(symbol)
+        key = f"price:spot-display-receipt:{normalized}"
+        cached = price_cache.get(key)
+        if cached is not None:
+            return cached if isinstance(cached, SpotReceiptQuote) else None
+        quote = await BinancePricing.get_spot_display_price(normalized)
+        price_cache.set(key, quote if quote is not None else False, ttl_seconds=10)
+        return quote
 
     async def get_cached_price(
         self,
@@ -223,8 +242,15 @@ class PriceService:
         # ── L2: Binance REST ────────────────────────────────────────
         provider_env = os.getenv("MARKET_DATA_PROVIDER", "binance").lower()
         live_price: Optional[float] = None
+        miss_key = f"price:venue-rest-miss:{market.lower()}:{normalized}"
+        venue_rest_missed = False
+        if not force_refresh and provider_env == "binance":
+            try:
+                venue_rest_missed = price_cache.get(miss_key) is True
+            except Exception as _exc:
+                _log_swallowed(log, "price_service:read_venue_rest_miss", _exc, level=logging.WARNING)
 
-        if provider_env == "binance":
+        if provider_env == "binance" and not venue_rest_missed:
             try:
                 is_spot = market == SPOT
                 # ✅ async مباشرة — BinancePricing.get_price أصبحت async
@@ -233,31 +259,43 @@ class PriceService:
                 log.warning("Binance REST failed for %s (%s)", normalized, type(e).__name__)
                 live_price = None
 
-        # ── L3: CoinGecko (display-only fallback) ──────────────────
-        source = "binance"
-        if live_price is None and allow_coingecko:
-            if provider_env == "binance":
-                log.info(
-                    "Binance REST unavailable for %s — "
-                    "falling back to CoinGecko (display-only).",
-                    normalized,
-                )
+            if live_price is None and (not force_refresh or allow_coingecko):
+                # Repeated non-forced reads keep the old 10s fallback budget,
+                # without feeding an aggregate value into a venue key. L1 above
+                # can still return a venue quote immediately during that window.
+                try:
+                    price_cache.set(miss_key, True, ttl_seconds=10)
+                except Exception as _exc:
+                    _log_swallowed(log, "price_service:write_venue_rest_miss", _exc, level=logging.WARNING)
+
+        if live_price is not None:
+            await self._write_back_cache(normalized, market, live_price)
+            return live_price
+
+        # Aggregate fallback is only reachable by callers that permit it, and
+        # neither its key nor its writes claim a venue. Venue is tried first.
+        if allow_coingecko:
+            aggregate_key = f"price:aggregate:coingecko:{normalized}"
+            if not force_refresh:
+                try:
+                    cached_aggregate = price_cache.get(aggregate_key)
+                    if cached_aggregate is not None:
+                        return cached_aggregate
+                except Exception as _exc:
+                    _log_swallowed(log, "price_service:read_aggregate_l0", _exc, level=logging.WARNING)
             try:
                 cg_client = CoinGeckoClient()
-                live_price = await cg_client.get_price(normalized)
-                if live_price:
-                    source = "coingecko"
-                    log.info(
-                        "CoinGecko price for %s (display-only): %s", normalized, live_price
-                    )
+                aggregate = await cg_client.get_price(normalized)
             except Exception as e:
                 log.error("CoinGecko failed for %s (%s)", normalized, type(e).__name__)
-                live_price = None
-
-        # ── Write-back: L0 always; L1 venue key for same-venue data only ──
-        if live_price is not None:
-            await self._write_back_cache(normalized, market, live_price, source)
-            return live_price
+            else:
+                if aggregate is not None:
+                    try:
+                        price_cache.set(aggregate_key, aggregate, ttl_seconds=10)
+                    except Exception as _exc:
+                        _log_swallowed(log, "price_service:write_back_aggregate_l0", _exc, level=logging.WARNING)
+                    log.info("CoinGecko price for %s (display-only): %s", normalized, aggregate)
+                    return aggregate
 
         log.error("All price providers failed for %s", normalized)
         return None

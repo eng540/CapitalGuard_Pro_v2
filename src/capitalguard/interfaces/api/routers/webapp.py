@@ -10,7 +10,7 @@ import hmac
 import time
 import hashlib
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import List, Optional, Dict, Any
 from urllib.parse import parse_qs
@@ -35,7 +35,8 @@ from capitalguard.application.services.historical_web_intake_identity import is_
 from capitalguard.application.services.historical_web_intake_service import HistoricalWebIntakeError, HistoricalWebIntakeService
 from capitalguard.application.services.historical_trust_release_service import HistoricalTrustReleaseService
 from capitalguard.application.services.creation_service import RecommendationValidationError
-from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService
+from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
+from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebMarketReviewChanged
 from capitalguard.interfaces.telegram.helpers import _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
@@ -69,6 +70,7 @@ class WebAppSignal(BaseModel):
     market: str
     order_type: str
     entry: float
+    reviewed_market_entry: str | None = None
     stop_loss: float
     targets_raw: str
     notes: Optional[str] = None
@@ -372,13 +374,47 @@ def _serialize_historical_signal_read_model(signal: Any) -> dict[str, Any]:
 # --- Endpoints ---
 
 @router.get("/price")
-async def get_price(symbol: str, request: Request):
-    price_svc = request.app.state.services.get("price_service")
-    if not price_svc: return {"price": 0.0}
-    # Single-venue (Futures): no cross-venue fallback — a Spot price must
-    # never be served as a Futures price or vice versa.
-    price = await price_svc.get_cached_price(symbol.upper(), "Futures", False)
-    return {"price": price or 0.0}
+async def get_price(symbol: str, request: Request, response: Response, quote_scope: str | None = None, market: str | None = None):
+    if quote_scope is None:
+        # Preserve the existing path and scalar response for legacy consumers.
+        price_svc = request.app.state.services.get("price_service")
+        if not price_svc:
+            return {"price": 0.0}
+        price = await price_svc.get_cached_price(symbol.upper(), "Futures", False)
+        return {"price": price or 0.0}
+
+    import math
+    import re
+    from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE
+    from capitalguard.infrastructure.pricing.binance import SpotReceiptQuote
+
+    if quote_scope != 'venue' or market not in ('Spot', 'Futures') or not re.fullmatch(r'[A-Z0-9]{3,24}', symbol):
+        raise HTTPException(status_code=422, detail='A valid symbol, quote scope and explicit market are required.')
+    response.headers['Cache-Control'] = 'no-store'
+    unavailable = {'symbol': symbol, 'market': market, 'source': 'venue_only',
+                   'status': 'unavailable', 'price': None, 'remaining_ms': 0, 'observed_at': None}
+    services = request.app.state.services or {}
+    normalized = PriceService()._normalize_symbol(symbol)
+    quote, remaining_ms = await resolve_web_venue_quote(services.get('price_service'), services.get('alert_service'),
+        normalized, market, cached_only=False, clock=lambda: datetime.now(timezone.utc))
+    if not remaining_ms and market == 'Spot':
+        receipt_reader = getattr(services.get('price_service'), 'get_spot_display_quote', None)
+        display = await receipt_reader(normalized) if callable(receipt_reader) else None
+        if (isinstance(display, SpotReceiptQuote) and display.symbol == normalized
+                and isinstance(display.received_at, datetime) and display.received_at.utcoffset() is not None
+                and isinstance(display.price, Decimal) and display.price.is_finite() and display.price > 0
+                and math.isfinite(float(display.price))):
+            age = (datetime.now(timezone.utc) - display.received_at).total_seconds()
+            if 0 <= age < CARD_QUOTE_MAX_AGE:
+                return {**unavailable, 'status': 'display_only', 'clock_basis': 'local_receipt',
+                        'display_price': float(display.price), 'received_at': display.received_at.isoformat(),
+                        'remaining_ms': int(1000 * (CARD_QUOTE_MAX_AGE - age))}
+    if not remaining_ms:
+        return unavailable
+    return {**unavailable, 'status': 'available', 'price': float(quote.price),
+            'price_exact': format(quote.price, 'f'), 'observed_at': quote.observed_at.isoformat(),
+            'remaining_ms': remaining_ms, 'clock_basis': 'venue'}
+
 
 @router.get("/channels")
 async def get_analyst_channels(initData: str):
@@ -573,6 +609,7 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
             "notes": f"Lev: {payload.leverage}x | {payload.notes or ''}".strip(),
             "target_channel_ids": {int(channel_id) for channel_id in (payload.channel_ids or [])},
         }
+        reviewed_market_entry = getattr(payload, "reviewed_market_entry", None)
         with session_scope() as session:
             return await WebCommandService().confirm_analyst_recommendation(
                 session,
@@ -580,9 +617,12 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
                 idempotency_key=key,
                 creation_service=creation_service,
                 recommendation=recommendation,
+                **({"reviewed_market_entry": reviewed_market_entry} if reviewed_market_entry is not None else {}),
             )
     except HTTPException:
         raise
+    except WebMarketReviewChanged as exc:
+        return {"ok": False, "error": {"code": "MARKET_REVIEW_CHANGED", "message": str(exc)}}
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -645,6 +685,7 @@ async def create_trade_webapp(
                 recommendation,
             )
         )
+        reviewed_market_entry = getattr(payload, "reviewed_market_entry", None)
         with session_scope() as session:
             result = await WebCommandService().confirm_analyst_recommendation(
                 session,
@@ -652,10 +693,13 @@ async def create_trade_webapp(
                 idempotency_key=idempotency_key,
                 creation_service=creation_service,
                 recommendation=recommendation,
+                **({"reviewed_market_entry": reviewed_market_entry} if reviewed_market_entry is not None else {}),
             )
         return result
     except HTTPException:
         raise
+    except WebMarketReviewChanged as exc:
+        return {"ok": False, "error": {"code": "MARKET_REVIEW_CHANGED", "message": str(exc)}}
     except WebCommandError as exc:
         return {"ok": False, "error": {"code": "COMMAND_REJECTED", "message": str(exc)}}
     except (KeyError, ValueError, RuntimeError) as exc:

@@ -34,6 +34,7 @@ const analystRecommendationInput = z.object({
   market: z.string().trim().min(2).max(32),
   orderType: z.enum(["LIMIT", "MARKET", "STOP_MARKET"]),
   entry: z.number().nonnegative(),
+  reviewedMarketEntry: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/).optional(),
   stopLoss: z.number().positive(),
   targetsRaw: z.string().trim().min(1).max(1_000),
   notes: z.string().trim().max(2_000).optional(),
@@ -194,7 +195,7 @@ export const capitalguardRouter = router({
   smartAnalyze: protectedProcedure.input(smartAnalysisInput).mutation(async ({ input }) => analyzeForwardText(input.text)),
   core: router({
     health: protectedProcedure.query(() => probeCoreHealth()),
-    price: protectedProcedure.input(z.object({ symbol: z.string().trim().min(3).max(24).regex(/^[A-Z0-9]+$/) })).query(({ input }) => coreGetPrice(input.symbol)),
+    price: protectedProcedure.input(z.object({ symbol: z.string().trim().min(3).max(24).regex(/^[A-Z0-9]+$/), market: z.enum(["Spot", "Futures"]).optional() })).query(({ input }) => coreGetPrice(input.symbol, undefined, undefined, input.market)),
     signal: protectedProcedure.input(z.object({ recId: z.number().int().positive() })).query(({ input }) => coreGetSignal(input.recId)),
     traderSnapshot: protectedProcedure.query(({ ctx }) => coreGetTraderReadModel(telegramIdFromWebSession(ctx.user.openId))),
   }),

@@ -66,6 +66,32 @@ describe("CapitalGuard Core adapter", () => {
     expect(payload).toMatchObject({ symbol: "BTCUSDT" });
   });
 
+  it("uses the existing price URL with an explicit market for the analyst workspace", async () => {
+    let requestUrl = "";
+    const fakeFetch = async (input: string | URL | Request) => {
+      requestUrl = String(input);
+      return new Response(JSON.stringify({ status: "display_only", price: null, display_price: 104 }), { status: 200 });
+    };
+    const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "synthetic-service-key" };
+    const result = await coreGetPrice("BTCUSDT", fakeFetch as typeof fetch, env, "Spot");
+    expect(requestUrl).toBe("https://core.example/api/webapp/price?symbol=BTCUSDT&market=Spot&quote_scope=venue");
+    expect(result).toMatchObject({ status: "display_only", price: null });
+  });
+
+  it("carries the reviewed price to the existing confirm path and preserves the re-preview code", async () => {
+    const calls: {url: string; body: Record<string, unknown>}[] = [];
+    const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+      return new Response(JSON.stringify({ ok: false, error: { code: "MARKET_REVIEW_CHANGED" } }), { status: 200 });
+    };
+    const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "synthetic-service-key" };
+    await expect(coreConfirmAnalystRecommendation({ actorTelegramId: 45, asset: "BTCUSDT", market: "Spot", side: "LONG",
+      orderType: "MARKET", entry: 0, stopLoss: 90, targetsRaw: "120@100", channelIds: [], reviewedMarketEntry: "100.001",
+      idempotencyKey: "market-fixture-confirm" }, fakeFetch as typeof fetch, env)).rejects.toThrow("MARKET_REVIEW_CHANGED");
+    expect(calls[0].url).toBe("https://core.example/api/webapp/recommendations/confirm");
+    expect(calls[0].body).toMatchObject({ entry: 0, reviewed_market_entry: "100.001", targets_raw: "120@100" });
+  });
+
   it("returns stable timeout and unavailable errors for Core read calls", async () => {
     const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "private-service-key", CAPITALGUARD_CORE_TIMEOUT_MS: "100" };
     const hangingFetch = async (_input: string | URL | Request, init?: RequestInit) => {

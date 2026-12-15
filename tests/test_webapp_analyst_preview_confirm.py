@@ -1,4 +1,6 @@
 from decimal import Decimal
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -91,10 +93,13 @@ async def test_preview_uses_core_market_price_and_rejects_invalid_financial_shap
     market_payload = _recommendation_payload(channel.telegram_channel_id)
     market_payload.update({"order_type": "MARKET", "entry": Decimal("100"), "stop_loss": Decimal("95"), "targets": [{"price": Decimal("110"), "close_percent": 100}]})
 
+    from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
+    service.alert_service = SimpleNamespace(observed_card_quote=lambda *_:CardObservedQuote(
+        'BTCUSDT','Futures','BINANCE_WS',Decimal('102.5'),datetime.now(timezone.utc)))
     preview = await service.preview_recommendation_async(str(analyst.telegram_user_id), db_session, **market_payload)
     assert preview["entry"] == "102.5"
     assert preview["live_price"] == "102.5"
-    service.price_service.get_cached_price.assert_awaited_once_with("BTCUSDT", "Futures", True, allow_coingecko=False)
+    service.price_service.get_cached_price.assert_not_awaited()
 
     invalid_payload = _recommendation_payload(channel.telegram_channel_id)
     invalid_payload["targets"] = [{"price": Decimal("99"), "close_percent": 100}]

@@ -59,6 +59,10 @@
         .smart-chips::-webkit-scrollbar { display: none; }
         .chip { background: var(--bg-color); border: 1px solid var(--border); color: var(--hint-color); padding: 8px 14px; border-radius: 20px; font-size: 0.85rem; white-space: nowrap; cursor: pointer; transition: all 0.2s; font-weight: 500; }
         .chip:active { transform: scale(0.95); }
+        .chip[aria-disabled="true"] { opacity: 0.42; cursor: not-allowed; }
+        .live-price.is-missing { color: var(--hint-color); }
+        .live-price.is-display-only { color: var(--orange); font-size: .8rem; line-height: 1.4; white-space: pre-line; }
+        .asset-price-field { flex: 1; min-width: 0; margin-right: 12px; }
         .chip-blue { border-color: var(--button-color); color: var(--button-color); background: rgba(10, 132, 255, 0.1); }
         
         .rr-bar-container { height: 6px; background: #444; border-radius: 3px; margin-top: 8px; overflow: hidden; display: flex; }
@@ -70,6 +74,7 @@
         .channel-chip { background: var(--bg-color); border: 1px solid var(--border); padding: 8px 12px; border-radius: 20px; font-size: 0.85rem; color: var(--hint-color); cursor: pointer; display: flex; align-items: center; gap: 6px; transition: all 0.2s; }
         .channel-chip.selected { background: var(--button-color); border-color: var(--button-color); color: white; }
         
+        .publish-btn.is-market-unavailable { position: static; width: 100%; box-shadow: none; }
         .publish-btn { width: 92%; background: var(--button-color); color: var(--button-text); border: none; padding: 16px; border-radius: 16px; font-size: 1.1rem; font-weight: 700; position: fixed; bottom: 16px; left: 4%; box-shadow: 0 8px 24px rgba(0,0,0,0.3); cursor: pointer; z-index: 100; transition: all 0.3s; }
         .publish-btn:active { transform: scale(0.98); }
         .publish-btn:disabled { opacity: 0.5; cursor: not-allowed; background: #555; }
@@ -87,13 +92,14 @@
 
     <div class="section">
         <div class="header-row">
-            <div style="flex: 1;">
+            <div class="asset-price-field">
                 <label class="input-label">ASSET PAIR</label>
                 <input type="text" class="asset-input" id="asset" value="BTCUSDT" placeholder="SYMBOL" oninput="debounceFetchPrice()">
             </div>
             <div style="text-align: right;">
-                <div class="input-label">LIVE PRICE</div>
+                <div class="input-label" id="priceCaption">VENUE PRICE</div>
                 <div class="live-price" id="livePrice">Loading...</div>
+                <button type="button" id="reviewQuoteRefresh" class="chip" onclick="fetchPrice()" hidden>Refresh price</button>
             </div>
         </div>
     </div>
@@ -149,12 +155,12 @@
         
         <div class="smart-chips">
             <div class="chip chip-blue" onclick="addManualTarget()">+ Add</div>
-            <div class="chip" onclick="smartCalc(1)">+1%</div>
-            <div class="chip" onclick="smartCalc(2)">+2%</div>
-            <div class="chip" onclick="smartCalc(5)">+5%</div>
-            <div class="chip" onclick="promptCustomCalc()">Custom %</div>
-            <div class="chip" onclick="calcRR(1)">R:R 1:1</div>
-            <div class="chip" onclick="calcRR(2)">R:R 1:2</div>
+            <div class="chip" data-venue-calc onclick="smartCalc(1)">+1%</div>
+            <div class="chip" data-venue-calc onclick="smartCalc(2)">+2%</div>
+            <div class="chip" data-venue-calc onclick="smartCalc(5)">+5%</div>
+            <div class="chip" data-venue-calc onclick="promptCustomCalc()">Custom %</div>
+            <div class="chip" data-venue-calc onclick="calcRR(1)">R:R 1:1</div>
+            <div class="chip" data-venue-calc onclick="calcRR(2)">R:R 1:2</div>
         </div>
     </div>
 
@@ -198,7 +204,9 @@
         let currentSide = 'LONG';
         let currentType = 'LIMIT';
         let targetCount = 0;
-        let livePriceVal = 0;
+        let venueQuote = null;
+        let quoteExpiryTimer;
+        let quoteRequest = 0;
         let fetchTimeout;
 
         // --- Init ---
@@ -229,29 +237,118 @@
             } catch(e) { console.error(e); }
         }
 
-        async function fetchPrice() {
-            const symbol = document.getElementById('asset').value;
-            if(!symbol) return;
-            document.getElementById('livePrice').innerText = "Loading...";
-            try {
-                const res = await fetch(`/api/webapp/price?symbol=${symbol}`);
-                const data = await res.json();
-                livePriceVal = data.price;
-                document.getElementById('livePrice').innerText = livePriceVal > 0 ? livePriceVal : "N/A";
-                if(currentType === 'MARKET') runFullValidation();
-            } catch(e) {
-                document.getElementById('livePrice').innerText = "Error";
+        function quoteScope() {
+            return {symbol: document.getElementById('asset').value.trim().toUpperCase(),
+                    market: currentMarket === 'SPOT' ? 'Spot' : 'Futures'};
+        }
+
+        function quoteKey({symbol, market}) { return `${symbol}:${market}`; }
+
+        function invalidateVenueQuote() {
+            quoteRequest += 1;
+            venueQuote = null;
+            clearTimeout(quoteExpiryTimer);
+            document.getElementById('livePrice').classList.remove('is-display-only');
+            document.getElementById('priceCaption').innerText = 'VENUE PRICE';
+            if (currentType === 'MARKET') runFullValidation();
+        }
+
+        function activeVenueQuote() {
+            const q = venueQuote;
+            if (!q) return null;
+            if (q.key !== quoteKey(quoteScope()) || performance.now() >= q.expiresMono || Date.now() >= q.expiresWall) {
+                venueQuote = null;
+                const display = document.getElementById('livePrice');
+                display.innerText = 'N/A';
+                display.classList.add('is-missing');
+                return null;
             }
+            return q;
+        }
+
+        async function fetchPrice() {
+            invalidateVenueQuote();
+            const version = quoteRequest;
+            const scope = quoteScope();
+            const display = document.getElementById('livePrice');
+            display.innerText = "N/A";
+            display.classList.add('is-missing');
+            document.getElementById('reviewQuoteRefresh').hidden = true;
+            if (!scope.symbol) return;
+            display.innerText = "Loading...";
+            const beganMono = performance.now(), beganWall = Date.now();
+            try {
+                const query = new URLSearchParams({...scope, quote_scope:'venue'});
+                const res = await fetch(`/api/webapp/price?${query}`);
+                const data = res.ok ? await res.json() : null;
+                if (version !== quoteRequest || quoteKey(scope) !== quoteKey(quoteScope())) return;
+                if (data?.status === 'available' && data.source === 'venue_only' && data.clock_basis === 'venue' &&
+                    data.symbol === scope.symbol && data.market === scope.market &&
+                    Number.isFinite(data.price) && data.price > 0 && typeof data.price_exact === 'string' &&
+                    /^[0-9]+(?:\.[0-9]+)?$/.test(data.price_exact) && Number(data.price_exact) === data.price &&
+                    typeof data.observed_at === 'string' &&
+                    Number.isFinite(Date.parse(data.observed_at)) && Number.isInteger(data.remaining_ms) &&
+                    0 < data.remaining_ms && data.remaining_ms <= 10000) {
+                    // Subtract all request/processing time conservatively. A delayed response never gets a fresh lease.
+                    venueQuote = {key: quoteKey(scope), price: data.price, priceExact: data.price_exact, observation: data.observed_at + ':' + data.price,
+                                  expiresMono: beganMono + data.remaining_ms, expiresWall: beganWall + data.remaining_ms};
+                    if (activeVenueQuote()) {
+                        const expire = () => {
+                            if (version !== quoteRequest) return;
+                            const current = activeVenueQuote();
+                            if (!current) runFullValidation();
+                            else quoteExpiryTimer = setTimeout(expire, Math.max(1, Math.ceil(current.expiresMono - performance.now())));
+                        };
+                        quoteExpiryTimer = setTimeout(expire, Math.max(1, Math.ceil(venueQuote.expiresMono - performance.now())));
+                    }
+                } else if (scope.market === 'Spot' && data?.status === 'display_only' &&
+                    data.source === 'venue_only' && data.clock_basis === 'local_receipt' &&
+                    data.symbol === scope.symbol && data.market === scope.market && data.price === null &&
+                    Number.isFinite(data.display_price) && data.display_price > 0 &&
+                    typeof data.received_at === 'string' && Number.isFinite(Date.parse(data.received_at)) &&
+                    Number.isInteger(data.remaining_ms) && 0 < data.remaining_ms && data.remaining_ms <= 10000) {
+                    const remaining = Math.min(beganMono + data.remaining_ms - performance.now(),
+                                               beganWall + data.remaining_ms - Date.now());
+                    if (remaining > 0) {
+                        const received = new Date(data.received_at).toISOString().slice(11, 19);
+                        display.innerText = `${data.display_price} (display only)\nReceived ${received} UTC`;
+                        display.classList.remove('is-missing');
+                        display.classList.add('is-display-only');
+                        document.getElementById('priceCaption').innerText = 'PRICE OBSERVATION';
+                        quoteExpiryTimer = setTimeout(() => {
+                            if (version !== quoteRequest) return;
+                            display.innerText = 'N/A';
+                            display.classList.remove('is-display-only');
+                            display.classList.add('is-missing');
+                            document.getElementById('priceCaption').innerText = 'VENUE PRICE';
+                        }, Math.max(1, Math.floor(remaining)));
+                        if (currentType === 'MARKET') runFullValidation();
+                        return; // No venueQuote object: no base price, target generation, or MARKET submission.
+                    }
+                }
+            } catch (error) {
+                if (version !== quoteRequest || quoteKey(scope) !== quoteKey(quoteScope())) return;
+            }
+            const quote = activeVenueQuote();
+            display.innerText = quote?.priceExact ?? "N/A";
+            if (quote) display.classList.remove('is-missing');
+            if (currentType === 'MARKET') runFullValidation();
         }
 
         function debounceFetchPrice() {
+            invalidateVenueQuote();
+            const display = document.getElementById('livePrice');
+            display.innerText = "N/A";
+            display.classList.add('is-missing');
             clearTimeout(fetchTimeout);
             fetchTimeout = setTimeout(fetchPrice, 800);
         }
 
         // --- UI Logic ---
         function setMarket(market) {
+            if (currentMarket === market) return;
             currentMarket = market;
+            debounceFetchPrice();
             document.getElementById('optFutures').className = market === 'FUTURES' ? 'market-opt active futures' : 'market-opt';
             document.getElementById('optSpot').className = market === 'SPOT' ? 'market-opt active spot' : 'market-opt';
             document.getElementById('leverageSection').style.display = market === 'SPOT' ? 'none' : 'block';
@@ -287,7 +384,7 @@
         }
 
         function getBasePrice() {
-            if (currentType === 'MARKET') return livePriceVal;
+            if (currentType === 'MARKET') return activeVenueQuote()?.price ?? 0;
             return parseFloat(document.getElementById('entry').value) || 0;
         }
 
@@ -296,8 +393,12 @@
         function runFullValidation() {
             updateCalc();
             const isValid = validateLogic();
-            
+            const unavailable = currentType === 'MARKET' && !getBasePrice();
+            document.querySelectorAll('[data-venue-calc]').forEach(control => {
+                control.setAttribute('aria-disabled', String(unavailable));
+            });
             const btn = document.getElementById('submitBtn');
+            btn.classList.toggle('is-market-unavailable', unavailable);
             if (isValid) {
                 btn.disabled = false;
                 btn.style.opacity = "1";
@@ -305,13 +406,15 @@
             } else {
                 btn.disabled = true;
                 btn.style.opacity = "0.5";
-                btn.innerText = "⚠️ Invalid Logic";
+                btn.innerText = currentType === 'MARKET' && !getBasePrice() ? "⚠️ Market price unavailable" : "⚠️ Invalid Logic";
             }
         }
 
         function validateLogic() {
             let isValid = true;
             const entry = getBasePrice();
+            if (currentType === 'MARKET' && entry <= 0) isValid = false;
+            const scopedTargetKey = marketTargetScope();
             const slInput = document.getElementById('sl');
             const sl = parseFloat(slInput.value);
 
@@ -341,8 +444,11 @@
 
                 if (!price) return;
 
-                let rowError = false;
-                if (currentSide === 'LONG') {
+                // Keep existing fields; never silently delete/recalculate old targets.
+                const stale = Boolean(row.dataset.marketQuoteKey && row.dataset.marketQuoteKey !== scopedTargetKey);
+                row.title = stale ? 'Price observation changed or expired. Recalculate or edit this target.' : '';
+                let rowError = stale;
+                if (currentSide === 'LONG' && entry > 0) {
                     if (price <= previousPrice) rowError = true;
                 } else {
                     if (price >= previousPrice && previousPrice > 0) rowError = true;
@@ -373,6 +479,8 @@
                 const diff = Math.abs(entry - sl);
                 const pct = ((diff / entry) * 100).toFixed(2);
                 document.getElementById('riskLabel').innerText = `-${pct}% Risk`;
+            } else if (currentType === 'MARKET' && entry <= 0) {
+                document.getElementById('riskLabel').innerText = 'Risk unavailable';
             }
             updateTotalPercent();
         }
@@ -400,6 +508,11 @@
 
         // --- Smart Calculation Helpers ---
 
+        function marketTargetScope() {
+            const observation = currentType === 'MARKET' ? activeVenueQuote() : null;
+            return observation ? `${observation.key}:${currentSide}:${observation.observation}` : '';
+        }
+
         function smartCalc(percent) {
             const base = getBasePrice();
             if (!base) return tg.showAlert("Set Entry Price first!");
@@ -409,12 +522,13 @@
             document.querySelectorAll('.tp-pct').forEach(i => currentTotal += parseFloat(i.value) || 0);
             let remaining = Math.max(0, 100 - currentTotal);
             
-            addTargetRow(targetPrice.toFixed(2), remaining);
+            addTargetRow(targetPrice.toFixed(2), remaining, marketTargetScope());
             tg.HapticFeedback.impactOccurred('light');
             runFullValidation();
         }
         
         function promptCustomCalc() {
+            if (currentType === 'MARKET' && !getBasePrice()) return tg.showAlert('Market price unavailable.');
             const pct = prompt("Enter percentage (e.g. 3.5):");
             if(pct) smartCalc(parseFloat(pct));
         }
@@ -430,19 +544,20 @@
             document.querySelectorAll('.tp-pct').forEach(i => currentTotal += parseFloat(i.value) || 0);
             let remaining = Math.max(0, 100 - currentTotal);
             
-            addTargetRow(targetPrice.toFixed(2), remaining);
+            addTargetRow(targetPrice.toFixed(2), remaining, marketTargetScope());
             tg.HapticFeedback.impactOccurred('light');
             runFullValidation();
         }
 
-        function addTargetRow(price = "", percent = "") {
+        function addTargetRow(price = "", percent = "", marketQuoteKey = "") {
             targetCount++;
             const container = document.getElementById('targetsContainer');
             const div = document.createElement('div');
             div.className = 'target-row';
+            if (marketQuoteKey) div.dataset.marketQuoteKey = marketQuoteKey;
             div.innerHTML = `
                 <div class="tp-badge">${targetCount}</div>
-                <input type="number" class="tp-price" value="${price}" placeholder="Price" style="flex:2; background:transparent; border:none; color:white; font-family:monospace; font-size:1rem;" oninput="runFullValidation()">
+                <input type="number" class="tp-price" value="${price}" placeholder="Price" style="flex:2; background:transparent; border:none; color:white; font-family:monospace; font-size:1rem;" oninput="delete this.closest('.target-row').dataset.marketQuoteKey; runFullValidation()">
                 <input type="number" class="tp-pct" value="${percent}" placeholder="%" oninput="runFullValidation()" style="width:50px; background:transparent; border:1px solid #444; border-radius:4px; color:white; text-align:center;">
                 <div class="tp-remove" onclick="removeTarget(this)">×</div>
             `;
@@ -496,7 +611,10 @@
                 if(chip.dataset.id) selectedChannels.push(parseInt(chip.dataset.id));
             });
 
+            const review = currentType === 'MARKET' ? activeVenueQuote() : null;
+            if (currentType === 'MARKET' && !review) { runFullValidation(); return; }
             const payload = {
+                ...(review ? {reviewed_market_entry: review.priceExact} : {}),
                 initData: tg.initData,
                 asset: document.getElementById('asset').value.toUpperCase(),
                 side: currentSide,
@@ -520,14 +638,19 @@
                 if(data.ok) {
                     tg.close();
                 } else {
-                    tg.showAlert("Error: " + data.error);
-                    btn.disabled = false;
-                    btn.innerText = "🚀 Publish Signal";
+                    if (data.error?.code === 'MARKET_REVIEW_CHANGED') {
+                        invalidateVenueQuote();
+                        const display = document.getElementById('livePrice');
+                        display.innerText = 'N/A';
+                        display.classList.add('is-missing');
+                        document.getElementById('reviewQuoteRefresh').hidden = false;
+                    }
+                    tg.showAlert(data.error?.message || "Unable to confirm publication.");
+                    runFullValidation();
                 }
             } catch(e) {
                 tg.showAlert("Network Error");
-                btn.disabled = false;
-                btn.innerText = "🚀 Publish Signal";
+                runFullValidation();
             }
         }
     </script>

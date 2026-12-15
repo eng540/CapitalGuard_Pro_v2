@@ -34,6 +34,10 @@ class WebCommandError(ValueError):
     """Raised when a privileged Web command violates the Core command boundary."""
 
 
+class WebMarketReviewChanged(WebCommandError):
+    """The latest eligible quote no longer matches the interactive review basis."""
+
+
 
 def _wrap_command_error(exc: ValueError) -> "WebCommandError":
     """Wrap an inner ValueError for the Web command boundary.
@@ -1109,6 +1113,7 @@ class WebCommandService:
         idempotency_key: str,
         creation_service,
         recommendation: dict,
+        reviewed_market_entry: str | None = None,
     ) -> dict:
         """Persist a reviewed analyst recommendation exactly once through Core."""
         actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
@@ -1153,6 +1158,29 @@ class WebCommandService:
             "stop_loss": fingerprint_payload["stop_loss"],
             "targets": [item["price"] for item in fingerprint_payload["targets"]],
         }
+        venue_market_quote = None
+        if fingerprint_payload['order_type'] == 'MARKET':
+            # The prior-result return above is not a new write. Every new Web MARKET must
+            # carry the reviewed price, including clients of the older compatibility URL.
+            if not isinstance(reviewed_market_entry, str) or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry):
+                raise WebMarketReviewChanged('Review the venue entry and targets again before confirming. Nothing was saved.')
+            from capitalguard.application.services.price_service import PriceService
+            from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
+            symbol = PriceService()._normalize_symbol(canonical['asset'])
+            market = {'SPOT': 'Spot', 'FUTURES': 'Futures'}.get(canonical['market'].strip().upper())
+            if market not in ('Spot', 'Futures'):
+                raise WebCommandError('Invalid MARKET venue.')
+            venue_market_quote, remaining = await resolve_web_venue_quote(
+                getattr(creation_service, 'price_service', None), getattr(creation_service, 'alert_service', None),
+                symbol, market, cached_only=True)
+            if not remaining:
+                raise WebCommandError('A fresh venue-timed price is required. Refresh the form price.')
+            if Decimal(reviewed_market_entry) != venue_market_quote.price:
+                raise WebMarketReviewChanged('Venue price changed. Refresh the quote and review the targets again. Nothing was saved.')
+            canonical.update(asset=symbol, market=market, entry=str(venue_market_quote.price))
+            # A wire entry still identifies an old client's request, but never supplies entry evidence.
+            recommendation = {**recommendation, 'asset': symbol, 'market': market, 'entry': Decimal('0')}
+
         decision = OperationalDecisionService().prepare_recommendation(
             canonical,
             actor_ref=str(actor.telegram_user_id),
@@ -1173,6 +1201,7 @@ class WebCommandService:
         rec, report = await creation_service.create_and_publish_recommendation_async(
             user_id=str(actor_telegram_id),
             db_session=session,
+            **({"_web_venue_market_quote": venue_market_quote} if venue_market_quote is not None else {}),
             **recommendation,
         )
         if rec is None:
