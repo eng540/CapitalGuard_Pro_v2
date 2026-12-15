@@ -1,0 +1,137 @@
+"""Existing AI-first reader and Direct intake, without a live model call or Telegram effects."""
+import asyncio
+from datetime import datetime, timezone
+from inspect import unwrap
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+from telegram import Chat, MessageOriginChannel
+
+from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalReplayRun, Recommendation
+from capitalguard.infrastructure.db.repository import UserRepository
+from capitalguard.interfaces.telegram import historical_forwarding_handler as handler
+
+
+PAPER_PLAN = "\n".join((
+    "Synthetic paper trade signal • QA lab only",
+    "#BTCUSDT LONG Spot",
+    "Entry: 45000",
+    "Stop: 44500",
+    "TP1: 46000 (100%)",
+))
+MODEL_READING = {
+    "message_kind": "SIGNAL", "entry_kind": "LIMIT", "event_kind": "INITIAL", "values_basis": "STATED",
+    "asset": "BTCUSDT", "side": "LONG", "market": "SPOT", "entry": 45000, "stop_loss": 44500,
+    "targets": [{"price": 46000, "close_percent": 100}],
+}
+
+
+@pytest.fixture
+def model_service(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "ai_service"))
+    from main import ParseRequest, parse_trade_text
+    from services import llm_parser
+
+    route = SimpleNamespace(
+        protocol="openai", model="fixture", extra_body={}, timeout=3, api_url="https://fixture.test",
+        headers=lambda: {}, provider="fixture", route_name="fixture",
+    )
+    router = SimpleNamespace(routes_for=lambda _: [route], record_success=lambda _: None)
+    monkeypatch.setattr(llm_parser, "get_provider_router", lambda: router)
+    return llm_parser, ParseRequest, parse_trade_text
+
+
+@pytest.mark.parametrize("text,model_output,verified,stages", [
+    (PAPER_PLAN, MODEL_READING, True, True),
+    (PAPER_PLAN, MODEL_READING, False, False),
+    ("System check only: this is not a recommendation.\n" + PAPER_PLAN, {"message_kind": "TEST"}, True, False),
+    ("Synthetic paper trade signal • QA lab only", {"message_kind": "TEST"}, True, False),
+    (PAPER_PLAN, {**MODEL_READING, "message_kind": "TEST"}, True, False),
+    (PAPER_PLAN, {"error": "Could not recognize a valid signal"}, True, False),
+    (PAPER_PLAN, {**MODEL_READING, "entry": "maybe 45000"}, True, False),
+    (PAPER_PLAN, {**MODEL_READING, "signal_count": 2}, True, False),
+])
+def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
+    db_session, monkeypatch, model_service, text, model_output, verified, stages,
+):
+    llm_parser, request, parse_trade_text = model_service
+    owner = UserRepository(db_session).find_or_create(telegram_id=12340, first_name="Private fixture")
+    published = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    source = Chat(-10012340, "channel", title="Fixture")
+    message = SimpleNamespace(
+        chat_id=owner.telegram_user_id, message_id=88, text=text, caption=None, date=published, edit_date=None,
+        reply_to_message=None, photo=None, forward_origin=MessageOriginChannel(published, source, 87) if verified else None,
+        reply_text=AsyncMock(), from_user=SimpleNamespace(id=owner.telegram_user_id),
+    )
+    update = SimpleNamespace(message=message, effective_chat=SimpleNamespace(type="private"))
+    context = SimpleNamespace(user_data={})
+    envelope = {"choices": [{"message": {"content": json.dumps(model_output)}}]}
+    transport = AsyncMock(return_value=(True, envelope, 200, None, None, {}))
+    monkeypatch.setattr(llm_parser, "_post_with_retries", transport)
+    monkeypatch.setattr(llm_parser, "router_enabled", lambda: True)
+    monkeypatch.setenv("AI_SERVICE_URL", "https://fixture.test")
+    monkeypatch.setattr(handler, "single_truth_live", lambda: False)
+    monkeypatch.setattr(handler, "defer_empty_read", AsyncMock(return_value=False))
+    monkeypatch.setattr(handler, "verdict_already_sent", lambda *_: False)
+    monkeypatch.setattr(handler, "mark_retry_done", lambda *_: None)
+    queue = AsyncMock()
+    monkeypatch.setattr(handler, "_queue_direct_intake_result", queue)
+    monkeypatch.setattr(handler, "queue_telegram_after_commit", lambda *_: False)
+    monkeypatch.setattr(handler, "_open_forward_editor", AsyncMock())
+
+    async def reader(raw_text):
+        reply = await parse_trade_text(request(user_id=owner.id, text=raw_text, ai_only=True))
+        return reply.model_dump(mode="json")
+
+    monkeypatch.setattr(handler, "make_http_ai_call", lambda *_, **__: reader)
+    asyncio.run(unwrap(handler.direct_historical_forward_handler)(update, context, db_session, owner))
+    assert transport.await_count >= 1
+    for call in transport.await_args_list:
+        assert call.args[2]["messages"][1]["content"] == text
+    if stages:
+        receipt = db_session.scalar(select(HistoricalForwardReceipt))
+        assert receipt is not None and receipt.source_chat_id == source.id and receipt.source_message_id == 87
+        assert receipt.validation_status == "STAGED" and receipt.raw_text == text
+        reading = receipt.metadata_json["decision_reading"]
+        assert reading["asset"] == "BTCUSDT" and reading["side"] == "LONG"
+        assert str(reading["entry"]) == "45000" and str(reading["stop_loss"]) == "44500"
+        target, = reading["targets"]
+        assert str(target["price"]) == "46000" and target["close_percent"] == 100
+        assert target["pct_observed"] is True
+        assert receipt.metadata_json["historical_preview"]["source_verification"] == "VERIFIED_PROVENANCE"
+        projection = receipt.metadata_json["semantic_projection"]
+        assert projection["status"] == "SUCCESS", json.dumps(projection, ensure_ascii=False)
+        assert projection["market_resolution"]["value"] == "SPOT"
+        assert projection["market_resolution"]["source"] == "EXPLICIT"
+        assert receipt.metadata_json["ai_routing"]["resolution"] == "RESOLVED", receipt.metadata_json["ai_routing"]
+        queue.assert_awaited_once()  # existing history workflow only; the test does not press any confirmation
+    else:
+        assert db_session.scalar(select(HistoricalForwardReceipt)) is None
+        queue.assert_not_called()
+    for table in (Recommendation, HistoricalReplayRun):
+        assert db_session.scalar(select(table)) is None
+
+
+@pytest.mark.parametrize("rows,price,share,observed", [
+    ("TP1: 46000 (100%)", 46000, 100, True),
+    ("TP1: 46000", 46000, 100, False),
+    ("TP1: 46000\nConfidence: 100%", 46000, 100, False),
+    ("TP1: 46000\n100% each", 46000, 100, False),
+    ("TP1: 46000 (+100%)", 46000, 100, False),
+    ("TP1: 46000 (100%) (20%)", 46000, 100, False),
+    ("TP2: 46000 (100%)", 46000, 100, False),
+    ("TP1: 46000 (100%)\nTP2: 47000", 46000, 100, False),
+    ("TP1: 46000 (100%)\nTP1: 46000 (100%)", 46000, 100, False),
+    ("TP1: 46001 (100%)", 46000, 100, False),
+    ("TP1: 46000 (99%)", 46000, 100, False),
+    ("TP1: 46000 (100%)", 46000, 0, False),
+])
+def test_full_share_requires_matching_source_price_index_and_weight(rows, price, share, observed):
+    from capitalguard.application.services.historical_ai_routing import _mark_stated_splits
+
+    result = _mark_stated_splits({"targets": [{"price": price, "close_percent": share}]}, rows)
+    assert result["targets"] == [{"price": price, "close_percent": share, "pct_observed": observed}]

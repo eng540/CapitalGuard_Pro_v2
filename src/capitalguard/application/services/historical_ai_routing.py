@@ -217,9 +217,8 @@ def _carry_closing_facts(local_data: dict[str, Any], hydrated: dict[str, Any]) -
 
 
 def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
-    """The AI's close_percent set is marked `pct_observed` only when it is a complete set (sums to 100, not the trivial
-    0..0/100 default) and every non-zero value is printed as N% in the message. Otherwise the set stays an AI default and
-    no consumer treats it as a stated split. The model reports, code verifies."""
+    """Mark complete source-backed allocations as `pct_observed`. The trivial 0..0/100 default is not evidence;
+    a single 100% is stated only when strictly bound to its own indexed target row. The model reports, code verifies."""
     targets = [dict(t) for t in (hydrated.get("targets") or [])]
     if not targets:
         return dict(hydrated)
@@ -237,6 +236,10 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
     printed = Counter(float(m.group(1)) for m in _PCT_IN_TEXT.finditer(str(text or "")))
     trivial = all(v == 0.0 for v in vals[:-1]) and vals[-1] == 100.0
     stated = False
+    if trivial and len(targets) == 1:
+        from capitalguard.application.services.historical_structured_review import single_full_target_share_is_stated
+
+        stated = single_full_target_share_is_stated(text, targets)
     if not trivial and abs(sum(vals) - 100.0) < 1e-9:
         need = Counter(v for v in vals if v > 0)
         stated = all(printed[v] >= n for v, n in need.items())

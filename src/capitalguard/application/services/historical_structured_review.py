@@ -92,6 +92,22 @@ def _verified_target_shares(text: str, reading: dict) -> tuple[bool, str | None]
     return sum(weights) == 100, each_claim
 
 
+def single_full_target_share_is_stated(text: str, targets: list) -> bool:
+    """Distinguish an explicit single 100% allocation from the identical default value.
+
+    Reuse the structured review binding; do not infer a price or allocation. Require an indexed row
+    with its own percentage, not an unrelated 100%, an `each` clause, or conflicting rows.
+    """
+    text = text or ""
+    if len(targets) != 1 or _TARGET_SHARE.search(text):
+        return False
+    rows = [line for line in text.splitlines() if _TARGET_INDEX.match(line)]
+    if len(rows) != 1 or "%" not in rows[0]:
+        return False
+    verified, _ = _verified_target_shares(text, {"targets": [{**targets[0], "pct_observed": True}]})
+    return verified
+
+
 def source_review(record: dict, raw_text: str) -> dict:
     """Only structured context and named hard holds, never canonical execution values."""
     text = raw_text or ""
