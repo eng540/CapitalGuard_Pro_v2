@@ -78,7 +78,7 @@ async def test_generated_clean_dump_restores_and_sql_error_rolls_back(databases,
 
         with pytest.raises(backup.BackupError, match='^psql restore failed$') as error:
             await backup.BackupService.restore_backup(str(invalid))
-        assert error.value.returncode == 3
+        assert error.value.returncode == 3 and not isinstance(error.value, backup.RestoreOutcomeUnknown)
         assert 'missing_synthetic_column' not in str(error.value)
         with dst.connect() as connection:
             assert connection.execute(text('SELECT id, label FROM proof')).all() == [(9, prior)]

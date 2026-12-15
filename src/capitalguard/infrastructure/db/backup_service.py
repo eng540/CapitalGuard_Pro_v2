@@ -102,6 +102,10 @@ class BackupError(Exception):
         self.returncode = returncode
 
 
+class RestoreOutcomeUnknown(BackupError):
+    """The restore client could not confirm a commit or a failed transaction."""
+
+
 _SAFE_QUERY_ENV = {
     "sslmode": "PGSSLMODE",
     "sslrootcert": "PGSSLROOTCERT",
@@ -310,17 +314,32 @@ class BackupService:
         logger.info("Starting psql restore")
 
         with _libpq_env(connection) as env:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                env=env,
-            )
-            await process.communicate()
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=env,
+                )
+            except OSError:
+                # No psql process started, so the target was not touched here.
+                raise BackupError("psql restore could not start") from None
+            try:
+                await process.communicate()
+            except Exception:
+                logger.error("psql restore outcome unconfirmed: client wait failed")
+                raise RestoreOutcomeUnknown("psql restore outcome unconfirmed") from None
 
+        if process.returncode == 3:
+            # With ON_ERROR_STOP and a single transaction for generated dumps,
+            # this is a reported SQL/script failure, not a lost connection.
+            logger.error("psql restore failed (code 3)")
+            raise BackupError("psql restore failed", 3)
         if process.returncode != 0:
-            logger.error("psql restore failed (code %s)", process.returncode)
-            raise BackupError("psql restore failed", process.returncode)
+            # In particular a connection loss can happen while COMMIT is in flight.
+            # Do not infer rollback or retry just because the client did not see success.
+            logger.error("psql restore outcome unconfirmed (code %s)", process.returncode)
+            raise RestoreOutcomeUnknown("psql restore outcome unconfirmed", process.returncode)
 
         logger.info("✅ Database restored successfully.")
 

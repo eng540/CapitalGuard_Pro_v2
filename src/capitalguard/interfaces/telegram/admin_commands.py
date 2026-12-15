@@ -39,7 +39,7 @@ from capitalguard.infrastructure.db.uow import uow_transaction
 from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.models import UserType
 from capitalguard.application.services.entitlement_service import EntitlementService
-from capitalguard.infrastructure.db.backup_service import BackupError, BackupService
+from capitalguard.infrastructure.db.backup_service import BackupError, BackupService, RestoreOutcomeUnknown
 from capitalguard.config import settings
 from . import role_menu
 
@@ -548,23 +548,36 @@ async def handle_restore_confirmation(
         )
 
         try:
-            try:
-                await BackupService.restore_backup(download_path)
-            finally:
-                _remove_restore_temp(download_path)
-            await query.message.reply_text(
+            await BackupService.restore_backup(download_path)
+        except RestoreOutcomeUnknown:
+            outcome = "unconfirmed"
+            reply = "⚠️ <b>تعذّر تأكيد نتيجة الاسترجاع.</b> تحقّق من حالة قاعدة البيانات قبل إعادة المحاولة."
+            log.error("Restore outcome unconfirmed; do not retry without checking the database")
+        except BackupError as exc:
+            outcome = "failed"
+            reply = f"❌ <b>فشل الاسترجاع.</b>\n<code>{html.escape(_safe_failure_label(exc))}</code>"
+            log.error("Restore failed before a confirmed commit")
+        except Exception as exc:
+            outcome = "unconfirmed"
+            reply = "⚠️ <b>تعذّر تأكيد نتيجة الاسترجاع.</b> تحقّق من حالة قاعدة البيانات قبل إعادة المحاولة."
+            log.error("Restore outcome unconfirmed (%s)", type(exc).__name__)
+        else:
+            outcome = "committed"
+            reply = (
                 "✅ <b>تمت عملية الاسترجاع بنجاح.</b>\n\n"
                 f"الملف المُستخدم: <code>{html.escape(file_name)}</code>\n\n"
-                "⚠️ يُنصح بإعادة تشغيل الخدمات للتأكد من تحميل البيانات الجديدة.",
-                parse_mode="HTML",
+                "⚠️ يُنصح بإعادة تشغيل الخدمات للتأكد من تحميل البيانات الجديدة."
             )
-            log.info(f"Admin completed restore from: {download_path}")
-        except Exception as e:
-            log.error("handle_restore_confirmation: restore failed (%s)", type(e).__name__)
-            await query.message.reply_text(
-                f"❌ <b>فشل الاسترجاع.</b>\n<code>{html.escape(_safe_failure_label(e))}</code>",
-                parse_mode="HTML",
-            )
+            log.info("Restore committed")
+        finally:
+            _remove_restore_temp(download_path)
+
+        try:
+            await query.message.reply_text(reply, parse_mode="HTML")
+        except Exception as exc:
+            # A Telegram failure is only a notification failure, even after a
+            # confirmed commit. Never re-run the database operation or claim it failed.
+            log.warning("Restore result notification failed; restore_outcome=%s (%s)", outcome, type(exc).__name__)
 
 
 # ─────────────────────────────────────────────────────────────────

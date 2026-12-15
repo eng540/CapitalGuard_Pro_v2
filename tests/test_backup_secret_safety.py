@@ -138,7 +138,7 @@ async def test_passfile_removed_when_subprocess_launch_raises(setup, monkeypatch
 
 @pytest.mark.asyncio
 async def test_restore_secret_not_in_argv_and_error_fixed(setup, monkeypatch, caplog):
-    cap = _patch_exec(monkeypatch, rc=2)
+    cap = _patch_exec(monkeypatch, rc=3)
     caplog.set_level(logging.DEBUG)
     with pytest.raises(bs.BackupError) as ei:
         dump = setup / "x.sql"
@@ -272,7 +272,7 @@ async def test_restore_download_failure_reply_and_log_do_not_echo(monkeypatch, c
 
 
 @pytest.mark.asyncio
-async def test_restore_confirmation_failure_reply_label_only(monkeypatch, caplog):
+async def test_unexpected_restore_error_uses_safe_unconfirmed_reply(monkeypatch, caplog):
     monkeypatch.setattr(ac.settings, "TELEGRAM_ADMIN_CHAT_ID", "7", raising=False)
     leak = f"postgresql://cguser:{SECRET}@{HOST_MARK}/cgdb"
     monkeypatch.setattr(ac.BackupService, "restore_backup", AsyncMock(side_effect=Exception(leak)))
@@ -284,7 +284,7 @@ async def test_restore_confirmation_failure_reply_label_only(monkeypatch, caplog
     caplog.set_level(logging.DEBUG)
     await ac.handle_restore_confirmation(SimpleNamespace(callback_query=q), ctx)
     sent = " ".join(str(c) for c in q.message.reply_text.await_args_list)
-    assert SECRET not in sent and HOST_MARK not in sent and "<code>Exception</code>" in sent
+    assert SECRET not in sent and HOST_MARK not in sent and "تعذّر تأكيد نتيجة الاسترجاع" in sent
     assert SECRET not in caplog.text and "Traceback" not in caplog.text
 
 
@@ -340,3 +340,60 @@ async def test_restore_error_replies_failure_only_and_cleans_staging(setup, monk
     text = reply.await_args.args[0]
     assert reply.await_count == 1 and 'فشل الاسترجاع' in text and 'بنجاح' not in text
     assert 'code 3' in text and 'synthetic.sql' not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rc', [1, 2, -9])
+async def test_ambiguous_psql_exit_does_not_assert_rollback(setup, monkeypatch, caplog, rc):
+    _patch_exec(monkeypatch, rc=rc)
+    dump = setup / 'synthetic.sql'
+    dump.write_bytes(b'-- PostgreSQL database dump\n')
+    with pytest.raises(bs.RestoreOutcomeUnknown, match='^psql restore outcome unconfirmed$') as exc:
+        await bs.BackupService.restore_backup(str(dump))
+    assert exc.value.returncode == rc
+    assert SECRET not in caplog.text and HOST_MARK not in caplog.text
+    assert 'restored successfully' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_client_wait_exception_is_ambiguous_and_not_echoed(setup, monkeypatch, caplog):
+    dump = setup / 'synthetic.sql'
+    dump.write_bytes(b'-- PostgreSQL database dump\n')
+    process = SimpleNamespace(communicate=AsyncMock(side_effect=OSError(SECRET)))
+    monkeypatch.setattr(bs.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
+    with pytest.raises(bs.RestoreOutcomeUnknown, match='^psql restore outcome unconfirmed$') as exc:
+        await bs.BackupService.restore_backup(str(dump))
+    assert exc.value.__cause__ is None and SECRET not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('committed', [True, False])
+async def test_restore_delivery_separate_and_never_retries(setup, monkeypatch, caplog, committed):
+    from pathlib import Path
+    monkeypatch.chdir(setup)
+    path = Path('backups/restore_0123456789abcdef0123456789abcdef.sql')
+    path.parent.mkdir()
+    path.write_text('-- PostgreSQL database dump\n')
+    monkeypatch.setattr(ac, '_is_admin', lambda _user: True)
+    result_error = None if committed else bs.RestoreOutcomeUnknown('psql restore outcome unconfirmed', 2)
+    restore = AsyncMock(side_effect=result_error)
+    monkeypatch.setattr(bs.BackupService, 'restore_backup', restore)
+    reply = AsyncMock(side_effect=OSError('Telegram test network failure') if committed else None)
+    query = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock(), from_user=SimpleNamespace(id=1),
+                            data=ac._CB_CONFIRM_RESTORE, message=SimpleNamespace(reply_text=reply))
+    context = SimpleNamespace(user_data={'pending_restore_path': str(path), 'pending_restore_file': 'synthetic.sql'})
+    await ac.handle_restore_confirmation(SimpleNamespace(callback_query=query), context)
+    assert not path.exists() and not context.user_data
+    restore.assert_awaited_once_with(str(path))
+    assert reply.await_count == 1 and 'فشل الاسترجاع' not in reply.await_args.args[0]
+    if committed:
+        assert 'بنجاح' in reply.await_args.args[0]
+        assert 'restore_outcome=committed' in caplog.text and 'Restore failed' not in caplog.text
+    else:
+        assert 'تعذّر تأكيد نتيجة الاسترجاع' in reply.await_args.args[0]
+        assert 'قبل إعادة المحاولة' in reply.await_args.args[0]
+        assert 'بنجاح' not in reply.await_args.args[0]
+    # A repeated callback does not re-enter either outcome's database operation.
+    await ac.handle_restore_confirmation(SimpleNamespace(callback_query=query), context)
+    restore.assert_awaited_once_with(str(path))
+    assert reply.await_count == 1
