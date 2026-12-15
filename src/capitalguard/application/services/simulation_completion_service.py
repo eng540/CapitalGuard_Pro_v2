@@ -40,7 +40,8 @@ ATTEMPT_WINDOW = timedelta(hours=24)
 # Rounds are hourly. A committed attempt younger than this is the same logical round - or an
 # overlapping handoff after lock loss - and the later worker must refuse, not write again.
 ROUND_MIN_SPACING = timedelta(minutes=55)
-DEFERRED_DEADLINE = "DEFERRED_DEADLINE"   # audit outcome: picked, but the round ended before its market check
+DEFERRED_DEADLINE = "DEFERRED_DEADLINE"   # audit outcome: picked but unreached before the round ended (marker ledgered)
+DEFERRED_OWN_FETCH = "DEFERRED_OWN_FETCH"   # audit outcome: the signal's own group fetch hit the round deadline (no marker by design)
 TRANSPORT_RETRY_DEFERRED = "TRANSPORT_RETRY_DEFERRED"   # audit outcome: the group's transport retry did not fit
 # Durable ledger codes for deferrals (the ledger column is String(16), so the audit labels above
 # map to these compact codes). A deferral is NOT an attempt: it never spends the 24h attempt
@@ -414,6 +415,10 @@ class SimulationCompletionService:
         deferral (a durable, non-budgeted disposition) and the next round's admission and
         execution order put ledgered-deferred signals first, so a picked signal cannot be
         deferred round after round without its market check while fresher work goes ahead.
+        Deferral evidence names the case explicitly: DEFERRED_OWN_FETCH (the signal's own group
+        fetch consumed the round; marker=NONE, never ledgered) versus DEFERRED_DEADLINE /
+        TRANSPORT_RETRY_DEFERRED (marker=STORED only after the durable commit returned, or
+        COMMIT_UNCONFIRMED when the commit raised - never claimed absent).
         The manual button calls complete_one directly: an explicit authorized request (the batch
         owner's own card, enforced by the caller's ownership check), unbounded by the sweep budget
         and never ledgered here.
@@ -476,18 +481,24 @@ class SimulationCompletionService:
                                   ",".join(map(str, picked_ids)) or "none"))
         recorded: set[int] = set()
         fetched: set[int] = set()
-        noledger: set[int] = set()
         # Per-stage attribution: the round's cumulative seconds in market-data fetches versus
         # per-item evaluation/commits. Every evidence line carries the split, so a deferred
         # signal's line names the phase the round was consumed in (stage=FETCH when no candles
         # for its series ever arrived, stage=COMPLETE when its fetch landed but the round ended before its evaluation). Timings only.
         elapsed = {"fetch": 0.0, "eval": 0.0}
 
-        def observe(signal_id, explicit_market, outcome, stage):
+        def observe(signal_id, explicit_market, outcome, stage, marker=None):
             recorded.add(signal_id)
             if audit_records is not None:
+                # marker is only meaningful on deferral outcomes and is reported strictly after
+                # the durable-commit result is known: STORED (commit returned), COMMIT_UNCONFIRMED
+                # (the commit raised - the row may still be durable, so absence is never claimed),
+                # NONE (no marker write by design). A prior round's durable marker is unaffected
+                # either way; this field reports THIS round's write only.
+                marker_field = f" marker={marker}" if marker is not None else ""
                 audit_records.append((
-                    "q9 evidence: round=%s signal=%d explicit_market=%s outcome=%s stage=%s fetch_s=%.1f eval_s=%.1f",
+                    "q9 evidence: round=%s signal=%d explicit_market=%s outcome=%s stage=%s fetch_s=%.1f eval_s=%.1f"
+                    + marker_field,
                     round_at, signal_id, explicit_market, outcome, stage,
                     elapsed["fetch"], elapsed["eval"]))
 
@@ -496,14 +507,18 @@ class SimulationCompletionService:
 
             Written only by this sweep (the completion owner); the manual press never ledgers a
             deferral, and these rows never feed the attempt budget or the round spacing.
+            Returns True only when the commit returned; on a raised commit the row may still be
+            durable (lost acknowledgment), so False means UNCONFIRMED, never proven absent.
             """
             for deferred_id in signal_ids:
                 session.add(HistoricalCompletionAttempt(signal_id=deferred_id, attempted_at=now, outcome=outcome))
             try:
                 session.commit()
-            except Exception as exc:   # the evidence line still drains; the next round just cannot see it
+            except Exception as exc:
                 session.rollback()
-                log.warning("q9 sweep: deferral ledger commit failed: %s", type(exc).__name__)
+                log.warning("q9 sweep: deferral ledger commit unconfirmed: %s", type(exc).__name__)
+                return False
+            return True
 
         history = self._service_history(session, picked_ids, now)
         groups: dict[tuple[str, str, bool], list] = {}
@@ -523,17 +538,20 @@ class SimulationCompletionService:
             except _RoundTransportRetryDoesNotFit:
                 elapsed["fetch"] += self._clock() - fetch_started
                 # This fetch did not finish. Do not replay a partial prefix or charge a budget slot.
-                record_deferrals([item.id for item, _ in items], LEDGER_RETRY_DEFERRED)
+                stored = record_deferrals([item.id for item, _ in items], LEDGER_RETRY_DEFERRED)
                 for item, _ in items:
-                    observe(item.id, "NOT_CHECKED", TRANSPORT_RETRY_DEFERRED, "FETCH")
+                    observe(item.id, "NOT_CHECKED", TRANSPORT_RETRY_DEFERRED, "FETCH",
+                            "STORED" if stored else "COMMIT_UNCONFIRMED")
                 continue
             except _RoundDeadlineReached:
                 elapsed["fetch"] += self._clock() - fetch_started
                 # Do not replay a truncated window, charge an attempt, or switch markets. This
-                # group's fetch itself consumed the round: the evidence line says so, but it
-                # earns no deferral priority - the signals that never got any budget lead next.
-                noledger.update(item.id for item, _ in items)
+                # group's own fetch consumed the round: said explicitly (DEFERRED_OWN_FETCH,
+                # marker=NONE), and it earns no deferral priority - the signals that never got
+                # any budget lead next.
                 log.info("q9 sweep: round deadline reached before market-data request; remaining work deferred")
+                for item, _ in items:
+                    observe(item.id, "NOT_CHECKED", DEFERRED_OWN_FETCH, "FETCH", "NONE")
                 break
             except Exception as exc:
                 elapsed["fetch"] += self._clock() - fetch_started
@@ -571,10 +589,9 @@ class SimulationCompletionService:
                 observe(signal_id, sweep_evidence["explicit_market"], audit_outcome, "COMPLETE")
         remaining = [signal_id for signal_id in picked_ids if signal_id not in recorded]
         if remaining:
-            deferrable = [signal_id for signal_id in remaining if signal_id not in noledger]
-            if deferrable:
-                record_deferrals(deferrable, LEDGER_DEFERRED)
+            stored = record_deferrals(remaining, LEDGER_DEFERRED)
             for signal_id in remaining:
                 observe(signal_id, "NOT_CHECKED", DEFERRED_DEADLINE,
-                        "COMPLETE" if signal_id in fetched else "FETCH")
+                        "COMPLETE" if signal_id in fetched else "FETCH",
+                        "STORED" if stored else "COMMIT_UNCONFIRMED")
         return results

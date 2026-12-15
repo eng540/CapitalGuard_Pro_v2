@@ -109,9 +109,9 @@ def test_group_whose_own_fetch_consumed_the_round_earns_no_deferral_credit(s):
     lines = [msg % tuple(args) for msg, *args in audit]
     now_iso = (PUB + 2 * M).isoformat()
     assert f'q9 evidence: round={now_iso} signal={sig_b.id} explicit_market=NOT_CHECKED ' \
-           f'outcome=DEFERRED_DEADLINE stage=FETCH fetch_s=60.0 eval_s=0.0' in lines
+           f'outcome=DEFERRED_OWN_FETCH stage=FETCH fetch_s=60.0 eval_s=0.0 marker=NONE' in lines
     assert f'q9 evidence: round={now_iso} signal={sig_a.id} explicit_market=NOT_CHECKED ' \
-           f'outcome=DEFERRED_DEADLINE stage=FETCH fetch_s=60.0 eval_s=0.0' in lines
+           f'outcome=DEFERRED_DEADLINE stage=FETCH fetch_s=60.0 eval_s=0.0 marker=STORED' in lines
 
 
 def test_deferral_rows_spend_neither_attempt_budget_nor_round_spacing(s):
@@ -167,7 +167,50 @@ def test_defer_evidence_names_complete_stage_when_budget_spent_between_items(s):
         f'q9 evidence: round={now_iso} signal={newer.id} explicit_market=NOT_CHECKED outcome=OPEN '
         f'stage=COMPLETE fetch_s=1.0 eval_s=2.0',
         f'q9 evidence: round={now_iso} signal={older.id} explicit_market=NOT_CHECKED outcome=DEFERRED_DEADLINE '
-        f'stage=COMPLETE fetch_s=1.0 eval_s=2.0',
+        f'stage=COMPLETE fetch_s=1.0 eval_s=2.0 marker=STORED',
     ]
     rows = s.query(HistoricalCompletionAttempt).filter_by(signal_id=older.id).all()
     assert [r.outcome for r in rows] == [LEDGER_DEFERRED]
+
+
+def test_unconfirmed_deferral_commit_is_reported_without_claiming_absence(s, monkeypatch):
+    """A raised deferral commit means unknown durability, never proven absence: the evidence
+    line still drains with marker=COMMIT_UNCONFIRMED, and the next round simply starts fresh."""
+    older = _signal(s, 250, asset="G0USDT")
+    newer = _signal(s, 251, asset="G1USDT")
+    s.commit()
+    # Round start, group boundary, then the budget is spent before any fetch: both defer.
+    ticks = iter([0.0, ROUND_TIME_CAP_SECONDS])
+    real_commit = s.commit
+    state = {"fail": True}
+
+    def flaky_commit():
+        if state["fail"]:
+            state["fail"] = False
+            raise OSError("synthetic commit acknowledgment lost")
+        return real_commit()
+
+    monkeypatch.setattr(s, "commit", flaky_commit)
+    now = PUB + 2 * M
+    audit = []
+    out = SimulationCompletionService(clock=lambda: next(ticks)).sweep(
+        s, now=now, provider=_Provider([_c(PUB + M, 101, 105)]), audit_records=audit)
+    assert out == []
+    now_iso = now.isoformat()
+    lines = [msg % tuple(args) for msg, *args in audit]
+    assert f'q9 evidence: round={now_iso} signal={newer.id} explicit_market=NOT_CHECKED ' \
+           f'outcome=DEFERRED_DEADLINE stage=FETCH fetch_s=0.0 eval_s=0.0 marker=COMMIT_UNCONFIRMED' in lines
+    assert f'q9 evidence: round={now_iso} signal={older.id} explicit_market=NOT_CHECKED ' \
+           f'outcome=DEFERRED_DEADLINE stage=FETCH fetch_s=0.0 eval_s=0.0 marker=COMMIT_UNCONFIRMED' in lines
+    assert s.query(HistoricalCompletionAttempt).count() == 0   # here the rollback really discarded them
+
+    # The following round starts with no durable markers: admission is newest-first again,
+    # and a clean commit reports STORED.
+    ticks2 = iter([0.0, ROUND_TIME_CAP_SECONDS])
+    audit2 = []
+    SimulationCompletionService(clock=lambda: next(ticks2)).sweep(
+        s, now=now + H, provider=_Provider([_c(PUB + M, 101, 105)]), audit_records=audit2)
+    rows = s.query(HistoricalCompletionAttempt).all()
+    assert sorted(r.outcome for r in rows) == [LEDGER_DEFERRED, LEDGER_DEFERRED]
+    lines2 = [msg % tuple(args) for msg, *args in audit2]
+    assert all('marker=STORED' in line for line in lines2 if 'q9 evidence:' in line)

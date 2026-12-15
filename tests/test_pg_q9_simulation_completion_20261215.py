@@ -575,7 +575,7 @@ def test_audit_distinguishes_between_item_deadline_from_completed_item(s, caplog
         f'q9 evidence: round={now.isoformat()} signal={newer_id} explicit_market=NOT_CHECKED outcome=OPEN '
         f'stage=COMPLETE fetch_s=0.0 eval_s=0.0',
         f'q9 evidence: round={now.isoformat()} signal={older_id} explicit_market=NOT_CHECKED outcome=DEFERRED_DEADLINE '
-        f'stage=COMPLETE fetch_s=0.0 eval_s=0.0',
+        f'stage=COMPLETE fetch_s=0.0 eval_s=0.0 marker=STORED',
     ]
     assert not _events(s, older_id)
     deferrals = s.query(HistoricalCompletionAttempt).filter_by(signal_id=older_id).all()
@@ -675,7 +675,7 @@ def test_consecutive_round_prioritizes_the_deferred_past_a_provider_group_that_r
     )
     assert first == [] and calls == ['ETHUSDT']
     assert any(msg % tuple(args) == (f'q9 evidence: round={now.isoformat()} signal={btc_id} explicit_market=NOT_CHECKED '
-                                     f'outcome=DEFERRED_DEADLINE stage=FETCH fetch_s=60.0 eval_s=0.0')
+                                     f'outcome=DEFERRED_DEADLINE stage=FETCH fetch_s=60.0 eval_s=0.0 marker=STORED')
                for msg, *args in first_evidence)
     deferrals = s.query(HistoricalCompletionAttempt).all()
     assert [(r.signal_id, r.outcome) for r in deferrals] == [(btc_id, q9.LEDGER_DEFERRED)]
@@ -765,7 +765,7 @@ def test_automatic_sweep_does_not_sleep_past_deadline_on_transport_retry(s, monk
     assert [msg % tuple(args) for msg, *args in audit] == [
         f'q9 selection: round={now.isoformat()} picked={early_id},{later_id}',
         f'q9 evidence: round={now.isoformat()} signal={early_id} explicit_market=NOT_CHECKED '
-        f'outcome=TRANSPORT_RETRY_DEFERRED stage=FETCH fetch_s=59.8 eval_s=0.0',
+        f'outcome=TRANSPORT_RETRY_DEFERRED stage=FETCH fetch_s=59.8 eval_s=0.0 marker=STORED',
         f'q9 evidence: round={now.isoformat()} signal={later_id} explicit_market=PROVEN '
         f'outcome=ENTRY_REJECTED stage=COMPLETE fetch_s=59.8 eval_s=0.0',
     ]
