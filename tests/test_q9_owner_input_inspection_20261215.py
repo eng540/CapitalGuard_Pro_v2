@@ -112,6 +112,38 @@ def test_ambiguous_roots_fail_closed_even_with_one_exact_owner_match(owned_data,
     assert inspect_q9_signal_inputs(db_session, owned.id, actor_telegram_id=OWNER_ID) == Q9_SIGNAL_UNAVAILABLE
 
 
+
+def test_related_materialization_does_not_transfer_ownership_in_either_direction(owned_data, db_session):
+    owned, foreign_forward, foreign_batch, *_ = owned_data
+    parent = db_session.query(HistoricalSignalMaterialization).filter_by(signal_id=owned.id).one()
+    foreign_root = db_session.query(HistoricalSignalMaterialization).filter_by(signal_id=foreign_forward.id).one()
+    derived = db_session.query(HistoricalSignalMaterialization).filter_by(signal_id=foreign_batch.id).one()
+    # A later correction/update can attach a different source revision to the same signal.
+    # It cannot revoke the original submitter's access or establish access to another root.
+    derived.signal_id = owned.id
+    derived.related_materialization_id = parent.id
+    db_session.flush()
+    assert '1234.567' in inspect_q9_signal_inputs(db_session, owned.id, actor_telegram_id=OWNER_ID)
+    derived.signal_id = foreign_forward.id
+    derived.related_materialization_id = foreign_root.id
+    db_session.flush()
+    assert inspect_q9_signal_inputs(db_session, foreign_forward.id, actor_telegram_id=OWNER_ID) == Q9_SIGNAL_UNAVAILABLE
+
+
+def test_owned_alternate_receipt_on_same_evidence_never_substitutes_for_original(owned_data, db_session):
+    owned, foreign_forward, *_ = owned_data
+    owner_core_id = db_session.query(User.id).filter_by(telegram_user_id=OWNER_ID).scalar()
+    for signal, alternate_forwarder in ((owned, None), (foreign_forward, owner_core_id)):
+        source = db_session.get(HistoricalSignalEvidence, signal.evidence_id)
+        alternate = HistoricalForwardReceipt(batch_id=source.batch_id, evidence_id=source.id,
+                     forwarding_user_id=alternate_forwarder, receiver_chat_id=1,
+                     receiver_message_id=1000 + signal.id, source_origin_type='CHANNEL', content_hash='duplicate')
+        db_session.add(alternate)
+    db_session.flush()
+    assert '1234.567' in inspect_q9_signal_inputs(db_session, owned.id, actor_telegram_id=OWNER_ID)
+    assert inspect_q9_signal_inputs(db_session, foreign_forward.id, actor_telegram_id=OWNER_ID) == Q9_SIGNAL_UNAVAILABLE
+
+
 def test_reader_refuses_missing_core_owner(owned_data, db_session, monkeypatch):
     monkeypatch.setattr(settings, 'TELEGRAM_ADMIN_CHAT_ID', 649003)
     with pytest.raises(WebCommandError, match='does not exist'):
