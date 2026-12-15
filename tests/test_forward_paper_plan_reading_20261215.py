@@ -48,6 +48,8 @@ def model_service(monkeypatch):
 @pytest.mark.parametrize("text,model_output,verified,stages", [
     (PAPER_PLAN, MODEL_READING, True, True),
     (PAPER_PLAN, MODEL_READING, False, False),
+    (PAPER_PLAN.replace("Entry: 45000", "Entry: at market"),
+     {**MODEL_READING, "entry": None, "entry_kind": "MARKET"}, True, "pending"),
     ("System check only: this is not a recommendation.\n" + PAPER_PLAN, {"message_kind": "TEST"}, True, False),
     ("Synthetic paper trade signal • QA lab only", {"message_kind": "TEST"}, True, False),
     (PAPER_PLAN, {**MODEL_READING, "message_kind": "TEST"}, True, False),
@@ -81,7 +83,20 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
     queue = AsyncMock()
     monkeypatch.setattr(handler, "_queue_direct_intake_result", queue)
     monkeypatch.setattr(handler, "queue_telegram_after_commit", lambda *_: False)
-    monkeypatch.setattr(handler, "_open_forward_editor", AsyncMock())
+    editor = AsyncMock()
+    monkeypatch.setattr(handler, "_open_forward_editor", editor)
+    market_entry = AsyncMock(return_value={"price": "45000", "asset": "BTCUSDT"})
+    market_snapshot = AsyncMock(return_value=None)
+    monkeypatch.setattr(handler, "market_entry_price_waiting", market_entry)
+    monkeypatch.setattr(handler.PriceService, "get_cached_price", market_snapshot)
+    stage = handler.FrictionlessIngestionService.stage_owned_direct_intake
+    staged_payloads = []
+
+    def stage_spy(service, *args, **kwargs):
+        staged_payloads.append(kwargs["parsed_payload"])
+        return stage(service, *args, **kwargs)
+
+    monkeypatch.setattr(handler.FrictionlessIngestionService, "stage_owned_direct_intake", stage_spy)
 
     async def reader(raw_text):
         reply = await parse_trade_text(request(user_id=owner.id, text=raw_text, ai_only=True))
@@ -92,7 +107,18 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
     assert transport.await_count >= 1
     for call in transport.await_args_list:
         assert call.args[2]["messages"][1]["content"] == text
-    if stages:
+    market_entry.assert_not_awaited()  # the original pre-entry source hold continues to prevent lookups
+    market_snapshot.assert_not_awaited()  # this is an old forward, not a recent live snapshot
+    if stages == "pending":
+        receipt = db_session.scalar(select(HistoricalForwardReceipt))
+        assert receipt is not None and receipt.validation_status == "STAGED"
+        assert "entry" not in receipt.metadata_json["decision_reading"]
+        assert receipt.metadata_json["decision_reading"]["targets"][0]["pct_observed"] is False
+        assert receipt.metadata_json["semantic_projection"]["status"] != "SUCCESS"
+        assert staged_payloads[0]["entry"] is None
+        assert staged_payloads[0]["targets"][0]["pct_observed"] is False
+    elif stages:
+        assert staged_payloads[0]["targets"][0]["pct_observed"] is False  # no stage eligibility change
         receipt = db_session.scalar(select(HistoricalForwardReceipt))
         assert receipt is not None and receipt.source_chat_id == source.id and receipt.source_message_id == 87
         assert receipt.validation_status == "STAGED" and receipt.raw_text == text
@@ -112,6 +138,11 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
     else:
         assert db_session.scalar(select(HistoricalForwardReceipt)) is None
         queue.assert_not_called()
+        assert not staged_payloads
+        if not verified:
+            editor.assert_awaited_once()
+            unverified_preview = editor.await_args.args[2]
+            assert not unverified_preview["targets"][0].get("pct_observed")
     for table in (Recommendation, HistoricalReplayRun):
         assert db_session.scalar(select(table)) is None
 
@@ -131,7 +162,27 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
     ("TP1: 46000 (100%)", 46000, 0, False),
 ])
 def test_full_share_requires_matching_source_price_index_and_weight(rows, price, share, observed):
-    from capitalguard.application.services.historical_ai_routing import _mark_stated_splits
+    from capitalguard.application.services.historical_structured_review import single_full_target_share_is_stated
 
-    result = _mark_stated_splits({"targets": [{"price": price, "close_percent": share}]}, rows)
-    assert result["targets"] == [{"price": price, "close_percent": share, "pct_observed": observed}]
+    targets = [{"price": price, "close_percent": share, "pct_observed": False}]
+    assert single_full_target_share_is_stated(rows, targets) is observed
+    assert targets == [{"price": price, "close_percent": share, "pct_observed": False}]
+
+
+def test_original_text_preview_keeps_shared_reader_allocation_unchanged(monkeypatch):
+    from capitalguard.application.services import historical_ai_routing, historical_single_truth
+    from capitalguard.interfaces.telegram import text_signal_handler
+
+    async def reader(text):
+        assert text == PAPER_PLAN
+        return {"status": "success", "data": MODEL_READING}
+
+    monkeypatch.setenv("AI_SERVICE_URL", "https://fixture.test")
+    monkeypatch.setattr(historical_single_truth, "single_truth_live", lambda: False)
+    monkeypatch.setattr(historical_ai_routing, "make_http_ai_call", lambda *_, **__: reader)
+    price_lookup = AsyncMock()
+    monkeypatch.setattr(text_signal_handler, "_resolve_market_entry", price_lookup)
+    preview = asyncio.run(text_signal_handler.build_preview_from_text(PAPER_PLAN, 1, 2, None))
+    assert preview["targets"][0]["close_percent"] == 100
+    assert preview["targets"][0]["pct_observed"] is False
+    price_lookup.assert_not_awaited()
