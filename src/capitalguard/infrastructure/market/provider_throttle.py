@@ -7,7 +7,6 @@ and other workers. Never stores payloads - only the wait and its coarse reason c
 from __future__ import annotations
 
 import logging
-import os
 from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger(__name__)
@@ -44,11 +43,10 @@ class ProviderThrottleStore:
         # Independent sessions by default (uow); tests inject the disposable-PG factory.
         self._session_factory = session_factory
         # Fail-closed is the default everywhere, including a missing gate table: a schema or
-        # routing error is not proof that no cooldown exists. Only explicit test fixtures may
-        # opt out, via PROVIDER_THROTTLE_ALLOW_MISSING_TABLE=1 (never set in deployments).
-        if allow_missing_table is None:
-            allow_missing_table = os.getenv("PROVIDER_THROTTLE_ALLOW_MISSING_TABLE") == "1"
-        self._allow_missing_table = allow_missing_table
+        # routing error is not proof that no cooldown exists. The ONLY way to allow a missing
+        # table is this constructor argument, passed by test fixtures in code - there is no
+        # environment variable or config a deployment could set to weaken the gate.
+        self._allow_missing_table = bool(allow_missing_table)
 
     @contextmanager
     def _session(self):
