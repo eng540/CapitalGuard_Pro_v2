@@ -209,3 +209,26 @@ def test_real_lock_disconnect_takeover_original_worker_writes_nothing(s, factory
     assert out == [{"signal_id": sig.id, "status": "ROUND_ALREADY_ATTEMPTED", "new_events": 0}]
     assert _events(s, sig.id) == []
     assert len(_attempts(s, sig.id)) == 1                 # only the takeover's committed attempt
+
+
+def test_spot_fallback_doubles_the_group_fetch_weight_once(s, monkeypatch):
+    """Weight pin: an unset-market signal whose primary FUTURES fetch returns nothing costs
+    exactly one SPOT fallback fetch - two provider calls for the group, never more."""
+    from capitalguard.config import settings
+
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET_REPLAY_ENABLED", True)
+    monkeypatch.setattr(settings, "HISTORICAL_ASSUMED_MARKET", "FUTURES")
+    sig = _signal(s, 75, market="")
+    s.commit()
+    provider = _Provider([])          # empty everywhere: both calls return no candles
+    out = SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=provider)
+    assert out == [{"signal_id": sig.id, "status": "OPEN", "new_events": 0}]
+    assert [(c["market"]) for c in provider.calls] == ["FUTURES", "SPOT"]
+
+
+def test_set_market_never_pays_the_fallback_weight(s):
+    sig = _signal(s, 76, market="Futures")
+    s.commit()
+    provider = _Provider([])
+    SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=provider)
+    assert len(provider.calls) == 1 and provider.calls[0]["market"].upper() == "FUTURES"
