@@ -85,7 +85,7 @@ jobs:
     timeout-minutes: 25
     env:
       CG_BOOT_POSTGRES_MAJOR: '15'
-      CG_BOOT_EXPECTED_ALEMBIC_HEAD: '20261215c_provider_throttle'
+      CG_BOOT_EXPECTED_ALEMBIC_HEAD: '20261215d_rec_entry_plan'
       CG_BOOT_VERIFY_BACKUP_CLIENTS: '1'
     steps:
       - uses: actions/checkout@v4
