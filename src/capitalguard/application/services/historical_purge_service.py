@@ -8,6 +8,8 @@ the total the dry run printed; any difference aborts with nothing changed.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 from typing import Optional
 
 from sqlalchemy import text
@@ -99,9 +101,9 @@ def format_counts(counts: dict) -> str:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Partial purge (owner 60079588 scope, via main): only the receipts of the given source message ids and the rows that
-# derive only from them. Same safeguards: dry run first, execute must repeat the dry-run total, locks, backup copies
-# (bk_p_<stamp>_<table>) and all deletes in ONE transaction. Batches, users, channels and shared evidence stay.
+# Partial purge: only receipts of the selected source posts and rows that derive only from them. The admin execute
+# repeats the preview's exact channel/post pairs, row-set fingerprint and total before creating any backup tables.
+# The existing locks, backup copies and deletes stay in one transaction. Batches and shared evidence stay.
 # ---------------------------------------------------------------------------------------------------------------------
 from sqlalchemy import bindparam  # noqa: E402
 
@@ -122,12 +124,50 @@ def _ids(session: Session, sql: str, **params) -> list:
     return sorted({int(r[0]) for r in rows if r[0] is not None})
 
 
+def _partial_selectors(values) -> list[tuple[int | None, int]]:
+    """An exact selector identifies a source post, not an individual forward of it."""
+    selectors = set()
+    for value in values:
+        channel, post = (int(value[0]), int(value[1])) if isinstance(value, tuple) else (None, int(value))
+        if not 0 < post < 2**63 or (channel is not None and not -(2**63) <= channel < 0):
+            raise PurgeAborted("INVALID_SOURCE_POST")
+        selectors.add((channel, post))
+    return sorted(selectors, key=lambda item: (item[1], item[0] or 0))
+
+
+def _partial_receipts(session: Session, selectors) -> list:
+    if not selectors:
+        return []
+    stmt = text("SELECT r.id, r.source_chat_id, r.source_message_id, r.batch_id, r.forwarding_user_id, "
+                "b.requested_by_user_id FROM historical_forward_receipts r "
+                "JOIN historical_import_batches b ON b.id = r.batch_id "
+                "WHERE r.source_message_id IN :posts ORDER BY r.id").bindparams(bindparam("posts", expanding=True))
+    raw = session.execute(stmt, {"posts": sorted({post for _, post in selectors})}).fetchall()
+    matching = set(selectors)
+    channels_by_post = {}
+    for row in raw:
+        channel, post = row[1:3]
+        if (None, post) in matching:
+            channels_by_post.setdefault(post, set()).add(channel)
+    if any(len(channels) != 1 or None in channels for channels in channels_by_post.values()):
+        raise PurgeAborted("AMBIGUOUS_SOURCE_MESSAGE_ID: use exact channel:message")
+    receipts = [row for row in raw if (row[1], row[2]) in matching or (None, row[2]) in matching]
+    # No implicit selection across owners or studies. In particular, an exact source post
+    # can have a receipt in more than one study; the pair alone cannot tell which to delete.
+    if len({(r[1], r[3], r[4]) for r in receipts}) > 1 or any(r[4] is None or r[4] != r[5] for r in receipts):
+        raise PurgeAborted("AMBIGUOUS_STUDY_SCOPE")
+    if len({r[2] for r in receipts}) != len(receipts):
+        raise PurgeAborted("MULTIPLE_RECEIPTS_FOR_SOURCE_POST")
+    return receipts
+
+
 def partial_scope(session: Session, source_message_ids) -> dict:
-    """Row ids per table for the receipts of these source message ids. Pure reads."""
-    src = sorted({int(x) for x in source_message_ids})
-    if not src:
-        return {t: [] for t in PARTIAL_ORDER}
-    R = _ids(session, "SELECT id FROM historical_forward_receipts WHERE source_message_id IN :v", v=src)
+    """Row ids per table for the selected receipts. Pure reads."""
+    return _partial_scope_from_receipts(session, _partial_receipts(session, _partial_selectors(source_message_ids)))
+
+
+def _partial_scope_from_receipts(session: Session, receipts) -> dict:
+    R = [int(row[0]) for row in receipts]
     S: dict = {t: [] for t in PARTIAL_ORDER}
     S["historical_forward_receipts"] = R
     if not R:
@@ -179,29 +219,46 @@ def partial_scope(session: Session, source_message_ids) -> dict:
     return S
 
 
+def _partial_preview_token(selectors, receipts, row_ids) -> str:
+    payload = json.dumps(["historical-partial-purge-v1", selectors, [list(row) for row in receipts], row_ids],
+                         sort_keys=True, separators=(",", ":"))
+    return sha256(payload.encode()).hexdigest()
+
+
 def partial_dry_run(session: Session, source_message_ids) -> dict:
-    sc = partial_scope(session, source_message_ids)
+    selectors = _partial_selectors(source_message_ids)
+    receipts = _partial_receipts(session, selectors)
+    sc = _partial_scope_from_receipts(session, receipts)
     counts = {t: len(v) for t, v in sc.items()}
-    R = sc["historical_forward_receipts"]
-    recs = []
-    if R:
-        rows = session.execute(text("SELECT id, source_chat_id, source_message_id FROM historical_forward_receipts WHERE id IN :v").bindparams(bindparam("v", expanding=True)), {"v": R}).fetchall()
-        recs = [f"{r[0]}:{r[1]}/{r[2]}" for r in rows]
-    return {"counts": counts, "total": sum(counts.values()), "receipts": recs}
+    # Resolve unambiguous bare numbers to explicit pairs; an old command is never an executable preview.
+    exact = _partial_selectors({(r[1], r[2]) for r in receipts} | {(ch, post) for ch, post in selectors if ch is not None})
+    recs = [f"{r[0]}:{r[1]}/{r[2]}" for r in receipts]
+    return {"counts": counts, "total": sum(counts.values()), "receipts": recs,
+            "exact_posts": exact, "scope_token": _partial_preview_token(exact, receipts, sc)}
 
 
-def partial_execute(session: Session, source_message_ids, expected_total: int, *, stamp: Optional[str] = None) -> dict:
+def partial_execute(session: Session, source_message_ids, expected_total: int, *, stamp: Optional[str] = None,
+                    expected_scope: Optional[str] = None) -> dict:
+    selectors = _partial_selectors(source_message_ids)
+    exact = bool(selectors) and all(ch is not None for ch, _ in selectors)
+    if exact != (expected_scope is not None):
+        raise PurgeAborted("EXACT_PREVIEW_REQUIRED")
     try:
         _pg = session.get_bind().dialect.name == "postgresql"
     except Exception:  # noqa: BLE001
         _pg = False
     if _pg:
         session.execute(text("SET LOCAL lock_timeout = '10s'"))
+        # Ownership from the study row is part of the preview identity; freeze it with the receipts.
+        session.execute(text("LOCK TABLE historical_import_batches IN SHARE ROW EXCLUSIVE MODE"))
         for _t in PARTIAL_ORDER:
             session.execute(text(f"LOCK TABLE {_t} IN SHARE ROW EXCLUSIVE MODE"))
-    sc = partial_scope(session, source_message_ids)
+    receipts = _partial_receipts(session, selectors)
+    sc = _partial_scope_from_receipts(session, receipts)
     before = {t: len(v) for t, v in sc.items()}
     total = sum(before.values())
+    if exact and _partial_preview_token(selectors, receipts, sc) != expected_scope:
+        raise PurgeAborted("SCOPE_CHANGED: run an exact dry run again")
     if total != int(expected_total):
         raise PurgeAborted(f"COUNT_CHANGED: dry run {expected_total}, now {total}")
     if not sc["historical_forward_receipts"]:

@@ -6,8 +6,8 @@
 #      تقوم دالة `_serialize_data_for_response` (في main.py) بإنشائه.
 # 🎯 IMPACT: هذا الملف جاهز.
 
-from pydantic import BaseModel, Field, HttpUrl
-from typing import List, Optional, Dict, Any, Union
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from typing import List, Optional, Dict, Any, Union, Literal
 
 # --- نماذج الإدخال (Request Bodies) ---
 
@@ -18,6 +18,7 @@ class ParseRequest(BaseModel):
     text: str = Field(..., min_length=10, description="النص الخام للتوصية المعاد توجيهها")
     user_id: int = Field(..., description="المعرف الداخلي (DB ID) للمستخدم الذي قام بإعادة التوجيه")
     ai_only: bool = Field(False, description="True: skip the regex parser and use the AI model only (for measuring AI understanding)")
+    historical_study: bool = False
 
 class ImageParseRequest(BaseModel):
     """
@@ -76,6 +77,25 @@ class ChartLevelsData(BaseModel):
     dual_read: bool = True
     independent_routes: bool = False  # True only when the two reads used different routes
 
+class HistoricalStudyTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    unit: Literal["PRICE", "PRICE_MOVE_PCT"]
+    value: str = Field(max_length=40)
+
+
+class HistoricalTargetObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asset: str = Field(max_length=24)
+    side: Literal["LONG", "SHORT"]
+    market: Literal["SPOT", "FUTURES"]
+    entry: str = Field(max_length=40)
+    stop_state: Literal["ABSENT", "STATED"]
+    stop_loss: Optional[str] = Field(default=None, max_length=40)
+    targets: List[HistoricalStudyTarget] = Field(min_length=1, max_length=16)
+
+
 class ParseResponse(BaseModel):
     """
     الرد القياسي لنقطة النهاية /ai/parse أو /ai/parse_image
@@ -87,6 +107,7 @@ class ParseResponse(BaseModel):
     error: Optional[str] = None
     error_code: Optional[str] = None
     model_info: Optional[Dict[str, Any]] = None  # {provider, model, route} when flat; nested {first, second, independent} for chart dual-reads
+    historical_target_observation: Optional[HistoricalTargetObservation] = None
     chart_levels: Optional[ChartLevelsData] = None  # image-only levels read; present only when data is None
 
 # ❌ REMOVED: CorrectionResponse

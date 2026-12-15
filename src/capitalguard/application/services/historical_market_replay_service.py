@@ -406,6 +406,16 @@ class HistoricalMarketReplayService:
     def _candle_stop_hit(side: str | None, candle: MarketCandle, stop: Decimal) -> bool:
         return HistoricalMarketReplayService._range_stop_hit(side, candle.high, candle.low, stop)
 
+    @staticmethod
+    def _relative_target_basis(signal) -> dict | None:
+        rows = signal.targets if isinstance(signal.targets, list) else []
+        markers = [row.get("relative_basis") for row in rows if isinstance(row, dict) and "relative_basis" in row]
+        if not markers:
+            return None
+        if len(rows) != 1 or len(markers) != 1 or not isinstance(markers[0], dict):
+            raise HistoricalSignalValidationError("Relative target basis is incomplete")
+        return markers[0]
+
     def _signal_levels(self, session: Session, signal_id: int):
         signal = session.get(HistoricalSignal, signal_id)
         if signal is None:
@@ -1161,7 +1171,12 @@ class HistoricalMarketReplayService:
         if provider is None:
             from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
             provider = BinanceHistoricalOhlcvProvider()
-        if interval == "1m" and hasattr(provider, "fetch_daily") and hasattr(provider, "fetch_minute_day"):
+        relative_basis = self._relative_target_basis(signal)
+        if relative_basis is not None:
+            if (relative_basis.get("interval") != interval or relative_basis.get("study_end") != end_utc.isoformat()
+                    or end_utc - start_utc > timedelta(minutes=1000)):
+                raise HistoricalSignalValidationError("Relative target requires its original bounded proof window")
+        if relative_basis is None and interval == "1m" and hasattr(provider, "fetch_daily") and hasattr(provider, "fetch_minute_day"):
             return self._replay_g6_annual_adaptive(session, signal_id=signal_id, materialization_id=materialization_id, start=start_utc, replay_end=end_utc, limit=limit, provider=provider, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
         run, created = self._get_or_create_run(session, signal_id=signal_id, materialization_id=materialization_id, start=start_utc, replay_end=end_utc, interval=interval, limit=limit, retry_of_fingerprint=retry_of_fingerprint, reprocess_of_run_id=reprocess_of_run_id)
         if not created and run.status == "REPLAY_PARTIAL" and str(run.failure_reason or "") == NO_EVIDENCE_REASON:
@@ -1263,6 +1278,8 @@ class HistoricalMarketReplayService:
 
     def replay(self, session: Session, *, signal_id: int, observations: Iterable[MarketObservation], replay_end: datetime, replay_run_id: int | None = None, refresh_ranking: bool = False) -> list[HistoricalSignalEvent]:
         signal, entry, stop, target_levels = self._signal_levels(session, signal_id); end_time = self._utc(replay_end); normalized=[]
+        if self._relative_target_basis(signal) is not None:
+            raise HistoricalSignalValidationError("Relative target requires the verified historical candle path")
         for observation in observations:
             timestamp=self._utc(observation.as_of); price=self._decimal(observation.price)
             if price is None or price <= 0: raise HistoricalSignalValidationError("Market observation price must be positive")
@@ -1402,6 +1419,19 @@ class HistoricalMarketReplayService:
         if _gaps:
             candle_step = min(_gaps)
         normalized = [c for c in normalized if self.candle_is_closed(self._utc(c.open_time), candle_step, completion_ref)]
+        relative_basis = self._relative_target_basis(signal)
+        if relative_basis is not None:
+            from .historical_target_observations import prove_stopped_relative_basis
+            terms = relative_basis.get("terms") or {}
+            reproduced = prove_stopped_relative_basis(
+                terms=terms, candles=normalized, decision_time=self._utc(signal.decision_timestamp),
+                replay_end=end_time, evidence_as_of=completion_ref, interval=interval, coverage="FULL",
+            )
+            if (replay_run_id is None or initial_state is not None or reproduced is None
+                    or reproduced != {k: v for k, v in relative_basis.items() if k != "terms"}
+                    or not target_levels or self._decimal(reproduced["effective_target"]) != target_levels[0]):
+                raise HistoricalSignalValidationError("Relative target evidence did not reproduce the original entry basis")
+            normalized = [c for c in normalized if self._utc(c.open_time) + interval_delta(interval) <= end_time]
         events=[]; activated=bool(initial_state.activated) if initial_state is not None else False; closed=False; hit_targets=set(initial_state.hit_target_indices) if initial_state is not None else set(); dedup_prefix=f"g6:{replay_run_id}" if replay_run_id is not None else f"replay:{signal.id}"; decision_time=self._utc(signal.decision_timestamp); clock=SimulationClock(decision_time)
         eligible_source=[candle for candle in normalized if self._utc(candle.open_time)>=decision_time]
         _first = min(eligible_source, key=lambda item:self._utc(item.open_time)) if eligible_source else None

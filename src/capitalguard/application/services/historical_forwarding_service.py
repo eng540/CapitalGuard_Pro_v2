@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import logging
@@ -23,6 +23,9 @@ from capitalguard.infrastructure.db.models import (
     HistoricalSignalMaterialization,
 )
 
+from .historical_channel_classification import (
+    ANALYSIS_WITHOUT_NUMBERS, CLASSIFIED_ONLY, TARGET_STUDY, classify_message, summarize_observed_receipts,
+)
 from .historical_evidence_ingestion_service import (
     HistoricalEvidenceIngestionError,
     HistoricalEvidenceIngestionService,
@@ -102,6 +105,7 @@ class ForwardingPreview:
     hidden_origin_records: int
     manifest: dict[str, Any]
     trace_ref: str | None = None
+    channel_message_cohort: dict | None = None
 
 
 class _StaticCandleProvider:
@@ -565,12 +569,48 @@ class HistoricalForwardingService:
             raise HistoricalSignalValidationError("Forwarding receipt identity could not be verified")
         return source
 
+    def stage_clean_analysis(
+        self,
+        session: Session,
+        *,
+        batch_id: int,
+        message: ForwardedMessageInput,
+    ) -> HistoricalForwardReceipt | None:
+        """Store only confirmed numeric-free text analysis in an existing owned study.
+
+        Call only after a clean non-signal routing decision. The original remains
+        transient; no source discovery, parsing artifact, signal or replay is created.
+        """
+        if classify_message(message.raw_text, has_media=bool((message.metadata or {}).get("media")))["kind"] != ANALYSIS_WITHOUT_NUMBERS:
+            return None
+        batch = session.execute(select(HistoricalImportBatch).where(
+            HistoricalImportBatch.id == batch_id,
+            HistoricalImportBatch.requested_by_user_id == message.forwarding_user_id,
+            HistoricalImportBatch.source_kind == self.SOURCE_KIND,
+            HistoricalImportBatch.status == "STAGING",
+        )).scalar_one_or_none() if message.forwarding_user_id else None
+        if batch is None:
+            return None
+        stored = batch.metadata_json or {}
+        expected_channel = self._normalize_chat_id(stored.get("expected_source_chat_id"))
+        channel = self._normalize_chat_id(message.source_chat_id)
+        source_time = self._utc(message.source_message_timestamp)
+        if (not expected_channel or channel != expected_channel or message.source_origin_type != "CHANNEL"
+                or not isinstance(message.source_message_id, int) or isinstance(message.source_message_id, bool)
+                or message.source_message_id <= 0 or source_time is None or source_time > datetime.now(timezone.utc)):
+            return None
+        # Only existing necessary identity fields and enum. The hash is the empty
+        # input's structural sentinel required by the existing receipt schema.
+        sanitized = replace(message, raw_text=None, metadata=None, source_reply_to_message_id=None)
+        return self.stage_message(session, batch_id=batch.id, message=sanitized, _clean_analysis=True)
+
     def stage_message(
         self,
         session: Session,
         *,
         batch_id: int,
         message: ForwardedMessageInput,
+        _clean_analysis: bool = False,
     ) -> HistoricalForwardReceipt:
         batch = session.execute(select(HistoricalImportBatch).where(
             HistoricalImportBatch.id == batch_id,
@@ -583,6 +623,9 @@ class HistoricalForwardingService:
         self._validate_positive(message.receiver_chat_id, "receiver_chat_id")
         self._validate_positive(message.receiver_message_id, "receiver_message_id")
         metadata = dict(message.metadata or {})
+        metadata.pop("channel_message_classification", None)  # server-derived only
+        metadata.pop("target_observation_terms", None)
+        metadata.pop("target_study_result", None)
         expected_source_chat_id = self._normalize_chat_id(
             (batch.metadata_json or {}).get("expected_source_chat_id")
         )
@@ -620,7 +663,7 @@ class HistoricalForwardingService:
             rejection_reason = "Source message timestamp is in the future"
 
         duplicate_resolution = None
-        if validation_status == "STAGED" and source_chat_id is not None and message.source_message_id is not None:
+        if not _clean_analysis and validation_status == "STAGED" and source_chat_id is not None and message.source_message_id is not None:
             duplicate_resolution = self._duplicate_resolution(
                 session,
                 source_chat_id=source_chat_id,
@@ -632,6 +675,14 @@ class HistoricalForwardingService:
                 validation_status = "DUPLICATE"
                 rejection_reason = "SOURCE_MESSAGE_ALREADY_REGISTERED"
                 metadata["duplicate_resolution"] = duplicate_resolution
+
+        if _clean_analysis:
+            if message.raw_text is not None or message.metadata is not None or message.source_reply_to_message_id is not None:
+                raise HistoricalSignalValidationError("Classification-only receipt must omit source content")
+            if validation_status != "STAGED":
+                raise HistoricalSignalValidationError("Classification receipt identity could not be verified")
+            validation_status = CLASSIFIED_ONLY
+            metadata = {"channel_message_classification": {"kind": ANALYSIS_WITHOUT_NUMBERS}}
 
         receipt = HistoricalForwardReceipt(
             batch_id=batch_id,
@@ -681,6 +732,8 @@ class HistoricalForwardingService:
             if receipt.validation_status == "DUPLICATE"
             else "NEW"
             if receipt.validation_status == "STAGED"
+            else "CLASSIFIED_ONLY"
+            if receipt.validation_status == CLASSIFIED_ONLY
             else "BLOCKED"
         )
         self._log_receipt_decision(receipt, item={}, decision=decision)
@@ -744,6 +797,10 @@ class HistoricalForwardingService:
             hidden_origin_records=len(hidden),
             manifest=manifest,
             trace_ref=batch.batch_ref,
+            channel_message_cohort=summarize_observed_receipts(
+                receipts, source_chat_id=self._normalize_chat_id((batch.metadata_json or {}).get("expected_source_chat_id")),
+                owner_id=batch.requested_by_user_id,
+            ) if batch.source_kind == self.SOURCE_KIND else None,
         )
 
     def apply_preview_decision(
@@ -812,18 +869,19 @@ class HistoricalForwardingService:
             z = it.get("zones") if isinstance(it, dict) else None
             if isinstance(z, dict) and z.get("status") in ("UNAVAILABLE", "NO_DATA"):
                 it = {k: v for k, v in it.items() if k != "zones"}
-            out.append(it)
+            if it.get("status") != TARGET_STUDY:
+                out.append({k: v for k, v in it.items() if k not in ("channel_message_classification", "claim_comparison")})
         return out
 
     ZONES_FETCH_BUDGET = 3  # provider fetches for the zone overlay per auto-progress batch
 
-    def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int) -> int:
+    def _attach_zones(self, item: dict, receipt, signal, replay, provider, end, budget: int, *, stop_close: bool = False) -> int:
         """Zone-as-one-order overlay for a ranged post (owner 62228736, register D27: one order at the first touched
         edge, result from the edge price only; display + measurement overlay; the simulator is unchanged).
         Reads only the receipt's own reading for the range. Reuses the replay's own candles when it kept them, else one
         bounded fetch (budgeted per batch). Never raises. Returns the remaining fetch budget."""
         try:
-            from .entry_zone_overlay import compute_overlay, entry_high_from_metadata
+            from .entry_zone_overlay import compare_entry_scenarios, compute_overlay, entry_high_from_metadata
             high = entry_high_from_metadata(getattr(receipt, "metadata_json", None), signal.entry, signal.stop_loss)
             if high is None:
                 return budget
@@ -855,9 +913,18 @@ class HistoricalForwardingService:
                     prov = BinanceHistoricalOhlcvProvider(max_pages=MAX_PAGES)
                 z = compute_overlay(prov, model="EDGE_ORDER", **kw)
             if z:
+                item["zones"] = z
                 if isinstance(z, dict) and z.get("status") == "OK":
                     z["market_used"] = kw.get("market")
-                item["zones"] = z
+                    if run is not None and item.get("coverage_status"):
+                        z["scenario_comparison"] = compare_entry_scenarios(
+                            side=kw["side"], entry=kw["entry"], entry_high=kw["entry_high"], stop_loss=kw["stop_loss"],
+                            targets=kw["targets"], candles=kept or [], decision_time=kw["decision_time"],
+                            evidence_end=min(self._utc(end), datetime.now(timezone.utc)),
+                            interval=getattr(run, "interval", None) or item.get("interval") or "",
+                            market=kw.get("market"), asset=kw["asset"], coverage=item["coverage_status"],
+                            stop_close=stop_close,
+                        )
         except Exception as exc:  # noqa: BLE001 - never breaks the replay item; only the type is logged
             logging.getLogger(__name__).warning("entry zones skipped: error_type=%s", type(exc).__name__)
         return budget
@@ -1021,6 +1088,108 @@ class HistoricalForwardingService:
                 return False
         return True
 
+    def _measure_target_study_receipt(self, session, *, batch, receipt, end, limit, provider):
+        from .historical_target_study_contract import target_terms, validate_target_study_candidate
+        from .historical_target_observations import measure_targets_without_stop, prove_stopped_relative_basis
+        default = {"mode": "TARGET_ONLY", "risk": None, "included_in_full_hit": False, "targets": []}
+        terms = validate_target_study_candidate(receipt.raw_text, (receipt.metadata_json or {}).get("target_observation_terms"))
+        if terms and terms.get("stop_state") == "STATED":
+            default = {"mode": "RELATIVE_WITH_STOP", "stop_price": terms["stop_loss"], "targets": []}
+        start = self._utc(receipt.source_message_timestamp)
+        as_of = datetime.now(timezone.utc)
+        to = min(end, as_of)
+        if terms is None or start is None or to - start < timedelta(minutes=1):
+            return {**default, "status": "UNVERIFIABLE", "reason": "TERMS_OR_WINDOW_UNVERIFIED"}
+        # Same closed OHLCV provider/window contract. For a bounded one-page
+        # evidence-only study, never fetch a wider/coarser approximate range.
+        limit = min(limit, 1000)
+        if to - start > timedelta(minutes=limit):
+            return {**default, "status": "UNVERIFIABLE", "reason": "OUTSIDE_BOUNDED_WINDOW"}
+        try:
+            if provider is None:
+                from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
+                provider = BinanceHistoricalOhlcvProvider(max_pages=1)
+            bars, endpoint, coverage = provider.fetch_with_coverage(
+                asset=terms["asset"], market=terms["market"], interval="1m", start=start, end=to, limit=limit,
+            )
+            coverage_label = getattr(getattr(coverage, "status", None), "value", None)
+            if terms.get("stop_state") == "STATED":
+                basis = prove_stopped_relative_basis(terms=terms, candles=bars, decision_time=start, replay_end=to,
+                                                     evidence_as_of=as_of, interval="1m", coverage=coverage_label)
+                if basis is None:
+                    return {**default, "status": "UNVERIFIABLE", "reason": "ENTRY_STOP_TARGET_ORDER_UNVERIFIED"}
+                return self._run_verified_relative_study(session, batch=batch, receipt=receipt, terms=terms, basis=basis,
+                                                         bars=bars, coverage=coverage, endpoint=endpoint, start=start, end=to, limit=limit)
+            return measure_targets_without_stop(
+                asset=terms["asset"], market=terms["market"], side=terms["side"], planned_entry=terms["entry"],
+                targets=target_terms(terms), decision_time=start, replay_end=to, evidence_as_of=as_of,
+                interval="1m", coverage=coverage_label, candles=bars,
+            )
+        except Exception:
+            return {**default, "status": "UNVERIFIABLE", "reason": "MARKET_EVIDENCE_UNAVAILABLE"}
+
+    @staticmethod
+    def _accept_automatic_historical_draft(draft, *, policy: str) -> None:
+        """Record a verified historical policy decision, never a user review or live activation."""
+        draft.status = "ACCEPTED"
+        draft.reviewed_at = datetime.now(timezone.utc)
+        draft.review_note = f"Accepted by {policy}; this is a system policy action, not owner review."
+        draft.override_json = {
+            "policy": policy, "actor_type": "SYSTEM_POLICY", "human_reviewer": False, "live_activation": False,
+        }
+
+    def _run_verified_relative_study(self, session, *, batch, receipt, terms, basis, bars, coverage, endpoint, start, end, limit):
+        """Commit the existing G4/G5/G6 sequence atomically using one fetched set of candles."""
+        from .historical_adjudication_service import HistoricalAdjudicationService
+
+        class ReuseClosedEvidence:
+            def fetch_with_coverage(self, **request):
+                if (str(request.get("asset", "")).upper() != terms["asset"]
+                        or str(request.get("market", "")).upper() != terms["market"]
+                        or request.get("interval") != "1m" or request.get("start") != start or request.get("end") != end):
+                    raise HistoricalSignalValidationError("Relative replay requested different market evidence")
+                return bars, endpoint, coverage
+
+        with session.begin_nested():
+            revision = self.message_foundation_service.record_receipt(session, receipt=receipt)
+            candidate_draft = HistoricalAdjudicationService().adjudicate(session, revision_id=revision.id)
+            if (candidate_draft.status not in {"DRAFT", "REVIEW_REQUIRED"} or candidate_draft.related_draft_id is not None
+                    or candidate_draft.reviewed_by_user_id is not None
+                    or self.materialization_service._flatten_candidate_ids(candidate_draft.evidence_chain_json)):
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_EXISTING_REVIEW")
+            self._accept_automatic_historical_draft(candidate_draft, policy="HISTORICAL_RELATIVE_STUDY_V1")
+            receipt.validation_status = "STAGED"
+            evidence = self.evidence_ingestion_service.ingest_automatic_forward_receipt(
+                session, batch_id=batch.id, receipt=receipt, policy_version="HISTORICAL_RELATIVE_STUDY_V1",
+            )
+            if evidence is None:
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_EVIDENCE_REQUIRED")
+            revision.evidence_id = evidence.id
+            signal = self.materialization_service.materialize(session, draft_id=candidate_draft.id, verified_relative_basis=basis)
+            materialization = session.scalar(select(HistoricalSignalMaterialization).where(
+                HistoricalSignalMaterialization.draft_id == candidate_draft.id,
+            ))
+            if materialization is None:
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_DRAFT_NOT_MATERIALIZED")
+            replay = self.replay_service.replay_g6(session, signal_id=signal.id, materialization_id=materialization.id,
+                                                   start=start, replay_end=end, interval="1m", limit=limit,
+                                                   provider=ReuseClosedEvidence())
+            if replay.get("status") in ("FAILED", "REPLAY_FAILED"):
+                raise HistoricalSignalValidationError("Relative replay could not use its existing candle evidence")
+            events = list(replay.get("events") or [])
+            target = next((e for e in events if e.event_type == "TP1" and e.replay_status == "VERIFIED"), None)
+            stop = next((e for e in events if e.event_type == "SL" and e.replay_status == "VERIFIED"), None)
+            ambiguous = any(e.event_type == "AMBIGUOUS" or e.replay_status != "VERIFIED" for e in events)
+            report = {
+                "mode": "RELATIVE_WITH_STOP", "status": "MEASURED", "stop_price": terms["stop_loss"],
+                "entry_price": basis["entry_price"], "distance_pct": basis["distance_pct"],
+                "targets": [{"index": 1, "price": basis["effective_target"], "status":
+                             "ORDER_UNVERIFIABLE" if ambiguous else "OBSERVED" if target is not None else
+                             "STOP_BEFORE_TARGET" if stop is not None else "NOT_OBSERVED_IN_WINDOW"}],
+                "replay_status": replay.get("status"),
+            }
+        return report
+
     def auto_progress_canonical_batch(
         self,
         session: Session,
@@ -1056,16 +1225,55 @@ class HistoricalForwardingService:
             .where(HistoricalForwardReceipt.batch_id == batch_id)
             .order_by(HistoricalForwardReceipt.id)
         ).scalars().all()
+        cohort_source = None
+        if batch.source_kind == self.SOURCE_KIND:
+            cohort_source = self._normalize_chat_id((batch.metadata_json or {}).get("source_chat_id"))
+        observed = {
+            r.id: r for r in receipts
+            if cohort_source is not None and batch.requested_by_user_id is not None
+            and r.source_chat_id == cohort_source and r.forwarding_user_id == batch.requested_by_user_id
+            and r.source_origin_type == "CHANNEL" and r.source_message_id is not None and r.source_message_timestamp is not None
+        }
+
+        def classification_summary():
+            return summarize_observed_receipts(receipts, source_chat_id=cohort_source, owner_id=batch.requested_by_user_id)
+
+        def attach_receipt_classification(item):
+            receipt = observed.get(item.get("receipt_id"))
+            label = (receipt.metadata_json or {}).get("channel_message_classification") if receipt is not None else None
+            if not isinstance(label, dict):
+                return item
+            out = dict(item, channel_message_classification=label)
+            if label.get("kind") == "SUCCESS_CLAIM":
+                from .historical_claim_comparison import compare_claim_to_reviewed_original
+                try:
+                    with session.begin_nested():
+                        comparison = compare_claim_to_reviewed_original(
+                            session, receipt=receipt, owner_id=batch.requested_by_user_id, source_chat_id=cohort_source,
+                        )
+                except Exception:
+                    comparison = {"status": "ORIGINAL_COMPARISON_UNAVAILABLE"}
+                if comparison is not None:
+                    out["claim_comparison"] = comparison
+            return out
+
         staged_exists = any(receipt.validation_status == "STAGED" for receipt in receipts)
         duplicate_exists = any(receipt.validation_status == "DUPLICATE" for receipt in receipts)
-        if not staged_exists and not duplicate_exists and existing_summary:
+        pending_target_study = any(r.validation_status == TARGET_STUDY and r.id in observed for r in receipts)
+        if not staged_exists and not duplicate_exists and not pending_target_study and existing_summary:
             return {
                 "status": existing_summary.get("status", "COMPLETED_UNVERIFIABLE"),
                 "progressed": existing_summary.get("progressed", 0),
                 "review_required": existing_summary.get("review_required", 0),
                 "failed": existing_summary.get("failed", 0),
                 "partial": existing_summary.get("partial", 0),
-                "items": existing_summary.get("items", []),
+                "items": [attach_receipt_classification(item) for item in existing_summary.get("items", [])] + [
+                    attach_receipt_classification({"receipt_id": receipt.id, "status": TARGET_STUDY,
+                                                   "target_study": receipt.metadata_json["target_study_result"]["result"]})
+                    for receipt in observed.values() if receipt.validation_status == "INGESTED"
+                    and ((receipt.metadata_json or {}).get("target_study_result") or {}).get("result", {}).get("mode") == "RELATIVE_WITH_STOP"
+                ],
+                "channel_message_cohort": classification_summary(),
             }
         items: list[dict[str, Any]] = []
         zones_budget = self.ZONES_FETCH_BUDGET
@@ -1077,6 +1285,34 @@ class HistoricalForwardingService:
 
         duplicate_count = 0
         for receipt in receipts:
+            stored_report = ((receipt.metadata_json or {}).get("target_study_result") or {}).get("result")
+            if (receipt.validation_status == "INGESTED" and receipt.id in observed and isinstance(stored_report, dict)
+                    and stored_report.get("mode") == "RELATIVE_WITH_STOP"):
+                items.append({"receipt_id": receipt.id, "status": TARGET_STUDY, "target_study": stored_report})
+                continue
+            if receipt.validation_status == TARGET_STUDY and receipt.id in observed:
+                # Target-only is read-only; a source-explicit stopped percentage
+                # can use the same strict G5/G6 path only after deterministic proof.
+                answer = (receipt.metadata_json or {}).get("target_study_result")
+                window = min(end, datetime.now(timezone.utc)).replace(second=0, microsecond=0).isoformat()
+                if isinstance(answer, dict) and answer.get("window_minute") == window:
+                    report = answer["result"]
+                elif zones_budget <= 0:
+                    manual = (receipt.metadata_json or {}).get("target_observation_terms") or {}
+                    report = ({"mode": "RELATIVE_WITH_STOP", "stop_price": manual.get("stop_loss"), "targets": []}
+                              if manual.get("stop_state") == "STATED" else
+                              {"mode": "TARGET_ONLY", "risk": None, "included_in_full_hit": False, "targets": []})
+                    report.update(status="UNVERIFIABLE", reason="HISTORICAL_EVIDENCE_BUDGET")
+                else:
+                    zones_budget -= 1
+                    report = self._measure_target_study_receipt(session, batch=batch, receipt=receipt, end=end, limit=limit, provider=provider)
+                    if report.get("mode") == "RELATIVE_WITH_STOP" and receipt.validation_status == "INGESTED":
+                        progressed += 1
+                        replay_statuses.append(report.get("replay_status") or "COMPLETED_UNVERIFIABLE")
+                    if report.get("status") in {"MEASURED", "ENTRY_NOT_OBSERVED"}:
+                        receipt.metadata_json = dict(receipt.metadata_json or {}, target_study_result={"window_minute": window, "result": report})
+                items.append({"receipt_id": receipt.id, "status": TARGET_STUDY, "target_study": report})
+                continue
             if receipt.validation_status == "DUPLICATE":
                 duplicate_count += 1
                 resolution = (receipt.metadata_json or {}).get("duplicate_resolution") or {}
@@ -1163,6 +1399,10 @@ class HistoricalForwardingService:
                     items.append(self._item_from_db(session, receipt))
                 continue
             item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REVIEW_REQUIRED"}
+            # Classify within existing intake, before replay. The label is descriptive only.
+            has_media = bool((receipt.metadata_json or {}).get("media"))
+            if receipt.id in observed:
+                item["channel_message_classification"] = classify_message(receipt.raw_text, has_media=has_media)
             signal = None
             materialization = None
             start = None
@@ -1194,6 +1434,8 @@ class HistoricalForwardingService:
                     if draft is None:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_NOT_FOUND")
                     projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
+                    if receipt.id in observed:
+                        item["channel_message_classification"] = classify_message(receipt.raw_text, projection, has_media=has_media)
                     if projection.get("status") != "SUCCESS":
                         # Field NAMES only, never values: names the real blocker without leaking message content.
                         _GATE_LOG.warning(
@@ -1232,15 +1474,7 @@ class HistoricalForwardingService:
                     for candidate in candidates:
                         if not st_mode:
                             candidate.review_status = "ACCEPTED"
-                    draft.status = "ACCEPTED"
-                    draft.reviewed_at = datetime.now(timezone.utc)
-                    draft.review_note = "Accepted by HISTORICAL_AUTO_PROGRESS_V1; this is a system policy action, not owner review."
-                    draft.override_json = {
-                        "policy": self.AUTO_PROGRESS_POLICY,
-                        "actor_type": "SYSTEM_POLICY",
-                        "human_reviewer": False,
-                        "live_activation": False,
-                    }
+                    self._accept_automatic_historical_draft(draft, policy=self.AUTO_PROGRESS_POLICY)
                     evidence = self.evidence_ingestion_service.ingest_automatic_forward_receipt(
                         session,
                         batch_id=batch.id,
@@ -1352,7 +1586,10 @@ class HistoricalForwardingService:
                             failed += 1
                     if replay_returned:
                         # Outside the savepoint (the fetch is network work); a per-batch fetch budget keeps provider load bounded.
-                        zones_budget = self._attach_zones(item, receipt, signal, replay, provider, end, zones_budget)
+                        zones_budget = self._attach_zones(
+                            item, receipt, signal, replay, provider, end, zones_budget,
+                            stop_close=bool((materialization.provenance_json or {}).get("stop_close")),
+                        )
                     break
                 except Exception as exc:
                     if not replay_returned and not adaptive_fallback_used and interval != "1m" and not isinstance(exc, HistoricalSignalValidationError):
@@ -1425,6 +1662,14 @@ class HistoricalForwardingService:
         elif partial > 0:
             overall_status = "PARTIAL"
 
+        # Keep derived per-message metadata on its receipt, so scoped historical purge
+        # removes it. The aggregate is computed on read and never cached on the batch.
+        for item in items:
+            receipt = observed.get(item.get("receipt_id"))
+            label = item.get("channel_message_classification")
+            if receipt is not None and label is not None:
+                receipt.metadata_json = dict(receipt.metadata_json or {}, channel_message_classification=label)
+        channel_message_cohort = classification_summary()
         batch.metadata_json = {
             **(batch.metadata_json or {}),
             "auto_progression": {
@@ -1448,7 +1693,8 @@ class HistoricalForwardingService:
             "failed": failed,
             "partial": partial,
             "duplicate_count": duplicate_count,
-            "items": items,
+            "items": [attach_receipt_classification(item) for item in items],
+            "channel_message_cohort": channel_message_cohort,
             "cycle_completed": True,
         }
 

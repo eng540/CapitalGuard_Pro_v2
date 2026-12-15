@@ -831,29 +831,55 @@ async def purge_forwarded_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     args = [a for a in (context.args or []) if a]
     msg = update.message
     if args and args[0] == "ids":
-        # Partial purge: only the receipts of these source message ids (and what derives only from them).
+        if not _is_admin_private_user(update):
+            return
+        # Preview may resolve an unambiguous bare number. Execute requires explicit channel/post pairs and the preview token.
         rest = args[1:]
         execute = bool(rest) and rest[0] == "execute"
+        usage = "الاستخدام: /purge_forwarded ids <قناة:منشور...> (جرد)، ثم نفّذ بالأمر الذي يظهر في الجرد."
+        expected = token = None
         if execute:
             rest = rest[1:]
-            if not rest or not rest[0].isdigit():
-                await msg.reply_text("الاستخدام: /purge_forwarded ids execute <المجموع> <معرّفات المنشورات...>")
+            if len(rest) < 3 or not re.fullmatch(r"[0-9]{1,19}", rest[0]) or not re.fullmatch(r"[a-f0-9]{64}", rest[1]):
+                await msg.reply_text(usage)
                 return
-            expected, rest = int(rest[0]), rest[1:]
-        ids = [int(x) for x in rest if x.isdigit()]
-        if not ids or len(ids) != len(rest):
-            await msg.reply_text("الاستخدام: /purge_forwarded ids <معرّفات المنشورات...> (جرد) أو /purge_forwarded ids execute <المجموع> <معرّفات...>")
+            expected, token, rest = int(rest[0]), rest[1], rest[2:]
+        ids = []
+        for value in rest:
+            pair = re.fullmatch(r"(-[0-9]{1,19}):([0-9]{1,19})", value)
+            if pair:
+                ids.append(tuple(map(int, pair.groups())))
+            elif not execute and re.fullmatch(r"[0-9]{1,19}", value):
+                ids.append(int(value))
+            else:
+                await msg.reply_text(usage)
+                return
+        if not ids:
+            await msg.reply_text(usage)
             return
         if not execute:
             def _pdry():
                 with session_scope() as s:
                     return P.partial_dry_run(s, ids)
-            r = await asyncio.to_thread(_pdry)
-            await msg.reply_text("جرد حذف جزئي (لم يُحذف شيء):\n" + P.format_counts(r["counts"]) + f"\nالمجموع: {r['total']}\nالإيصالات (رقم:قناة/منشور): " + ("، ".join(r["receipts"]) or "لا شيء") + f"\nللتنفيذ: /purge_forwarded ids execute {r['total']} " + " ".join(str(i) for i in ids))
+            try:
+                r = await asyncio.to_thread(_pdry)
+            except P.PurgeAborted as exc:
+                if str(exc) == "AMBIGUOUS_STUDY_SCOPE":
+                    await msg.reply_text("لم يُحذف شيء. لا يحدد هذا الطلب دراسة واحدة موثّقة؛ لا يتوفر أمر تنفيذ.")
+                elif str(exc) == "MULTIPLE_RECEIPTS_FOR_SOURCE_POST":
+                    await msg.reply_text("لم يُحذف شيء. تطابق أكثر من إيصال مع المنشور المحدد؛ لا يتوفر أمر تنفيذ.")
+                else:
+                    await msg.reply_text("لم يُحذف شيء. حدّد معرّف القناة ومعرّف المنشور معًا (قناة:منشور).")
+                return
+            note = "جرد حذف جزئي (لم يُحذف شيء):\n" + P.format_counts(r["counts"]) + f"\nالمجموع: {r['total']}\nالإيصالات (رقم:قناة/منشور): " + ("، ".join(r["receipts"]) or "لا شيء")
+            if r["total"]:
+                exact = " ".join(f"{channel}:{post}" for channel, post in r["exact_posts"])
+                note += f"\nللتنفيذ: /purge_forwarded ids execute {r['total']} {r['scope_token']} {exact}"
+            await msg.reply_text(note)
             return
         def _prun():
             with session_scope() as s:
-                return P.partial_execute(s, ids, expected)
+                return P.partial_execute(s, ids, expected, expected_scope=token)
         try:
             r = await asyncio.to_thread(_prun)
         except P.PurgeAborted as exc:

@@ -165,3 +165,74 @@ def compute_overlay(
         for v in main["baselines"].values():
             v["r_multiple"] = None
     return main
+
+
+def compare_entry_scenarios(
+    *, side: str, entry: Any, entry_high: Any, stop_loss: Any, targets: Sequence[dict],
+    candles: Sequence[Any], decision_time: datetime, evidence_end: datetime, interval: str,
+    market: str, asset: str, coverage: str, stop_close: bool = False,
+) -> dict:
+    """One existing independent baseline per written edge/midpoint on the same verified series.
+
+    This is a descriptive counterfactual, separate from EDGE_ORDER. It does not
+    fetch, write a replay event, or include an unobserved scenario in the range.
+    """
+    from capitalguard.domain.coverage import interval_delta
+    from .entry_zones import _d, split_is_stated
+
+    unavailable = {"status": "UNVERIFIABLE", "scenarios": [], "r_range": None}
+    side = str(side or "").upper()
+    bounds = zone_levels(side, entry, entry_high)
+    stop = _d(stop_loss)
+    prices = [_d(target.get("price")) for target in targets]
+    if (side not in {"LONG", "SHORT"} or not bounds or stop is None or not prices
+            or any(price is None for price in prices) or stop_close):
+        return {**unavailable, "reason": "UNSUPPORTED_TERMS"}
+    high, low = bounds[0][1], bounds[-1][1]
+    if (side == "LONG" and (stop >= low or min(prices) <= high)) or (side == "SHORT" and (stop <= high or max(prices) >= low)):
+        return {**unavailable, "reason": "AMBIGUOUS_PRICE_GEOMETRY"}
+    if str(coverage).upper() != "FULL" or interval not in {"1m", "3m", "5m"} or not market or not candles:
+        return {**unavailable, "reason": "COMMON_EVIDENCE_UNAVAILABLE"}
+    delta = interval_delta(interval)
+    bars = sorted(
+        (c for c in candles if decision_time <= c.open_time and c.open_time + delta <= evidence_end),
+        key=lambda c: c.open_time,
+    )
+    if (not bars or bars[0].open_time - decision_time >= delta
+            or any(b.open_time - a.open_time != delta for a, b in zip(bars, bars[1:]))
+            or any(str(getattr(c, "asset", "")).upper() != str(asset).upper() or str(getattr(c, "market", "")).upper() != str(market).upper() for c in bars)):
+        return {**unavailable, "reason": "COMMON_SERIES_GAP_OR_MISMATCH"}
+    for bar in bars:
+        vals = [_d(getattr(bar, name, None)) for name in ("open", "high", "low", "close")]
+        if any(v is None or v <= 0 for v in vals) or not (vals[2] <= min(vals[0], vals[3]) <= max(vals[0], vals[3]) <= vals[1]):
+            return {**unavailable, "reason": "INVALID_COMMON_CANDLE"}
+    # The existing baseline's stop-first execution is useful descriptively but
+    # cannot prove intra-candle sequence when both barriers are reachable.
+    if any((c.low <= stop and c.high >= min(prices)) if side == "LONG"
+           else (c.high >= stop and c.low <= max(prices)) for c in bars):
+        return {**unavailable, "reason": "SAME_CANDLE_EXIT_ORDER"}
+    allocation_ok = len(targets) == 1
+    if len(targets) > 1 and split_is_stated(targets):
+        shares = [_d(target.get("close_percent")) for target in targets]
+        allocation_ok = all(x is not None and x > 0 for x in shares) and sum(shares) == 100
+    cases = single_price_baselines(side, entry, entry_high, stop, targets, bars, decision_time)
+    first = "UPPER" if _d(entry) == high else "LOWER"
+    last = "LOWER" if first == "UPPER" else "UPPER"
+    by_name = dict(bounds)
+    rows = []
+    numeric = []
+    for label, key in zip(("FIRST", "MIDDLE", "LAST"), (first, "MIDDLE", last)):
+        case = cases.get(key) or {}
+        comparable = (case.get("status") == "OK" and case.get("state") in {"CLOSED_STOP", "CLOSED_TARGETS"}
+                      and not case.get("ambiguous_same_candle") and not case.get("reference_unknown")
+                      and allocation_ok)
+        value = _d(case.get("r_multiple")) if comparable else None
+        numeric.append(value)
+        rows.append({"case": label, "price": str(by_name[key]), "state": case.get("state") or "UNVERIFIABLE",
+                     "r_multiple": str(value) if value is not None else None})
+    full_range = all(value is not None for value in numeric)
+    return {
+        "status": "OK" if full_range else "INCOMPLETE", "scenarios": rows, "interval": interval,
+        "evidence_from": bars[0].open_time.isoformat(), "evidence_to": (bars[-1].open_time + delta).isoformat(),
+        "r_range": {"low": str(min(numeric)), "high": str(max(numeric)), "basis": "COMMON_MIDPOINT_RISK"} if full_range else None,
+    }

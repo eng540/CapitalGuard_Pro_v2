@@ -373,3 +373,44 @@ def test_unresolved_reply_remains_pending_review_instead_of_being_merged():
     assert annotations[1]["timeline_role"] == "UNRESOLVED_CHILD"
     assert annotations[1]["timeline_link_status"] == "PENDING_REVIEW"
     assert annotations[1]["timeline_parent_message_id"] == 999
+
+
+def test_clean_analysis_receipt_is_terminal_minimal_and_not_a_manifest_record(db_session):
+    from dataclasses import replace
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalMessageRevision, HistoricalSignal
+
+    owner = UserRepository(db_session).find_or_create(telegram_id=932901, first_name="Study fixture")
+    catalog = ChannelCatalog(telegram_channel_id=-100932901, channel_code="STUDY-FIXTURE", public_ref="STUDY-FIXTURE", title="Study fixture")
+    db_session.add(catalog)
+    db_session.flush()
+    service = HistoricalForwardingService()
+    batch = service.start_batch(db_session, channel_catalog_id=catalog.id, requested_by_user_id=owner.id,
+                                expected_source_chat_id=catalog.telegram_channel_id)
+    analysis = ForwardedMessageInput(receiver_chat_id=932901, receiver_message_id=1, forwarding_user_id=owner.id,
+                                     source_chat_id=catalog.telegram_channel_id, source_message_id=14,
+                                     source_origin_type="CHANNEL", source_message_timestamp=_ts(12),
+                                     raw_text="Market analysis: broad weakness", source_reply_to_message_id=8,
+                                     metadata={"model": "do not persist", "source_title": "do not persist"})
+    bad = [replace(analysis, source_origin_type="HIDDEN_USER"), replace(analysis, source_chat_id=-100999),
+           replace(analysis, forwarding_user_id=999), replace(analysis, raw_text="Market analysis: ٥"),
+           replace(analysis, metadata={"media": {"file_id": "fixture"}}), replace(analysis, raw_text="News update")]
+    assert all(service.stage_clean_analysis(db_session, batch_id=batch.id, message=entry) is None for entry in bad)
+    assert db_session.scalar(select(func.count()).select_from(HistoricalForwardReceipt)) == 0
+    receipt = service.stage_clean_analysis(db_session, batch_id=batch.id, message=analysis)
+    assert receipt is not None and receipt.validation_status == "CLASSIFIED_ONLY"
+    assert receipt.raw_text is None and receipt.source_reply_to_message_id is None and receipt.evidence_id is None
+    assert receipt.metadata_json == {"channel_message_classification": {"kind": "ANALYSIS_WITHOUT_NUMBERS"}}
+    assert service.stage_clean_analysis(db_session, batch_id=batch.id, message=analysis).id == receipt.id
+    assert service.stage_clean_analysis(db_session, batch_id=batch.id, message=replace(analysis, receiver_message_id=2)).id == receipt.id
+    assert db_session.scalar(select(func.count()).select_from(HistoricalMessageRevision)) == 0
+    assert db_session.scalar(select(func.count()).select_from(HistoricalSignal)) == 0
+    preview = service.preview_batch(db_session, batch_id=batch.id)
+    assert preview.manifest["records"] == [] and preview.accepted_records == 0
+    assert preview.channel_message_cohort["counts"] == {"ANALYSIS_WITHOUT_NUMBERS": 1}
+    from capitalguard.application.services.historical_purge_service import partial_dry_run, partial_execute
+    dry_run = partial_dry_run(db_session, [analysis.source_message_id])
+    assert dry_run["total"] == 1
+    deletion = partial_execute(db_session, [analysis.source_message_id], expected_total=1, stamp="analysis_fixture")
+    assert deletion["deleted"]["historical_forward_receipts"] == 1
+    after = service.preview_batch(db_session, batch_id=batch.id)
+    assert after.channel_message_cohort["observed_messages"] == 0

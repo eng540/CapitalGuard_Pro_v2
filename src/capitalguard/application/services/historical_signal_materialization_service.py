@@ -105,7 +105,7 @@ class HistoricalSignalMaterializationService:
             return value["value"]
         return value if value is not None else candidate.normalized_value
 
-    def materialize(self, session: Session, *, draft_id: int) -> HistoricalSignal:
+    def materialize(self, session: Session, *, draft_id: int, verified_relative_basis: dict | None = None) -> HistoricalSignal:
         existing = session.execute(
             select(HistoricalSignalMaterialization).where(HistoricalSignalMaterialization.draft_id == draft_id)
         ).scalar_one_or_none()
@@ -149,6 +149,27 @@ class HistoricalSignalMaterializationService:
             if routing.get("mode") == "AI_FIRST" and source_review(routing, revision.raw_text or "")["issues"]:
                 raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:SEMANTIC_REVIEW_REQUIRED")
         st_record = single_truth_record(session, revision.receipt_id, HistoricalForwardReceipt)
+        relative_basis = None
+        if verified_relative_basis is not None:
+            from .historical_target_study_contract import target_terms, validate_target_study_candidate
+            from .historical_target_observations import target_price_from_entered_price
+            receipt = session.get(HistoricalForwardReceipt, revision.receipt_id) if revision.receipt_id is not None else None
+            typed = validate_target_study_candidate(revision.raw_text, (receipt.metadata_json or {}).get("target_observation_terms")) if receipt else None
+            if (not typed or typed.get("stop_state") != "STATED" or receipt.evidence_id != revision.evidence_id
+                    or parent_materialization is not None or draft.draft_kind != "NEW_RECOMMENDATION"
+                    or (draft.override_json or {}).get("policy") != "HISTORICAL_RELATIVE_STUDY_V1"
+                    or verified_relative_basis.get("version") != "VERIFIED_ENTRY_PERCENT_V1"):
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_PROVENANCE_REQUIRED")
+            calculated = target_price_from_entered_price(verified_relative_basis.get("entry_price"), typed["side"], target_terms(typed)[0])
+            if (calculated is None or format(calculated, "f") != verified_relative_basis.get("effective_target")
+                    or typed["targets"][0]["value"] != verified_relative_basis.get("distance_pct")):
+                raise HistoricalSignalMaterializationBlocked("MATERIALIZATION_BLOCKED:RELATIVE_BASIS_MISMATCH")
+            relative_basis = dict(verified_relative_basis, terms=typed)
+            # Adapt the accepted deterministic projection into the existing
+            # signal constructor. Do not store it as an AI/source price reading.
+            st_record = {"reading": {"asset": typed["asset"], "side": typed["side"], "entry": typed["entry"],
+                                     "stop_loss": typed["stop_loss"], "market": typed["market"],
+                                     "targets": [relative_basis["effective_target"]]}, "needs_review": False}
         st_projection = projection_from_record(st_record, {}, None) if st_record is not None else None
         if st_record is None and getattr(revision, "receipt_id", None) and os.getenv("HISTORICAL_REQUIRE_AI_READING", "1") != "0" and not self._image_evidence(session, revision.receipt_id):
             # ONE reading (owner 59622091): a text receipt with no AI reading never falls back to the old candidate rows.
@@ -232,6 +253,8 @@ class HistoricalSignalMaterializationService:
             frame_flag = stop_frame_timeframe(revision.raw_text or "")
         else:
             frame_flag = None
+        if relative_basis is not None:
+            target_values[0]["relative_basis"] = relative_basis
         signal = parent_materialization.signal if parent_materialization else HistoricalSignal(
             public_ref=f"HIST-G5-{draft.id:012d}",
             evidence_id=revision.evidence_id,
@@ -270,6 +293,7 @@ class HistoricalSignalMaterializationService:
                     "stop_close_frame_unread": frame_flag,  # owner 63130801: flagged, never injected
                     "decision_timestamp": decision_time.isoformat(),
                     **({"stop_close": stop_close} if stop_close else {}),
+                    **({"relative_target_basis": relative_basis} if relative_basis is not None else {}),
                 },
             )
             session.add(materialization)
