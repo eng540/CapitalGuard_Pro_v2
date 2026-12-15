@@ -66,26 +66,23 @@ def test_no_numbers_and_claim_are_not_simulation_results():
     assert result["claim_comparison"] == "ORIGINAL_NOT_VERIFIED" and not result["full_hit_cohort_candidate"]
 
 
-def _receipt(key, *, original=1, revision=0, owner=4, channel=-100, status="STAGED", content_hash="same", source_time=None):
+def _receipt(key, *, original=1, revision=0, owner=4, channel=-100, status="STAGED", content_hash="same", source_time=None, kind=None):
     return SimpleNamespace(
         id=key, source_message_id=original, source_message_revision=revision,
         forwarding_user_id=owner, source_chat_id=channel, source_origin_type="CHANNEL",
         source_message_timestamp=source_time or datetime(2025, 1, 1, tzinfo=timezone.utc),
         source_edit_date=None, validation_status=status, content_hash=content_hash,
+        metadata_json={"channel_message_classification": {"kind": kind, "scenarios": [{}, {}, {}]}} if kind else {},
     )
-
-
-def _item(receipt, kind):
-    return {"receipt_id": receipt, "channel_message_classification": {"kind": kind}, "scenarios": [{}, {}, {}]}
 
 
 def test_cohort_is_source_scoped_deduplicated_and_counts_unclassified():
     receipts = [
-        _receipt(1), _receipt(2, status="DUPLICATE"), _receipt(3, original=2),
+        _receipt(1, kind=ANALYSIS_WITHOUT_NUMBERS), _receipt(2, status="DUPLICATE"), _receipt(3, original=2),
         _receipt(4, original=3, owner=5), _receipt(5, original=4, channel=-101),
         _receipt(6, original=5, status="REJECTED_CHANNEL"),
     ]
-    result = summarize_observed_receipts(receipts, [_item(1, ANALYSIS_WITHOUT_NUMBERS)], source_chat_id=-100, owner_id=4)
+    result = summarize_observed_receipts(receipts, source_chat_id=-100, owner_id=4)
     assert result == {
         "scope": "OBSERVED_AUTHORIZED_BATCH_ONLY", "observed_messages": 2,
         "counts": {ANALYSIS_WITHOUT_NUMBERS: 1, "UNCLASSIFIED": 1},
@@ -95,16 +92,18 @@ def test_cohort_is_source_scoped_deduplicated_and_counts_unclassified():
 
 
 def test_cohort_never_reuses_stale_label_for_edit_or_conflict():
-    receipts = [_receipt(1), _receipt(2, revision=1, content_hash="different"), _receipt(3, revision=1, content_hash="third")]
-    items = [_item(1, ANALYSIS_WITHOUT_NUMBERS), _item(2, "COMPLETE")]
-    assert summarize_observed_receipts(receipts[:2], items[:1], source_chat_id=-100, owner_id=4)["counts"] == {"UNCLASSIFIED": 1}
-    assert summarize_observed_receipts(receipts, items, source_chat_id=-100, owner_id=4)["counts"] == {"UNCLASSIFIED": 1}
-    assert summarize_observed_receipts([], [], source_chat_id=-100, owner_id=4)["observed_analysis_without_numbers_pct"] is None
+    old = _receipt(1, kind=ANALYSIS_WITHOUT_NUMBERS)
+    edit = _receipt(2, revision=1, content_hash="different")
+    assert summarize_observed_receipts([old, edit], source_chat_id=-100, owner_id=4)["counts"] == {"UNCLASSIFIED": 1}
+    edit.metadata_json = {"channel_message_classification": {"kind": "COMPLETE"}}
+    conflicting = _receipt(3, revision=1, content_hash="third")
+    assert summarize_observed_receipts([old, edit, conflicting], source_chat_id=-100, owner_id=4)["counts"] == {"UNCLASSIFIED": 1}
+    assert summarize_observed_receipts([], source_chat_id=-100, owner_id=4)["observed_analysis_without_numbers_pct"] is None
 
 
 def test_cohort_compares_decision_times_in_utc():
     base = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
     newer = (base + timedelta(minutes=1)).astimezone(timezone(timedelta(hours=-7)))
-    receipts = [_receipt(1, source_time=base), _receipt(2, source_time=newer, content_hash="edit")]
-    items = [_item(1, ANALYSIS_WITHOUT_NUMBERS), _item(2, "REVIEW_REQUIRED")]
-    assert summarize_observed_receipts(receipts, items, source_chat_id=-100, owner_id=4)["counts"] == {"REVIEW_REQUIRED": 1}
+    receipts = [_receipt(1, source_time=base, kind=ANALYSIS_WITHOUT_NUMBERS),
+                _receipt(2, source_time=newer, content_hash="edit", kind="REVIEW_REQUIRED")]
+    assert summarize_observed_receipts(receipts, source_chat_id=-100, owner_id=4)["counts"] == {"REVIEW_REQUIRED": 1}

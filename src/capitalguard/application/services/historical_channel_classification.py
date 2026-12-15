@@ -89,13 +89,12 @@ def classify_message(raw_text: str | None, projection: dict | None = None, *, ha
     }
 
 
-def summarize_observed_receipts(receipts, items: list[dict], *, source_chat_id, owner_id) -> dict:
+def summarize_observed_receipts(receipts, *, source_chat_id, owner_id) -> dict:
     """Count one original source message, not forward copies, scenarios, or edits.
 
     Use only admitted observations in this batch. A newer, unclassified edit
     supersedes an older label. Inconsistent equal-revision content stays unknown.
     """
-    by_receipt = {item["receipt_id"]: item for item in items if "receipt_id" in item}
     newest = {}
     for receipt in receipts:
         if (source_chat_id is None or owner_id is None or receipt.forwarding_user_id != owner_id
@@ -103,9 +102,9 @@ def summarize_observed_receipts(receipts, items: list[dict], *, source_chat_id, 
                 or receipt.source_origin_type != "CHANNEL" or receipt.source_message_timestamp is None
                 or receipt.validation_status not in _ELIGIBLE_RECEIPTS):
             continue
-        item = by_receipt.get(receipt.id, {})
-        label = (item.get("channel_message_classification") or {}).get("kind", _MISSING)
-        if label not in _CATEGORIES:
+        classification = (receipt.metadata_json or {}).get("channel_message_classification")
+        label = classification.get("kind", _MISSING) if isinstance(classification, dict) else _MISSING
+        if not isinstance(label, str) or label not in _CATEGORIES:
             label = _MISSING
         # Compare source instants, never database insert order or provider arrival.
         source_time = receipt.source_edit_date or receipt.source_message_timestamp

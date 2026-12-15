@@ -177,7 +177,7 @@ def test_incomplete_semantic_projection_stays_review_required(db_session):
 
 
 def test_analysis_classification_persists_without_market_or_financial_writes(db_session):
-    batch, _, _, _ = _auto_batch(db_session, raw_text="تحليل: السوق يتحرك بضعف")
+    batch, receipt, _, _ = _auto_batch(db_session, raw_text="تحليل: السوق يتحرك بضعف")
     provider = FakeProvider(error=AssertionError("market provider must not be called"))
     service = HistoricalForwardingService()
     kwargs = {"batch_id": batch.id, "replay_end": SOURCE_TIME + timedelta(minutes=10), "provider": provider}
@@ -186,7 +186,14 @@ def test_analysis_classification_persists_without_market_or_financial_writes(db_
     assert provider.calls == 0 and first["progressed"] == 0
     assert first["channel_message_cohort"] == second["channel_message_cohort"]
     assert first["channel_message_cohort"]["counts"] == {"ANALYSIS_WITHOUT_NUMBERS": 1}
-    assert batch.metadata_json["auto_progression"]["channel_message_cohort"] == first["channel_message_cohort"]
+    assert receipt.metadata_json["channel_message_classification"]["kind"] == "ANALYSIS_WITHOUT_NUMBERS"
+    stored_summary = batch.metadata_json["auto_progression"]
+    assert "channel_message_cohort" not in stored_summary
+    assert "channel_message_classification" not in stored_summary["items"][0]
+    db_session.delete(receipt)
+    db_session.flush()
+    after_delete = service.auto_progress_canonical_batch(db_session, **kwargs)
+    assert "channel_message_cohort" not in after_delete  # now no source-provenance or classified receipt remains
     assert db_session.execute(select(HistoricalSignal)).scalars().all() == []
     assert db_session.execute(select(HistoricalReplayRun)).scalars().all() == []
 

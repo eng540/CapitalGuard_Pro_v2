@@ -584,6 +584,7 @@ class HistoricalForwardingService:
         self._validate_positive(message.receiver_chat_id, "receiver_chat_id")
         self._validate_positive(message.receiver_message_id, "receiver_message_id")
         metadata = dict(message.metadata or {})
+        metadata.pop("channel_message_classification", None)  # server-derived only
         expected_source_chat_id = self._normalize_chat_id(
             (batch.metadata_json or {}).get("expected_source_chat_id")
         )
@@ -813,7 +814,7 @@ class HistoricalForwardingService:
             z = it.get("zones") if isinstance(it, dict) else None
             if isinstance(z, dict) and z.get("status") in ("UNAVAILABLE", "NO_DATA"):
                 it = {k: v for k, v in it.items() if k != "zones"}
-            out.append(it)
+            out.append({k: v for k, v in it.items() if k != "channel_message_classification"})
         return out
 
     ZONES_FETCH_BUDGET = 3  # provider fetches for the zone overlay per auto-progress batch
@@ -1057,12 +1058,23 @@ class HistoricalForwardingService:
             .where(HistoricalForwardReceipt.batch_id == batch_id)
             .order_by(HistoricalForwardReceipt.id)
         ).scalars().all()
-        cohort_source = self._normalize_chat_id((batch.metadata_json or {}).get("source_chat_id"))
+        cohort_source = None
+        if batch.source_kind == self.SOURCE_KIND:
+            cohort_source = self._normalize_chat_id((batch.metadata_json or {}).get("source_chat_id"))
+        observed = {
+            r.id: r for r in receipts
+            if cohort_source is not None and batch.requested_by_user_id is not None
+            and r.source_chat_id == cohort_source and r.forwarding_user_id == batch.requested_by_user_id
+            and r.source_origin_type == "CHANNEL" and r.source_message_id is not None and r.source_message_timestamp is not None
+        }
 
-        def classification_summary(items):
-            return summarize_observed_receipts(
-                receipts, items, source_chat_id=cohort_source, owner_id=batch.requested_by_user_id,
-            )
+        def classification_summary():
+            return summarize_observed_receipts(receipts, source_chat_id=cohort_source, owner_id=batch.requested_by_user_id)
+
+        def attach_receipt_classification(item):
+            receipt = observed.get(item.get("receipt_id"))
+            label = (receipt.metadata_json or {}).get("channel_message_classification") if receipt is not None else None
+            return dict(item, channel_message_classification=label) if label is not None else item
 
         staged_exists = any(receipt.validation_status == "STAGED" for receipt in receipts)
         duplicate_exists = any(receipt.validation_status == "DUPLICATE" for receipt in receipts)
@@ -1073,8 +1085,8 @@ class HistoricalForwardingService:
                 "review_required": existing_summary.get("review_required", 0),
                 "failed": existing_summary.get("failed", 0),
                 "partial": existing_summary.get("partial", 0),
-                "items": existing_summary.get("items", []),
-                "channel_message_cohort": classification_summary(existing_summary.get("items", [])),
+                "items": [attach_receipt_classification(item) for item in existing_summary.get("items", [])],
+                "channel_message_cohort": classification_summary(),
             }
         items: list[dict[str, Any]] = []
         zones_budget = self.ZONES_FETCH_BUDGET
@@ -1174,7 +1186,8 @@ class HistoricalForwardingService:
             item: dict[str, Any] = {"receipt_id": receipt.id, "status": "REVIEW_REQUIRED"}
             # Classify within existing intake, before replay. The label is descriptive only.
             has_media = bool((receipt.metadata_json or {}).get("media"))
-            item["channel_message_classification"] = classify_message(receipt.raw_text, has_media=has_media)
+            if receipt.id in observed:
+                item["channel_message_classification"] = classify_message(receipt.raw_text, has_media=has_media)
             signal = None
             materialization = None
             start = None
@@ -1206,7 +1219,8 @@ class HistoricalForwardingService:
                     if draft is None:
                         raise HistoricalSignalMaterializationBlocked("AUTO_PROGRESS_BLOCKED:DRAFT_NOT_FOUND")
                     projection = (draft.evidence_chain_json or {}).get("semantic_materialization") or {}
-                    item["channel_message_classification"] = classify_message(receipt.raw_text, projection, has_media=has_media)
+                    if receipt.id in observed:
+                        item["channel_message_classification"] = classify_message(receipt.raw_text, projection, has_media=has_media)
                     if projection.get("status") != "SUCCESS":
                         # Field NAMES only, never values: names the real blocker without leaking message content.
                         _GATE_LOG.warning(
@@ -1438,7 +1452,14 @@ class HistoricalForwardingService:
         elif partial > 0:
             overall_status = "PARTIAL"
 
-        channel_message_cohort = classification_summary(items)
+        # Keep derived per-message metadata on its receipt, so scoped historical purge
+        # removes it. The aggregate is computed on read and never cached on the batch.
+        for item in items:
+            receipt = observed.get(item.get("receipt_id"))
+            label = item.get("channel_message_classification")
+            if receipt is not None and label is not None:
+                receipt.metadata_json = dict(receipt.metadata_json or {}, channel_message_classification=label)
+        channel_message_cohort = classification_summary()
         batch.metadata_json = {
             **(batch.metadata_json or {}),
             "auto_progression": {
@@ -1452,7 +1473,6 @@ class HistoricalForwardingService:
                 "replay_end": end.isoformat(),
                 "completed_at": datetime.now(timezone.utc).isoformat(),
                 "items": self._persistable_items(items),
-                "channel_message_cohort": channel_message_cohort,
             },
         }
         session.flush()
@@ -1463,7 +1483,7 @@ class HistoricalForwardingService:
             "failed": failed,
             "partial": partial,
             "duplicate_count": duplicate_count,
-            "items": items,
+            "items": [attach_receipt_classification(item) for item in items],
             "channel_message_cohort": channel_message_cohort,
             "cycle_completed": True,
         }
