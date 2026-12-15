@@ -898,11 +898,11 @@ class CreationService:
                             indexed = False
                             logger.error(f"[BG Rec {rec_id}]: No trigger data built; the trade would not be tracked.")
                         else:
+                            # The existing retry must see an index failure for scalar handoffs too.
+                            await self.alert_service.add_trigger_data(trigger_data, required=True)
                             if native_handoff:
-                                await self.alert_service.add_trigger_data(trigger_data, required=True)
                                 await _publish_symbol_event(trigger_data["asset"], trigger_data["market"], required=True)
                             else:
-                                await self.alert_service.add_trigger_data(trigger_data)
                                 await _publish_symbol_event(trigger_data.get("asset", ""),
                                                             trigger_data.get("market", "Futures"))
                             logger.info(f"[BG Rec {rec_id}]: Added to Monitoring Index.")

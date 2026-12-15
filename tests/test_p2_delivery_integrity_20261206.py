@@ -240,7 +240,8 @@ def _act_svc(monkeypatch, trigger_results, flip_results=None):
     svc.alert_service = types.SimpleNamespace(
         build_trigger_data_from_orm=lambda orm: results.pop(0) if results else {"asset": "X", "market": "Futures", "id": 7})
 
-    async def add(data):
+    async def add(data, *, required=False):
+        assert required
         calls["index"] += 1
     svc.alert_service.add_trigger_data = add
 
@@ -338,3 +339,33 @@ async def test_f44_dedupe_is_per_recommendation_an_earlier_failure_of_another_re
     assert _status(db_session, dB).last_error == "SHADOW_NOT_ACTIVATED"
     assert n.send_private_text.await_count == 2
     assert f"#{recB.id}" in n.send_private_text.await_args.args[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('recover', [True, False])
+async def test_scalar_activation_cannot_report_an_index_insert_failure_as_success(monkeypatch, caplog, recover):
+    from threading import Lock
+    from unittest.mock import Mock
+    from capitalguard.application.services import creation_service
+    from capitalguard.application.services.alert_service import AlertService
+
+    svc, calls = _act_svc(monkeypatch, [])
+    symbol_event = AsyncMock()
+    monkeypatch.setattr(creation_service, '_publish_symbol_event', symbol_event)
+    alert = svc.alert_service
+    alert._triggers_lock = None
+    alert._sync_lock = Lock()
+    alert._add_trigger_unsafe = Mock(side_effect=[RuntimeError('synthetic index error'), None]
+                                    if recover else RuntimeError('synthetic index error'))
+
+    # Use the real AlertService exception contract with only insertion faulted.
+    alert.add_trigger_data = AlertService.add_trigger_data.__get__(alert)
+    with caplog.at_level('INFO'):
+        assert await svc.background_publish_and_index(rec_id=7, user_db_id=1) is recover
+
+    assert alert._add_trigger_unsafe.call_count == (2 if recover else 4)
+    assert calls['flip'] == (2 if recover else 4)
+    assert len(calls['notes']) == 1
+    assert ('تعذّر' in calls['notes'][0]) is not recover
+    assert symbol_event.await_count == int(recover)
+    assert sum('Added to Monitoring Index.' in r.message for r in caplog.records) == int(recover)
