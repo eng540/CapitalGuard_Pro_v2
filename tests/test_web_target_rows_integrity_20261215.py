@@ -1,5 +1,4 @@
 from contextlib import nullcontext
-from decimal import Decimal
 from unittest.mock import AsyncMock
 
 import httpx
@@ -21,9 +20,20 @@ def test_valid_manual_and_derived_rows_are_unchanged(raw):
     assert parse_targets_list(raw.split(), strict=True) == parse_targets_list(raw.split())
 
 
+@pytest.mark.parametrize('raw', ['0.00015@0', '0.00015@0 0.00017@0', '0.00015 0.00017@0'])
+def test_explicit_zero_is_not_omitted_shorthand(raw):
+    with pytest.raises(ValueError, match='Explicit target percentages require at least one positive share'):
+        parse_targets_list(raw.split(), strict=True)
+    assert parse_targets_list(raw.split())[-1]['close_percent'] == 100.0  # no change to non-Web default
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', ['/api/webapp/create','/api/webapp/recommendations/confirm','/api/webapp/recommendations/preview'])
-async def test_each_existing_web_form_rejects_invalid_derived_row_before_command(monkeypatch, path):
+@pytest.mark.parametrize('raw, message', [
+    ('0.00015@0 0.00@100','Target 2 must have a positive price and a valid percentage.'),
+    ('0.00015@0 0.00017@0','Explicit target percentages require at least one positive share.'),
+])
+async def test_each_existing_web_form_rejects_invalid_derived_row_before_command(monkeypatch, path, raw, message):
     app=FastAPI(); app.include_router(webapp.router)
     app.state.services={'creation_service':object()}
     monkeypatch.setattr(webapp,'resolve_webapp_actor',lambda *_:77)
@@ -31,9 +41,9 @@ async def test_each_existing_web_form_rejects_invalid_derived_row_before_command
     create=AsyncMock(side_effect=AssertionError('malformed targets must not reach the command'))
     monkeypatch.setattr(webapp.WebCommandService,'confirm_analyst_recommendation',create)
     order=dict(asset='BTCUSDT',market='Spot',side='LONG',order_type='MARKET',entry=0,
-               stop_loss=0.0001, targets_raw='0.00015@0 0.00@100',idempotency_key='strict-targets-fixture-1')
+               stop_loss=0.0001, targets_raw=raw,idempotency_key='strict-targets-fixture-1')
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
         response=(await client.post(path,json=order)).json()
-    assert response['error']=={'code':'VALIDATION_ERROR','message':'Target 2 must have a positive price and a valid percentage.'}
+    assert response['error']=={'code':'VALIDATION_ERROR','message':message}
     create.assert_not_awaited()
-    assert parse_targets_list(order['targets_raw'].split())==[{'price':Decimal('0.00015'),'close_percent':100.0}]
+    assert parse_targets_list(order['targets_raw'].split())[-1]['close_percent']==100.0

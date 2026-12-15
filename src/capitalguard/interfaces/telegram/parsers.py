@@ -65,6 +65,7 @@ def parse_targets_list(tokens: List[str], *, strict: bool = False) -> List[Dict[
     In strict mode an invalid submitted row must be corrected, never dropped or reallocated.
     """
     parsed_targets = []
+    explicit_share = False
     if not tokens:
         return parsed_targets
         
@@ -75,6 +76,7 @@ def parse_targets_list(tokens: List[str], *, strict: bool = False) -> List[Dict[
         try:
             price_str, close_pct_str = token, "0"
             if '@' in token:
+                explicit_share = True
                 parts = token.split('@', 1)
                 if len(parts) != 2:
                     price_str, close_pct_str = parts[0].strip(), "0"
@@ -104,6 +106,8 @@ def parse_targets_list(tokens: List[str], *, strict: bool = False) -> List[Dict[
             continue
 
     if parsed_targets and all(t["close_percent"] == 0.0 for t in parsed_targets):
+        if strict and explicit_share:
+            raise ValueError("Explicit target percentages require at least one positive share.")
         parsed_targets[-1]["close_percent"] = 100.0
 
     return parsed_targets
