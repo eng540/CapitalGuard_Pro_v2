@@ -9,16 +9,27 @@ pg=$name-pg
 redis=$name-redis
 app=$name-app
 base=20261213b_add_stage_b_progress
+pg_major=${CG_BOOT_POSTGRES_MAJOR:-16}
+expected_revision=${CG_BOOT_EXPECTED_ALEMBIC_HEAD:-20261214d_spot_claim_expiry}
+case "$pg_major" in 15|16|18) ;; *) exit 2 ;; esac
 image_log() { docker logs "$app" --tail 80 || true; }
 cleanup() { docker rm -f "$app" "$pg" "$redis"; docker network rm "$net"; }
 trap cleanup EXIT
 test -z "$(git status --porcelain)"
 docker build --label "org.opencontainers.image.revision=$head" -t "$tag" -f Dockerfile .
 test "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$head"
+if [[ ${CG_BOOT_VERIFY_BACKUP_CLIENTS:-0} == 1 ]]; then
+  docker run --rm --network none --entrypoint sh "$tag" -ec '
+    for major in 15 18; do
+      for tool in pg_dump psql; do
+        "/usr/lib/postgresql/$major/bin/$tool" --version | grep -E "^$tool \(PostgreSQL\) ${major}\."
+      done
+    done'
+fi
 docker network create --internal "$net"
 test "$(docker network inspect "$net" --format '{{.Internal}}')" = true
 # No alternate/default external network is attached and no port is published.
-docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot postgres:16
+docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot "postgres:$pg_major"
 docker run -d --name "$redis" --network "$net" --network-alias redis redis:7-alpine
 for _ in $(seq 1 30); do
   if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d cg_image_boot; then break; fi
@@ -60,6 +71,6 @@ for _ in $(seq 1 85); do if probe >"${RUNNER_TEMP:-/tmp}/cg-image-readiness-$$.l
 probe || { image_log; exit 1; }
 docker exec "$app" sh -c 'test -f /tmp/cg-telegram-stub-getMe && test -f /tmp/cg-telegram-stub-setMyCommands && test ! -e /tmp/cg-unexpected-telegram'
 test "$before" = "$(snapshot)"
-test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = 20261214d_spot_claim_expiry
+test "$(psql -Atc 'SELECT version_num FROM alembic_version')" = "$expected_revision"
 test "$(psql -Atc 'SELECT count(*) FROM native_spot_probe_gate WHERE id=1 AND claim IS NULL AND not_before IS NULL AND claim_expires_at IS NULL')" = 1
-printf 'Exact Dockerfile image %s: entrypoint, migrated rows, /health, /ready; internal Docker network; Telegram stub only.\n' "$head"
+printf 'Exact Dockerfile image %s: entrypoint, migrated PG%s rows and %s, /health, /ready; internal Docker network; Telegram stub only.\n' "$head" "$pg_major" "$expected_revision"

@@ -8,6 +8,7 @@ on:
       - 'tests/test_pg_generated_backup_restore_atomic.py'
       - 'tests/test_backup_secret_safety.py'
       - 'Dockerfile'
+      - 'scripts/verify_core_release_image_boot.sh'
       - '.github/workflows/atomic-generated-backup-restore.yml'
   pull_request:
     paths:
@@ -16,6 +17,7 @@ on:
       - 'tests/test_pg_generated_backup_restore_atomic.py'
       - 'tests/test_backup_secret_safety.py'
       - 'Dockerfile'
+      - 'scripts/verify_core_release_image_boot.sh'
       - '.github/workflows/atomic-generated-backup-restore.yml'
 
 permissions:
@@ -75,3 +77,19 @@ jobs:
           test -n "$cluster_id"
           export CG_TEST_PG_CLUSTER_ID="$cluster_id"
           pytest -q -s tests/test_pg_generated_backup_restore_atomic.py tests/test_backup_secret_safety.py
+
+  backup-core-release-image-boot:
+    name: Generated backup Core image boot / PG15
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CG_BOOT_POSTGRES_MAJOR: '15'
+      CG_BOOT_EXPECTED_ALEMBIC_HEAD: '20261215c_provider_throttle'
+      CG_BOOT_VERIFY_BACKUP_CLIENTS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build actual Core image and boot on internal synthetic PG15
+        run: bash scripts/verify_core_release_image_boot.sh
