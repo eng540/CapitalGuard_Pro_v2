@@ -43,6 +43,7 @@ class CardAction(str, Enum):
     DISMISS = "DISMISS"
     WATCH = "WATCH"
     PERSONAL = "PERSONAL"
+    COMPLETE_SIM = "COMPLETE_SIM"
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,7 @@ _ACTION_LABELS: dict[str, str] = {
     CardAction.PROVIDE_SOURCE.value: "إثبات المصدر",
     CardAction.DISMISS.value: "إلغاء",
     CardAction.WATCH.value: "مراقبة فقط (خارج محفظتي)",
+    CardAction.COMPLETE_SIM.value: "إكمال المحاكاة الآن",
     CardAction.PERSONAL.value: "صفقة شخصية في محفظتي",
 }
 
