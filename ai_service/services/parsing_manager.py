@@ -36,12 +36,13 @@ class ParsingManager:
     يدير دورة حياة تحليل التوصية (بدون اتصال بقاعدة البيانات).
     """
 
-    def __init__(self, user_id: int, text: Optional[str] = None, image_url: Optional[str] = None, ai_only: bool = False, caption: Optional[str] = None):
+    def __init__(self, user_id: int, text: Optional[str] = None, image_url: Optional[str] = None, ai_only: bool = False, caption: Optional[str] = None, historical_study: bool = False):
         self.text = text or ""
         self.image_url = image_url or ""
         self.caption = (caption or "").strip()
         self.user_id = user_id
         self.ai_only = bool(ai_only)
+        self.historical_study = bool(historical_study and ai_only)
         self.model_info: Optional[Dict[str, str]] = None
         self.start_time = time.monotonic()
         self.parser_path_used: str = "failed"
@@ -92,7 +93,11 @@ class ParsingManager:
         if not self.parsed_data:
             log.info(f"User {self.user_id}: Regex failed, falling back to LLM.")
             try:
-                llm_result = await llm_parser.parse_with_llm(self.text)
+                llm_result = await (llm_parser.parse_with_llm(self.text, historical_study=True)
+                                    if self.historical_study else llm_parser.parse_with_llm(self.text))
+                if self.historical_study and isinstance(llm_result, dict) and "__historical_target_observation__" in llm_result:
+                    return {"status": "error", "error_code": "historical_target_observation", "parser_path_used": "llm",
+                            "historical_target_observation": llm_result["__historical_target_observation__"]}
                 if llm_result and llm_result.get("__error_code__"):
                     self.error_code = llm_result["__error_code__"]
                     self.parser_path_used = self.error_code

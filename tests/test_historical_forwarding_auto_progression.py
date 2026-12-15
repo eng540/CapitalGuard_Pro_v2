@@ -669,3 +669,52 @@ def test_duplicate_partial_is_classified_as_partial_not_failed(db_session, caplo
     assert "source_chat_id=-1007001" in caplog.text
     assert "decision=REUSE_OR_REPROCESS" in caplog.text
     assert "replay_status=REPLAY_PARTIAL" in caplog.text
+
+
+def test_admitted_claim_compares_only_to_its_same_study_owner_reviewed_original(db_session):
+    from capitalguard.application.services.historical_claim_comparison import compare_claim_to_reviewed_original
+    from capitalguard.infrastructure.db.repository import UserRepository
+
+    owner = UserRepository(db_session).find_or_create(telegram_id=930401, first_name="Claim review fixture")
+    batch, original, original_revision, projection = _auto_batch(
+        db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
+    )
+    batch.requested_by_user_id = original.forwarding_user_id = owner.id
+    claim = HistoricalForwardReceipt(
+        batch_id=batch.id, forwarding_user_id=owner.id, receiver_chat_id=700, receiver_message_id=7002,
+        source_chat_id=original.source_chat_id, source_message_id=7002, source_message_revision=0,
+        source_origin_type="CHANNEL", source_message_timestamp=SOURCE_TIME + timedelta(minutes=20),
+        raw_text="TP1 hit", content_hash=HistoricalForwardingService._source_content_hash("TP1 hit", {}),
+        validation_status="STAGED", metadata_json={},
+    )
+    db_session.add(claim)
+    db_session.flush()
+    foundation = HistoricalMessageFoundationService()
+    claim_revision = foundation.record_receipt(db_session, receipt=claim)
+    args = dict(receipt=claim, owner_id=owner.id, source_chat_id=original.source_chat_id)
+    assert compare_claim_to_reviewed_original(db_session, **args) == {"status": "ORIGINAL_NOT_VERIFIED"}
+    relation = foundation.propose_relationship(
+        db_session, source_message_id=claim_revision.message_id, target_message_id=original_revision.message_id,
+        relationship_type="CLAIMS_RESULT_FOR", confidence=1, evidence={"method": "fixture reviewed evidence"},
+    )
+    assert compare_claim_to_reviewed_original(db_session, **args) == {"status": "ORIGINAL_NOT_VERIFIED"}
+    foundation.review_relationship(db_session, relationship_id=relation.id, reviewer_user_id=owner.id, status="ACCEPTED")
+    assert compare_claim_to_reviewed_original(db_session, **args) == {"status": "ORIGINAL_COMPARISON_UNAVAILABLE"}
+    # Force the first hit to a later closed candle, not amid the possible entry bar.
+    service = HistoricalForwardingService()
+    bars = [MarketCandle(asset="BTCUSDT", market="Futures", open_time=SOURCE_TIME + timedelta(minutes=i),
+                         open=100, high=111 if i >= 5 else 101, low=99, close=100, volume=1, data_source="FAKE")
+            for i in range(11)]
+    scan = service.auto_progress_canonical_batch(db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10),
+                                                limit=11, provider=FakeProvider(bars))
+    assert projection["status"] == "SUCCESS" and scan["progressed"] == 1
+    result = next(x for x in scan["items"] if x["receipt_id"] == claim.id)
+    run = db_session.scalar(select(HistoricalReplayRun))
+    assert (run.status, run.coverage_status, run.ambiguity_status) == ("COMPLETED", "FULL", "NONE"), run.result_json
+    assert result["claim_comparison"] == {"status": "ORIGINAL_CONFIRMS_TARGET"}, (run.interval, run.dataset_hash, run.result_json)
+    assert len(db_session.scalars(select(HistoricalSignal)).all()) == 1 and claim.evidence_id is None
+    assert compare_claim_to_reviewed_original(db_session, **{**args, "owner_id": owner.id + 1}) is None
+    assert not any("claim_comparison" in x for x in batch.metadata_json["auto_progression"]["items"])
+    claim.raw_text = "Trade closed.\nNet result: +11%"
+    db_session.flush()
+    assert compare_claim_to_reviewed_original(db_session, **args) == {"status": "ORIGINAL_COMPARISON_UNAVAILABLE"}

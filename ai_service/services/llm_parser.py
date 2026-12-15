@@ -90,6 +90,18 @@ it. If the post ALSO writes an entry number (for example "market entry 3000"), k
 set "entry_kind": "MARKET"; a written number is never dropped. The asset, side, stop loss and targets are still required; a missing entry is an error in every other case.
 """
 
+
+HISTORICAL_STUDY_PROMPT = """
+For this historical study request only, a single explicit price entry in an explicitly named venue (SPOT or FUTURES)
+with written direction, named USDT/USDC pair, written target price(s) or targets explicitly stated as unleveraged
+price-move percentages, and genuinely no stop, may instead return this object. Do not use it when the stop is unclear,
+conditional, present, or there is more than one entry. Do not guess missing fields.
+{"historical_target_observation":{"asset":"BTCUSDT","side":"LONG","market":"SPOT","entry":"100",
+ "stop_state":"ABSENT","targets":[{"unit":"PRICE","value":"110"}]}}
+The only allowed target units are PRICE and PRICE_MOVE_PCT. Do not use PRICE_MOVE_PCT for a close allocation,
+leveraged return, or already reported success. Preserve target order and every explicit target.
+"""
+
 def _build_google_payload(text):
     return {
         "contents": [{"parts": [{"text": SYSTEM_PROMPT_TEXT + "\n\nInput Text:\n" + text}]}],
@@ -219,7 +231,7 @@ def _all_null(data: Dict[str, Any]) -> bool:
     return not any(_present(data.get(key)) for key in ("asset", "side", "entry", "stop_loss", "targets"))
 
 
-def _classify_llm_output(raw: str):
+def _classify_llm_output(raw: str, *, historical_study: bool = False):
     """("ok", data) | ("analysis", None) | ("content", None) | ("malformed", None).
     content = the model answered "no signal": plain prose without a JSON object, [], {"error": ...} or an all-null
     object. malformed = text that holds a JSON object that does not parse or breaks the types: the next route answers
@@ -238,6 +250,8 @@ def _classify_llm_output(raw: str):
         return "malformed", None
     if data.get("error"):
         return "content", None
+    if historical_study and set(data) == {"historical_target_observation"} and isinstance(data["historical_target_observation"], dict):
+        return "target_observation", data["historical_target_observation"]
     if data == {"message_kind": "ANALYSIS"}:
         return "analysis", None  # explicit content-only verdict; no trade terms or model prose to pass along
     if _all_null(data):
@@ -250,7 +264,7 @@ def _classify_llm_output(raw: str):
     return ("ok", parsed) if parsed else ("content", None)
 
 
-async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
+async def _parse_with_configured_routes(text: str, *, historical_study: bool = False) -> Optional[Dict[str, Any]]:
     router = get_provider_router()
     rate_limited = False
     malformed_seen = False
@@ -265,17 +279,25 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
         else:
             payload = _build_openai_payload(text, model=route.model)
             payload.update(dict(route.extra_body))
+        if historical_study:
+            if route.protocol == "fal":
+                payload["prompt"] = HISTORICAL_STUDY_PROMPT + "\n" + payload["prompt"]
+            else:
+                payload["messages"][0]["content"] += HISTORICAL_STUDY_PROMPT
         with routed_call(route.timeout):
             success, body, status, _, retry_hint, diag = await _post_with_retries(route.api_url, route.headers(), payload)
         if success:
             raw_text = extract_text_response(body)
-            verdict, parsed = _classify_llm_output(raw_text)
+            verdict, parsed = _classify_llm_output(raw_text, historical_study=historical_study)
             if verdict == "malformed" and (raw_text or "").strip():
                 # A schema-breaking object is never parsed: try the next route. Not a provider failure, so the circuit
                 # is not fed (a 5xx and a bad answer are different things).
                 log.warning("AI text route returned malformed output route=%s status=%s", route.route_name, status)
                 malformed_seen = True
                 continue
+            if verdict == "target_observation":
+                router.record_success(route)
+                return {"__historical_target_observation__": parsed}
             if verdict == "analysis":
                 router.record_success(route)
                 return {"__error_code__": "non_trade_analysis"}
@@ -331,9 +353,9 @@ async def _parse_with_configured_routes(text: str) -> Optional[Dict[str, Any]]:
     return {"__error_code__": "provider_unavailable"}
 
 
-async def parse_with_llm(text: str) -> Optional[Dict[str, Any]]:
+async def parse_with_llm(text: str, *, historical_study: bool = False) -> Optional[Dict[str, Any]]:
     # Router OFF is a hard stop, never permission to use a legacy credential.
     if not router_enabled():
         return {"__error_code__": "provider_unavailable"}
-    result = await _parse_with_configured_routes(text)
+    result = await (_parse_with_configured_routes(text, historical_study=True) if historical_study else _parse_with_configured_routes(text))
     return result if result is not None else {"__error_code__": "provider_unavailable"}

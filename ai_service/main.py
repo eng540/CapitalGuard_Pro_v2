@@ -125,7 +125,8 @@ async def parse_trade_text(request: ParseRequest):
     """
     log.info("Received text parse request user_id=%s chars=%s", request.user_id, len(request.text))
     try:
-        manager = ParsingManager(user_id=request.user_id, text=request.text, ai_only=request.ai_only)
+        manager = ParsingManager(user_id=request.user_id, text=request.text, ai_only=request.ai_only,
+                                 historical_study=request.historical_study)
         result_dict = await manager.analyze()
         
         if result_dict.get("status") == "success":
@@ -163,6 +164,7 @@ async def parse_trade_text(request: ParseRequest):
                 error=result_dict.get("error", "Unknown error"),
                 parser_path_used=result_dict.get("parser_path_used"),
                 error_code=result_dict.get("error_code"),
+                historical_target_observation=(result_dict.get("historical_target_observation") if request.historical_study else None),
             )
 
     except HTTPException:

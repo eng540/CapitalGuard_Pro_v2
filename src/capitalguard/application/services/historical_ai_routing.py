@@ -28,6 +28,7 @@ from capitalguard.application.services.financial_consistency_service import Fina
 
 AI_PARSED = "AI_PARSED"
 NON_SIGNAL = "NON_SIGNAL"
+TARGET_OBSERVATION = "TARGET_OBSERVATION"
 PROVIDER_FAILURE = "PROVIDER_FAILURE"
 
 
@@ -298,6 +299,7 @@ async def route_text_ai_first(
     ai_call: Optional[Callable[[str], Awaitable[dict]]],
     consistency: FinancialConsistencyService | None = None,
     deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS,
+    *, historical_study: bool = False,
 ) -> RoutingDecision:
     """AI-primary routing for historical-intake TEXT, the only reading path (owner direction 2026-11-30: AI first
     for understanding, deterministic engines validate; owner orders 2026-12-02 / 50594998 and 2026-12-05: the local
@@ -343,6 +345,13 @@ async def route_text_ai_first(
             # One message = one recommendation; the handler tells the sender to send them separately. Nothing is saved.
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", local.parser_path, {}, "AI_MULTIPLE_SIGNALS")
         code = str(reply.get("error_code") or "").strip().lower()
+        if reply.get("status") == "error" and not reply.get("data") and code == "historical_target_observation":
+            if historical_study:
+                from .historical_target_study_contract import validate_target_study_candidate
+                verified = validate_target_study_candidate(text, reply.get("historical_target_observation"))
+                if verified is not None:
+                    return RoutingDecision(TARGET_OBSERVATION, True, "PARTIAL", "ai_service", verified)
+            return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_TARGET_STUDY_REVIEW")
         if reply.get("status") == "error" and not reply.get("data") and code == "non_trade_analysis":
             # Positive commentary classification, not an AI/provider failure and never a trade input.
             return RoutingDecision(NON_SIGNAL, False, "UNPARSED", "ai_service", {}, "AI_NON_TRADE_ANALYSIS")
@@ -386,7 +395,7 @@ async def route_text_ai_first(
     return RoutingDecision(AI_PARSED, True, "PARSED", "ai_service", record)
 
 
-def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False) -> Callable[[str], Awaitable[dict]]:
+def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bool = False, *, historical_study: bool = False) -> Callable[[str], Awaitable[dict]]:
     import httpx
 
     async def call(text: str) -> dict:
@@ -395,6 +404,8 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
                 payload = {"text": text, "user_id": user_id}
                 if ai_only:
                     payload["ai_only"] = True  # ai-service skips its regex parser (measurement of AI understanding)
+                if historical_study:
+                    payload["historical_study"] = True
                 response = await client.post(url, json=payload, timeout=timeout)
         except httpx.RequestError as exc:
             raise AiProviderError("transport") from None
@@ -497,7 +508,8 @@ READ_ATTEMPTS = 3
 MIN_REREAD_SECONDS = 8.0
 
 
-async def route_text_ai_first_verified(local, text, ai_call, consistency=None, deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS * 1.6):
+async def route_text_ai_first_verified(local, text, ai_call, consistency=None, deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS * 1.6,
+                                       *, historical_study: bool = False):
     """Ask the AI, then check the reading against the post: every decimal price written in the post must be carried by
     the record. A reading that left one out is asked again (up to READ_ATTEMPTS); the fullest reading is kept. Returns
     (decision, unread) where `unread` lists the numbers still not carried (empty when the reading is complete).
@@ -512,7 +524,8 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
         remaining = deadline_seconds - (_time.monotonic() - started)
         if attempt_no and remaining < MIN_REREAD_SECONDS:
             break  # one shared overall deadline: no new attempt without time to finish it
-        decision = await route_text_ai_first(local, text, ai_call, consistency=consistency, deadline_seconds=max(remaining, 1.0))
+        decision = await route_text_ai_first(local, text, ai_call, consistency=consistency, deadline_seconds=max(remaining, 1.0),
+                                             **({"historical_study": True} if historical_study else {}))
         if decision.outcome != AI_PARSED:
             if best is None or best.outcome != AI_PARSED:
                 best, best_unread = decision, []

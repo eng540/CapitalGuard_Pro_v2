@@ -105,13 +105,35 @@ def _edge_lines(z: dict) -> list:
     return out
 
 
+def _scenario_lines(comparison: Any) -> list:
+    if not isinstance(comparison, dict):
+        return []
+    lines = ["", "<b>سيناريوهات بديلة مستقلة</b> (لا تغيّر نتيجة الحافة)"]
+    labels = {"FIRST": "الأول المكتوب", "MIDDLE": "المنتصف", "LAST": "الأخير المكتوب"}
+    for row in comparison.get("scenarios") or []:
+        case = labels.get(row.get("case"))
+        if case is None:
+            continue
+        status = _STATE_AR.get(row.get("state"), "فات الدخول" if row.get("state") == "MISSED" else "غير قابل للتحقق")
+        r = " · " + _r(row["r_multiple"]) if row.get("r_multiple") is not None else ""
+        lines.append(f"• {case} <code>{_t(row.get('price'))}</code>: {status}{r}")
+    span = comparison.get("r_range")
+    if isinstance(span, dict):
+        lines.append(f"المدى: {_r(span.get('low'))} إلى {_r(span.get('high'))} (R بمخاطرة المنتصف المشتركة)")
+    else:
+        lines.append("المدى غير قابل للتحقق على أساس سوقي مشترك مكتمل.")
+    if comparison.get("evidence_to"):
+        lines.append(f"نهاية نافذة المقارنة: <code>{_t(comparison['evidence_to'])}</code>")
+    return lines
+
+
 def zones_lines(z: Any) -> list:
     if not isinstance(z, dict) or not z:
         return []
     if z.get("mode") == "INDEPENDENT_LEVELS" and z.get("status") == "OK":
         return _independent_lines(z)
     if z.get("mode") == "EDGE_ORDER" and z.get("status") == "OK":
-        return _edge_lines(z)
+        return _edge_lines(z) + _scenario_lines(z.get("scenario_comparison"))
     _hdr = "<b>الدخول: المنطقة أمر واحد</b> (محاكاة: التنفيذ عند أول حافة تُلمس)" if z.get("mode") == "EDGE_ORDER" else "<b>الدخول من ثلاث مناطق</b> (محاكاة، أوزان متساوية (افتراض))"
     status = z.get("status")
     if status in ("UNAVAILABLE", "NO_DATA"):

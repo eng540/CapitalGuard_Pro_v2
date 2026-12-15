@@ -6,6 +6,7 @@ import threading
 import logging
 import os
 import re
+from html import escape
 from collections import Counter
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
@@ -20,7 +21,7 @@ from capitalguard.application.services.frictionless_ingestion_service import (
 )
 from capitalguard.interfaces.telegram.historical_ai_retry import MISFIRE_KWARGS, defer_empty_read, verdict_already_sent, defer_provider_failure, mark_retry_done, register_ai_retry_sweeper
 from capitalguard.application.services.historical_single_truth import single_truth_live, make_reader_call, route_text_single_truth, review_reasons_ar, entry_note_from_record, single_truth_record, RECORD_MODE as _ST_MODE
-from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, RoutingDecision, make_http_ai_call, route_image, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
+from capitalguard.application.services.historical_ai_routing import CHART_LEVELS, NON_SIGNAL, PROVIDER_FAILURE, TARGET_OBSERVATION, RoutingDecision, make_http_ai_call, route_image, route_text_ai_first, route_text_ai_first_verified, NO_LOCAL
 from capitalguard.application.services import market_entry as market_entry_mod
 from capitalguard.application.services.chart_levels_card import chart_levels_allowed_for
 from capitalguard.application.services.historical_ai_shadow import store_record, live_record, make_ai_first_call, gate_ai_decision, WRITTEN
@@ -778,6 +779,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 for item in (auto_progression.get("items") or [])
                 if item.get("receipt_id") is not None
             }
+            target_reports = {key: item["target_study"] for key, item in auto_by_receipt.items() if isinstance(item.get("target_study"), dict)}
+            progression_items = [item for item in progression_items if item.get("receipt_id") not in target_reports]
             for item in extracted_items:
                 receipt_id = item.get("_receipt_id")
                 try:
@@ -800,7 +803,13 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     "REPLAY_FAILED" if auto_progression.get("failed") else
                     "REPLAY_PENDING" if parsed_count else "NOT_PARSED"
                 ),
-                "auto_progression": auto_progression,
+                "auto_progression": {
+                    **{k: v for k, v in auto_progression.items() if k not in ("items", "channel_message_cohort")},
+                    "items": [
+                        {k: v for k, v in item.items() if k not in ("channel_message_classification", "claim_comparison")}
+                        for item in progression_items
+                    ],
+                },
                 "financial_outcome_status": dict(financial_outcome_status),
                 "financial_outcome_warnings": dict(financial_outcome_warnings),
                 "replay_gate_status": dict(replay_gate_status),
@@ -818,6 +827,12 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             metadata["auto_batch_finalized"] = True
             if batch:
                 batch.metadata_json = metadata
+            target_text = "\n\n".join(_target_study_display(report) for report in list(target_reports.values())[:3])
+            if len(target_reports) > 3:
+                target_text += f"\nدراسات أهداف إضافية في السجل: {len(target_reports) - 3}."
+            claim_text = _historical_claim_study_display(auto_by_receipt.values())
+            if target_reports and len(target_reports) == preview.total_records:
+                return target_text + _intake_trace_suffix(getattr(preview, "trace_ref", None)), None
             # The user-facing historical result is informational and direct. Core
             # progression already runs in the background; owner commands must not
             # leak into this card or block the user's result.
@@ -946,7 +961,8 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
                 raise RuntimeError("finalize cancelled after timeout")
             trace_ref = getattr(preview, "trace_ref", None)
             suffix = _intake_trace_suffix(trace_ref)
-            return summary_view.text + suffix, summary_view.reply_markup
+            appendix = "\n\n".join(part for part in (target_text, claim_text) if part)
+            return summary_view.text + ("\n\n" + appendix if appendix else "") + suffix, summary_view.reply_markup
 
     try:
         text, markup = await asyncio.wait_for(asyncio.to_thread(_compute), timeout=FINALIZE_TIMEOUT_SECONDS)
@@ -988,6 +1004,45 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
         _auto_slots(context).pop(batch_id, None)
         if context.user_data.get(AUTO_BATCH_KEY) == batch_id:
             context.user_data.pop(AUTO_BATCH_KEY, None)
+
+
+
+
+def _historical_claim_study_display(items) -> str:
+    rows = []
+    labels = {
+        "ORIGINAL_NOT_VERIFIED": "لا أصل موثّق لهذا الادعاء داخل الدراسة.",
+        "ORIGINAL_COMPARISON_UNAVAILABLE": "الأصل مرتبط، لكن أدلة المقارنة غير كافية أو غير قابلة للمقارنة.",
+        "ORIGINAL_CONFIRMS_TARGET": "تؤيد الأدلة المستقلة من الأصل بلوغ الهدف؛ لا تثبت نسبة عائد معلنة.",
+        "ORIGINAL_DOES_NOT_CONFIRM_TARGET": "أدلة الأصل تثبت إغلاقاً قبل الهدف المعلن.",
+    }
+    for item in items:
+        status = (item.get("claim_comparison") or {}).get("status")
+        if status in labels:
+            rows.append(labels[status])
+    if not rows:
+        return ""
+    lines = ["<b>مقارنة الادعاء بالأصل</b>"] + [f"• {line}" for line in rows[:3]]
+    if len(rows) > 3:
+        lines.append(f"ادعاءات إضافية في الدراسة: {len(rows) - 3}.")
+    return "\n".join(lines)
+
+
+def _target_study_display(report: dict) -> str:
+    lines = ["<b>دراسة الأهداف فقط</b>", "لا وقف مذكور: الخطر غير محدّد. لا تدخل النتيجة في الإصابة الكاملة أو الأداء."]
+    if report.get("entry_price"):
+        lines.append("الدخول المثبت: <code>" + escape(str(report["entry_price"])) + "</code>")
+    if report.get("status") == "ENTRY_NOT_OBSERVED":
+        lines.append("لم يُرصد دخول في النافذة المتاحة.")
+    elif report.get("status") != "MEASURED":
+        lines.append("لا تتوفر أدلة شموع مكتملة تكفي لقياس الأهداف في هذه النافذة.")
+    status = {"OBSERVED": "رُصد الهدف بعد الدخول", "ORDER_UNVERIFIABLE": "ترتيب الدخول والهدف غير مثبت",
+              "NOT_OBSERVED_IN_WINDOW": "لم يُرصد في النافذة", "INVALID_FOR_VERIFIED_FILL": "لا يصلح لسعر الدخول المثبت"}
+    for row in report.get("targets") or []:
+        label = status.get(row.get("status"), "غير قابل للتحقق")
+        price = " <code>" + escape(str(row["price"])) + "</code>" if row.get("price") else ""
+        lines.append("• الهدف " + escape(str(row.get("index"))) + price + ": " + label)
+    return "\n".join(lines)
 
 
 def _json_safe_reading(data) -> dict:
@@ -1328,6 +1383,16 @@ async def direct_historical_forward_handler(
 
     details = _origin_details(message)
     forwarded_input = _forwarded_input(message, user_id=db_user.id, details=details)
+    direct_study_batch = _reusable_auto_batch(context)
+    history_batch = db_session.get(HistoricalImportBatch, direct_study_batch) if direct_study_batch else None
+    history_scope = bool(
+        history_batch and history_batch.requested_by_user_id == db_user.id and history_batch.status == "STAGING"
+        and history_batch.source_kind == HistoricalForwardingService.SOURCE_KIND
+        and (history_batch.metadata_json or {}).get("mode") == "AUTO"
+        and (history_batch.metadata_json or {}).get("source_chat_id") == details["source_chat_id"]
+        and isinstance(details["origin"], MessageOriginChannel)
+        and not (forwarded_input.metadata or {}).get("media")
+    )
     if HistoricalForwardingService().is_finished_single_redelivery(db_session, forwarded_input):
         # A previous SINGLE transaction already owns this exact receiver update.
         # Do not read, stage, finalize or send a second result through Direct.
@@ -1373,8 +1438,9 @@ async def direct_historical_forward_handler(
                 decision = RoutingDecision(PROVIDER_FAILURE, False, "UNPARSED", "ai_service", {}, "AI_PROVIDER_UNAVAILABLE")
                 live_rec = None
             else:
-                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True))
-                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call)
+                _study = {"historical_study": True} if history_scope else {}
+                _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, db_user.id, ai_only=True, **_study))
+                decision, _unread = await route_text_ai_first_verified(NO_LOCAL, forwarded_input.raw_text, _call, **_study)
                 _market_entry = None
                 _d = decision.data if isinstance(decision.data, dict) else {}
                 from capitalguard.application.services.historical_structured_review import source_review
@@ -1404,8 +1470,9 @@ async def direct_historical_forward_handler(
                         await message.reply_text("⚠️ الدخول في الرسالة بالسعر الحالي دون رقم، وتعذّر الحصول على سعر شمعة وقت النشر (الشمعة غير متاحة بعد أو الرمز غير معروف في البورصة). لم تُحفظ توصية ولم تُشغّل محاكاة؛ أعد التوجيه بعد دقيقتين.", reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True))
                         return
                 _text_for_check = market_entry_mod.augmented_text(forwarded_input.raw_text, _market_entry)
-                decision, _contract = gate_ai_decision(decision, _text_for_check, NO_LOCAL)
-                live_rec = live_record(decision, _text_for_check, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
+                if decision.outcome != TARGET_OBSERVATION:
+                    decision, _contract = gate_ai_decision(decision, _text_for_check, NO_LOCAL)
+                    live_rec = live_record(decision, _text_for_check, NO_LOCAL, _model_info, _contract) or {"mode": "AI_FIRST", "needs_review": True}
                 if _market_entry:
                     live_rec["market_entry"] = _market_entry
                 elif decision.stage and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
@@ -1600,6 +1667,28 @@ async def direct_historical_forward_handler(
         market_data_available=market_data_available, market_snapshot_time=market_snapshot_time,
     )
     if not created:
+        return
+    if decision is not None and decision.outcome == TARGET_OBSERVATION:
+        from capitalguard.application.services.historical_channel_classification import TARGET_STUDY
+        from capitalguard.application.services.historical_target_study_contract import validate_target_study_candidate
+        confirmed = validate_target_study_candidate(forwarded_input.raw_text, decision.data)
+        if (not history_scope or batch.id != direct_study_batch or receipt.validation_status != "STAGED"
+                or receipt.forwarding_user_id != db_user.id or receipt.source_chat_id != details["source_chat_id"]
+                or confirmed is None):
+            raise HistoricalSignalValidationError("Target observation study scope could not be verified")
+        receipt.validation_status = TARGET_STUDY
+        receipt.metadata_json = dict(receipt.metadata_json or {}, target_observation_terms=confirmed,
+                                     channel_message_classification={
+                                         "kind": "PERCENT_TARGET" if any(t["unit"] == "PRICE_MOVE_PCT" for t in confirmed["targets"])
+                                         else "NO_STATED_STOP",
+                                     })
+        db_session.flush()
+
+        async def present_target_study():
+            await _queue_direct_intake_result(context, message, batch.id)
+
+        if not queue_telegram_after_commit(db_session, present_target_study):
+            await present_target_study()
         return
     if decision is not None and decision.stage and decision.data and getattr(receipt, "id", None):
         reading = _json_safe_reading(decision.data)
