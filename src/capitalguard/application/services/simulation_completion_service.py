@@ -23,7 +23,10 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 
 from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError, HistoricalValidationReason
-from capitalguard.infrastructure.db.models import HistoricalCompletionAttempt, HistoricalSignal, HistoricalSignalEvent
+from capitalguard.infrastructure.db.models import (
+    HistoricalCompletionAttempt, HistoricalMessageRevision, HistoricalRecommendationDraft,
+    HistoricalSignal, HistoricalSignalEvent, HistoricalSignalMaterialization,
+)
 
 log = logging.getLogger(__name__)
 
@@ -108,13 +111,13 @@ class SimulationCompletionService:
                 .group_by(HistoricalCompletionAttempt.signal_id)
             ).all()
             exhausted = {signal_id for signal_id, count in rows if count >= ATTEMPT_LIMIT_24H}
-        candidates = session.execute(
-            select(HistoricalSignal, entry_rejected_clause(HistoricalSignal.id))
+        candidates = session.scalars(
+            select(HistoricalSignal).where(~entry_rejected_clause(HistoricalSignal.id))
             .order_by(HistoricalSignal.id.desc()).limit(CANDIDATE_POOL)
         ).all()
         picked, unproven = [], []
-        for signal, rejected in candidates:
-            if rejected or signal.id in exhausted:
+        for signal in candidates:
+            if signal.id in exhausted:
                 continue
             events = self._events(session, signal.id)
             if _terminal_reached(events, len(signal.targets or [])):
@@ -128,6 +131,47 @@ class SimulationCompletionService:
             if len(picked) >= cap:
                 break
         return picked, unproven
+
+    def _has_explicit_market_at_decision(self, session, signal, market):
+        """Verify the original source revision, not a current market column or an inferred label."""
+        from .claimed_post_time import SOURCE_FORWARD
+        from .historical_ai_first_adapter import stated_market
+
+        root, revision, draft = HistoricalSignalMaterialization, HistoricalMessageRevision, HistoricalRecommendationDraft
+        roots = session.execute(
+            select(root, revision, draft)
+            .join(revision, revision.id == root.revision_id).join(draft, draft.id == root.draft_id)
+            .where(root.signal_id == signal.id, root.related_materialization_id.is_(None)).limit(2)
+        ).all()
+        if len(roots) != 1:
+            return False
+        original, source, accepted = roots[0]
+        decision = self.replay._utc(signal.decision_timestamp)
+        provenance = original.provenance_json
+        if (original.evidence_id != signal.evidence_id or source.evidence_id != signal.evidence_id
+                or accepted.revision_id != source.id or accepted.status != 'ACCEPTED'
+                or accepted.draft_kind != 'NEW_RECOMMENDATION' or original.materialization_kind != 'NEW_RECOMMENDATION'
+                or source.revision_number != 1 or source.source_timestamp is None
+                or self.replay._utc(source.source_timestamp) != decision
+                or self.replay._utc(original.source_timestamp) != decision
+                or (source.source_edit_date is not None and self.replay._utc(source.source_edit_date) > decision)
+                or not isinstance(provenance, dict) or provenance.get('decision_time_source') != SOURCE_FORWARD):
+            return False
+        chain = accepted.evidence_chain_json
+        projection = chain.get('semantic_materialization') if isinstance(chain, dict) else None
+        if not isinstance(projection, dict) or projection.get('status') != 'SUCCESS':
+            return False
+        resolution, canonical = projection.get('market_resolution'), projection.get('canonical')
+        if (not isinstance(resolution, dict) or not isinstance(canonical, dict)
+                or resolution.get('source') != 'EXPLICIT' or resolution.get('stated_in') not in ('TEXT', 'CAPTION')
+                or resolution.get('note') or projection.get('conflicting_fields')
+                or 'market' in (projection.get('image_disagreement') or [])
+                or str(resolution.get('value') or '').upper() != market
+                or str(canonical.get('market') or '').upper() != market):
+            return False
+        # The projection is not authority by itself. The immutable source text on that exact
+        # original revision must independently name this one market, not both or neither.
+        return stated_market(source.raw_text) == market
 
     @staticmethod
     def _allows_spot_fallback(signal, market):
@@ -250,7 +294,8 @@ class SimulationCompletionService:
                     fetched_at=now, initial_state=state,
                 )
         except HistoricalSignalValidationError as exc:
-            if exc.reason is not HistoricalValidationReason.ENTRY_IMPLAUSIBLE or not proven_series:
+            if (exc.reason is not HistoricalValidationReason.ENTRY_IMPLAUSIBLE or not proven_series
+                    or not self._has_explicit_market_at_decision(session, signal, market)):
                 raise
             # Undo evaluator work, keep the outer signal lock, then commit only the fixed audit
             # outcome with the existing caller's transaction. No candle, execution or ranking event.

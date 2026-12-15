@@ -2154,9 +2154,15 @@ async def _complete_sim_press(query, context, db_session, db_user, batch_id: int
         await query.answer("تعذر إكمال المحاكاة الآن", show_alert=True)
         return
     batch.metadata_json = {**metadata, "complete_sim_result": {**result, "at": now.isoformat()}}
-    # no explicit commit: the uow_transaction decorator commits this handler's transaction, so the new
-    # simulation events and the press record land in one commit (the same pattern as mark_retry_done).
-    await query.answer(_complete_sim_result_text(result), show_alert=True)
+    # A staged result is not an outcome the owner can rely on yet. The existing UoW
+    # commits the simulation and the press record together before presenting either.
+    text = _complete_sim_result_text(result)
+
+    async def acknowledge():
+        await query.answer(text, show_alert=True)
+
+    if not queue_telegram_after_commit(db_session, acknowledge):
+        raise RuntimeError("Q9 completion result cannot be presented before commit")
 
 
 async def _watch_press(query, context, db_session, db_user, batch_id: int) -> None:
