@@ -47,10 +47,12 @@ class HistoricalProviderThrottled(HistoricalMarketProviderError):
     requested wait in seconds; never retried in-process. The shared durable gate
     (ProviderThrottleStore) owns the wait across workers and restarts."""
 
-    def __init__(self, message: str, *, retry_after: float | None = None, from_shared_gate: bool = False):
+    def __init__(self, message: str, *, retry_after: float | None = None, from_shared_gate: bool = False,
+                 gate_unavailable: bool = False):
         super().__init__(message)
         self.retry_after = retry_after
         self.from_shared_gate = from_shared_gate
+        self.gate_unavailable = gate_unavailable
 
 
 _THROTTLE_STORE = None
@@ -128,8 +130,15 @@ class BinanceClient:
         return decimal
 
     def _gate_check(self, operation: str) -> None:
-        """Refuse to start a request while the shared gate is active: zero outbound calls."""
-        remaining = _throttle_store().remaining_seconds()
+        """Refuse to start a request while the shared gate is active - and refuse blind sends when
+        the cooldown state itself is unreadable: zero outbound calls either way (fail closed)."""
+        from capitalguard.infrastructure.market.provider_throttle import ProviderThrottleUnavailable
+        try:
+            remaining = _throttle_store().remaining_seconds()
+        except ProviderThrottleUnavailable as exc:
+            raise HistoricalProviderThrottled(
+                f"{operation} deferred: provider throttle state unavailable",
+                retry_after=None, from_shared_gate=True, gate_unavailable=True) from exc
         if remaining is not None:
             raise HistoricalProviderThrottled(
                 f"{operation} deferred: provider throttle active", retry_after=remaining, from_shared_gate=True)
@@ -141,7 +150,15 @@ class BinanceClient:
             try:
                 seconds = max(0.0, float(retry_after_header))
             except ValueError:
-                seconds = None
+                try:   # HTTP-date form (RFC 9110): absolute, so no local-clock ambiguity
+                    from email.utils import parsedate_to_datetime
+                    parsed = parsedate_to_datetime(retry_after_header.strip())
+                    if parsed is not None:
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        seconds = max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+                except (TypeError, ValueError, OverflowError):
+                    seconds = None
         if seconds is None:
             seconds = self._retry_delay(attempt)   # same value the old path would have slept; never shorter
         try:

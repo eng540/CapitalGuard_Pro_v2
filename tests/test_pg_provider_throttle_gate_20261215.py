@@ -4,6 +4,10 @@ Proves: a recorded wait survives into a NEW store instance and a new session (re
 other worker); the gate moves only forward; an expired gate reopens traffic; the sweep
 defers a throttled group with ZERO outbound requests and no attempt ledgered.
 """
+import os
+import subprocess
+import sys
+import threading
 from datetime import datetime, timedelta, timezone
 
 from capitalguard.application.services.simulation_completion_service import SimulationCompletionService
@@ -77,3 +81,47 @@ def test_throttled_fetch_raises_typed_error_with_remaining_wait(s, factory, monk
         raise AssertionError("expected HistoricalProviderThrottled")
     except HistoricalProviderThrottled as exc:
         assert exc.from_shared_gate and 0 < exc.retry_after <= 120
+
+
+def test_concurrent_throttle_writes_never_error_and_stay_forward_only(s, factory):
+    _clear_gate(s)
+    results, errors = [], []
+
+    def write(seconds, reason):
+        try:
+            store = ProviderThrottleStore(clock=lambda: NOW, session_factory=factory)
+            results.append(store.record_wait(seconds, reason))
+        except Exception as exc:   # pragma: no cover - assertion path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=write, args=(300, "HTTP 418")),
+               threading.Thread(target=write, args=(60, "HTTP 429"))]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert errors == [] and len(results) == 2
+    # Each writer returns its own commit-time view; the durable invariant is the final gate:
+    gate = s.query(ProviderThrottle).one()
+    assert gate.not_before.astimezone(timezone.utc) == NOW + timedelta(seconds=300)   # max wins
+
+
+def test_wait_is_observed_by_an_actual_separate_process(s, factory):
+    _clear_gate(s)
+    # Real wall-clock wait so a genuinely separate python process (default store, own engine
+    # from DATABASE_URL) observes it: the restart case with no shared memory at all.
+    ProviderThrottleStore(session_factory=factory).record_wait(600, "HTTP 429")
+    env = dict(os.environ)
+    env["DATABASE_URL"] = os.environ["CG_TEST_PG_URL"]
+    env["PYTHONPATH"] = "src"
+    code = (
+        "import capitalguard.application.services.trade_service; "   # app import order avoids a package cycle
+        "from capitalguard.infrastructure.market.provider_throttle import ProviderThrottleStore; "
+        "u = ProviderThrottleStore().throttled_until(); "
+        "print(u.isoformat() if u else 'NONE')"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=os.getcwd(), env=env,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr[-500:]
+    observed = out.stdout.strip()
+    assert observed != "NONE"
+    remaining = (datetime.fromisoformat(observed) - datetime.now(timezone.utc)).total_seconds()
+    assert 550 < remaining <= 600

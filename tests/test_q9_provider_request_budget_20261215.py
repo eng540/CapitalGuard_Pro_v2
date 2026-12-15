@@ -143,6 +143,101 @@ def test_429_without_retry_after_records_the_same_wait_the_old_path_would_sleep(
     assert len(h.calls) == 1 and len(gate.records) == 1 and gate.records[0][1] == "HTTP 429"
 
 
+def test_http_date_retry_after_is_parsed_as_an_absolute_time(monkeypatch):
+    import email.utils, time as _time
+    future = email.utils.formatdate(_time.time() + 600, usegmt=True)
+    client, h, gate = _client(monkeypatch, [_Response(429, retry_after=future)])
+    with pytest.raises(HistoricalProviderThrottled) as err:
+        client.get_historical_ohlcv(symbol="BTCUSDT", interval="1m", start=T0, end=T0 + M, market="FUTURES")
+    assert 580 < err.value.retry_after <= 600 and gate.records and gate.records[0][0] > 580
+
+
+def test_unparseable_retry_after_falls_back_to_the_computed_delay(monkeypatch):
+    # Garbage Retry-After never crashes and never shortens the wait: the same computed delay
+    # the old path would have slept is recorded instead.
+    client, h, gate = _client(monkeypatch, [_Response(429, retry_after="not-a-date")])
+    with pytest.raises(HistoricalProviderThrottled) as err:
+        client.get_historical_ohlcv(symbol="BTCUSDT", interval="1m", start=T0, end=T0 + M, market="FUTURES")
+    assert 0 < err.value.retry_after <= 30.0 and len(gate.records) == 1
+
+
+def test_unreadable_cooldown_state_blocks_sends_fail_closed(monkeypatch):
+    from capitalguard.infrastructure.market.provider_throttle import ProviderThrottleUnavailable
+
+    class _UnavailStore(_FakeStore):
+        def remaining_seconds(self):
+            raise ProviderThrottleUnavailable("db down")
+
+    client, h, _gate = _client(monkeypatch, [_Response(200, _page(T0, 1))], store=_UnavailStore())
+    with pytest.raises(HistoricalProviderThrottled) as err:
+        client.get_historical_ohlcv(symbol="BTCUSDT", interval="1m", start=T0, end=T0 + M, market="FUTURES")
+    assert err.value.gate_unavailable and len(h.calls) == 0   # no blind send without cooldown state
+
+
+def test_unpersisted_wait_is_still_honored_by_the_observing_process(monkeypatch):
+    # Durable write fails -> the process that saw the 429 keeps the wait locally and defers
+    # its own later requests; other workers cannot be promised (documented bound).
+    import capitalguard.infrastructure.market.provider_throttle as throttle_module
+    from capitalguard.infrastructure.market.provider_throttle import ProviderThrottleStore
+
+    throttle_module._LOCAL_NOT_BEFORE = None
+
+    class _StubQuery:
+        def filter(self, *a): return self
+        def with_for_update(self, *a): return self
+        def one_or_none(self): return None
+
+    class _StubSession:
+        def query(self, *a): return _StubQuery()      # reads succeed: no gate row
+        def get(self, *a): return None
+        def add(self, *a): pass
+        def commit(self): raise RuntimeError("db down")   # writes fail
+        def rollback(self): pass
+        def close(self): pass
+
+    from contextlib import contextmanager
+    @contextmanager
+    def stub_session():
+        yield _StubSession()
+
+    real_store = ProviderThrottleStore()
+    monkeypatch.setattr(real_store, "_session", stub_session)
+    monkeypatch.setattr(client_module, "_throttle_store", lambda: real_store)
+    try:
+        harness = _Harness(monkeypatch, [_Response(429, retry_after=120), _Response(200, _page(T0, 1))])
+        client = BinanceClient()
+        with pytest.raises(HistoricalProviderThrottled) as err:
+            client.get_historical_ohlcv(symbol="BTCUSDT", interval="1m", start=T0, end=T0 + M, market="FUTURES")
+        assert err.value.retry_after == 120.0
+        with pytest.raises(HistoricalProviderThrottled) as err2:
+            client.get_historical_ohlcv(symbol="BTCUSDT", interval="1m", start=T0, end=T0 + M, market="FUTURES")
+        assert err2.value.from_shared_gate and not err2.value.gate_unavailable
+        assert len(harness.calls) == 1   # only the first request crossed; the wait holds locally
+    finally:
+        throttle_module._LOCAL_NOT_BEFORE = None
+
+
+def test_gate_write_failure_still_defers_with_the_full_wait(monkeypatch):
+    class _BrokenStore(_FakeStore):
+        def record_wait(self, seconds, reason):
+            raise RuntimeError("db down")
+
+    client, h, _gate = _client(monkeypatch, [_Response(429, retry_after=120)], store=_BrokenStore())
+    with pytest.raises(HistoricalProviderThrottled) as err:
+        client.get_historical_ohlcv(symbol="BTCUSDT", interval="1m", start=T0, end=T0 + M, market="FUTURES")
+    assert err.value.retry_after == 120.0 and len(h.calls) == 1   # the wait is not lost with the store
+
+
+def test_preflight_to_send_race_is_bounded_to_the_in_flight_request(monkeypatch):
+    # The gate check and the send are not atomic: a throttle can land in between. The one
+    # in-flight request then answers 429, records the full wait, and defers - at most one
+    # request ever crosses the race window, and no in-process retry follows it.
+    client, h, gate = _client(monkeypatch, [_Response(429, retry_after=90)])
+    with pytest.raises(HistoricalProviderThrottled):
+        client.get_historical_ohlcv(symbol="BTCUSDT", interval="1m", start=T0, end=T0 + M, market="FUTURES")
+    assert len(h.calls) == 1 and h.sleeps == [] and gate.records == [(90.0, "HTTP 429")]
+
+
 def test_timeout_storm_retries_then_raises_typed_error(monkeypatch):
     client, h, _gate = _client(monkeypatch, [requests.Timeout("t")] * 5)
     with pytest.raises(HistoricalMarketProviderError, match="Timeout"):
