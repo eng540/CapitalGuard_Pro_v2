@@ -190,3 +190,44 @@ def test_plan_dashboard_names_the_observation_time_and_never_guesses_a_naive_one
     assert f"رُصد {aware.strftime('%H:%M:%S UTC')}" in line
     naive = _rec(live_price=101.0, live_price_observed_at=datetime(2026, 12, 16, 5, 0, 0))
     assert 'رُصد' not in ui._build_plan_status_dashboard(naive, None)
+
+
+@pytest.mark.asyncio
+async def test_invalidated_pending_rec_is_not_shown_as_a_closed_trade():
+    invalidated = _rec(status='CLOSED', exit_price=None,
+                       events=[SimpleNamespace(event_type='INVALIDATED')])
+    card = await ui.build_trade_card_text(invalidated, 'Bot')
+    assert 'CANCELLED BEFORE ACTIVATION' in card
+    assert 'TRADE CLOSED' not in card and 'Exit:' not in card and 'غير متاح' not in card
+
+
+def test_plan_dashboard_marks_invalidation_as_cancelled_before_activation():
+    rec = _rec(status='CLOSED', live_price=None,
+               events=[SimpleNamespace(event_type='INVALIDATED')])
+    line = ui._build_plan_status_dashboard(rec, None)
+    assert 'أُلغيت قبل التفعيل' in line and 'أُغلقت' not in line
+
+
+@pytest.mark.asyncio
+async def test_pending_cancelled_keeps_its_existing_label():
+    cancelled = await ui.build_trade_card_text(_rec(status='CLOSED', exit_price=None,
+                    events=[SimpleNamespace(event_type='PENDING_CANCELLED')]), 'Bot')
+    assert 'CANCELLED BEFORE ACTIVATION' in cancelled and 'Exit:' not in cancelled
+
+
+@pytest.mark.asyncio
+async def test_invalidated_but_finally_closed_trade_keeps_its_result():
+    closed = _rec(status='CLOSED', exit_price=Decimal('92'), events=[
+        SimpleNamespace(event_type='INVALIDATED'),
+        SimpleNamespace(event_type='FINAL_CLOSE', event_data={'price': 92.0, 'reason': 'SL_HIT', 'mode': 'LEGACY'}),
+    ])
+    card = await ui.build_trade_card_text(closed, 'Bot')
+    assert 'TRADE CLOSED' in card and 'CANCELLED BEFORE ACTIVATION' not in card
+    assert 'Exit: <code>92.000</code>' in card
+
+
+def test_invalidation_with_activation_or_exit_price_is_never_mislabeled():
+    for events in ([SimpleNamespace(event_type='INVALIDATED'), SimpleNamespace(event_type='ACTIVATED')],
+                   [SimpleNamespace(event_type='INVALIDATED')]):
+        rec = _rec(status='CLOSED', exit_price=Decimal('92'), events=events)
+        assert ui._terminated_before_entry(rec) is False
