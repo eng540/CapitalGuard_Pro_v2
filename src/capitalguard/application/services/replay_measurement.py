@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Iterable, Sequence
 
+from capitalguard.domain.result_contract import measurement_contract
+
 Q = Decimal("0.01")
 
 
@@ -83,6 +85,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                            "risk_pct": _str(risk / levels.entry * 100) if levels.entry else None}
     if entry_ev is None:
         out.update(status="NOT_ENTERED", targets=[], timeline=[], ambiguous=any(e[0] == "AMBIGUOUS" for e in evs))
+        out["result_contract"] = measurement_contract(out)
         return out
     entry_time = entry_ev[1]
     entry_price = entry_ev[2] or levels.entry
@@ -133,9 +136,14 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             legs.append((w, price)); weights += w
         if stop_ev and weights < 1:
             legs.append((Decimal(1) - weights, stop_ev[1])); weights = Decimal(1)
+        realized_share = weights   # PR A: share of the original position actually closed (targets, then the stop top-up)
         if status != "OPEN" or weights > 0:
             pnl_pct = sum(w * sign * (p - entry_price) / entry_price * 100 for w, p in legs)
             r_mult = sum(w * sign * (p - entry_price) / risk for w, p in legs)
+            # PR A: a partial result declares its residual; a closed position has none.
+            residual_share = (Decimal(1) - realized_share) if status == "OPEN" else Decimal(0)
+            out["realized_pct"] = _str(realized_share * 100)
+            out["residual_pct"] = _str(residual_share * 100)
             if status == "OPEN":
                 out["pnl_note"] = "REALIZED_PART_ONLY"
     first_tp_min = min((_minutes(entry_time, h[0]) for h in hits.values() if h[0]), default=None)
@@ -176,6 +184,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                    mfe_time=mfe_t.isoformat(), mae_time=mae_t.isoformat(), candles_used=used)
     else:
         out.update(mfe_pct=None, mae_pct=None, mfe_r=None, mae_r=None, candles_used=0)
+    out["result_contract"] = measurement_contract(out)
     return out
 
 

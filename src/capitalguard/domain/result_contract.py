@@ -1,0 +1,203 @@
+"""PR A (owner directive Telegram 153857997, 2026-12-16): the single Core result contract.
+
+One contract for the simulation card and for aggregated performance. Core alone computes and
+aggregates; Telegram, the channel and Web render these values with their unit, denominator and
+basis (owner control 1: no parallel implementation, no second display engine, no duplicated
+financial arithmetic in an interface). The rules encoded here (owner controls 2 and 3):
+
+- a ratio is never emitted without its denominator and its named scope;
+- a measured 0 is BREAKEVEN, a real value: never "unavailable" and never a LOSS;
+- "no result" is None, never a silent 0; a missing price is unavailable, not 0;
+- unknown exit shares: no total return, no R, and an equal split never enters the official
+  result, the summary or R (it may only appear later as an explicitly labeled separate scenario);
+- a partial result declares its residual; a partial R is flagged, never shown as total;
+- "net after costs" is allowed only when costs were actually computed;
+- the close reason (why the trade ended) is separate from the sign of the measured result:
+  "closed by stop" can carry a positive net, and says nothing about the sign by itself;
+- DECLARED (what the source stated) and MEASURED (what the engine recomputed) are both carried;
+  they are not called contradictory until they share one basis.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+from enum import Enum
+from typing import Any, Mapping, Optional
+
+CONTRACT_VERSION = "A1"
+Q2 = Decimal("0.01")
+
+
+class ResultUnit(str, Enum):
+    PRICE_RETURN_PCT = "PRICE_RETURN_PCT"  # unleveraged price return; never a capital/portfolio return
+    R_MULTIPLE = "R_MULTIPLE"              # multiples of the initial stored risk of the same scope
+
+
+class ResultBasis(str, Enum):
+    MEASURED = "MEASURED"                  # recomputed from stored engine events
+    DECLARED = "DECLARED"                  # what the source itself stated
+    WEIGHTED_EXITS = "WEIGHTED_EXITS"      # stored row, volume-weighted exits
+    LEGACY_LAST_EXIT = "LEGACY_LAST_EXIT"  # stored legacy row, last exit only
+    EXITS_INCOMPLETE = "EXITS_INCOMPLETE"  # stored row, exits known incomplete
+
+
+class CloseReason(str, Enum):
+    TARGETS = "TARGETS"
+    STOP = "STOP"
+    EXPIRED = "EXPIRED"
+    MANUAL = "MANUAL"
+    OPEN = "OPEN"
+    NOT_ENTERED = "NOT_ENTERED"
+    UNKNOWN = "UNKNOWN"
+
+
+class Availability(str, Enum):
+    MEASURED = "MEASURED"                            # a real value exists (a measured 0 included)
+    PARTIAL_REALIZED_ONLY = "PARTIAL_REALIZED_ONLY"  # realized legs only; residual declared alongside
+    NOT_ENTERED = "NOT_ENTERED"                      # never activated: no result, not 0
+    SHARES_UNKNOWN = "SHARES_UNKNOWN"                # exit shares not stated: no total return, no R
+    SHARES_INVALID = "SHARES_INVALID"                # stated shares not a clean 100%: refuse to invent
+    NO_RESULT = "NO_RESULT"                          # unavailable; never rendered as 0
+
+
+class ResultSign(str, Enum):
+    WIN = "WIN"
+    LOSS = "LOSS"
+    BREAKEVEN = "BREAKEVEN"
+    NONE = "NONE"
+
+
+def classify_sign(value: Optional[Decimal]) -> ResultSign:
+    """The only sign classifier under the contract. A measured 0 is BREAKEVEN, never a LOSS; None has no sign."""
+    if value is None:
+        return ResultSign.NONE
+    if value > 0:
+        return ResultSign.WIN
+    if value < 0:
+        return ResultSign.LOSS
+    return ResultSign.BREAKEVEN
+
+
+def may_label_net_after_costs(costs_included: bool) -> bool:
+    """"Net after costs" is allowed only when costs were actually computed. Nothing here ever computes them."""
+    return costs_included is True
+
+
+def _dec(value: Any) -> Optional[Decimal]:
+    if value is None or value == "":
+        return None
+    try:
+        return Decimal(str(value).replace(",", ""))
+    except Exception:  # noqa: BLE001 - malformed input is unavailable, never a crash
+        return None
+
+
+def _qs(value: Optional[Decimal]) -> Optional[str]:
+    return None if value is None else str(value.quantize(Q2))
+
+
+_STATUS_TO_CLOSE_REASON = {
+    "CLOSED_STOP": CloseReason.STOP,
+    "CLOSED_TARGETS": CloseReason.TARGETS,
+    "OPEN": CloseReason.OPEN,
+    "NOT_ENTERED": CloseReason.NOT_ENTERED,
+}
+
+
+def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping[str, Any]] = None, *,
+                         scope: str = "SIMULATION", market: Optional[str] = None) -> dict:  # noqa: C901 - one flat mapping
+    """Map one replay-measurement result dict onto the contract. Read-only: nothing in the
+    measurement is changed, recomputed differently, or smoothed. `claim` (what the source stated)
+    is carried next to the measured value under its own basis; the two are not judged here."""
+    status = str(measurement.get("status") or "")
+    pnl = _dec(measurement.get("pnl_pct"))
+    r_mult = _dec(measurement.get("r_multiple"))
+    note = measurement.get("pnl_note")
+    notes: list[str] = []
+    any_hit = any(t.get("hit") for t in measurement.get("targets") or [])
+
+    if status == "NOT_ENTERED":
+        availability = Availability.NOT_ENTERED
+    elif note == "SHARES_INVALID":
+        availability = Availability.SHARES_INVALID
+    elif pnl is None and (status in {"CLOSED_STOP", "CLOSED_TARGETS"} or any_hit):
+        availability = Availability.SHARES_UNKNOWN  # legs exist but their shares were never stated
+    elif pnl is None and status == "OPEN":
+        availability = Availability.NO_RESULT
+        notes.append("OPEN_NO_REALIZED_LEGS")
+    elif pnl is None:
+        availability = Availability.NO_RESULT
+    elif status == "OPEN" or note == "REALIZED_PART_ONLY":
+        availability = Availability.PARTIAL_REALIZED_ONLY
+        notes.append("REALIZED_PART_ONLY")
+    else:
+        availability = Availability.MEASURED
+
+    close_reason = _STATUS_TO_CLOSE_REASON.get(status, CloseReason.UNKNOWN)
+    realized = _dec(measurement.get("realized_pct"))
+    residual = _dec(measurement.get("residual_pct"))
+
+    r_block: Optional[dict[str, Any]] = None
+    if r_mult is not None:
+        # R exists only because the scope has a stored, comparable initial risk; a partial R is
+        # flagged so it can never be shown as a total R.
+        r_block = {"value": _qs(r_mult), "unit": ResultUnit.R_MULTIPLE.value,
+                   "partial": availability == Availability.PARTIAL_REALIZED_ONLY}
+
+    declared: Optional[dict[str, Any]] = None
+    if claim:
+        declared = {"final": claim.get("final"), "stated_pct": claim.get("stated_pct"),
+                    "basis": ResultBasis.DECLARED.value,
+                    "comparison": None}  # no verdict before declared and measured share one basis
+
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "value": _qs(pnl),
+        "unit": ResultUnit.PRICE_RETURN_PCT.value,
+        "availability": availability.value,
+        "denominator": 1 if availability not in {Availability.NOT_ENTERED, Availability.NO_RESULT} else 0,
+        "scope": scope,
+        "basis": ResultBasis.MEASURED.value,
+        "sign": classify_sign(pnl).value,
+        "close_reason": close_reason.value,
+        "realized_pct": _qs(realized),
+        "residual_pct": _qs(residual),
+        "r_multiple": r_block,
+        "costs_included": False,
+        "net_after_costs_label_allowed": may_label_net_after_costs(False),
+        "declared": declared,
+        "market": market,
+        "notes": notes,
+    }
+
+
+def aggregation_contract(*, scope: str, total: int, winning: int, losing: int, breakeven: int,
+                         aggregate: Optional[Decimal], weighted: int, legacy: int, incomplete: int) -> dict:
+    """The aggregate basis for one named scope. The headline number is the additive sum of
+    closed-trade unleveraged price returns over an explicit denominator - never a capital or
+    portfolio return - and the basis mix of the rows behind it is stated, never hidden."""
+    total = int(total or 0)
+    winning, losing, breakeven = int(winning or 0), int(losing or 0), int(breakeven or 0)
+    weighted, legacy, incomplete = int(weighted or 0), int(legacy or 0), int(incomplete or 0)
+    if total > 0 and aggregate is not None:
+        availability = Availability.MEASURED
+        value = _qs(_dec(aggregate))
+    else:
+        availability = Availability.NO_RESULT  # an empty scope is "no sample", never 0%
+        value = None
+    win_rate = (Decimal(winning) / Decimal(total) * 100) if total > 0 else None
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "kind": "SUM_OF_TRADE_PRICE_RETURNS",
+        "value": value,
+        "unit": ResultUnit.PRICE_RETURN_PCT.value,
+        "availability": availability.value,
+        "denominator": total,
+        "scope": scope,
+        "not_capital_return": True,
+        "counts": {"winning": winning, "losing": losing, "breakeven": breakeven},
+        "basis_mix": {ResultBasis.WEIGHTED_EXITS.value: weighted,
+                      ResultBasis.LEGACY_LAST_EXIT.value: legacy,
+                      ResultBasis.EXITS_INCOMPLETE.value: incomplete},
+        "win_rate_pct": {"value": _qs(win_rate), "numerator": winning, "denominator": total},
+    }
