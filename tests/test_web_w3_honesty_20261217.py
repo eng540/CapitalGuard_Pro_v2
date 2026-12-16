@@ -34,3 +34,18 @@ def test_spot_never_carries_leverage_and_invalid_values_are_refused():
     for bad in ("0", "126", "2.5", "x"):
         with pytest.raises(RecommendationValidationError):
             web._web_recommendation_from_payload(_payload(leverage=bad))
+
+
+def test_display_leverage_is_futures_only_never_a_placeholder():
+    from types import SimpleNamespace as NS
+    assert web._display_leverage(NS(market="Futures", leverage_x=10)) == 10
+    assert web._display_leverage(NS(market="Spot", leverage_x=10)) is None  # legacy Spot row must not show leverage
+    assert web._display_leverage(NS(market="Futures", leverage_x=None)) is None
+    assert web._display_leverage(NS(market="Futures")) is None
+    assert web._display_leverage(NS(market="Futures", leverage_x=True)) is None
+
+
+def test_no_legacy_placeholder_or_internal_error_text_remains():
+    import inspect
+    src = inspect.getsource(web)
+    assert '"20x"' not in src and "Internal error (" not in src

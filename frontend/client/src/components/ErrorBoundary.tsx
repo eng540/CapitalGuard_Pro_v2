@@ -32,7 +32,7 @@ class ErrorBoundary extends Component<Props, State> {
             />
 
             <h2 className="text-xl mb-4">حدث خطأ غير متوقع.</h2>
-            <p className="mb-6 text-sm text-muted-foreground">لم يُحفظ أي تغيير من هذه الصفحة. أعد تحميل الصفحة، وإن تكرر الخطأ أبلغ الدعم.</p>
+            <p className="mb-6 text-sm text-muted-foreground">أعد تحميل الصفحة، وإن تكرر الخطأ فتواصل مع الدعم.</p>
 
             <button
               onClick={() => window.location.reload()}

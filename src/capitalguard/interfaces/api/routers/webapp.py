@@ -461,7 +461,7 @@ async def get_analyst_channels(initData: str):
             return {"ok": True, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
     except Exception as e:
         log.error("Analyst Channels Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 
 @router.get("/recommendations/channels")
@@ -673,6 +673,15 @@ async def confirm_recommendation_webapp(payload: AnalystRecommendationConfirm, r
         return {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Unable to confirm recommendation"}}
 
 
+def _display_leverage(item) -> Optional[int]:
+    """Leverage shown to a reader: only the stored explicit leverage of a Futures record. Spot and
+    records without one carry none - never a placeholder."""
+    raw_market = getattr(item, "market", "")
+    market = str(getattr(raw_market, "value", raw_market) or "").strip().upper()
+    value = getattr(item, "leverage_x", None)
+    return value if market == "FUTURES" and isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _web_leverage_x(payload) -> Optional[int]:
     """The explicit leverage the analyst typed, validated by the Core rule (integer 1..125, Futures
     only; Spot carries none). An absent value stays absent: the Web path never invents one and no
@@ -808,13 +817,13 @@ async def get_user_portfolio(initData: str, request: Request):
                     "live_price": live, "pnl_live": pnl,
                     "unified_status": getattr(i, 'unified_status', 'WATCHLIST'),
                     "is_user_trade": getattr(i, 'is_user_trade', False),
-                    "leverage": getattr(i, 'leverage_x', None), 
+                    "leverage": _display_leverage(i),
                     "targets": targets_ui
                 })
             return {"ok": True, "portfolio": {"items": out_items}}
     except Exception as e:
         log.error("Portfolio Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 
 @router.get("/read-models/trader/{telegram_id}")
@@ -1579,7 +1588,7 @@ async def get_user_performance(initData: str, request: Request):
             return {"ok": "error" not in report, "report": report}
     except Exception as e:
         log.error("Performance Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 
 @router.get("/funnel")
@@ -1598,7 +1607,7 @@ async def get_user_funnel(initData: str, request: Request):
             return {"ok": "error" not in metrics, "metrics": metrics}
     except Exception as e:
         log.error("Funnel Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 
 @router.post("/action", status_code=410)
@@ -1814,7 +1823,7 @@ async def get_signal_details(rec_id: int, request: Request):
                 "stop_loss": float(_to_decimal(rec.stop_loss.value)),
                 "live_price": live_price,
                 "pnl": pnl,
-                "leverage": "20x", # Placeholder or parse from notes
+                "leverage": _display_leverage(rec),
                 "status": rec.status.value,
                 "targets": targets_ui,
                 "events": timeline[-5:] # Last 5 events
@@ -1824,6 +1833,6 @@ async def get_signal_details(rec_id: int, request: Request):
 
     except Exception as e:
         log.error("Signal Detail Error (%s)", type(e).__name__)
-        return {"ok": False, "error": f"Internal error ({type(e).__name__})"}
+        return {"ok": False, "error": "Unable to load this data now"}
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/routers/webapp.py ---

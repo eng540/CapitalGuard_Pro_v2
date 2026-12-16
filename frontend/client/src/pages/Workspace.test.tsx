@@ -70,6 +70,27 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByText("مراكز مفتوحة: 0 · من Core الآن")).toBeNull();
   });
 
+  it("a failed refresh with cached data is labelled stale, not a silent success", () => {
+    queryState = { ...queryState, isError: true };  // react-query keeps the last successful data on a failed refetch
+    render(<Workspace />);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(screen.getByText(/من آخر قراءة ناجحة وقد تكون قديمة/)).toBeTruthy();
+    expect(screen.queryByText(/لم تُعرض أي بيانات بديلة\. تحقق/)).toBeNull();
+  });
+
+  it("dependent trader panels never read as empty while loading or failed", () => {
+    recommendationsState = { isLoading: true, isError: false, data: undefined };
+    const { unmount } = render(<Workspace />);
+    expect(screen.queryByText("لا توجد حالياً سجلات مفتوحة أو معلقة تحتاج متابعة.")).toBeNull();
+    expect(screen.queryByText("لا توجد أحداث متاحة في قراءة Core الحالية.")).toBeNull();
+    expect(screen.getAllByText("جارٍ تحميل حالات المتداول…").length).toBeGreaterThan(0);
+    unmount();
+    recommendationsState = { isLoading: false, isError: true, data: undefined };
+    render(<Workspace />);
+    expect(screen.queryByText("لا توجد حالياً سجلات مفتوحة أو معلقة تحتاج متابعة.")).toBeNull();
+    expect(screen.getAllByText("تعذر تحميل حالات المتداول الآن.").length).toBeGreaterThan(0);
+  });
+
   it("renders an explicit empty state when Core reports no open positions", () => {
     queryState = { ...queryState, data: { ...(queryState.data as object), portfolio: { open_position_count: 0, positions: [] } } };
     render(<Workspace />);

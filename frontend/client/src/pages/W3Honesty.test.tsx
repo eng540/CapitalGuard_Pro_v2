@@ -22,6 +22,7 @@ describe("W3 honest surfaces", () => {
     expect(screen.getByText("حالة غير معرّفة في الواجهة")).toBeTruthy();
     expect(screen.queryByText("غير محددة")).toBeNull();
     expect(screen.queryByText("SOME_NEW_INTERNAL_STATE")).toBeNull();
+    expect(document.querySelector('[title="SOME_NEW_INTERNAL_STATE"]')).toBeNull();  // no raw value in the tooltip either
   });
 
   it("the 404 page is Arabic and RTL", () => {
@@ -29,6 +30,8 @@ describe("W3 honest surfaces", () => {
     expect(screen.getByText("الصفحة غير موجودة")).toBeTruthy();
     expect(container.querySelector('[dir="rtl"]')).toBeTruthy();
     expect(screen.queryByText("Page Not Found")).toBeNull();
+    expect(screen.getByText("العودة إلى الرئيسية")).toBeTruthy();
+    expect(screen.queryByText("Go Home")).toBeNull();
   });
 
   it("the error boundary shows an Arabic message and never the stack trace", () => {
@@ -39,6 +42,7 @@ describe("W3 honest surfaces", () => {
     expect(screen.getByText("حدث خطأ غير متوقع.")).toBeTruthy();
     expect(screen.queryByText(/SECRET_INTERNAL_DETAIL/)).toBeNull();
     expect(screen.queryByText(/unexpected error/i)).toBeNull();
+    expect(screen.queryByText(/لم يُحفظ/)).toBeNull();  // no claim about what was or was not saved
   });
 
   it("the landing labels its static figures as an illustrative example", () => {
