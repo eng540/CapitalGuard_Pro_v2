@@ -33,7 +33,7 @@ export function registerTelegramMiniAppForwarding(app: Express, env = process.en
         return;
       }
       if (path !== "/ready" && !path.startsWith("/static/")) {
-        const permit = limits.enter(req.method === "GET" ? "miniRead" : "miniWrite", clientNetworkKey(req, env));
+        const permit = limits.enter(req.method === "GET" ? "miniRead" : "miniWrite", clientNetworkKey(req));
         if ("retryAfter" in permit) { writeRateLimit(res, permit.retryAfter); return; }
         res.once("finish", permit.release);
         res.once("close", permit.release);

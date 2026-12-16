@@ -34,12 +34,14 @@ describe("per-process resource admission", () => {
     expect(limits.enter("login", "another-fixture")).toEqual({ retryAfter: 60 });
   });
 
-  it("only uses a valid Railway edge address on the configured Railway host", () => {
-    const env = { RAILWAY_ENVIRONMENT_ID: "fixture", RAILWAY_PUBLIC_DOMAIN: "web.example" };
-    const req = { hostname:"web.example", headers: { "x-real-ip":"192.0.2.9", "x-forwarded-for":"192.0.2.10" }, socket: { remoteAddress: "192.0.2.11" } } as unknown as Request;
-    expect(clientNetworkKey(req, {})).toBe("192.0.2.11");
-    expect(clientNetworkKey(req, env)).toBe("192.0.2.9");
-    expect(clientNetworkKey({ ...req, hostname:"other.example" } as Request, env)).toBe("192.0.2.11");
+  it("uses the same direct peer on production-looking requests regardless of forwarding metadata", () => {
+    const common = { hostname:"web.example", socket: { remoteAddress: "192.0.2.11" } };
+    const direct = { ...common, headers: {} } as unknown as Request;
+    const forwarded = { ...common, headers: {
+      "x-real-ip": "192.0.2.9", "x-forwarded-for": "192.0.2.10", "x-railway-edge": "fixture-edge",
+    } } as unknown as Request;
+    expect(clientNetworkKey(direct)).toBe("192.0.2.11");
+    expect(clientNetworkKey(forwarded)).toBe("192.0.2.11");
   });
 
   it("rejects an oversized upstream body without waiting for a complete response", async () => {

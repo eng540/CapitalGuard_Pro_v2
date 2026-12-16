@@ -2,7 +2,8 @@ import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createWebResourceLimits, INTAKE_JSON_BYTES, MAX_RPC_BATCH, ORDINARY_JSON_BYTES } from "./resource-limits";
+import { MAX_WEB_RPC_BATCH } from "@shared/web-intake";
+import { createWebResourceLimits, INTAKE_JSON_BYTES, ORDINARY_JSON_BYTES } from "./resource-limits";
 import { sdk } from "./sdk";
 import { ENV } from "./env";
 
@@ -64,6 +65,16 @@ describe("W2 Web HTTP boundary", () => {
     expect(auth).toHaveBeenCalledTimes(1);
   });
 
+  it("does not give an ordinary mutation a larger envelope by batching it with intake", async () => {
+    const auth = vi.spyOn(sdk, "authenticateRequest").mockRejectedValue(new Error("anonymous fixture"));
+    const base = await start();
+    const names = "capitalguard.historicalIntake,capitalguard.smartAnalyze";
+    const payload = { "0": { json: { items: [{ rawText: "fixture item" }] } }, "1": { json: { text: "x".repeat(ORDINARY_JSON_BYTES) } } };
+    const response = await fetch(`${base}/api/trpc/${names}?batch=1`, { method: "POST", headers, body: JSON.stringify(payload) });
+    expect(response.status).toBe(413);
+    expect(auth).not.toHaveBeenCalled();
+  });
+
   it("rejects non-JSON transports without letting them reach tRPC", async () => {
     const auth = vi.spyOn(sdk, "authenticateRequest").mockRejectedValue(new Error("anonymous fixture"));
     const base = await start();
@@ -92,7 +103,7 @@ describe("W2 Web HTTP boundary", () => {
   it("rejects a too-wide tRPC batch before building context and keeps normal queries available", async () => {
     const auth = vi.spyOn(sdk, "authenticateRequest").mockRejectedValue(new Error("anonymous fixture"));
     const base = await start();
-    const paths = Array.from({length: MAX_RPC_BATCH + 1}, () => "auth.me").join(",");
+    const paths = Array.from({length: MAX_WEB_RPC_BATCH + 1}, () => "auth.me").join(",");
     expect((await fetch(`${base}/api/trpc/${paths}?batch=1`)).status).toBe(413);
     expect(auth).not.toHaveBeenCalled();
     expect((await fetch(`${base}/api/trpc/auth.me`)).status).toBe(200);

@@ -1,4 +1,3 @@
-import { isIP } from "node:net";
 import { performance } from "node:perf_hooks";
 import { TRPCError } from "@trpc/server";
 import type { Request, Response } from "express";
@@ -6,7 +5,6 @@ import type { Request, Response } from "express";
 export const ORDINARY_JSON_BYTES = 32 * 1024;
 export const INTAKE_JSON_BYTES = 4 * 1024 * 1024;
 export const MINIAPP_RESPONSE_BYTES = 2 * 1024 * 1024;
-export const MAX_RPC_BATCH = 16;
 
 const policies = {
   rpcMutation: { perKey: 90, total: 360, concurrent: 16, concurrentPerKey: 8 },
@@ -72,14 +70,9 @@ export type WebResourceLimits = ReturnType<typeof createWebResourceLimits>;
 export const webResourceLimits = createWebResourceLimits();
 export const RATE_MESSAGE = "بلغت حد الطلبات مؤقتًا. انتظر قليلًا ثم أعد المحاولة.";
 
-export function clientNetworkKey(req: Request, env = process.env) {
-  // On the configured Railway public domain, the edge supplies X-Real-IP.
-  // Elsewhere (including direct connections) do not trust forwarded headers.
-  // This key is not an identity or the only resource limit.
-  if (env.RAILWAY_ENVIRONMENT_ID && env.RAILWAY_PUBLIC_DOMAIN === req.hostname) {
-    const edge = req.headers["x-real-ip"];
-    if (typeof edge === "string" && isIP(edge)) return edge;
-  }
+export function clientNetworkKey(req: Request) {
+  // Hostnames and forwarding headers cannot attest which ingress handled a
+  // request. Until a trusted ingress can be verified, use only the TCP peer.
   return req.socket?.remoteAddress ?? "peer-unknown";
 }
 

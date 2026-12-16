@@ -1,6 +1,7 @@
+import { HISTORICAL_INTAKE_PROCEDURE, MAX_WEB_RPC_BATCH } from "@shared/web-intake";
 import express, { type ErrorRequestHandler, type RequestHandler, type Response } from "express";
 import {
-  clientNetworkKey, INTAKE_JSON_BYTES, MAX_RPC_BATCH, ORDINARY_JSON_BYTES,
+  clientNetworkKey, INTAKE_JSON_BYTES, ORDINARY_JSON_BYTES,
   type WebResourceLimits, RATE_MESSAGE,
 } from "./resource-limits";
 
@@ -13,7 +14,7 @@ export function rpcRequestBoundary(limits: WebResourceLimits): RequestHandler {
     let calls: string[];
     try { calls = decodeURIComponent(req.path).replace(/^\//, "").split(","); }
     catch { res.sendStatus(400); return; }
-    if (calls.length > MAX_RPC_BATCH || Buffer.byteLength(req.originalUrl) > 24 * 1024) {
+    if (calls.length > MAX_WEB_RPC_BATCH || Buffer.byteLength(req.originalUrl) > 24 * 1024) {
       writeRpcBoundaryError(res, 413, -32013, "PAYLOAD_TOO_LARGE", "حجم الطلب أكبر من الحد المسموح. أرسل دفعة أصغر.");
       return;
     }
@@ -26,7 +27,9 @@ export function rpcRequestBoundary(limits: WebResourceLimits): RequestHandler {
       return;
     }
 
-    const isIntake = calls.includes("capitalguard.historicalIntake");
+    // Only a standalone intake may use the larger parser. Existing clients
+    // that batch it with ordinary mutations keep the ordinary transport cap.
+    const isIntake = calls.length === 1 && calls[0] === HISTORICAL_INTAKE_PROCEDURE;
     const permit = limits.enter(isIntake ? "rpcIntake" : "rpcMutation", clientNetworkKey(req));
     if ("retryAfter" in permit) {
       res.setHeader("Retry-After", String(permit.retryAfter));
