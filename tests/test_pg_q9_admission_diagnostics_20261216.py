@@ -95,6 +95,27 @@ def test_cap_unprocessed_reports_marker_when_a_marker_is_left(s):
     assert cap_lines[0].endswith('marker_signals=none')
 
 
+def test_marker_picked_logged_only_when_a_pick_carries_a_marker(s):
+    marked = _signal(s, 370, asset="F0USDT")
+    plain = _signal(s, 371, asset="F1USDT")
+    s.add(HistoricalCompletionAttempt(signal_id=marked.id, attempted_at=PUB - H, outcome=LEDGER_DEFERRED))
+    s.commit()
+    audit = []
+    SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=_Provider([_c(PUB + M, 101, 105)]),
+                                        audit_records=audit)
+    iso = (PUB + 2 * M).isoformat()
+    assert f'q9 admission: round={iso} marker_picked={marked.id}' in _lines(audit)
+
+
+def test_marker_picked_line_absent_without_markers(s):
+    _signal(s, 380, asset="G0USDT")
+    s.commit()
+    audit = []
+    SimulationCompletionService().sweep(s, now=PUB + 2 * M, provider=_Provider([_c(PUB + M, 101, 105)]),
+                                        audit_records=audit)
+    assert not any('marker_picked=' in line for line in _lines(audit))
+
+
 def test_id_lists_are_bounded_with_explicit_truncation(s, monkeypatch):
     monkeypatch.setattr(q9, "ADMISSION_LINE_ID_BOUND", 3)
     closed = [_signal(s, 350 + i, asset=f"E{i}USDT", activated=True, closed=True) for i in range(5)]

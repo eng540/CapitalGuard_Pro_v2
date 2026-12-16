@@ -567,6 +567,11 @@ class SimulationCompletionService:
                 if ids:
                     audit_records.append(("q9 admission: round=%s excluded=%s signals=%s",
                                           round_at, category, _id_list(ids)))
+            if admission["marker_picked"]:
+                # Which admitted picks carried a deferral marker this round (ids only, same
+                # bounded list). The selection line itself stays byte-identical.
+                audit_records.append(("q9 admission: round=%s marker_picked=%s",
+                                      round_at, _id_list(admission["marker_picked"])))
             if admission["cap_unprocessed"]:
                 audit_records.append(("q9 admission: round=%s not_admitted=CAP_UNPROCESSED signals=%s marker_signals=%s",
                                       round_at, _id_list(admission["cap_unprocessed"]),
