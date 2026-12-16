@@ -496,6 +496,8 @@ class CreationService:
                 raise RecommendationValidationError('An active paper analyst is required.')
             if (market, asset) != ('Spot', 'BTCUSDT'):
                 raise RecommendationValidationError('Native BREAKOUT currently requires the BTCUSDT Spot evidence source.')
+        if not user.is_active:
+            raise RecommendationValidationError("An active analyst is required to preview recommendations.")
         order_type = OrderTypeEnum.LIMIT if explicit_order == "BREAKOUT" else OrderTypeEnum[explicit_order]
 
         effective_entry = entry

@@ -87,6 +87,18 @@ async def test_preview_is_read_only_and_returns_not_queued_publication(db_sessio
     )
 
 
+async def test_preview_denies_inactive_analyst_without_market_or_persistence(db_session):
+    analyst, channel = _analyst_and_channel(db_session, 874047)
+    analyst.is_active = False
+    service = _creation_service()
+    with pytest.raises(ValueError, match="An active analyst is required"):
+        await service.preview_recommendation_async(
+            str(analyst.telegram_user_id), db_session, **_recommendation_payload(channel.telegram_channel_id)
+        )
+    service.price_service.get_cached_price.assert_not_awaited()
+    assert db_session.query(Recommendation).count() == 0
+
+
 async def test_preview_uses_core_market_price_and_rejects_invalid_financial_shape(db_session):
     analyst, channel = _analyst_and_channel(db_session, 874002)
     service = _creation_service(price=102.5)

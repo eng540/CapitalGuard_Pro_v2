@@ -600,7 +600,6 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         if not targets:
             return {"ok": False, "error": {"code": "INVALID_TARGETS", "message": "At least one valid target is required"}}
         with session_scope() as session:
-            WebCommandService.require_analyst(session, actor_telegram_id)
             preview = await service.preview_recommendation_async(
                 user_id=str(actor_telegram_id),
                 db_session=session,
@@ -617,8 +616,6 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         return {"ok": True, "preview": preview}
     except HTTPException:
         raise
-    except WebCommandError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from None
     except (KeyError, ValueError, RuntimeError) as exc:
         return {"ok": False, "error": {"code": "VALIDATION_ERROR", "message": _safe_validation_message(exc)}}
     except Exception as _e:
