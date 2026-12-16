@@ -76,3 +76,52 @@ def test_notice_failure_never_raises(monkeypatch):
 
     monkeypatch.setattr(bs.httpx, "AsyncClient", Boom)
     asyncio.run(bs._notify_admin("t", "1", "x"))
+
+
+def test_cycle_lines_use_the_railway_visible_logger(monkeypatch, caplog):
+    """The delivery-observability fix: cycle lines must land on uvicorn.error.capitalguard.backup."""
+    import logging
+
+    async def fake_create():
+        return "/tmp/x.sql"
+
+    async def fake_send(**kw):
+        return True
+
+    monkeypatch.setattr(bs.BackupService, "create_backup", staticmethod(fake_create))
+    monkeypatch.setattr(bs.BackupService, "send_backup_to_telegram", staticmethod(fake_send))
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.capitalguard.backup"):
+        asyncio.run(bs.run_backup_cycle("t", "1"))
+    assert any("Starting scheduled backup" in r.getMessage() for r in caplog.records)
+
+
+def test_sent_line_uses_the_visible_logger(monkeypatch, caplog, tmp_path):
+    import logging
+    from types import SimpleNamespace
+
+    f = tmp_path / "backup_pg_x.sql.gz"
+    f.write_bytes(b"\x1f\x8b" + b"0" * 100)
+
+    class Resp:
+        status_code = 200
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, data=None, files=None, content=None):
+            return Resp()
+
+    monkeypatch.setattr(bs.httpx, "AsyncClient", lambda timeout=0: Client())
+    async def fake_read(path):
+        return b"0" * 100
+
+    monkeypatch.setattr(bs, "_read_file_bytes", fake_read)
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.capitalguard.backup"):
+        sent = asyncio.run(bs.BackupService.send_backup_to_telegram(
+            backup_path=str(f), token="t", admin_id="1", caption="c"))
+    assert sent is True
+    assert any("Backup sent to Telegram admin" in r.getMessage() for r in caplog.records)
