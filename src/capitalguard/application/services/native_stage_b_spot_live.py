@@ -94,6 +94,7 @@ class LiveSpotEvidenceOwner:
         self._capture_rows_evicted = 0
         self._writer_status = "idle"
         self._writer_restarts = 0
+        self._effect_timing_log_failures = 0
         self._acceptance_live_event = asyncio.Event()
         self._acceptance_live_row = None
         self._armed_acceptances = {}
@@ -761,12 +762,17 @@ class LiveSpotEvidenceOwner:
             for kind, sequence, venue_us, staged in effects:
                 received, contiguous = self._receipt_by_sequence.get(sequence, (None, None))
                 batch = trace.batch_start_ns
-                _log.info('native_spot effect_timing item=%s event=%s sequence=%s venue_us=%s '
-                          'receipt_to_contiguous_ms=%s contiguous_to_batch_ms=%s batch_to_apply_ms=%s '
-                          'apply_to_staged_ms=%s staged_to_commit_ms=%s receipt_to_commit_ms=%s',
-                          item, kind, sequence, venue_us, elapsed(received, contiguous) if contiguous is not None else '-',
-                          elapsed(contiguous, batch), elapsed(batch, applying), elapsed(applying, staged),
-                          elapsed(staged, committed), elapsed(received, committed))
+                try:
+                    _log.info('native_spot effect_timing item=%s event=%s sequence=%s venue_us=%s '
+                              'receipt_to_contiguous_ms=%s contiguous_to_batch_ms=%s batch_to_apply_ms=%s '
+                              'apply_to_staged_ms=%s staged_to_commit_ms=%s receipt_to_commit_ms=%s',
+                              item, kind, sequence, venue_us, elapsed(received, contiguous) if contiguous is not None else '-',
+                              elapsed(contiguous, batch), elapsed(batch, applying), elapsed(applying, staged),
+                              elapsed(staged, committed), elapsed(received, committed))
+                except Exception:
+                    # Best-effort diagnostic only. The DB commit is already
+                    # settled; retrying the same broken sink cannot help it.
+                    self._effect_timing_log_failures = min(2**31 - 1, self._effect_timing_log_failures + 1)
 
     async def _writer_loop(self, claim=None):
         """Background writer. The claim is taken and released here; capture and

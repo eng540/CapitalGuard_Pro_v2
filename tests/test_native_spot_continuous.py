@@ -919,7 +919,10 @@ async def test_frozen_acceptance_rewakes_after_bind_task_restart(factory, gate_t
 
 
 @_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
-async def test_effect_timing_commits_from_live_rows_while_evidence_checks_are_parked(factory, gate_table, monkeypatch, caplog):
+@_pytest.mark.parametrize('broken_timing_sink', (False, True))
+async def test_effect_timing_commits_from_live_rows_while_evidence_checks_are_parked(
+    factory, gate_table, monkeypatch, caplog, broken_timing_sink,
+):
     import logging
     import re
     from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -945,6 +948,16 @@ async def test_effect_timing_commits_from_live_rows_while_evidence_checks_are_pa
 
     monkeypatch.setattr(owner, '_discover_committed_acceptances', parked_proof)
     caplog.set_level(logging.INFO, logger='uvicorn.error.capitalguard.native_spot')
+    dropped = []
+    info = live._log.info
+
+    def sink(message, *args, **kwargs):
+        if broken_timing_sink and message.startswith('native_spot effect_timing ') and not dropped:
+            dropped.append(args[1])
+            raise OSError('fixture: diagnostics sink closed')
+        return info(message, *args, **kwargs)
+
+    monkeypatch.setattr(live._log, 'info', sink)
     with factory() as session:
         revision = session.get(Recommendation, rec_id).native_acceptance_revision
     owner.arm_paper_acceptance(rec_id, revision)
@@ -961,11 +974,17 @@ async def test_effect_timing_commits_from_live_rows_while_evidence_checks_are_pa
         # One row is enough to advance each effect; do not send an extra tick
         # after the result that the test is waiting for.
         await rig.feed((11, '99'), (12, '101'))
-        await _await_state(lambda: len(effects()) == 1)
+        await _await_state(lambda: dropped if broken_timing_sink else len(effects()) == 1)
+        with factory() as session:
+            assert sum(e.event_type == 'ACTIVATED' for e in session.get(Recommendation, rec_id).events) == 1
+        assert owner._writer_restarts == 0  # logging failed after commit, not the writer
         await rig.feed((13, '121'))
-        await _await_state(lambda: len(effects()) == 3)
+        await _await_state(lambda: len(effects()) == 3 - int(broken_timing_sink))
         await rig.feed((14, '89'))
-        await _await_state(lambda: len(effects()) == 4)
+        await _await_state(lambda: len(effects()) == 4 - int(broken_timing_sink))
+        assert owner._writer_restarts == 0
+        assert dropped == (['ACTIVATED'] if broken_timing_sink else [])
+        assert owner._effect_timing_log_failures == int(broken_timing_sink)
         assert not rig.rest_stall.is_set() and owner._checks[0] == 0
         with factory() as session:
             rec = session.get(Recommendation, rec_id)
@@ -974,7 +993,8 @@ async def test_effect_timing_commits_from_live_rows_while_evidence_checks_are_pa
             assert [(row.event_type, row.event_data.get('sequence')) for row in stored[1:]] == [
                 ('ACTIVATED', 12), ('TP1_HIT', 13), ('PARTIAL', 13), ('FINAL_CLOSE', 14),
             ]
-        for message, (kind, sequence) in zip(effects(), [('ACTIVATED', 12), ('TP1_HIT', 13), ('PARTIAL', 13), ('FINAL_CLOSE', 14)]):
+        expected = [('ACTIVATED', 12), ('TP1_HIT', 13), ('PARTIAL', 13), ('FINAL_CLOSE', 14)]
+        for message, (kind, sequence) in zip(effects(), expected[int(broken_timing_sink):]):
             assert f'item={rec_id} event={kind} sequence={sequence} venue_us={EPOCH + sequence}' in message
             durations = dict(re.findall(r'(\w+)_ms=(\d+\.\d+)', message))
             assert set(durations) == {'receipt_to_contiguous', 'contiguous_to_batch', 'batch_to_apply',
