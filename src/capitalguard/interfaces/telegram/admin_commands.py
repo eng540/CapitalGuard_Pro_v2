@@ -97,7 +97,7 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<code>/historical_forward_cancel</code> — إلغاء staging دون إدخال\n\n"
         "<b>Operations</b>\n"
         "<code>/backup</code> — إنشاء وإرسال نسخة احتياطية\n"
-        "إرسال ملف <code>.sql</code> — بدء الاسترجاع بعد تأكيد مزدوج\n\n"
+        "إرسال ملف <code>.sql</code> أو <code>.sql.gz</code> — بدء الاسترجاع بعد تأكيد مزدوج\n\n"
         "<b>Safety</b>\n"
         "الاسترجاع لا يبدأ قبل زر التأكيد، ويجب إيقاف الخدمات قبل استرجاع قاعدة الإنتاج.\n\n"
         "<b>Audit</b>\n"
@@ -348,7 +348,31 @@ async def plan_usage_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
 # Backup command
 # ─────────────────────────────────────────────────────────────────
 
-_RESTORE_TMP_RE = re.compile(r"^backups/restore_[0-9a-f]{32}\.sql$")
+_RESTORE_TMP_RE = re.compile(r"^backups/restore_[0-9a-f]{32}\.sql(\.gz)?$")
+
+
+def _restore_upload_suffix(file_name) -> str | None:
+    """The accepted restore-upload suffix: the exact plain format the service creates, or its
+    gzip container (.sql.gz). Anything else - including a bare .gz - is not a restore upload."""
+    if not isinstance(file_name, str):
+        return None
+    if file_name.endswith(".sql.gz"):
+        return ".sql.gz"
+    if file_name.endswith(".sql"):
+        return ".sql"
+    return None
+
+
+class _RestoreDumpUploadFilter(filters.MessageFilter):
+    """Restore-step-1 documents by real file name: .sql or .sql.gz only, so any other admin
+    document (a forwarded one included) still falls through to the later group-0 handlers."""
+
+    __slots__ = ()
+
+    def filter(self, message) -> bool:
+        doc = getattr(message, "document", None)
+        return _restore_upload_suffix(getattr(doc, "file_name", None)) is not None
+
 
 
 def _remove_restore_temp(path) -> None:
@@ -455,7 +479,8 @@ async def handle_restore_document(
         return
 
     doc = update.message.document
-    if not doc or not doc.file_name or not doc.file_name.endswith(".sql"):
+    upload_suffix = _restore_upload_suffix(getattr(doc, "file_name", None))
+    if not doc or upload_suffix is None:
         return
 
     # تنزيل الملف أولاً
@@ -465,7 +490,7 @@ async def handle_restore_document(
         os.makedirs("backups", exist_ok=True)
         # F-47: the on-disk name never comes from the client (no path parts, no collisions); the original
         # name is kept only for display.
-        download_path = f"backups/restore_{uuid.uuid4().hex}.sql"
+        download_path = f"backups/restore_{uuid.uuid4().hex}{upload_suffix}"
         await file.download_to_drive(download_path)
     except Exception as e:
         log.error("handle_restore_document: download failed (%s)", type(e).__name__)
@@ -1209,14 +1234,14 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("purge_forwarded", purge_forwarded_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("inspect_receipt", inspect_receipt_cmd, filters=admin_filter))
 
-    # استلام ملف .sql لطلب الاسترجاع (Step 1)
-    # Only a .sql file belongs to the restore flow. Any other admin document must fall through to the later
-    # handlers of group 0 (PTB runs the FIRST matching handler per group, so a broader filter swallowed every
-    # admin document, a forwarded one included, and answered nothing). The extension test is the same
-    # case-sensitive ".sql" suffix the handler itself checks, so the restore path is unchanged.
+    # استلام ملف .sql/.sql.gz لطلب الاسترجاع (Step 1)
+    # Only a .sql or .sql.gz file belongs to the restore flow. Any other admin document must fall through to the
+    # later handlers of group 0 (PTB runs the FIRST matching handler per group, so a broader filter swallowed every
+    # admin document, a forwarded one included, and answered nothing). The name test is the same one the handler
+    # itself applies (_restore_upload_suffix), so the restore path is unchanged for .sql uploads.
     app.add_handler(
         MessageHandler(
-            filters.Document.FileExtension("sql", case_sensitive=True) & admin_filter,
+            _RestoreDumpUploadFilter() & admin_filter,
             handle_restore_document,
         )
     )

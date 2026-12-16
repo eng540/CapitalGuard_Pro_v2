@@ -28,6 +28,7 @@ Reviewed-by: Guardian Protocol v1 — 2026-03-15
 
 import os
 import asyncio
+import gzip
 import datetime
 import logging
 import re
@@ -68,7 +69,7 @@ def _cleanup_old_backups() -> None:
     """✅ BUG-B4 FIX: يحذف النسخ القديمة ويحتفظ بآخر MAX_BACKUPS نسخة."""
     try:
         files = sorted(
-            BACKUP_DIR.glob("backup_pg_*.sql"),
+            list(BACKUP_DIR.glob("backup_pg_*.sql")) + list(BACKUP_DIR.glob("backup_pg_*.sql.gz")),
             key=lambda f: f.stat().st_mtime,
         )
         for old_file in files[:-MAX_BACKUPS]:
@@ -79,6 +80,14 @@ def _cleanup_old_backups() -> None:
                 logger.warning("Could not delete old backup (%s)", type(e).__name__)
     except Exception as e:
         logger.warning("Cleanup error (%s)", type(e).__name__)
+
+
+def _gzip_backup(backup_path: Path) -> Path:
+    """gzip -9 the same plain dump next to it. Runs in a thread; never deletes the source."""
+    gz_path = backup_path.with_name(backup_path.name + ".gz")
+    with open(backup_path, "rb") as src_f, gzip.open(gz_path, "wb", compresslevel=9) as gz_f:
+        shutil.copyfileobj(src_f, gz_f, length=1024 * 1024)
+    return gz_path
 
 
 def _get_pg_url() -> str:
@@ -120,12 +129,25 @@ _PG_DUMP_MARKER = b"PostgreSQL database dump"
 _PG_DUMP_HEAD_BYTES = 8192
 
 
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _read_dump_head(path: str) -> bytes:
+    """The first dump bytes, decompressing a gzip container when present. Raises OSError."""
+    with open(path, "rb") as fh:
+        raw = fh.read(_PG_DUMP_HEAD_BYTES + 2)
+    if raw[:2] == _GZIP_MAGIC:
+        # Generated backups are single-member gzip streams of the same plain dump.
+        with gzip.open(path, "rb") as gz:
+            return gz.read(_PG_DUMP_HEAD_BYTES)
+    return raw[:_PG_DUMP_HEAD_BYTES]
+
+
 def is_pg_dump(path: str) -> bool:
-    """True when the file starts like a plain pg_dump script. Never raises."""
+    """True when the file starts like a plain pg_dump script (optionally gzipped). Never raises."""
     try:
-        with open(path, "rb") as fh:
-            return _PG_DUMP_MARKER in fh.read(_PG_DUMP_HEAD_BYTES)
-    except OSError:
+        return _PG_DUMP_MARKER in _read_dump_head(path)
+    except (OSError, EOFError, gzip.BadGzipFile):
         return False
 
 
@@ -229,9 +251,8 @@ def _backup_client(major: int, tool: str) -> str:
 def _generated_dump_major(path: str) -> int:
     """Generated plain dump header only; never load or log its SQL or rows."""
     try:
-        with open(path, 'rb') as handle:
-            prefix = handle.read(_PG_DUMP_HEAD_BYTES)
-    except OSError:
+        prefix = _read_dump_head(path)
+    except (OSError, EOFError, gzip.BadGzipFile):
         raise BackupError("generated backup header could not be read") from None
     header = prefix.split(b'\nSET ', 1)[0]
     if _PG_DUMP_MARKER not in header:
@@ -353,6 +374,27 @@ class BackupService:
             f"({file_size / 1024 / 1024:.1f} MB)"
         )
 
+        # F-84: deliver through the existing Telegram path by shrinking the same dump.
+        # Plain SQL compresses well below the 45 MB send cap; a compression failure
+        # never loses the backup - the plain file keeps the old skip-and-notify path.
+        try:
+            gz_path = await asyncio.to_thread(_gzip_backup, backup_path)
+            if _generated_dump_major(str(gz_path)) == major:
+                backup_path.unlink(missing_ok=True)
+                logger.info(
+                    f"✅ Backup compressed: {gz_path.name} "
+                    f"({gz_path.stat().st_size / 1024 / 1024:.1f} MB)"
+                )
+                backup_path = gz_path
+            else:
+                gz_path.unlink(missing_ok=True)
+                logger.warning("compressed backup header mismatch; keeping plain dump")
+        except Exception as gz_exc:  # noqa: BLE001
+            # A partial .gz must never linger: cleanup counts it, and a corrupt container
+            # must not reach the restore acceptance checks.
+            backup_path.with_name(backup_path.name + ".gz").unlink(missing_ok=True)
+            logger.warning("backup compression skipped (%s)", type(gz_exc).__name__)
+
         # ✅ BUG-B4 FIX: تنظيف النسخ القديمة
         await asyncio.to_thread(_cleanup_old_backups)
 
@@ -371,6 +413,24 @@ class BackupService:
         connection = _get_pg_url()
         _parse_pg_url(connection)
 
+        restore_path = backup_file_path
+        if await asyncio.to_thread(is_pg_dump, backup_file_path) and str(backup_file_path).endswith(".gz"):
+            # Same restore path, on a temporary plain copy of the same dump.
+            def _inflate() -> str:
+                fd, tmp = tempfile.mkstemp(prefix="restore_inflate_", suffix=".sql", dir=tempfile.gettempdir())
+                with os.fdopen(fd, "wb") as out_f, gzip.open(backup_file_path, "rb") as gz_f:
+                    shutil.copyfileobj(gz_f, out_f, length=1024 * 1024)
+                return tmp
+            restore_path = await asyncio.to_thread(_inflate)
+        try:
+            return await BackupService._restore_plain(restore_path, major, connection)
+        finally:
+            if restore_path != backup_file_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(restore_path)
+
+    @staticmethod
+    async def _restore_plain(backup_file_path: str, major: int, connection: str) -> None:
         with _libpq_env(connection) as env:
             if await _backup_server_major(env) != major:
                 raise BackupError("generated backup does not match target PostgreSQL version")
@@ -470,10 +530,12 @@ async def _notify_admin(token: str, admin_id: str, text: str) -> None:
     """Plain-text notice to the admin (no file, no data). Never raises: a failed notice must not stop the loop."""
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            await client.post(
+            response = await client.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 data={"chat_id": admin_id, "text": text},
             )
+        if response.status_code != 200:
+            logger.warning("auto_backup_loop: admin notice rejected: HTTP %s", response.status_code)
     except Exception as exc:  # noqa: BLE001
         logger.warning("auto_backup_loop: admin notice failed (%s)", type(exc).__name__)
 
