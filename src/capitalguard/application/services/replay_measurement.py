@@ -129,11 +129,13 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         close_pcts = tuple(Decimal(0) for _ in levels.targets)   # stopped before any target: the whole position took the stop
     if close_pcts and len(close_pcts) == len(levels.targets):
         _tot = sum(close_pcts)
-        # PR A follow-up (reviewer hold): explicit all-zero shares allocate nothing and can never yield a
-        # measured total; only the engine's own stop-before-target fill may be all-zero. Over/under totals refused.
+        # PR A follow-up (reviewer holds): shares state parts of ONE whole position. A total over 100%
+        # is contradictory and refused (never normalized after the fact), explicit all-zero allocates
+        # nothing and is refused, and up to 0.1% under 100% is tolerated source dust whose unaccounted
+        # remainder stays visible in realized_pct. Only the engine's own stop-before-target fill is all-zero.
         invalid = (any(c < 0 or c > 1 for c in close_pcts)
                    or (explicit_shares and _tot == 0)
-                   or (_tot != 0 and abs(_tot - 1) > Decimal("0.001")))
+                   or (_tot != 0 and (_tot > 1 or _tot < Decimal("0.999"))))
         if invalid:
             close_pcts = None                # shares not a clean 100%: refuse to invent a blended result
             out["pnl_note"] = "SHARES_INVALID"
@@ -152,12 +154,11 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         if status != "OPEN" or weights > 0:
             pnl_pct = sum(w * sign * (p - entry_price) / entry_price * 100 for w, p in legs)
             r_mult = sum(w * sign * (p - entry_price) / risk for w, p in legs)
-            # PR A: a partial result declares its residual; a closed position has none. A near-tolerance
-            # over-allocation is normalized transparently: realized never exceeds 100%, residual never below 0.
+            # PR A: a partial result declares its residual; a closed position has none. Weights can
+            # never exceed 100% (over-total shares are refused above), so the same realized_share feeds
+            # the legs, the percentage and the residual: calculation and presentation cannot diverge.
             residual_share = (Decimal(1) - realized_share) if status == "OPEN" else Decimal(0)
-            if residual_share < 0:
-                residual_share = Decimal(0)
-            out["realized_pct"] = _str(min(realized_share, Decimal(1)) * 100)
+            out["realized_pct"] = _str(realized_share * 100)
             out["residual_pct"] = _str(residual_share * 100)
             if status == "OPEN":
                 out["pnl_note"] = "REALIZED_PART_ONLY"

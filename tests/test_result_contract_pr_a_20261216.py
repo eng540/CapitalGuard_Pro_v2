@@ -263,16 +263,75 @@ def test_batch_excludes_a_measured_record_with_an_invalid_value_never_coercing_z
     assert b["excluded"] == {"INVALID_VALUE": 3} and b["total_input_count"] == 4
 
 
-def test_near_tolerance_over_allocation_keeps_residual_in_bounds():
-    lv = Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.6"), D("0.401"), D("0")))
-    m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+def test_contradictory_weights_rejected_pnl_r_and_remainder_reconcile():
+    # Over-100% totals are contradictory: refused, never normalized after the fact.
+    for shares in ((D("0.6"), D("0.401"), D("0")), (D("0.5"), D("0.5009"))):
+        lv = Levels("LONG", D(100), D(90), (D(110), D(120), D(130)) if len(shares) == 3 else (D(110), D(120)), tuple(shares))
+        m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+        c = m["result_contract"]
+        assert m["pnl_note"] == "SHARES_INVALID" and c["availability"] == "SHARES_INVALID"
+        assert c["value"] is None and c["r_multiple"] is None and c["residual_pct"] is None
+    # a per-leg share above 100% is refused outright
+    leg = measure(Levels("LONG", D(100), D(90), (D(110),), (D("1.0009"),)),
+                  [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
+    assert leg["availability"] == "SHARES_INVALID" and leg["value"] is None
+    # Under-100% source dust within tolerance is measured; the unaccounted remainder stays visible,
+    # and the same weights feed the legs, the percentage and the residual (calculation == presentation).
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.4995"), D("0.5"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
     c = m["result_contract"]
-    assert m["status"] == "OPEN" and c["availability"] == "PARTIAL_REALIZED_ONLY"
-    assert c["realized_pct"] == "100.00" and c["residual_pct"] == "0.00"  # 100.1% allocation normalized, never negative
-    # a per-leg share above 100% is refused outright; only a multi-leg near-tolerance total can overflow
-    rejected = measure(Levels("LONG", D(100), D(90), (D(110),), (D("1.0009"),)),
-                       [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
-    assert rejected["availability"] == "SHARES_INVALID" and rejected["value"] is None
-    closed = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5009"))),
-                     [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])["result_contract"]
-    assert closed["realized_pct"] == "100.00" and closed["residual_pct"] == "0.00"
+    assert c["value_exact"] == "14.995" and c["value"] == "15.00" and c["r_multiple"]["value_exact"] == "1.4995"
+    assert c["realized_pct"] == "99.95" and c["residual_pct"] == "0.00"  # 0.05% dust never hidden
+    # OPEN with the full 100% already realized at targets: residual 0 is consistent (0% left at TP3).
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.5"), D("0.5"), D("0"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+    c = m["result_contract"]
+    assert c["availability"] == "PARTIAL_REALIZED_ONLY" and c["realized_pct"] == "100.00" and c["residual_pct"] == "0.00"
+    assert c["value_exact"] == "15" and c["r_multiple"]["partial"] is True
+    # OPEN partial: realized + residual always reconcile to the whole position.
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.3995"), D("0.3"), D("0.3"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    c = m["result_contract"]
+    assert c["realized_pct"] == "39.95" and c["residual_pct"] == "60.05"
+    assert D(c["realized_pct"]) + D(c["residual_pct"]) == D("100.00")
+
+
+# --- Third reviewer-hold follow-ups: invalid != unknown at the attach boundary, real series provenance ---
+
+def test_attach_boundary_keeps_invalid_shares_distinct_from_unknown():
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    events = [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "90")]
+    bad_split = SimpleNamespace(side="LONG", entry=100, stop_loss=90,
+                                targets=[{"price": 110, "close_percent": 30}, {"price": 120, "close_percent": 30}])
+    item = {}
+    F._attach_measurement(item, bad_split, events, {}, "COMPLETED", T)
+    assert item["measurement"]["pnl_pct"] is None
+    assert item["measurement"]["result_contract"]["availability"] == "SHARES_INVALID"  # stated but contradictory
+    no_split = SimpleNamespace(side="LONG", entry=100, stop_loss=90, targets=[{"price": 110}, {"price": 120}])
+    item = {}
+    F._attach_measurement(item, no_split, events, {}, "COMPLETED", T)
+    assert item["measurement"]["result_contract"]["availability"] == "SHARES_UNKNOWN"  # never stated
+
+
+def test_attach_carries_actual_series_provenance_or_explicit_missing():
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    events = [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")]
+    stated = SimpleNamespace(side="LONG", entry=100, stop_loss=90, market="FUTURES",
+                             targets=[{"price": 110, "close_percent": 100}])
+    item = {}
+    F._attach_measurement(item, stated, events, {}, "COMPLETED", T)
+    assert item["measurement"]["result_contract"]["market"] == "FUTURES"
+    assert item["measurement"]["result_contract"]["market_basis"] == "WRITTEN"
+    assumed = SimpleNamespace(side="LONG", entry=100, stop_loss=90, market=None,
+                              targets=[{"price": 110, "close_percent": 100}])
+    replay = {"assumed_market": "SPOT", "market_assumed": True, "market_fallback": True}
+    item = {}
+    F._attach_measurement(item, assumed, events, replay, "COMPLETED", T)
+    c = item["measurement"]["result_contract"]
+    assert c["market"] == "SPOT" and c["market_basis"] == "ASSUMED" and "SERIES_FALLBACK_SPOT" in c["notes"]
+    item = {}
+    F._attach_measurement(item, assumed, events, {}, "COMPLETED", T)
+    c = item["measurement"]["result_contract"]
+    assert c["market"] is None and c["market_basis"] is None  # explicit missing provenance, never a guess
