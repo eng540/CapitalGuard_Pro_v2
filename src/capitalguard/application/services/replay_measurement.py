@@ -79,12 +79,24 @@ class Levels:
     market_basis: str | None = None                 # PR A: WRITTEN / INFERRED / ASSUMED; None = legacy or unknown
 
 
+def _malformed_price(value: Any) -> bool:
+    """A supplied (not absent) price value that cannot be parsed: malformed, never 'missing'."""
+    if value is None or value == "":
+        return False
+    try:
+        Decimal(str(value).replace(",", ""))
+        return False
+    except Exception:  # noqa: BLE001 - supplied but unparseable is malformed, not missing
+        return True
+
+
 def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None = None, *,
             window_start: datetime | None = None) -> dict:
     long = levels.side.upper() == "LONG"
     sign = Decimal(1) if long else Decimal(-1)
     risk = abs(levels.entry - levels.stop)
-    evs = sorted(((str(_ev(e, "type") or "").upper(), _t(_ev(e, "timestamp")), _d(_ev(e, "price"))) for e in events),
+    evs = sorted(((str(_ev(e, "type") or "").upper(), _t(_ev(e, "timestamp")), _d(_ev(e, "price")),
+                   _malformed_price(_ev(e, "price"))) for e in events),
                  key=lambda x: x[1] or datetime.max.replace(tzinfo=timezone.utc))
     entry_ev = next((e for e in evs if e[0] in {"ACTIVATED", "ENTRY", "ENTRY_HIT"}), None)
     out: dict[str, Any] = {"side": levels.side.upper(), "entry_planned": _price(levels.entry), "stop": _price(levels.stop),
@@ -94,53 +106,51 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         out["result_contract"] = measurement_contract(out, market=levels.market, market_basis=levels.market_basis)
         return out
     entry_time = entry_ev[1]
-    # PR A: only ABSENT data (None/empty) takes the planned-level fallback. A supplied value that is
-    # non-positive, non-finite or unparseable is malformed input: INVALID_VALUE, never measured P&L/R.
+    # PR A: only ABSENT data (None/empty) takes the planned-level fallback, and that fallback is always
+    # tagged, never presented as an observed timed price. A supplied value that is non-positive,
+    # non-finite or unparseable is malformed input: INVALID_VALUE, never measured P&L/R. Only events the
+    # engine actually accepts are checked; stale, duplicate or after-close events are discarded first.
     def _bad_price(p: Decimal | None) -> bool:
         return p is not None and (not p.is_finite() or p <= 0)
 
-    def _malformed_price(value: Any) -> bool:
-        if value is None or value == "":
-            return False
-        try:
-            Decimal(str(value).replace(",", ""))
-            return False
-        except Exception:  # noqa: BLE001 - supplied but unparseable is malformed, not missing
-            return True
-
-    malformed_price_seen = any(
-        _malformed_price(_ev(e, "price"))
-        for e in events
-        if str(_ev(e, "type") or "").upper().startswith(("TP", "SL", "ENTRY", "ACTIVATED", "STOP")))
-    invalid_price_seen = _bad_price(entry_ev[2]) or malformed_price_seen
+    invalid_price_seen = _bad_price(entry_ev[2]) or bool(entry_ev[3])
     entry_price = entry_ev[2] if entry_ev[2] is not None else levels.entry
+    planned_fallback = ["ENTRY"] if entry_ev[2] is None else []
     hits: dict[int, tuple[datetime | None, Decimal | None]] = {}
     stop_ev = None
     timeline = [{"event": "ENTRY", "time": entry_time.isoformat() if entry_time else None, "price": _price(entry_price),
-                 "minutes_from_start": _minutes(window_start, entry_time)}]
+                 "planned": entry_ev[2] is None, "minutes_from_start": _minutes(window_start, entry_time)}]
     after_close: list[str] = []
     closed = False
-    for kind, when, price in evs:
+    for kind, when, price, malformed in evs:
         is_tp, is_sl = kind.startswith("TP") and kind[2:].isdigit(), kind in {"SL", "SL_HIT", "STOP_LOSS"}
         if closed and (is_tp or is_sl):
             after_close.append(kind)   # P0-2: after a terminal event nothing counts (not in state, not in the accounting)
             continue
         if kind.startswith("TP") and kind[2:].isdigit() and int(kind[2:]) not in hits:
-            if _bad_price(price):
+            if _bad_price(price) or malformed:
                 invalid_price_seen = True   # an explicitly invalid exit price must not enter measured P&L/R
-            hits[int(kind[2:])] = (when, price if price is not None and not _bad_price(price) else levels.targets[int(kind[2:]) - 1])
+                price = None
+            if price is None:
+                planned_fallback.append(kind)
+            hits[int(kind[2:])] = (when, price if price is not None else levels.targets[int(kind[2:]) - 1])
             timeline.append({"event": kind, "time": when.isoformat() if when else None, "price": _price(hits[int(kind[2:])][1]),
-                             "minutes_from_entry": _minutes(entry_time, when)})
+                             "planned": price is None, "minutes_from_entry": _minutes(entry_time, when)})
         elif kind in {"SL", "SL_HIT", "STOP_LOSS"} and stop_ev is None:
-            if _bad_price(price):
+            if _bad_price(price) or malformed:
                 invalid_price_seen = True
-            stop_ev = (when, price if price is not None and not _bad_price(price) else levels.stop)
+                price = None
+            if price is None:
+                planned_fallback.append("SL")
+            stop_ev = (when, price if price is not None else levels.stop)
             timeline.append({"event": "SL", "time": when.isoformat() if when else None, "price": _price(stop_ev[1]),
+                             "planned": price is None,
                              "minutes_from_entry": _minutes(entry_time, when)})
             closed = True
         if levels.targets and len(hits) >= len(levels.targets):
             closed = True
     out["after_close_events"] = after_close
+    out["planned_price_fallback"] = planned_fallback   # legs whose price is the plan, not an observed timed price
     ambiguous = any(e[0] == "AMBIGUOUS" for e in evs)
     closed_by_targets = bool(levels.targets) and len(hits) >= len(levels.targets)
     status = "CLOSED_STOP" if stop_ev else "CLOSED_TARGETS" if closed_by_targets else "OPEN"

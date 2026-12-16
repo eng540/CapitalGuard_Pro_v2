@@ -133,6 +133,10 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
     realized = raw_realized * 100 if raw_realized is not None else _dec(measurement.get("realized_pct"))
     residual = _dec(measurement.get("residual_pct"))
     unallocated = raw_unallocated * 100 if raw_unallocated is not None else _dec(measurement.get("unallocated_pct"))
+    fallback_legs = [str(x) for x in measurement.get("planned_price_fallback") or []]
+    if fallback_legs:
+        # the plan supplied these prices; they are never presented as observed timed prices
+        notes.append("PLANNED_PRICE_FALLBACK:" + ",".join(fallback_legs))
 
     if status == "NOT_ENTERED":
         availability = Availability.NOT_ENTERED

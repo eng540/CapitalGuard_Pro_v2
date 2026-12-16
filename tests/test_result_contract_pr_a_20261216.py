@@ -454,3 +454,43 @@ def test_invalid_exit_price_at_the_actual_attach_consumer():
     item = {}
     F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, None)], {}, "COMPLETED", T)
     assert item["measurement"]["result_contract"]["availability"] == "MEASURED"  # absent price: planned fallback
+
+
+# --- Sixth reviewer-hold: only accepted price events are validated; planned fallback is tagged ---
+
+def test_discarded_malformed_events_never_poison_a_valid_result():
+    lv = Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5")))
+    events = [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"),
+              ev("TP1", 6, "0"),                    # duplicate TP1 with a malformed price: discarded by the engine
+              ev("TP2", 7, "120"), ev("SL", 9, "abc")]  # after-close SL with a malformed price: discarded too
+    m = measure(lv, events)
+    c = m["result_contract"]
+    assert m["status"] == "CLOSED_TARGETS" and c["availability"] == "MEASURED" and c["value"] == "15.00"
+    assert m["after_close_events"] == ["SL"]
+
+
+def test_accepted_event_with_malformed_price_is_still_invalid():
+    c = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "abc")])["result_contract"]
+    assert c["availability"] == "INVALID_VALUE" and c["value"] is None
+
+
+def test_planned_fallback_is_tagged_not_presented_as_observed():
+    m = measure(Levels("LONG", D(100), D(90), (D(110),)),
+                [{"type": "ACTIVATED", "timestamp": T, "price": None}, ev("TP1", 5, None)])
+    c = m["result_contract"]
+    assert c["availability"] == "MEASURED" and c["value"] == "10.00"
+    assert m["planned_price_fallback"] == ["ENTRY", "TP1"]
+    assert all(t.get("planned") for t in m["timeline"])
+    assert any(n.startswith("PLANNED_PRICE_FALLBACK:ENTRY,TP1") for n in c["notes"])
+    observed = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    assert observed["planned_price_fallback"] == [] and observed["result_contract"]["notes"] == []
+
+
+def test_discarded_malformed_at_actual_attach_consumer():
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, market=None,
+                          targets=[{"price": 110, "close_percent": 100}])
+    item = {}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP1", 6, "0")], {}, "COMPLETED", T)
+    assert item["measurement"]["result_contract"]["availability"] == "MEASURED"
