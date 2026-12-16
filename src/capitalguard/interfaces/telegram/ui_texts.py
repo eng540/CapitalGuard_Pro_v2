@@ -201,7 +201,7 @@ async def get_live_price(symbol: str, market: str = "Futures") -> Optional[float
     except Exception: return None
 
 
-def _available_card_price(rec, symbol: str, quote: CardObservedQuote | None) -> Decimal | None:
+def _available_card_quote(rec, symbol: str, quote: CardObservedQuote | None) -> CardObservedQuote | None:
     market = canonical_market(getattr(rec, 'market', None))
     if (not isinstance(quote, CardObservedQuote) or market not in (SPOT, FUTURES)
             or quote.market != market or quote.symbol != symbol or quote.source not in ('BINANCE_WS', 'BINANCE_REST')
@@ -209,7 +209,23 @@ def _available_card_price(rec, symbol: str, quote: CardObservedQuote | None) -> 
         return None
     age_seconds = (datetime.now(timezone.utc) - quote.observed_at).total_seconds()
     price = _to_decimal(quote.price)
-    return price if 0 <= age_seconds < CARD_QUOTE_MAX_AGE and price > 0 else None  # existing price-display cache's 10s TTL
+    return quote if 0 <= age_seconds < CARD_QUOTE_MAX_AGE and price is not None and price > 0 else None  # existing price-display cache's 10s TTL
+
+
+def _available_card_price(rec, symbol: str, quote: CardObservedQuote | None) -> Decimal | None:
+    quote = _available_card_quote(rec, symbol, quote)
+    return _to_decimal(quote.price) if quote is not None else None
+
+
+def _live_price_observed_stamp(rec, *, arabic: bool = False) -> str:
+    """Suffix naming the displayed price's own observation time. A rendered card outlives its
+    quote's 10s freshness window, so the time is what tells the reader the price is a snapshot,
+    never a live value; a missing or zone-less time adds nothing rather than guessing one."""
+    observed_at = getattr(rec, 'live_price_observed_at', None)
+    if not isinstance(observed_at, datetime) or observed_at.utcoffset() is None:
+        return ''
+    stamp = observed_at.astimezone(timezone.utc).strftime('%H:%M:%S UTC')
+    return f' · رُصد {stamp}' if arabic else f' · observed {stamp}'
 
 
 # --- CORE: Real PnL Calculator ---
@@ -413,7 +429,7 @@ def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) ->
         return f'🏁 <b>أُغلقت</b>\nالعائد السعري الموزون: <b>{wrapped}</b>' + _recorded_plan_basis_line(rec)
     if status_str == 'ACTIVE':
         price = getattr(rec, 'live_price', None)
-        observed = f'<code>{_format_price_clean(price)}</code>' if price else '⚪ غير متاح'
+        observed = (f'<code>{_format_price_clean(price)}</code>' + _live_price_observed_stamp(rec, arabic=True)) if price else '⚪ غير متاح'
         return f'🚀 <b>حية</b>\nالسعر المرصود: {observed}' + _recorded_plan_basis_line(rec)
     return '⚪ <b>حالة الخطة غير متاحة</b>'
 
@@ -468,6 +484,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
         return (
             f"🚀 <b>LIVE</b>\n"
             f"Price: <code>{_format_price_clean(current_price)}</code> ({_format_pnl_display(pnl)})"
+            f"{_live_price_observed_stamp(rec)}"
         )
     except Exception:
         return "⚡ <b>ACTIVE</b>"
@@ -594,8 +611,9 @@ async def build_trade_card_text(
         # Rendering never reads caches or a provider. A scalar price is not
         # proof of source, venue or age, and the entry is not a live quote.
         status = _get_attr(rec, 'status')
-        price = _available_card_price(rec, symbol, observed_quote) if status != 'CLOSED' else None
-        setattr(rec, 'live_price', price)
+        live_quote = _available_card_quote(rec, symbol, observed_quote) if status != 'CLOSED' else None
+        setattr(rec, 'live_price', _to_decimal(live_quote.price) if live_quote is not None else None)
+        setattr(rec, 'live_price_observed_at', live_quote.observed_at if live_quote is not None else None)
         
         DIVIDER = "────────────────"
         parts = []
