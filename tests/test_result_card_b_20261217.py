@@ -100,3 +100,54 @@ def test_live_closed_card_uses_the_core_model_for_bot_and_channel():
 def test_model_carries_privacy_default_private():
     m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
     assert measurement_card_model(m)["privacy"] == "private"
+
+
+# --- Cross-surface parity: the same Core model feeds bot, channel and summary surfaces ---
+
+def _closed_rec(**kw):
+    from tests.test_ui_texts_html_escape import _rec
+    base = dict(status=SimpleNamespace(value="CLOSED"), exit_price=D(110),
+                pnl_percentage=D("10"), pnl_basis="WEIGHTED_EXITS")
+    base.update(kw)
+    return _rec(**base)
+
+
+def test_shared_builder_closed_card_is_identical_for_bot_and_channel_and_states_basis():
+    import asyncio
+    from capitalguard.interfaces.telegram import ui_texts as ui
+    from capitalguard.infrastructure.notify.telegram import TelegramNotifier
+    rec = _closed_rec(events=[SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T)])
+    bot_card = asyncio.run(ui.build_trade_card_text(rec, "DemoBot", raise_on_error=True))
+    notifier = TelegramNotifier.__new__(TelegramNotifier)  # render path only; no bot or network
+    notifier._bot_username = "DemoBot"
+    channel_card = asyncio.run(notifier.render_trade_card(rec, "DemoBot", is_initial_publish=True, raise_on_error=True))
+    assert channel_card == bot_card  # one card from one Core stored-result model on both surfaces
+    assert "عائد سعري · مخارج موزونة الحجم" in bot_card  # stored basis declared, not recomputed in UI
+    assert "أُغلقت يدوياً" in bot_card  # close reason from the record's own FINAL_CLOSE event
+
+
+def test_closed_card_without_result_says_unavailable_never_zero():
+    import asyncio
+    from capitalguard.interfaces.telegram import ui_texts as ui
+    rec = _closed_rec(pnl_percentage=None, pnl_basis=None, exit_price=None)
+    card = asyncio.run(ui.build_trade_card_text(rec, "DemoBot", raise_on_error=True))
+    assert "⚪" in card and "0.00%" not in card.split("TRADE CLOSED")[1].split("Exit:")[0]
+
+
+def test_summary_lines_render_contract_denominator_exclusions_and_assumption():
+    from capitalguard.interfaces.telegram.management_handlers import _contract_summary_lines
+    report = {"aggregate_score": "1.20%", "result_contract": {
+        "denominator": 4, "excluded": {"NO_RESULT": 2}, "not_capital_return": True}}
+    lines = _contract_summary_lines(report)
+    assert "🧮 المقام: 4 صفقة مفعلة مغلقة" in lines
+    assert any("مستبعدة بلا نتيجة مقاسة: 2 (NO_RESULT: 2)" in l for l in lines)
+    assert any("ليس عائد رأس مال" in l for l in lines)
+    assert _contract_summary_lines({"result_contract": {}}) == []  # absent contract: nothing invented
+
+
+def test_stored_and_measurement_models_share_one_renderer_semantics():
+    # the stored closed-trade model and the simulation model render through the same render_result_card
+    stored = stored_result_card_model(pnl_percentage=D("10"), pnl_basis="WEIGHTED_EXITS",
+                                      exit_price=D(110), close_reason="MANUAL", market="Futures")
+    text = render_result_card(stored)
+    assert "الربح/الخسارة: <code>+10.00%</code>" in text and "مخارج موزونة الحجم" in text
