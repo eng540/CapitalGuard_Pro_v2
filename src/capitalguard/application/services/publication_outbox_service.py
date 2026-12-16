@@ -559,7 +559,9 @@ class PublicationOutboxService:
             session.commit()
         return recovered
 
-    async def process_due_once(self, limit: int = 25) -> int:
+    def _collect_due_work(self, limit: int) -> list[tuple[int, int]]:
+        # The worker's maintenance/collection reads may wait on the database.
+        # Keep the sessions and their cleanup within the same calling thread.
         self.recover_stale_processing()
         with session_scope() as session:
             now = datetime.now(timezone.utc)
@@ -572,11 +574,23 @@ class PublicationOutboxService:
             ).order_by(PublicationDelivery.next_attempt_at.asc()).limit(limit).with_for_update(skip_locked=True).all()
             work = [(delivery.id, delivery.recommendation_id) for delivery in deliveries]
             OUTBOX_QUEUE_SIZE.set(len(work))
+        return work
+
+    def _load_delivery_entity(self, recommendation_id: int):
+        with session_scope() as session:
+            rec = self.repo.get(session, recommendation_id)
+            return self.repo._to_entity(rec) if rec else None
+
+    async def process_due_once(self, limit: int = 25, *, isolate_reads: bool = False) -> int:
+        # The API worker shares its loop with Native Spot. An outbox scan or
+        # projection read waiting on the DB must not park that loop. Delivery
+        # remains serial here; do not change claims, sends or idempotency.
+        work = (await asyncio.to_thread(self._collect_due_work, limit) if isolate_reads
+                else self._collect_due_work(limit))
         processed = 0
         for delivery_id, recommendation_id in work:
-            with session_scope() as session:
-                rec = self.repo.get(session, recommendation_id)
-                entity = self.repo._to_entity(rec) if rec else None
+            entity = (await asyncio.to_thread(self._load_delivery_entity, recommendation_id) if isolate_reads
+                      else self._load_delivery_entity(recommendation_id))
             if entity:
                 await self._deliver_one(delivery_id, entity)
                 processed += 1
@@ -586,7 +600,7 @@ class PublicationOutboxService:
         self._stop_event.clear()
         while not self._stop_event.is_set():
             try:
-                await self.process_due_once()
+                await self.process_due_once(isolate_reads=True)
             except Exception as exc:
                 logger.error("Publication outbox worker iteration failed: error_type=%s", type(exc).__name__)
             try:

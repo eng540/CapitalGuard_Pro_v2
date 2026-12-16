@@ -202,7 +202,8 @@ jobs:
             tests/test_native_stage_b_persisted_resume_20261212.py \
             tests/test_pg_stage_b_native_evaluator.py tests/test_native_stage_b_exact_input.py tests/test_native_stage_b_exit_evidence.py \
             tests/test_pg_native_stage_b_spot_reader.py tests/test_pg_native_spot_probe_gate.py \
-            tests/test_pg_native_spot_sequence.py tests/test_pg_paper_miniapp_launch.py
+            tests/test_pg_native_spot_sequence.py tests/test_pg_paper_miniapp_launch.py \
+            tests/test_outbox_native_loop_isolation.py
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse("pg_stage_b.xml").getroot()
@@ -215,6 +216,7 @@ jobs:
               "tests.test_pg_native_spot_probe_gate": 6,
               "tests.test_pg_native_spot_sequence": 8,
               "tests.test_pg_paper_miniapp_launch": 1,
+              "tests.test_outbox_native_loop_isolation": 2,
               "tests.test_native_stage_b_exact_input": 22,
               "tests.test_native_stage_b_exit_evidence": 3,
           }
