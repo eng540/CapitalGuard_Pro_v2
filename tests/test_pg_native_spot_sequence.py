@@ -52,7 +52,7 @@ def test_exclusive_postcommit_fence_holds_on_gap_and_writes_one_later_crossing(f
     # (11) is missing or the original horizon differs: no cursor or effects.
     for bad in ((_point(10, '100'), _point(12, '103')),
                 (_point(10, '99'), _point(11, '97'), _point(12, '103')),
-                (_point(11, '97'), _point(12, '103'))):
+                (_point(12, '97'), _point(13, '103'))):
         restarted = owner()
         asyncio.run(restarted.apply(restarted.snapshot(), bad))
         assert progress() == bound
@@ -809,3 +809,30 @@ def test_pending_spot_keeps_examined_predecessor_after_rolling_retention(factory
         assert [e.event_data['sequence'] for e in events[1:]] == [13, 14, 14, 15]
         assert rec.native_entry_progress['sequence_fence']['point']['sequence'] == 10
         assert rec.exit_price == 90 and rec.open_size_percent == 0
+
+
+def test_pending_without_cursor_uses_exact_persisted_predecessor(factory):
+    rid = _accept(factory, paper=True)
+
+    def drive(*page):
+        dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                             factory.begin, paper_analyst=3696045)
+        asyncio.run(dispatch.apply(dispatch.snapshot(), page))
+
+    drive(_point(10, '96'))
+    with factory() as session:
+        original = session.get(Recommendation, rid).native_entry_progress
+        assert set(original) == {'sequence_fence'}
+    drive(_point(12, '101'))  # 11 still needs to be recovered; no replacement fence
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress == original
+    # The first retained observation is the exact successor of the durable
+    # predecessor even though that predecessor is no longer in memory.
+    for _ in range(2):
+        drive(_point(11, '99'), _point(12, '101'))
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        assert rec.status is RecommendationStatusEnum.ACTIVE
+        assert rec.native_entry_progress['sequence_fence'] == original['sequence_fence']
+        entries = [e for e in rec.events if e.event_type == 'ACTIVATED']
+        assert len(entries) == 1 and entries[0].event_data['sequence'] == 12

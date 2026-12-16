@@ -194,10 +194,13 @@ class NativeSpotSequenceDispatch:
             identities = [(item_id, revision) for item_id, revision, _, _, _ in rows]
             fences = {}
             for item_id, revision, marker, status, pending_cursor in rows:
-                if status is RecommendationStatusEnum.ACTIVE or isinstance(pending_cursor, dict):
-                    continue  # a locked active writer can reconcile an evicted fence
+                if status is not RecommendationStatusEnum.PENDING or isinstance(pending_cursor, dict):
+                    continue  # cursor validation happens under the case lock
                 sequence = _snapshot_fence_sequence(revision, marker)
                 if sequence is not None:
+                    # Keep the fast negative hint for truly uncovered ranges;
+                    # the stored fence is allowed to be exactly one before
+                    # the first retained point, even though it is not present.
                     fences[item_id, revision] = sequence
             return _SequenceSnapshot(identities, fences)
 
@@ -211,11 +214,14 @@ class NativeSpotSequenceDispatch:
         # A missing/uncertain hint is not authority: keep the existing checks.
         fences = committed.fences if isinstance(committed, _SequenceSnapshot) else {}
         present = {p.sequence for p in points} if fences and all(p.series == _SPOT_SERIES for p in points) else None
+        retention_floor = min(present) if present else None
         for item_id, revision in committed:
             if self._closing or (self._writer is not None and not self._writer.done()):
                 note(Write.WRITER_BUSY)
                 return
-            if present is not None and (item_id, revision) in fences and fences[item_id, revision] not in present:
+            if (present is not None and (item_id, revision) in fences
+                    and fences[item_id, revision] not in present
+                    and fences[item_id, revision] + 1 != retention_floor):
                 note(Coverage.FENCE_OUTSIDE_PAGE)
                 continue
             # One independently committed writer at a time. Timing out the
@@ -265,6 +271,12 @@ class NativeSpotSequenceDispatch:
                         await self.lifecycle.stage_native_spot_exit_suffix(
                             session, item_id, revision=revision, points=points, paper_analyst=self.paper_analyst)
                         return  # write_scope still owns the durable commit
+                    if (fence_sequence is not None and points[0].sequence == fence_sequence + 1
+                            and rec.status.value == 'PENDING'):
+                        # The immutable persisted fence can be the exact
+                        # predecessor of the whole page, with no new cut.
+                        persisted = spot_point_from_record(progress['sequence_fence']['point'])
+                        points = (persisted, *points)
                     evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
                                                       self.lifecycle._native_stage_b_point_record)
                     if evidence is None:
