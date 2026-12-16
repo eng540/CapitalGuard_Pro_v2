@@ -104,10 +104,18 @@
     const tSum = tally($('target-sum'), current.targets,true), eSum = tally($('entry-sum'), current.entry.rows || [], current.entry.mode==='weighted');
     const useText = $('fallback').open;
     const error = useText ? '' : issue(current, changes, tSum, eSum);
+    const missing = [];
+    if (!useText) {
+      if (!current.market) missing.push('السوق');
+      if (!current.order_type) missing.push('نوع الطلب');
+    }
+    const hasChanges = useText ? !!$('fallback-text').value.trim() : !!Object.keys(changes).length;
+    const gaps = missing.length ? `ينقص قبل الحفظ: ${missing.join('، ')}.` : '';
     $('fallback-text').disabled = !useText;
-    $('validation').textContent = error || (useText ? 'التعديل النصي يحفظ المعاينة فقط.' : 'الحفظ يحدّث البطاقة دون نشر.');
-    $('validation').classList.toggle('error', !!error);
-    $('save').disabled = busy || saved || !!error || (useText ? !$('fallback-text').value.trim() : !Object.keys(changes).length);
+    $('validation').textContent = [gaps, error].filter(Boolean).join(' ') || (busy ? 'جارٍ الحفظ…' :
+      hasChanges ? 'الحفظ يحدّث البطاقة دون نشر.' : useText ? 'أدخل التعديل النصي أولاً.' : 'لا توجد تغييرات للحفظ.');
+    $('validation').classList.toggle('error', !!error || !!gaps);
+    $('save').disabled = busy || saved || !!error || !!gaps || !hasChanges;
   }
   async function request(method, payload = {}) {
     const response = await fetch('/api/webapp/preview-values', {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify({draft,initData:app.initData,...payload}), cache:'no-store'});
