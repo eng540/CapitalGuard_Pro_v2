@@ -32,7 +32,7 @@ _WORKER_RESTART_MIN_SECONDS = 1.0
 _WORKER_RESTART_MAX_SECONDS = 30.0
 _WORKER_STABLE_SECONDS = 60.0
 _VERIFY_INTERVAL_SECONDS = 10.0
-_WRITER_RENEW_SECONDS = 1200.0
+_WRITER_RENEW_SECONDS = 5.0
 _GATE_RETRY_SECONDS = 2.0
 _WRITER_IDLE_SECONDS = 5.0
 _SPOOL_MAX_ROWS = 20000
@@ -107,7 +107,7 @@ class LiveSpotEvidenceOwner:
         # Graceful shutdown only: the writer loop is stopped and the dispatch
         # writer settled, so the held claim is no longer ambiguous. Releasing
         # it here keeps a routine redeploy from freezing admission for the full
-        # observation hold; a crash still recovers through the bounded expiry.
+        # observation hold; a crash still recovers through the short writer lease.
         claim = self._writer_claim
         dispatch = self._on_verified_page
         # If cancellation interrupted only the shielded await, drain has now
@@ -118,7 +118,7 @@ class LiveSpotEvidenceOwner:
         if claim is not None and settled:
             self._writer_claim = None
             try:
-                await asyncio.to_thread(self._gate.finish, claim, 60)
+                await asyncio.to_thread(self._gate.release_writer, claim)
             except Exception as exc:
                 _log_swallowed(_log, 'native_stage_b_spot_live:drain_finish', exc, level=logging.WARNING)
 
@@ -677,10 +677,8 @@ class LiveSpotEvidenceOwner:
         """Background writer. The claim is taken and released here; capture and
         corroboration never wait for either. Order is preserved by handling one
         page at a time through the existing single-writer dispatch."""
-        # Once taken, the claim is held until graceful drain: releasing it
-        # costs the gate's minimum 60s admission cooldown, which would throttle
-        # an active stream to one write per minute. A crash still recovers
-        # through the existing bounded observation hold.
+        # Only this writer renews its short DB lease, and only between
+        # settled units of work. No network observation or audit extends it.
         renew_at = 0.0
         verify_owner = False
         try:
@@ -704,14 +702,11 @@ class LiveSpotEvidenceOwner:
                     else:
                         renew_at = 0.0  # explicitly re-confirm bounded same-token settlement
                 if claim is None:
-                    claim = await asyncio.to_thread(self._gate.claim)
+                    claim = await asyncio.to_thread(self._gate.claim_writer)
                     if claim is None:
                         self._writer_status = 'awaiting_claim'
                         await self._bind_waiting_acceptances()
                         await asyncio.sleep(_GATE_RETRY_SECONDS)
-                        continue
-                    if not await asyncio.to_thread(self._gate.begin_observation, claim):
-                        claim = None
                         continue
                     self._writer_safe_to_finish = True
                     self._writer_status = 'recording'
@@ -719,10 +714,12 @@ class LiveSpotEvidenceOwner:
                 elif not self._writer_safe_to_finish:
                     raise _WriterSettlementUnconfirmed()
                 elif time.monotonic() >= renew_at:
-                    if not await asyncio.to_thread(self._gate.begin_observation, claim):
+                    if not await asyncio.to_thread(self._gate.renew_writer, claim):
+                        self._writer_status = 'awaiting_claim'
                         verify_owner = True
                         await asyncio.sleep(_GATE_RETRY_SECONDS)
                         continue
+                    self._writer_status = 'recording'
                     renew_at = time.monotonic() + _WRITER_RENEW_SECONDS
                 try:
                     eligible = await asyncio.wait_for(

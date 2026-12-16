@@ -32,17 +32,17 @@ class Gate:
         self.claim_calls = 0
         self.finished = []
 
-    def claim(self):
+    def claim_writer(self):
         self.claim_calls += 1
         if self.held:
             return None
         return 'claim-%d' % self.claim_calls
 
-    def begin_observation(self, claim):
+    def renew_writer(self, claim):
         return True
 
-    def finish(self, claim, delay):
-        self.finished.append((claim, delay))
+    def release_writer(self, claim):
+        self.finished.append(claim)
         return True
 
 
@@ -176,7 +176,7 @@ async def test_writer_resumes_after_release_with_latest_verified_page(monkeypatc
     assert seqs[-1] == 14 and seqs[0] == 10  # full verified contiguous page, latest head
     assert claim and claim.startswith('claim-')
     assert all(c[1] and c[1].startswith('claim-') for c in dispatch.calls)
-    assert gate.finished == [(claim, 60)]  # graceful drain released the claim
+    assert gate.finished == [claim]  # graceful drain released the claim
 
 
 async def test_mid_stream_gap_recovered_from_platform_immediately_in_order(monkeypatch):
@@ -676,4 +676,79 @@ async def test_runtime_paper_save_binds_postacceptance_fence_under_foreign_claim
         owner.close_admission()
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
+        await owner.drain()
+
+
+@_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
+async def test_abandoned_short_writer_expires_naturally_and_records_while_audit_stays_parked(factory, gate_table, monkeypatch):
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    rec_id = await asyncio.to_thread(_accept, factory, paper=True, targets=[
+        {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+    ])
+    rig = Rig(monkeypatch)
+    rig.rest_stall = asyncio.Event()
+    monkeypatch.setattr(type(gate_table), 'WRITER_LEASE_SECONDS', 2)
+    monkeypatch.setattr(live, '_WRITER_RENEW_SECONDS', 0.5)
+    client = rig.client()
+    monkeypatch.setattr(live.httpx, 'AsyncClient', lambda **kwargs: client)
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                          factory.begin, paper_analyst=3696045, writer_fence=gate_table.fences_writer)
+    owner = live.LiveSpotEvidenceOwner(gate_table, dispatch)
+    sampled = asyncio.Event()
+    suspended = asyncio.Event()
+    original = dispatch.snapshot
+    loop = asyncio.get_running_loop()
+
+    def snapshot():
+        rows = original()
+        loop.call_soon_threadsafe(sampled.set)
+        return rows
+
+    async def abandoned_writer():
+        token = await asyncio.to_thread(gate_table.claim_writer)
+        assert token
+        suspended.set()
+        await asyncio.Future()  # never renews or releases while successor writes
+
+    def record():
+        with factory() as session:
+            row = session.get(Recommendation, rec_id)
+            return row.native_entry_progress, row.open_size_percent, sorted(row.events, key=lambda e: e.id)
+
+    monkeypatch.setattr(dispatch, 'snapshot', snapshot)
+    old = asyncio.create_task(abandoned_writer())
+    await asyncio.wait_for(suspended.wait(), 2)
+    with gate_table.engine.connect() as conn:
+        old_token = conn.execute(_text('SELECT claim FROM native_spot_probe_gate')).scalar_one()
+    successor = asyncio.create_task(owner.run())
+    try:
+        await rig.feed((10, '95'), (11, '96'))
+        await asyncio.wait_for(sampled.wait(), 2)
+        await _await_state(lambda: not owner._acceptance_live_event.is_set())
+        await rig.feed((12, '98'))
+        fence = await _await_state(lambda: record()[0])
+        assert fence['sequence_fence']['point']['sequence'] == 12
+        await rig.feed((13, '99'), (14, '101'), (15, '125'))
+        assert await asyncio.to_thread(gate_table.ownership, old_token) is True
+        assert [event.event_type for event in record()[2]] == ['CREATED_PENDING']
+        await _await_state(lambda: record()[1] == 50, seconds=5)
+        await rig.feed((16, '89'))
+        await _await_state(lambda: any(e.event_type == 'FINAL_CLOSE' for e in record()[2]))
+        _, size, rows = record()
+        assert size == 0
+        assert [e.event_type for e in rows] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE']
+        assert rows[1].event_data['sequence'] == 14 and rows[-1].event_data['sequence'] == 16
+        assert rows[-1].event_data['remaining_close_percent'] == '50'
+        assert not old.done() and rig.rest_calls == 1 and owner._checks[0] == 0
+        assert not await asyncio.to_thread(gate_table.renew_writer, old_token)
+        assert not await asyncio.to_thread(gate_table.release_writer, old_token)
+    finally:
+        owner.close_admission()
+        for task in (old, successor):
+            task.cancel()
+        await asyncio.gather(old, successor, return_exceptions=True)
         await owner.drain()

@@ -1,4 +1,4 @@
-"""A durable admission gate for one credential-free market data probe."""
+"""Durable admission for the legacy venue probe and the continuous paper writer."""
 from datetime import datetime, timezone
 import logging
 import time
@@ -32,6 +32,9 @@ _SNAPSHOT_STATES = frozenset({
 
 class PostgresSpotProbeGate:
     CLAIM_SECONDS = 120
+    # A continuous writer uses only fresh database transactions. It does
+    # not need an hour-long no-repeat hold for uncertain provider I/O.
+    WRITER_LEASE_SECONDS = 20
     NONMATCH_SNAPSHOT_INTERVAL_SECONDS = 300
     CLAIM_CHECK_LOG_INTERVAL_SECONDS = 300
     # Bounded observation hold: an in-flight or ambiguous provider outcome bars any
@@ -51,7 +54,7 @@ class PostgresSpotProbeGate:
             self._last_log_outcome[operation] = outcome
             log.info("native_spot gate operation=%s outcome=%s", operation, outcome)
 
-    def _report_claim_check(self, outcome, snapshot='not_sampled'):
+    def _report_claim_check(self, outcome, snapshot='not_sampled', *, writer=False):
         # A dated periodic readout of completed checks, not a separate task or
         # database read. Do not replay an older nonmatch snapshot as current.
         try:
@@ -60,17 +63,19 @@ class PostgresSpotProbeGate:
                 return
             self._next_claim_check_log = now + self.CLAIM_CHECK_LOG_INTERVAL_SECONDS
             checked_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
-            log.info('native_spot gate operation=claim_check outcome=%s snapshot=%s checked_at=%s',
-                     outcome, snapshot, checked_at)
+            log.info('native_spot gate operation=%s outcome=%s snapshot=%s checked_at=%s',
+                     'writer_claim_check' if writer else 'claim_check', outcome, snapshot, checked_at)
         except Exception as exc:
             # An unavailable diagnostics clock or sink must not change admission.
             _log_swallowed(log, 'native_spot_probe_gate:claim_check_log', exc, level=logging.DEBUG)
 
     def _update(self, operation, sql, **params):
+        admission = operation in ('claim', 'writer_claim')
+        writer = operation == 'writer_claim'
         if self.engine.dialect.name != 'postgresql':
             self._report(operation, 'unsupported_database')
-            if operation == 'claim':
-                self._report_claim_check('unsupported_database')
+            if admission:
+                self._report_claim_check('unsupported_database', writer=writer)
             return False
         awaiting_commit = False
         try:
@@ -84,12 +89,12 @@ class PostgresSpotProbeGate:
         except SQLAlchemyError:
             outcome = 'commit_unconfirmed' if awaiting_commit else 'sql_failed_before_commit'
             self._report(operation, outcome)
-            if operation == 'claim':
-                self._report_claim_check(outcome)
+            if admission:
+                self._report_claim_check(outcome, writer=writer)
             return False
         outcome = 'committed_match' if changed == 1 else 'committed_no_match'
         self._report(operation, outcome)
-        if operation == 'claim':
+        if admission:
             snapshot = 'not_sampled'
             if changed != 1:
                 now = time.monotonic()
@@ -99,7 +104,7 @@ class PostgresSpotProbeGate:
                     self._report('post_nonmatch_snapshot', snapshot)
             else:
                 self._last_log_outcome.pop('post_nonmatch_snapshot', None)
-            self._report_claim_check(outcome, snapshot)
+            self._report_claim_check(outcome, snapshot, writer=writer)
         return changed == 1
 
     def _read_nonmatch_snapshot(self):
@@ -117,15 +122,42 @@ class PostgresSpotProbeGate:
                 else 'read_unavailable')
 
     def claim(self):
-        claim = uuid4().hex
-        acquired = self._update('claim', '''
+        return self._claim('claim', self.CLAIM_SECONDS)
+
+    def claim_writer(self):
+        # Same singleton/CAS as older binaries: never shorten or replace an
+        # unexpired token. This also makes a mixed-version rollout safe.
+        return self._claim('writer_claim', self.WRITER_LEASE_SECONDS)
+
+    def _claim(self, operation, ttl):
+        token = uuid4().hex
+        # The prefix is outside the legacy hex alphabet, preserving the
+        # 32-byte column and allowing only writer tokens to use short APIs.
+        claim = 'w' + token[1:] if operation == 'writer_claim' else token
+        acquired = self._update(operation, '''
             UPDATE native_spot_probe_gate SET claim = :claim, not_before = NULL,
                 claim_expires_at = clock_timestamp() + make_interval(secs => :ttl)
             WHERE id = 1 AND (claim IS NULL OR claim_expires_at <= clock_timestamp())
               AND (not_before IS NULL OR not_before <= clock_timestamp())
             RETURNING id
-        ''', claim=claim, ttl=self.CLAIM_SECONDS)
+        ''', claim=claim, ttl=ttl)
         return claim if acquired else None
+
+    def renew_writer(self, claim):
+        # Called by the writer between completed units of work, never by an
+        # independent heartbeat that could keep a stalled writer alive.
+        if not isinstance(claim, str) or len(claim) != 32 or not claim.startswith('w'):
+            return False
+        return self._extend('writer_renew', claim, self.WRITER_LEASE_SECONDS)
+
+    def release_writer(self, claim):
+        # Only for a drained writer; no provider Retry-After was created.
+        if not isinstance(claim, str) or len(claim) != 32 or not claim.startswith('w'):
+            return False
+        return self._update('writer_release', '''
+            UPDATE native_spot_probe_gate SET claim=NULL, claim_expires_at=NULL
+            WHERE id=1 AND claim=:claim AND claim_expires_at > clock_timestamp() RETURNING id
+        ''', claim=claim)
 
     def finish(self, claim, delay):
         if type(delay) is not int or not 60 <= delay <= 9_999_999_999:
@@ -144,12 +176,15 @@ class PostgresSpotProbeGate:
         full window; a stranded claim left by a dead process expires instead of
         freezing the probe until manual intervention.
         """
-        return self._update('begin_observation', '''
+        return self._extend('begin_observation', claim, self.OBSERVATION_HOLD_SECONDS)
+
+    def _extend(self, operation, claim, ttl):
+        return self._update(operation, '''
             UPDATE native_spot_probe_gate
                 SET claim_expires_at = clock_timestamp() + make_interval(secs => :ttl)
             WHERE id = 1 AND claim = :claim AND claim_expires_at > clock_timestamp()
             RETURNING id
-        ''', claim=claim, ttl=self.OBSERVATION_HOLD_SECONDS)
+        ''', claim=claim, ttl=ttl)
 
     def ownership(self, claim):
         """True/False only after a completed read; None means not confirmed.
