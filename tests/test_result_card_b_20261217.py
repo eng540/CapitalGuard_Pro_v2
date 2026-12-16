@@ -177,20 +177,20 @@ def _dashboard(rec):
 
 
 def test_close_reason_partial_target_then_manual_close_is_manual_never_all_targets():
-    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO"}),
+    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
                               _ev("FINAL_CLOSE", 9, {"mode": "MANUAL"})])
     out = _dashboard(rec)
     assert "أُغلقت يدوياً" in out and "كل الأهداف" not in out
 
 
 def test_close_reason_partial_target_then_stop_is_stop():
-    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO"}),
+    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
                               _ev("SL_HIT", 9, {"mode": "AUTO", "price": "95"})])
     assert "أُغلق المتبقي بالوقف" in _dashboard(rec)
 
 
 def test_close_reason_documented_targets_completion_only():
-    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO"}),
+    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
                               _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
     bare = _closed_rec(events=[_ev("FINAL_CLOSE", 9, {"mode": "AUTO"})])  # no documented reason
@@ -207,7 +207,7 @@ def test_close_reason_last_terminal_event_wins_not_fixed_priority():
 
 
 def test_no_terminal_event_declares_no_reason():
-    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO"})])
+    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50})])
     out = _dashboard(rec)
     assert "عائد سعري · مخارج موزونة الحجم)" in out  # basis only, no reason segment
 
@@ -224,3 +224,80 @@ def test_missing_stored_result_is_computed_in_core_with_declared_basis():
     rec = _closed_rec(pnl_percentage=None, pnl_basis=None, exit_price=D(110))  # entry 100 LONG
     out = _dashboard(rec)
     assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out  # Core-computed, basis declared
+
+
+# --- Independent review on 0e933c77: repository-mapped entities, producer-proof fixtures ---
+
+def _orm_recommendation(**kw):
+    from capitalguard.infrastructure.db.models.recommendation import Recommendation, RecommendationStatusEnum
+    columns = dict(analyst_id=1, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("95"),
+                   targets=[{"price": "110", "close_percent": 100}],
+                   status=RecommendationStatusEnum.CLOSED, exit_price=D("110"), market="Futures",
+                   events=[], notes="")
+    columns.update(kw)
+    rec = Recommendation(**columns)
+    rec.live_price = None  # plain instance attributes, not mapped columns
+    rec.source_type = "ANALYST_RECOMMENDATION"
+    return rec
+
+
+def _orm_event(event_type, minutes, data=None):
+    from capitalguard.infrastructure.db.models.recommendation import RecommendationEvent
+    return RecommendationEvent(recommendation_id=9, event_type=event_type,
+                               event_data=data or {}, event_timestamp=T + timedelta(minutes=minutes))
+
+
+def test_native_cohort_card_uses_the_canonical_recorded_weighted_result():
+    rec = _orm_recommendation(native_order_kind="LIMIT", native_acceptance_revision="rev-1",
+                              events=[_orm_event("FINAL_CLOSE", 9, {"mode": "NATIVE_LIMIT", "revision": "rev-1",
+                                                                    "result_basis": "WEIGHTED_EXITS",
+                                                                    "weighted_price_return_pct": "5.25"})])
+    out = _dashboard(rec)
+    assert "💚 +5.25%" in out and "مخارج موزونة الحجم" in out  # typed Core result, not entry/exit math
+
+
+def test_native_incomplete_evidence_is_no_result_never_last_exit_substitute():
+    rec = _orm_recommendation(native_order_kind="LIMIT", native_acceptance_revision="rev-1",
+                              events=[_orm_event("FINAL_CLOSE", 9, {"mode": "NATIVE_LIMIT", "revision": "rev-1"})])
+    out = _dashboard(rec)  # entry 100, exit 110 would naively derive +10%: forbidden for native rows
+    assert "⚪ لا نتيجة قابلة للقياس" in out and "+10.00%" not in out
+
+
+def test_legacy_repository_row_keeps_stored_basis_and_usertrade_close_price_derives_in_core():
+    from capitalguard.infrastructure.db.models.recommendation import UserTrade, UserTradeStatusEnum
+    # the real Recommendation mapping has NO pnl columns: a plain legacy row derives in Core
+    rec = _orm_recommendation(native_order_kind=None, native_acceptance_revision=None)
+    out = _dashboard(rec)
+    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out
+    trade = UserTrade(user_id=1, public_ref="UT-9", asset="BTCUSDT", side="LONG", entry=D("100"),
+                      stop_loss=D("95"), targets=[{"price": "110", "close_percent": 100}],
+                      status=UserTradeStatusEnum.CLOSED, close_price=D("110"),
+                      pnl_percentage=None, pnl_basis=None, open_size_percent=D("0"),
+                      activated_at=T, events=[])
+    trade.live_price = None
+    out = _dashboard(trade)
+    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out and "Exit: <code>110" in out
+
+
+def test_targets_claim_requires_the_records_own_final_target_hit():
+    # contradictory fixture: producer claims final-TP close but only TP1 of 2 ever hit
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "120", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 30}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "كل الأهداف" not in out
+    # corroborated fixture: TP2 (final) hit before the close
+    rec2 = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                       {"price": "120", "close_percent": 50}]),
+                       events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 30}),
+                               _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50}),
+                               _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec2)
+
+
+def test_undated_events_order_by_recorded_id_after_dated_ones():
+    undated_sl = SimpleNamespace(event_type="SL_HIT", event_timestamp=None, event_data={"mode": "AUTO"}, id=3)
+    manual = _ev("FINAL_CLOSE", 9, {"mode": "MANUAL"}, eid=7)
+    out = _dashboard(_closed_rec(events=[manual, undated_sl]))  # list order scrambled on purpose
+    assert "أُغلقت يدوياً" in out and "بالوقف" not in out

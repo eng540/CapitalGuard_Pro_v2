@@ -5,8 +5,10 @@ shared numerically with Web through the A1 contract. Core alone decides what the
 interfaces only render this model (owner control 1). The model carries the A1 result contract
 verbatim (value/unit/denominator/basis/availability/sign/close reason/realized/residual) and adds
 presentation-neutral structure: numbered targets with their stated shares and hit marks, the
-residual, provenance, and a short warning beside any limited result. Privacy: CHANNEL output drops
-internal provenance; the numeric result is identical (owner: no private material in the channel).
+residual, provenance, and a short warning beside any limited result. Privacy: there is no channel
+variant and no line dropping anywhere; `privacy` is a marking only (owner 155067237). The surfaces
+decide which cards they show: the simulation card is rendered in private flows only, and the stored
+closed card carries no private-only fields, so one renderer serves bot and channel identically.
 """
 from __future__ import annotations
 
@@ -45,7 +47,9 @@ _SIGN_AR = {"WIN": "ربح", "LOSS": "خسارة", "BREAKEVEN": "تعادل", "N
 
 _MARKET_BASIS_AR = {"WRITTEN": "مذكور", "INFERRED": "مستنتج", "ASSUMED": "افتراضي"}
 
-# Lines with this key are private: they never render in the CHANNEL variant.
+# A marking only: no renderer drops lines by it and there is no channel variant. It records that
+# the measurement (simulation) card is intended for private surfaces; actual surface selection
+# happens at the call sites, not here (owner 155067237: corrected to the implemented truth).
 PRIVATE = "private"
 
 
@@ -137,6 +141,46 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
         "leverage": leverage,
         "privacy": PRIVATE,  # a measurement replay card carries internal provenance by default
     }
+
+
+def recommendation_recorded_result(rec: Any) -> dict:
+    """The Core-recorded result for one stored closed record (Recommendation or UserTrade), the only
+    value the closed card may show (owner 155073210 fix 1):
+    - a native cohort: the canonical typed result from its own FINAL_CLOSE payload; incomplete
+      native evidence is NO_RESULT - last-exit arithmetic never substitutes for it;
+    - any record with recorded partial exits: the Core-weighted result of those exits
+      (position_result over exits_from_events); incomplete exit accounting is NO_RESULT with the
+      EXITS_INCOMPLETE basis declared - never a last-exit derivation that bypasses weighted exits;
+    - a plain legacy row (no partial events): its stored value/basis (UserTrade columns), or None so
+      the model derives it in Core from entry/exit with the declared LEGACY_LAST_EXIT basis.
+    """
+    from decimal import Decimal
+    from capitalguard.application.services.position_returns import (
+        _d, _is_partial, exits_from_events, position_result, recorded_recommendation_result)
+
+    native, weighted = recorded_recommendation_result(rec)
+    if native:
+        return {"value": weighted, "basis": "WEIGHTED_EXITS" if weighted is not None else None,
+                "derive_allowed": False}
+    events = list(getattr(rec, "events", None) or ())
+    partials = [e for e in events if _is_partial(getattr(e, "event_type", ""))]
+    if partials:
+        exit_px = getattr(rec, "exit_price", None)
+        if exit_px in (None, "", 0):
+            exit_px = getattr(rec, "close_price", None)  # UserTrade stores the close price
+        side = getattr(rec, "side", "LONG")
+        side = getattr(side, "value", side)
+        probe = exits_from_events(events, exit_px, None)
+        closed = sum((_d(r.get("pct")) or Decimal(0)) for r in probe[:-1])
+        res = position_result(getattr(rec, "entry", None), side,
+                              exits_from_events(events, exit_px, Decimal(100) - closed))
+        if res["basis"] == "WEIGHTED_EXITS" and abs(res["closed_pct"] - Decimal(100)) < Decimal("0.05"):
+            return {"value": res["weighted_price_return_pct"], "basis": "WEIGHTED_EXITS",
+                    "derive_allowed": False}
+        return {"value": None, "basis": "EXITS_INCOMPLETE", "derive_allowed": False}
+    return {"value": getattr(rec, "pnl_percentage", None),
+            "basis": getattr(rec, "pnl_basis", None),
+            "derive_allowed": True}
 
 
 def stored_result_card_model(*, pnl_percentage: Any, pnl_basis: Optional[str], exit_price: Any,

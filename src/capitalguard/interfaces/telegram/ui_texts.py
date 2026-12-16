@@ -425,18 +425,27 @@ def _close_reason_of(rec) -> str | None:
     actual recorded order only. Partial target hits are never a close reason; 'all targets' is said
     only with recorded completion evidence in the FINAL_CLOSE payload; anything undocumented stays
     undeclared (None) - never guessed from priority or substrings."""
+    targets = getattr(rec, 'targets', None)
+    t_list = targets.values if hasattr(targets, 'values') else (targets or [])
+    final_index = len(t_list)
     events = sorted((getattr(rec, 'events', None) or ()), key=_terminal_event_sort_key)
     reason = None
+    final_target_hit = False
     for event in events:
         etype = str(_get_attr(event, 'event_type') or '').upper()
+        tp_match = re.fullmatch(r'TP(\d+)_HIT', etype)
+        if tp_match and final_index and int(tp_match.group(1)) >= final_index:
+            final_target_hit = True  # the record's OWN proof the last target was reached
         if etype == 'SL_HIT':
             reason = 'STOP'
         elif etype == 'FINAL_CLOSE':
             data = getattr(event, 'event_data', None) or {}
             recorded = str(data.get('reason') or '').upper()
             mode = str(data.get('mode') or '').upper()
-            if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP'):
-                reason = 'TARGETS'  # documented completion of the targets in the record itself
+            # The producer's reason is caller-supplied: 'all targets' stands only when the record
+            # itself shows the final target was hit; otherwise the claim is not made.
+            if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP') and final_target_hit:
+                reason = 'TARGETS'
             elif recorded == 'SL_HIT':
                 reason = 'STOP'
             elif mode == 'MANUAL':
@@ -507,17 +516,23 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
         if status_str == "CLOSED":
             # PR B: the closed result comes from the single Core stored-result card model (A1 basis),
             # identical for the bot and the channel. Breakeven is a value; no result is never a 0.
-            # PR B (owner review 154962721): the displayed value is the Core model's value alone.
-            # A missing stored result is computed in Core with its declared basis, or stated as
-            # NO_RESULT - calculate_real_pnl (interface arithmetic) never feeds this card.
-            from capitalguard.application.services.result_card_service import stored_result_card_model
+            # PR B (owner 155073210 fix 1): the displayed value is the Core model's value alone, from
+            # the record's own recorded result (native typed, weighted partial exits, or stored
+            # legacy) - a stale stored value or a last-exit derivation never bypasses weighted exits.
+            # calculate_real_pnl (interface arithmetic) never feeds this card.
+            from capitalguard.application.services.result_card_service import (
+                recommendation_recorded_result, stored_result_card_model)
+            exit_px = _get_attr(rec, 'exit_price', None)
+            if exit_px in (None, "", 0):
+                exit_px = _get_attr(rec, 'close_price', None)  # UserTrade stores the close price, not exit_price
+            recorded = recommendation_recorded_result(rec)
             model = stored_result_card_model(
-                pnl_percentage=_get_attr(rec, 'pnl_percentage', None),
-                pnl_basis=_get_attr(rec, 'pnl_basis', None),
-                exit_price=_get_attr(rec, 'exit_price', None),
+                pnl_percentage=recorded["value"], pnl_basis=recorded["basis"],
+                exit_price=exit_px,
                 close_reason=_close_reason_of(rec), market=_get_attr(rec, 'market', None),
-                entry=_get_attr(rec, 'entry', None), side=_get_attr(rec, 'side', None))
-            exit_price = _to_decimal(_get_attr(rec, 'exit_price'))
+                entry=_get_attr(rec, 'entry', None) if recorded["derive_allowed"] else None,
+                side=_get_attr(rec, 'side', None) if recorded["derive_allowed"] else None)
+            exit_price = _to_decimal(exit_px)
             exit_text = f"<code>{_format_price_clean(exit_price)}</code>" if exit_price > 0 else "⚪ غير متاح"
             duration = _calculate_duration(rec)
             dur_str = f" | ⏱️ {duration}" if duration else ""
@@ -526,6 +541,8 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
                 result_line += f" · {model['close_reason_ar']})" if model.get("close_reason_ar") else ")"
             else:
                 result_line = f"Result: ⚪ {model['availability_ar']}"
+                if model.get("close_reason_ar"):
+                    result_line += f" · {model['close_reason_ar']}"  # the documented reason shows even without a result
             return (
                 f"🏁 <b>TRADE CLOSED</b>\n"
                 f"{result_line}{dur_str}\n"
