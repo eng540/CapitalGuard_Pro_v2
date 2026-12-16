@@ -413,8 +413,15 @@ _PRE_ENTRY_TERMINAL_EVENTS = frozenset({'PENDING_CANCELLED', 'INVALIDATED', 'REV
 
 
 def _terminated_before_entry(rec) -> bool:
-    return any(str(_get_attr(e, 'event_type') or '').upper() in _PRE_ENTRY_TERMINAL_EVENTS
-               for e in (getattr(rec, 'events', None) or ()))
+    """True only when the record holds a pre-entry termination AND no activation/close evidence at
+    all. An old or mixed row that also carries an activation, a final close or an approved exit
+    price is a genuinely closed trade and keeps its evidence view - the label never hides it."""
+    events = [str(_get_attr(e, 'event_type') or '').upper() for e in (getattr(rec, 'events', None) or ())]
+    if not any(t in _PRE_ENTRY_TERMINAL_EVENTS for t in events):
+        return False
+    if 'ACTIVATED' in events or 'FINAL_CLOSE' in events:
+        return False
+    return not positive_price(_get_attr(rec, 'exit_price', None))
 
 
 def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) -> str:
