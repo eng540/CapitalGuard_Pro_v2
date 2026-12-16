@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
 import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
@@ -196,15 +197,17 @@ export const capitalguardRouter = router({
     })).min(1).max(5000),
     isPartial: z.boolean().default(false),
     batchLabel: z.string().trim().max(255).optional(),
-  })).mutation(({ ctx, input }) => coreCreateHistoricalIntake({
-    actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
-    ...input,
-  })),
+  })).mutation(({ ctx, input }) => {
+    const actorTelegramId = telegramIdFromWebSession(ctx.user.openId);
+    return withRpcPermit(ctx.limits ?? webResourceLimits, "intake", ctx.user.openId, ctx.res,
+      () => coreCreateHistoricalIntake({ actorTelegramId, ...input }));
+  }),
   historicalIntakeList: protectedProcedure.query(({ ctx }) => coreListHistoricalIntake(telegramIdFromWebSession(ctx.user.openId))),
   historicalIntakeReport: protectedProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntakeReport(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
   historicalIntakeDetail: protectedProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntake(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
     retryHistoricalReplay: protectedProcedure.input(z.object({ receiptId: z.number().int().positive() })).mutation(({ ctx, input }) => coreRetryHistoricalReplay({ actorTelegramId: telegramIdFromWebSession(ctx.user.openId), receiptId: input.receiptId, idempotencyKey: randomUUID() })),
-  smartAnalyze: protectedProcedure.input(smartAnalysisInput).mutation(async ({ input }) => analyzeForwardText(input.text)),
+  smartAnalyze: protectedProcedure.input(smartAnalysisInput).mutation(({ ctx, input }) =>
+    withRpcPermit(ctx.limits ?? webResourceLimits, "analysis", ctx.user.openId, ctx.res, () => analyzeForwardText(input.text))),
   core: router({
     health: protectedProcedure.query(() => probeCoreHealth()),
     price: protectedProcedure.input(z.object({ symbol: z.string().trim().min(3).max(24).regex(/^[A-Z0-9]+$/), market: z.enum(["Spot", "Futures"]).optional() })).query(({ input }) => coreGetPrice(input.symbol, undefined, undefined, input.market)),

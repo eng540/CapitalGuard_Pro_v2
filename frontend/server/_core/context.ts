@@ -1,15 +1,17 @@
 import type { CreateExpressContextOptions } from "@trpc/server/adapters/express";
 import type { User } from "../../drizzle/schema";
 import { sdk } from "./sdk";
+import { type WebResourceLimits, webResourceLimits } from "./resource-limits";
 
 export type TrpcContext = {
   req: CreateExpressContextOptions["req"];
   res: CreateExpressContextOptions["res"];
   user: User | null;
+  limits?: WebResourceLimits;
 };
 
 export async function createContext(
-  opts: CreateExpressContextOptions
+  opts: CreateExpressContextOptions, limits = webResourceLimits,
 ): Promise<TrpcContext> {
   let user: User | null = null;
 
@@ -24,5 +26,6 @@ export async function createContext(
     req: opts.req,
     res: opts.res,
     user,
+    limits,
   };
 }

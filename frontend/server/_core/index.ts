@@ -5,34 +5,36 @@ import net from "net";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { ENV, requireWebSigningKey } from "./env";
-import { registerStorageProxy } from "./storageProxy";
+import { inputErrorHandler, rpcRequestBoundary } from "./request-boundary";
+import { type WebResourceLimits, webResourceLimits } from "./resource-limits";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { registerTelegramMiniAppForwarding } from "./telegram-mini-app";
 
-export function createCapitalGuardApp() {
+export function createCapitalGuardApp(limits: WebResourceLimits = webResourceLimits) {
   requireWebSigningKey();
   const app = express();
-  app.use(express.json({ limit: "50mb" }));
-  app.use(express.urlencoded({ limit: "50mb", extended: true }));
   // Liveness only: Railway can verify that Web is running without needing a
   // user session, Core key, or any financial data.
   app.get("/health", (_req, res) => {
     res.status(200).json({ status: "ok", service: "capitalguard-web" });
   });
-  registerStorageProxy(app);
-  registerTelegramMiniAppForwarding(app);
+  // This retired path cannot fall through to the SPA or contact storage.
+  app.all(["/manus-storage", "/manus-storage/*"], (_req, res) => res.sendStatus(404));
+  registerTelegramMiniAppForwarding(app, process.env, fetch, limits);
   // Railway runs Telegram-first authentication. Legacy OAuth remains opt-in for
   // controlled preview environments only and is never enabled by a placeholder.
   if (ENV.legacyOAuthEnabled) registerOAuthRoutes(app);
   app.use(
     "/api/trpc",
+    rpcRequestBoundary(limits),
     createExpressMiddleware({
       router: appRouter,
-      createContext,
+      createContext: opts => createContext(opts, limits),
     })
   );
+  app.use(inputErrorHandler);
   return app;
 }
 
@@ -57,7 +59,11 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 
 async function startServer() {
   const app = createCapitalGuardApp();
-  const server = createServer(app);
+  const server = createServer({
+    headersTimeout: 15_000,
+    requestTimeout: 30_000,
+    connectionsCheckingInterval: 5_000,
+  }, app);
   // development mode uses Vite, production mode uses static files
   if (process.env.NODE_ENV === "development") {
     await setupVite(app, server);

@@ -1,3 +1,4 @@
+import { INTAKE_JSON_BYTES } from "./_core/resource-limits";
 const HEALTH_TIMEOUT_MS = 10_000;
 const CORE_REQUEST_TIMEOUT_MS = 15_000;
 
@@ -228,7 +229,7 @@ export async function coreReadOnlyFetch(path: string, init: RequestInit = {}, fe
       error.status = response.status;
       throw error;
     }
-    return response.json() as Promise<unknown>;
+    return await response.json() as unknown; // Keep the deadline active through the body read.
   } catch (error) {
     if (controller.signal.aborted) {
       if (callerRequestedAbort) throw new Error("CAPITALGUARD_CORE_CANCELLED");
@@ -264,11 +265,15 @@ export async function coreGetTraderReadModel(telegramId: number, fetchImpl: type
   return payload as CoreTraderReadModel;
 }
 
-async function coreCommand(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env) {
+async function coreCommand(path: string, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch, env = process.env, maxBodyBytes?: number) {
+  const body = JSON.stringify(payload);
+  if (maxBodyBytes !== undefined && Buffer.byteLength(body) > maxBodyBytes) {
+    throw new Error("حجم الدفعة أكبر من الحد المسموح. أرسل دفعة أصغر.");
+  }
   const result = await coreReadOnlyFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body,
   }, fetchImpl, env);
   if (result && typeof result === "object" && (result as { error?: { code?: string } }).error?.code === "MARKET_REVIEW_CHANGED") {
     throw new Error("MARKET_REVIEW_CHANGED");
@@ -476,7 +481,7 @@ export async function coreCreateHistoricalIntake(input: { actorTelegramId: numbe
     is_partial: input.isPartial,
     batch_label: input.batchLabel,
     idempotency_key: input.idempotencyKey,
-  }, fetchImpl, env);
+  }, fetchImpl, env, INTAKE_JSON_BYTES);
   if (!result.batch || typeof result.batch !== "object" || !Array.isArray((result.batch as { items?: unknown }).items)) throw new Error("CAPITALGUARD_HISTORICAL_INTAKE_INVALID");
   return result as unknown as CoreHistoricalIntakeResponse;
 }

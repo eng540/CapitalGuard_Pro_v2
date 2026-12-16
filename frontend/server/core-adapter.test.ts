@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCorrectHistoricalItem, coreCreateHistoricalIntake, coreGetAnalystAssets, coreGetAnalysts, coreGetHistoricalTrustReadiness, coreGetSignalDiscovery, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendations, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReadOnlyFetch, coreReplayReviewedBatchFromBinance, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, coreVerifyTelegramInitData, getCoreConfig, HISTORICAL_INTAKE_KEY_REQUIRED, probeCoreHealth } from "./core-adapter";
 
 describe("CapitalGuard Core adapter", () => {
@@ -90,6 +90,23 @@ describe("CapitalGuard Core adapter", () => {
       idempotencyKey: "market-fixture-confirm" }, fakeFetch as typeof fetch, env)).rejects.toThrow("MARKET_REVIEW_CHANGED");
     expect(calls[0].url).toBe("https://core.example/api/webapp/recommendations/confirm");
     expect(calls[0].body).toMatchObject({ entry: 0, reviewed_market_entry: "100.001", targets_raw: "120@100" });
+  });
+
+  it("keeps a normal 5,000-item intake but does not send an oversized aggregate to Core", async () => {
+    const calls = vi.fn(async (_url: unknown, _init: unknown) => Response.json({ ok: true, batch: { items: [] } }));
+    const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "fixture-service-key" };
+    const input = {
+      actorTelegramId: 43, sourceKind: "TELEGRAM_EXPORT" as const, inputMode: "TELEGRAM_EXPORT" as const,
+      isPartial: false, idempotencyKey: "historical-size-fixture", items: Array.from({ length: 5000 }, (_, index) => ({
+        itemKey: `row-${index}`, rawText: "Fixture text", sourceMessageId: index + 1,
+      })),
+    };
+    await expect(coreCreateHistoricalIntake(input, calls as typeof fetch, env)).resolves.toMatchObject({ batch: { items: [] } });
+    const options = calls.mock.calls[0]?.[1] as RequestInit;
+    expect(JSON.parse(String(options.body)).items).toHaveLength(5000);
+    const large = { ...input, items: Array.from({length: 100}, () => ({ rawText: "x".repeat(50_000) })) };
+    await expect(coreCreateHistoricalIntake(large, calls as typeof fetch, env)).rejects.toThrow("حجم الدفعة");
+    expect(calls).toHaveBeenCalledTimes(1);
   });
 
   it("returns stable timeout and unavailable errors for Core read calls", async () => {
