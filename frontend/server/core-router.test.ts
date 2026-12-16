@@ -48,6 +48,24 @@ describe("CapitalGuard Core tRPC routes", () => {
     expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({ actor_telegram_id: 123456, idempotency_key: key });
   });
 
+  it("permits an owner session to assign an analyst through Core, with no browser actor", async () => {
+    const upstream = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response(JSON.stringify({ ok: true, role: "analyst", changed: true })));
+    vi.stubGlobal("fetch", upstream);
+    const ctx = coreContext();
+    const user = { ...ctx.user!, openId: "telegram:123456", loginMethod: "telegram_mini_app" };
+    const input = { targetTelegramId: 99999, idempotencyKey: "1a000000-0000-4000-8000-000000000001" };
+    const unauthorized = appRouter.createCaller({ ...ctx, user: { ...user, role: "analyst" } });
+    await expect(unauthorized.capitalguard.admin.assignAnalyst(input)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(upstream).not.toHaveBeenCalled();
+    const owner = appRouter.createCaller({ ...ctx, user });
+    await expect(owner.capitalguard.admin.assignAnalyst(input)).resolves.toEqual({ changed: true });
+    expect(String(upstream.mock.calls[0][0])).toBe("https://core.example/api/webapp/identity/analyst-assignment");
+    expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toEqual({
+      actor_telegram_id: 123456, target_telegram_id: 99999, idempotency_key: input.idempotencyKey,
+    });
+  });
+
   it("derives the Core identity only from a signed Telegram Web session", () => {
     expect(telegramIdFromWebSession("telegram:123456")).toBe(123456);
     expect(() => telegramIdFromWebSession("core-route-test")).toThrow("CAPITALGUARD_TMA_SESSION_REQUIRED");

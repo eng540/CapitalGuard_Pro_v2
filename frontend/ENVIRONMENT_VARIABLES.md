@@ -5,10 +5,10 @@ This file is intentionally visible in GitHub. It explains every variable needed 
 | Variable | Required | Where to set it | Purpose |
 |---|---:|---|---|
 | `DATABASE_URL` | Yes | Railway/Vercel server environment | Dedicated PostgreSQL database for the Web service. Do not point it at Core PostgreSQL. |
-| `JWT_SECRET` | Yes | Server environment only | Signs web-session cookies. Generate a unique random value. |
+| `JWT_SECRET` | Yes | Server environment only | Signs web-session cookies. Web refuses to start with fewer than 32 characters. Generate a unique random value. |
 | `CAPITALGUARD_CORE_BASE_URL` | Yes | Server environment only | Base URL of the verified Core service in the same approved environment. Do not use a sample or stale domain. |
 | `CAPITALGUARD_CORE_API_KEY` | Yes | Server environment only | Read-only Core service key. Never use a `VITE_` prefix. |
-| `CAPITALGUARD_WEB_APP_ID` | No | Server environment | Stable, non-secret issuer label for Web session JWTs. Defaults to `capitalguard-web`. |
+| `CAPITALGUARD_WEB_APP_ID` | No | Server environment | Stable, non-secret issuer and audience for Web session JWTs. Defaults to `capitalguard-web`; use a different value per independent deployment. |
 | `CAPITALGUARD_OWNER_TELEGRAM_ID` | Required for Web owner actions | Server environment only | Numeric Telegram ID of the platform owner. It promotes only the matching `telegram:<id>` Web session to `admin`; it is not a bot token. |
 | `VITE_APP_TITLE` | Yes | Browser build environment | Browser-visible application title. |
 | `VITE_APP_LOGO` | Optional | Browser build environment | Public logo URL only. |
@@ -36,3 +36,9 @@ Import the repository with root directory `frontend`. Configure the same variabl
 ## Smart Dropzone
 
 The current implementation uses Manus built-in AI integration when it runs in Manus. Before enabling the Smart Dropzone on standalone Railway or Vercel, either connect a server-side AI provider through a dedicated adapter or hide the feature. Do not expose any AI provider key to the browser.
+
+### W1 session and analyst assignment rollout
+
+- Apply the checked-in Web database migration via the existing startup command. `web_sessions` contains session metadata only, not bearer tokens. The rollout invalidates old cookies; open the Mini App again from Telegram. Web sessions expire after at most eight hours and logout removes the current session from the Web database. Existing sessions in other devices are not revoked by that logout.
+- Deploy Core and confirm its normal readiness before Web rollout validation. A previous Core can still verify the Telegram identity during rolling deployment but cannot assign analysts. Core provides the current Web role at sign-in. The Core role and authorization are authoritative for analyst commands even if a Web session still shows its prior role.
+- The Core owner comes from the existing `TELEGRAM_ADMIN_CHAT_ID` and must be active in Core for assignment. Only existing active Core accounts can be assigned. The action is recorded in Core's `web_command_audit`; it creates no trading data or notification and does not change the target's active status. The target sees the new role on their next Telegram sign-in.

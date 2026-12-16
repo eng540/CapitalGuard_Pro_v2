@@ -46,6 +46,7 @@ async def test_preview_endpoint_bare_exception_static(monkeypatch, raising):
             raise raising
 
     monkeypatch.setattr(webapp, "resolve_webapp_actor", lambda p, r: 1)
+    monkeypatch.setattr(webapp.WebCommandService, "require_analyst", staticmethod(lambda *_: None))
     monkeypatch.setattr(webapp, "session_scope", lambda: __import__("contextlib").nullcontext(object()))
     req = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(services={"creation_service": Svc()})))
     fn = [r for r in webapp.router.routes if r.path.endswith("/recommendations/preview")][0].endpoint
@@ -62,6 +63,7 @@ async def test_preview_endpoint_domain_error_text_kept(monkeypatch):
             raise RecommendationValidationError("Entry and SL cannot be equal.")
 
     monkeypatch.setattr(webapp, "resolve_webapp_actor", lambda p, r: 1)
+    monkeypatch.setattr(webapp.WebCommandService, "require_analyst", staticmethod(lambda *_: None))
     monkeypatch.setattr(webapp, "session_scope", lambda: __import__("contextlib").nullcontext(object()))
     req = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(services={"creation_service": Svc()})))
     fn = [r for r in webapp.router.routes if r.path.endswith("/recommendations/preview")][0].endpoint
@@ -99,6 +101,7 @@ async def test_all_three_endpoints_bare_exception_static(monkeypatch, which, rai
         raise raising
 
     monkeypatch.setattr(webapp, "resolve_webapp_actor", lambda p, r: 1)
+    monkeypatch.setattr(webapp.WebCommandService, "require_analyst", staticmethod(lambda *_: None))
     monkeypatch.setattr(webapp, "session_scope", lambda: contextlib.nullcontext(object()))
     monkeypatch.setattr(webapp.WebCommandService, "confirm_analyst_recommendation", boom_confirm)
     req = _req(Svc())
@@ -125,6 +128,7 @@ async def test_confirm_create_domain_error_text_kept(monkeypatch, which):
         raise RecommendationValidationError("LONG SL must be < Entry.")
 
     monkeypatch.setattr(webapp, "resolve_webapp_actor", lambda p, r: 1)
+    monkeypatch.setattr(webapp.WebCommandService, "require_analyst", staticmethod(lambda *_: None))
     monkeypatch.setattr(webapp, "session_scope", lambda: contextlib.nullcontext(object()))
     monkeypatch.setattr(webapp.WebCommandService, "confirm_analyst_recommendation", dom)
     req = _req(object())
@@ -221,6 +225,7 @@ async def test_preview_endpoint_h2_stop_rejection_text_displayed(monkeypatch):
             raise RecommendationValidationError(H2_TEXT)
 
     monkeypatch.setattr(webapp, "resolve_webapp_actor", lambda p, r: 1)
+    monkeypatch.setattr(webapp.WebCommandService, "require_analyst", staticmethod(lambda *_: None))
     monkeypatch.setattr(webapp, "session_scope", lambda: __import__("contextlib").nullcontext(object()))
     req = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(services={"creation_service": Svc()})))
     res = await _endpoint("/recommendations/preview")(_payload(), req)

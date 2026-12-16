@@ -15,6 +15,7 @@ export type TelegramWebIdentity = {
   openId: string;
   name: string;
   loginMethod: "telegram_mini_app";
+  role?: "trader" | "analyst" | "admin";
 };
 
 function authError(code: string): Error {
@@ -50,10 +51,12 @@ export function parseFreshTelegramInitData(initData: string, nowMs = Date.now())
 
 export async function authenticateTelegramInitData(
   initData: string,
-  verify: (value: string) => Promise<unknown> = coreVerifyTelegramInitData,
+  verify: (value: string) => Promise<{ telegram_id: number; role?: TelegramWebIdentity["role"] }> = coreVerifyTelegramInitData,
   nowMs = Date.now(),
 ): Promise<TelegramWebIdentity> {
   if (!initData.trim() || initData.length > 10_000) throw authError("TELEGRAM_AUTH_INVALID");
-  await verify(initData);
-  return parseFreshTelegramInitData(initData, nowMs);
+  const verified = await verify(initData);
+  const identity = parseFreshTelegramInitData(initData, nowMs);
+  if (identity.openId !== `telegram:${verified.telegram_id}`) throw authError("TELEGRAM_AUTH_INVALID");
+  return verified.role ? { ...identity, role: verified.role } : identity;
 }

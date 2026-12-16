@@ -4,7 +4,7 @@ import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
 import { analyzeForwardText, smartAnalysisInput } from "./smart-analysis";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
-import { HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
+import { coreAssignAnalyst, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import type { CoreAnalystReadModel } from "./core-adapter";
 
 const riskInput = z.object({
@@ -248,6 +248,12 @@ export const capitalguardRouter = router({
     confirmRecommendation: analystProcedure.input(analystRecommendationInput.safeExtend({ idempotencyKey: z.string().trim().min(16).max(128).optional() })).mutation(({ ctx, input }) => coreConfirmAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId), idempotencyKey: input.idempotencyKey ?? randomUUID() })),
   }),
   admin: router({
+    assignAnalyst: adminProcedure.input(z.object({
+      targetTelegramId: z.number().int().positive(),
+      idempotencyKey: z.uuid(),
+    }).strict()).mutation(({ ctx, input }) => coreAssignAnalyst({
+      ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
+    })),
     overview: adminProcedure.query(adminOverview),
     historicalReviewBatches: adminProcedure.query(async ({ ctx }) => {
       try {

@@ -22,6 +22,13 @@ export const users = pgTable("web_users", {
   lastSignedIn: timestamp("last_signed_in", { withTimezone: true }).defaultNow().notNull(),
 });
 
+export const webSessions = pgTable("web_sessions", {
+  id: varchar("id", { length: 36 }).primaryKey(),
+  openId: varchar("open_id", { length: 128 }).notNull().references(() => users.openId, { onDelete: "cascade" }),
+  appId: varchar("app_id", { length: 128 }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, table => [index("web_sessions_expiry_index").on(table.expiresAt)]);
+
 export const webPreferences = pgTable("web_preferences", {
   id: serial("id").primaryKey(),
   userId: integer("user_id").notNull(),
