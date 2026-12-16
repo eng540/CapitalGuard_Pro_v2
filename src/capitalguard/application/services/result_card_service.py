@@ -1,0 +1,176 @@
+"""PR B (owner 153857997, stage B): one lifecycle result card in Core.
+
+A single Core model for the result card, consumed by the Telegram bot and channel renderers and
+shared numerically with Web through the A1 contract. Core alone decides what the result is; the
+interfaces only render this model (owner control 1). The model carries the A1 result contract
+verbatim (value/unit/denominator/basis/availability/sign/close reason/realized/residual) and adds
+presentation-neutral structure: numbered targets with their stated shares and hit marks, the
+residual, provenance, and a short warning beside any limited result. Privacy: CHANNEL output drops
+internal provenance; the numeric result is identical (owner: no private material in the channel).
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping, Optional, Sequence
+
+_AVAILABILITY_AR = {
+    "MEASURED": "نتيجة محسوبة من الأحداث",
+    "PARTIAL_REALIZED_ONLY": "الجزء المحقق فقط، والمتبقي معلن",
+    "NOT_ENTERED": "لم تدخل الصفقة",
+    "SHARES_UNKNOWN": "لا نتيجة: توزيع الإغلاق غير مذكور في المصدر",
+    "SHARES_INVALID": "لا نتيجة: نسب الإغلاق المذكورة متعارضة",
+    "RISK_UNCALCULABLE": "لا نتيجة: المخاطرة غير قابلة للحساب (الدخول يساوي الوقف)",
+    "INVALID_VALUE": "لا نتيجة: سعر غير صالح في حدث مقبول بالمحاكاة",
+    "NO_RESULT": "لا نتيجة قابلة للقياس",
+}
+
+_BASIS_AR = {
+    "MEASURED": "قياس من أحداث السوق المخزنة",
+    "WEIGHTED_EXITS": "مخارج موزونة الحجم",
+    "LEGACY_LAST_EXIT": "سجل قديم بآخر خروج",
+    "EXITS_INCOMPLETE": "مخارج غير مكتملة",
+    "DECLARED": "معلن في المصدر",
+}
+
+_CLOSE_REASON_AR = {
+    "TARGETS": "أُغلقت بتحقيق كل الأهداف",
+    "STOP": "أُغلق المتبقي بالوقف",
+    "EXPIRED": "انتهت صلاحيتها",
+    "MANUAL": "أُغلقت يدوياً",
+    "OPEN": "ما زالت مفتوحة",
+    "NOT_ENTERED": "لم تدخل",
+    "UNKNOWN": "سبب غير موثق",
+}
+
+_SIGN_AR = {"WIN": "ربح", "LOSS": "خسارة", "BREAKEVEN": "تعادل", "NONE": ""}
+
+_MARKET_BASIS_AR = {"WRITTEN": "مذكور", "INFERRED": "مستنتج", "ASSUMED": "افتراضي"}
+
+# Lines with this key are private: they never render in the CHANNEL variant.
+PRIVATE = "private"
+
+
+def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[Sequence[Any]] = None,
+                           verdict: Optional[tuple] = None, stated_pct: Optional[str] = None,
+                           caveats: Sequence[str] = (), series_label: Optional[str] = None,
+                           data_line: Optional[str] = None, leverage: Any = None, header: Any = None) -> dict:
+    """The one result-card model for a replayed/simulated trade, built on the A1 contract."""
+    contract = measurement.get("result_contract") or {}
+    availability = str(contract.get("availability") or "")
+    if not availability:
+        # Legacy callers without a contract: derive the minimum honest availability, never a guess.
+        status = str(measurement.get("status") or "")
+        if status == "NOT_ENTERED":
+            availability = "NOT_ENTERED"
+        elif measurement.get("pnl_pct") is not None:
+            availability = "PARTIAL_REALIZED_ONLY" if measurement.get("pnl_note") == "REALIZED_PART_ONLY" else "MEASURED"
+        else:
+            availability = "NO_RESULT"
+    value = contract.get("value", measurement.get("pnl_pct"))
+    r_block = contract.get("r_multiple") or {}
+    targets = []
+    for t in measurement.get("targets") or []:
+        n = t.get("n")
+        share = None
+        if shares and isinstance(n, int) and 1 <= n <= len(shares):
+            share = shares[n - 1]
+        targets.append({
+            "n": n, "level": t.get("level"), "share_pct": share,
+            "planned_pct": t.get("planned_pct"), "planned_r": t.get("planned_r"),
+            "hit": bool(t.get("hit")), "time": t.get("time"),
+            "minutes_from_entry": t.get("minutes_from_entry"),
+            "planned": bool(t.get("planned", False)),
+        })
+    warnings: list[str] = []
+    if availability == "PARTIAL_REALIZED_ONLY":
+        warnings.append("⚠️ النتيجة للجزء المحقق فقط؛ المتبقي مفتوح وغير محسوم.")
+    if contract.get("complete") is False and availability == "MEASURED" and contract.get("unallocated_pct") not in (None, "0.00", "0.0"):
+        warnings.append("⚠️ النتيجة تغطي الحصص المعلنة فقط؛ جزء من المركز بلا تخصيص موثق.")
+    if any(str(n).startswith("PLANNED_PRICE_FALLBACK") for n in contract.get("notes") or []):
+        warnings.append("⚠️ بعض أسعار الأحداث غير مسجلة؛ استُخدم سعر الخطة وموسوم بأنه مخطط.")
+
+    return {
+        "kind": "measurement",
+        "lifecycle": str(measurement.get("status") or ""),
+        "availability": availability,
+        "availability_ar": _AVAILABILITY_AR.get(availability, "لا نتيجة قابلة للقياس"),
+        "value": value,
+        "unit": str(contract.get("unit") or "PRICE_RETURN_PCT"),
+        "sign": str(contract.get("sign") or "NONE"),
+        "sign_ar": _SIGN_AR.get(str(contract.get("sign") or "NONE"), ""),
+        "basis": str(contract.get("basis") or "MEASURED"),
+        "basis_ar": _BASIS_AR.get(str(contract.get("basis") or "MEASURED"), "قياس من أحداث السوق المخزنة"),
+        "close_reason": contract.get("close_reason"),
+        "close_reason_ar": _CLOSE_REASON_AR.get(str(contract.get("close_reason") or ""), None),
+        "r_value": r_block.get("value", measurement.get("r_multiple")),
+        "r_partial": bool(r_block.get("partial", measurement.get("pnl_note") == "REALIZED_PART_ONLY")),
+        "planned_rr": measurement.get("planned_rr"),
+        "realized_pct": contract.get("realized_pct", measurement.get("realized_pct")),
+        "residual_pct": contract.get("residual_pct", measurement.get("residual_pct")),
+        "unallocated_pct": contract.get("unallocated_pct", measurement.get("unallocated_pct")),
+        "complete": contract.get("complete"),
+        "entry_planned": measurement.get("entry_planned"),
+        "entry_price": measurement.get("entry_price"),
+        "stop": measurement.get("stop"),
+        "targets": targets,
+        "targets_renumbered": bool(measurement.get("targets_renumbered")),
+        "timeline": list(measurement.get("timeline") or []),
+        "duration_min": measurement.get("duration_min"),
+        "time_to_entry_min": measurement.get("time_to_entry_min"),
+        "time_to_first_target_min": measurement.get("time_to_first_target_min"),
+        "mfe_pct": measurement.get("mfe_pct"), "mfe_r": measurement.get("mfe_r"), "mfe_time": measurement.get("mfe_time"),
+        "mae_pct": measurement.get("mae_pct"), "mae_r": measurement.get("mae_r"), "mae_time": measurement.get("mae_time"),
+        "candles_used": measurement.get("candles_used") or 0,
+        "ambiguity_count": measurement.get("ambiguity_count") or 0,
+        "ambiguous": bool(measurement.get("ambiguous")),
+        "pnl_undecided": bool(measurement.get("pnl_undecided")),
+        "market": contract.get("market"),
+        "market_basis": contract.get("market_basis"),
+        "market_basis_ar": _MARKET_BASIS_AR.get(str(contract.get("market_basis") or ""), None),
+        "declared_pct": (contract.get("declared") or {}).get("stated_pct", stated_pct),
+        "verdict": verdict,
+        "warnings": warnings,
+        "caveats": tuple(caveats),
+        "header": header,
+        "notes": list(contract.get("notes") or []),
+        "series_label": series_label,
+        "data_line": data_line,
+        "leverage": leverage,
+        "privacy": PRIVATE,  # a measurement replay card carries internal provenance by default
+    }
+
+
+def stored_result_card_model(*, pnl_percentage: Any, pnl_basis: Optional[str], exit_price: Any,
+                             close_reason: Optional[str], market: Optional[str],
+                             activated: bool = True) -> dict:
+    """The same card model for a stored closed trade (live/UserTrade record): the A1 stored basis,
+    never a 'net' label, and breakeven is a real value."""
+    from decimal import Decimal, InvalidOperation
+
+    value = None
+    try:
+        value = None if pnl_percentage is None else str(Decimal(str(pnl_percentage)).quantize(Decimal("0.01")))
+    except (InvalidOperation, ValueError):
+        value = None
+    if not activated:
+        availability = "NOT_ENTERED"
+    elif value is None:
+        availability = "NO_RESULT"
+    else:
+        availability = "MEASURED"
+    basis = str(pnl_basis or "LEGACY_LAST_EXIT")
+    return {
+        "kind": "stored",
+        "lifecycle": "CLOSED" if activated else "CANCELLED",
+        "availability": availability,
+        "availability_ar": _AVAILABILITY_AR.get(availability, "لا نتيجة قابلة للقياس"),
+        "value": value,
+        "unit": "PRICE_RETURN_PCT",
+        "basis": basis,
+        "basis_ar": _BASIS_AR.get(basis, _BASIS_AR["LEGACY_LAST_EXIT"]),
+        "close_reason": close_reason,
+        "close_reason_ar": _CLOSE_REASON_AR.get(str(close_reason or ""), None),
+        "exit_price": None if exit_price in (None, "", 0) else str(exit_price),
+        "market": market,
+        "warnings": [] if availability == "MEASURED" else ["لا نتيجة مسجلة لهذه الصفقة."],
+        "notes": [],
+    }

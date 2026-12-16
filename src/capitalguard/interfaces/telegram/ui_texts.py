@@ -411,6 +411,18 @@ def _recorded_plan_basis_line(rec) -> str:
 # and the analyst-ledger termination set (analyst_discovery_service.py:115).
 _PRE_ENTRY_TERMINAL_EVENTS = frozenset({'PENDING_CANCELLED', 'INVALIDATED', 'REVERSED_BEFORE_ENTRY'})
 
+_CLOSE_REASON_EVENTS = (("SL_HIT", "STOP"), ("TP", "TARGETS"), ("TARGET", "TARGETS"), ("FINAL_CLOSE", "MANUAL"))
+
+
+def _close_reason_of(rec) -> str | None:
+    """The recorded reason the trade ended, from its own events only; None when nothing documents it."""
+    types = [str(_get_attr(e, 'event_type') or '').upper() for e in (getattr(rec, 'events', None) or ())]
+    for needle, reason in _CLOSE_REASON_EVENTS:
+        if any(needle in t for t in types):
+            return reason
+    return None
+
+
 
 def _terminated_before_entry(rec) -> bool:
     """True only when the record holds a pre-entry termination AND no activation/close evidence at
@@ -470,16 +482,27 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             return "🚫 <b>CANCELLED BEFORE ACTIVATION</b>\nNo entry or result was recorded."
 
         if status_str == "CLOSED":
+            # PR B: the closed result comes from the single Core stored-result card model (A1 basis),
+            # identical for the bot and the channel. Breakeven is a value; no result is never a 0.
+            from capitalguard.application.services.result_card_service import stored_result_card_model
             pnl_data = calculate_real_pnl(rec)
+            model = stored_result_card_model(
+                pnl_percentage=_get_attr(rec, 'pnl_percentage', pnl_data['total_pnl']),
+                pnl_basis=_get_attr(rec, 'pnl_basis', None),
+                exit_price=_get_attr(rec, 'exit_price', None),
+                close_reason=_close_reason_of(rec), market=_get_attr(rec, 'market', None))
             exit_price = _to_decimal(_get_attr(rec, 'exit_price'))
             exit_text = f"<code>{_format_price_clean(exit_price)}</code>" if exit_price > 0 else "⚪ غير متاح"
             duration = _calculate_duration(rec)
             dur_str = f" | ⏱️ {duration}" if duration else ""
-            
-            # ✅ FIX: Cleaner Closed View
+            if model["availability"] == "MEASURED":
+                result_line = f"Result: <b>{_format_pnl_display(pnl_data['total_pnl'])}</b> (عائد سعري · {model['basis_ar']}"
+                result_line += f" · {model['close_reason_ar']})" if model.get("close_reason_ar") else ")"
+            else:
+                result_line = f"Result: ⚪ {model['availability_ar']}"
             return (
                 f"🏁 <b>TRADE CLOSED</b>\n"
-                f"Result: <b>{_format_pnl_display(pnl_data['total_pnl'])}</b>{dur_str}\n"
+                f"{result_line}{dur_str}\n"
                 f"Exit: {exit_text}"
                 f"{_margin_return_line(rec)}"
             )

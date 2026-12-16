@@ -581,10 +581,13 @@ def build_single_result_card(
             _caveats.append("TRUNCATED_WHILE_ACTIVE")
         # A verdict line only exists when the source stated a result (stored closed-result label). No stated result: no line.
         _claim = claim_from_stated(closed_result, _value(candidate, "stop_loss"))
+        # PR B: per-target stated shares reach the card so each target line shows its share.
+        _tgts = _value(candidate, "targets") or []
+        _shares = [t.get("close_percent") for t in _tgts] if _tgts and all(isinstance(t, dict) and t.get("close_percent") is not None for t in _tgts) else None
         lines.append(measurement_card(meas, data_line=("البيانات: " + " · ".join(parts)) if parts else None,
                                       verdict=claim_verdict(_claim, meas, tuple(_caveats)) if _claim is not None else None,
                                       caveats=tuple(_caveats), stated_pct=(_claim or {}).get("stated_pct"),
-                                      leverage=_value(candidate, "leverage")))
+                                      leverage=_value(candidate, "leverage"), shares=_shares))
         if replay.get("market_assumed"):
             series = "السوق الفوري" if str(replay.get("assumed_market") or "").upper() == "SPOT" else "العقود الآجلة"
             if replay.get("market_fallback"):

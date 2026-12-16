@@ -224,12 +224,16 @@ def test_unavailable_closed_rows_are_excluded_from_the_denominator_and_counted(d
     assert c["excluded"] == {"NO_RESULT": 1} and rep["unavailable_trades"] == 1
 
 
-def test_actual_card_consumer_output_unchanged_by_the_contract_key():
+def test_actual_card_consumer_now_consumes_the_contract():
+    # Stage A kept the contract additive (card output unchanged by the key). Stage B rewires the
+    # card to the contract, so that invariant is intentionally retired here; the card must render
+    # the contract's value and basis, and a contract-less dict falls back to the same legacy math.
     from capitalguard.interfaces.telegram.measurement_card import measurement_card
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "95")])
-    without_key = measurement_card({k: v for k, v in m.items() if k != "result_contract"})
-    assert measurement_card(m) == without_key  # additive only: the existing consumer sees no change
+    c = m["result_contract"]
+    text = measurement_card(m)
+    assert c["value"] in text and "الأساس:" in text  # consumes the Core contract, no separate UI math
 
 
 # --- Second reviewer-hold follow-ups: unavailable denominator, risk category, valid-value batch, in-bounds residual ---

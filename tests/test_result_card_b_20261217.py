@@ -1,0 +1,102 @@
+"""PR B: one lifecycle result card in Core (result_card_service) rendered for Telegram bot/channel,
+consuming the A1 contract: result+basis second, per-target shares, residual, planned tags, honest
+availability, and the stored closed-trade card with its declared basis. No display-layer arithmetic."""
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+from capitalguard.application.services.replay_measurement import Levels, measure, claim_from_stated, claim_verdict
+from capitalguard.application.services.result_card_service import measurement_card_model, stored_result_card_model
+from capitalguard.interfaces.telegram.measurement_card import measurement_card, render_result_card
+
+T = datetime(2026, 12, 17, 11, 0, tzinfo=timezone.utc)
+
+
+def ev(kind, minutes, price):
+    return {"type": kind, "timestamp": T + timedelta(minutes=minutes), "price": price}
+
+
+def test_partial_then_stop_card_shows_basis_close_reason_shares_and_no_residual_after_close():
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "95")])
+    text = measurement_card(m, shares=[50, 50])
+    assert "الربح/الخسارة: <code>+2.50%</code>" in text and "الأساس: قياس من أحداث السوق المخزنة" in text
+    assert "أُغلق المتبقي بالوقف" in text  # close reason beside the result, separate from the sign
+    assert "TP1 <code>110.00</code>" in text and "الحصة 50%" in text and "TP2 <code>120.00</code>" in text
+    assert "المتبقي:" not in text  # a stopped-out position has no residual
+
+
+def test_open_partial_card_declares_residual_and_partial_r():
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    text = measurement_card(m, shares=[50, 50])
+    assert "(الجزء المحقق فقط)" in text and "المتبقي: <code>50.00%</code> من المركز الأصلي" in text
+    assert "النتيجة للجزء المحقق فقط" in text  # short warning beside the limited result
+
+
+def test_unavailable_states_render_their_exact_reason_never_a_number():
+    unknown = measure(Levels("LONG", D(100), D(90), (D(110), D(120))), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    assert "لا نتيجة: توزيع الإغلاق غير مذكور في المصدر" in measurement_card(unknown)
+    invalid = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.6"))),
+                      [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+    assert "لا نتيجة: نسب الإغلاق المذكورة متعارضة" in measurement_card(invalid)
+    bad_price = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "0")])
+    assert "لا نتيجة: سعر غير صالح في حدث مقبول بالمحاكاة" in measurement_card(bad_price)
+    no_risk = measure(Levels("LONG", D(100), D(100), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("SL", 5, "100")])
+    assert "المخاطرة غير قابلة للحساب" in measurement_card(no_risk)
+    not_entered = measure(Levels("LONG", D(100), D(90), (D(110),)), [])
+    assert "لم يصل السعر إلى الدخول" in measurement_card(not_entered)
+
+
+def test_planned_fallback_is_visible_on_timeline_targets_and_warning():
+    m = measure(Levels("LONG", D(100), D(90), (D(110),)),
+                [{"type": "ACTIVATED", "timestamp": T, "price": None}, ev("TP1", 5, None)])
+    text = measurement_card(m, shares=[100])
+    assert "(سعر مخطط)" in text and "استُخدم سعر الخطة وموسوم بأنه مخطط" in text
+
+
+def test_open_fully_realized_is_stated_without_inventing_a_close():
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.5"), D("0.5"), D("0"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+    text = measurement_card(m)
+    assert "اكتمل تحقق كامل الحصص في المحاكاة" in text and "أُغلقت" not in text.split("اكتمل")[0].split("القياس:")[-1]
+
+
+def test_declared_and_measured_shown_as_two_separate_numbers():
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "95")])
+    claim = claim_from_stated({"stated_result_pct": "12", "exit_price": None}, "90")
+    text = measurement_card(m, verdict=claim_verdict(claim, m), stated_pct=claim.get("stated_pct"))
+    assert "الادعاء مقابل القياس" in text and "رقمان منفصلان؛ لا يُدمجان" in text
+
+
+def test_stored_closed_card_declares_its_basis_and_close_reason():
+    model = stored_result_card_model(pnl_percentage="5.0000", pnl_basis="WEIGHTED_EXITS", exit_price="105",
+                                     close_reason="STOP", market="Futures")
+    assert model["availability"] == "MEASURED" and model["value"] == "5.00"
+    assert model["basis_ar"] == "مخارج موزونة الحجم" and model["close_reason_ar"] == "أُغلق المتبقي بالوقف"
+    legacy = stored_result_card_model(pnl_percentage="-2.5", pnl_basis=None, exit_price="97.5",
+                                      close_reason=None, market="Futures")
+    assert legacy["basis_ar"] == "سجل قديم بآخر خروج" and legacy["close_reason_ar"] is None
+    breakeven = stored_result_card_model(pnl_percentage="0", pnl_basis="WEIGHTED_EXITS", exit_price="100",
+                                         close_reason="STOP", market="Spot")
+    assert breakeven["availability"] == "MEASURED" and breakeven["value"] == "0.00"  # a real value, never missing
+    missing = stored_result_card_model(pnl_percentage=None, pnl_basis=None, exit_price=None,
+                                       close_reason=None, market=None)
+    assert missing["availability"] == "NO_RESULT" and missing["value"] is None
+
+
+def test_live_closed_card_uses_the_core_model_for_bot_and_channel():
+    from capitalguard.interfaces.telegram.ui_texts import _build_status_dashboard
+    rec = SimpleNamespace(status="CLOSED", live_price=None, entry=D("100"), stop_loss=D("90"),
+                          exit_price=D("105"), pnl_percentage=D("5"), pnl_basis="WEIGHTED_EXITS", market="Futures",
+                          side="LONG", leverage_x=None, activated_at=T, closed_at=T + timedelta(hours=2),
+                          events=[SimpleNamespace(event_type="ACTIVATED", event_data={}),
+                                  SimpleNamespace(event_type="SL_HIT", event_data={"price": "105"})])
+    text = _build_status_dashboard(rec)
+    assert "TRADE CLOSED" in text and "عائد سعري · مخارج موزونة الحجم" in text and "أُغلق المتبقي بالوقف" in text
+
+
+def test_model_carries_privacy_default_private():
+    m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    assert measurement_card_model(m)["privacy"] == "private"

@@ -85,66 +85,101 @@ def _caveat_lines(caveats) -> list[str]:
 
 def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_label: str | None = None,
                      data_line: str | None = None, verdict: tuple[str, str] | None = None,
-                     caveats: tuple = (), stated_pct: str | None = None, leverage: Any = None) -> str:
-    lines = [header] if header else []
-    if series_label:
-        lines.append(f"السلسلة: {escape(series_label)}")
-    status = str(m.get("status") or "")
-    lines += [f"<b>القياس:</b> {_STATUS.get(status, '—')}"]
+                     caveats: tuple = (), stated_pct: str | None = None, leverage: Any = None,
+                     shares: Sequence[float] | None = None) -> str:
+    """The Telegram renderer of the single Core result card (PR B). All result semantics come from
+    the A1-consuming model in result_card_service; this function only formats Arabic text."""
+    from capitalguard.application.services.result_card_service import measurement_card_model
+    model = measurement_card_model(m, shares=shares, verdict=verdict, stated_pct=stated_pct, caveats=caveats,
+                                   series_label=series_label, data_line=data_line, leverage=leverage, header=header)
+    return render_result_card(model)
+
+
+def render_result_card(model: Mapping[str, Any]) -> str:
+    """Arabic Telegram rendering of the Core result-card model. Bot and channel render the same model;
+    the channel variant drops the private provenance lines (model['privacy'])."""
+    lines = [model["series_label"] and f"السلسلة: {escape(model['series_label'])}"] if model.get("series_label") else []
+    lines = ([model.get("header")] if model.get("header") else []) + lines
+    status = model["lifecycle"]
+    status_line = f"<b>القياس:</b> {_STATUS.get(status, '—')}"
+    if status == "OPEN" and model.get("complete") is True:
+        status_line += " · اكتمل تحقق كامل الحصص في المحاكاة"
+    lines += [status_line]
     if status in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"}:
-        lines.extend(_caveat_lines(caveats))
+        lines.extend(_caveat_lines(model.get("caveats") or ()))
         return "\n".join(lines)
-    if m.get("pnl_undecided"):
+    availability = model["availability"]
+    if model.get("pnl_undecided"):
         # Multi-leg entry with no stated weights: no aggregate financial result exists. Never print a P/L that
         # contradicts the "undecided" line; the number shown is the first touched level only (Waffar #24).
-        lines.append(f"الربح/الخسارة: غير محسومة (أوزان المستويات غير مذكورة في المصدر) · أول مستوى لُمس وحده: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>")
+        lines.append(f"الربح/الخسارة: غير محسومة (أوزان المستويات غير مذكورة في المصدر) · أول مستوى لُمس وحده: <code>{_n(model.get('value'), '%', True)}</code> · <code>{_n(model.get('r_value'), 'R', True)}</code>")
+    elif availability in {"MEASURED", "PARTIAL_REALIZED_ONLY"}:
+        # B: the result and its basis, second. The close reason is stated separately from the sign.
+        result_line = f"الربح/الخسارة: <code>{_n(model.get('value'), '%', True)}</code> · <code>{_n(model.get('r_value'), 'R', True)}</code>"
+        if model.get("r_partial"):
+            result_line += " (الجزء المحقق فقط)"
+        result_line += f"\nالأساس: {model['basis_ar']}"
+        if model.get("close_reason_ar") and model["close_reason"] not in {"OPEN", "NOT_ENTERED"}:
+            result_line += f" · {model['close_reason_ar']}"
+        lines.append(result_line)
+        if model.get("residual_pct") not in (None, "0.00") and model.get("r_partial"):
+            lines.append(f"المتبقي: <code>{model['residual_pct']}%</code> من المركز الأصلي (مفتوح، غير محسوم)")
+        elif model.get("unallocated_pct") not in (None, "0.00"):
+            lines.append(f"غير موزّع: <code>{model['unallocated_pct']}%</code> من المركز بلا تخصيص موثق في المصدر")
     else:
-        lines.append(f"الربح/الخسارة: <code>{_n(m.get('pnl_pct'), '%', True)}</code> · <code>{_n(m.get('r_multiple'), 'R', True)}</code>"
-                     + (" (الجزء المحقق فقط)" if m.get("pnl_note") == "REALIZED_PART_ONLY" else "")
-                     + ("" if m.get("pnl_pct") is not None else " (توزيع الإغلاق غير مذكور في المصدر)"))
-    _lev = valid_leverage(leverage)
-    _pnl = float(m["pnl_pct"]) if _lev and _n(m.get("pnl_pct")) != "—" and not m.get("pnl_undecided") else None
+        # No invented number: the availability itself is the result line, with its exact reason.
+        lines.append(f"الربح/الخسارة: {model['availability_ar']}")
+    for w in model.get("warnings") or []:
+        if str(w).startswith("⚠️"):
+            lines.append(str(w))
+    _lev = valid_leverage(model.get("leverage"))
+    _pnl = float(model["value"]) if _lev and _n(model.get("value")) != "—" and not model.get("pnl_undecided") and availability in {"MEASURED", "PARTIAL_REALIZED_ONLY"} else None
     if _pnl is not None:
         lines.append(f"على الهامش ({_lev}x، قبل الرسوم والتمويل): <code>{_n(_pnl * _lev, '%', True)}</code> (الرافعة كما ذُكرت في المنشور؛ العائد أعلاه سعري بلا رافعة)")
-    if m.get("planned_rr") is not None:
-        lines.append(f"R:R المخطط (حتى آخر هدف): <code>{_n(m.get('planned_rr'), 'R')}</code> · المتحقق: <code>{_n(m.get('r_multiple'), 'R', True)}</code>")
-    lines.append(f"المدة من الدخول: <code>{_dur(m.get('duration_min'))}</code> · الوصول للدخول بعد <code>{_dur(m.get('time_to_entry_min'))}</code> من النشر")
+    if model.get("planned_rr") is not None:
+        lines.append(f"R:R المخطط (حتى آخر هدف): <code>{_n(model.get('planned_rr'), 'R')}</code> · المتحقق: <code>{_n(model.get('r_value'), 'R', True)}</code>")
+    if model.get("entry_planned") and model.get("entry_price") and str(model["entry_planned"]) != str(model["entry_price"]):
+        lines.append(f"الدخول: المكتوب <code>{escape(str(model['entry_planned']))}</code> · المنفذ <code>{escape(str(model['entry_price']))}</code>")
+    lines.append(f"المدة من الدخول: <code>{_dur(model.get('duration_min'))}</code> · الوصول للدخول بعد <code>{_dur(model.get('time_to_entry_min'))}</code> من النشر")
     lines += ["", "<b>الأحداث (من المحاكاة، UTC):</b>"]
-    for e in m.get("timeline") or []:
+    for e in model.get("timeline") or []:
         name = {"ENTRY": "🚪 الدخول", "SL": "🛑 وقف الخسارة"}.get(e["event"], f"🎯 {e['event']}")
-        lines.append(f"{_hm(e.get('time'))} {name} <code>{escape(str(e.get('price') or '—'))}</code>")
-    if m.get("targets"):
+        planned_tag = " (سعر مخطط)" if e.get("planned") else ""
+        lines.append(f"{_hm(e.get('time'))} {name} <code>{escape(str(e.get('price') or '—'))}</code>{planned_tag}")
+    if model.get("targets"):
         lines += ["", "<b>الأهداف:</b>"]
-        for t in m["targets"]:
+        for t in model["targets"]:
             mark = f"✅ بعد {_dur(t.get('minutes_from_entry'))}" if t.get("hit") else "⏳ لم يُلمس"
-            lines.append(f"TP{t['n']} <code>{escape(str(t['level']))}</code> ({_n(t.get('planned_pct'), '%', True)} · {_n(t.get('planned_r'), 'R', True)}) {mark}")
-    if m.get("targets_renumbered"):
+            share = f" · الحصة {t['share_pct']}%" if t.get("share_pct") is not None else ""
+            planned_tag = " (سعر مخطط)" if t.get("planned") else ""
+            lines.append(f"TP{t['n']} <code>{escape(str(t['level']))}</code> ({_n(t.get('planned_pct'), '%', True)} · {_n(t.get('planned_r'), 'R', True)}){share} {mark}{planned_tag}")
+    if model.get("targets_renumbered"):
         lines.append("ℹ️ بعض الأهداف في المصدر بلا سعر أو مكررة؛ تُرقَّم الأهداف أعلاه بعد استبعادها")
-    if m.get("candles_used"):
-        lines += ["", f"أقصى ربح غير محقق MFE (تقريبي، يشمل شمعة الدخول): <code>{_n(m.get('mfe_pct'), '%')}</code> · <code>{_n(m.get('mfe_r'), 'R')}</code> ({_hm(m.get('mfe_time'))})",
-                  f"أقصى تراجع MAE: <code>{_n(m.get('mae_pct'), '%')}</code> · <code>{_n(m.get('mae_r'), 'R')}</code> ({_hm(m.get('mae_time'))})"]
+    if model.get("candles_used"):
+        lines += ["", f"أقصى ربح غير محقق MFE (تقريبي، يشمل شمعة الدخول): <code>{_n(model.get('mfe_pct'), '%')}</code> · <code>{_n(model.get('mfe_r'), 'R')}</code> ({_hm(model.get('mfe_time'))})",
+                  f"أقصى تراجع MAE: <code>{_n(model.get('mae_pct'), '%')}</code> · <code>{_n(model.get('mae_r'), 'R')}</code> ({_hm(model.get('mae_time'))})"]
         try:
-            _over = float(m.get("mae_r")) > 1.0001
+            _over = float(model.get("mae_r")) > 1.0001
         except (TypeError, ValueError):
             _over = False
         if _over:
             lines.append("ℹ️ MAE أكبر من مسافة الوقف (أكثر من 1R): الوقف مشروط بإغلاق شمعة، والسعر تجاوزه بالفتيل قبل الإغلاق، أو أُغلقت الصفقة بسعر الإغلاق لا بسعر الوقف")
     else:
         lines += ["", "MFE/MAE: غير متاحة (لا شموع محفوظة لهذه النافذة)"]
-    if m.get("time_to_first_target_min") is not None:
-        lines.append(f"الوصول لأول هدف بعد: <code>{_dur(m.get('time_to_first_target_min'))}</code>")
-    if m.get("ambiguity_count"):
-        lines.append(f"أحداث غير قابلة للترتيب: <code>{int(m['ambiguity_count'])}</code>")
-    if verdict:
-        kind, why = verdict
+    if model.get("time_to_first_target_min") is not None:
+        lines.append(f"الوصول لأول هدف بعد: <code>{_dur(model.get('time_to_first_target_min'))}</code>")
+    if model.get("ambiguity_count"):
+        lines.append(f"أحداث غير قابلة للترتيب: <code>{int(model['ambiguity_count'])}</code>")
+    if model.get("verdict"):
+        kind, why = model["verdict"]
         tail = _claim_tail(why)
         lines.append(f"<b>الادعاء مقابل القياس:</b> {_VERDICT.get(kind, '—')}" + (f" ({escape(tail)})" if tail else ""))
-        if stated_pct is not None:
-            lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(stated_pct, '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(m.get('pnl_pct'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
-    if data_line:
-        lines.append(f"<i>{escape(data_line)}</i>")
-    lines.extend(_caveat_lines(caveats))
-    if m.get("ambiguous"):
+        if model.get("declared_pct") is not None:
+            lines.append(f"النتيجة المعلنة في المصدر: <code>{_n(model.get('declared_pct'), '%', True)}</code> · نتيجة المحاكاة (بنسب الإغلاق المذكورة): <code>{_n(model.get('value'), '%', True)}</code> (رقمان منفصلان؛ لا يُدمجان)")
+    if model.get("data_line"):
+        lines.append(f"<i>{escape(model['data_line'])}</i>")
+    lines.extend(_caveat_lines(model.get("caveats") or ()))
+    if model.get("ambiguous"):
         lines.append("⚠️ شمعة واحدة لمست الوقف وهدفًا: ترتيب الحدث داخلها غير قابل للتحقق")
     lines.append("<i>بدون رسوم أو انزلاق. الأرقام من محرك المحاكاة وليست من نموذج ذكاء اصطناعي.</i>")
     return "\n".join(lines)
