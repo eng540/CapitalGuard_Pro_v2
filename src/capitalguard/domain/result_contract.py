@@ -22,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 CONTRACT_VERSION = "A1"
 Q2 = Decimal("0.01")
@@ -96,6 +96,11 @@ def _qs(value: Optional[Decimal]) -> Optional[str]:
     return None if value is None else str(value.quantize(Q2))
 
 
+def _exact(value: Optional[Decimal]) -> Optional[str]:
+    """Unrounded machine value: full precision, plain notation, no display rounding."""
+    return None if value is None else format(value.normalize(), "f")
+
+
 _STATUS_TO_CLOSE_REASON = {
     "CLOSED_STOP": CloseReason.STOP,
     "CLOSED_TARGETS": CloseReason.TARGETS,
@@ -105,13 +110,17 @@ _STATUS_TO_CLOSE_REASON = {
 
 
 def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping[str, Any]] = None, *,
-                         scope: str = "SIMULATION", market: Optional[str] = None) -> dict:  # noqa: C901 - one flat mapping
+                         scope: str = "SIMULATION", market: Optional[str] = None,
+                         market_basis: Optional[str] = None,
+                         raw_pnl: Optional[Decimal] = None, raw_r: Optional[Decimal] = None) -> dict:  # noqa: C901
     """Map one replay-measurement result dict onto the contract. Read-only: nothing in the
     measurement is changed, recomputed differently, or smoothed. `claim` (what the source stated)
-    is carried next to the measured value under its own basis; the two are not judged here."""
+    is carried next to the measured value under its own basis; the two are not judged here.
+    `raw_pnl`/`raw_r` are the unrounded engine values: sign and availability are decided on them,
+    never on the rounded display strings, so a true tiny non-zero result is never read as breakeven."""
     status = str(measurement.get("status") or "")
-    pnl = _dec(measurement.get("pnl_pct"))
-    r_mult = _dec(measurement.get("r_multiple"))
+    pnl = raw_pnl if raw_pnl is not None else _dec(measurement.get("pnl_pct"))
+    r_mult = raw_r if raw_r is not None else _dec(measurement.get("r_multiple"))
     note = measurement.get("pnl_note")
     notes: list[str] = []
     any_hit = any(t.get("hit") for t in measurement.get("targets") or [])
@@ -141,7 +150,8 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
     if r_mult is not None:
         # R exists only because the scope has a stored, comparable initial risk; a partial R is
         # flagged so it can never be shown as a total R.
-        r_block = {"value": _qs(r_mult), "unit": ResultUnit.R_MULTIPLE.value,
+        r_block = {"value": _qs(r_mult), "value_exact": _exact(r_mult),
+                   "unit": ResultUnit.R_MULTIPLE.value,
                    "partial": availability == Availability.PARTIAL_REALIZED_ONLY}
 
     declared: Optional[dict[str, Any]] = None
@@ -153,6 +163,7 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
     return {
         "contract_version": CONTRACT_VERSION,
         "value": _qs(pnl),
+        "value_exact": _exact(pnl),
         "unit": ResultUnit.PRICE_RETURN_PCT.value,
         "availability": availability.value,
         "denominator": 1 if availability not in {Availability.NOT_ENTERED, Availability.NO_RESULT} else 0,
@@ -167,21 +178,26 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         "net_after_costs_label_allowed": may_label_net_after_costs(False),
         "declared": declared,
         "market": market,
+        "market_basis": market_basis,
         "notes": notes,
     }
 
 
 def aggregation_contract(*, scope: str, total: int, winning: int, losing: int, breakeven: int,
-                         aggregate: Optional[Decimal], weighted: int, legacy: int, incomplete: int) -> dict:
+                         aggregate: Optional[Decimal], weighted: int, legacy: int, incomplete: int,
+                         unavailable: Optional[Mapping[str, int]] = None) -> dict:
     """The aggregate basis for one named scope. The headline number is the additive sum of
     closed-trade unleveraged price returns over an explicit denominator - never a capital or
-    portfolio return - and the basis mix of the rows behind it is stated, never hidden."""
+    portfolio return - and the basis mix of the rows behind it is stated, never hidden.
+    Unavailable rows never enter the denominator: they are counted separately under `excluded`
+    with their availability reason. The sign comes from the raw aggregate, before any rounding."""
     total = int(total or 0)
     winning, losing, breakeven = int(winning or 0), int(losing or 0), int(breakeven or 0)
     weighted, legacy, incomplete = int(weighted or 0), int(legacy or 0), int(incomplete or 0)
-    if total > 0 and aggregate is not None:
+    raw = _dec(aggregate)
+    if total > 0 and raw is not None:
         availability = Availability.MEASURED
-        value = _qs(_dec(aggregate))
+        value = _qs(raw)
     else:
         availability = Availability.NO_RESULT  # an empty scope is "no sample", never 0%
         value = None
@@ -190,14 +206,56 @@ def aggregation_contract(*, scope: str, total: int, winning: int, losing: int, b
         "contract_version": CONTRACT_VERSION,
         "kind": "SUM_OF_TRADE_PRICE_RETURNS",
         "value": value,
+        "value_exact": _exact(raw) if value is not None else None,
         "unit": ResultUnit.PRICE_RETURN_PCT.value,
         "availability": availability.value,
         "denominator": total,
+        "measured_count": total,
+        "excluded": {str(k): int(v) for k, v in (unavailable or {}).items()},
         "scope": scope,
         "not_capital_return": True,
+        "sign": classify_sign(raw if total > 0 else None).value,
         "counts": {"winning": winning, "losing": losing, "breakeven": breakeven},
         "basis_mix": {ResultBasis.WEIGHTED_EXITS.value: weighted,
                       ResultBasis.LEGACY_LAST_EXIT.value: legacy,
                       ResultBasis.EXITS_INCOMPLETE.value: incomplete},
         "win_rate_pct": {"value": _qs(win_rate), "numerator": winning, "denominator": total},
+    }
+
+
+def batch_contract(contracts: Sequence[Mapping[str, Any]], *, scope: str) -> dict:
+    """One batch denominator rule for a list of measurement contracts (the simulation record,
+    a channel batch): only MEASURED results enter the total and its denominator. Partial
+    realized-only results are counted and carried with their declared residual, never inside
+    the total; every unavailable input is counted under its availability reason so the count
+    always reconciles: total_input == measured + partial + sum(excluded)."""
+    measured, partial = [], []
+    excluded: dict[str, int] = {}
+    for c in contracts:
+        av = c.get("availability")
+        if av == Availability.MEASURED.value:
+            measured.append(c)
+        elif av == Availability.PARTIAL_REALIZED_ONLY.value:
+            partial.append(c)
+        else:
+            excluded[str(av)] = excluded.get(str(av), 0) + 1
+    total = None
+    if measured:
+        total = sum((_dec(c.get("value_exact")) or _dec(c.get("value")) or Decimal(0) for c in measured), Decimal(0))
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "kind": "SUM_OF_TRADE_PRICE_RETURNS",
+        "value": _qs(total),
+        "value_exact": _exact(total),
+        "unit": ResultUnit.PRICE_RETURN_PCT.value,
+        "availability": Availability.MEASURED.value if measured else Availability.NO_RESULT.value,
+        "denominator": len(measured),
+        "measured_count": len(measured),
+        "partial_count": len(partial),
+        "partials": [{"value": c.get("value"), "residual_pct": c.get("residual_pct")} for c in partial],
+        "excluded": excluded,
+        "total_input_count": len(list(contracts)),
+        "scope": scope,
+        "not_capital_return": True,
+        "sign": classify_sign(total).value,
     }

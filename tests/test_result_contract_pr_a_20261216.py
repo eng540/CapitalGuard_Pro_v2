@@ -33,7 +33,7 @@ def test_partial_target_then_stop_positive_net_close_reason_separate_from_sign()
     assert c["value"] == "5.00" and c["unit"] == "PRICE_RETURN_PCT" and c["basis"] == "MEASURED"
     assert c["sign"] == "WIN" and c["close_reason"] == "STOP"  # the stop is the reason, not a verdict on the net
     assert c["availability"] == "MEASURED" and c["residual_pct"] == "0.00" and c["realized_pct"] == "100.00"
-    assert c["r_multiple"] == {"value": "0.50", "unit": "R_MULTIPLE", "partial": False}
+    assert c["r_multiple"] == {"value": "0.50", "value_exact": "0.5", "unit": "R_MULTIPLE", "partial": False}
     assert c["denominator"] == 1 and c["scope"] == "SIMULATION"
 
 
@@ -153,3 +153,80 @@ def test_aggregation_contract_empty_directly():
     c = aggregation_contract(scope="SIMULATION_BATCH", total=0, winning=0, losing=0, breakeven=0,
                              aggregate=D("0"), weighted=0, legacy=0, incomplete=0)
     assert c["availability"] == "NO_RESULT" and c["value"] is None and c["scope"] == "SIMULATION_BATCH"
+
+
+# --- Reviewer-hold follow-ups on 6d283339: denominators, pre-rounding sign, invalid weights, consumers ---
+
+def test_explicit_all_zero_shares_never_yield_a_measured_total_or_residual():
+    lv = Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0"), D("0")))
+    m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "90")])
+    c = m["result_contract"]
+    assert m["pnl_note"] == "SHARES_INVALID" and c["availability"] == "SHARES_INVALID"
+    assert c["value"] is None and c["residual_pct"] is None and c["r_multiple"] is None
+
+
+def test_over_limit_shares_refused_and_residual_never_out_of_range():
+    lv = Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.6"), D("0.6")))
+    m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+    c = m["result_contract"]
+    assert c["availability"] == "SHARES_INVALID" and c["value"] is None and c["residual_pct"] is None
+
+
+def test_true_tiny_positive_is_not_rounded_into_breakeven():
+    lv = Levels("LONG", D("10000"), D("9000"), (D("10000.4"),))
+    m = measure(lv, [ev("ACTIVATED", 0, "10000"), ev("TP1", 5, "10000.4")])
+    c = m["result_contract"]
+    assert c["value"] == "0.00" and c["value_exact"] == "0.004"  # display rounds, the contract keeps the truth
+    assert c["sign"] == "WIN" and classify_sign(D("0.004")) is ResultSign.WIN
+
+
+def test_aggregate_sign_decided_before_display_rounding():
+    c = aggregation_contract(scope="S", total=1, winning=0, losing=1, breakeven=0,
+                             aggregate=D("-0.004"), weighted=1, legacy=0, incomplete=0)
+    assert c["value"] == "-0.00" and c["value_exact"] == "-0.004" and c["sign"] == "LOSS"
+
+
+def test_market_context_flows_into_the_contract():
+    lv = Levels("LONG", D(100), D(90), (D(110),), market="Spot", market_basis="WRITTEN")
+    m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    c = m["result_contract"]
+    assert c["market"] == "Spot" and c["market_basis"] == "WRITTEN"
+    m2 = measure(Levels("LONG", D(100), D(90), (D(110),)), [])
+    assert m2["result_contract"]["market"] is None and m2["result_contract"]["market_basis"] is None
+
+
+def test_batch_contract_excludes_unavailable_from_the_denominator_with_reason_counts():
+    from capitalguard.domain.result_contract import batch_contract
+    win = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
+    loss = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("SL", 5, "90")])["result_contract"]
+    part = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
+    unentered = measure(Levels("LONG", D(100), D(90), (D(110),)), [])["result_contract"]
+    unknown = measure(Levels("LONG", D(100), D(90), (D(110), D(120))), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
+    b = batch_contract([win, loss, part, unentered, unknown], scope="SIMULATION_BATCH")
+    assert b["denominator"] == 2 and b["measured_count"] == 2 and b["value"] == "0.00" and b["sign"] == "BREAKEVEN"
+    assert b["partial_count"] == 1 and b["partials"][0]["residual_pct"] == "50.00"  # declared, never in the total
+    assert b["excluded"] == {"NOT_ENTERED": 1, "SHARES_UNKNOWN": 1}
+    assert b["total_input_count"] == 5 == b["measured_count"] + b["partial_count"] + sum(b["excluded"].values())
+    assert batch_contract([unentered], scope="S")["availability"] == "NO_RESULT"
+
+
+def test_unavailable_closed_rows_are_excluded_from_the_denominator_and_counted(db_session):
+    u = UserRepository(db_session).find_or_create(telegram_id=9100135, user_type=UserType.TRADER, first_name="U")
+    _mk(db_session, u.id, "PRA-8", "10.0000", "WEIGHTED_EXITS")
+    db_session.add(UserTrade(user_id=u.id, public_ref="PRA-9", asset="ETHUSDT", side="LONG", entry=D("100"),
+                             stop_loss=D("95"), targets=[{"price": "110", "close_percent": 100}],
+                             status=UserTradeStatusEnum.CLOSED, activated_at=datetime.now(timezone.utc),
+                             pnl_percentage=None, pnl_basis=None))
+    db_session.flush()
+    rep = PerformanceService(PerformanceRepository).get_trader_performance_report(db_session, u.id)
+    c = rep["result_contract"]
+    assert rep["total_trades"] == 1 and c["denominator"] == 1 and c["measured_count"] == 1
+    assert c["excluded"] == {"NO_RESULT": 1} and rep["unavailable_trades"] == 1
+
+
+def test_actual_card_consumer_output_unchanged_by_the_contract_key():
+    from capitalguard.interfaces.telegram.measurement_card import measurement_card
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "95")])
+    without_key = measurement_card({k: v for k, v in m.items() if k != "result_contract"})
+    assert measurement_card(m) == without_key  # additive only: the existing consumer sees no change

@@ -71,6 +71,8 @@ class Levels:
     stop: Decimal
     targets: tuple[Decimal, ...]
     close_pcts: tuple[Decimal, ...] | None = None   # share of the position closed at each target, only when the source states it
+    market: str | None = None                       # PR A: the market the item was stated or read as, carried into the contract
+    market_basis: str | None = None                 # PR A: WRITTEN / INFERRED / ASSUMED; None = legacy or unknown
 
 
 def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None = None, *,
@@ -85,7 +87,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                            "risk_pct": _str(risk / levels.entry * 100) if levels.entry else None}
     if entry_ev is None:
         out.update(status="NOT_ENTERED", targets=[], timeline=[], ambiguous=any(e[0] == "AMBIGUOUS" for e in evs))
-        out["result_contract"] = measurement_contract(out)
+        out["result_contract"] = measurement_contract(out, market=levels.market, market_basis=levels.market_basis)
         return out
     entry_time = entry_ev[1]
     entry_price = entry_ev[2] or levels.entry
@@ -120,13 +122,19 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     # Realized legs: only when the source states how much closes at each target (otherwise the blend would be invented).
     pnl_pct = r_mult = None
     close_pcts = levels.close_pcts
+    explicit_shares = close_pcts is not None
     if not close_pcts and len(levels.targets) == 1:
         close_pcts = (Decimal(1),)          # one target: the whole position closes there, nothing is invented
     elif not close_pcts and stop_ev and not hits:
         close_pcts = tuple(Decimal(0) for _ in levels.targets)   # stopped before any target: the whole position took the stop
     if close_pcts and len(close_pcts) == len(levels.targets):
         _tot = sum(close_pcts)
-        if any(c < 0 or c > 1 for c in close_pcts) or not (_tot == 0 or abs(_tot - 1) <= Decimal("0.001")):
+        # PR A follow-up (reviewer hold): explicit all-zero shares allocate nothing and can never yield a
+        # measured total; only the engine's own stop-before-target fill may be all-zero. Over/under totals refused.
+        invalid = (any(c < 0 or c > 1 for c in close_pcts)
+                   or (explicit_shares and _tot == 0)
+                   or (_tot != 0 and abs(_tot - 1) > Decimal("0.001")))
+        if invalid:
             close_pcts = None                # shares not a clean 100%: refuse to invent a blended result
             out["pnl_note"] = "SHARES_INVALID"
     if close_pcts and len(close_pcts) == len(levels.targets) and risk:
@@ -184,7 +192,9 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                    mfe_time=mfe_t.isoformat(), mae_time=mae_t.isoformat(), candles_used=used)
     else:
         out.update(mfe_pct=None, mae_pct=None, mfe_r=None, mae_r=None, candles_used=0)
-    out["result_contract"] = measurement_contract(out)
+    # PR A: sign and availability are decided on the raw unrounded values, never on the rounded display strings.
+    out["result_contract"] = measurement_contract(out, raw_pnl=pnl_pct, raw_r=r_mult,
+                                                  market=levels.market, market_basis=levels.market_basis)
     return out
 
 
