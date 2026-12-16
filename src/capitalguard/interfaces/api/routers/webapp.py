@@ -878,6 +878,21 @@ def _serialize_paper_event_evidence(event):
     return item
 
 
+def _paper_activation_unavailability_reason(rec, proof, committed_events):
+    if proof['stage'] != 'UNAVAILABLE':
+        return None
+    progress = rec.native_entry_progress
+    event_types = [event['event_type'] for event in committed_events]
+    if (rec.status.value == 'CLOSED' and event_types.count('ACTIVATED') == 1
+            and event_types.count('FINAL_CLOSE') == 1 and event_types[-1] == 'FINAL_CLOSE'
+            and isinstance(progress, dict) and 'spot_activation_receipt' not in progress):
+        marker = progress.get('acceptance_order')
+        effect = marker.get('effect') if isinstance(marker, dict) else None
+        if isinstance(effect, dict) and effect.get('event') == 'EXIT_BATCH':
+            return 'ORIGINAL_ACTIVATION_RECEIPT_MISSING_AFTER_EXIT'
+    return 'ORIGINAL_ACTIVATION_EVIDENCE_NOT_VERIFIED'
+
+
 def _read_owned_paper_proof(telegram_id, public_ref, request):
     not_found = HTTPException(status_code=404, detail="Recommendation was not found")
     if (telegram_id != settings.NATIVE_SPOT_PAPER_ANALYST_TELEGRAM_ID
@@ -904,11 +919,18 @@ def _read_owned_paper_proof(telegram_id, public_ref, request):
         events, flags = audit.get_recommendation_events_with_basis_for_user(
             rec.id, str(telegram_id), session=session, paper_proof=True,
         )
+        committed_events = [item for event in events if (item := _serialize_paper_event_evidence(event)) is not None]
+        proof = flags.get('paper_proof') or {'stage': 'UNAVAILABLE'}
+        reason = _paper_activation_unavailability_reason(rec, proof, committed_events)
         return {
             'ok': True, 'schema_version': 'paper-event-proof.1', 'public_ref': public_ref,
             'status': rec.status.value, 'open_size_percent': str(rec.open_size_percent),
-            'paper_proof': flags.get('paper_proof') or {'stage': 'UNAVAILABLE'},
-            'events': [item for event in events if (item := _serialize_paper_event_evidence(event)) is not None],
+            'committed_lifecycle': {
+                'latest_event': committed_events[-1]['event_type'] if committed_events else None,
+                'event_count': len(committed_events),
+            },
+            'paper_proof': {**proof, 'unavailable_reason': reason} if reason else proof,
+            'events': committed_events,
         }
 
 

@@ -93,6 +93,34 @@ def test_existing_detail_paper_proof_reads_durable_ordered_effects(factory, monk
     assert events[4]['reason'] == 'SL_HIT' and events[4]['result_basis'] == 'WEIGHTED_EXITS'
     assert all(event['event_timestamp'].endswith('+00:00') for event in events)
     assert revision not in str(done) and 'id' not in done
+    assert done['status'] == 'CLOSED'
+    assert done['committed_lifecycle'] == {'latest_event': 'FINAL_CLOSE', 'event_count': 5}
+    assert done['paper_proof']['stage'] == 'ACTIVATION_PROVED'
+    assert 'unavailable_reason' not in done['paper_proof']
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        progress = dict(rec.native_entry_progress)
+        receipt = progress.pop('spot_activation_receipt')
+        rec.native_entry_progress = progress
+    historical = read()
+    assert historical['status'] == 'CLOSED'
+    assert historical['committed_lifecycle'] == done['committed_lifecycle']
+    assert historical['events'] == events
+    assert historical['paper_proof'] == {
+        'stage': 'UNAVAILABLE',
+        'unavailable_reason': 'ORIGINAL_ACTIVATION_RECEIPT_MISSING_AFTER_EXIT',
+    }
+    assert 'spot_activation_receipt' not in str(historical)
+    with factory.begin() as session:
+        rec = session.get(Recommendation, rid)
+        assert rec.native_entry_progress == progress  # the HTTP read never backfills
+        rec.native_entry_progress = {**progress, 'spot_activation_receipt': {**receipt, 'checkpoint': None}}
+    invalid = read()
+    assert invalid['committed_lifecycle'] == done['committed_lifecycle']
+    assert invalid['paper_proof'] == {
+        'stage': 'UNAVAILABLE',
+        'unavailable_reason': 'ORIGINAL_ACTIVATION_EVIDENCE_NOT_VERIFIED',
+    }
 
 
 def test_existing_detail_paper_proof_refuses_missing_key_invalid_key_and_cross_owner(factory, monkeypatch):

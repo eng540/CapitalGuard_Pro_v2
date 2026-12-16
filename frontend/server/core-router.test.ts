@@ -56,7 +56,8 @@ describe("CapitalGuard Core tRPC routes", () => {
   it("forwards explicit paper proof in the existing signed detail route without caching or a browser actor", async () => {
     const ref = "REC-0123456789ABCDEF0123456789";
     const proof = { ok: true, schema_version: "paper-event-proof.1", public_ref: ref, status: "CLOSED",
-      open_size_percent: "0", paper_proof: { stage: "UNAVAILABLE" }, events: [] };
+      open_size_percent: "0", paper_proof: { stage: "UNAVAILABLE", unavailable_reason: "ORIGINAL_ACTIVATION_RECEIPT_MISSING_AFTER_EXIT" },
+      committed_lifecycle: {latest_event: "FINAL_CLOSE", event_count: 1}, events: [{event_type: "FINAL_CLOSE"}] };
     const upstream = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(JSON.stringify(proof)));
     vi.stubGlobal("fetch", upstream);
     const context = coreContext();
