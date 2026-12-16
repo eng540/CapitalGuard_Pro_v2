@@ -723,3 +723,26 @@ async def test_timed_out_verified_writer_settles_same_claim_then_records_ordered
         assert [e.event_data['sequence'] for e in events[1:]] == [13, 14, 14]
         assert events[-1].event_data['original_close_percent'] == '50'
         assert rec.open_size_percent == 50
+
+
+def test_writer_lease_never_shortens_legacy_hold_or_bypasses_its_cooldown(gate):
+    from sqlalchemy.orm import Session
+
+    legacy = gate.claim()
+    assert legacy and gate.begin_observation(legacy)
+    assert gate.claim_writer() is None and not gate.release_writer(legacy) and not gate.renew_writer(legacy)
+    with gate.engine.connect() as conn:
+        ttl = conn.execute(text('SELECT extract(epoch FROM claim_expires_at-clock_timestamp()) FROM native_spot_probe_gate')).scalar_one()
+        assert 3590 <= ttl <= 3600
+    assert gate.finish(legacy, 120) and gate.claim_writer() is None
+    with gate.engine.begin() as conn:
+        conn.execute(text("UPDATE native_spot_probe_gate SET not_before=clock_timestamp()-interval '1 second'"))
+    writer = gate.claim_writer()
+    assert writer and gate.renew_writer(writer)
+    with Session(gate.engine) as session, session.begin():
+        assert gate.fences_writer(session, writer) and not gate.fences_writer(session, legacy)
+    with gate.engine.connect() as conn:
+        ttl = conn.execute(text('SELECT extract(epoch FROM claim_expires_at-clock_timestamp()) FROM native_spot_probe_gate')).scalar_one()
+        assert 15 <= ttl <= 20
+    assert gate.release_writer(writer)
+    assert gate.claim_writer()  # a confirmed, drained writer leaves no provider cooldown
