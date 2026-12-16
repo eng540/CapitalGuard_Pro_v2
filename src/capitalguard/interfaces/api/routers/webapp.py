@@ -18,7 +18,7 @@ from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request, HTTPException, BackgroundTasks, Header, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 
 from capitalguard.config import get_r5_observation_status, settings
@@ -44,6 +44,7 @@ from capitalguard.application.services.creation_service import RecommendationVal
 from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
 from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService, WebMarketReviewChanged
 from capitalguard.interfaces.telegram.helpers import _to_decimal
+from capitalguard.domain.entities import UserType
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
 from capitalguard.infrastructure.db.models import AnalystProfile, Channel, HistoricalImportBatch, HistoricalSignalEvent, PublicationDelivery, Recommendation, RecommendationEvent, RecommendationStatusEnum, User, UserTrade, WebCommandAudit
 from capitalguard.infrastructure.market.symbol_catalog import SymbolCatalog
@@ -251,6 +252,22 @@ def resolve_webapp_actor(payload: WebAppSignal, request: Request) -> int:
     return payload.actor_telegram_id
 
 
+class AnalystRoleAssignment(BaseModel):
+    actor_telegram_id: int = Field(gt=0, le=2**53 - 1, strict=True)
+    target_telegram_id: int = Field(gt=0, le=2**53 - 1, strict=True)
+    idempotency_key: str
+
+
+@router.post("/identity/analyst-assignment")
+async def assign_web_analyst(command: AnalystRoleAssignment, request: Request):
+    require_core_service_key(request.headers.get("authorization"))
+    try:
+        with session_scope() as session:
+            return WebCommandService().assign_analyst(session, **command.model_dump())
+    except WebCommandError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+
+
 @router.post("/telegram/verify")
 async def verify_telegram_session(payload: TelegramSessionVerification, request: Request):
     """Verify Mini App initData for the Web server without putting it in a URL."""
@@ -262,7 +279,15 @@ async def verify_telegram_session(payload: TelegramSessionVerification, request:
     telegram_id = user_data.get("id")
     if not isinstance(telegram_id, int) or telegram_id <= 0:
         raise HTTPException(status_code=403, detail="Telegram identity is invalid")
-    return {"ok": True, "telegram_id": telegram_id}
+    role = "trader"
+    with independent_read_session() as session:
+        user = UserRepository(session).find_by_telegram_id(telegram_id)
+        if user is not None and user.is_active:
+            if str(telegram_id) == str(settings.TELEGRAM_ADMIN_CHAT_ID or ""):
+                role = "admin"
+            elif user.user_type == UserType.ANALYST:
+                role = "analyst"
+    return {"ok": True, "telegram_id": telegram_id, "role": role}
 
 
 def _serialize_live_position(entity: Any, live_price: float | None) -> dict[str, Any]:
@@ -430,7 +455,7 @@ async def get_analyst_channels(initData: str):
         with session_scope() as session:
             repo = UserRepository(session)
             user = repo.find_by_telegram_id(user_data['id'])
-            if not user or str(user.user_type.value).upper() != "ANALYST":
+            if not user or not user.is_active or user.user_type != UserType.ANALYST:
                 return {"ok": False, "error": "Analyst role required"}
             channels = ChannelRepository(session).list_by_analyst(user.id, only_active=False)
             return {"ok": True, "channels": [{"id": ch.telegram_channel_id, "title": ch.title, "is_active": ch.is_active} for ch in channels]}
@@ -447,7 +472,7 @@ async def get_analyst_recommendation_channels(actor_telegram_id: int, request: R
         raise HTTPException(status_code=422, detail="Authenticated Web actor is required")
     with session_scope() as session:
         analyst = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if not analyst or str(getattr(analyst.user_type, "value", analyst.user_type)).upper() != "ANALYST":
+        if not analyst or not analyst.is_active or analyst.user_type != UserType.ANALYST:
             raise HTTPException(status_code=403, detail="Analyst role required")
         channels = ChannelRepository(session).list_by_analyst(analyst.id, only_active=True)
         return {
@@ -488,7 +513,7 @@ async def get_analyst_recommendation_publication(public_ref: str, actor_telegram
         raise HTTPException(status_code=422, detail="Authenticated Web actor is required")
     with session_scope() as session:
         analyst = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if not analyst or str(getattr(analyst.user_type, "value", analyst.user_type)).upper() != "ANALYST":
+        if not analyst or not analyst.is_active or analyst.user_type != UserType.ANALYST:
             raise HTTPException(status_code=403, detail="Analyst role required")
         recommendation = session.query(Recommendation).filter(
             Recommendation.public_ref == public_ref.strip(),
@@ -1009,7 +1034,7 @@ async def get_analyst_dashboard_read_model(telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         analyst = UserRepository(session).find_by_telegram_id(telegram_id)
-        if not analyst or str(getattr(analyst.user_type, "value", analyst.user_type)).upper() != "ANALYST":
+        if not analyst or not analyst.is_active or analyst.user_type != UserType.ANALYST:
             raise HTTPException(status_code=403, detail="Analyst role required")
         record = AnalystDiscoveryService().get_analyst(session, analyst.id)
         if record is None:

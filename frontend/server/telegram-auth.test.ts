@@ -15,12 +15,18 @@ function initData(overrides: Record<string, string> = {}) {
 
 describe("Telegram-first authentication", () => {
   it("creates a Web identity only after Core confirms a fresh Telegram payload", async () => {
-    const identity = await authenticateTelegramInitData(initData(), async () => ({ ok: true }), NOW_MS);
+    const identity = await authenticateTelegramInitData(initData(), async () => ({ telegram_id: 123456, role: "analyst" }), NOW_MS);
     expect(identity).toEqual({
       openId: "telegram:123456",
       name: "Capital Guard",
       loginMethod: "telegram_mini_app",
+      role: "analyst",
     });
+  });
+
+  it("requires the Core identity to match the parsed Telegram identity", async () => {
+    await expect(authenticateTelegramInitData(initData(), async () => ({ telegram_id: 222 }), NOW_MS))
+      .rejects.toThrow("TELEGRAM_AUTH_INVALID");
   });
 
   it("rejects a signature rejected by Core before creating an identity", async () => {

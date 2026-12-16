@@ -1,7 +1,7 @@
 import { COOKIE_NAME } from "@shared/const";
 import { z } from "zod";
 import { getSessionCookieOptions } from "./_core/cookies";
-import { sdk } from "./_core/sdk";
+import { sdk, SESSION_TTL_MS } from "./_core/sdk";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { capitalguardRouter } from "./capitalguard";
@@ -21,23 +21,24 @@ export const appRouter = router({
           openId: identity.openId,
           name: identity.name,
           loginMethod: identity.loginMethod,
+          role: identity.role,
           lastSignedIn: new Date(),
         });
         const user = await db.getUserByOpenId(identity.openId);
         if (!user) throw new Error("TELEGRAM_WEB_USER_NOT_PERSISTED");
 
-        const sessionToken = await sdk.createSessionToken(user.openId, {
-          name: user.name || identity.name,
-        });
+        await sdk.revokeRequestSession(ctx.req);
+        const sessionToken = await sdk.createSessionToken(user.openId);
         ctx.res.cookie(COOKIE_NAME, sessionToken, {
           ...getSessionCookieOptions(ctx.req),
-          maxAge: 365 * 24 * 60 * 60 * 1000,
+          maxAge: SESSION_TTL_MS,
         });
         return user;
       }),
-    logout: publicProcedure.mutation(({ ctx }) => {
+    logout: publicProcedure.mutation(async ({ ctx }) => {
+      await sdk.revokeRequestSession(ctx.req);
       const cookieOptions = getSessionCookieOptions(ctx.req);
-      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
+      ctx.res.clearCookie(COOKIE_NAME, cookieOptions);
       return {
         success: true,
       } as const;

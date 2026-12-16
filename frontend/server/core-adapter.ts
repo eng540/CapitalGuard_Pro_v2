@@ -623,7 +623,7 @@ export async function coreReplayReviewedBatchFromBinance(input: CoreHistoricalBa
  * receives or stores a bot token; it accepts identity data only after this
  * server-to-server check succeeds.
  */
-export async function coreVerifyTelegramInitData(initData: string, fetchImpl: typeof fetch = fetch, env = process.env) {
+export async function coreVerifyTelegramInitData(initData: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ ok: true; telegram_id: number; role?: "admin" | "analyst" | "trader" }> {
   const normalized = initData.trim();
   if (!normalized || normalized.length > 10_000) throw new Error("CAPITALGUARD_TMA_INITDATA_INVALID");
   let payload: Record<string, unknown>;
@@ -638,5 +638,22 @@ export async function coreVerifyTelegramInitData(initData: string, fetchImpl: ty
   if (typeof payload.telegram_id !== "number" || !Number.isSafeInteger(payload.telegram_id) || payload.telegram_id <= 0) {
     throw new Error("CAPITALGUARD_TMA_INITDATA_INVALID");
   }
-  return payload as { ok: true; telegram_id: number };
+  // A rolling deploy can still reach an older Core that returns only an identity.
+  // Never replace a stored role using missing or unrecognized role data.
+  const role = payload.role;
+  return {
+    ok: true as const, telegram_id: payload.telegram_id,
+    ...(role === "admin" || role === "analyst" || role === "trader" ? { role } : {}),
+  };
+
+}
+
+export async function coreAssignAnalyst(input: { actorTelegramId: number; targetTelegramId: number; idempotencyKey: string }, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const result = await coreCommand("/api/webapp/identity/analyst-assignment", {
+    actor_telegram_id: input.actorTelegramId, target_telegram_id: input.targetTelegramId, idempotency_key: input.idempotencyKey,
+  }, fetchImpl, env);
+  if (result.ok !== true || result.role !== "analyst" || typeof result.changed !== "boolean") {
+    throw new Error("CAPITALGUARD_CORE_ANALYST_ASSIGNMENT_INVALID");
+  }
+  return { changed: result.changed };
 }

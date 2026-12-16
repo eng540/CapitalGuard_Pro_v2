@@ -17,7 +17,8 @@ from capitalguard.application.services.historical_owner_review_service import Hi
 from capitalguard.application.services.operational_admission_service import OperationalAdmissionService
 from capitalguard.application.services.operational_decision_service import OperationalDecisionService
 from capitalguard.config import settings
-from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch, HistoricalSignal, HistoricalSignalEvidence, HistoricalSignalMaterialization, UserTrade, UserTradeStatusEnum, WebCommandAudit
+from capitalguard.domain.entities import UserType
+from capitalguard.infrastructure.db.models import HistoricalForwardReceipt, HistoricalImportBatch, HistoricalSignal, HistoricalSignalEvidence, HistoricalSignalMaterialization, User, UserTrade, UserTradeStatusEnum, WebCommandAudit
 from capitalguard.infrastructure.db.repository import UserRepository, user_trade_market
 
 
@@ -77,6 +78,7 @@ class WebCommandService:
     MOVE_USER_TRADE_STOP_TO_BREAKEVEN = "USER_TRADE_MOVE_STOP_TO_BREAKEVEN"
     UPDATE_PENDING_USER_TRADE_ENTRY = "USER_TRADE_PENDING_ENTRY_UPDATE"
     CANCEL_USER_TRADE = "USER_TRADE_PENDING_CANCEL"
+    ASSIGN_ANALYST = "ANALYST_ROLE_ASSIGNMENT"
     CREATE_ANALYST_RECOMMENDATION = "ANALYST_RECOMMENDATION_CONFIRM"
 
     @staticmethod
@@ -92,6 +94,39 @@ class WebCommandService:
     def require_owner(self, session: Session, actor_telegram_id: int):
         """Public owner assertion for read-only operations telemetry endpoints."""
         return self._require_owner(session, actor_telegram_id)
+
+    @staticmethod
+    def require_analyst(session: Session, actor_telegram_id: int):
+        actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
+        if actor is None or not actor.is_active or actor.user_type != UserType.ANALYST:
+            raise WebCommandError("Analyst authorization required")
+        return actor
+
+    def assign_analyst(self, session: Session, *, actor_telegram_id: int,
+                       target_telegram_id: int, idempotency_key: str) -> dict:
+        """Assign an existing active Core user; never provision or activate accounts here."""
+        owner = self._require_owner(session, actor_telegram_id)
+        if not owner.is_active:
+            raise WebCommandError("Owner authorization required")
+        target = session.execute(
+            select(User).where(User.telegram_user_id == target_telegram_id).with_for_update()
+        ).scalar_one_or_none()
+        if target is None or not target.is_active:
+            raise WebCommandError("An existing active Core user is required")
+
+        request_hash = self._fingerprint(self.ASSIGN_ANALYST, actor_telegram_id, "USER", target.id, {})
+        replay = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
+        if replay is not None:
+            return replay
+        before = target.user_type.value
+        changed = target.user_type != UserType.ANALYST
+        # Use Core's existing identity allocator, including for earlier analysts without a code.
+        target = UserRepository(session).find_or_create(target_telegram_id, user_type=UserType.ANALYST)
+        response = {"ok": True, "role": "analyst", "previous_role": before.lower(), "changed": changed}
+        self._record(session, idempotency_key=idempotency_key, command_type=self.ASSIGN_ANALYST,
+                     actor_user_id=owner.id, target_type="USER", target_id=target.id,
+                     request_hash=request_hash, response=response)
+        return response
 
     @staticmethod
     def _fingerprint(
@@ -1116,13 +1151,7 @@ class WebCommandService:
         reviewed_market_entry: str | None = None,
     ) -> dict:
         """Persist a reviewed analyst recommendation exactly once through Core."""
-        actor = UserRepository(session).find_by_telegram_id(actor_telegram_id)
-        if (
-            actor is None
-            or not bool(getattr(actor, "is_active", False))
-            or getattr(getattr(actor, "user_type", None), "value", "") != "ANALYST"
-        ):
-            raise WebCommandError("Analyst authorization required")
+        actor = self.require_analyst(session, actor_telegram_id)
 
         normalized_channels = sorted({int(channel_id) for channel_id in recommendation.get("target_channel_ids", set())})
         fingerprint_payload = {

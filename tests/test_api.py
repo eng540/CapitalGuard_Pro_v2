@@ -169,6 +169,10 @@ def test_webapp_verifies_telegram_session_through_an_authenticated_post(client: 
 
     monkeypatch.setattr(settings, "API_KEY", "core-service-test-key")
     monkeypatch.setattr(webapp, "validate_telegram_data", lambda init_data, bot_token: {"id": 123456})
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(webapp, "independent_read_session", nullcontext)
+    monkeypatch.setattr(webapp.UserRepository, "find_by_telegram_id", lambda *_: None)
 
     rejected = client.post("/api/webapp/telegram/verify", json={"init_data": "telegram-proof"})
     accepted = client.post(
@@ -179,7 +183,7 @@ def test_webapp_verifies_telegram_session_through_an_authenticated_post(client: 
 
     assert rejected.status_code == 401
     assert accepted.status_code == 200
-    assert accepted.json() == {"ok": True, "telegram_id": 123456}
+    assert accepted.json() == {"ok": True, "telegram_id": 123456, "role": "trader"}
 
 
 def test_telegram_webhook_rejects_missing_or_invalid_secret(client: TestClient, monkeypatch: pytest.MonkeyPatch):

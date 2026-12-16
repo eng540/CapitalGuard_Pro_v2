@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
-import { adminProcedure, analystProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
+import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
 import { analyzeForwardText, smartAnalysisInput } from "./smart-analysis";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
-import { HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
+import { coreAssignAnalyst, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import type { CoreAnalystReadModel } from "./core-adapter";
 
 const riskInput = z.object({
@@ -214,26 +214,26 @@ export const capitalguardRouter = router({
   riskPlan: protectedProcedure.input(riskInput).mutation(({ input }) => calculateRiskPlan(input)),
   trader: router({
     portfolio: traderProcedure.query(() => coreOwnedSnapshot()),
-    closeUserTrade: traderProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreCloseUserTrade({
+    closeUserTrade: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreCloseUserTrade({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       publicRef: input.publicRef,
       idempotencyKey: input.idempotencyKey,
     })),
-    partialCloseUserTrade: traderProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), closePercent: z.number().finite().positive().max(100), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => corePartialCloseUserTrade({
+    partialCloseUserTrade: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), closePercent: z.number().finite().positive().max(100), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => corePartialCloseUserTrade({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       publicRef: input.publicRef,
       closePercent: input.closePercent,
       idempotencyKey: input.idempotencyKey,
     })),
-    moveUserTradeStopToBreakeven: traderProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreMoveUserTradeStopToBreakeven({
+    moveUserTradeStopToBreakeven: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreMoveUserTradeStopToBreakeven({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       publicRef: input.publicRef,
       idempotencyKey: input.idempotencyKey,
     })),
-    updatePendingUserTradeEntry: traderProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), entry: z.number().finite().positive(), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreUpdatePendingUserTradeEntry({
+    updatePendingUserTradeEntry: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), entry: z.number().finite().positive(), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreUpdatePendingUserTradeEntry({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId), publicRef: input.publicRef, entry: input.entry, idempotencyKey: input.idempotencyKey,
     })),
-    cancelPendingUserTrade: traderProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreCancelPendingUserTrade({
+    cancelPendingUserTrade: ownUserTradeProcedure.input(z.object({ publicRef: z.string().trim().min(1).max(80), idempotencyKey: z.string().trim().min(16).max(128) })).mutation(({ ctx, input }) => coreCancelPendingUserTrade({
       actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
       publicRef: input.publicRef,
       idempotencyKey: input.idempotencyKey,
@@ -248,6 +248,12 @@ export const capitalguardRouter = router({
     confirmRecommendation: analystProcedure.input(analystRecommendationInput.safeExtend({ idempotencyKey: z.string().trim().min(16).max(128).optional() })).mutation(({ ctx, input }) => coreConfirmAnalystRecommendation({ ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId), idempotencyKey: input.idempotencyKey ?? randomUUID() })),
   }),
   admin: router({
+    assignAnalyst: adminProcedure.input(z.object({
+      targetTelegramId: z.number().int().positive(),
+      idempotencyKey: z.uuid(),
+    }).strict()).mutation(({ ctx, input }) => coreAssignAnalyst({
+      ...input, actorTelegramId: telegramIdFromWebSession(ctx.user.openId),
+    })),
     overview: adminProcedure.query(adminOverview),
     historicalReviewBatches: adminProcedure.query(async ({ ctx }) => {
       try {

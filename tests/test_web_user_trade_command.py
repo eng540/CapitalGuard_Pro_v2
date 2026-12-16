@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from capitalguard.application.services.web_command_service import WebCommandError, WebCommandService
+from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
 from capitalguard.infrastructure.db.repository import UserRepository
 
@@ -418,3 +419,28 @@ async def test_breakeven_web_without_snapshot_support_still_calls_lifecycle_with
         db_session, actor_telegram_id=83017, public_ref=trade.public_ref,
         idempotency_key="breakeven-nosnap", lifecycle_service=lifecycle)
     assert lifecycle.move_user_trade_stop_to_breakeven_async.await_args.kwargs == {}
+
+
+@pytest.mark.parametrize(("command", "fields"), [
+    ("close_user_trade", {"needs_quote": True}),
+    ("partial_close_user_trade", {"needs_quote": True, "close_percent": Decimal("25")}),
+    ("move_user_trade_stop_to_breakeven", {}),
+    ("update_pending_user_trade_entry", {"entry": Decimal("102")}),
+    ("cancel_pending_user_trade", {}),
+])
+async def test_core_keeps_analyst_user_trade_commands_in_owner_scope(db_session, command, fields):
+    foreign_trade = _trade(db_session, 83901, "USR-083901/T-0001")
+    analyst = UserRepository(db_session).find_or_create(telegram_id=83902, user_type=UserType.ANALYST, is_active=True)
+    lifecycle = _lifecycle(foreign_trade)
+    prices = SimpleNamespace(get_cached_price=AsyncMock(return_value=110.0))
+    kwargs = {key: value for key, value in fields.items() if key != "needs_quote"}
+    if fields.get("needs_quote"):
+        kwargs["price_service"] = prices
+    with pytest.raises(WebCommandError, match="was not found"):
+        await getattr(WebCommandService(), command)(
+            db_session, actor_telegram_id=analyst.telegram_user_id, public_ref=foreign_trade.public_ref,
+            idempotency_key="ownership-fixture", lifecycle_service=lifecycle, **kwargs,
+        )
+    assert foreign_trade.status == UserTradeStatus.ACTIVATED
+    assert all(method.await_count == 0 for method in vars(lifecycle).values())
+    assert prices.get_cached_price.await_count == 0

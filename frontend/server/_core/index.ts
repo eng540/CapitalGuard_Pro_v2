@@ -4,7 +4,7 @@ import { createServer } from "http";
 import net from "net";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
-import { ENV } from "./env";
+import { ENV, requireWebSigningKey } from "./env";
 import { registerStorageProxy } from "./storageProxy";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
@@ -12,6 +12,7 @@ import { serveStatic, setupVite } from "./vite";
 import { registerTelegramMiniAppForwarding } from "./telegram-mini-app";
 
 export function createCapitalGuardApp() {
+  requireWebSigningKey();
   const app = express();
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
@@ -76,4 +77,7 @@ async function startServer() {
   });
 }
 
-if (process.env.VERCEL !== "1") startServer().catch(console.error);
+if (process.env.VERCEL !== "1") startServer().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

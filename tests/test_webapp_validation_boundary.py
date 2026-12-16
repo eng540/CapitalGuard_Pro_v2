@@ -204,7 +204,7 @@ async def test_service_non_analyst_raises_domain_class(monkeypatch, fn):
 @pytest.mark.parametrize("fn", ["preview_recommendation_async", "create_and_publish_recommendation_async"])
 async def test_service_inactive_channel_raises_domain_class(monkeypatch, fn):
     from capitalguard.application.services import creation_service as cs
-    analyst = types.SimpleNamespace(id=1, user_type=cs.UserTypeEntity.ANALYST)
+    analyst = types.SimpleNamespace(id=1, user_type=cs.UserTypeEntity.ANALYST, is_active=True)
     _patch_repos(monkeypatch, analyst, [])
     with pytest.raises(RecommendationValidationError) as ei:
         await getattr(_svc(), fn)("1", object(), **_KW)

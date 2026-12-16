@@ -47,6 +47,8 @@ function roleProcedure(roles: Array<"trader" | "analyst" | "admin">) {
 }
 
 export const traderProcedure = roleProcedure(["trader"]);
+// Use only for personal UserTrade commands; Core scopes the row to the session actor.
+export const ownUserTradeProcedure = roleProcedure(["trader", "analyst"]);
 export const analystProcedure = roleProcedure(["analyst"]);
 
 export const adminProcedure = t.procedure.use(
