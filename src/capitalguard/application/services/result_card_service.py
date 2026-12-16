@@ -166,6 +166,9 @@ def recommendation_recorded_result(rec: Any) -> dict:
     # Actual producer payloads: Recommendation partial accounting lives in PARTIAL events
     # (lifecycle_close_percent); UserTrade mirrors use SOURCE_PARTIAL/MANUAL_PARTIAL_CLOSE.
     # A TP*_HIT row carries no accounting by itself and never fabricates an exit row.
+    # Record family: a personal UserTrade (close_price / final_pnl_percentage shape) accounts in
+    # TP*_HIT amounts; a Recommendation accounts in PARTIAL events and its TP*_HIT is a milestone.
+    personal_family = hasattr(rec, "close_price") or hasattr(rec, "final_pnl_percentage")
     exit_rows = []
     malformed = False
     for e in sorted(events, key=lambda e: (getattr(e, "event_timestamp", None) is None,
@@ -178,7 +181,7 @@ def recommendation_recorded_result(rec: Any) -> dict:
         pct = _d(data.get("lifecycle_close_percent", data.get("amount")))
         if data.get("mode") in ("NATIVE_BREAKOUT", "NATIVE_LIMIT"):
             pct = _d(data.get("original_close_percent")) or pct
-        if pct is None and etype.startswith("TP") and etype.endswith("_HIT"):
+        if pct is None and etype.startswith("TP") and etype.endswith("_HIT") and not personal_family:
             # Record-family truth: on a Recommendation a TP*_HIT is a milestone only (its close
             # accounting lives in the sibling PARTIAL event); on a personal UserTrade the TP*_HIT
             # itself carries `amount` and IS the accounting; SOURCE_PARTIAL is the tracked mirror.
@@ -198,13 +201,15 @@ def recommendation_recorded_result(rec: Any) -> dict:
         side = getattr(rec, "side", "LONG")
         side = getattr(side, "value", side)
         closed = sum(r["pct"] for r in exit_rows)
-        # No synthetic remainder row when the remainder is zero or within the 0.05 completion
-        # tolerance (owner 155267798: settle_retro_user_trade's close_fields never takes a zero
-        # final share either). A negative remainder / over-100 allocation keeps flowing into
-        # position_result, which declares INCOMPLETE - it is never normalized or accepted.
-        exits = list(exit_rows) if Decimal(100) - closed <= Decimal("0.05") else exit_rows + [{"price": exit_px, "pct": Decimal(100) - closed}]
+        # One boundary rule (owner 155385741 item 3): a positive remainder is a REAL remaining
+        # share closed at the exit price - it always gets its row and completes the accounting
+        # (99.95 -> the 0.05 row completes to exactly 100). Zero remainder takes no row (a zero
+        # share is never written). Any over-100 total keeps flowing into position_result, which
+        # declares INCOMPLETE - it is never normalized or accepted.
+        remaining = Decimal(100) - closed
+        exits = exit_rows + [{"price": exit_px, "pct": remaining}] if remaining > 0 else list(exit_rows)
         res = position_result(getattr(rec, "entry", None), side, exits)
-        if res["basis"] == "WEIGHTED_EXITS" and abs(res["closed_pct"] - Decimal(100)) < Decimal("0.05"):
+        if res["basis"] == "WEIGHTED_EXITS" and abs(res["closed_pct"] - Decimal(100)) <= Decimal("0.05"):
             return {"value": res["weighted_price_return_pct"], "basis": "WEIGHTED_EXITS",
                     "derive_allowed": False}
         return {"value": None, "basis": "EXITS_INCOMPLETE", "derive_allowed": False}

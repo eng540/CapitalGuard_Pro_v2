@@ -431,14 +431,20 @@ def _close_reason_of(rec) -> str | None:
     events = sorted((getattr(rec, 'events', None) or ()), key=_terminal_event_sort_key)
     reason = None
     final_target_hit = False
+    saw_terminal = False
     for event in events:
         etype = str(_get_attr(event, 'event_type') or '').upper()
         tp_match = re.fullmatch(r'TP(\d+)_HIT', etype)
         if tp_match and final_index and int(tp_match.group(1)) >= final_index:
             final_target_hit = True  # the record's OWN proof the last target was reached
         if etype == 'SL_HIT':
+            saw_terminal = True
             reason = 'STOP'
+        elif etype == 'MANUAL_CLOSE':
+            saw_terminal = True
+            reason = 'MANUAL'  # the personal writer's own terminal event (lifecycle_service.py:2980)
         elif etype == 'FINAL_CLOSE':
+            saw_terminal = True
             data = getattr(event, 'event_data', None) or {}
             recorded = str(data.get('reason') or '').upper()
             mode = str(data.get('mode') or '').upper()
@@ -462,6 +468,13 @@ def _close_reason_of(rec) -> str | None:
                 # automatic without an approved display name (PARTIAL_FINAL / PROFIT_STOP_HIT /
                 # TIME_BASED_CLOSE), unknown reasons, and bare modes: nothing declared
                 reason = None
+    if reason is None and final_target_hit and not saw_terminal:
+        status = str(getattr(getattr(rec, 'status', None), 'value', getattr(rec, 'status', '')) or '').upper()
+        if status == 'CLOSED':
+            # Personal final-target path evidence: that writer records the last TP*_HIT and closes
+            # the trade with NO FINAL_CLOSE at all (process_user_trade_tp_hit_event). The claim
+            # comes from the record alone - last-target hit + CLOSED - never an invented event.
+            reason = 'TARGETS'
     return reason
 
 

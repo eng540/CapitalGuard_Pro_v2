@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 from types import SimpleNamespace
 
+import pytest
+
 from capitalguard.application.services.replay_measurement import Levels, measure, claim_from_stated, claim_verdict
 from capitalguard.application.services.result_card_service import measurement_card_model, stored_result_card_model
 from capitalguard.interfaces.telegram.measurement_card import measurement_card, render_result_card
@@ -207,7 +209,10 @@ def test_close_reason_last_terminal_event_wins_not_fixed_priority():
 
 
 def test_no_terminal_event_declares_no_reason():
-    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50})])
+    # a non-final target hit alone documents no completion and no close: no reason segment
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "120", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50})])
     out = _dashboard(rec)
     assert "عائد سعري · مخارج موزونة الحجم)" in out  # basis only, no reason segment
 
@@ -417,27 +422,90 @@ def test_full_allocation_takes_no_zero_weight_terminal_row():
     assert "أُغلقت بتحقيق كل الأهداف" in out
 
 
-def test_personal_usertrade_tp_hits_with_amounts_summing_100_yield_the_weighted_result():
-    # owner 155267798 regression (b): the personal UserTrade path seals each TP*_HIT with `amount`
+@pytest.mark.asyncio
+async def test_personal_usertrade_actual_final_target_writer_flow(db_session, monkeypatch):
+    """Actual writer -> repository -> mapper -> render (no injected events): the real final-target
+    writer (process_user_trade_tp_hit_event) emits TP*_HIT with `amount`, NO FINAL_CLOSE event,
+    and persists the weighted result. The card shows that weighted result with its basis."""
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, MagicMock
+    from capitalguard.application.services import lifecycle_service as lifecycle_module
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+
+    service = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
+    service._notify_user_trade_update = AsyncMock()
+    async def _cad(session, obj, rebuild_alerts=True):
+        session.commit()
+    service._commit_and_dispatch = AsyncMock(side_effect=_cad)
+    service.alert_service = None
+    monkeypatch.setattr(lifecycle_module, "session_scope", lambda: nullcontext(db_session))
+
+    user = UserRepository(db_session).find_or_create(telegram_id=93107, first_name="B")
+    user.is_active = True
+    trade = UserTrade(user_id=user.id, asset="BTCUSDT", side="LONG", entry=D("100"),
+                      stop_loss=D("95"),
+                      targets=[{"price": "110", "close_percent": 40.0},
+                               {"price": "120", "close_percent": 60.0}],
+                      status=UserTradeStatus.ACTIVATED)
+    db_session.add(trade)
+    db_session.commit()
+    await service.process_user_trade_tp_hit_event(trade.id, 1, D("110"))
+    await service.process_user_trade_tp_hit_event(trade.id, 2, D("120"))  # final target: closes the trade
+    db_session.expire_all()
+    stored = db_session.query(UserTrade).filter(UserTrade.id == trade.id).one()
+    assert stored.status == UserTradeStatus.CLOSED
+    assert [e.event_type for e in stored.events] == ["TP1_HIT", "TP2_HIT"]  # no FINAL_CLOSE is written
+    assert str(stored.pnl_percentage) == "16.0000" and stored.pnl_basis == "WEIGHTED_EXITS"
+
+    entity = RecommendationRepository._to_entity_from_user_trade(stored)  # the actual read model
+    out = _dashboard(entity)
+    assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out  # weighted, never "لا نتيجة"
+    # the targets claim comes from the record alone (last TP hit + CLOSED), no FINAL_CLOSE exists
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(stored)
+
+
+def test_malformed_personal_tp_accounting_is_no_result_never_a_substitute():
+    # a personal UserTrade TP*_HIT without `amount` is malformed accounting, not a milestone
     from capitalguard.infrastructure.db.models.recommendation import UserTrade, UserTradeStatusEnum
     from capitalguard.infrastructure.db.models.user_trade_event import UserTradeEvent
-    trade = UserTrade(user_id=1, public_ref="UT-88", asset="BTCUSDT", side="LONG", entry=D("100"),
-                      stop_loss=D("95"), targets=[{"price": "110", "close_percent": 40},
-                                                  {"price": "120", "close_percent": 60}],
-                      status=UserTradeStatusEnum.CLOSED, close_price=D("120"),
+    trade = UserTrade(user_id=1, public_ref="UT-89", asset="BTCUSDT", side="LONG", entry=D("100"),
+                      stop_loss=D("95"), targets=[{"price": "110", "close_percent": 100}],
+                      status=UserTradeStatusEnum.CLOSED, close_price=D("110"),
                       pnl_percentage=None, pnl_basis=None, open_size_percent=D("0"), activated_at=T)
     trade.live_price = None
-    trade.events = [
-        UserTradeEvent(user_trade_id=88, event_type="TP1_HIT", event_timestamp=T,
-                       event_data={"price": "110", "amount": 40.0, "mode": "AUTO"}),
-        UserTradeEvent(user_trade_id=88, event_type="TP2_HIT", event_timestamp=T + timedelta(minutes=5),
-                       event_data={"price": "120", "amount": 60.0, "mode": "AUTO"}),
-        UserTradeEvent(user_trade_id=88, event_type="FINAL_CLOSE", event_timestamp=T + timedelta(minutes=6),
-                       event_data={"price": "120", "reason": "AUTO_FINAL", "mode": "AUTO"}),
-    ]
+    trade.events = [UserTradeEvent(user_trade_id=89, event_type="TP1_HIT", event_timestamp=T,
+                                   event_data={"price": "110", "mode": "AUTO"})]  # amount missing
     out = _dashboard(trade)
-    assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out  # 40%*10 + 60%*20; never "لا نتيجة"
-    assert "أُغلقت بتحقيق كل الأهداف" in out
+    assert "⚪ لا نتيجة قابلة للقياس" in out and "+10.00%" not in out  # no derived substitute
+
+
+def test_099_95_completes_via_the_real_remainder_row():
+    # owner 155385741 item 3: a 99.95 sum is completed BY the remainder row to a weighted result
+    # (30%*10 + 69.95%*20 + 0.05%*20 = 17.00); on 20531d4b this case was NO_RESULT
+    rec = _orm_recommendation(
+        targets=[{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}],
+        exit_price=D("120"),
+        events=[_orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 30.0, "mode": "AUTO"}),
+                _orm_event("PARTIAL", 8, {"price": 120.0, "lifecycle_close_percent": 69.95, "mode": "AUTO"}),
+                _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "💚 +17.00%" in out and "مخارج موزونة الحجم" in out
+
+
+def test_boundary_100_takes_no_row_and_over_100_stays_no_result():
+    base = dict(targets=[{"price": "110", "close_percent": 100}], exit_price=D("110"),
+                events=None)
+    def rec_with(pct):
+        return _orm_recommendation(**{**base, "events": [
+            _orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": pct, "mode": "AUTO"}),
+            _orm_event("FINAL_CLOSE", 9, {"price": 110.0, "reason": "AUTO_FINAL", "mode": "AUTO"})]})
+    full = _dashboard(rec_with(100.0))   # exactly 100: no row, weighted
+    assert "💚 +10.00%" in full
+    for over in (100.04, 130.0):          # any over-100: NO_RESULT, never normalized
+        out = _dashboard(rec_with(over))
+        assert "⚪ لا نتيجة قابلة للقياس" in out and "+10.00%" not in out
 
 
 def test_over_100_allocation_stays_no_result_with_declared_incomplete_basis():
