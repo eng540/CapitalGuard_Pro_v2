@@ -678,3 +678,55 @@ def test_snapshot_fence_is_only_a_negative_hint_and_does_not_grant_writer_scope(
         assert session.get(Recommendation, stale).native_entry_progress is None
         assert session.get(Recommendation, uncertain).native_entry_progress == corrupted
     assert all(_events(factory, item_id) == (RecommendationStatusEnum.PENDING, None, []) for item_id in entered)
+
+
+def test_active_spot_resumes_after_original_fence_eviction_without_skipping_missing_prints(factory):
+    rid = _accept(factory, paper=True, targets=[
+        {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+    ])
+
+    def drive(*page):
+        # Re-create the dispatcher at each step: only durable progress survives.
+        dispatcher = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                               factory.begin, paper_analyst=3696045)
+        asyncio.run(dispatcher.apply(dispatcher.snapshot(), page))
+
+    fence = _point(10, '96')
+    drive(fence)
+    prefix = (fence, _point(11, '99'), _point(12, '101'), _point(13, '110'))
+    for _ in range(3):
+        drive(*prefix)
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        assert rec.status is RecommendationStatusEnum.ACTIVE
+        assert rec.native_entry_progress['spot_exit_cursor']['point']['sequence'] == 13
+        assert rec.native_entry_progress['sequence_fence']['point']['sequence'] == 10
+
+    # Old fence and all examined rows have rolled out. An unexamined 14
+    # can't be skipped even if a later print crosses the target.
+    drive(_point(15, '121'))
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        assert rec.open_size_percent == 100
+        assert rec.native_entry_progress['spot_exit_cursor']['point']['sequence'] == 13
+
+    # An exact adjacent suffix is enough. Replay the same suffix and then
+    # the same STOP twice; only existing written-price ledger effects land.
+    for _ in range(2):
+        drive(_point(14, '119'), _point(15, '121'))
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        assert rec.open_size_percent == 50
+        assert rec.native_entry_progress['spot_exit_cursor']['point']['sequence'] == 15
+        assert rec.native_entry_progress['acceptance_order']['effect'] == {'event': 'PARTIAL', 'sequence': 15}
+    for _ in range(2):
+        drive(_point(16, '89'))
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        assert rec.status is RecommendationStatusEnum.CLOSED and rec.exit_price == 90 and rec.open_size_percent == 0
+        events = sorted(rec.events, key=lambda e: e.id)
+        assert [e.event_type for e in events] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE']
+        assert [e.event_data['sequence'] for e in events[1:]] == [12, 15, 15, 16]
+        assert events[3].event_data['original_close_percent'] == '50'
+        assert events[4].event_data['remaining_close_percent'] == '50'
+        assert rec.native_entry_progress['sequence_fence']['point']['sequence'] == 10

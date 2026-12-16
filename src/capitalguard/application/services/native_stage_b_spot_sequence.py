@@ -30,11 +30,7 @@ class _SequenceSnapshot(tuple):
         return snapshot
 
 
-def _snapshot_fence_sequence(revision, marker):
-    if (not is_native_spot_paper_revision(revision) or not isinstance(marker, dict)
-            or marker.get('revision') != revision):
-        return None
-    point = marker.get('point')
+def spot_point_from_record(point):
     if not isinstance(point, dict) or point.keys() != {'sequence', 'venue_ts_ms', 'venue_ts_us', 'price'}:
         return None
     price = point['price']
@@ -44,7 +40,15 @@ def _snapshot_fence_sequence(revision, marker):
         value = StageBPoint(_SPOT_SERIES, point['sequence'], Decimal(price), point['venue_ts_ms'], point['venue_ts_us'])
     except InvalidOperation:
         return None
-    return value.sequence if is_native_spot_sequence_fence(value, _SPOT_SERIES.symbol) else None
+    return value if is_native_spot_sequence_fence(value, _SPOT_SERIES.symbol) else None
+
+
+def _snapshot_fence_sequence(revision, marker):
+    if (not is_native_spot_paper_revision(revision) or not isinstance(marker, dict)
+            or marker.get('revision') != revision):
+        return None
+    point = spot_point_from_record(marker.get('point'))
+    return point.sequence if point is not None else None
 
 
 def verified_sequence_points(symbol, verified_page):
@@ -179,16 +183,19 @@ class NativeSpotSequenceDispatch:
         with self.read_scope() as session:
             self._bound_transaction(session)
             rows = session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision,
-                                          Recommendation.native_entry_progress['sequence_fence'])
+                                          Recommendation.native_entry_progress['sequence_fence'],
+                                          Recommendation.native_entry_progress['spot_exit_cursor'])
                 .join(User, User.id == Recommendation.analyst_id)
                 .where(User.telegram_user_id == self.paper_analyst, User.user_type == UserType.ANALYST,
                        Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX), Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
                        Recommendation.native_order_kind == 'BREAKOUT', Recommendation.is_shadow.is_(False),
                        Recommendation.status.in_((RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE)))
                 .order_by(Recommendation.id)).tuples().all()
-            identities = [(item_id, revision) for item_id, revision, _ in rows]
+            identities = [(item_id, revision) for item_id, revision, _, _ in rows]
             fences = {}
-            for item_id, revision, marker in rows:
+            for item_id, revision, marker, cursor in rows:
+                if isinstance(cursor, dict):
+                    continue  # the locked writer validates the durable resume cursor
                 sequence = _snapshot_fence_sequence(revision, marker)
                 if sequence is not None:
                     fences[item_id, revision] = sequence
@@ -246,6 +253,10 @@ class NativeSpotSequenceDispatch:
                     if not isinstance(progress, dict):
                         note(Match.SCOPE_HELD)
                         return
+                    if 'spot_exit_cursor' in progress:
+                        await self.lifecycle.stage_native_spot_exit_suffix(
+                            session, item_id, revision=revision, points=points, paper_analyst=self.paper_analyst)
+                        return  # write_scope still owns the durable commit
                     evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
                                                       self.lifecycle._native_stage_b_point_record)
                     if evidence is None:
