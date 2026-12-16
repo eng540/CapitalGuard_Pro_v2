@@ -263,16 +263,25 @@ def test_route_unknown_ref_returns_found_false(route_state, monkeypatch):
     assert r.json()["recommendation"] == {"found": False}
 
 
-def test_public_ready_carries_no_alert_diagnostics(route_state):
-    route_state.is_running = lambda: True
-    saved = (app.state.ready, getattr(app.state, "ptb_app", None), getattr(app.state, "runtime_status", None))
-    try:
-        app.state.ready, app.state.ptb_app, app.state.runtime_status = True, object(), "ready"
-        app.state.degraded_tasks.clear()
-        body = TestClient(app, client=LOCAL).get("/ready").json()
-    finally:
-        app.state.ready, app.state.ptb_app, app.state.runtime_status = saved
-    assert "alert_diagnostics" not in body["checks"] and "index_generation" not in json.dumps(body)
+def test_public_ready_carries_no_alert_diagnostics(route_state, monkeypatch):
+    import time
+    from capitalguard.interfaces.api import main as api
+
+    # Exercise this contract even after another readiness check marked the
+    # process blind. An actual tick makes this healthy fixture deterministic.
+    now = time.monotonic()
+    monkeypatch.setattr(api, '_BOOT_MONO', now - api.FEED_BLIND_GRACE_SECONDS - 1)
+    monkeypatch.setattr(api, '_BLIND_FIRST_SEEN', [now - api.FEED_BLIND_CONFIRM_SECONDS - 1])
+    monkeypatch.setattr(route_state, 'is_running', lambda: True)
+    monkeypatch.setitem(route_state._symbol_last_tick, KEY, now)
+    monkeypatch.setattr(app.state, 'ready', True)
+    monkeypatch.setattr(app.state, 'ptb_app', object(), raising=False)
+    monkeypatch.setattr(app.state, 'runtime_status', 'ready', raising=False)
+    monkeypatch.setattr(app.state, 'degraded_tasks', set())
+    response = TestClient(app, client=LOCAL).get('/ready')
+    assert response.status_code == 200, response.json()
+    body = response.json()
+    assert 'alert_diagnostics' not in body['checks'] and 'index_generation' not in json.dumps(body)
 
 
 # ---- real wiring: breakeven move -> rebuild -> the cached stop is visible ----
