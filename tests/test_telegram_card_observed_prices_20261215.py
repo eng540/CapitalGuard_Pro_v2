@@ -166,3 +166,27 @@ def test_memory_cap_evicts_oldest_and_rejects_mismatched_symbol_or_market():
     assert quotes.get('BTCUSDT', None) is None
     assert quotes.get('BTCUSDT', 'Futures').symbol == 'BTCUSDT'
     assert quotes.get('ETHUSDT', 'Spot').symbol == 'ETHUSDT'
+
+
+@pytest.mark.asyncio
+async def test_live_card_names_the_observation_time_of_its_price():
+    observed_at = datetime.now(timezone.utc) - timedelta(seconds=3)
+    quote = ui.CardObservedQuote('BTCUSDT', 'Futures', 'BINANCE_WS', Decimal('101'), observed_at)
+    card = await ui.build_trade_card_text(_rec(market='Futures', live_price=None), 'Bot', observed_quote=quote)
+    assert 'Price: <code>101.000</code>' in card
+    assert f"observed {observed_at.strftime('%H:%M:%S UTC')}" in card
+
+
+@pytest.mark.asyncio
+async def test_card_without_a_valid_quote_shows_unavailable_without_a_fabricated_time():
+    card = await ui.build_trade_card_text(_rec(market='Futures', live_price=None), 'Bot', observed_quote=None)
+    assert 'Price: ⚪ غير متاح' in card and 'observed' not in card
+
+
+def test_plan_dashboard_names_the_observation_time_and_never_guesses_a_naive_one():
+    aware = datetime.now(timezone.utc)
+    rec = _rec(live_price=101.0, live_price_observed_at=aware)
+    line = ui._build_plan_status_dashboard(rec, None)
+    assert f"رُصد {aware.strftime('%H:%M:%S UTC')}" in line
+    naive = _rec(live_price=101.0, live_price_observed_at=datetime(2026, 12, 16, 5, 0, 0))
+    assert 'رُصد' not in ui._build_plan_status_dashboard(naive, None)
