@@ -74,6 +74,8 @@ class LiveSpotEvidenceOwner:
         self._page_event = asyncio.Event()
         self._writer_safe_to_finish = False
         self._capture_qualified = False
+        self._continuous_live_rows = 0
+        self._writer_trace = None
         self._writer_claim = None
         self._pending_live = {}
         self._gap_event = asyncio.Event()
@@ -93,7 +95,13 @@ class LiveSpotEvidenceOwner:
         # it here keeps a routine redeploy from freezing admission for the full
         # observation hold; a crash still recovers through the bounded expiry.
         claim = self._writer_claim
-        if claim is not None and self._writer_safe_to_finish:
+        dispatch = self._on_verified_page
+        # If cancellation interrupted only the shielded await, drain has now
+        # waited for the exact executor; examine its trace before any finish.
+        settled = (self._writer_safe_to_finish or (
+            self._writer_trace is not None and self._writer_trace.write_settled()
+            and dispatch is not None and dispatch.writer_settled()))
+        if claim is not None and settled:
             self._writer_claim = None
             try:
                 await asyncio.to_thread(self._gate.finish, claim, 60)
@@ -393,7 +401,8 @@ class LiveSpotEvidenceOwner:
         self._last_live_at = time.monotonic()
         while len(self._spool) > _SPOOL_MAX_ROWS:
             self._spool.popleft()
-        if self._capture_qualified:
+        if self._continuous_live_rows >= 2:
+            self._capture_qualified = True
             self._page_event.set()
 
     def _record_gap(self, after_id, before_id):
@@ -511,6 +520,7 @@ class LiveSpotEvidenceOwner:
                         self._record_gap(head['id'], head['id'])
                         return
                     continue
+                self._continuous_live_rows += 1
                 if last is None:
                     self._record_live_row(head)
                     continue
@@ -595,9 +605,10 @@ class LiveSpotEvidenceOwner:
             self._checks = (attempts + 1, successes + int(ok), ok, now if ok else last_success)
             if ok:
                 self._verified_pending = (head['id'], ordered)  # audit only; no writer queue replacement
-                self._capture_qualified = True
-                self._page_event.set()
-                note(Receipt.VERIFIED)
+            self._log_observation(
+                "native_spot continuous audit epoch=%s attempt=%d match=%d covered_through=%d",
+                attempts + 1, int(ok), head['id'],
+            )
 
     async def _writer_loop(self):
         """Background writer. The claim is taken and released here; capture and
@@ -609,6 +620,7 @@ class LiveSpotEvidenceOwner:
         # through the existing bounded observation hold.
         claim = None
         renew_at = 0.0
+        verify_owner = False
         try:
             while not self._closing:
                 try:
@@ -618,6 +630,17 @@ class LiveSpotEvidenceOwner:
                 self._page_event.clear()
                 if not self._capture_qualified or not self._spool or self._capture_overflow:
                     continue
+                if verify_owner and claim is not None:
+                    owns = await asyncio.to_thread(self._gate.ownership, claim)
+                    if owns is None:
+                        await asyncio.sleep(_GATE_RETRY_SECONDS)
+                        continue  # an unobserved outcome grants no handoff
+                    verify_owner = False
+                    if not owns:
+                        claim = None
+                        self._writer_trace = None
+                    else:
+                        renew_at = 0.0  # explicitly re-confirm bounded same-token settlement
                 if claim is None:
                     claim = await asyncio.to_thread(self._gate.claim)
                     if claim is None:
@@ -632,7 +655,8 @@ class LiveSpotEvidenceOwner:
                     continue  # SQL result ambiguous; retain hold, never resume speculatively
                 elif time.monotonic() >= renew_at:
                     if not await asyncio.to_thread(self._gate.begin_observation, claim):
-                        claim = None  # stale token can never write; re-acquire only through the normal gate
+                        verify_owner = True
+                        await asyncio.sleep(_GATE_RETRY_SECONDS)
                         continue
                     renew_at = time.monotonic() + _WRITER_RENEW_SECONDS
                 try:
@@ -647,40 +671,55 @@ class LiveSpotEvidenceOwner:
                 # The existing locked writer checks each exact original fence and
                 # its durable checkpoint on every retry. No dangling queue item
                 # can be lost while the executor awaits commit.
-                points = verified_sequence_points('BTCUSDT', (self._spool[-1]['id'], tuple(self._spool)))
-                if not points:
+                page = (self._spool[-1]['id'], tuple(self._spool))
+                points = await asyncio.to_thread(verified_sequence_points, 'BTCUSDT', page)
+                if not points or self._capture_overflow:
                     continue
-                trace = ProbeTrace(eligible)
-                context = _ACTIVE.set(trace)
-                self._writer_safe_to_finish = False
-                try:
-                    await self._on_verified_page.apply(eligible, points, claim=claim)
-                    self._writer_safe_to_finish = trace.write_settled() and self._on_verified_page.writer_settled()
-                finally:
-                    _ACTIVE.reset(context)
+                # A fence bind, cut bind and activation each require a distinct
+                # commit before their successor. Drive these immediately for
+                # the captured horizon; no next audit, tick or timer needed.
+                for _ in range(4):
+                    if self._closing or self._capture_overflow:
+                        break
+                    trace = ProbeTrace(eligible)
+                    self._writer_trace = trace
+                    context = _ACTIVE.set(trace)
+                    self._writer_safe_to_finish = False
+                    try:
+                        await self._on_verified_page.apply(eligible, points, claim=claim)
+                        self._writer_safe_to_finish = trace.write_settled() and self._on_verified_page.writer_settled()
+                        verify_owner = self._writer_safe_to_finish and trace.fence_refused()
+                    finally:
+                        _ACTIVE.reset(context)
+                    if not self._writer_safe_to_finish or verify_owner or not trace.followup_needed():
+                        break
         finally:
             self._writer_claim = claim
 
-    async def _run_continuous_candidate(self):
-        # Draft only. Production keeps the original bounded probe below.
+    async def _isolate_continuous_worker(self, name, worker, *args):
+        try:
+            await worker(*args)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # A downstream fault may stop that work; it cannot cancel capture.
+            # Do not restart an unexpected writer failure with unknown settlement.
+            _log.error("native_spot independent task stopped task=%s error=%s", name, type(exc).__name__)
+
+    async def run(self):
+        """Runtime owner: one socket, ordered recovery, independent audit and paper writer."""
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
+            def child(name, fn, *args):
+                return asyncio.create_task(self._isolate_continuous_worker(name, fn, *args), name=name)
+
             tasks = [asyncio.create_task(self._capture_loop(client), name='native-spot-capture'),
-                     asyncio.create_task(self._verify_loop(client), name='native-spot-verify'),
-                     asyncio.create_task(self._recover_capture_gaps(client), name='native-spot-gap-recovery')]
+                     child('native-spot-verify', self._verify_loop, client),
+                     child('native-spot-gap-recovery', self._recover_capture_gaps, client)]
             if self._on_verified_page is not None:
-                tasks.append(asyncio.create_task(self._writer_loop(), name='native-spot-writer'))
+                tasks.append(child('native-spot-writer', self._writer_loop))
             try:
                 await asyncio.gather(*tasks)
             finally:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-
-    async def run(self):
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
-            while not self._closing:
-                await self.probe_once(client)
-                # No overlap, no immediate retry on failures or throttling.
-                if self._retry_not_before == float('inf'):
-                    await asyncio.Future()  # keep shutdown cancellable without retrying
-                await asyncio.sleep(max(60, self._retry_not_before - time.monotonic()))

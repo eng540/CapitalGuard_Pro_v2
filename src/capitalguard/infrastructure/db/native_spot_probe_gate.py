@@ -151,6 +151,27 @@ class PostgresSpotProbeGate:
             RETURNING id
         ''', claim=claim, ttl=self.OBSERVATION_HOLD_SECONDS)
 
+    def ownership(self, claim):
+        """True/False only after a completed read; None means not confirmed.
+
+        A read can force a stale local writer to relinquish its token; it does
+        not supply authority to write. The writer's own transaction still
+        checks and locks the matching, unexpired token before any effect.
+        """
+        if not claim or self.engine.dialect.name != 'postgresql':
+            return None
+        try:
+            with self.engine.connect() as conn:
+                conn.execute(text("SET LOCAL statement_timeout = '1s'"))
+                return conn.execute(text("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM native_spot_probe_gate WHERE id=1 AND claim=:claim
+                        AND claim_expires_at > clock_timestamp()
+                    )
+                """), {'claim': claim}).scalar_one()
+        except SQLAlchemyError:
+            return None
+
     @staticmethod
     def fences_writer(session, claim):
         # Same transaction/row lock as the Lifecycle effect, not a preflight read.

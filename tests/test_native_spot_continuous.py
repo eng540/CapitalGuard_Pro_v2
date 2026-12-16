@@ -380,6 +380,40 @@ async def test_pg_capture_under_foreign_claim_then_writer_commits_once(factory, 
             assert events.count('ACTIVATED') == 1 and events.count('TP1_HIT') == 1
             assert events.count('PARTIAL') == 1
             assert rec.open_size_percent == 50
+
+        def take_over_expired_writer():
+            with gate.engine.begin() as conn:
+                previous = conn.execute(_text('SELECT claim FROM native_spot_probe_gate WHERE id=1')).scalar_one()
+                conn.execute(_text('UPDATE native_spot_probe_gate SET claim_expires_at=clock_timestamp() WHERE id=1'))
+            other = gate.claim()
+            assert other and previous and previous != other
+            assert gate.begin_observation(other)
+            assert gate.ownership(previous) is False and gate.ownership(other) is True
+            return other
+
+        other = await asyncio.to_thread(take_over_expired_writer)
+        await rig.feed((15, '89'))
+        await _await_state(lambda: len(_spool_ids(owner)) == 6)
+        # Wait for the actual locked writer to refuse the stale token, before
+        # expiring the new external holder. The stop stays pending meanwhile.
+        await _await_state(lambda: owner._writer_trace is None or owner._writer_trace.fence_refused())
+        assert await asyncio.to_thread(gate.ownership, other) is True
+        with factory() as s:
+            assert s.get(Recommendation, rid).open_size_percent == 50
+        await asyncio.to_thread(_expire_foreign)
+
+        def terminal():
+            with factory() as s:
+                row = s.get(Recommendation, rid)
+                return ([e for e in sorted(row.events, key=lambda e: e.id)]
+                        if row.status.value == 'CLOSED' else None)
+
+        events = await _await_state(terminal)
+        assert [e.event_type for e in events] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE']
+        final = events[-1].event_data
+        assert final['sequence'] == 15 and final['remaining_close_percent'] == '50'
+        with factory() as s:
+            assert s.get(Recommendation, rid).exit_price == 90
     finally:
         release.set()
         owner.close_admission()
@@ -397,3 +431,100 @@ async def test_pg_capture_under_foreign_claim_then_writer_commits_once(factory, 
     # unless the writer observed settlement before stopping.
     if owner._writer_safe_to_finish:
         assert leftover is None
+
+
+async def _await_state(check, seconds=3):
+    async with asyncio.timeout(seconds):
+        while not (value := check()):
+            await asyncio.sleep(0.01)
+        return value
+
+
+@_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
+@_pytest.mark.parametrize('stall', ['alert', 'index'])
+async def test_runtime_records_ordered_ws_while_existing_alert_or_index_is_stalled(factory, gate_table, monkeypatch, stall):
+    from unittest.mock import MagicMock
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    from capitalguard.interfaces.api import main as api
+
+    rec_id = await asyncio.to_thread(_accept, factory, paper=True, targets=[
+        {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+    ])
+    repo = RecommendationRepository()
+    life = LifecycleService(repo, MagicMock())
+    alert = AlertService(life, MagicMock(), repo, MagicMock())
+    life.alert_service = alert
+    alert.price_queue = asyncio.Queue()
+    dispatch = NativeSpotSequenceDispatch(life, factory, factory.begin, paper_analyst=3696045,
+                                          writer_fence=gate_table.fences_writer)
+    owner = live.LiveSpotEvidenceOwner(gate_table, dispatch)
+    alert.native_stage_b_evidence_owner = owner
+    rig = Rig(monkeypatch)
+    client = rig.client()
+    monkeypatch.setattr(live.httpx, 'AsyncClient', lambda **kwargs: client)
+    # Prove the buffered page commits its bound cut, entry and partial
+    # without borrowing a retry/idle tick from the writer.
+    monkeypatch.setattr(live, '_WRITER_IDLE_SECONDS', 30.0)
+    rig.rest_stall = asyncio.Event()  # even first audit must not be a writer prerequisite
+    started = asyncio.Event()
+    index_release = threading.Event()
+    alert_release = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    children = []
+    monkeypatch.setattr(api, '_register_background_task', children.append)
+
+    async def index():
+        if stall == 'index':
+            loop.call_soon_threadsafe(started.set)
+            assert index_release.wait(5), 'startup index parked the capture loop'
+        return True
+
+    async def alert_send(_key, _payload):
+        started.set()
+        await alert_release.wait()
+
+    monkeypatch.setattr(alert, 'build_triggers_index', index)
+    monkeypatch.setattr(alert, '_dispatch_to_symbol', alert_send)
+    def start_alert():
+        alert._triggers_lock = asyncio.Lock()
+        alert.active_triggers = {'ETHUSDT:Futures': [{'id': 1}]}
+        children.append(asyncio.create_task(alert._route_ticks()))
+
+    monkeypatch.setattr(alert, 'start', start_alert)
+    startup = asyncio.create_task(api._start_market_observers(alert, owner))
+    try:
+        if stall == 'alert':
+            await asyncio.wait_for(startup, 2)
+            await alert.price_queue.put({'symbol': 'ETHUSDT', 'market': 'Futures', 'low': 9, 'high': 10, 'close': 10})
+        await asyncio.wait_for(started.wait(), 2)
+        if stall == 'index':
+            assert not startup.done()
+
+        def stored():
+            with factory() as session:
+                rec = session.get(Recommendation, rec_id)
+                return rec.native_entry_progress, rec.open_size_percent, [
+                    e.event_type for e in sorted(rec.events, key=lambda e: e.id)]
+
+        await rig.feed((10, '95'), (11, '96'))
+        await _await_state(lambda: (stored()[0] or {}).get('sequence_fence'))
+        await rig.feed((12, '99'), (13, '101'), (14, '120'))
+        await _await_state(lambda: 'PARTIAL' in stored()[2])
+        assert _spool_ids(owner) == [10, 11, 12, 13, 14]
+        assert stored()[1:] == (50, ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL'])
+        assert owner._checks[1] == 0
+        assert not index_release.is_set() and not alert_release.is_set()
+    finally:
+        index_release.set()
+        alert_release.set()
+        rig.rest_stall.set()
+        await asyncio.gather(startup, return_exceptions=True)
+        owner.close_admission()
+        for task in children:
+            task.cancel()
+        await asyncio.gather(*children, return_exceptions=True)
+        await owner.drain()
