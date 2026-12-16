@@ -42,7 +42,10 @@ def test_gate_keeps_its_contract_and_logs_fixed_claim_results(caplog, fault, exp
     assert 'sensitive' not in caplog.text
 
 
-def test_periodic_log_sink_failure_keeps_successful_gate_claim(monkeypatch, caplog):
+@pytest.mark.parametrize('claim_method,periodic_operation', [
+    ('claim', 'claim_check'), ('claim_writer', 'writer_claim_check'),
+])
+def test_periodic_log_sink_failure_keeps_successful_gate_claim(monkeypatch, caplog, claim_method, periodic_operation):
     conn = MagicMock()
     conn.execute.return_value.scalar_one_or_none.return_value = 1
 
@@ -53,15 +56,16 @@ def test_periodic_log_sink_failure_keeps_successful_gate_claim(monkeypatch, capl
     attempted = []
 
     def bad_periodic_sink(template, *args):
-        if 'operation=claim_check' in template:
+        if f'operation={periodic_operation} ' in template:
             attempted.append(True)
             raise OSError('fixture log sink unavailable')
 
     gate = PostgresSpotProbeGate(SimpleNamespace(dialect=SimpleNamespace(name='postgresql'), begin=tx))
     monkeypatch.setattr(log, 'info', bad_periodic_sink)
+    claim = getattr(gate, claim_method)
     with caplog.at_level(logging.DEBUG, logger=log.name):
-        assert gate.claim() is not None
-        assert gate.claim() is not None
+        assert claim() is not None
+        assert claim() is not None
     assert len(attempted) == 1
     assert [record.getMessage() for record in caplog.records if record.name == log.name] == [
         'swallowed exception at native_spot_probe_gate:claim_check_log: OSError',

@@ -63,8 +63,9 @@ class PostgresSpotProbeGate:
                 return
             self._next_claim_check_log = now + self.CLAIM_CHECK_LOG_INTERVAL_SECONDS
             checked_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
-            log.info('native_spot gate operation=%s outcome=%s snapshot=%s checked_at=%s',
-                     'writer_claim_check' if writer else 'claim_check', outcome, snapshot, checked_at)
+            template = ('native_spot gate operation=writer_claim_check outcome=%s snapshot=%s checked_at=%s'
+                        if writer else 'native_spot gate operation=claim_check outcome=%s snapshot=%s checked_at=%s')
+            log.info(template, outcome, snapshot, checked_at)
         except Exception as exc:
             # An unavailable diagnostics clock or sink must not change admission.
             _log_swallowed(log, 'native_spot_probe_gate:claim_check_log', exc, level=logging.DEBUG)
