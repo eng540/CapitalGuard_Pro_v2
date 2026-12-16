@@ -321,14 +321,6 @@ class LifecycleService:
         if getattr(rec_entity, "is_shadow", False): 
             return
         
-        if not getattr(rec_entity, "live_price", None) and self.alert_service:
-            try:
-                lp = await self.alert_service.price_service.get_cached_price(rec_entity.asset.value, rec_entity.market)
-                if lp: 
-                    rec_entity.live_price = lp
-            except Exception as _exc:
-                _log_swallowed(logger, "lifecycle_service:173", _exc, level=logging.WARNING)
-
         msgs = self.repo.get_published_messages(session, rec_entity.id)
         if not msgs: 
             return
@@ -351,6 +343,16 @@ class LifecycleService:
             )
             session.commit()
             return
+
+        # Only direct rendering consumes this transient quote. The durable
+        # outbox reloads the entity, so waiting here cannot improve its card.
+        if not getattr(rec_entity, "live_price", None) and self.alert_service:
+            try:
+                lp = await self.alert_service.price_service.get_cached_price(rec_entity.asset.value, rec_entity.market)
+                if lp:
+                    rec_entity.live_price = lp
+            except Exception as _exc:
+                _log_swallowed(logger, "lifecycle_service:173", _exc, level=logging.WARNING)
 
         async def _upd(ch_id, msg_id):
             if inspect.iscoroutinefunction(self.notifier.edit_recommendation_card_by_ids):
