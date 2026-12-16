@@ -521,8 +521,8 @@ class LiveSpotEvidenceOwner:
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (418, 429):
                     self._back_off(exc.response.headers)
-            except (OSError, ValueError, TimeoutError, httpx.HTTPError):
-                pass
+            except (OSError, ValueError, TimeoutError, httpx.HTTPError) as exc:
+                _log_swallowed(_log, "native_spot:gap_recovery_retry", exc, level=logging.DEBUG)
             # Retry a lagging/failed page without delaying socket receives.
             await asyncio.sleep(_VERIFY_INTERVAL_SECONDS)
             self._gap_event.set()
@@ -654,8 +654,8 @@ class LiveSpotEvidenceOwner:
             while not self._closing:
                 try:
                     await asyncio.wait_for(self._page_event.wait(), timeout=_WRITER_IDLE_SECONDS)
-                except TimeoutError:
-                    pass
+                except TimeoutError as exc:
+                    _log_swallowed(_log, "native_spot:writer_idle", exc, level=logging.DEBUG)
                 self._page_event.clear()
                 if not self._capture_qualified or not self._spool or self._capture_overflow:
                     continue
