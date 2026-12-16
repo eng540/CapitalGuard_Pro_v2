@@ -185,8 +185,15 @@ def _orm_rev(targets, minutes, kind="RECOMMENDATION_AUDIT_ELIGIBLE"):
 def _nhit(idx, price, minutes, eid=None):
     # actual native scalar writer payload (lifecycle_service staging): TP hit with mode NATIVE_*,
     # the recorded acceptance revision, exact contract_price text and a float trigger price
-    return _ev(f"TP{idx}_HIT", minutes, {"mode": "NATIVE_LIMIT", "revision": "rev-1",
-                                          "contract_price": price, "price": float(price)}, eid)
+    return _ev(f"TP{idx}_HIT", minutes, {"mode": "NATIVE_LIMIT", "revision": "rev-1", "sequence": idx,
+                                          "venue_ts_ms": idx * 1000, "contract_price": price,
+                                          "price": float(price)}, eid)
+
+
+def _nid(seq=2, price="120"):
+    # the identity fields the native writer shares between the final TP hit and the terminal close
+    return {"mode": "NATIVE_LIMIT", "revision": "rev-1", "sequence": seq, "venue_ts_ms": seq * 1000,
+            "contract_price": price}
 
 
 def _native(**kw):
@@ -215,7 +222,7 @@ def test_close_reason_partial_target_then_stop_is_stop():
 
 
 def test_close_reason_documented_targets_completion_only():
-    rec = _native(events=[_nhit(1, "110", 5), _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "NATIVE_LIMIT"})])
+    rec = _native(events=[_nhit(1, "110", 5), _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", **_nid(1, "110")})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
     bare = _closed_rec(events=[_ev("FINAL_CLOSE", 9, {"mode": "AUTO"})])  # no documented reason
     out = _dashboard(bare)
@@ -309,10 +316,10 @@ def test_legacy_repository_row_keeps_stored_basis_and_usertrade_close_price_deri
 def test_targets_claim_requires_the_records_own_final_target_hit():
     # contradictory fixture: producer claims final-TP close but only TP1 of 2 ever hit
     rec = _native(targets=_T2, events=[_nhit(1, "110", 5),
-                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "NATIVE_LIMIT"})])
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", **_nid()})])
     assert "كل الأهداف" not in _dashboard(rec)
     rec2 = _native(targets=_T2, events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
-                                        _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "NATIVE_LIMIT"})])
+                                        _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", **_nid()})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec2)
 
 
@@ -394,12 +401,13 @@ def test_produced_close_reason_inventory_matches_renderer_knowledge():
         if final_hit:
             evs += [_nhit(1, "110", -2, 1), _nhit(2, "120", -1, 2)]
         evs.append(SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T + timedelta(minutes=1),
-                                   id=3, event_data={"reason": reason, "mode": mode}))
+                                   id=3, event_data={"reason": reason, "mode": mode, **({"revision": "rev-1", "sequence": 2, "venue_ts_ms": 2000,
+                                                               "contract_price": "120"} if final_hit else {})}))
         rec = _native(targets=_T2, events=evs)
         return _close_reason_of(rec)
 
     for produced, klass in PINNED.items():
-        mode = "MANUAL" if klass == "MANUAL" else "AUTO"
+        mode = "MANUAL" if klass == "MANUAL" else "NATIVE_LIMIT"
         got = rendered_reason(produced, mode, final_hit=True)
         if klass in ("MANUAL", "STOP"):
             assert got == klass, (produced, got)
@@ -416,7 +424,8 @@ def test_produced_close_reason_inventory_matches_renderer_knowledge():
     for auto_reason in ("AUTO_FINAL", "PROFIT_STOP_HIT", "TIME_BASED_CLOSE"):
         assert rendered_reason(auto_reason, "MANUAL", final_hit=False) is None, auto_reason
     # AUTO_FINAL with MANUAL mode and the record's own final-target hit is corroborated completion
-    assert rendered_reason("AUTO_FINAL", "MANUAL", final_hit=True) == "TARGETS"
+    # a terminal whose mode differs from the native hit identity proves nothing (native writer records NATIVE_* on both)
+    assert rendered_reason("AUTO_FINAL", "MANUAL", final_hit=True) is None
     # a bare MANUAL mode with NO recorded reason never claims a manual close (owner 155273494 rule 2)
     rec = _closed_rec(events=[SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T, id=2,
                                               event_data={"mode": "MANUAL"})])
@@ -716,7 +725,7 @@ def test_hit_without_recorded_price_cannot_corroborate():
 
 def test_native_price_bound_final_hit_corroborates():
     rec = _native(targets=_T2, events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
-                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
 
 
@@ -724,28 +733,28 @@ def test_native_same_transaction_tie_uses_recorded_flush_order():
     # the native writer stages the final TP hit and FINAL_CLOSE in one transaction: same instant,
     # hit written first (lower id) - accepted for the native writer only
     rec = _native(targets=_T2, events=[_nhit(1, "110", 5, 1), _nhit(2, "120", 9, 2),
-                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}, 3)])
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()}, 3)])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
     flipped = _native(targets=_T2, events=[_nhit(1, "110", 5, 1), _nhit(2, "120", 9, 4),
-                                           _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}, 3)])
+                                           _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()}, 3)])
     assert "كل الأهداف" not in _dashboard(flipped)
 
 
 def test_native_hit_with_other_revision_or_other_contract_price_proves_nothing():
     other_rev = {"mode": "NATIVE_LIMIT", "revision": "rev-0", "contract_price": "110", "price": 110.0}
     rec = _native(targets=_T2, events=[_ev("TP1_HIT", 5, other_rev), _nhit(2, "120", 7),
-                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()})])
     assert "كل الأهداف" not in _dashboard(rec)
     moved = _native(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
                                                     {"price": "125", "close_percent": 50}]),
                     events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
-                            _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+                            _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()})])
     assert "كل الأهداف" not in _dashboard(moved)
 
 
 def test_native_edit_marker_withholds_claim():
     rec = _native(targets=_T2, events=[_nhit(1, "110", 5), _ev("TP_UPDATED", 6, {"mode": "MANUAL"}), _nhit(2, "120", 7),
-                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()})])
     assert "كل الأهداف" not in _dashboard(rec)
 
 
@@ -786,18 +795,18 @@ def test_unlinked_personal_exact_hits_claim_and_near_miss_or_float_does_not():
 
 def test_hit_recorded_after_the_first_terminal_is_not_corroboration():
     rec = _native(targets=_T2, events=[_nhit(1, "110", 5),
-                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}),
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()}),
                                        _nhit(2, "120", 12)])
     assert "كل الأهداف" not in _dashboard(rec)
 
 
 def test_two_terminals_conflict_withholds_completion_but_keeps_last_reason_policy():
     rec = _native(targets=_T2, events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
-                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}),
-                                       _ev("FINAL_CLOSE", 11, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()}),
+                                       _ev("FINAL_CLOSE", 11, {"reason": "AUTO_FINAL", **_nid()})])
     assert "كل الأهداف" not in _dashboard(rec)
     stop = _native(targets=_T2, events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
-                                        _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}),
+                                        _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()}),
                                         _ev("SL_HIT", 11, {"mode": "AUTO", "price": "95"})])
     assert "كل الأهداف" not in _dashboard(stop) and "بالوقف" in _dashboard(stop)
 
@@ -806,18 +815,18 @@ def test_chronology_naive_undated_and_mixed_offset():
     undated = _native(targets=_T2, events=[_nhit(1, "110", 5),
                                            SimpleNamespace(event_type="TP2_HIT", event_timestamp=None, id=3,
                                                            event_data={"mode": "NATIVE_LIMIT", "revision": "rev-1", "contract_price": "120"}),
-                                           _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+                                           _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()})])
     assert "كل الأهداف" not in _dashboard(undated)
     naive_hit = _nhit(2, "120", 7)
     naive_hit.event_timestamp = naive_hit.event_timestamp.replace(tzinfo=None)
     naive = _native(targets=_T2, events=[_nhit(1, "110", 5), naive_hit,
-                                         _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+                                         _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", **_nid()})])
     assert "كل الأهداف" not in _dashboard(naive)
     # a hit at 11:20 UTC written as +03:00 wall time 14:20 is AFTER a 11:10 UTC terminal, however it sorts as text
     late = _nhit(2, "120", 0)
     late.event_timestamp = datetime(2026, 12, 17, 14, 20, tzinfo=timezone(timedelta(hours=3)))
     mixed = _native(targets=_T2, events=[_nhit(1, "110", 5),
-                                         _ev("FINAL_CLOSE", 10, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}), late])
+                                         _ev("FINAL_CLOSE", 10, {"reason": "AUTO_FINAL", **_nid()}), late])
     assert "كل الأهداف" not in _dashboard(mixed)
 
 
@@ -828,9 +837,9 @@ def test_native_orm_recommendation_final_target_payload_shape_claims_and_legacy_
     tg = [{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}]
     acct = {"result_basis": "WEIGHTED_EXITS", "weighted_price_return_pct": "17.0000"}
     native_hit = lambda i, price, m: _orm_event(f"TP{i}_HIT", m, {"mode": "NATIVE_LIMIT", "revision": "rev-1",
-                                                                   "contract_price": price, "price": float(price)})
+                                                                   "contract_price": price, "price": float(price), "sequence": i, "venue_ts_ms": i * 1000})
     evs = [native_hit(1, "110", 5), native_hit(2, "120", 8),
-           _orm_event("FINAL_CLOSE", 9, {"mode": "NATIVE_LIMIT", "revision": "rev-1", "reason": "AUTO_FINAL", **acct})]
+           _orm_event("FINAL_CLOSE", 9, {"mode": "NATIVE_LIMIT", "revision": "rev-1", "reason": "AUTO_FINAL", "sequence": 2, "venue_ts_ms": 2000, "contract_price": "120", **acct})]
     rec = _orm_recommendation(native_order_kind="LIMIT", native_acceptance_revision="rev-1", targets=tg,
                               exit_price=D("120"), events=evs)
     out = _dashboard(rec)
@@ -947,3 +956,27 @@ async def test_native_scalar_actual_writer_to_persisted_read_to_mapped_card(db_s
             _e.event_timestamp = _e.event_timestamp.replace(tzinfo=timezone.utc)
     entity = RecommendationRepository._to_entity(stored)  # the actual read model
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(entity)
+    # persisted-terminal negatives: the same real rows with the terminal's identity altered in memory
+    close = next(e for e in stored.events if e.event_type == "FINAL_CLOSE")
+    assert close.event_data["sequence"] == hit.event_data["sequence"] and close.event_data["revision"] == rev  # real identity
+    original = dict(close.event_data)
+    for field, bad in (("sequence", 99), ("venue_ts_ms", 1), ("contract_price", "119"), ("revision", "other-rev")):
+        close.event_data = {**original, field: bad}
+        out = _dashboard(RecommendationRepository._to_entity(stored))
+        assert "كل الأهداف" not in out, field  # claim withheld
+        if field != "revision":  # Core itself refuses a foreign-revision cohort result (no number invented)
+            assert "💚 +17.00%" in out, field
+    close.event_data = original
+
+
+def test_legacy_stale_trigger_price_hit_after_amendment_never_claims():
+    # real producer race: process_tp_hit_event takes its trigger price from the caller and does not
+    # re-validate it against the locked targets, so a hit built from the OLD price can be written
+    # after the amendment commits. Its price differs from the current terms: no claim.
+    new_terms = [{"price": "110", "close_percent": "50"}, {"price": "125", "close_percent": "50"}]
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "125", "close_percent": 50}]),
+                      events=[_audit(1, _TERMS2), _audit(4, new_terms, "RECOMMENDATION_AUDIT_AMENDED"),
+                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 120.0}), FINAL()])
+    assert "كل الأهداف" not in _dashboard(rec)
