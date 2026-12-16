@@ -1007,7 +1007,8 @@ async def test_native_scalar_actual_writer_to_persisted_read_to_mapped_card(db_s
         assert "كل الأهداف" not in out and "لا نتيجة قابلة للقياس" in out and "17.00%" not in out, label
     # a recorded targets edit before the terminal (native scalar targets are editable without a revision change)
     entity = RecommendationRepository._to_entity(stored)
-    edit = _orm_event("TP_UPDATED", -1, {"mode": "MANUAL"})
+    edit = _orm_event("TP_UPDATED", 0, {"mode": "MANUAL"})
+    edit.event_timestamp = min(_e.event_timestamp for _e in stored.events) - timedelta(seconds=1)  # before every hit
     entity.events = [edit, *entity.events]
     assert "كل الأهداف" not in _dashboard(entity)
 
