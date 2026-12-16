@@ -494,3 +494,44 @@ def test_discarded_malformed_at_actual_attach_consumer():
     item = {}
     F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP1", 6, "0")], {}, "COMPLETED", T)
     assert item["measurement"]["result_contract"]["availability"] == "MEASURED"
+
+
+# --- Owner 154438103: explicit discarded-vs-accepted malformed-price matrix, engine and actual consumer ---
+
+def test_owner_matrix_discarded_vs_accepted_malformed_prices():
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    lv = Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5")))
+    sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, market=None,
+                          targets=[{"price": 110, "close_percent": 50}, {"price": 120, "close_percent": 50}])
+
+    clean = [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 7, "120")]
+    base = measure(lv, clean)["result_contract"]
+    # discarded duplicates / after-close events with malformed prices: same value, same contract
+    dirty = measure(lv, clean + [ev("TP1", 6, "0"), ev("TP2", 8, "abc"), ev("SL", 9, "0")])["result_contract"]
+    assert dirty["value"] == base["value"] == "15.00" and dirty["availability"] == "MEASURED"
+    assert dirty["value_exact"] == base["value_exact"] and dirty["denominator"] == base["denominator"] == 1
+    # malformed on the ACCEPTED entry: INVALID_VALUE, no value, denominator 0
+    bad_entry = measure(lv, [ev("ACTIVATED", 0, "abc"), ev("TP1", 5, "110"), ev("TP2", 7, "120")])["result_contract"]
+    assert bad_entry["availability"] == "INVALID_VALUE" and bad_entry["value"] is None and bad_entry["denominator"] == 0
+    # malformed on an ACCEPTED exit: INVALID_VALUE, no value, denominator 0
+    bad_exit = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 7, "abc")])["result_contract"]
+    assert bad_exit["availability"] == "INVALID_VALUE" and bad_exit["value"] is None and bad_exit["denominator"] == 0
+    # the engine has NO pre-entry discard rule: a malformed TP before activation is an accepted event
+    pre_entry = measure(lv, [ev("TP1", -5, "abc"), ev("ACTIVATED", 0, "100"), ev("TP2", 7, "120")])["result_contract"]
+    assert pre_entry["availability"] == "INVALID_VALUE" and pre_entry["value"] is None
+    # the same cases at the actual historical consumer
+    item = {}
+    F._attach_measurement(item, sig, clean + [ev("TP1", 6, "0")], {}, "COMPLETED", T)
+    assert item["measurement"]["result_contract"]["availability"] == "MEASURED"
+    assert item["measurement"]["result_contract"]["value"] == base["value"]
+    item = {}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "abc"), ev("TP1", 5, "110")], {}, "COMPLETED", T)
+    assert item["measurement"]["result_contract"]["availability"] == "INVALID_VALUE"
+    assert item["measurement"]["result_contract"]["denominator"] == 0
+    # consumer-visible planned fallback marker at the attach consumer
+    item = {}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, None), ev("TP2", 7, "120")], {}, "COMPLETED", T)
+    m = item["measurement"]
+    assert m["planned_price_fallback"] == ["TP1"] and m["timeline"][1].get("planned") is True
+    assert any(n.startswith("PLANNED_PRICE_FALLBACK:TP1") for n in m["result_contract"]["notes"])
