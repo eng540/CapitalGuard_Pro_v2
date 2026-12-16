@@ -64,3 +64,55 @@ async def test_public_callback_uses_existing_scoped_quote_or_says_unavailable(mo
         assert 'Prices Updated' in answer
     else:
         assert 'غير متاح' in answer and 'Prices Updated' not in answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reference,market,side,entry,stop,quote,expected', [
+    ('R-000063', 'Futures', 'LONG', '42760.50', '42000', '42827.80', '+0.16%'),
+    ('R-000064', 'Futures', 'SHORT', '42816.70', '43200', '42797.70', '+0.04%'),
+    ('R-000065', 'Spot', 'LONG', '42800.00', '42000', '42801.25', '+0.00%'),
+])
+async def test_channel_case_uses_typed_entry_and_market_scoped_display(monkeypatch, reference, market, side, entry, stop, quote, expected):
+    from decimal import Decimal
+    from unittest.mock import Mock
+    from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
+    from capitalguard.domain.value_objects import Price, Side
+    import time
+
+    observed = datetime.now(timezone.utc)
+    legacy = StreamCardQuotes()
+    legacy.observe('Futures', dict(symbol='BTCUSDT', price=quote if market == 'Futures' else '43123.45',
+                                  venue_ts=int(observed.timestamp() * 1000), replay=False))
+    owner = LiveSpotEvidenceOwner(None)
+    owner._checks = (1, 1, True, time.monotonic())
+    owner._card_verified_generation = owner._generation
+    owner._card_live_tick = (owner._generation, 700, int(observed.timestamp() * 1_000_000), quote)
+    notifier = TelegramNotifier.__new__(TelegramNotifier)
+    notifier.card_quote_reader = legacy.get
+    notifier.native_spot_card_quote_reader = Mock(side_effect=owner.live_card_quote)
+    targets = ['42580', '42354'] if side == 'SHORT' else ['44580', '44854']
+    rec = _rec(market=market, side=Side(side), entry=Price(Decimal(entry)), stop_loss=Price(Decimal(stop)),
+               targets=SimpleNamespace(values=[{'price': value, 'close_percent': 50} for value in targets]),
+               display_ref=reference)
+    lifecycle = SimpleNamespace(repo=SimpleNamespace(get=lambda *_: rec, _to_entity=lambda row: row))
+    monkeypatch.setattr(h, 'get_service', lambda *_: lifecycle)
+    bot = SimpleNamespace(username='FixtureBot', edit_message_text=AsyncMock())
+    ctx = SimpleNamespace(bot_data={'services': {'notifier': notifier}}, bot=bot)
+    q = SimpleNamespace(data='rec:refresh:7', message=SimpleNamespace(chat_id=-101, message_id=87), answer=AsyncMock())
+    update = SimpleNamespace(callback_query=q, effective_chat=SimpleNamespace(type='channel'))
+    before = await notifier.render_trade_card(rec, bot.username)
+    if market == 'Spot':
+        assert 'Price: ⚪ غير متاح' in before  # authenticated preview/publish consumers do not gain a quote source
+    notifier.native_spot_card_quote_reader.assert_not_called()
+    await inspect.unwrap(h.on_public_refresh_callback)(update, ctx, None, db_user=SimpleNamespace(is_active=True))
+    text = bot.edit_message_text.await_args.kwargs['text']
+    assert f'Price: <code>{Decimal(quote):,.2f}</code>' in text
+    assert expected in text and 'observed ' in text
+    assert '43,123.45' not in text and 'Prices Updated' in q.answer.await_args.args[0]
+    if market == 'Futures':
+        notifier.native_spot_card_quote_reader.assert_not_called()
+    else:
+        notifier.native_spot_card_quote_reader.assert_called_once_with('BTCUSDT')
+        owner._card_live_tick = (owner._generation, 700, int((observed - timedelta(seconds=11)).timestamp() * 1_000_000), quote)
+        text = await notifier.render_trade_card(rec, bot.username, channel_refresh=True)
+        assert 'Price: ⚪ غير متاح' in text and '43,123.45' not in text

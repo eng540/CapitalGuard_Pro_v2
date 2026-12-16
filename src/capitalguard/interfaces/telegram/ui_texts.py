@@ -491,7 +491,9 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             # no live price: the entry is not a current price, so no result is shown (never a 0.00% that looks real)
             return "🚀 <b>LIVE</b>\nPrice: ⚪ غير متاح"
         current_price = live_price
-        pnl_dec = price_return_pct(_to_decimal(effective_entry(rec) or 0), current_price, _get_attr(rec, 'side', 'LONG'), strict=True)
+        stored_entry = effective_entry(rec)
+        numeric_entry = getattr(stored_entry, 'value', stored_entry)
+        pnl_dec = price_return_pct(_to_decimal(numeric_entry), current_price, _get_attr(rec, 'side', 'LONG'), strict=True)
         pnl = None if pnl_dec is None else float(pnl_dec)
         
         # ✅ FIX: Simplified Live View

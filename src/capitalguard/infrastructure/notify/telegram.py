@@ -16,6 +16,7 @@ from capitalguard.domain.entities import Recommendation, RecommendationStatus
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
 from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
+from capitalguard.infrastructure.market.market_venue import SPOT, canonical_market
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ class TelegramNotifier:
         self._bot_username: Optional[str] = None
         self.ptb_app = None
         self.card_quote_reader = None
+        self.native_spot_card_quote_reader = None
 
         try:
             loop = asyncio.get_event_loop()
@@ -124,14 +126,23 @@ class TelegramNotifier:
                                 keyboard: Optional[InlineKeyboardMarkup] = None):
         return await self._send_text(chat_id, text, keyboard)
 
-    async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False):
+    async def render_trade_card(self, rec, username, *, is_initial_publish=False, raise_on_error=False,
+                                channel_refresh=False):
         quote = None
-        read = getattr(self, "card_quote_reader", None)
-        if read is not None and getattr(rec, "status", None) != RecommendationStatus.CLOSED:
+        status = getattr(rec, "status", None)
+        if status != RecommendationStatus.CLOSED:
             asset = getattr(rec, "asset", None)
             symbol = getattr(asset, "value", asset)
+            market = getattr(rec, "market", None)
             if isinstance(symbol, str):
-                quote = read(symbol, getattr(rec, "market", None))
+                read = getattr(self, "card_quote_reader", None)
+                if read is not None:
+                    quote = read(symbol, market)
+                if (quote is None and channel_refresh and getattr(status, "value", status) == "ACTIVE"
+                        and canonical_market(market) == SPOT):
+                    native_read = getattr(self, "native_spot_card_quote_reader", None)
+                    if native_read is not None:
+                        quote = native_read(symbol)
         return await build_trade_card_text(rec, username, is_initial_publish, raise_on_error, observed_quote=quote)
 
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation, 

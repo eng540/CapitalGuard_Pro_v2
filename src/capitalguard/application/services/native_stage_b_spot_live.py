@@ -2,6 +2,8 @@
 import asyncio
 from collections import deque
 from contextvars import ContextVar
+from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import logging
 from secrets import token_hex
@@ -15,6 +17,7 @@ from capitalguard.application.services.native_stage_b_spot_source import Bounded
 from capitalguard.application.services.native_stage_b_recovery import StageBSeries
 from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
 from capitalguard.application.services.native_stage_b_spot_trace import _ACTIVE, Coverage, ProbeTrace, Receipt, effect_timing_ns, note
+from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE, CardObservedQuote
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 
@@ -32,6 +35,7 @@ _WORKER_RESTART_MIN_SECONDS = 1.0
 _WORKER_RESTART_MAX_SECONDS = 30.0
 _WORKER_STABLE_SECONDS = 60.0
 _VERIFY_INTERVAL_SECONDS = 10.0
+_TRANSPORT_VERIFICATION_MAX_AGE_SECONDS = 180
 _WRITER_RENEW_SECONDS = 5.0
 _GATE_RETRY_SECONDS = 2.0
 _ACCEPTANCE_DISCOVERY_SECONDS = 2.0
@@ -79,6 +83,8 @@ class LiveSpotEvidenceOwner:
         self._spool = deque()               # normalized rows in venue id order
         self._receipt_by_sequence = {}      # bounded with the spool and pending WS rows
         self._last_live_id = None           # highest venue id ever accepted
+        self._card_live_tick = None         # only the current validated socket, never REST/replay
+        self._card_verified_generation = None
         self._spool_gaps = deque(maxlen=_MAX_GAP_RECORDS)  # (after_id, before_id), ordered
         self._verified_pending = None       # latest corroborated page, supersedes older ones
         self._page_event = asyncio.Event()
@@ -152,7 +158,7 @@ class LiveSpotEvidenceOwner:
             'native_spot_source': 'binance-spot-individual-trade',
             'native_spot_probe_attempts': attempts,
             'native_spot_probe_matches': successes,
-            'native_spot_transport_verified': ok and last_success is not None and time.monotonic() - last_success < 180,
+            'native_spot_transport_verified': ok and last_success is not None and time.monotonic() - last_success < _TRANSPORT_VERIFICATION_MAX_AGE_SECONDS,
             'native_spot_acceptance_order_verified': acceptance_order,
             'native_spot_capture_rows_retained': len(self._spool),
             'native_spot_capture_unrecovered_gaps': int(bool(self._pending_live) or self._capture_overflow),
@@ -167,6 +173,23 @@ class LiveSpotEvidenceOwner:
                 round(time.monotonic() - self._last_live_at, 1)
                 if getattr(self, '_last_live_at', None) is not None else None),
         }
+
+    def live_card_quote(self, symbol):
+        """Read one ephemeral display snapshot; never an activation or order input."""
+        tick = self._card_live_tick
+        _, _, verified, last_success = self._checks
+        if (symbol != 'BTCUSDT' or tick is None or self._closing or self._pending_live
+                or self._capture_overflow or not verified or last_success is None
+                or time.monotonic() - last_success >= _TRANSPORT_VERIFICATION_MAX_AGE_SECONDS):
+            return None
+        generation, _, micros, raw_price = tick
+        if generation != self._generation or generation != self._card_verified_generation:
+            return None
+        observed = datetime.fromtimestamp(micros / 1_000_000, timezone.utc)
+        age = (datetime.now(timezone.utc) - observed).total_seconds()
+        if not 0 <= age < CARD_QUOTE_MAX_AGE:
+            return None
+        return CardObservedQuote(symbol, 'Spot', 'BINANCE_WS', Decimal(raw_price), observed)
 
     def _back_off(self, headers, *, stream=False):
         # Duplicate, missing or invalid guidance is not permission to retry.
@@ -580,6 +603,7 @@ class LiveSpotEvidenceOwner:
                 self._drain_contiguous_live()
                 if (self._capture_qualified and not self._pending_live and not self._capture_overflow
                         and self._last_live_id == head['id']):
+                    self._card_live_tick = (generation, head['id'], head['venue_time'], head['price'])
                     # Only a fresh row received from this socket. Never a REST
                     # page, an audit callback, or a pre-commit retained head.
                     if not self._acceptance_live_event.is_set():
@@ -608,6 +632,8 @@ class LiveSpotEvidenceOwner:
                 _log.info("native_spot capture socket rejected status=%s", exc.status_code)
             except (OSError, ValueError, TimeoutError, httpx.HTTPError, websockets.WebSocketException) as exc:
                 _log.info("native_spot capture reconnect reason=%s", type(exc).__name__)
+            finally:
+                self._card_live_tick = None
             if not self._closing:
                 await asyncio.sleep(_RECONNECT_SECONDS)
 
@@ -622,7 +648,10 @@ class LiveSpotEvidenceOwner:
             if len(self._spool) < 2:
                 continue
             anchors = (self._spool[-2], self._spool[-1])
+            card_tick = self._card_live_tick
             head = anchors[-1]
+            # Only a matching current socket anchor permits display for this generation.
+            generation = card_tick[0] if card_tick is not None and card_tick[1] == head['id'] else None
             attempts, successes, _, last_success = self._checks
             try:
                 page = await self._fetch_recent_page(client)
@@ -664,6 +693,7 @@ class LiveSpotEvidenceOwner:
             now = time.monotonic()
             self._checks = (attempts + 1, successes + int(ok), ok, now if ok else last_success)
             if ok:
+                self._card_verified_generation = generation
                 self._verified_pending = (head['id'], ordered)  # audit only; no writer queue replacement
             self._log_observation(
                 "native_spot continuous audit epoch=%s attempt=%d match=%d covered_through=%d",
