@@ -41,6 +41,10 @@ _PROBE_CLAIM = ContextVar("native_spot_probe_claim", default=None)
 _log = logging.getLogger("uvicorn.error.capitalguard.native_spot")
 
 
+class _WriterSettlementUnconfirmed(RuntimeError):
+    """The owner must wait out its token instead of restarting a writer blindly."""
+
+
 class LiveSpotEvidenceOwner:
     """Observe native source coverage on BTCUSDT; do not release an unproved cut.
 
@@ -80,6 +84,10 @@ class LiveSpotEvidenceOwner:
         self._pending_live = {}
         self._gap_event = asyncio.Event()
         self._capture_overflow = False
+        self._capture_hold_reason = None
+        self._capture_rows_evicted = 0
+        self._writer_status = "idle"
+        self._writer_restarts = 0
         self._stream_retry_not_before = 0.0
 
     def close_admission(self):
@@ -132,7 +140,13 @@ class LiveSpotEvidenceOwner:
             'native_spot_transport_verified': ok and last_success is not None and time.monotonic() - last_success < 180,
             'native_spot_acceptance_order_verified': acceptance_order,
             'native_spot_capture_rows_retained': len(self._spool),
-            'native_spot_capture_unrecovered_gaps': len(self._spool_gaps),
+            'native_spot_capture_unrecovered_gaps': int(bool(self._pending_live) or self._capture_overflow),
+            'native_spot_capture_hold_reason': self._capture_hold_reason,
+            'native_spot_capture_rows_waiting_for_gap': len(self._pending_live),
+            'native_spot_capture_rows_evicted': self._capture_rows_evicted,
+            'native_spot_capture_retention_floor': self._spool[0]['id'] if self._spool else None,
+            'native_spot_writer_status': self._writer_status,
+            'native_spot_writer_restarts': self._writer_restarts,
             'native_spot_capture_last_live_age_seconds': (
                 round(time.monotonic() - self._last_live_at, 1)
                 if getattr(self, '_last_live_at', None) is not None else None),
@@ -401,6 +415,7 @@ class LiveSpotEvidenceOwner:
         self._last_live_at = time.monotonic()
         while len(self._spool) > _SPOOL_MAX_ROWS:
             self._spool.popleft()
+            self._capture_rows_evicted += 1
         if self._continuous_live_rows >= 2:
             self._capture_qualified = True
             self._page_event.set()
@@ -410,6 +425,11 @@ class LiveSpotEvidenceOwner:
             return
         self._spool_gaps.append((after_id, before_id))
         _log.info("native_spot capture unrecovered gap after_id=%s before_id=%s", after_id, before_id)
+
+    def _hold_capture_evidence(self, reason):
+        self._capture_overflow = True
+        self._capture_hold_reason = reason
+        _log.error("native_spot capture evidence held reason=%s; socket receives continue", reason)
 
     async def _fetch_recent_page(self, client):
         async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': BoundedSpotEvidenceSource.MAX_PAGE_ROWS},
@@ -430,7 +450,7 @@ class LiveSpotEvidenceOwner:
             row = self._pending_live.pop(self._last_live_id + 1)
             if row['venue_time'] < self._spool[-1]['venue_time']:
                 self._record_gap(self._last_live_id, row['id'])
-                self._capture_overflow = True  # contradictory sequence, fail closed
+                self._hold_capture_evidence("nonmonotonic_order")
                 return
             self._record_live_row(row)
 
@@ -516,7 +536,7 @@ class LiveSpotEvidenceOwner:
                 if last is not None and head['id'] <= last:
                     retained = next((r for r in self._spool if r['id'] == head['id']), None)
                     if retained is not None and retained != head:
-                        self._capture_overflow = True
+                        self._hold_capture_evidence("conflicting_retained_trade")
                         self._record_gap(head['id'], head['id'])
                         return
                     continue
@@ -524,8 +544,9 @@ class LiveSpotEvidenceOwner:
                 if last is None:
                     self._record_live_row(head)
                     continue
-                if self._pending_live.setdefault(head['id'], head) != head or len(self._pending_live) > _SPOOL_MAX_ROWS:
-                    self._capture_overflow = True
+                conflicting = self._pending_live.setdefault(head['id'], head) != head
+                if conflicting or len(self._pending_live) > _SPOOL_MAX_ROWS:
+                    self._hold_capture_evidence('conflicting_buffered_trade' if conflicting else 'gap_buffer_capacity_exhausted')
                     self._pending_live.clear()
                     self._record_gap(last, head['id'])
                     continue
@@ -610,7 +631,7 @@ class LiveSpotEvidenceOwner:
                 attempts + 1, int(ok), head['id'],
             )
 
-    async def _writer_loop(self):
+    async def _writer_loop(self, claim=None):
         """Background writer. The claim is taken and released here; capture and
         corroboration never wait for either. Order is preserved by handling one
         page at a time through the existing single-writer dispatch."""
@@ -618,7 +639,6 @@ class LiveSpotEvidenceOwner:
         # costs the gate's minimum 60s admission cooldown, which would throttle
         # an active stream to one write per minute. A crash still recovers
         # through the existing bounded observation hold.
-        claim = None
         renew_at = 0.0
         verify_owner = False
         try:
@@ -652,7 +672,7 @@ class LiveSpotEvidenceOwner:
                     self._writer_safe_to_finish = True
                     renew_at = time.monotonic() + _WRITER_RENEW_SECONDS
                 elif not self._writer_safe_to_finish:
-                    continue  # SQL result ambiguous; retain hold, never resume speculatively
+                    raise _WriterSettlementUnconfirmed()
                 elif time.monotonic() >= renew_at:
                     if not await asyncio.to_thread(self._gate.begin_observation, claim):
                         verify_owner = True
@@ -691,10 +711,61 @@ class LiveSpotEvidenceOwner:
                         verify_owner = self._writer_safe_to_finish and trace.fence_refused()
                     finally:
                         _ACTIVE.reset(context)
-                    if not self._writer_safe_to_finish or verify_owner or not trace.followup_needed():
+                    if not self._writer_safe_to_finish:
+                        raise _WriterSettlementUnconfirmed()
+                    if verify_owner or not trace.followup_needed():
                         break
         finally:
             self._writer_claim = claim
+
+    async def _supervise_writer(self):
+        """Recover a dead recording task without releasing an ambiguous claim."""
+        claim = None
+        while not self._closing:
+            self._writer_status = 'recording'
+            try:
+                await self._writer_loop(claim)
+                return  # normal shutdown only
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._writer_status = 'reconciling_claim'
+                _log.error("native_spot writer stopped type=%s; reconciling claim", type(exc).__name__)
+                claim = self._writer_claim
+                # No overlapping executor, and no assumption about a result
+                # whose await failed. The transaction's trace and the exact
+                # future are both needed before the same token may continue.
+                dispatch = self._on_verified_page
+                await dispatch.drain()
+                trace = self._writer_trace
+                settled = dispatch.writer_settled() and (trace is None or trace.write_settled())
+                while not self._closing and claim is not None:
+                    try:
+                        owns = await asyncio.to_thread(self._gate.ownership, claim)
+                    except Exception as exc:
+                        _log.warning("native_spot writer ownership unavailable type=%s", type(exc).__name__)
+                        owns = None
+                    if owns is False:
+                        # Deadline/other owner confirmed; the stale token is
+                        # never reused. The usual acquire+fence and committed
+                        # lifecycle checkpoint establish authority anew.
+                        claim = None
+                        self._writer_claim = None
+                        self._writer_trace = None
+                        break
+                    if owns is True and settled:
+                        # _writer_loop renews this SAME token with a CAS before
+                        # any new work, in case ownership moves after this read.
+                        self._writer_safe_to_finish = True
+                        break
+                    self._writer_status = 'waiting_for_settlement_or_expiry'
+                    await asyncio.sleep(_GATE_RETRY_SECONDS)
+                if self._closing:
+                    return
+                self._writer_restarts += 1
+                _log.info("native_spot writer resumed ownership=%s", 'same_token' if claim else 'normal_admission')
+                self._page_event.set()  # process the retained prefix now
+                await asyncio.sleep(_GATE_RETRY_SECONDS)
 
     async def _isolate_continuous_worker(self, name, worker, *args):
         try:
@@ -716,7 +787,7 @@ class LiveSpotEvidenceOwner:
                      child('native-spot-verify', self._verify_loop, client),
                      child('native-spot-gap-recovery', self._recover_capture_gaps, client)]
             if self._on_verified_page is not None:
-                tasks.append(child('native-spot-writer', self._writer_loop))
+                tasks.append(asyncio.create_task(self._supervise_writer(), name='native-spot-writer'))
             try:
                 await asyncio.gather(*tasks)
             finally:

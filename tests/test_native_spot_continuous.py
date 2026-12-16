@@ -441,8 +441,8 @@ async def _await_state(check, seconds=3):
 
 
 @_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
-@_pytest.mark.parametrize('stall', ['alert', 'index'])
-async def test_runtime_records_ordered_ws_while_existing_alert_or_index_is_stalled(factory, gate_table, monkeypatch, stall):
+@_pytest.mark.parametrize('stall', ['alert', 'index', 'writer'])
+async def test_runtime_records_ordered_ws_while_existing_alert_index_or_writer_is_stalled(factory, gate_table, monkeypatch, stall):
     from unittest.mock import MagicMock
     from capitalguard.application.services.alert_service import AlertService
     from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -472,6 +472,8 @@ async def test_runtime_records_ordered_ws_while_existing_alert_or_index_is_stall
     rig.rest_stall = asyncio.Event()  # even first audit must not be a writer prerequisite
     started = asyncio.Event()
     index_release = threading.Event()
+    writer_release = threading.Event()
+    ownership_started = asyncio.Event()
     alert_release = asyncio.Event()
     loop = asyncio.get_running_loop()
     children = []
@@ -500,7 +502,8 @@ async def test_runtime_records_ordered_ws_while_existing_alert_or_index_is_stall
         if stall == 'alert':
             await asyncio.wait_for(startup, 2)
             await alert.price_queue.put({'symbol': 'ETHUSDT', 'market': 'Futures', 'low': 9, 'high': 10, 'close': 10})
-        await asyncio.wait_for(started.wait(), 2)
+        if stall != 'writer':
+            await asyncio.wait_for(started.wait(), 2)
         if stall == 'index':
             assert not startup.done()
 
@@ -512,14 +515,47 @@ async def test_runtime_records_ordered_ws_while_existing_alert_or_index_is_stall
 
         await rig.feed((10, '95'), (11, '96'))
         await _await_state(lambda: (stored()[0] or {}).get('sequence_fence'))
-        await rig.feed((12, '99'), (13, '101'), (14, '120'))
+        if stall == 'writer':
+            original_snapshot = dispatch.snapshot
+            original_owns = gate_table.ownership
+            invoked = threading.Event()
+
+            def broken_snapshot():
+                if not invoked.is_set():
+                    invoked.set()
+                    raise RuntimeError('fixture: writer died')
+                return original_snapshot()
+
+            def delayed_ownership(claim):
+                loop.call_soon_threadsafe(ownership_started.set)
+                assert writer_release.wait(4), 'fixture did not release reconciliation'
+                return original_owns(claim)
+
+            monkeypatch.setattr(dispatch, 'snapshot', broken_snapshot)
+            monkeypatch.setattr(gate_table, 'ownership', delayed_ownership)
+            await rig.feed((12, '99'))
+            await asyncio.wait_for(ownership_started.wait(), 2)
+            await rig.feed((13, '101'), (14, '120'))
+            await _await_state(lambda: _spool_ids(owner) == [10, 11, 12, 13, 14])
+            assert stored()[2] == ['CREATED_PENDING']
+            assert owner._writer_restarts == 0 and owner._writer_status == 'reconciling_claim'
+            writer_release.set()
+        else:
+            await rig.feed((12, '99'), (13, '101'), (14, '120'))
         await _await_state(lambda: 'PARTIAL' in stored()[2])
-        assert _spool_ids(owner) == [10, 11, 12, 13, 14]
+        if stall == 'writer':
+            assert owner._writer_restarts == 1 and owner._writer_status == 'recording'
+            await rig.feed((14, '120'), (15, '121'))
+            await _await_state(lambda: _spool_ids(owner)[-1] == 15)
+            await asyncio.sleep(0.05)  # let the newly queued batch reach the idempotent writer
+
+        assert _spool_ids(owner) == [10, 11, 12, 13, 14] + ([15] if stall == "writer" else [])
         assert stored()[1:] == (50, ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL'])
         assert owner._checks[1] == 0
         assert not index_release.is_set() and not alert_release.is_set()
     finally:
         index_release.set()
+        writer_release.set()
         alert_release.set()
         rig.rest_stall.set()
         await asyncio.gather(startup, return_exceptions=True)
@@ -528,3 +564,19 @@ async def test_runtime_records_ordered_ws_while_existing_alert_or_index_is_stall
             task.cancel()
         await asyncio.gather(*children, return_exceptions=True)
         await owner.drain()
+
+
+async def test_gap_overflow_is_visible_and_socket_still_receives(monkeypatch):
+    rig = Rig(monkeypatch)
+    monkeypatch.setattr(live, '_SPOOL_MAX_ROWS', 3)
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    rig.page = [(20,), (21,)]  # no missing prefix
+    task = asyncio.create_task(_run(owner, rig, seconds=0.4))
+    await rig.feed(10, 11, 20, 21, 22, 23)
+    await _await_state(lambda: owner._capture_hold_reason == 'gap_buffer_capacity_exhausted')
+    prior = owner._last_live_at
+    await rig.feed(24, 25)
+    await _await_state(lambda: owner._last_live_at > prior)
+    assert owner._last_live_id == 11 and _spool_ids(owner) == [10, 11]
+    assert owner.diagnostics()['native_spot_capture_hold_reason'] == 'gap_buffer_capacity_exhausted'
+    await task
