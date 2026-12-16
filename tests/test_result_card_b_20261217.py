@@ -346,7 +346,7 @@ def test_recommendation_partial_events_weight_the_result_and_auto_final_with_fin
                 _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
     out = _dashboard(rec)
     assert "💚 +17.00%" in out  # 30%@110 + 50%@120 + 20%@120 - never the 20.00% last-exit figure
-    assert "مخارج موزونة الحجم" in out and "أُغلقت بتحقيق كل الأهداف" in out  # ORM rows carry the audit revision before the hits
+    assert "مخارج موزونة الحجم" in out and "كل الأهداف" not in out  # legacy hit carries no revision: withheld
 
 
 def test_auto_final_without_the_final_target_hit_never_claims_all_targets():
@@ -448,7 +448,7 @@ def test_full_allocation_takes_no_zero_weight_terminal_row():
                 _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
     out = _dashboard(rec)
     assert "💚 +17.00%" in out and "مخارج موزونة الحجم" in out  # 30%*10 + 70%*20; never "لا نتيجة"
-    assert "أُغلقت بتحقيق كل الأهداف" in out
+    assert "كل الأهداف" not in out  # legacy: withheld
 
 
 @pytest.mark.asyncio
@@ -870,9 +870,11 @@ def _legacy_hits():
 FINAL = lambda: _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})
 
 
-def test_legacy_recommendation_audited_current_terms_before_the_hits_claims():
+def test_legacy_recommendation_audited_current_terms_before_the_hits_is_still_withheld():
+    # owner 155832521: the legacy hit carries no revision/share and is written in its own transaction,
+    # so a preceding audit row is chronology, not binding: label withheld, value and reason kept
     out = _dashboard(_legacy([_audit(1, _TERMS2)] + _legacy_hits() + [FINAL()]))
-    assert "أُغلقت بتحقيق كل الأهداف" in out and "💚 +10.00%" in out
+    assert "كل الأهداف" not in out and "💚 +10.00%" in out
 
 
 def test_legacy_recommendation_without_audit_revision_never_claims():

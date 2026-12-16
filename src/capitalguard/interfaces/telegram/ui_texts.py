@@ -438,41 +438,10 @@ def _exact_text_price(raw):
     return _to_decimal(raw, default=None)
 
 
-# Actual immutable revision evidence on the mutable Recommendation route
-# (recommendation_audit_evidence.py, written by the lifecycle owner under the row lock):
-# RECOMMENDATION_AUDIT_ELIGIBLE (revision 1) and RECOMMENDATION_AUDIT_AMENDED (one per recorded
-# change) carry the exact terms: every target price AND close_percent. The TP_UPDATED marker and
-# the legacy TP*_HIT payload ({price: float, mode}) carry no revision and no share.
-_REVISION_EVENTS = frozenset({'RECOMMENDATION_AUDIT_ELIGIBLE', 'RECOMMENDATION_AUDIT_AMENDED'})
-
-
-def _same_terms(revision_targets, current_targets) -> bool:
-    """The recorded revision terms must BE the current terms: every price and every share."""
-    if not isinstance(revision_targets, (list, tuple)) or len(revision_targets) != len(current_targets):
-        return False
-    for recorded, current in zip(revision_targets, current_targets):
-        rp, cp = _target_price(recorded), _target_price(current)
-        raw_r = recorded.get('close_percent', 0) if isinstance(recorded, dict) else getattr(recorded, 'close_percent', 0)
-        raw_c = current.get('close_percent', 0) if isinstance(current, dict) else getattr(current, 'close_percent', 0)
-        rs, cs = _to_decimal(raw_r, default=None), _to_decimal(raw_c, default=None)
-        if rp is None or cp is None or rs is None or cs is None or rp != cp or rs != cs:
-            return False
-    return True
-
-
-def _legacy_float_hit_matches(event, term) -> bool:
-    """The one demonstrated lossy producer: the Recommendation TP hit stores float(price)
-    (lifecycle_service._stage_recommendation_target). Only a float payload gets the small relative
-    tolerance; text is exact."""
-    raw = (getattr(event, 'event_data', None) or {}).get('price')
-    if term is None or raw is None or isinstance(raw, bool):
-        return False
-    hit = _to_decimal(raw, default=None)
-    if hit is None:
-        return False
-    if isinstance(raw, float):
-        return abs(hit - term) <= max(Decimal('0.00000001'), abs(term) * Decimal('0.000000000001'))
-    return hit == term
+# Ordinary legacy Recommendations: the audit ELIGIBLE/AMENDED rows carry exact terms, but the legacy
+# TP hit payload is only {price: float, mode} - no revision and no share - and its writer is a separate
+# transaction from the amendment. The hit is therefore never bound to a terms revision; the all-targets
+# claim is withheld on that route (owner 155832521). Weighted value and known reason still show.
 
 
 def _event_ts(event):
@@ -530,7 +499,6 @@ def _close_reason_of(rec) -> str | None:
     frozen = False
     last_edit_key = None
     terminals: list = []
-    last_revision = None  # (event, recorded terms targets) of the newest audit revision
     for event in events:
         etype = str(_get_attr(event, 'event_type') or '').upper()
         if etype in _TERMS_EDIT_EVENTS and frozen:
@@ -538,9 +506,6 @@ def _close_reason_of(rec) -> str | None:
         if etype in _TERMS_EDIT_EVENTS:
             last_edit_key = _terminal_event_sort_key(event)  # terms mutated: earlier hits prove nothing
             hits = {}
-            continue
-        if etype in _REVISION_EVENTS and not frozen:
-            last_revision = (event, ((getattr(event, 'event_data', None) or {}).get('terms') or {}).get('targets'))
             continue
         tp_match = re.fullmatch(r'TP(\d+)_HIT', etype)
         if tp_match and final_index:
@@ -601,14 +566,11 @@ def _close_reason_of(rec) -> str | None:
     # Order must be reliable: every relevant event dated (aware), each proving hit strictly before
     # the first terminal (a same-instant tie is accepted only for the native writer, which stages
     # hit and close in one transaction and records the hit first, by id), one terminal at most.
-    audited = (not personal_family and not native and last_revision is not None
-               and _same_terms(last_revision[1], t_list))
     provable = (personal_family and not linked) or native
-    if final_index and (provable or audited) and (last_edit_key is None or audited) and len(terminals) <= 1:
-        revision_ts = _event_ts(last_revision[0]) if audited else None
+    if final_index and provable and last_edit_key is None and len(terminals) <= 1:
         relevant = [e for e in events if re.fullmatch(r'TP\d+_HIT', str(_get_attr(e, 'event_type') or '').upper())
                     or str(_get_attr(e, 'event_type') or '').upper() in _TERMINAL_EVENTS | _TERMS_EDIT_EVENTS]
-        if all(_event_ts(e) is not None for e in relevant) and (not audited or revision_ts is not None):
+        if all(_event_ts(e) is not None for e in relevant):
             def native_identity_ok(hit):
                 """The native writer stages each exit with one detail dict (revision, venue
                 sequence, venue_ts_ms, contract_price) shared by the TP hit and the terminal close.
@@ -638,12 +600,7 @@ def _close_reason_of(rec) -> str | None:
                 return _event_ts(hit) < _event_ts(first_terminal)
             def bound(idx):
                 hit = proof_hits.get(idx)
-                if hit is None:
-                    return False
-                if audited:  # audit revision EARLIER than the hit, exact terms == current terms
-                    return (revision_ts is not None and _event_ts(hit) > revision_ts
-                            and _legacy_float_hit_matches(hit, _target_price(t_list[idx - 1])))
-                return _hit_proves_target(rec, hit, t_list[idx - 1], native)
+                return hit is not None and _hit_proves_target(rec, hit, t_list[idx - 1], native)
             targets_proven = all(bound(i) and ordered_before_terminal(proof_hits[i])
                                  for i in range(1, final_index + 1))
     if reason == 'TARGETS' and not targets_proven:
