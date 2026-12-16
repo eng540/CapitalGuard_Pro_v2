@@ -41,6 +41,9 @@ class PerformanceRepository:
             stmt = select(
                 func.count(cte.c.pnl_percentage).label("total_trades"),
                 func.sum(case((cte.c.pnl_percentage > 0, 1), else_=0)).label("winning_trades"),
+                # PR A: breakeven (a measured 0) is its own outcome, never folded into the losses.
+                func.sum(case((cte.c.pnl_percentage < 0, 1), else_=0)).label("losing_trades"),
+                func.sum(case((cte.c.pnl_percentage == 0, 1), else_=0)).label("breakeven_trades"),
                 func.sum(cte.c.pnl_percentage).label("aggregate_score"),
                 func.sum(case((cte.c.pnl_percentage > 0, cte.c.pnl_percentage), else_=0)).label("total_profit"),
                 func.sum(case((cte.c.pnl_percentage < 0, cte.c.pnl_percentage), else_=0)).label("total_loss"),
@@ -50,8 +53,15 @@ class PerformanceRepository:
                 func.sum(case((cte.c.pnl_basis == "EXITS_INCOMPLETE", 1), else_=0)).label("incomplete_trades"),
             ).select_from(cte)
             result = self.session.execute(stmt).first()
-            if result and result.total_trades > 0: return dict(result._mapping)
-            return {"total_trades": 0, "winning_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0"), "weighted_trades": 0, "legacy_trades": 0, "incomplete_trades": 0}
+            # PR A follow-up: closed-activated rows without a stored result are excluded from every
+            # denominator and counted separately, with the same channel scoping as the selection.
+            unavailable_conditions = [UserTrade.user_id == user_id, UserTrade.is_personal, scalar_user_trade_projection(), UserTrade.status == UserTradeStatusEnum.CLOSED, UserTrade.activated_at.isnot(None), UserTrade.pnl_percentage.is_(None)]
+            if watched_channel_id is not None:
+                unavailable_conditions.append(UserTrade.watched_channel_id == watched_channel_id)
+            unavailable = int(self.session.execute(select(func.count(UserTrade.id)).where(*unavailable_conditions)).scalar_one() or 0)
+            if result and result.total_trades > 0:
+                out = dict(result._mapping); out["unavailable_trades"] = unavailable; return out
+            return {"total_trades": 0, "winning_trades": 0, "losing_trades": 0, "breakeven_trades": 0, "aggregate_score": Decimal("0"), "total_profit": Decimal("0"), "total_loss": Decimal("0"), "weighted_trades": 0, "legacy_trades": 0, "incomplete_trades": 0, "unavailable_trades": unavailable}
         except Exception as e:
             log.error(f"Error calculating performance summary for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
     WATCH_EVAL_MIN_SAMPLE = 10

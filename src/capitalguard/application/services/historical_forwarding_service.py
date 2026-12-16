@@ -952,13 +952,33 @@ class HistoricalForwardingService:
                 seen.add(Decimal(str(t["price"]))); targets.append(t)
             dropped = len(targets) != len(raw_targets)
             levels = [Decimal(str(t["price"])) for t in targets]
-            pcts = [Decimal(str(t["close_percent"])) / 100 for t in targets] if targets and all(t.get("close_percent") for t in targets) else None
-            if pcts is not None and abs(sum(pcts) - 1) > Decimal("0.001"):
-                pcts = None
+            # Invalid stated splits go to the engine as-is so they are marked SHARES_INVALID,
+            # never collapsed into SHARES_UNKNOWN (reviewer hold). Only a missing split is unknown.
+            # A malformed share becomes NaN (the engine refuses it as SHARES_INVALID) instead of
+            # raising here and omitting the result entirely: zero, missing and malformed stay distinct.
+            def _share(t: dict) -> Decimal:
+                try:
+                    return Decimal(str(t.get("close_percent"))) / 100
+                except Exception:  # noqa: BLE001 - malformed share -> NaN -> SHARES_INVALID downstream
+                    return Decimal("NaN")
+            pcts = [_share(t) for t in targets] if targets and all(t.get("close_percent") is not None for t in targets) else None
             if events and signal.entry is not None and signal.stop_loss is not None and signal.side and levels:
+                # PR A: carry the actual source/series provenance into the contract: the signal's own
+                # stated market (WRITTEN), else the series the replay actually used (ASSUMED, with a
+                # fallback note when the Futures series was unavailable), else explicit missing provenance.
+                _market = getattr(signal, "market", None)
+                if _market:
+                    _m, _mb = str(_market), "WRITTEN"
+                elif replay.get("assumed_market"):
+                    _m, _mb = str(replay["assumed_market"]), "ASSUMED"
+                else:
+                    _m, _mb = None, None
                 item["measurement"] = measure(
-                    Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)), tuple(levels), tuple(pcts) if pcts else None),
+                    Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)), tuple(levels), tuple(pcts) if pcts else None,
+                           market=_m, market_basis=_mb),
                     events, replay.get("measurement_candles"), window_start=start)
+                if replay.get("market_fallback") and isinstance(item["measurement"].get("result_contract"), dict):
+                    item["measurement"]["result_contract"]["notes"].append("SERIES_FALLBACK_SPOT")
                 if dropped:
                     item["measurement"]["targets_renumbered"] = True
                 return

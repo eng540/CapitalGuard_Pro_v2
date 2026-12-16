@@ -3,6 +3,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, Any, Optional
 from sqlalchemy.orm import Session
 from capitalguard.infrastructure.db.performance_repository import PerformanceRepository
+from capitalguard.domain.result_contract import aggregation_contract
 log = logging.getLogger(__name__)
 class PerformanceService:
     def __init__(self, repo_class: type[PerformanceRepository]): self.repo_class = repo_class
@@ -11,6 +12,8 @@ class PerformanceService:
         if summary.get("error"):
             log.error(f"Failed to get performance report for user {user_id}: {summary.get('error')}"); return {"error": "Failed to calculate performance data."}
         total_trades = summary.get("total_trades", 0); winning_trades = summary.get("winning_trades", 0)
+        # PR A: real counted outcomes from the repository; breakeven is its own outcome, never folded into the losses.
+        losing_trades = int(summary.get("losing_trades") or 0); breakeven_trades = int(summary.get("breakeven_trades") or 0)
         aggregate_score = summary.get("aggregate_score", Decimal("0")); total_profit = summary.get("total_profit", Decimal("0")); total_loss = summary.get("total_loss", Decimal("0"))
         win_rate = (Decimal(winning_trades) / Decimal(total_trades) * 100) if total_trades > 0 else Decimal("0")
         profit_factor = Decimal("0")
@@ -19,7 +22,16 @@ class PerformanceService:
         return {
             "total_trades": total_trades,
             "winning_trades": winning_trades,
-            "losing_trades": total_trades - winning_trades,
+            "losing_trades": losing_trades,
+            "breakeven_trades": breakeven_trades,
+            "unavailable_trades": int(summary.get("unavailable_trades") or 0),
+            "result_contract": aggregation_contract(
+                scope="PERSONAL_CLOSED_ACTIVATED_BY_CHANNEL" if watched_channel_id is not None else "PERSONAL_CLOSED_ACTIVATED",
+                total=total_trades, winning=winning_trades,
+                losing=losing_trades, breakeven=breakeven_trades, aggregate=aggregate_score,
+                weighted=summary.get("weighted_trades"), legacy=summary.get("legacy_trades"),
+                incomplete=summary.get("incomplete_trades"),
+                unavailable={"NO_RESULT": int(summary.get("unavailable_trades") or 0)}),
             "aggregate_score": f"{aggregate_score.quantize(Decimal('0.01'), ROUND_HALF_UP)}%",
             "win_rate_pct": f"{win_rate.quantize(Decimal('0.01'), ROUND_HALF_UP)}%",
             "profit_factor": f"{profit_factor.quantize(Decimal('0.01'), ROUND_HALF_UP)}" if profit_factor != Decimal("inf") else "Infinite",

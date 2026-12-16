@@ -72,8 +72,12 @@ def test_ambiguity_flag_is_carried():
 
 
 def test_events_may_be_orm_like_objects_and_malformed_prices_do_not_crash():
+    # Owner 154488243: a supplied but unparseable price is malformed (INVALID_VALUE, no fallback to the
+    # plan), never a crash; only an absent price takes the tagged planned fallback.
     e = [SimpleNamespace(event_type="ACTIVATED", event_timestamp=T, price="bad"), SimpleNamespace(event_type="SL", event_timestamp=T + timedelta(minutes=2), price=D(90))]
-    assert measure(LONG, e)["entry_price"] == "100.00"
+    m = measure(LONG, e)
+    assert m["entry_price"] is None and m["pnl_note"] == "INVALID_PRICE"
+    assert m["result_contract"]["availability"] == "INVALID_VALUE" and m["planned_price_fallback"] == []
 
 
 def test_card_has_measurements_and_no_success_or_failure_headline():

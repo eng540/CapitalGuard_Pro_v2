@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16  # Docker Hub anonymous pulls are rate-limited (429/auth) on shared runners; ECR Public hosts the official docker/library mirror
         env:
           POSTGRES_USER: capitalguard
           POSTGRES_PASSWORD: capitalguard
@@ -119,7 +119,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16  # Docker Hub anonymous pulls are rate-limited (429/auth) on shared runners; ECR Public hosts the official docker/library mirror
         env:
           POSTGRES_USER: postgres
           POSTGRES_HOST_AUTH_METHOD: trust

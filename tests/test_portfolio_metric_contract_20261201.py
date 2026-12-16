@@ -45,6 +45,7 @@ def test_summary_query_is_personal_closed_activated_not_channel_recommendations(
     seen=[]
     class Result:
         def first(self):return None
+        def scalar_one(self):return 0  # PR A: the summary also counts result-less rows excluded from denominators
     class Session:
         def execute(self,stmt):seen.append(str(stmt.compile(compile_kwargs={'literal_binds':True})));return Result()
     out=PerformanceRepository(Session()).get_activated_portfolio_summary(42)

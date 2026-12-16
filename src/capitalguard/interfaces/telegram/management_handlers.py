@@ -918,7 +918,7 @@ async def on_channel_portfolio_callback(update: Update, context: ContextTypes.DE
         f"🗂 محفظة قناة {a['title']}\n"
         f"🟡 بانتظار التفعيل: {a['pending']}\n"
         f"🟢 مفعّلة: {a['activated']}\n"
-        f"⚫ مغلقة بعد التفعيل: {report['total_trades']} — رابحة {report['winning_trades']} / خاسرة {report['losing_trades']}\n"
+        f"⚫ مغلقة بعد التفعيل: {report['total_trades']} — رابحة {report['winning_trades']} / خاسرة {report['losing_trades']} / تعادل {report.get('breakeven_trades', 0)}\n"
         f"📈 مجموع نسب الصفقات المغلقة: {report['aggregate_score']}"
         f"{basis_note}"
     )
@@ -946,7 +946,7 @@ async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_
     if report.get("error"):
         lines.append("⚫ المغلقة: غير متاح الآن.")
     else:
-        lines.append(f"⚫ مغلقة بعد التفعيل: {closed} — رابحة {report.get('winning_trades', 0)} / خاسرة {report.get('losing_trades', 0)}")
+        lines.append(f"⚫ مغلقة بعد التفعيل: {closed} — رابحة {report.get('winning_trades', 0)} / خاسرة {report.get('losing_trades', 0)} / تعادل {report.get('breakeven_trades', 0)}")
         lines.append(f"📈 مجموع نسب الصفقات المغلقة: {report.get('aggregate_score', '0%')}")
     await update.message.reply_text("\n".join(lines))
 
