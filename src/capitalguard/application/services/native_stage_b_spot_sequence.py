@@ -111,6 +111,7 @@ class NativeSpotSequenceDispatch:
         self.writer_fence = writer_fence
         self._closing = False
         self._writer = None
+        self.live_acceptance_managed = False
 
     def close_admission(self):
         # Called on the API loop before cancelling the owning probe task.
@@ -214,24 +215,28 @@ class NativeSpotSequenceDispatch:
             return _SequenceSnapshot(identities, fences, unbound)
 
     def bind_acceptance_only(self, committed, point):
-        """The row lock admits one immutable non-financial fence, never an effect.
+        """One immutable, row-locked fence for identities known to be committed.
 
-        Caller must snapshot already-committed identities before observing
-        this live point. The separate process gate still guards every effect.
+        Never writes an effect. A failed or ambiguous commit is retried with
+        the very same observation; the row lock prevents replacing a fence.
         """
-        if not isinstance(committed, _SequenceSnapshot) or self._closing:
-            return
-        for item_id, revision in committed.unbound:
+        ids = committed.unbound if isinstance(committed, _SequenceSnapshot) else committed
+        settled = []
+        for item_id, revision in ids:
             if self._closing:
-                return
+                break
             try:
                 with self.write_scope() as session:
                     self._bound_transaction(session)
-                    asyncio.run(self.lifecycle.bind_native_spot_sequence(
+                    applied = asyncio.run(self.lifecycle.bind_native_spot_sequence(
                         session, item_id, revision=revision, fence=point, paper_analyst=self.paper_analyst,
                     ))
+                settled.append((item_id, revision))
+                if applied:
+                    _log.info('native_spot acceptance fence_commit item=%s sequence=%s', item_id, point.sequence)
             except SQLAlchemyError as exc:
                 _log_swallowed(_log, 'native_spot:acceptance_bind', exc, level=logging.WARNING)
+        return settled
 
     async def apply(self, committed, points, *, claim=None):
         if not points:
@@ -281,6 +286,8 @@ class NativeSpotSequenceDispatch:
                     return
                 progress = rec.native_entry_progress
                 if progress is None:
+                    if self.live_acceptance_managed:
+                        return  # the single live acceptance lane owns this fence
                     bound = await self.lifecycle.bind_native_spot_sequence(
                         session, item_id, revision=revision, fence=points[-1], paper_analyst=self.paper_analyst)
                     activated = False

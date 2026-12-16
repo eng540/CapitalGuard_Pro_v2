@@ -526,6 +526,9 @@ async def test_runtime_records_ordered_ws_after_stall_or_observer_death(factory,
                 return rec.native_entry_progress, rec.open_size_percent, [
                     e.event_type for e in sorted(rec.events, key=lambda e: e.id)]
 
+        with factory() as session:
+            revision = session.get(Recommendation, rec_id).native_acceptance_revision
+        owner.arm_paper_acceptance(rec_id, revision)
         await rig.feed((10, '95'), (11, '96'))
         await _await_state(lambda: (stored()[0] or {}).get('sequence_fence'))
         if stall == 'writer':
@@ -751,4 +754,70 @@ async def test_abandoned_short_writer_expires_naturally_and_records_while_audit_
         for task in (old, successor):
             task.cancel()
         await asyncio.gather(old, successor, return_exceptions=True)
+        await owner.drain()
+
+
+@_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
+async def test_postcommit_first_socket_row_binds_during_stalled_effect_and_discovery(factory, gate_table, monkeypatch):
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    old_id = await asyncio.to_thread(_accept, factory, paper=True)
+    rig = Rig(monkeypatch)
+    rig.rest_stall = asyncio.Event()
+    client = rig.client()
+    monkeypatch.setattr(live.httpx, 'AsyncClient', lambda **_: client)
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                          factory.begin, paper_analyst=3696045, writer_fence=gate_table.fences_writer)
+    owner = live.LiveSpotEvidenceOwner(gate_table, dispatch)
+    started, release = threading.Event(), threading.Event()
+    original_apply = dispatch._apply_sync
+
+    async def parked_discovery(_client):
+        await asyncio.Future()
+
+    def parked_old_effect(item_id, *args, **kwargs):
+        if item_id == old_id and not started.is_set():
+            started.set()
+            assert release.wait(5), 'fixture waited too long to continue the effect writer'
+        return original_apply(item_id, *args, **kwargs)
+
+    monkeypatch.setattr(owner, '_discover_committed_acceptances', parked_discovery)
+    monkeypatch.setattr(dispatch, '_apply_sync', parked_old_effect)
+    runner = asyncio.create_task(owner.run())
+    try:
+        await rig.feed((10, '95'), (11, '96'))
+        assert await asyncio.to_thread(started.wait, 2)
+        # The existing paper CreationService actually commits at this point;
+        # Telegram's real post-commit callback arms the same owner method.
+        rec_id = await asyncio.to_thread(_accept, factory, paper=True, targets=[
+            {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+        ])
+        with factory() as session:
+            revision = session.get(Recommendation, rec_id).native_acceptance_revision
+        owner.arm_paper_acceptance(rec_id, revision)
+        await rig.feed((12, '97'), (13, '99'), (14, '101'), (15, '125'))
+
+        def stored():
+            with factory() as session:
+                row = session.get(Recommendation, rec_id)
+                return row.native_entry_progress or {}, row.open_size_percent, sorted(row.events, key=lambda e: e.id)
+
+        fence = await _await_state(lambda: stored()[0].get('sequence_fence'))
+        assert fence['point']['sequence'] == 12  # not the latest batch head or the first post-release row
+        assert not release.is_set() and owner._checks[0] == 0
+        assert [event.event_type for event in stored()[2]] == ['CREATED_PENDING']
+        release.set()
+        await _await_state(lambda: stored()[1] == 50)
+        _, size, events = stored()
+        assert size == 50
+        assert [event.event_type for event in events] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL']
+        assert events[1].event_data['sequence'] == 14
+    finally:
+        release.set()
+        owner.close_admission()
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
         await owner.drain()
