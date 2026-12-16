@@ -700,3 +700,52 @@ def test_price_bound_final_hit_still_corroborates():
                               _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50}),
                               _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
+
+
+# --- Independent review on 4828aa3e: full current-terms proof after edits (mutable routes) ---
+
+def test_terms_edit_then_partial_recompletion_withholds_claim():
+    # ordinary legacy rec across a terms edit: TP1@110 hit pre-edit, targets edited to [125,130],
+    # only the final hit at current price post-edit: earlier current targets unproven - withhold
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "125", "close_percent": 50},
+                                                      {"price": "130", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110"}),
+                              _ev("TP_UPDATED", 6, {"mode": "MANUAL"}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "130"}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "كل الأهداف" not in out and "💚 +10.00%" in out  # measured value kept, claim withheld
+
+
+def test_terms_edit_then_full_recompletion_claims():
+    # every current target hit post-edit at its current price: the claim stands
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "125", "close_percent": 50},
+                                                      {"price": "130", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110"}),
+                              _ev("TP_UPDATED", 6, {"mode": "MANUAL"}),
+                              _ev("TP1_HIT", 7, {"mode": "AUTO", "price": "125"}),
+                              _ev("TP2_HIT", 8, {"mode": "AUTO", "price": "130"}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
+
+
+def test_linked_personal_stale_final_hit_before_edit_withholds_claim():
+    # linked scalar copy: stale TP2@120 under old terms, SOURCE_TARGETS_UPDATED to final 130,
+    # fresh final hit at 130 but no post-edit hit on target 1: withhold (linked family, no terminal)
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "130", "close_percent": 50}]),
+                      close_price=D("120"),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+                              _ev("TP2_HIT", 6, {"mode": "AUTO", "price": "120", "amount": 50}),
+                              _ev("SOURCE_TARGETS_UPDATED", 7, {"mode": "MANUAL"}),
+                              _ev("TP2_HIT", 8, {"mode": "AUTO", "price": "130", "amount": 50})])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_precision_tolerant_price_match_keeps_genuine_completion():
+    # a Recommendation serializes the hit price through float: a genuine high-precision match
+    # must not be suppressed by exact-string comparison
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "45000.12345678", "close_percent": 100}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": float("45000.12345678")}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)

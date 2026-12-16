@@ -420,6 +420,27 @@ def _terminal_event_sort_key(event):
     return (ts, _get_attr(event, 'id') or 0)
 
 
+_TERMS_EDIT_EVENTS = frozenset({'TP_UPDATED', 'SOURCE_TARGETS_UPDATED'})
+
+
+def _price_close(a, b) -> bool:
+    """Recorded hit prices are configured trigger levels: UserTrade keeps the string, a
+    Recommendation serializes through float (lifecycle_service._stage_recommendation_target), so a
+    genuine high-precision match can drift. Compare with a small relative tolerance; an unparseable
+    side is never a match."""
+    if a is None or b is None:
+        return False
+    diff = abs(a - b)
+    return diff <= max(Decimal('0.00000001'), abs(b) * Decimal('0.000000000001'))
+
+
+def _hit_matches_target(event, target) -> bool:
+    hit_price = _to_decimal((getattr(event, 'event_data', None) or {}).get('price'), default=None)
+    raw = target.get('price') if isinstance(target, dict) else getattr(target, 'price', None)
+    raw = getattr(raw, 'value', raw)  # unwrap a domain Price value object
+    return _price_close(hit_price, _to_decimal(raw, default=None))
+
+
 def _close_reason_of(rec) -> str | None:
     """The recorded reason the trade ended: from the LAST terminal event (SL_HIT / FINAL_CLOSE) in
     actual recorded order only. Partial target hits are never a close reason; 'all targets' is said
@@ -432,21 +453,22 @@ def _close_reason_of(rec) -> str | None:
     reason = None
     final_target_hit = False
     saw_terminal = False
+    hits: dict[int, object] = {}
+    last_edit_key = None
     for event in events:
         etype = str(_get_attr(event, 'event_type') or '').upper()
+        if etype in _TERMS_EDIT_EVENTS:
+            last_edit_key = _terminal_event_sort_key(event)  # terms mutated: hits must postdate this
+            final_target_hit = False
+            hits = {}
+            continue
         tp_match = re.fullmatch(r'TP(\d+)_HIT', etype)
-        if tp_match and final_index and int(tp_match.group(1)) == final_index:
-            # Bound to the CURRENT terms, not only the index: the hit's own recorded price must
-            # equal the current final target's price. A same-count edit to different prices leaves
-            # a stale hit whose index still matches; without a recorded price match the hit proves
-            # nothing and the claim fails closed (independent review on 38db8e47).
-            hit_price = _to_decimal((getattr(event, 'event_data', None) or {}).get('price'), default=None)
-            current = t_list[final_index - 1]
-            raw_price = current.get('price') if isinstance(current, dict) else getattr(current, 'price', None)
-            raw_price = getattr(raw_price, 'value', raw_price)  # unwrap a domain Price value object
-            current_price = _to_decimal(raw_price, default=None)
-            if hit_price is not None and current_price is not None and hit_price == current_price:
-                final_target_hit = True  # the record's OWN proof the last CURRENT target was reached
+        if tp_match and final_index:
+            idx = int(tp_match.group(1))
+            if 1 <= idx <= final_index and _hit_matches_target(event, t_list[idx - 1]):
+                hits[idx] = event  # price-bound to the CURRENT terms (and post-edit by reset above)
+                if idx == final_index:
+                    final_target_hit = True
         if etype == 'SL_HIT':
             saw_terminal = True
             reason = 'STOP'
@@ -472,7 +494,7 @@ def _close_reason_of(rec) -> str | None:
             # AUTO_FINAL/PROFIT_STOP_HIT/TIME_BASED_CLOSE and persists them with mode MANUAL);
             # a MANUAL mode without a recorded reason claims nothing. No guessing.
             if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP', 'AUTO_FINAL'):
-                reason = 'TARGETS' if final_target_hit else None
+                reason = 'TARGETS'  # candidate: gated on full current-terms proof after the loop
             elif recorded == 'SL_HIT':
                 reason = 'STOP'
             elif recorded in ('MANUAL_CLOSE', 'MANUAL', 'MANUAL_PRICE', 'CLOSE'):
@@ -481,9 +503,17 @@ def _close_reason_of(rec) -> str | None:
                 # automatic without an approved display name (PARTIAL_FINAL / PROFIT_STOP_HIT /
                 # TIME_BASED_CLOSE), unknown reasons, and bare modes: nothing declared
                 reason = None
+    # Full current-terms proof: with no terms edit on record, the price-bound final hit suffices.
+    # After ANY terms edit, every current target must have a post-edit, price-bound hit - the final
+    # hit alone never proves earlier targets or the current revision (independent review on
+    # 4828aa3e). Where that cannot be established the claim is withheld, the value still shows.
+    targets_proven = (final_target_hit if last_edit_key is None
+                      else final_target_hit and len(hits) == final_index and final_index > 0)
+    if reason == 'TARGETS' and not targets_proven:
+        reason = None  # the completion claim needs full current-terms proof, never the payload alone
     personal_family = (getattr(rec, 'record_family', None) == 'USER_TRADE'
                        or hasattr(rec, 'close_price') or hasattr(rec, 'final_pnl_percentage'))
-    if reason is None and final_target_hit and not saw_terminal and personal_family:
+    if reason is None and targets_proven and not saw_terminal and personal_family:
         status = str(getattr(getattr(rec, 'status', None), 'value', getattr(rec, 'status', '')) or '').upper()
         if status == 'CLOSED':
             # Personal final-target path evidence: that writer records the last TP*_HIT and closes
