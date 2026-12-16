@@ -1560,6 +1560,81 @@ class LifecycleService:
             logger.warning('Native Spot exit suffix held: follower accounting cannot be persisted (%s)', type(exc).__name__)
             return False
 
+    async def stage_native_spot_entry_suffix(self, session, item_id, *, revision, points, paper_analyst):
+        """Continue a paper entry check after an examined no-entry prefix."""
+        from capitalguard.application.services.native_stage_b_evidence import find_stage_b_entry_evidence
+        from capitalguard.application.services.native_stage_b_recovery import verify_stage_b_continuity
+        from capitalguard.application.services.native_stage_b_spot_sequence import spot_point_from_record
+        from capitalguard.application.services.native_stage_b_spot_trace import note_activation
+
+        rec = self.repo.get_for_update(session, item_id)
+        if rec is None:
+            return False
+        session.refresh(rec)
+        progress = rec.native_entry_progress
+        if (rec.status is not RecommendationStatusEnum.PENDING or rec.is_shadow
+                or (rec.market, rec.asset, rec.native_order_kind, rec.native_price_policy)
+                != ('Spot', 'BTCUSDT', 'BREAKOUT', 'WRITTEN_FIXED')
+                or rec.native_acceptance_revision != revision or not isinstance(progress, dict)
+                or progress.get('checkpoint') is not None
+                or not self._native_spot_in_paper_scope(session, rec, paper_analyst)):
+            return False
+        fence, cut, cursor = (progress.get(k) for k in ('sequence_fence', 'cut', 'spot_entry_cursor'))
+        if not all(isinstance(value, dict) for value in (fence, cut, cursor)):
+            return False
+        prior = spot_point_from_record(fence.get('point'))
+        first = spot_point_from_record(cut.get('first_eligible'))
+        consumed = spot_point_from_record(cursor.get('point'))
+        chain = cursor.get('sha256')
+        if (prior is None or first is None or consumed is None or first.sequence != prior.sequence + 1
+                or not prior.venue_ts_us <= first.venue_ts_us <= consumed.venue_ts_us
+                or not first.sequence <= consumed.sequence or cut.get('prior') != fence.get('point')
+                or cut.get('version') != 2 or cut.get('eligible_at_ms') is not None
+                or cut.get('recommendation_id') != item_id or cut.get('revision') != revision
+                or fence.get('revision') != revision or cursor.get('revision') != revision
+                or cursor.get('fence_sequence') != prior.sequence or cursor.get('side') != rec.side
+                or _to_decimal(cursor.get('entry')) != rec.entry or consumed.price == rec.entry
+                or not isinstance(chain, str) or len(chain) != 64 or any(c not in '0123456789abcdef' for c in chain)):
+            return False
+        if any(point != consumed for point in points if point.sequence == consumed.sequence):
+            return False
+        suffix = tuple(point for point in points if point.sequence > consumed.sequence)
+        if not suffix:
+            return False
+        checked = verify_stage_b_continuity(series=consumed.series, eligible_at_ms=None,
+            after=consumed.sequence - 1, through=suffix[-1].sequence, points=(consumed, *suffix))
+        if checked is None or checked.points != (consumed, *suffix):
+            return False
+        evidence = find_stage_b_entry_evidence(series=consumed.series, eligible_at_ms=None,
+            after=consumed.sequence - 1, through=suffix[-1].sequence, points=(consumed, *suffix),
+            side=rec.side, entry=rec.entry, order_kind='BREAKOUT')
+        effect = None if evidence is None else evidence.observation
+        for point in suffix:
+            encoded = json.dumps(self._native_stage_b_point_record(point), sort_keys=True, separators=(',', ':'))
+            chain = hashlib.sha256((chain + encoded).encode()).hexdigest()
+            if point == effect:
+                break
+        if evidence is None:
+            rec.native_entry_progress = {**progress, 'spot_entry_cursor': {
+                **cursor, 'point': self._native_stage_b_point_record(suffix[-1]), 'sha256': chain,
+            }}
+            return False
+        rec.native_entry_progress = {**{k: v for k, v in progress.items() if k != 'spot_entry_cursor'},
+            'verified_through': suffix[-1].sequence, 'verified_prefix_sha256': chain,
+            'checkpoint': self._native_stage_b_point_record(effect),
+            'spot_exit_cursor': self._native_spot_exit_cursor(revision, prior.sequence, effect, chain),
+            'acceptance_order': {'v': 2, 'revision': revision, 'fence_sequence': prior.sequence,
+                'verified_through': suffix[-1].sequence, 'by_sequence': True,
+                'effect': {'event': 'ACTIVATED', 'sequence': effect.sequence}},
+        }
+        self._stage_pending_recommendation_activation(session, rec, {
+            'mode': 'NATIVE_BREAKOUT', 'revision': revision, 'contract_price': str(evidence.written_price),
+            'observation_price': str(effect.price), 'sequence': effect.sequence, 'venue_ts_ms': effect.venue_ts_ms,
+            'exact_touch': evidence.exact_touch, 'verified_through': suffix[-1].sequence,
+        })
+        note_activation(evidence.exact_touch)
+        return True
+
     def _native_spot_exit_cursor(self, revision, fence_sequence, point, digest):
         return {'revision': revision, 'fence_sequence': fence_sequence, 'point': self._native_stage_b_point_record(point),
                 'sha256': digest}
@@ -1811,7 +1886,13 @@ class LifecycleService:
             through=window.through, points=recovered.points, side=rec.side, entry=rec.entry, order_kind=kind,
         )
         if evidence is None:
-            if by_sequence and kind == 'BREAKOUT':
+            if (by_sequence and kind == 'BREAKOUT' and rec.side in ('LONG', 'SHORT')
+                    and isinstance(rec.entry, Decimal) and rec.entry.is_finite() and rec.entry > 0):
+                memo = self._native_spot_exit_cursor(revision, stored.original.prior.sequence,
+                                                     recovered.points[-1], prefix_digest(window.through))
+                rec.native_entry_progress = {**previous, 'spot_entry_cursor': {
+                    **memo, 'entry': str(rec.entry), 'side': rec.side,
+                }}
                 note(Match.NO_ELIGIBLE_ENTRY)
             return False
 

@@ -184,20 +184,23 @@ class NativeSpotSequenceDispatch:
             self._bound_transaction(session)
             rows = session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision,
                                           Recommendation.native_entry_progress['sequence_fence'],
-                                          Recommendation.status)
+                                          Recommendation.status, Recommendation.native_entry_progress['spot_entry_cursor'])
                 .join(User, User.id == Recommendation.analyst_id)
                 .where(User.telegram_user_id == self.paper_analyst, User.user_type == UserType.ANALYST,
                        Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX), Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
                        Recommendation.native_order_kind == 'BREAKOUT', Recommendation.is_shadow.is_(False),
                        Recommendation.status.in_((RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE)))
                 .order_by(Recommendation.id)).tuples().all()
-            identities = [(item_id, revision) for item_id, revision, _, _ in rows]
+            identities = [(item_id, revision) for item_id, revision, _, _, _ in rows]
             fences = {}
-            for item_id, revision, marker, status in rows:
-                if status is RecommendationStatusEnum.ACTIVE:
-                    continue  # a locked active writer can reconcile an evicted fence
+            for item_id, revision, marker, status, pending_cursor in rows:
+                if status is not RecommendationStatusEnum.PENDING or isinstance(pending_cursor, dict):
+                    continue  # cursor validation happens under the case lock
                 sequence = _snapshot_fence_sequence(revision, marker)
                 if sequence is not None:
+                    # Keep the fast negative hint for truly uncovered ranges;
+                    # the stored fence is allowed to be exactly one before
+                    # the first retained point, even though it is not present.
                     fences[item_id, revision] = sequence
             return _SequenceSnapshot(identities, fences)
 
@@ -211,11 +214,14 @@ class NativeSpotSequenceDispatch:
         # A missing/uncertain hint is not authority: keep the existing checks.
         fences = committed.fences if isinstance(committed, _SequenceSnapshot) else {}
         present = {p.sequence for p in points} if fences and all(p.series == _SPOT_SERIES for p in points) else None
+        retention_floor = min(present) if present else None
         for item_id, revision in committed:
             if self._closing or (self._writer is not None and not self._writer.done()):
                 note(Write.WRITER_BUSY)
                 return
-            if present is not None and (item_id, revision) in fences and fences[item_id, revision] not in present:
+            if (present is not None and (item_id, revision) in fences
+                    and fences[item_id, revision] not in present
+                    and fences[item_id, revision] + 1 != retention_floor):
                 note(Coverage.FENCE_OUTSIDE_PAGE)
                 continue
             # One independently committed writer at a time. Timing out the
@@ -254,11 +260,23 @@ class NativeSpotSequenceDispatch:
                         note(Match.SCOPE_HELD)
                         return
                     fence_sequence = _snapshot_fence_sequence(revision, progress.get('sequence_fence'))
+                    if 'spot_entry_cursor' in progress:
+                        await self.lifecycle.stage_native_spot_entry_suffix(
+                            session, item_id, revision=revision, points=points, paper_analyst=self.paper_analyst)
+                        if _ACTIVATION_STAGED.get():
+                            note(Coverage.CUT_STAGED)  # schedule the adjacent exit evaluation after commit
+                        return
                     if ('spot_exit_cursor' in progress or (rec.status.value == 'ACTIVE'
                             and fence_sequence is not None and all(p.sequence != fence_sequence for p in points))):
                         await self.lifecycle.stage_native_spot_exit_suffix(
                             session, item_id, revision=revision, points=points, paper_analyst=self.paper_analyst)
                         return  # write_scope still owns the durable commit
+                    if (fence_sequence is not None and points[0].sequence == fence_sequence + 1
+                            and rec.status.value == 'PENDING'):
+                        # The immutable persisted fence can be the exact
+                        # predecessor of the whole page, with no new cut.
+                        persisted = spot_point_from_record(progress['sequence_fence']['point'])
+                        points = (persisted, *points)
                     evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
                                                       self.lifecycle._native_stage_b_point_record)
                     if evidence is None:
