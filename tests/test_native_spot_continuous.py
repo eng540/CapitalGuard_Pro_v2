@@ -621,3 +621,59 @@ async def test_gap_overflow_is_visible_and_socket_still_receives(monkeypatch):
     assert owner._last_live_id == 11 and _spool_ids(owner) == [10, 11]
     assert owner.diagnostics()['native_spot_capture_hold_reason'] == 'gap_buffer_capacity_exhausted'
     await task
+
+
+@_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
+async def test_runtime_paper_save_binds_postacceptance_fence_under_foreign_claim(factory, gate_table, monkeypatch):
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    # _accept uses the real paper CreationService transaction and commits the
+    # same CREATED_PENDING record used by the Telegram paper save callback.
+    rec_id = await asyncio.to_thread(_accept, factory, paper=True)
+    foreign = await asyncio.to_thread(gate_table.claim)
+    assert foreign and await asyncio.to_thread(gate_table.begin_observation, foreign)
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                          factory.begin, paper_analyst=3696045, writer_fence=gate_table.fences_writer)
+    owner = live.LiveSpotEvidenceOwner(gate_table, dispatch)
+    rig = Rig(monkeypatch)
+    rig.rest_stall = asyncio.Event()  # acceptance anchoring is not an audit
+    client = rig.client()
+    monkeypatch.setattr(live.httpx, 'AsyncClient', lambda **kwargs: client)
+    original_snapshot = dispatch.snapshot
+    snapshot_done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    def mark_snapshot():
+        rows = original_snapshot()
+        loop.call_soon_threadsafe(snapshot_done.set)
+        return rows
+    monkeypatch.setattr(dispatch, 'snapshot', mark_snapshot)
+    runner = asyncio.create_task(owner.run())
+    try:
+        await rig.feed((10, '95'), (11, '96'))
+        await asyncio.wait_for(snapshot_done.wait(), 2)
+        await _await_state(lambda: not owner._acceptance_live_event.is_set())
+        await rig.feed((12, '98'))
+        def progress():
+            with factory() as session:
+                return session.get(Recommendation, rec_id).native_entry_progress
+        matched = await _await_state(progress)
+        assert matched['sequence_fence']['point']['sequence'] == 12
+        # Publish a later entry crossing; the foreign hold still fences every
+        # financial effect. The anchor cannot change or manufacture activation.
+        await rig.feed((13, '99'), (14, '101'), (15, '125'))
+        await _await_state(lambda: _spool_ids(owner)[-1] == 15)
+        assert await asyncio.to_thread(gate_table.ownership, foreign) is True
+        with factory() as session:
+            rec = session.get(Recommendation, rec_id)
+            assert rec.status.value == 'PENDING' and rec.open_size_percent == 100
+            assert [e.event_type for e in rec.events] == ['CREATED_PENDING']
+            assert rec.native_entry_progress == matched
+        assert owner.diagnostics()['native_spot_writer_status'] == 'awaiting_claim'
+    finally:
+        owner.close_admission()
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        await owner.drain()
