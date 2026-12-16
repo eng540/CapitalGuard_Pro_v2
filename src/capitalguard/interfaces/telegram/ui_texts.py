@@ -436,9 +436,17 @@ def _close_reason_of(rec) -> str | None:
         etype = str(_get_attr(event, 'event_type') or '').upper()
         tp_match = re.fullmatch(r'TP(\d+)_HIT', etype)
         if tp_match and final_index and int(tp_match.group(1)) == final_index:
-            # the record's OWN proof the last CURRENT target was reached: a hit index beyond the
-            # current target count belongs to an older revision and proves nothing
-            final_target_hit = True
+            # Bound to the CURRENT terms, not only the index: the hit's own recorded price must
+            # equal the current final target's price. A same-count edit to different prices leaves
+            # a stale hit whose index still matches; without a recorded price match the hit proves
+            # nothing and the claim fails closed (independent review on 38db8e47).
+            hit_price = _to_decimal((getattr(event, 'event_data', None) or {}).get('price'), default=None)
+            current = t_list[final_index - 1]
+            raw_price = current.get('price') if isinstance(current, dict) else getattr(current, 'price', None)
+            raw_price = getattr(raw_price, 'value', raw_price)  # unwrap a domain Price value object
+            current_price = _to_decimal(raw_price, default=None)
+            if hit_price is not None and current_price is not None and hit_price == current_price:
+                final_target_hit = True  # the record's OWN proof the last CURRENT target was reached
         if etype == 'SL_HIT':
             saw_terminal = True
             reason = 'STOP'

@@ -661,3 +661,42 @@ async def test_path_retro_settlement_counts_each_share_once(db_session, monkeypa
     assert str(stored.pnl_percentage) == "16.0000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 40%*10 + 60%*20
     out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
     assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out
+
+
+# --- Independent review on 38db8e47: hits bound to current terms by recorded price ---
+
+def test_stale_same_count_hit_with_different_price_proves_nothing():
+    # old revision's TP2_HIT at 120; targets edited same-count to a 130 final; trade CLOSED with no
+    # terminal event: the stale hit must not corroborate an all-targets claim (fail closed)
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "130", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50})])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_final_close_claim_with_stale_hit_price_is_not_corroborated():
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "130", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_hit_without_recorded_price_cannot_corroborate():
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "120", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "amount": 50}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_price_bound_final_hit_still_corroborates():
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "120", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
