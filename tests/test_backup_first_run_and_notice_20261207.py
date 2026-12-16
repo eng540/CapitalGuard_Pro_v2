@@ -122,6 +122,9 @@ def test_sent_line_uses_the_visible_logger(monkeypatch, caplog, tmp_path):
     monkeypatch.setattr(bs, "_read_file_bytes", fake_read)
     with caplog.at_level(logging.INFO, logger="uvicorn.error.capitalguard.backup"):
         sent = asyncio.run(bs.BackupService.send_backup_to_telegram(
-            backup_path=str(f), token="t", admin_id="1", caption="c"))
+            backup_path=str(f), token="t", admin_id="7788990011", caption="c"))
     assert sent is True
-    assert any("Backup sent to Telegram admin" in r.getMessage() for r in caplog.records)
+    sent_lines = [r.getMessage() for r in caplog.records if "Backup sent" in r.getMessage()]
+    assert len(sent_lines) == 1
+    # The visible line carries no admin-identifying field; the delivery destination is unchanged.
+    assert "7788990011" not in sent_lines[0] and "chat_id" not in sent_lines[0]

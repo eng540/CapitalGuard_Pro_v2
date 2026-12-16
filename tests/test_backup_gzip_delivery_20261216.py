@@ -146,3 +146,42 @@ def test_restore_upload_filter_matches_only_restore_dumps():
     assert f.filter(SimpleNamespace(document=SimpleNamespace(file_name="x.gz"))) is False
     assert f.filter(SimpleNamespace(document=SimpleNamespace(file_name="x.pdf"))) is False
     assert f.filter(SimpleNamespace(document=None)) is False
+
+
+def test_restore_rejects_decompressed_overflow_without_partial(monkeypatch, tmp_path):
+    """The announced cap: overflow raises BEFORE psql, with no partial restore and no temp left."""
+    import tempfile as _tf
+
+    monkeypatch.setattr(bs, "MAX_RESTORE_DECOMPRESSED_BYTES", 1024)
+    big = tmp_path / "backup_pg_big.sql"
+    big.write_bytes(HEADER + BODY * 50)          # well over 1 KB
+    gz = bs._gzip_backup(big)
+
+    monkeypatch.setattr(bs, "_get_pg_url", lambda: "postgresql://u@h/db")
+    monkeypatch.setattr(bs, "_parse_pg_url", lambda url: {})
+    called = []
+
+    async def fake_plain(path, major, connection):
+        called.append(path)
+
+    monkeypatch.setattr(bs.BackupService, "_restore_plain", staticmethod(fake_plain))
+    before = set(Path(_tf.gettempdir()).glob("restore_inflate_*"))
+    with pytest.raises(bs.BackupError, match="announced restore size cap"):
+        asyncio.run(bs.BackupService.restore_backup(str(gz)))
+    assert called == []                                # psql path never reached
+    assert set(Path(_tf.gettempdir()).glob("restore_inflate_*")) == before   # no partial temp left
+
+
+def test_valid_backup_passes_under_announced_cap(monkeypatch, tmp_path):
+    monkeypatch.setattr(bs, "MAX_RESTORE_DECOMPRESSED_BYTES", 1024 * 1024)
+    plain, gz = _write_pair(tmp_path)
+    monkeypatch.setattr(bs, "_get_pg_url", lambda: "postgresql://u@h/db")
+    monkeypatch.setattr(bs, "_parse_pg_url", lambda url: {})
+    seen = {}
+
+    async def fake_plain(path, major, connection):
+        seen["path"] = path
+
+    monkeypatch.setattr(bs.BackupService, "_restore_plain", staticmethod(fake_plain))
+    asyncio.run(bs.BackupService.restore_backup(str(gz)))
+    assert seen["path"].endswith(".sql") and not Path(seen["path"]).exists()
