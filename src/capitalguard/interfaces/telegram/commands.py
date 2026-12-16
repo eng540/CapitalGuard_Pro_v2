@@ -24,6 +24,7 @@ from capitalguard.infrastructure.db.uow import uow_transaction
 from .helpers import get_service
 from .handler_flow import EventsRouteStage, set_events_route_stage
 from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
+from .owner_web_app_menu import configured_web_app_origin
 from .auth import require_active_user, require_analyst_user
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
@@ -84,17 +85,16 @@ async def _reply_with_menu(update, context, text, *, account=None, baseline_mark
     await _dispatch_menu(update, context, account, dispatch)
 
 
-def get_portfolio_inline_keyboard() -> InlineKeyboardMarkup:
-    raw_url = settings.TELEGRAM_WEBHOOK_URL
-    if raw_url:
-        parsed = urlparse(raw_url)
-        scheme = "https" if parsed.scheme != "https" else parsed.scheme
-        base_url = f"{scheme}://{parsed.netloc}"
-    else:
-        base_url = "https://127.0.0.1:8000"
-        
-    web_app_portfolio_url = f"{base_url}/portfolio"
-    return InlineKeyboardMarkup([[InlineKeyboardButton("📱 Open Web Portfolio", web_app=WebAppInfo(url=web_app_portfolio_url))]])
+def get_portfolio_inline_keyboard() -> InlineKeyboardMarkup | None:
+    base_url = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
+    if not settings.TELEGRAM_WEB_APP_URL:
+        raw_url = settings.TELEGRAM_WEBHOOK_URL
+        base_url = f"https://{urlparse(raw_url).netloc}" if raw_url else "https://127.0.0.1:8000"
+    if base_url is None:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        "📱 Open Web Portfolio", web_app=WebAppInfo(url=f"{base_url}/portfolio"),
+    )]])
 
 # --- Helper: Check Channel Membership (Enhanced) ---
 async def _check_channel_membership(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, channel_id: str) -> bool:

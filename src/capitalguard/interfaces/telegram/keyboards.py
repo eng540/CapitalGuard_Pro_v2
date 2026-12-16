@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from capitalguard.config import settings
+from capitalguard.interfaces.telegram.owner_web_app_menu import configured_web_app_origin
 
 from capitalguard.domain.entities import Recommendation as RecommendationEntity, RecommendationStatus
 from capitalguard.domain.entities import UserTradeStatus
@@ -604,10 +605,13 @@ def main_creation_keyboard(*, private: bool = False) -> InlineKeyboardMarkup:
     """Only private analyst chats get the signed inline Mini App launcher."""
     rows = []
     if private:
-        host = urlparse(settings.TELEGRAM_WEBHOOK_URL or "").netloc
-        if host:
+        origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
+        if not settings.TELEGRAM_WEB_APP_URL:
+            host = urlparse(settings.TELEGRAM_WEBHOOK_URL or "").netloc
+            origin = f"https://{host}" if host else None
+        if origin:
             rows.append([InlineKeyboardButton(
-                "🖥️ Visual Creator (Web App)", web_app=WebAppInfo(url=f"https://{host}/new"),
+                "🖥️ Visual Creator (Web App)", web_app=WebAppInfo(url=f"{origin}/new"),
             )])
     rows.extend([
         [InlineKeyboardButton("💬 Interactive Builder", callback_data="method_interactive")],

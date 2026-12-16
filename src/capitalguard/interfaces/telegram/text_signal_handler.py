@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from .owner_web_app_menu import configured_web_app_origin
 from telegram.ext import Application, ApplicationHandlerStop, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 log = logging.getLogger(__name__)
@@ -478,10 +479,14 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
 def _preview_form_url(preview):
     from capitalguard.config import settings
 
-    webhook = urlsplit(settings.TELEGRAM_WEBHOOK_URL or "")
-    if preview.get("form_actor") and webhook.scheme == "https" and webhook.hostname and not webhook.username:
-        return f"https://{webhook.netloc}/preview/values?draft={preview['pid']}"
-    return None
+    if not preview.get("form_actor"):
+        return None
+    origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
+    if not settings.TELEGRAM_WEB_APP_URL:
+        webhook = urlsplit(settings.TELEGRAM_WEBHOOK_URL or "")
+        if webhook.scheme == "https" and webhook.hostname and not webhook.username:
+            origin = f"https://{webhook.netloc}"
+    return f"{origin}/preview/values?draft={preview['pid']}" if origin else None
 
 
 async def send_creation_preview(message, context, preview, **reply_kwargs):

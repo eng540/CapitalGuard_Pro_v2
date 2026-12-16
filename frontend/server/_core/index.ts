@@ -9,6 +9,7 @@ import { registerStorageProxy } from "./storageProxy";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
+import { registerTelegramMiniAppForwarding } from "./telegram-mini-app";
 
 export function createCapitalGuardApp() {
   const app = express();
@@ -20,6 +21,7 @@ export function createCapitalGuardApp() {
     res.status(200).json({ status: "ok", service: "capitalguard-web" });
   });
   registerStorageProxy(app);
+  registerTelegramMiniAppForwarding(app);
   // Railway runs Telegram-first authentication. Legacy OAuth remains opt-in for
   // controlled preview environments only and is never enabled by a placeholder.
   if (ENV.legacyOAuthEnabled) registerOAuthRoutes(app);
