@@ -906,7 +906,7 @@ async def test_frozen_acceptance_rewakes_after_bind_task_restart(factory, gate_t
     owner.arm_paper_acceptance(rec_id, revision)
     runner = asyncio.create_task(owner.run())
     try:
-        await rig.feed((10, '95'))
+        await rig.feed((9, '94'), (10, '95'))  # capture qualifies on the second contiguous row
         # The supervisor restarts the lane; the same frozen row is retried.
         await _await_state(lambda: _fence_sequence(factory, rec_id) == 10)
         assert owner._observer_restarts['acceptance-bind'] == 1
