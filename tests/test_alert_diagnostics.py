@@ -263,16 +263,34 @@ def test_route_unknown_ref_returns_found_false(route_state, monkeypatch):
     assert r.json()["recommendation"] == {"found": False}
 
 
-def test_public_ready_carries_no_alert_diagnostics(route_state):
-    route_state.is_running = lambda: True
-    saved = (app.state.ready, getattr(app.state, "ptb_app", None), getattr(app.state, "runtime_status", None))
-    try:
-        app.state.ready, app.state.ptb_app, app.state.runtime_status = True, object(), "ready"
-        app.state.degraded_tasks.clear()
-        body = TestClient(app, client=LOCAL).get("/ready").json()
-    finally:
-        app.state.ready, app.state.ptb_app, app.state.runtime_status = saved
-    assert "alert_diagnostics" not in body["checks"] and "index_generation" not in json.dumps(body)
+def test_public_ready_carries_no_alert_diagnostics():
+    import time
+    from starlette.datastructures import State
+    from capitalguard.interfaces.api import main as api
+
+    # Exercise this contract even after another readiness check marked the
+    # process blind. An actual tick makes this healthy fixture deterministic.
+    now = time.monotonic()
+    service = _svc()
+    service._apply_new_index({KEY: [_trig(1, sl='1668.834')]})
+    service.is_running = lambda: True
+    service._symbol_last_tick[KEY] = now
+    original_state = app.state
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(api, '_BOOT_MONO', now - api.FEED_BLIND_GRACE_SECONDS - 1)
+        patch.setattr(api, '_BLIND_FIRST_SEEN', [now - api.FEED_BLIND_CONFIRM_SECONDS - 1])
+        patch.setattr(api, '_BLIND_FIRST_SEEN_SPOT', [None])
+        # Replace the State object; member-wise MonkeyPatch teardown does not
+        # restore Starlette's dynamically stored attributes in all versions.
+        patch.setattr(app, 'state', State({
+            'ready': True, 'ptb_app': object(), 'runtime_status': 'ready',
+            'degraded_tasks': set(), 'services': {'alert_service': service},
+        }))
+        response = TestClient(app, client=LOCAL).get('/ready')
+    assert app.state is original_state
+    assert response.status_code == 200, response.json()
+    body = response.json()
+    assert 'alert_diagnostics' not in body['checks'] and 'index_generation' not in json.dumps(body)
 
 
 # ---- real wiring: breakeven move -> rebuild -> the cached stop is visible ----

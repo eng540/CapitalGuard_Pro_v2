@@ -746,3 +746,77 @@ def test_writer_lease_never_shortens_legacy_hold_or_bypasses_its_cooldown(gate):
         assert 15 <= ttl <= 20
     assert gate.release_writer(writer)
     assert gate.claim_writer()  # a confirmed, drained writer leaves no provider cooldown
+
+
+def test_container_sigterm_drains_writer_without_stealing_a_live_claim(gate, tmp_path):
+    """Exercise the shipped command's process tree and the real API release hook."""
+    import configparser
+    import os
+    from pathlib import Path
+    import re
+    import shlex
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    config = configparser.ConfigParser(interpolation=None)
+    assert config.read('config/supervisord.conf')
+    # Replace only the server executable. The shipped shell/signal routing,
+    # app shutdown hook and PostgreSQL lease underneath it all stay real.
+    child = tmp_path / 'api-fixture'
+    child.write_text(f'#!{sys.executable}\n' + '''
+import asyncio
+import os
+import signal
+from pathlib import Path
+from sqlalchemy import create_engine
+from capitalguard.application.services.native_stage_b_spot_live import LiveSpotEvidenceOwner
+from capitalguard.infrastructure.db.native_spot_probe_gate import PostgresSpotProbeGate
+from capitalguard.interfaces.api.main import app, on_shutdown
+
+async def main():
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    loop.add_signal_handler(signal.SIGTERM, stop.set)
+    gate = PostgresSpotProbeGate(create_engine(os.environ['CG_TEST_PG_URL']))
+    owner = LiveSpotEvidenceOwner(gate)
+    owner._writer_claim = gate.claim_writer()
+    assert owner._writer_claim
+    owner._writer_safe_to_finish = True
+    app.state.services = {'native_spot_evidence_owner': owner}
+    app.state.background_tasks = []
+    app.state.ptb_app = None
+    Path(os.environ['CG_TEST_READY_FILE']).touch()
+    await stop.wait()
+    await on_shutdown()
+    assert app.state.runtime_status == 'stopped'
+
+asyncio.run(main())
+''')
+    child.chmod(0o755)
+    ready = tmp_path / 'ready'
+    env = {**os.environ, 'CG_TEST_READY_FILE': str(ready),
+           'PYTHONPATH': os.pathsep.join([str(Path('src').resolve()), os.environ.get('PYTHONPATH', '')])}
+    invocation = shlex.split(config.get('program:api', 'command'))
+    invocation[-1], count = re.subn(r'(?<![\w-])uvicorn(?=\s)', shlex.quote(str(child)), invocation[-1], count=1)
+    assert count == 1
+    with (tmp_path / 'child.log').open('w+') as log_file:
+        proc = subprocess.Popen(invocation, start_new_session=True, env=env, stdout=log_file, stderr=log_file)
+        try:
+            startup_deadline = time.monotonic() + 8
+            while not ready.exists() and proc.poll() is None and time.monotonic() < startup_deadline:
+                time.sleep(0.02)
+            log_file.flush()
+            assert ready.exists(), (tmp_path / 'child.log').read_text()
+            assert gate.claim_writer() is None  # cannot take over the still-live writer
+            # Supervisor's default sends SIGTERM to the managed PID, not its children.
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=8) == 0, (tmp_path / 'child.log').read_text()
+            assert gate.claim_writer()  # actual API drain, no 20s lease wait or cooldown
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=2)
