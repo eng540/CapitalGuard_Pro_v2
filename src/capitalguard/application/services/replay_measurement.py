@@ -191,16 +191,23 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         if invalid:
             close_pcts = None                # shares not a clean 100%: refuse to invent a blended result
             shares_invalid = True
-    # PR A (reviewer precedence): a malformed accepted price is the PRIMARY reason, even when shares
-    # are also invalid or risk is uncalculable; the secondary reason is preserved alongside.
+    # Shares are unresolved only when nothing stated them AND no engine fill resolved the allocation
+    # (single-target whole-position fill, stop-before-target all-zero fill).
+    shares_unresolved = close_pcts is None and not shares_invalid
+    # PR A (reviewer precedence): a malformed accepted price is the PRIMARY reason. Every genuinely
+    # simultaneous cause is preserved, deterministically ordered; an allocation the engine already
+    # resolved is never reported as unknown shares.
     if invalid_price_seen or entry_price is None or entry_price <= 0:
         out["pnl_note"] = "INVALID_PRICE"
+        secondary = []
         if shares_invalid:
-            out["pnl_note_secondary"] = "SHARES_INVALID"
-        elif close_pcts and len(close_pcts) == len(levels.targets) and not risk:
-            out["pnl_note_secondary"] = "NO_RISK_BASIS"
-        elif levels.close_pcts is None and hits:
-            out["pnl_note_secondary"] = "SHARES_UNKNOWN"
+            secondary.append("SHARES_INVALID")
+        elif shares_unresolved:
+            secondary.append("SHARES_UNKNOWN")
+        if not risk:
+            secondary.append("NO_RISK_BASIS")
+        if secondary:
+            out["pnl_note_secondary"] = secondary
     elif close_pcts and len(close_pcts) == len(levels.targets) and not risk:
         # entry == stop: there is no initial risk, so R and the blended result are uncalculable -
         # a category of its own, never "unknown shares".
