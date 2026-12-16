@@ -79,9 +79,10 @@ class RecommendationValidationError(ValueError):
 class TelegramMarketReviewRequired(RecommendationValidationError):
     """A Telegram preview cannot be committed; a fresh venue price may seed a new preview only."""
 
-    def __init__(self, venue_price: Optional[Decimal] = None):
+    def __init__(self, venue_price: Optional[Decimal] = None, *, reason: str = "REVIEW_REQUIRED"):
         super().__init__("Market entry requires a fresh preview.")
         self.venue_price = venue_price
+        self.reason = reason
 
 
 # --- Helper Functions ---
@@ -661,7 +662,7 @@ class CreationService:
                     final_entry = _telegram_market_review.entry
                     market_audit = {'entry_source': MANUAL}
                 else:
-                    raise TelegramMarketReviewRequired(fresh)
+                    raise TelegramMarketReviewRequired(fresh, reason="QUOTE_UNAVAILABLE" if fresh is None else "REVIEW_REQUIRED")
             else:
                 # Compatibility paths retain their existing acceptance and event shape.
                 final_entry = _to_decimal(live) if live else None
@@ -678,7 +679,7 @@ class CreationService:
             self.validate_recommendation_data(side, final_entry, sl, targets)
         except RecommendationValidationError:
             if _telegram_market_review is not None:
-                raise TelegramMarketReviewRequired() from None
+                raise TelegramMarketReviewRequired(reason="LEVELS_REJECTED") from None
             raise
         await self._require_valid_stop_entry(order_type, side, asset, market, final_entry)
         

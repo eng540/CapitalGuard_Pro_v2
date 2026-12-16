@@ -120,6 +120,8 @@ async def test_venue_loss_or_invalidated_levels_require_new_input(monkeypatch, c
     h.db.add.assert_not_called()
     assert ch._MARKET_REVIEW_KEY not in h.draft
     h.creator.schedule_activation_after_commit.assert_not_called()
+    expected = ch._MARKET_QUOTE_UNAVAILABLE if confirmation_quote is None else ch._MARKET_LEVELS_REJECTED
+    assert h.update.callback_query.edit_message_text.await_args.kwargs['text'] == expected
 
 
 @pytest.mark.asyncio
@@ -158,12 +160,17 @@ async def test_redis_supported_server_state_survives_roundtrip_and_note_refresh(
 
 
 @pytest.mark.asyncio
-async def test_unreviewed_pasted_market_cannot_turn_its_positive_entry_into_manual(monkeypatch):
-    h = harness(monkeypatch, [None])
+@pytest.mark.parametrize(('quote', 'reason'), [(None, ch._MARKET_QUOTE_UNAVAILABLE),
+                                               (111.0, ch._MARKET_LEVELS_REJECTED)])
+async def test_unreviewed_pasted_market_uses_selected_venue_and_explains_rejection(monkeypatch, quote, reason):
+    h = harness(monkeypatch, [quote])
+    h.draft['market'] = 'Spot'
     h.draft.update(entry=Decimal('88'), stop_loss=Decimal('80'), targets=[{'price':Decimal('110'),'close_percent':100}])
     assert await ch.show_review_card(h.update, h.ctx) == ch.AWAITING_PRICES
     assert 'entry' not in h.draft and 'token' not in h.draft
     h.message.reply_html.assert_not_awaited()
+    h.message.reply_text.assert_awaited_once_with(reason)
+    h.price.get_cached_price.assert_awaited_once_with('BTCUSDT', 'Spot', True, allow_coingecko=False)
     h.db.add.assert_not_called()
 
 

@@ -79,16 +79,19 @@ _SAFE_USER_ERROR_PATTERNS = (
 )
 _GENERIC_USER_ERROR = "The operation failed. Please try again."
 
-_MARKET_REENTRY = (
-    "تعذّر اعتماد المعاينة الحالية. أعد إدخال وقف الخسارة والأهداف. "
-    "إذا تعذّر سعر السوق، يمكنك في الخاص كتابة: يدوي سعر_الدخول وقف_الخسارة الأهداف..."
+_MARKET_REENTRY = "تعذّر اعتماد معاينة MARKET الحالية. أعد معاينة الطلب قبل التأكيد."
+_MARKET_QUOTE_UNAVAILABLE = (
+    "تعذّر جلب سعر لحظي موثوق للسوق المختار. حاول مرة أخرى. "
+    "الإدخال اليدوي متاح للمحلل النشط في محادثته الخاصة: يدوي سعر_الدخول وقف_الخسارة الأهداف..."
 )
+_MARKET_LEVELS_REJECTED = "السعر اللحظي متاح، لكن الوقف أو الأهداف لا تتوافق معه. راجع المستويات قبل إعادة المعاينة."
 _SAFE_PRICES_ERRORS = frozenset({
     "تنسيق السوق: وقف الخسارة ثم الأهداف...",
     "تعذر جلب سعر السوق الحالي.",
     "الإدخال اليدوي متاح فقط لمحلل نشط في محادثته الخاصة.",
     "أدخل: يدوي سعر_الدخول وقف_الخسارة الأهداف...",
     _MARKET_REENTRY,
+    _MARKET_QUOTE_UNAVAILABLE,
     "تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...",
     "لم يتم تحليل أي أهداف صالحة.",
     "Entry and SL must be positive finite Decimals.",
@@ -746,12 +749,17 @@ async def _renew_market_review(update, context, exc):
     draft = context.user_data[DRAFT_KEY]
     draft.pop(_MARKET_REVIEW_KEY, None)
     draft.pop('token', None)
+    failure_text = {
+        "QUOTE_UNAVAILABLE": _MARKET_QUOTE_UNAVAILABLE,
+        "LEVELS_REJECTED": _MARKET_LEVELS_REJECTED,
+    }.get(exc.reason, _MARKET_REENTRY)
     if exc.venue_price is not None:
         service = get_service(context, 'creation_service', CreationService)
         try:
             service.validate_recommendation_data(draft['side'], exc.venue_price, draft['stop_loss'], draft['targets'])
         except RecommendationValidationError:
             log.debug('Market source returned; entered levels need review')
+            failure_text = _MARKET_LEVELS_REJECTED
         else:
             draft['entry'] = exc.venue_price
             _stage_market_terms(draft, _market_actor(update), VENUE)
@@ -759,7 +767,7 @@ async def _renew_market_review(update, context, exc):
             next_state = await show_review_card(update, context)
             return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
     draft.pop('entry', None)
-    await safe_edit_message(update.callback_query, text=_MARKET_REENTRY)
+    await safe_edit_message(update.callback_query, text=failure_text)
     return AWAITING_PRICES
 
 
@@ -796,7 +804,7 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             ))
             entry = live if live is not None else manual
             if entry is None or actor_id is None:
-                raise ValueError(_MARKET_REENTRY)
+                raise ValueError(_MARKET_QUOTE_UNAVAILABLE if entry is None and actor_id is not None else _MARKET_REENTRY)
             creation_service._validate_recommendation_data(draft['side'], entry, stop_loss, targets)
             draft.update(entry=entry, stop_loss=stop_loss, targets=targets)
             _stage_market_terms(draft, actor_id, VENUE if live is not None else MANUAL)
@@ -839,13 +847,13 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 draft['asset'], draft.get('market', 'Futures'), True, allow_coingecko=False,
             ))
             if observed is None or actor_id is None:
-                await message.reply_text(_MARKET_REENTRY)
+                await message.reply_text(_MARKET_QUOTE_UNAVAILABLE if actor_id is not None else _MARKET_REENTRY)
                 return AWAITING_PRICES
             service = get_service(context, 'creation_service', CreationService)
             try:
                 service.validate_recommendation_data(draft['side'], observed, draft['stop_loss'], draft['targets'])
             except RecommendationValidationError:
-                await message.reply_text(_MARKET_REENTRY)
+                await message.reply_text(_MARKET_LEVELS_REJECTED)
                 return AWAITING_PRICES
             draft['entry'] = observed
             _stage_market_terms(draft, actor_id, VENUE)
