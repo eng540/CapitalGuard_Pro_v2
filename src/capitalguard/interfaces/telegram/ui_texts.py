@@ -447,14 +447,21 @@ def _close_reason_of(rec) -> str | None:
             # Actual producers record the final-target close as AUTO_FINAL (lifecycle_service:
             # TP path, native plan path, replay path). AUTO_FINAL alone is never proof: the
             # record's own final-target hit is required either way.
-            if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP', 'AUTO_FINAL') and final_target_hit:
-                reason = 'TARGETS'
+            # Owner 155273494: the recorded reason outranks the stored mode ALWAYS. Only the
+            # explicit manual family renders 'manual'; a documented automatic reason never renders
+            # manual whatever the mode (the is_system gate at lifecycle_service.py:776 predates
+            # AUTO_FINAL/PROFIT_STOP_HIT/TIME_BASED_CLOSE and persists them with mode MANUAL);
+            # a MANUAL mode without a recorded reason claims nothing. No guessing.
+            if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP', 'AUTO_FINAL'):
+                reason = 'TARGETS' if final_target_hit else None
             elif recorded == 'SL_HIT':
                 reason = 'STOP'
-            elif mode == 'MANUAL':
+            elif recorded in ('MANUAL_CLOSE', 'MANUAL', 'MANUAL_PRICE', 'CLOSE'):
                 reason = 'MANUAL'
             else:
-                reason = None  # a terminal close with no documented reason: nothing declared
+                # automatic without an approved display name (PARTIAL_FINAL / PROFIT_STOP_HIT /
+                # TIME_BASED_CLOSE), unknown reasons, and bare modes: nothing declared
+                reason = None
     return reason
 
 

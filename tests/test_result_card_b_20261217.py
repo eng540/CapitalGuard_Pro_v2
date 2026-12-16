@@ -116,7 +116,7 @@ def test_shared_builder_closed_card_is_identical_for_bot_and_channel_and_states_
     import asyncio
     from capitalguard.interfaces.telegram import ui_texts as ui
     from capitalguard.infrastructure.notify.telegram import TelegramNotifier
-    rec = _closed_rec(events=[SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T, event_data={"mode": "MANUAL"})])
+    rec = _closed_rec(events=[SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T, event_data={"mode": "MANUAL", "reason": "MANUAL_CLOSE"})])
     bot_card = asyncio.run(ui.build_trade_card_text(rec, "DemoBot", raise_on_error=True))
     notifier = TelegramNotifier.__new__(TelegramNotifier)  # render path only; no bot or network
     notifier._bot_username = "DemoBot"
@@ -178,7 +178,7 @@ def _dashboard(rec):
 
 def test_close_reason_partial_target_then_manual_close_is_manual_never_all_targets():
     rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
-                              _ev("FINAL_CLOSE", 9, {"mode": "MANUAL"})])
+                              _ev("FINAL_CLOSE", 9, {"mode": "MANUAL", "reason": "MANUAL_CLOSE"})])
     out = _dashboard(rec)
     assert "أُغلقت يدوياً" in out and "كل الأهداف" not in out
 
@@ -201,7 +201,7 @@ def test_close_reason_documented_targets_completion_only():
 def test_close_reason_last_terminal_event_wins_not_fixed_priority():
     # SL recorded first, manual final close later: the last terminal event (manual) is the reason
     rec = _closed_rec(events=[_ev("SL_HIT", 5, {"mode": "AUTO"}),
-                              _ev("FINAL_CLOSE", 9, {"mode": "MANUAL"})])
+                              _ev("FINAL_CLOSE", 9, {"mode": "MANUAL", "reason": "MANUAL_CLOSE"})])
     out = _dashboard(rec)
     assert "أُغلقت يدوياً" in out and "بالوقف" not in out
 
@@ -298,7 +298,7 @@ def test_targets_claim_requires_the_records_own_final_target_hit():
 
 def test_undated_events_order_by_recorded_id_after_dated_ones():
     undated_sl = SimpleNamespace(event_type="SL_HIT", event_timestamp=None, event_data={"mode": "AUTO"}, id=3)
-    manual = _ev("FINAL_CLOSE", 9, {"mode": "MANUAL"}, eid=7)
+    manual = _ev("FINAL_CLOSE", 9, {"mode": "MANUAL", "reason": "MANUAL_CLOSE"}, eid=7)
     out = _dashboard(_closed_rec(events=[manual, undated_sl]))  # list order scrambled on purpose
     assert "أُغلقت يدوياً" in out and "بالوقف" not in out
 
@@ -385,3 +385,85 @@ def test_produced_close_reason_inventory_matches_renderer_knowledge():
             assert rendered_reason(produced, mode, final_hit=False) is None, produced
         else:
             assert got is None, (produced, got)
+
+    # Actual persisted pairs: the is_system gate predates AUTO_FINAL/PROFIT_STOP_HIT/
+    # TIME_BASED_CLOSE, so close_recommendation_async stores them with mode MANUAL.
+    # The meaningful reason wins over the mode: none of them may render as a manual close.
+    for auto_reason in ("AUTO_FINAL", "PROFIT_STOP_HIT", "TIME_BASED_CLOSE"):
+        assert rendered_reason(auto_reason, "MANUAL", final_hit=False) is None, auto_reason
+    # AUTO_FINAL with MANUAL mode and the record's own final-target hit is corroborated completion
+    assert rendered_reason("AUTO_FINAL", "MANUAL", final_hit=True) == "TARGETS"
+    # a bare MANUAL mode with NO recorded reason never claims a manual close (owner 155273494 rule 2)
+    rec = _closed_rec(events=[SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T, id=2,
+                                              event_data={"mode": "MANUAL"})])
+    assert _close_reason_of(rec) is None
+
+
+# --- Independent review round 3 (on 26770d5d): full allocation and malformed evidence ---
+
+def test_full_allocation_takes_no_zero_weight_terminal_row():
+    # owner 155267798 regression (a), actual producer payloads: TP1_HIT/PARTIAL 30 then
+    # TP2_HIT/PARTIAL 70 and an AUTO_FINAL close - the position is fully allocated
+    rec = _orm_recommendation(
+        targets=[{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}],
+        exit_price=D("120"),
+        events=[_orm_event("TP1_HIT", 5, {"price": 110.0, "mode": "AUTO"}),
+                _orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 30.0, "mode": "AUTO"}),
+                _orm_event("TP2_HIT", 8, {"price": 120.0, "mode": "AUTO"}),
+                _orm_event("PARTIAL", 8, {"price": 120.0, "lifecycle_close_percent": 70.0, "mode": "AUTO"}),
+                _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "💚 +17.00%" in out and "مخارج موزونة الحجم" in out  # 30%*10 + 70%*20; never "لا نتيجة"
+    assert "أُغلقت بتحقيق كل الأهداف" in out
+
+
+def test_personal_usertrade_tp_hits_with_amounts_summing_100_yield_the_weighted_result():
+    # owner 155267798 regression (b): the personal UserTrade path seals each TP*_HIT with `amount`
+    from capitalguard.infrastructure.db.models.recommendation import UserTrade, UserTradeStatusEnum
+    from capitalguard.infrastructure.db.models.user_trade_event import UserTradeEvent
+    trade = UserTrade(user_id=1, public_ref="UT-88", asset="BTCUSDT", side="LONG", entry=D("100"),
+                      stop_loss=D("95"), targets=[{"price": "110", "close_percent": 40},
+                                                  {"price": "120", "close_percent": 60}],
+                      status=UserTradeStatusEnum.CLOSED, close_price=D("120"),
+                      pnl_percentage=None, pnl_basis=None, open_size_percent=D("0"), activated_at=T)
+    trade.live_price = None
+    trade.events = [
+        UserTradeEvent(user_trade_id=88, event_type="TP1_HIT", event_timestamp=T,
+                       event_data={"price": "110", "amount": 40.0, "mode": "AUTO"}),
+        UserTradeEvent(user_trade_id=88, event_type="TP2_HIT", event_timestamp=T + timedelta(minutes=5),
+                       event_data={"price": "120", "amount": 60.0, "mode": "AUTO"}),
+        UserTradeEvent(user_trade_id=88, event_type="FINAL_CLOSE", event_timestamp=T + timedelta(minutes=6),
+                       event_data={"price": "120", "reason": "AUTO_FINAL", "mode": "AUTO"}),
+    ]
+    out = _dashboard(trade)
+    assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out  # 40%*10 + 60%*20; never "لا نتيجة"
+    assert "أُغلقت بتحقيق كل الأهداف" in out
+
+
+def test_over_100_allocation_stays_no_result_with_declared_incomplete_basis():
+    # owner 155267798 regression (c): over-allocation is never normalized - PRESERVED negative
+    # control (this also passed on 26770d5d; it guards the boundary, it is not a red/green fix)
+    rec = _orm_recommendation(
+        targets=[{"price": "110", "close_percent": 60}, {"price": "120", "close_percent": 60}],
+        exit_price=D("120"),
+        events=[_orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 60.0, "mode": "AUTO"}),
+                _orm_event("PARTIAL", 8, {"price": 120.0, "lifecycle_close_percent": 60.0, "mode": "AUTO"}),
+                _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "⚪ لا نتيجة قابلة للقياس" in out and "+14.00%" not in out
+
+
+def test_malformed_present_partial_evidence_is_no_result_never_a_substitute():
+    # a PARTIAL row present but with its share missing/unparsable: malformed, not absent
+    rec = _orm_recommendation(
+        targets=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}],
+        exit_price=D("120"),
+        events=[_orm_event("PARTIAL", 5, {"price": 110.0, "mode": "AUTO"}),  # no lifecycle_close_percent
+                _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "⚪ لا نتيجة قابلة للقياس" in out and "+20.00%" not in out  # no derived substitute
+    zero = _orm_recommendation(
+        targets=[{"price": "110", "close_percent": 100}], exit_price=D("110"),
+        events=[_orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 0, "mode": "AUTO"}),
+                _orm_event("FINAL_CLOSE", 9, {"price": 110.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    assert "⚪ لا نتيجة قابلة للقياس" in _dashboard(zero)
