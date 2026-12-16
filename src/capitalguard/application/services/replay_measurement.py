@@ -113,13 +113,19 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     def _bad_price(p: Decimal | None) -> bool:
         return p is not None and (not p.is_finite() or p <= 0)
 
-    invalid_price_seen = _bad_price(entry_ev[2]) or bool(entry_ev[3])
-    entry_price = entry_ev[2] if entry_ev[2] is not None else levels.entry
-    planned_fallback = ["ENTRY"] if entry_ev[2] is None else []
+    # A malformed accepted entry gets no fallback and no planned tag; only a genuinely absent price does.
+    entry_malformed = _bad_price(entry_ev[2]) or bool(entry_ev[3])
+    invalid_price_seen = entry_malformed
+    if entry_malformed:
+        entry_price, planned_fallback = None, []
+    elif entry_ev[2] is None:
+        entry_price, planned_fallback = levels.entry, ["ENTRY"]
+    else:
+        entry_price, planned_fallback = entry_ev[2], []
     hits: dict[int, tuple[datetime | None, Decimal | None]] = {}
     stop_ev = None
     timeline = [{"event": "ENTRY", "time": entry_time.isoformat() if entry_time else None, "price": _price(entry_price),
-                 "planned": entry_ev[2] is None, "minutes_from_start": _minutes(window_start, entry_time)}]
+                 "planned": not entry_malformed and entry_ev[2] is None, "minutes_from_start": _minutes(window_start, entry_time)}]
     after_close: list[str] = []
     closed = False
     for kind, when, price, malformed in evs:
@@ -128,23 +134,30 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             after_close.append(kind)   # P0-2: after a terminal event nothing counts (not in state, not in the accounting)
             continue
         if kind.startswith("TP") and kind[2:].isdigit() and int(kind[2:]) not in hits:
-            if _bad_price(price) or malformed:
+            leg_malformed = _bad_price(price) or malformed
+            if leg_malformed:
                 invalid_price_seen = True   # an explicitly invalid exit price must not enter measured P&L/R
-                price = None
-            if price is None:
-                planned_fallback.append(kind)
-            hits[int(kind[2:])] = (when, price if price is not None else levels.targets[int(kind[2:]) - 1])
-            timeline.append({"event": kind, "time": when.isoformat() if when else None, "price": _price(hits[int(kind[2:])][1]),
-                             "planned": price is None, "minutes_from_entry": _minutes(entry_time, when)})
+                hits[int(kind[2:])] = (when, None)          # malformed leg: no price, no fallback, no planned tag
+            else:
+                if price is None:
+                    planned_fallback.append(kind)           # absent price: the plan supplies it, tagged
+                hits[int(kind[2:])] = (when, price if price is not None else levels.targets[int(kind[2:]) - 1])
+            timeline.append({"event": kind, "time": when.isoformat() if when else None,
+                             "price": None if leg_malformed else _price(hits[int(kind[2:])][1]),
+                             "planned": price is None and not leg_malformed,
+                             "minutes_from_entry": _minutes(entry_time, when)})
         elif kind in {"SL", "SL_HIT", "STOP_LOSS"} and stop_ev is None:
-            if _bad_price(price) or malformed:
+            leg_malformed = _bad_price(price) or malformed
+            if leg_malformed:
                 invalid_price_seen = True
-                price = None
-            if price is None:
-                planned_fallback.append("SL")
-            stop_ev = (when, price if price is not None else levels.stop)
-            timeline.append({"event": "SL", "time": when.isoformat() if when else None, "price": _price(stop_ev[1]),
-                             "planned": price is None,
+                stop_ev = (when, None)
+            else:
+                if price is None:
+                    planned_fallback.append("SL")
+                stop_ev = (when, price if price is not None else levels.stop)
+            timeline.append({"event": "SL", "time": when.isoformat() if when else None,
+                             "price": None if leg_malformed else _price(stop_ev[1]),
+                             "planned": price is None and not leg_malformed,
                              "minutes_from_entry": _minutes(entry_time, when)})
             closed = True
         if levels.targets and len(hits) >= len(levels.targets):

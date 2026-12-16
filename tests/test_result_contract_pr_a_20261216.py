@@ -535,3 +535,31 @@ def test_owner_matrix_discarded_vs_accepted_malformed_prices():
     m = item["measurement"]
     assert m["planned_price_fallback"] == ["TP1"] and m["timeline"][1].get("planned") is True
     assert any(n.startswith("PLANNED_PRICE_FALLBACK:TP1") for n in m["result_contract"]["notes"])
+
+
+# --- Owner 154488243: a malformed accepted leg is never tagged as planned fallback ---
+
+def test_malformed_accepted_legs_carry_no_fallback_price_and_no_planned_marker():
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    for bad in ("abc", "0", "-5", "Infinity", "NaN"):
+        m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, bad)])
+        c = m["result_contract"]
+        assert c["availability"] == "INVALID_VALUE" and c["value"] is None and c["denominator"] == 0, bad
+        assert m["planned_price_fallback"] == [] and all("PLANNED_PRICE_FALLBACK" not in n for n in c["notes"]), bad
+        tp_line = [t for t in m["timeline"] if t["event"] == "TP1"][0]
+        assert tp_line["price"] is None and tp_line["planned"] is False, bad
+        m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, bad), ev("TP1", 5, "110")])
+        c = m["result_contract"]
+        assert c["availability"] == "INVALID_VALUE" and m["planned_price_fallback"] == [], bad
+        assert m["timeline"][0]["price"] is None and m["timeline"][0]["planned"] is False, bad
+        assert all("PLANNED_PRICE_FALLBACK" not in n for n in c["notes"]), bad
+        sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, market=None,
+                              targets=[{"price": 110, "close_percent": 100}])
+        item = {}
+        F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, bad)], {}, "COMPLETED", T)
+        c = item["measurement"]["result_contract"]
+        assert c["availability"] == "INVALID_VALUE" and item["measurement"]["planned_price_fallback"] == [], bad
+    # the absent case keeps its positive marker
+    m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, None)])
+    assert m["planned_price_fallback"] == ["TP1"] and m["timeline"][1]["planned"] is True
