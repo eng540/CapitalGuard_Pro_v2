@@ -182,6 +182,20 @@ def _orm_rev(targets, minutes, kind="RECOMMENDATION_AUDIT_ELIGIBLE"):
     return _orm_event(kind, minutes, {"schema": 1, "terms": {"targets": targets}})
 
 
+def _nhit(idx, price, minutes, eid=None):
+    # actual native scalar writer payload (lifecycle_service staging): TP hit with mode NATIVE_*,
+    # the recorded acceptance revision, exact contract_price text and a float trigger price
+    return _ev(f"TP{idx}_HIT", minutes, {"mode": "NATIVE_LIMIT", "revision": "rev-1",
+                                          "contract_price": price, "price": float(price)}, eid)
+
+
+def _native(**kw):
+    return _closed_rec(native_order_kind="LIMIT", native_acceptance_revision="rev-1", **kw)
+
+
+_T2 = SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}])
+
+
 def _dashboard(rec):
     from capitalguard.interfaces.telegram.ui_texts import _build_status_dashboard
     return _build_status_dashboard(rec)
@@ -201,8 +215,7 @@ def test_close_reason_partial_target_then_stop_is_stop():
 
 
 def test_close_reason_documented_targets_completion_only():
-    rec = _closed_rec(events=[_rev([{"price": "110", "close_percent": 50}], -1), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+    rec = _native(events=[_nhit(1, "110", 5), _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "NATIVE_LIMIT"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
     bare = _closed_rec(events=[_ev("FINAL_CLOSE", 9, {"mode": "AUTO"})])  # no documented reason
     out = _dashboard(bare)
@@ -295,18 +308,11 @@ def test_legacy_repository_row_keeps_stored_basis_and_usertrade_close_price_deri
 
 def test_targets_claim_requires_the_records_own_final_target_hit():
     # contradictory fixture: producer claims final-TP close but only TP1 of 2 ever hit
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
-                                                      {"price": "120", "close_percent": 50}]),
-                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 30}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
-    out = _dashboard(rec)
-    assert "كل الأهداف" not in out
-    # corroborated fixture: TP2 (final) hit before the close
-    rec2 = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
-                                                       {"price": "120", "close_percent": 50}]),
-                       events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 30}),
-                               _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50}),
-                               _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+    rec = _native(targets=_T2, events=[_nhit(1, "110", 5),
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "NATIVE_LIMIT"})])
+    assert "كل الأهداف" not in _dashboard(rec)
+    rec2 = _native(targets=_T2, events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
+                                        _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "NATIVE_LIMIT"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec2)
 
 
@@ -333,7 +339,7 @@ def test_recommendation_partial_events_weight_the_result_and_auto_final_with_fin
                 _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
     out = _dashboard(rec)
     assert "💚 +17.00%" in out  # 30%@110 + 50%@120 + 20%@120 - never the 20.00% last-exit figure
-    assert "مخارج موزونة الحجم" in out and "أُغلقت بتحقيق كل الأهداف" in out
+    assert "مخارج موزونة الحجم" in out and "أُغلقت بتحقيق كل الأهداف" in out  # ORM rows carry the audit revision before the hits
 
 
 def test_auto_final_without_the_final_target_hit_never_claims_all_targets():
@@ -384,17 +390,12 @@ def test_produced_close_reason_inventory_matches_renderer_knowledge():
         assert _close_reason_of(rec) is None, etype
 
     def rendered_reason(reason, mode, final_hit):
-        evs = [_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -5)]
+        evs = []
         if final_hit:
-            evs.append(SimpleNamespace(event_type="TP1_HIT", event_timestamp=T - timedelta(minutes=1), id=0,
-                                       event_data={"price": 110.0, "mode": "AUTO"}))
-            evs.append(SimpleNamespace(event_type="TP2_HIT", event_timestamp=T, id=1,
-                                       event_data={"price": 120.0, "mode": "AUTO"}))
+            evs += [_nhit(1, "110", -2, 1), _nhit(2, "120", -1, 2)]
         evs.append(SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T + timedelta(minutes=1),
-                                   id=2, event_data={"reason": reason, "mode": mode}))
-        rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
-                                                          {"price": "120", "close_percent": 50}]),
-                          events=evs)
+                                   id=3, event_data={"reason": reason, "mode": mode}))
+        rec = _native(targets=_T2, events=evs)
         return _close_reason_of(rec)
 
     for produced, klass in PINNED.items():
@@ -478,6 +479,13 @@ async def test_personal_usertrade_actual_final_target_writer_flow(db_session, mo
     assert [e.event_type for e in stored.events] == ["TP1_HIT", "TP2_HIT"]  # no FINAL_CLOSE is written
     assert str(stored.pnl_percentage) == "16.0000" and stored.pnl_basis == "WEIGHTED_EXITS"
 
+    # the test database is SQLite, which drops tzinfo; production PostgreSQL timestamptz returns aware
+    # datetimes. Restore awareness (UTC) on the loaded rows, in memory only, to mirror production.
+    naive_card = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
+    assert "كل الأهداف" not in naive_card if stored.events[0].event_timestamp.tzinfo is None else True
+    for _e in stored.events:
+        if _e.event_timestamp.tzinfo is None:
+            _e.event_timestamp = _e.event_timestamp.replace(tzinfo=timezone.utc)
     entity = RecommendationRepository._to_entity_from_user_trade(stored)  # the actual read model
     out = _dashboard(entity)
     assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out  # weighted, never "لا نتيجة"
@@ -706,119 +714,185 @@ def test_hit_without_recorded_price_cannot_corroborate():
     assert "كل الأهداف" not in _dashboard(rec)
 
 
-def test_price_bound_final_hit_still_corroborates():
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
-                                                      {"price": "120", "close_percent": 50}]),
-                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
-                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+def test_native_price_bound_final_hit_corroborates():
+    rec = _native(targets=_T2, events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
 
 
-# --- Independent review on 4828aa3e: full current-terms proof after edits (mutable routes) ---
-
-def test_terms_edit_then_partial_recompletion_withholds_claim():
-    # ordinary legacy rec across a terms edit: TP1@110 hit pre-edit, targets edited to [125,130],
-    # only the final hit at current price post-edit: earlier current targets unproven - withhold
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "125", "close_percent": 50},
-                                                      {"price": "130", "close_percent": 50}]),
-                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110"}),
-                              _ev("TP_UPDATED", 6, {"mode": "MANUAL"}),
-                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "130"}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
-    out = _dashboard(rec)
-    assert "كل الأهداف" not in out and "💚 +10.00%" in out  # measured value kept, claim withheld
+def test_native_same_transaction_tie_uses_recorded_flush_order():
+    # the native writer stages the final TP hit and FINAL_CLOSE in one transaction: same instant,
+    # hit written first (lower id) - accepted for the native writer only
+    rec = _native(targets=_T2, events=[_nhit(1, "110", 5, 1), _nhit(2, "120", 9, 2),
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}, 3)])
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
+    flipped = _native(targets=_T2, events=[_nhit(1, "110", 5, 1), _nhit(2, "120", 9, 4),
+                                           _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}, 3)])
+    assert "كل الأهداف" not in _dashboard(flipped)
 
 
-def test_terms_edit_with_audit_amendment_but_no_post_amendment_hits_withholds_claim():
-    # actual marker + audit amendment records, hits only from the old revision: no claim
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "125", "close_percent": 50},
-                                                      {"price": "130", "close_percent": 50}]),
-                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1),
-                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
-                              _ev("TP_UPDATED", 6, {"mode": "MANUAL"}),
-                              _rev([{"price": "125", "close_percent": 50}, {"price": "130", "close_percent": 50}], 6,
-                                   kind="RECOMMENDATION_AUDIT_AMENDED"),
-                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 130.0}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+def test_native_hit_with_other_revision_or_other_contract_price_proves_nothing():
+    other_rev = {"mode": "NATIVE_LIMIT", "revision": "rev-0", "contract_price": "110", "price": 110.0}
+    rec = _native(targets=_T2, events=[_ev("TP1_HIT", 5, other_rev), _nhit(2, "120", 7),
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+    assert "كل الأهداف" not in _dashboard(rec)
+    moved = _native(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                    {"price": "125", "close_percent": 50}]),
+                    events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
+                            _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+    assert "كل الأهداف" not in _dashboard(moved)
+
+
+def test_native_edit_marker_withholds_claim():
+    rec = _native(targets=_T2, events=[_nhit(1, "110", 5), _ev("TP_UPDATED", 6, {"mode": "MANUAL"}), _nhit(2, "120", 7),
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
     assert "كل الأهداف" not in _dashboard(rec)
 
 
-def test_mutable_route_without_audit_revision_evidence_withholds_claim():
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]),
-                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
-                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 120.0}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+def test_ordinary_legacy_recommendation_never_claims_all_targets_value_and_reason_kept():
+    # real legacy payload: float trigger price + mode only; no revision, no share
+    rec = _closed_rec(targets=_T2, events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                                           _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 120.0}),
+                                           _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
     out = _dashboard(rec)
+    assert "كل الأهداف" not in out and "💚 +10.00%" in out
+    manual = _closed_rec(targets=_T2, events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                                              _ev("FINAL_CLOSE", 9, {"reason": "MANUAL_CLOSE", "mode": "MANUAL"})])
+    assert "أُغلقت يدوياً" in _dashboard(manual)  # known non-target reason preserved
+
+
+def test_linked_personal_copy_never_claims_all_targets():
+    # linked copy (mutable terms): source id present; exact string hits are not enough
+    rec = _closed_rec(targets=_T2, record_family="USER_TRADE", close_price=D("120"), source_recommendation_id=5,
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50})])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_unlinked_personal_exact_hits_claim_and_near_miss_or_float_does_not():
+    ok = _closed_rec(targets=_T2, record_family="USER_TRADE", close_price=D("120"), source_recommendation_id=None,
+                     events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+                             _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50})])
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(ok)
+    near = _closed_rec(targets=_T2, record_family="USER_TRADE", close_price=D("120"),
+                       events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110.000000001", "amount": 50}),
+                               _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50})])
+    assert "كل الأهداف" not in _dashboard(near)
+    flt = _closed_rec(targets=_T2, record_family="USER_TRADE", close_price=D("120"),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0, "amount": 50}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50})])
+    assert "كل الأهداف" not in _dashboard(flt)
+
+
+def test_hit_recorded_after_the_first_terminal_is_not_corroboration():
+    rec = _native(targets=_T2, events=[_nhit(1, "110", 5),
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}),
+                                       _nhit(2, "120", 12)])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_two_terminals_conflict_withholds_completion_but_keeps_last_reason_policy():
+    rec = _native(targets=_T2, events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
+                                       _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}),
+                                       _ev("FINAL_CLOSE", 11, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+    assert "كل الأهداف" not in _dashboard(rec)
+    stop = _native(targets=_T2, events=[_nhit(1, "110", 5), _nhit(2, "120", 7),
+                                        _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}),
+                                        _ev("SL_HIT", 11, {"mode": "AUTO", "price": "95"})])
+    assert "كل الأهداف" not in _dashboard(stop) and "بالوقف" in _dashboard(stop)
+
+
+def test_chronology_naive_undated_and_mixed_offset():
+    undated = _native(targets=_T2, events=[_nhit(1, "110", 5),
+                                           SimpleNamespace(event_type="TP2_HIT", event_timestamp=None, id=3,
+                                                           event_data={"mode": "NATIVE_LIMIT", "revision": "rev-1", "contract_price": "120"}),
+                                           _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+    assert "كل الأهداف" not in _dashboard(undated)
+    naive_hit = _nhit(2, "120", 7)
+    naive_hit.event_timestamp = naive_hit.event_timestamp.replace(tzinfo=None)
+    naive = _native(targets=_T2, events=[_nhit(1, "110", 5), naive_hit,
+                                         _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"})])
+    assert "كل الأهداف" not in _dashboard(naive)
+    # a hit at 11:20 UTC written as +03:00 wall time 14:20 is AFTER a 11:10 UTC terminal, however it sorts as text
+    late = _nhit(2, "120", 0)
+    late.event_timestamp = datetime(2026, 12, 17, 14, 20, tzinfo=timezone(timedelta(hours=3)))
+    mixed = _native(targets=_T2, events=[_nhit(1, "110", 5),
+                                         _ev("FINAL_CLOSE", 10, {"reason": "AUTO_FINAL", "mode": "NATIVE_LIMIT"}), late])
+    assert "كل الأهداف" not in _dashboard(mixed)
+
+
+def test_native_orm_recommendation_final_target_payload_shape_claims_and_legacy_orm_does_not():
+    # ORM Recommendation (the actual mapped row type) carrying the native scalar writer's payload
+    # shapes (lifecycle_service native exit staging: TP hit with NATIVE_*, revision, contract_price;
+    # FINAL_CLOSE AUTO_FINAL with the weighted accounting). Payload-shape mirror, not a writer run.
+    tg = [{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}]
+    acct = {"result_basis": "WEIGHTED_EXITS", "weighted_price_return_pct": "17.0000"}
+    native_hit = lambda i, price, m: _orm_event(f"TP{i}_HIT", m, {"mode": "NATIVE_LIMIT", "revision": "rev-1",
+                                                                   "contract_price": price, "price": float(price)})
+    evs = [native_hit(1, "110", 5), native_hit(2, "120", 8),
+           _orm_event("FINAL_CLOSE", 9, {"mode": "NATIVE_LIMIT", "revision": "rev-1", "reason": "AUTO_FINAL", **acct})]
+    rec = _orm_recommendation(native_order_kind="LIMIT", native_acceptance_revision="rev-1", targets=tg,
+                              exit_price=D("120"), events=evs)
+    out = _dashboard(rec)
+    assert "أُغلقت بتحقيق كل الأهداف" in out
+    legacy = _orm_recommendation(targets=tg, exit_price=D("120"), events=[
+        _orm_event("TP1_HIT", 5, {"price": 110.0, "mode": "AUTO"}), _orm_event("TP2_HIT", 8, {"price": 120.0, "mode": "AUTO"}),
+        _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    assert "كل الأهداف" not in _dashboard(legacy)
+
+
+def _audit(minutes, targets, kind="RECOMMENDATION_AUDIT_ELIGIBLE"):
+    # actual audit row shape: exact terms, price AND close_percent per target (recommendation_audit_evidence.py)
+    return _ev(kind, minutes, {"schema": 1, "terms": {"targets": targets}})
+
+
+_TERMS2 = [{"price": "110", "close_percent": "50"}, {"price": "120", "close_percent": "50"}]
+
+
+def _legacy(events):
+    return _closed_rec(targets=_T2, events=events)
+
+
+def _legacy_hits():
+    # actual legacy TP hit payload: float trigger price + mode only
+    return [_ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}), _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 120.0})]
+
+
+FINAL = lambda: _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})
+
+
+def test_legacy_recommendation_audited_current_terms_before_the_hits_claims():
+    out = _dashboard(_legacy([_audit(1, _TERMS2)] + _legacy_hits() + [FINAL()]))
+    assert "أُغلقت بتحقيق كل الأهداف" in out and "💚 +10.00%" in out
+
+
+def test_legacy_recommendation_without_audit_revision_never_claims():
+    out = _dashboard(_legacy(_legacy_hits() + [FINAL()]))
     assert "كل الأهداف" not in out and "💚 +10.00%" in out
 
 
-def test_revision_with_changed_shares_at_same_prices_withholds_claim():
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]),
-                      events=[_rev([{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}], -1),
-                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
-                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 120.0}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
-    assert "كل الأهداف" not in _dashboard(rec)
+def test_legacy_audit_revision_after_the_hit_or_with_other_shares_never_claims():
+    late = _dashboard(_legacy([_audit(6, _TERMS2)] + _legacy_hits() + [FINAL()]))  # revision at 6: TP1 hit (5) predates it
+    assert "كل الأهداف" not in late
+    shares = [{"price": "110", "close_percent": "30"}, {"price": "120", "close_percent": "70"}]
+    assert "كل الأهداف" not in _dashboard(_legacy([_audit(1, shares)] + _legacy_hits() + [FINAL()]))
 
 
-def test_hit_recorded_after_the_terminal_is_not_corroboration():
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]),
-                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1),
-                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"}),
-                              _ev("TP2_HIT", 12, {"mode": "AUTO", "price": 120.0})])
-    assert "كل الأهداف" not in _dashboard(rec)
-
-
-def test_undated_event_makes_ordering_unreliable_and_withholds_claim():
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]),
-                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1),
-                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
-                              SimpleNamespace(event_type="TP2_HIT", event_timestamp=None, id=3,
-                                              event_data={"mode": "AUTO", "price": 120.0}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
-    assert "كل الأهداف" not in _dashboard(rec)
-
-
-def test_exact_text_personal_hit_is_not_tolerance_matched():
-    # personal UserTrade hits are exact str(price): a near-miss string proves nothing
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 100}]),
-                      record_family="USER_TRADE", close_price=D("110"),
-                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110.000000001", "amount": 100})])
-    assert "كل الأهداف" not in _dashboard(rec)
-
-
-def test_linked_personal_stale_final_hit_before_edit_withholds_claim():
-    # linked scalar copy: stale TP2@120 under old terms, SOURCE_TARGETS_UPDATED to final 130,
-    # fresh final hit at 130 but no post-edit hit on target 1: withhold (linked family, no terminal)
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+def test_legacy_actual_terms_edit_payloads_old_hits_never_prove_the_new_terms():
+    # TP_UPDATED marker {mode: MANUAL} carries no terms; AMENDED carries them. Hits recorded under the
+    # old revision (before the amendment) never count; the producer dedups TP hits so none is re-recorded.
+    new_terms = [{"price": "125", "close_percent": "50"}, {"price": "130", "close_percent": "50"}]
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "125", "close_percent": 50},
                                                       {"price": "130", "close_percent": 50}]),
-                      close_price=D("120"),
-                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
-                              _ev("TP2_HIT", 6, {"mode": "AUTO", "price": "120", "amount": 50}),
-                              _ev("SOURCE_TARGETS_UPDATED", 7, {"mode": "MANUAL"}),
-                              _ev("TP2_HIT", 8, {"mode": "AUTO", "price": "130", "amount": 50})])
+                      events=[_audit(1, _TERMS2), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                              _ev("TP_UPDATED", 6, {"mode": "MANUAL"}),
+                              _audit(6, new_terms, "RECOMMENDATION_AUDIT_AMENDED"),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 130.0}), FINAL()])
     assert "كل الأهداف" not in _dashboard(rec)
 
 
-def test_precision_tolerant_price_match_keeps_genuine_completion():
-    # a Recommendation serializes the hit price through float: a genuine high-precision match
-    # must not be suppressed by exact-string comparison
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "45000.12345678", "close_percent": 100}]),
-                      events=[_rev([{"price": "45000.12345678", "close_percent": 100}], -1), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": float("45000.12345678")}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
-    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
-
-
-def test_first_terminal_freezes_evidence_even_with_a_later_second_terminal():
-    # FINAL_CLOSE (AUTO_FINAL) then a later MANUAL_CLOSE-less repeat terminal: a hit between the two
-    # terminals must not corroborate the first close
-    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
-                                                      {"price": "120", "close_percent": 50}]),
-                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1),
-                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
-                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"}),
-                              _ev("TP2_HIT", 10, {"mode": "AUTO", "price": 120.0}),
-                              _ev("FINAL_CLOSE", 11, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
-    assert "كل الأهداف" not in _dashboard(rec)
+def test_legacy_audited_hit_after_first_terminal_or_two_terminals_never_claims():
+    after = _legacy([_audit(1, _TERMS2), _legacy_hits()[0], FINAL(), _ev("TP2_HIT", 12, {"mode": "AUTO", "price": 120.0})])
+    assert "كل الأهداف" not in _dashboard(after)
+    two = _legacy([_audit(1, _TERMS2)] + _legacy_hits() + [FINAL(), _ev("FINAL_CLOSE", 11, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+    assert "كل الأهداف" not in _dashboard(two)
