@@ -116,7 +116,7 @@ def test_shared_builder_closed_card_is_identical_for_bot_and_channel_and_states_
     import asyncio
     from capitalguard.interfaces.telegram import ui_texts as ui
     from capitalguard.infrastructure.notify.telegram import TelegramNotifier
-    rec = _closed_rec(events=[SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T)])
+    rec = _closed_rec(events=[SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T, event_data={"mode": "MANUAL"})])
     bot_card = asyncio.run(ui.build_trade_card_text(rec, "DemoBot", raise_on_error=True))
     notifier = TelegramNotifier.__new__(TelegramNotifier)  # render path only; no bot or network
     notifier._bot_username = "DemoBot"
@@ -151,3 +151,76 @@ def test_stored_and_measurement_models_share_one_renderer_semantics():
                                       exit_price=D(110), close_reason="MANUAL", market="Futures")
     text = render_result_card(stored)
     assert "الربح/الخسارة: <code>+10.00%</code>" in text and "مخارج موزونة الحجم" in text
+
+
+def test_closed_channel_card_targets_are_fixed_arabic_numbered_lines_with_shares():
+    import asyncio
+    from capitalguard.interfaces.telegram import ui_texts as ui
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "120", "close_percent": 50}]))
+    card = asyncio.run(ui.build_trade_card_text(rec, "DemoBot", raise_on_error=True))
+    assert "🎯 <b>الأهداف</b>" in card
+    assert "TP1: 110.000 · الحصة 50%" in card and "TP2: 120.000 · الحصة 50%" in card
+    assert "allocated" not in card and "🎯 <b>TARGETS</b>" not in card  # no English target text on the shared card
+
+
+# --- Owner review 154962721: close-reason truth and model-only card value ---
+
+def _ev(event_type, minutes, data=None, eid=None):
+    return SimpleNamespace(event_type=event_type, event_timestamp=T + timedelta(minutes=minutes),
+                           event_data=data or {}, id=eid)
+
+
+def _dashboard(rec):
+    from capitalguard.interfaces.telegram.ui_texts import _build_status_dashboard
+    return _build_status_dashboard(rec)
+
+
+def test_close_reason_partial_target_then_manual_close_is_manual_never_all_targets():
+    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO"}),
+                              _ev("FINAL_CLOSE", 9, {"mode": "MANUAL"})])
+    out = _dashboard(rec)
+    assert "أُغلقت يدوياً" in out and "كل الأهداف" not in out
+
+
+def test_close_reason_partial_target_then_stop_is_stop():
+    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO"}),
+                              _ev("SL_HIT", 9, {"mode": "AUTO", "price": "95"})])
+    assert "أُغلق المتبقي بالوقف" in _dashboard(rec)
+
+
+def test_close_reason_documented_targets_completion_only():
+    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO"}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
+    bare = _closed_rec(events=[_ev("FINAL_CLOSE", 9, {"mode": "AUTO"})])  # no documented reason
+    out = _dashboard(bare)
+    assert "كل الأهداف" not in out and "يدوياً" not in out and "بالوقف" not in out
+
+
+def test_close_reason_last_terminal_event_wins_not_fixed_priority():
+    # SL recorded first, manual final close later: the last terminal event (manual) is the reason
+    rec = _closed_rec(events=[_ev("SL_HIT", 5, {"mode": "AUTO"}),
+                              _ev("FINAL_CLOSE", 9, {"mode": "MANUAL"})])
+    out = _dashboard(rec)
+    assert "أُغلقت يدوياً" in out and "بالوقف" not in out
+
+
+def test_no_terminal_event_declares_no_reason():
+    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "عائد سعري · مخارج موزونة الحجم)" in out  # basis only, no reason segment
+
+
+def test_closed_card_displays_the_model_value_and_no_result_is_explicit():
+    rec = _closed_rec()  # stored pnl_percentage 10
+    assert "💚 +10.00%" in _dashboard(rec)
+    noresult = _closed_rec(pnl_percentage=None, pnl_basis=None, exit_price=None)
+    out = _dashboard(noresult)
+    assert "⚪ لا نتيجة قابلة للقياس" in out and "0.00%" not in out
+
+
+def test_missing_stored_result_is_computed_in_core_with_declared_basis():
+    rec = _closed_rec(pnl_percentage=None, pnl_basis=None, exit_price=D(110))  # entry 100 LONG
+    out = _dashboard(rec)
+    assert "💚 +10.00%" in out and "سجل قديم بآخر خروج" in out  # Core-computed, basis declared

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from html import escape
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from capitalguard.interfaces.telegram.leverage_text import valid_leverage
 
 _STATUS = {
@@ -96,8 +96,9 @@ def measurement_card(m: Mapping[str, Any], *, header: str | None = None, series_
 
 
 def render_result_card(model: Mapping[str, Any]) -> str:
-    """Arabic Telegram rendering of the Core result-card model. Bot and channel render the same model;
-    the channel variant drops the private provenance lines (model['privacy'])."""
+    """Arabic Telegram rendering of the Core result-card model. One renderer for every surface:
+    there is no channel variant and no line dropping - the simulation card this renders is a
+    private surface, and model['privacy'] records that marking only."""
     lines = [model["series_label"] and f"السلسلة: {escape(model['series_label'])}"] if model.get("series_label") else []
     lines = ([model.get("header")] if model.get("header") else []) + lines
     status = model["lifecycle"]

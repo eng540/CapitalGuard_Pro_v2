@@ -411,16 +411,39 @@ def _recorded_plan_basis_line(rec) -> str:
 # and the analyst-ledger termination set (analyst_discovery_service.py:115).
 _PRE_ENTRY_TERMINAL_EVENTS = frozenset({'PENDING_CANCELLED', 'INVALIDATED', 'REVERSED_BEFORE_ENTRY'})
 
-_CLOSE_REASON_EVENTS = (("SL_HIT", "STOP"), ("TP", "TARGETS"), ("TARGET", "TARGETS"), ("FINAL_CLOSE", "MANUAL"))
+def _terminal_event_sort_key(event):
+    ts = _get_attr(event, 'event_timestamp')
+    if isinstance(ts, datetime):
+        ts = ts.replace(tzinfo=None)
+    else:
+        ts = datetime.min
+    return (ts, _get_attr(event, 'id') or 0)
 
 
 def _close_reason_of(rec) -> str | None:
-    """The recorded reason the trade ended, from its own events only; None when nothing documents it."""
-    types = [str(_get_attr(e, 'event_type') or '').upper() for e in (getattr(rec, 'events', None) or ())]
-    for needle, reason in _CLOSE_REASON_EVENTS:
-        if any(needle in t for t in types):
-            return reason
-    return None
+    """The recorded reason the trade ended: from the LAST terminal event (SL_HIT / FINAL_CLOSE) in
+    actual recorded order only. Partial target hits are never a close reason; 'all targets' is said
+    only with recorded completion evidence in the FINAL_CLOSE payload; anything undocumented stays
+    undeclared (None) - never guessed from priority or substrings."""
+    events = sorted((getattr(rec, 'events', None) or ()), key=_terminal_event_sort_key)
+    reason = None
+    for event in events:
+        etype = str(_get_attr(event, 'event_type') or '').upper()
+        if etype == 'SL_HIT':
+            reason = 'STOP'
+        elif etype == 'FINAL_CLOSE':
+            data = getattr(event, 'event_data', None) or {}
+            recorded = str(data.get('reason') or '').upper()
+            mode = str(data.get('mode') or '').upper()
+            if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP'):
+                reason = 'TARGETS'  # documented completion of the targets in the record itself
+            elif recorded == 'SL_HIT':
+                reason = 'STOP'
+            elif mode == 'MANUAL':
+                reason = 'MANUAL'
+            else:
+                reason = None  # a terminal close with no documented reason: nothing declared
+    return reason
 
 
 
@@ -484,19 +507,22 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
         if status_str == "CLOSED":
             # PR B: the closed result comes from the single Core stored-result card model (A1 basis),
             # identical for the bot and the channel. Breakeven is a value; no result is never a 0.
+            # PR B (owner review 154962721): the displayed value is the Core model's value alone.
+            # A missing stored result is computed in Core with its declared basis, or stated as
+            # NO_RESULT - calculate_real_pnl (interface arithmetic) never feeds this card.
             from capitalguard.application.services.result_card_service import stored_result_card_model
-            pnl_data = calculate_real_pnl(rec)
             model = stored_result_card_model(
-                pnl_percentage=_get_attr(rec, 'pnl_percentage', pnl_data['total_pnl']),
+                pnl_percentage=_get_attr(rec, 'pnl_percentage', None),
                 pnl_basis=_get_attr(rec, 'pnl_basis', None),
                 exit_price=_get_attr(rec, 'exit_price', None),
-                close_reason=_close_reason_of(rec), market=_get_attr(rec, 'market', None))
+                close_reason=_close_reason_of(rec), market=_get_attr(rec, 'market', None),
+                entry=_get_attr(rec, 'entry', None), side=_get_attr(rec, 'side', None))
             exit_price = _to_decimal(_get_attr(rec, 'exit_price'))
             exit_text = f"<code>{_format_price_clean(exit_price)}</code>" if exit_price > 0 else "⚪ غير متاح"
             duration = _calculate_duration(rec)
             dur_str = f" | ⏱️ {duration}" if duration else ""
             if model["availability"] == "MEASURED":
-                result_line = f"Result: <b>{_format_pnl_display(pnl_data['total_pnl'])}</b> (عائد سعري · {model['basis_ar']}"
+                result_line = f"Result: <b>{_format_pnl_display(float(Decimal(model['value'])))}</b> (عائد سعري · {model['basis_ar']}"
                 result_line += f" · {model['close_reason_ar']})" if model.get("close_reason_ar") else ")"
             else:
                 result_line = f"Result: ⚪ {model['availability_ar']}"
@@ -566,7 +592,7 @@ def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
                     try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
                     except ValueError as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
         
-        lines = ["🎯 <b>الأهداف المخططة</b>" if planned else "🎯 <b>TARGETS</b>"]
+        lines = ["🎯 <b>الأهداف المخططة</b>" if planned else "🎯 <b>الأهداف</b>"]
         for i, t in enumerate(t_list, 1):
             raw_price = t.get('price') if isinstance(t, dict) else _get_attr(t, 'price')
             price = _to_decimal(raw_price)
@@ -583,7 +609,7 @@ def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
                 pct_label = format(close_pct, "f")
                 if "." in pct_label:
                     pct_label = pct_label.rstrip("0").rstrip(".")
-                tag = f" ({pct_label}% allocated)"
+                tag = f" · الحصة {pct_label}%"
             
             if planned:
                 p_fmt = f"<code>{_plan_decimal_text(price)}</code>" if price > 0 else "غير متاح"

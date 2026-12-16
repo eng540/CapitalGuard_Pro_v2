@@ -76,7 +76,7 @@ def test_loose_final_close_does_not_count_as_plan_basis():
 def test_plain_scalar_card_preserves_current_display():
     card = render(_rec())
     assert "Entry: <code>100.000</code>" in card and "Risk: -5.00%" in card
-    assert "🎯 <b>TARGETS</b>" in card and "50% allocated" in card
+    assert "🎯 <b>الأهداف</b>" in card and "الحصة 50%" in card
     assert "الدخول المخطّط" not in card
 
 

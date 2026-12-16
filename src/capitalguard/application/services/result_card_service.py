@@ -141,9 +141,12 @@ def measurement_card_model(measurement: Mapping[str, Any], *, shares: Optional[S
 
 def stored_result_card_model(*, pnl_percentage: Any, pnl_basis: Optional[str], exit_price: Any,
                              close_reason: Optional[str], market: Optional[str],
-                             activated: bool = True) -> dict:
+                             activated: bool = True, entry: Any = None, side: Any = None) -> dict:
     """The same card model for a stored closed trade (live/UserTrade record): the A1 stored basis,
-    never a 'net' label, and breakeven is a real value."""
+    never a 'net' label, and breakeven is a real value. When no result is stored, the value is
+    computed here in Core from the stored entry/exit prices with the legacy last-exit basis
+    declared - never by interface arithmetic - and when even that is impossible the card says
+    NO_RESULT explicitly."""
     from decimal import Decimal, InvalidOperation
 
     value = None
@@ -151,6 +154,17 @@ def stored_result_card_model(*, pnl_percentage: Any, pnl_basis: Optional[str], e
         value = None if pnl_percentage is None else str(Decimal(str(pnl_percentage)).quantize(Decimal("0.01")))
     except (InvalidOperation, ValueError):
         value = None
+    derived = False
+    if value is None and entry not in (None, "", 0) and exit_price not in (None, "", 0) and side:
+        from capitalguard.domain.financial_metrics import price_return_pct
+        try:
+            side_value = getattr(side, "value", side)
+            computed = price_return_pct(Decimal(str(entry)), Decimal(str(exit_price)), side_value, strict=True)
+        except (InvalidOperation, ValueError, TypeError):
+            computed = None
+        if computed is not None:
+            value = str(computed.quantize(Decimal("0.01")))
+            derived = True
     if not activated:
         availability = "NOT_ENTERED"
     elif value is None:
@@ -171,6 +185,7 @@ def stored_result_card_model(*, pnl_percentage: Any, pnl_basis: Optional[str], e
         "close_reason_ar": _CLOSE_REASON_AR.get(str(close_reason or ""), None),
         "exit_price": None if exit_price in (None, "", 0) else str(exit_price),
         "market": market,
+        "derived_from_stored_prices": derived,
         "warnings": [] if availability == "MEASURED" else ["لا نتيجة مسجلة لهذه الصفقة."],
-        "notes": [],
+        "notes": ["القيمة محسوبة في Core من سعري الدخول والخروج المسجلين بأساس آخر خروج."] if derived else [],
     }

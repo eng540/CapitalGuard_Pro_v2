@@ -81,9 +81,12 @@ describe("Workspace R4.1 live read model", () => {
 
   it("states an empty denominator when the contract has no measured result", () => {
     const data = queryState.data as { performance: Record<string, unknown> };
+    // legacy 0% values are present in the payload but must never surface once the contract exists
     data.performance = { total_pnl_pct: 0, win_rate_pct: 0, result_contract: { value: null, availability: "NO_RESULT", denominator: 0, not_capital_return: true, basis_mix: { WEIGHTED_EXITS: 0, LEGACY_LAST_EXIT: 0, EXITS_INCOMPLETE: 0 }, excluded: {}, counts: { winning: 0, losing: 0, breakeven: 0 }, win_rate_pct: { value: null, numerator: 0, denominator: 0 } } };
     render(<Workspace />);
     expect(screen.getByText("لا نتيجة مقاسة بعد؛ المقام صفر صفقة مفعلة مغلقة.")).toBeTruthy();
+    expect(screen.getAllByText(/لا نتيجة/).length).toBeGreaterThanOrEqual(3); // section + both KPI cards
+    expect(screen.queryByText(/0%/)).toBeNull(); // no bare percentage without a real denominator
   });
 
   it("renders Core-backed lifecycle alerts and timeline events", () => {

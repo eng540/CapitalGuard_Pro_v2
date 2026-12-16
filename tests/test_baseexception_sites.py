@@ -34,7 +34,7 @@ def test_ui_texts_targets_block_propagates_baseexception(exc):
 
 def test_ui_texts_targets_block_keeps_ordinary_swallow():
     out = ui_texts._build_targets_block(_rec_with_event("TP_HIT"))  # no digits: int('') ValueError swallowed
-    assert "TARGETS" in out
+    assert "الأهداف" in out
 
 
 # ---- management_handlers ----
