@@ -238,6 +238,35 @@ _HEADER = re.compile(r"(?:(?:#?\w+)\s+(?:LONG|SHORT)\s+)?"
 _PIPE = re.compile(r"[|｜│]")
 _DISPLAY_HEADER = re.compile(rf"#?\w+\s+(?P<market>{_MARKET_TOKEN.pattern})", re.I)
 _SIDE_TOKEN = re.compile(r"LONG|SHORT", re.I)
+_TYPED_DRAFT_HEADER = re.compile(
+    rf"#?\w+\s+(?:LONG|SHORT)\s+(?:{_MARKET_TOKEN.pattern})\s+(?:{_ORDER_TOKEN.pattern})", re.I,
+)
+_DRAFT_PIPE_FIELD = re.compile(r"(?:entry\s*\d*|stop(?:\s*loss)?|sl|tp\s*\d*|targets?)\s*[:：]\s*\S.*", re.I)
+
+
+def typed_draft_reader_text(text: str) -> str:
+    """Canonical whitespace for the explicit one-line analyst template only.
+
+    This is not a signal classifier or a parser of financial values. Leave
+    unknown tails, free-form posts and multi-line text untouched.
+    """
+    if len(text.splitlines()) != 1 or '\n' in text or '\r' in text:
+        return text
+    parts = [part.strip() for part in _PIPE.split(text)]
+    if len(parts) < 2:
+        return text
+    if _TYPED_DRAFT_HEADER.fullmatch(parts[0]):
+        heading, fields = parts[0], parts[1:]
+    elif (len(parts) >= 4 and (market := _DISPLAY_HEADER.fullmatch(parts[0]))
+          and _SIDE_TOKEN.fullmatch(parts[1]) and _ORDER_TOKEN.fullmatch(parts[2])):
+        symbol = parts[0][:market.start('market')].rstrip()
+        heading, fields = f"{symbol} {parts[1]} {market['market']} {parts[2]}", parts[3:]
+    else:
+        return text
+    if not all(_DRAFT_PIPE_FIELD.fullmatch(part) or _MARKET_LABEL.fullmatch(part) or _ORDER_LABEL.fullmatch(part)
+               for part in fields):
+        return text
+    return '\n'.join((heading, *fields))
 
 
 def _selector_segments(line: str):

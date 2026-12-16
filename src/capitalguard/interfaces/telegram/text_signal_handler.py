@@ -530,6 +530,13 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
 
 # ---------- the one verified read ----------
 
+# Log vocabulary is fixed locally, never the model response or the draft text.
+_PREVIEW_READER_REASONS = frozenset({
+    "AI_NOT_CONFIGURED", "AI_NO_SIGNAL", "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED",
+    "AI_DEADLINE", "AI_MALFORMED_OUTPUT", "AI_MULTIPLE_SIGNALS", "AI_UNUSABLE_DATA",
+    "SINGLE_TRUTH_PENDING", "SINGLE_TRUTH_READER_DISABLED", "SINGLE_TRUTH_UNREADABLE", "SINGLE_TRUTH_REVIEW",
+})
+
 async def read_signal_text(raw_text: str, user_id: int):
     """The same verified reader the historical path uses (SINGLE_TRUTH honored). Returns a
     RoutingDecision, or None when the reader is not configured and the caller must delegate
@@ -599,19 +606,28 @@ async def _resolve_market_entry(raw_text: str, message_date, asset: Optional[str
 async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optional[int], message_date) -> Optional[Dict[str, Any]]:
     """Read + build the preview state. None => not previewable (caller delegates to the
     historical path's honest states)."""
-    decision = await read_signal_text(raw_text, user_id)
+    from capitalguard.application.services.signal_text_facts import (
+        close_stop, entry_zone, explicit_market_and_order_type, typed_draft_reader_text,
+    )
+    reader_text = typed_draft_reader_text(raw_text)
+    layout = "pipe_template" if reader_text != raw_text else "as_received"
+    decision = await read_signal_text(reader_text, user_id)
     if not _readable(decision):
+        failure = getattr(decision, "failure_class", None)
+        reason = (failure if isinstance(failure, str) and failure in _PREVIEW_READER_REASONS else
+                  "NO_READER_DECISION" if decision is None else "UNREADABLE_READER_DECISION")
+        log.info("text-signal reader message_id=%s layout=%s result=%s", message_id, layout, reason)
         return None
-    from capitalguard.application.services.signal_text_facts import close_stop, entry_zone, explicit_market_and_order_type
+    log.info("text-signal reader message_id=%s layout=%s result=PREVIEWABLE", message_id, layout)
     from capitalguard.application.services.stop_close_evidence import stop_line_close_frames
 
     data = dict(decision.data or {})
     # Only source-proven selectors can drive the draft, even if the reader suggests others.
     data["market"], stated_order_type = explicit_market_and_order_type(raw_text)
-    if not (data.get("entry_terms") or data.get("entry_high")) and entry_zone(raw_text):
+    if not (data.get("entry_terms") or data.get("entry_high")) and entry_zone(reader_text):
         data["entry_unread"] = True  # A source range does not permit release of its scalar projection.
-    stated_close = close_stop(raw_text)
-    if not data.get("stop_close") and (stop_line_close_frames(raw_text) or stated_close):
+    stated_close = close_stop(reader_text)
+    if not data.get("stop_close") and (stop_line_close_frames(reader_text) or stated_close):
         data["stop_condition_unread"] = True  # Flag source evidence; never invent a timeframe for the model.
     if data.get("stop_close") and stated_close and stated_close["price"] == data.get("stop_loss"):
         data["stop_direction"] = stated_close["direction"]
@@ -655,20 +671,30 @@ async def try_text_signal_preview_for_analyst(update: Update, context: ContextTy
     """The Flow A fork, called from unrecognized_text.reply_if_unhandled. True = the update was
     consumed (preview shown or an honest reply sent); False = delegate to the historical path.
     Fails CLOSED: any error means False, so non-analysts and error paths keep today's behavior."""
+    message = update.message
+    message_id = getattr(message, "message_id", None)
+    update_id = getattr(update, "update_id", None)
+    phase = "role"
     try:
         db_user = _resolve_db_user(update)
         if not _is_analyst_user(update, db_user):
-            return False
-        message = update.message
-        raw_text = (message.text or "").strip()
-        preview = await build_preview_from_text(raw_text, db_user.id, message.message_id, message.date)
-        if preview is None:
-            return False  # unreadable / reader not configured: historical honest states handle it
-        await send_creation_preview(message, context, preview)
-        return True
+            reason = "ROLE_NOT_RESOLVED" if db_user is None else "ROLE_NOT_ANALYST"
+        else:
+            phase = "read"
+            raw_text = (message.text or "").strip()
+            preview = await build_preview_from_text(raw_text, db_user.id, message_id, message.date)
+            if preview is None:
+                reason = "READER_NOT_PREVIEWABLE"
+            else:
+                phase = "send"
+                await send_creation_preview(message, context, preview)
+                log.info("text-signal route update_id=%s message_id=%s result=PREVIEW_SENT", update_id, message_id)
+                return True
+        log.info("text-signal route update_id=%s message_id=%s result=%s", update_id, message_id, reason)
     except Exception as exc:
-        log.warning("text-signal preview failed: error_type=%s", type(exc).__name__)
-        return False
+        log.warning("text-signal route update_id=%s message_id=%s result=ERROR phase=%s error_type=%s",
+                    update_id, message_id, phase, type(exc).__name__)
+    return False
 
 
 # ---------- callback handlers (group 1; the approve entry point lives in conversation_handlers) ----------

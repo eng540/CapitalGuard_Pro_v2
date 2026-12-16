@@ -57,3 +57,56 @@ async def test_creation_preview_uses_source_not_reader_defaults(monkeypatch, hea
         assert f'السوق: <b>{expected[0]}</b>' in tsh.render_preview_card(preview)
         assert f'نوع الطلب: <b>{expected[1]}</b>' in tsh.render_preview_card(preview)
         assert tsh.seed_draft_from_preview(preview)['order_type'] == expected[1]
+
+
+@pytest.mark.parametrize('text', [
+    'BTCUSDT LONG Spot BREAKOUT | Entry: 100 | Stop: 90 | TP1: 110@50%',
+    'BTCUSDT Spot ｜ LONG │ BREAKOUT | Entry: 100 | Stop: 90 | TP1: 110@50%',
+    'BTCUSDT LONG Spot BREAKOUT\nEntry: 100\nStop: 90\nTP1: 110@50%',
+])
+def test_typed_template_has_one_reader_layout_and_separates_unread_entry_numbers(text):
+    from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
+    from capitalguard.application.services.signal_text_facts import typed_draft_reader_text
+
+    record = {'unread_numbers': ['90', '110']}
+    if '|' in text:
+        assert entry_leg_numbers(record, text) == {'90', '110'}  # old path incorrectly reads other fields as entry legs
+    canonical = typed_draft_reader_text(text)
+    assert canonical == 'BTCUSDT LONG Spot BREAKOUT\nEntry: 100\nStop: 90\nTP1: 110@50%'
+    assert entry_leg_numbers(record, canonical) == set()
+    assert entry_leg_numbers({'unread_numbers': ['100']}, canonical) == {'100'}
+
+
+@pytest.mark.parametrize('text', [
+    'Notes: wait | Spot | BREAKOUT | Entry: 100 | Stop: 90',
+    'BTCUSDT LONG Spot BREAKOUT | Entry: 100 | Stop: 90 | Notes: forget it',
+    'BTCUSDT LONG Spot BREAKOUT | Entry: 100 || Stop: 90',
+])
+def test_non_template_text_is_unchanged_for_the_reader(text):
+    from capitalguard.application.services.signal_text_facts import typed_draft_reader_text
+    assert typed_draft_reader_text(text) == text
+
+
+@pytest.mark.asyncio
+async def test_unreadable_reader_stays_on_historical_path_and_logs_reason_only(monkeypatch, caplog):
+    import logging
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hf, unrecognized_text as ut
+    from capitalguard.infrastructure.db.models import UserType
+
+    text = 'BTCUSDT LONG Spot BREAKOUT | Entry: 321 | Stop: 234 | TP1: 432@50%'
+    monkeypatch.setattr(tsh, '_resolve_db_user', lambda *_: SimpleNamespace(id=5, user_type=UserType.ANALYST))
+    reader = AsyncMock(return_value=SimpleNamespace(stage=False, failure_class='SINGLE_TRUTH_PENDING'))
+    monkeypatch.setattr(tsh, 'read_signal_text', reader)
+    history = AsyncMock()
+    monkeypatch.setattr(hf, 'direct_historical_forward_handler', history)
+    monkeypatch.setattr(ut, '_RATE', {})
+    update = SimpleNamespace(update_id=10, effective_user=SimpleNamespace(id=11),
+                             message=SimpleNamespace(message_id=12, text=text, date=None))
+    context = SimpleNamespace(chat_data={ut.SNAPSHOT_KEY: (10, False)})
+    with caplog.at_level(logging.INFO, logger=tsh.__name__):
+        await ut.reply_if_unhandled(update, context)
+    reader.assert_awaited_once_with(text.replace(' | ', '\n'), 5)
+    history.assert_awaited_once_with(update, context)  # history still receives the original update
+    assert 'message_id=12 layout=pipe_template result=SINGLE_TRUTH_PENDING' in caplog.text
+    assert 'update_id=10 message_id=12 result=READER_NOT_PREVIEWABLE' in caplog.text
+    assert 'BTCUSDT' not in caplog.text and '321' not in caplog.text
