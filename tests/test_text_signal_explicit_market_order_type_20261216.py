@@ -10,6 +10,13 @@ from capitalguard.interfaces.telegram import text_signal_handler as tsh
 
 @pytest.mark.parametrize('text, expected', [
     ('BTCUSDT LONG Spot BREAKOUT', ('Spot', 'BREAKOUT')),
+    ('BTCUSDT LONG Spot BREAKOUT | Entry: 43898 | Stop: 43410 | TP1: 43960@50% | TP2: 44442@50%', ('Spot', 'BREAKOUT')),
+    ('BTCUSDT Spot | LONG | BREAKOUT\nEntry: 43898', ('Spot', 'BREAKOUT')),
+    ('BTCUSDT Spot ｜ LONG ｜ BREAKOUT', ('Spot', 'BREAKOUT')),
+    ('Market: Spot | Order type: BREAKOUT', ('Spot', 'BREAKOUT')),
+    ('BTCUSDT LONG Spot BREAKOUT | Market: Futures | Order: LIMIT', (None, None)),
+    ('Notes: something | Spot | BREAKOUT', (None, None)),
+    ('Notes: something | Market: Spot | Order: BREAKOUT', (None, None)),
     ('Spot STOP_MARKET', ('Spot', 'STOP_MARKET')),
     ('Market: Spot\nOrder type: stop market', ('Spot', 'STOP_MARKET')),
     ('market: Spot\norder_type: stop-market', ('Spot', 'STOP_MARKET')),

@@ -235,12 +235,30 @@ _ORDER_TOKEN = re.compile(r"stop[ _-]+market|limit|market|breakout|ستوب +م�
 _HEADER = re.compile(r"(?:(?:#?\w+)\s+(?:LONG|SHORT)\s+)?"
                      rf"(?P<market>{_MARKET_TOKEN.pattern})\s+(?P<order>{_ORDER_TOKEN.pattern})", re.I)
 
+_PIPE = re.compile(r"[|｜│]")
+_DISPLAY_HEADER = re.compile(rf"#?\w+\s+(?P<market>{_MARKET_TOKEN.pattern})", re.I)
+_SIDE_TOKEN = re.compile(r"LONG|SHORT", re.I)
+
+
+def _selector_segments(line: str):
+    parts = [field.strip() for field in _PIPE.split(line)]
+    if len(parts) == 1:
+        return parts
+    if _HEADER.fullmatch(parts[0]) or _MARKET_LABEL.fullmatch(parts[0]) or _ORDER_LABEL.fullmatch(parts[0]):
+        head, tail = parts[:1], parts[1:]
+    elif len(parts) >= 3 and (market := _DISPLAY_HEADER.fullmatch(parts[0])) and (
+            _SIDE_TOKEN.fullmatch(parts[1]) and _ORDER_TOKEN.fullmatch(parts[2])):
+        # The printed compact form: BTCUSDT Spot | LONG | BREAKOUT.
+        head, tail = [market['market'], parts[2]], parts[3:]
+    else:
+        return [line]  # do not turn loose words in prose into selectors
+    return [*head, *(field for field in tail if _MARKET_LABEL.fullmatch(field) or _ORDER_LABEL.fullmatch(field))]
+
 
 def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[str]]:
-    """Read labeled lines or a compact market/order header; conflicts stay unset."""
+    """Read explicit selectors in multiline and pipe-delimited analyst drafts."""
     markets, orders = set(), set()
-    for line in text.splitlines():
-        line = line.strip()
+    for line in (segment for line in text.splitlines() for segment in _selector_segments(line.strip())):
         header = _HEADER.fullmatch(line)
         market_label, order_label = _MARKET_LABEL.fullmatch(line), _ORDER_LABEL.fullmatch(line)
         m = header['market'] if header else market_label[1] if market_label else line

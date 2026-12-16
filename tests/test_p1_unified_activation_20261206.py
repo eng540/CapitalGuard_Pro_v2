@@ -291,7 +291,8 @@ async def test_rolled_back_enclosing_savepoint_discards_handoff(registry, monkey
 
 
 @pytest.mark.parametrize('preselected', [False, True])
-async def test_paper_breakout_review_never_delivers_to_active_channels(registry, monkeypatch, preselected):
+@pytest.mark.parametrize('inline_text', [False, True])
+async def test_paper_breakout_review_never_delivers_to_active_channels(registry, monkeypatch, preselected, inline_text):
     from capitalguard.interfaces.telegram import conversation_handlers as ch
 
     session = registry()
@@ -308,6 +309,22 @@ async def test_paper_breakout_review_never_delivers_to_active_channels(registry,
     target = {'price': Decimal('110'), 'close_percent': 50}
     draft = dict(PAYLOAD, market='Spot', order_type='BREAKOUT', token=token,
                  input_mode='text_signal', targets=[target])
+    if inline_text:
+        from capitalguard.interfaces.telegram import text_signal_handler as tsh
+        parsed = types.SimpleNamespace(stage='READ', data={
+            'asset': 'BTCUSDT', 'side': 'LONG', 'entry': Decimal('100'), 'stop_loss': Decimal('90'),
+            'targets': [target, {'price': Decimal('120'), 'close_percent': 50}],
+            'market': 'Futures', 'order_type': 'MARKET',  # reader defaults cannot override the text
+        })
+        monkeypatch.setattr(tsh, 'read_signal_text', AsyncMock(return_value=parsed))
+        preview = await tsh.build_preview_from_text(
+            'BTCUSDT LONG Spot BREAKOUT | Entry: 100 | Stop: 90 | TP1: 110@50% | TP2: 120@50%',
+            analyst.id, 1, None,
+        )
+        assert not tsh.preview_blockers(preview)
+        rendered = tsh.render_preview_card(preview)
+        assert 'السوق: <b>Spot</b>' in rendered and 'نوع الطلب: <b>BREAKOUT</b>' in rendered
+        draft = {**tsh.seed_draft_from_preview(preview), 'token': token}
     # Exact refusal when the old callback supplies its automatic channel selection.
     with pytest.raises(cs.RecommendationValidationError, match='cannot publish to channels'):
         await service.create_and_publish_recommendation_async(str(analyst.telegram_user_id), session,
@@ -324,6 +341,8 @@ async def test_paper_breakout_review_never_delivers_to_active_channels(registry,
     rec = session.query(Recommendation).one()
     assert rec.native_order_kind == 'BREAKOUT' and not rec.is_shadow and rec.status.name == 'PENDING'
     assert rec.targets[0]['close_percent'] == 50
+    if inline_text:
+        assert [t['close_percent'] for t in rec.targets] == [50, 50]
     assert session.query(PublicationDelivery).count() == 0
     assert 'دون نشر' in edit.await_args.kwargs['text']
 
