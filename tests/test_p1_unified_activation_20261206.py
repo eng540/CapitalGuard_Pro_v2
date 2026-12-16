@@ -367,6 +367,14 @@ async def test_paper_breakout_review_never_delivers_to_active_channels(registry,
     if inline_text:
         assert [t['close_percent'] for t in rec.targets] == [50, 50]
     assert session.query(PublicationDelivery).count() == 0
+    arm = service.alert_service.native_stage_b_evidence_owner.arm_paper_acceptance
+    arm.assert_not_called()
+    edit.assert_not_awaited()
+    rid, revision = rec.id, rec.native_acceptance_revision
+    session.commit()
+    callback, = session.info.pop('telegram_after_commit')
+    await callback()
+    arm.assert_called_once_with(rid, revision)
     assert 'دون نشر' in edit.await_args.kwargs['text']
 
 
@@ -407,3 +415,47 @@ async def test_publish_now_validation_maps_to_arabic_and_safe_log(monkeypatch, c
     assert f'route=publish_now code={code}' in caplog.text
     assert message not in shown and message not in caplog.text
     svc.schedule_activation_after_commit.assert_not_called()
+
+
+async def test_paper_commit_and_arm_never_wait_on_a_hung_notification(registry, monkeypatch):
+    """A blocked Telegram 'saved' edit cannot delay the commit or the fence arming."""
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+
+    session = registry()
+    service, _ = _service(monkeypatch)
+    analyst, _ = _analyst(session, 880010)
+    service.native_spot_sequence_only = True
+    service.native_stage_b_acceptance_enabled = True
+    service.native_spot_paper_analyst = analyst.telegram_user_id
+    monkeypatch.setattr(ch, 'get_service', lambda *a: service)
+    monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
+    edit_started = asyncio.Event()
+    edit_release = asyncio.Event()
+
+    async def hanging_edit(query, text=None, **kwargs):
+        edit_started.set()
+        await edit_release.wait()
+        return True
+
+    monkeypatch.setattr(ch, 'safe_edit_message', hanging_edit)
+    token = 'q' * 20
+    draft = dict(PAYLOAD, market='Spot', order_type='BREAKOUT', token=token,
+                 input_mode='text_signal', targets=[{'price': Decimal('110'), 'close_percent': 50}])
+    query = types.SimpleNamespace(
+        data=ch.CallbackBuilder.create(ch.CallbackNamespace.RECOMMENDATION, 'publish', token[:12]),
+        answer=AsyncMock(), from_user=types.SimpleNamespace(id=analyst.telegram_user_id),
+    )
+    await inspect.unwrap(ch.review_handler)(types.SimpleNamespace(callback_query=query),
+        types.SimpleNamespace(user_data={ch.DRAFT_KEY: draft}), db_session=session, db_user=analyst)
+    rec = session.query(Recommendation).one()
+    assert not edit_started.is_set()  # presentation is queued, not sent
+    callback, = session.info.pop('telegram_after_commit')
+    session.commit()  # the UoW wrapper commits before draining post-commit callbacks
+    pending = asyncio.create_task(callback())
+    await asyncio.wait_for(edit_started.wait(), 2)
+    arm = service.alert_service.native_stage_b_evidence_owner.arm_paper_acceptance
+    arm.assert_called_once_with(rec.id, rec.native_acceptance_revision)
+    # The row is durable and armed while the notification is still hung.
+    assert session.get(Recommendation, rec.id) is not None
+    edit_release.set()
+    await asyncio.wait_for(pending, 2)

@@ -34,6 +34,8 @@ _WORKER_STABLE_SECONDS = 60.0
 _VERIFY_INTERVAL_SECONDS = 10.0
 _WRITER_RENEW_SECONDS = 5.0
 _GATE_RETRY_SECONDS = 2.0
+_ACCEPTANCE_DISCOVERY_SECONDS = 2.0
+_MAX_ARMED_ACCEPTANCES = 128
 _WRITER_IDLE_SECONDS = 5.0
 _SPOOL_MAX_ROWS = 20000
 _MAX_GAP_RECORDS = 64
@@ -93,7 +95,10 @@ class LiveSpotEvidenceOwner:
         self._writer_restarts = 0
         self._acceptance_live_event = asyncio.Event()
         self._acceptance_live_row = None
-        self._observer_restarts = dict.fromkeys(('capture', 'audit', 'gap-recovery'), 0)
+        self._armed_acceptances = {}
+        self._acceptance_work = asyncio.Event()
+        self._acceptance_executor = None
+        self._observer_restarts = dict.fromkeys(('capture', 'audit', 'gap-recovery', 'acceptance-bind', 'acceptance-discovery'), 0)
         self._stream_retry_not_before = 0.0
 
     def close_admission(self):
@@ -102,6 +107,8 @@ class LiveSpotEvidenceOwner:
             self._on_verified_page.close_admission()
 
     async def drain(self):
+        if self._acceptance_executor is not None:
+            await asyncio.wait((self._acceptance_executor,))
         if self._on_verified_page is not None:
             await self._on_verified_page.drain()
         # Graceful shutdown only: the writer loop is stopped and the dispatch
@@ -563,11 +570,17 @@ class LiveSpotEvidenceOwner:
                     continue
                 self._drain_contiguous_live()
                 if (self._capture_qualified and not self._pending_live and not self._capture_overflow
-                        and self._last_live_id == head['id'] and not self._acceptance_live_event.is_set()):
-                    # A genuinely received WS row, not a REST audit or a
-                    # previously buffered point returned by a recovery page.
-                    self._acceptance_live_row = head
-                    self._acceptance_live_event.set()
+                        and self._last_live_id == head['id']):
+                    # Only a fresh row received from this socket. Never a REST
+                    # page, an audit callback, or a pre-commit retained head.
+                    if not self._acceptance_live_event.is_set():
+                        self._acceptance_live_row = head
+                        self._acceptance_live_event.set()
+                    for identity, fixed in self._armed_acceptances.items():
+                        if fixed is None:
+                            self._armed_acceptances[identity] = head
+                            _log.info('native_spot acceptance fence_observed item=%s sequence=%s', identity[0], head['id'])
+                            self._acceptance_work.set()
                 if self._pending_live:
                     self._gap_event.set()
 
@@ -648,6 +661,61 @@ class LiveSpotEvidenceOwner:
                 attempts + 1, int(ok), head['id'],
             )
 
+    def arm_paper_acceptance(self, item_id, revision):
+        """Only called after the paper save commits, on the capture event loop."""
+        from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+        if (self._closing or type(item_id) is not int or not is_native_spot_paper_revision(revision)
+                or len(self._armed_acceptances) >= _MAX_ARMED_ACCEPTANCES):
+            return
+        identity = (item_id, revision)
+        if identity not in self._armed_acceptances:
+            self._armed_acceptances[identity] = None
+            self._acceptance_live_event.clear()
+            _log.info('native_spot acceptance committed_identity_observed item=%s', item_id)
+
+    async def _discover_committed_acceptances(self, client):
+        # Recovery only (restart, another process, or lost in-memory signal).
+        # A local post-commit save never waits for this query or its interval.
+        while not self._closing:
+            try:
+                snapshot = await asyncio.wait_for(asyncio.to_thread(self._on_verified_page.snapshot), timeout=3)
+                for item_id, revision in snapshot.unbound:
+                    self.arm_paper_acceptance(item_id, revision)
+            except (SQLAlchemyError, TimeoutError) as exc:
+                _log_swallowed(_log, 'native_spot:acceptance_discovery', exc, level=logging.DEBUG)
+            await asyncio.sleep(_ACCEPTANCE_DISCOVERY_SECONDS)
+
+    async def _commit_live_acceptances(self, client):
+        # One structural writer only. A slow effect, audit, or discovery
+        # cannot choose a later point for a locally confirmed acceptance.
+        loop = asyncio.get_running_loop()
+        while not self._closing:
+            await self._acceptance_work.wait()
+            self._acceptance_work.clear()
+            if self._capture_overflow:
+                continue
+            retry = False
+            for identity, row in tuple(self._armed_acceptances.items()):
+                if row is None or self._closing or self._capture_overflow:
+                    continue
+                points = verified_sequence_points('BTCUSDT', (row['id'], (row,)))
+                if not points:
+                    continue
+                _log.info('native_spot acceptance fence_attempt item=%s sequence=%s', identity[0], points[0].sequence)
+                self._acceptance_executor = loop.run_in_executor(
+                    None, self._on_verified_page.bind_acceptance_only, (identity,), points[0])
+                settled = await asyncio.shield(self._acceptance_executor)
+                if identity in settled:
+                    self._armed_acceptances.pop(identity, None)
+                    self._page_event.set()  # writer can now evaluate the original successor
+                else:
+                    retry = True  # retry the same point, never a new fence
+            if retry and not self._closing:
+                # One bounded pause after trying every candidate; a failed
+                # bind never parks the other armed acceptances.
+                await asyncio.sleep(_GATE_RETRY_SECONDS)
+                self._acceptance_work.set()
+
     async def _bind_waiting_acceptances(self):
         dispatch = self._on_verified_page
         bind = getattr(dispatch, 'bind_acceptance_only', None)
@@ -705,7 +773,8 @@ class LiveSpotEvidenceOwner:
                     claim = await asyncio.to_thread(self._gate.claim_writer)
                     if claim is None:
                         self._writer_status = 'awaiting_claim'
-                        await self._bind_waiting_acceptances()
+                        if not getattr(self._on_verified_page, 'live_acceptance_managed', False):
+                            await self._bind_waiting_acceptances()
                         await asyncio.sleep(_GATE_RETRY_SECONDS)
                         continue
                     self._writer_safe_to_finish = True
@@ -842,6 +911,10 @@ class LiveSpotEvidenceOwner:
                      child('audit', self._verify_loop),
                      child('gap-recovery', self._recover_capture_gaps)]
             if self._on_verified_page is not None:
+                if hasattr(self._on_verified_page, 'live_acceptance_managed'):
+                    self._on_verified_page.live_acceptance_managed = True
+                    tasks += [child('acceptance-bind', self._commit_live_acceptances),
+                              child('acceptance-discovery', self._discover_committed_acceptances)]
                 tasks.append(asyncio.create_task(self._supervise_writer(), name='native-spot-writer'))
             try:
                 await asyncio.gather(*tasks)

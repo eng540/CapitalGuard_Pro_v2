@@ -52,6 +52,7 @@ from capitalguard.application.services.market_data_service import MarketDataServ
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services.creation_service import CreationService
 from capitalguard.infrastructure.db.repository import ChannelRepository, UserRepository
+from capitalguard.infrastructure.db.uow import queue_telegram_after_commit
 from capitalguard.domain.entities import UserTradeStatus
 from capitalguard.infrastructure.db.models import UserType as UserTypeEntity
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -930,7 +931,18 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             identity = f"{display_ref} · {public_ref}" if public_ref and public_ref != display_ref else display_ref
             msg = (f"✅ حُفظت الحالة الورقية دون نشر. (ID: {identity})" if paper else
                    f"✅ تم الحفظ! (ID: {identity})\n\nجاري النشر الآن في {len(selected_ids)} قناة...")
-            await safe_edit_message(query, text=msg)
+            owner = getattr(getattr(creation_service, 'alert_service', None), 'native_stage_b_evidence_owner', None)
+            arm = getattr(owner, 'arm_paper_acceptance', None) if paper else None
+            if paper:
+                async def acknowledge_committed_paper():
+                    if callable(arm):
+                        arm(created_rec_entity.id, created_rec_entity.native_acceptance_revision)
+                    await safe_edit_message(query, text=msg)
+
+                if not queue_telegram_after_commit(db_session, acknowledge_committed_paper):
+                    raise RuntimeError('Paper save needs a transaction commit before presentation')
+            else:
+                await safe_edit_message(query, text=msg)
 
             # P1: activation runs after this handler's transaction commits (one path for bot, web and TradingView).
             creation_service.schedule_activation_after_commit(
