@@ -411,6 +411,219 @@ def _recorded_plan_basis_line(rec) -> str:
 # and the analyst-ledger termination set (analyst_discovery_service.py:115).
 _PRE_ENTRY_TERMINAL_EVENTS = frozenset({'PENDING_CANCELLED', 'INVALIDATED', 'REVERSED_BEFORE_ENTRY'})
 
+def _terminal_event_sort_key(event):
+    ts = _get_attr(event, 'event_timestamp')
+    if isinstance(ts, datetime):
+        # Recorded timestamps are UTC; normalize an aware value before the naive comparison.
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None) if ts.tzinfo is not None else ts
+    else:
+        ts = datetime.min
+    return (ts, _get_attr(event, 'id') or 0)
+
+
+_TERMS_EDIT_EVENTS = frozenset({'TP_UPDATED', 'SOURCE_TARGETS_UPDATED'})
+
+def _target_price(target):
+    raw = target.get('price') if isinstance(target, dict) else getattr(target, 'price', None)
+    raw = getattr(raw, 'value', raw)  # unwrap a domain Price value object
+    return _to_decimal(raw, default=None)
+
+
+def _exact_text_price(raw):
+    """Exact Decimal of a TEXT price (the personal writer's str(price), the native writer's
+    str(contract_price)). A float payload is a lossy serialization and proves nothing: never
+    approximated."""
+    if isinstance(raw, bool) or not isinstance(raw, (str, Decimal)):
+        return None
+    return _to_decimal(raw, default=None)
+
+
+# Ordinary legacy Recommendations: the audit ELIGIBLE/AMENDED rows carry exact terms, but the legacy
+# TP hit payload is only {price: float, mode} - no revision and no share - and its writer is a separate
+# transaction from the amendment. The hit is therefore never bound to a terms revision; the all-targets
+# claim is withheld on that route (owner 155832521). Weighted value and known reason still show.
+
+
+def _event_ts(event):
+    ts = _get_attr(event, 'event_timestamp')
+    return ts.astimezone(timezone.utc) if isinstance(ts, datetime) and ts.tzinfo is not None else None
+
+
+_TERMINAL_EVENTS = frozenset(('SL_HIT', 'MANUAL_CLOSE', 'SOURCE_CLOSED', 'RETRO_SETTLED', 'FINAL_CLOSE'))
+
+
+def _native_scalar(rec) -> bool:
+    kind = getattr(rec, 'native_order_kind', None)
+    return bool(kind) and kind != 'PLAN' and bool(getattr(rec, 'native_acceptance_revision', None))
+
+
+def _hit_proves_target(rec, event, target, native: bool) -> bool:
+    """Whether one recorded TP hit is a documented, source-bound hit of this exact target price.
+    Native scalar writer: mode NATIVE_*, the recorded acceptance revision and the exact
+    contract_price text. Unlinked personal writer: the exact str(price). Ordinary legacy
+    Recommendation hits carry only a float trigger price, no revision and no share: never proof."""
+    data = getattr(event, 'event_data', None) or {}
+    term = _target_price(target)
+    if term is None:
+        return False
+    if native:
+        return (data.get('mode') == f"NATIVE_{getattr(rec, 'native_order_kind', None)}"
+                and data.get('revision') == getattr(rec, 'native_acceptance_revision', None)
+                and _exact_text_price(data.get('contract_price')) == term)
+    return _exact_text_price(data.get('price')) == term
+
+
+def _close_reason_of(rec) -> str | None:
+    """The recorded reason the trade ended: from the LAST terminal event (SL_HIT / FINAL_CLOSE) in
+    actual recorded order only. Partial target hits are never a close reason; 'all targets' is said
+    only with recorded completion evidence in the FINAL_CLOSE payload; anything undocumented stays
+    undeclared (None) - never guessed from priority or substrings.
+
+    The all-targets claim needs a recorded binding between each hit and the terms, evaluated as of
+    the FIRST terminal event only and only when the recorded order is reliable (every relevant event
+    carries an aware timestamp; one terminal; no terms-edit marker before it). Proven routes:
+      - unlinked personal (immutable terms): exact str(price) hit for every target;
+      - native scalar: every hit and the terminal carry the writer's identity (mode NATIVE_<row
+        kind>, the row's acceptance revision, integer venue sequence and venue_ts_ms, exact
+        contract_price) and the final hit and the terminal share the SAME identity.
+    Ordinary legacy Recommendations and linked copies carry no hit-level binding: never claimed.
+    Native scalar targets can be edited without a revision change (update_targets_for_user_async
+    refuses only PLAN and stage_terms_amendment skips native rows) but every edit writes the
+    TP_UPDATED marker, so a marker before the terminal withholds the claim.
+    Anything short of that keeps the measured value and known reason and withholds the claim."""
+    targets = getattr(rec, 'targets', None)
+    t_list = list(targets.values if hasattr(targets, 'values') else (targets or []))
+    final_index = len(t_list)
+    events = sorted((getattr(rec, 'events', None) or ()), key=_terminal_event_sort_key)
+    reason = None
+    saw_terminal = False
+    hits: dict[int, object] = {}
+    frozen_hits: dict[int, object] = {}  # corroboration as of the first terminal, never after it
+    frozen = False
+    last_edit_key = None
+    terminals: list = []
+    for event in events:
+        etype = str(_get_attr(event, 'event_type') or '').upper()
+        if etype in _TERMS_EDIT_EVENTS and frozen:
+            continue  # evidence after the first terminal never contributes
+        if etype in _TERMS_EDIT_EVENTS:
+            last_edit_key = _terminal_event_sort_key(event)  # terms mutated: earlier hits prove nothing
+            hits = {}
+            continue
+        tp_match = re.fullmatch(r'TP(\d+)_HIT', etype)
+        if tp_match and final_index:
+            idx = int(tp_match.group(1))
+            if 1 <= idx <= final_index:
+                hits[idx] = event  # price binding happens against the chosen terms source below
+        if etype == 'SL_HIT':
+            saw_terminal = True
+            reason = 'STOP'
+        elif etype == 'MANUAL_CLOSE':
+            saw_terminal = True
+            reason = 'MANUAL'  # the personal writer's own terminal event (lifecycle_service.py:2980)
+        elif etype in ('SOURCE_CLOSED', 'RETRO_SETTLED'):
+            saw_terminal = True
+            reason = None  # documented terminals with no approved display reason: undeclared, never guessed
+        elif etype == 'FINAL_CLOSE':
+            saw_terminal = True
+            data = getattr(event, 'event_data', None) or {}
+            recorded = str(data.get('reason') or '').upper()
+            mode = str(data.get('mode') or '').upper()
+            # The producer's reason is caller-supplied: 'all targets' stands only when the record
+            # itself shows the final target was hit; otherwise the claim is not made.
+            # Actual producers record the final-target close as AUTO_FINAL (lifecycle_service:
+            # TP path, native plan path, replay path). AUTO_FINAL alone is never proof: the
+            # record's own final-target hit is required either way.
+            # Owner 155273494: the recorded reason outranks the stored mode ALWAYS. Only the
+            # explicit manual family renders 'manual'; a documented automatic reason never renders
+            # manual whatever the mode (the is_system gate at lifecycle_service.py:776 predates
+            # AUTO_FINAL/PROFIT_STOP_HIT/TIME_BASED_CLOSE and persists them with mode MANUAL);
+            # a MANUAL mode without a recorded reason claims nothing. No guessing.
+            if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP', 'AUTO_FINAL'):
+                reason = 'TARGETS'  # candidate: gated on the proof below, never the payload alone
+            elif recorded == 'SL_HIT':
+                reason = 'STOP'
+            elif recorded in ('MANUAL_CLOSE', 'MANUAL', 'MANUAL_PRICE', 'CLOSE'):
+                reason = 'MANUAL'
+            else:
+                # automatic without an approved display name (PARTIAL_FINAL / PROFIT_STOP_HIT /
+                # TIME_BASED_CLOSE), unknown reasons, and bare modes: nothing declared
+                reason = None
+        if etype in _TERMINAL_EVENTS:
+            terminals.append(event)
+        if etype in _TERMINAL_EVENTS and not frozen:
+            frozen_hits = dict(hits)  # the FIRST documented terminal freezes the evidence; nothing after contributes
+            frozen = True
+    proof_hits = frozen_hits if frozen else hits
+    personal_family = (getattr(rec, 'record_family', None) == 'USER_TRADE'
+                       or hasattr(rec, 'close_price') or hasattr(rec, 'final_pnl_percentage'))
+    linked = getattr(rec, 'source_recommendation_id', None) is not None
+    native = (not personal_family) and _native_scalar(rec)
+    targets_proven = False
+    first_terminal = terminals[0] if terminals else None
+    # Completion is proven only on the routes whose writer records a source-bound hit:
+    #  - unlinked personal (immutable terms): exact str(price) hits;
+    #  - native scalar: recorded revision + exact contract_price hits;
+    #  - linked copies and ordinary legacy Recommendations (mutable terms; the hit carries no
+    #    revision and no share): never - the measured value and known reason still show.
+    # Order must be reliable: every relevant event dated (aware), each proving hit strictly before
+    # the first terminal (a same-instant tie is accepted only for the native writer, which stages
+    # hit and close in one transaction and records the hit first, by id), one terminal at most.
+    provable = (personal_family and not linked) or native
+    if final_index and provable and last_edit_key is None and len(terminals) <= 1:
+        relevant = [e for e in events if re.fullmatch(r'TP\d+_HIT', str(_get_attr(e, 'event_type') or '').upper())
+                    or str(_get_attr(e, 'event_type') or '').upper() in _TERMINAL_EVENTS | _TERMS_EDIT_EVENTS]
+        if all(_event_ts(e) is not None for e in relevant):
+            def _venue(data):
+                seq, ts = data.get('sequence'), data.get('venue_ts_ms')
+                ok = all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (seq, ts))
+                return (seq, ts) if ok else None
+
+            def native_identity_ok(hit):
+                """The native writer stages each exit with ONE detail dict (mode NATIVE_<kind>,
+                revision, venue sequence, venue_ts_ms, contract_price) shared by the TP hit and the
+                terminal close. Every field must be valid on both records; the final-target hit and
+                the terminal must carry the SAME identity; earlier hits need a valid venue identity
+                no later than the terminal's."""
+                t = getattr(first_terminal, 'event_data', None) or {}
+                h = getattr(hit, 'event_data', None) or {}
+                expected_mode = f"NATIVE_{getattr(rec, 'native_order_kind', None)}"
+                row_rev = getattr(rec, 'native_acceptance_revision', None)
+                if (str(_get_attr(first_terminal, 'event_type') or '').upper() != 'FINAL_CLOSE'
+                        or t.get('mode') != expected_mode or h.get('mode') != expected_mode
+                        or t.get('revision') != row_rev or h.get('revision') != row_rev):
+                    return False
+                tv, hv = _venue(t), _venue(h)
+                if tv is None or hv is None:
+                    return False
+                if hit is proof_hits.get(final_index):
+                    t_price = _exact_text_price(t.get('contract_price'))
+                    return hv == tv and t_price is not None and t_price == _exact_text_price(h.get('contract_price'))
+                return hv[0] <= tv[0] and hv[1] <= tv[1]
+
+            def ordered_before_terminal(hit):
+                if first_terminal is None:
+                    return True
+                if native:
+                    return native_identity_ok(hit)  # identity, never timestamp or id order alone
+                return _event_ts(hit) < _event_ts(first_terminal)
+            def bound(idx):
+                hit = proof_hits.get(idx)
+                return hit is not None and _hit_proves_target(rec, hit, t_list[idx - 1], native)
+            targets_proven = all(bound(i) and ordered_before_terminal(proof_hits[i])
+                                 for i in range(1, final_index + 1))
+    if reason == 'TARGETS' and not targets_proven:
+        reason = None  # the completion claim needs the record's own proof, never the payload alone
+    if reason is None and targets_proven and not saw_terminal and personal_family:
+        status = str(getattr(getattr(rec, 'status', None), 'value', getattr(rec, 'status', '')) or '').upper()
+        if status == 'CLOSED':
+            # Personal final-target path evidence: that writer records the last TP*_HIT and closes
+            # the trade with NO FINAL_CLOSE at all (process_user_trade_tp_hit_event). The claim
+            # comes from the record alone - last-target hit + CLOSED - never an invented event.
+            reason = 'TARGETS'
+    return reason
+
+
 
 def _terminated_before_entry(rec) -> bool:
     """True only when the record holds a pre-entry termination AND no activation/close evidence at
@@ -470,16 +683,38 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
             return "🚫 <b>CANCELLED BEFORE ACTIVATION</b>\nNo entry or result was recorded."
 
         if status_str == "CLOSED":
-            pnl_data = calculate_real_pnl(rec)
-            exit_price = _to_decimal(_get_attr(rec, 'exit_price'))
+            # PR B: the closed result comes from the single Core stored-result card model (A1 basis),
+            # identical for the bot and the channel. Breakeven is a value; no result is never a 0.
+            # PR B (owner 155073210 fix 1): the displayed value is the Core model's value alone, from
+            # the record's own recorded result (native typed, weighted partial exits, or stored
+            # legacy) - a stale stored value or a last-exit derivation never bypasses weighted exits.
+            # calculate_real_pnl (interface arithmetic) never feeds this card.
+            from capitalguard.application.services.result_card_service import (
+                recommendation_recorded_result, stored_result_card_model)
+            exit_px = _get_attr(rec, 'exit_price', None)
+            if exit_px in (None, "", 0):
+                exit_px = _get_attr(rec, 'close_price', None)  # UserTrade stores the close price, not exit_price
+            recorded = recommendation_recorded_result(rec)
+            model = stored_result_card_model(
+                pnl_percentage=recorded["value"], pnl_basis=recorded["basis"],
+                exit_price=exit_px,
+                close_reason=_close_reason_of(rec), market=_get_attr(rec, 'market', None),
+                entry=_get_attr(rec, 'entry', None) if recorded["derive_allowed"] else None,
+                side=_get_attr(rec, 'side', None) if recorded["derive_allowed"] else None)
+            exit_price = _to_decimal(exit_px)
             exit_text = f"<code>{_format_price_clean(exit_price)}</code>" if exit_price > 0 else "⚪ غير متاح"
             duration = _calculate_duration(rec)
             dur_str = f" | ⏱️ {duration}" if duration else ""
-            
-            # ✅ FIX: Cleaner Closed View
+            if model["availability"] == "MEASURED":
+                result_line = f"Result: <b>{_format_pnl_display(float(Decimal(model['value'])))}</b> (عائد سعري · {model['basis_ar']}"
+                result_line += f" · {model['close_reason_ar']})" if model.get("close_reason_ar") else ")"
+            else:
+                result_line = f"Result: ⚪ {model['availability_ar']}"
+                if model.get("close_reason_ar"):
+                    result_line += f" · {model['close_reason_ar']}"  # the documented reason shows even without a result
             return (
                 f"🏁 <b>TRADE CLOSED</b>\n"
-                f"Result: <b>{_format_pnl_display(pnl_data['total_pnl'])}</b>{dur_str}\n"
+                f"{result_line}{dur_str}\n"
                 f"Exit: {exit_text}"
                 f"{_margin_return_line(rec)}"
             )
@@ -543,7 +778,7 @@ def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
                     try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
                     except ValueError as _exc: _log_swallowed(log, "ui_texts:266", _exc, level=logging.DEBUG)
         
-        lines = ["🎯 <b>الأهداف المخططة</b>" if planned else "🎯 <b>TARGETS</b>"]
+        lines = ["🎯 <b>الأهداف المخططة</b>" if planned else "🎯 <b>الأهداف</b>"]
         for i, t in enumerate(t_list, 1):
             raw_price = t.get('price') if isinstance(t, dict) else _get_attr(t, 'price')
             price = _to_decimal(raw_price)
@@ -560,7 +795,7 @@ def _build_targets_block(rec: Recommendation, *, planned: bool = False) -> str:
                 pct_label = format(close_pct, "f")
                 if "." in pct_label:
                     pct_label = pct_label.rstrip("0").rstrip(".")
-                tag = f" ({pct_label}% allocated)"
+                tag = f" · الحصة {pct_label}%"
             
             if planned:
                 p_fmt = f"<code>{_plan_decimal_text(price)}</code>" if price > 0 else "غير متاح"

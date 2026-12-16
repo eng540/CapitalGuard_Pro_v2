@@ -69,8 +69,8 @@ async def test_untagged_prefill_and_unknown_market_cannot_supply_a_live_quote(mo
 def test_mapping_targets_show_persisted_prices_and_string_percent_without_inventing_missing_share():
     targets = SimpleNamespace(values=[{'price':'110', 'close_percent':'25.5'}, {'price':'120', 'close_percent':None}])
     text = ui._build_targets_block(_rec(targets=targets))
-    assert 'TP1: 110.000 (25.5% allocated)' in text
-    assert 'TP2: 120.000' in text and '0% allocated' not in text
+    assert 'TP1: 110.000 · الحصة 25.5%' in text
+    assert 'TP2: 120.000' in text and 'الحصة 0%' not in text
 
 
 @pytest.mark.parametrize('market, source, seconds', [

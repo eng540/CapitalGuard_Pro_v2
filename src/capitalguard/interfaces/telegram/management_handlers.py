@@ -859,6 +859,25 @@ def _channel_open_counts(trades):
             c["activated"] += 1
     return counts
 
+def _contract_summary_lines(report: dict) -> list:
+    """Stage B: summary lines rendered straight from the A1 aggregation contract — the explicit
+    denominator, excluded rows (never silently dropped from the denominator) and the
+    not-a-capital-return assumption. The headline itself stays the report's aggregate_score."""
+    contract = report.get("result_contract") or {}
+    lines = []
+    denominator = contract.get("denominator")
+    if isinstance(denominator, int):
+        lines.append(f"🧮 المقام: {denominator} صفقة مفعلة مغلقة")
+    excluded = contract.get("excluded") or {}
+    excluded_total = sum(int(v) for v in excluded.values()) if excluded else 0
+    if excluded_total:
+        reasons = " · ".join(f"{k}: {v}" for k, v in excluded.items())
+        lines.append(f"⚪ مستبعدة بلا نتيجة مقاسة: {excluded_total} ({reasons}) — لا تدخل المقام")
+    if contract.get("not_capital_return"):
+        lines.append("ℹ️ مجموع نسب عائد سعري — ليس عائد رأس مال")
+    return lines
+
+
 @uow_transaction
 @require_active_user
 async def channel_portfolios_command_entry(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
@@ -921,6 +940,7 @@ async def on_channel_portfolio_callback(update: Update, context: ContextTypes.DE
         f"⚫ مغلقة بعد التفعيل: {report['total_trades']} — رابحة {report['winning_trades']} / خاسرة {report['losing_trades']} / تعادل {report.get('breakeven_trades', 0)}\n"
         f"📈 مجموع نسب الصفقات المغلقة: {report['aggregate_score']}"
         f"{basis_note}"
+        + ("\n" + "\n".join(_contract_summary_lines(report)) if _contract_summary_lines(report) else "")
     )
 
 @uow_transaction
@@ -948,6 +968,7 @@ async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_
     else:
         lines.append(f"⚫ مغلقة بعد التفعيل: {closed} — رابحة {report.get('winning_trades', 0)} / خاسرة {report.get('losing_trades', 0)} / تعادل {report.get('breakeven_trades', 0)}")
         lines.append(f"📈 مجموع نسب الصفقات المغلقة: {report.get('aggregate_score', '0%')}")
+        lines.extend(_contract_summary_lines(report))
     await update.message.reply_text("\n".join(lines))
 
 @uow_transaction

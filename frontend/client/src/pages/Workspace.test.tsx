@@ -9,7 +9,7 @@ vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { child
 vi.mock("@/components/CoreConnectionStatus", () => ({ default: () => <div>Core connected</div> }));
 vi.mock("@/components/LiveSignalStatus", () => ({ default: () => <div>Signals live</div> }));
 vi.mock("@/components/finance-ui", () => ({
-  KpiCard: ({ label, value }: { label: string; value: string }) => <div>{label}: {value}</div>,
+  KpiCard: ({ label, value, change }: { label: string; value: string; change?: string }) => <div>{label}: {value} · {change}</div>,
   SectionTitle: ({ title }: { title: string }) => <h2>{title}</h2>,
   StatusPill: ({ value }: { value: string }) => <span>{value}</span>,
 }));
@@ -30,7 +30,20 @@ describe("Workspace R4.1 live read model", () => {
         ok: true,
         as_of: "2026-08-22T12:00:00Z",
         portfolio: { open_position_count: 1, positions: [{ id: 42, asset: "BTCUSDT", side: "LONG", entry: 70000, stop_loss: 69000, live_price: 70500, pnl_live_pct: 0.71, status: "ACTIVE", source_type: "RECOMMENDATION", targets: [{ price: 71000, percent: 100, hit: false }] }] },
-        performance: { total_pnl_pct: 1.2, win_rate_pct: 75 },
+        performance: {
+          total_pnl_pct: 1.2,
+          win_rate_pct: 75,
+          result_contract: {
+            value: "1.20",
+            availability: "MEASURED",
+            denominator: 4,
+            not_capital_return: true,
+            basis_mix: { WEIGHTED_EXITS: 3, LEGACY_LAST_EXIT: 1, EXITS_INCOMPLETE: 0 },
+            excluded: { NO_RESULT: 2 },
+            counts: { winning: 3, losing: 1, breakeven: 0 },
+            win_rate_pct: { value: "75.00", numerator: 3, denominator: 4 },
+          },
+        },
         funnel: { activated: 3 },
       },
     };
@@ -54,6 +67,26 @@ describe("Workspace R4.1 live read model", () => {
     queryState = { ...queryState, data: { ...(queryState.data as object), portfolio: { open_position_count: 0, positions: [] } } };
     render(<Workspace />);
     expect(screen.getByText("لا توجد مراكز مفتوحة في قراءة Core الحالية.")).toBeTruthy();
+  });
+
+  it("renders the A1 result contract with explicit denominator, basis mix and exclusions", () => {
+    render(<Workspace />);
+    expect(screen.getByText("أساس نتيجة الأداء")).toBeTruthy();
+    expect(screen.getByText(/مجموع نسب 4 صفقة مفعلة مغلقة/)).toBeTruthy();
+    expect(screen.getByText(/3 من 4 صفقة مفعلة مغلقة/)).toBeTruthy();
+    expect(screen.getByText(/موزونة الخروجات 3 · آخر خروج قديم 1 · خروجات غير مكتملة 0/)).toBeTruthy();
+    expect(screen.getByText(/مستبعدة بلا نتيجة مقاسة: 2/)).toBeTruthy();
+    expect(screen.getByText(/ليس عائد رأس مال/)).toBeTruthy();
+  });
+
+  it("states an empty denominator when the contract has no measured result", () => {
+    const data = queryState.data as { performance: Record<string, unknown> };
+    // legacy 0% values are present in the payload but must never surface once the contract exists
+    data.performance = { total_pnl_pct: 0, win_rate_pct: 0, result_contract: { value: null, availability: "NO_RESULT", denominator: 0, not_capital_return: true, basis_mix: { WEIGHTED_EXITS: 0, LEGACY_LAST_EXIT: 0, EXITS_INCOMPLETE: 0 }, excluded: {}, counts: { winning: 0, losing: 0, breakeven: 0 }, win_rate_pct: { value: null, numerator: 0, denominator: 0 } } };
+    render(<Workspace />);
+    expect(screen.getByText("لا نتيجة مقاسة بعد؛ المقام صفر صفقة مفعلة مغلقة.")).toBeTruthy();
+    expect(screen.getAllByText(/لا نتيجة/).length).toBeGreaterThanOrEqual(3); // section + both KPI cards
+    expect(screen.queryByText(/0%/)).toBeNull(); // no bare percentage without a real denominator
   });
 
   it("renders Core-backed lifecycle alerts and timeline events", () => {
