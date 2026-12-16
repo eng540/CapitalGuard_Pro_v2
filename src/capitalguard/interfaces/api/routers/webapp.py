@@ -7,6 +7,7 @@
 import logging
 import json
 import hmac
+import re
 import time
 import hashlib
 import asyncio
@@ -16,13 +17,15 @@ from typing import List, Optional, Dict, Any
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request, HTTPException, BackgroundTasks, Header, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from capitalguard.config import get_r5_observation_status, settings
-from capitalguard.infrastructure.db.uow import session_scope
+from capitalguard.infrastructure.db.uow import independent_read_session, session_scope
 from capitalguard.infrastructure.db.repository import UserRepository, ChannelRepository, RecommendationRepository, user_trade_market
 from capitalguard.interfaces.telegram.parsers import parse_targets_list
+from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.price_service import PriceService
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -844,8 +847,75 @@ async def get_trader_recommendation_read_model(telegram_id: int, request: Reques
         }
 
 
+_PAPER_EVENT_TYPES = {'CREATED_PENDING', 'ACTIVATED', 'PARTIAL', 'FINAL_CLOSE'}
+_PAPER_NUMERIC_FIELDS = (
+    'contract_price', 'observation_price', 'entry_basis', 'original_close_percent',
+    'remaining_close_percent', 'weighted_price_return_pct', 'last_exit_price_return_pct',
+)
+
+
+def _serialize_paper_event_evidence(event):
+    kind = event['type']
+    if kind not in _PAPER_EVENT_TYPES and re.fullmatch(r'TP[1-9][0-9]?_HIT', kind) is None:
+        return None
+    item = {'event_type': kind, 'event_timestamp': event['timestamp_utc']}
+    data = event['data']
+    if not isinstance(data, dict) or data.get('mode') != 'NATIVE_BREAKOUT':
+        return item  # report the stored milestone, never fabricate native evidence
+    for key in ('sequence', 'venue_ts_ms'):
+        value = data.get(key)
+        if type(value) is int and 0 < value <= 2**63 - 1:
+            item[key] = value
+    for key in _PAPER_NUMERIC_FIELDS:
+        value = data.get(key)
+        if not isinstance(value, str) or not re.fullmatch(r'-?[0-9]{1,24}(?:\.[0-9]{1,12})?', value):
+            continue
+        item[key] = value
+    if data.get('result_basis') == 'WEIGHTED_EXITS':
+        item['result_basis'] = 'WEIGHTED_EXITS'
+    if data.get('reason') in ('SL_HIT', 'AUTO_FINAL'):
+        item['reason'] = data['reason']
+    return item
+
+
+def _read_owned_paper_proof(telegram_id, public_ref, request):
+    not_found = HTTPException(status_code=404, detail="Recommendation was not found")
+    if (telegram_id != settings.NATIVE_SPOT_PAPER_ANALYST_TELEGRAM_ID
+            or re.fullmatch(r'REC-[0-9A-F]{26}', public_ref) is None):
+        raise not_found
+    with independent_read_session() as session:
+        if session.get_bind().dialect.name == 'postgresql':
+            # Read proof and lifecycle events from one committed snapshot.
+            session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
+        analyst = UserRepository(session).find_by_telegram_id(telegram_id)
+        if not analyst or not analyst.is_active or analyst.user_type.value != 'ANALYST':
+            raise not_found
+        rec = session.execute(select(Recommendation).where(
+            Recommendation.analyst_id == analyst.id, Recommendation.public_ref == public_ref,
+            Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
+            Recommendation.native_order_kind == 'BREAKOUT', Recommendation.native_price_policy == 'WRITTEN_FIXED',
+            Recommendation.is_shadow.is_(False),
+        )).scalar_one_or_none()
+        if rec is None or not is_native_spot_paper_revision(rec.native_acceptance_revision):
+            raise not_found
+        audit = (request.app.state.services or {}).get('audit_service')
+        if not isinstance(audit, AuditService):
+            raise HTTPException(status_code=503, detail='Core paper evidence is unavailable')
+        events, flags = audit.get_recommendation_events_with_basis_for_user(
+            rec.id, str(telegram_id), session=session, paper_proof=True,
+        )
+        return {
+            'ok': True, 'schema_version': 'paper-event-proof.1', 'public_ref': public_ref,
+            'status': rec.status.value, 'open_size_percent': str(rec.open_size_percent),
+            'paper_proof': flags.get('paper_proof') or {'stage': 'UNAVAILABLE'},
+            'events': [item for event in events if (item := _serialize_paper_event_evidence(event)) is not None],
+        }
+
+
 @router.get("/read-models/trader/{telegram_id}/recommendations/{public_ref:path}")
-async def get_owned_trader_recommendation_detail(telegram_id: int, public_ref: str, request: Request):
+async def get_owned_trader_recommendation_detail(
+    telegram_id: int, public_ref: str, request: Request, paper_proof: bool = False,
+):
     """Return one trader-owned UserTrade by public reference.
 
     The Web service derives telegram_id from its signed session; Core enforces the
@@ -855,6 +925,9 @@ async def get_owned_trader_recommendation_detail(telegram_id: int, public_ref: s
     normalized_ref = public_ref.strip()
     if not normalized_ref:
         raise HTTPException(status_code=404, detail="Recommendation was not found")
+    if paper_proof:
+        return JSONResponse(_read_owned_paper_proof(telegram_id, normalized_ref, request),
+                            headers={'Cache-Control': 'no-store'})
     with session_scope() as session:
         user = UserRepository(session).find_by_telegram_id(telegram_id)
         if not user:

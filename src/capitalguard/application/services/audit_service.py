@@ -12,6 +12,7 @@ It provides read-only access to system events.
 """
 
 from contextlib import contextmanager
+from datetime import timezone
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import List, Dict, Any
@@ -66,11 +67,17 @@ class AuditService:
             events_orm = self.rec_repo.get_events_for_recommendation(session, rec_id)
             formatted_events = []
             for event in events_orm:
-                formatted_events.append({
+                item = {
                     "timestamp": event.event_timestamp.strftime("%Y-%m-%d %H:%M:%S") if event.event_timestamp else "N/A",
                     "type": event.event_type,
                     "data": event.event_data or {}
-                })
+                }
+                if paper_proof:
+                    timestamp = event.event_timestamp
+                    if timestamp is not None:
+                        timestamp = timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp.astimezone(timezone.utc)
+                    item['timestamp_utc'] = timestamp.isoformat() if timestamp is not None else None
+                formatted_events.append(item)
             flags = self._basis_flags(rec, events_orm) if include_basis else None
             if paper_proof and flags and 'paper_horizon' in flags:
                 from capitalguard.application.services.native_spot_horizon_audit import (

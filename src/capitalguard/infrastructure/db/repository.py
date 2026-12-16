@@ -629,7 +629,7 @@ class RecommendationRepository:
         ).first()
 
     def get_events_for_recommendation(self, session: Session, rec_id: int) -> List[RecommendationEvent]:
-        return session.query(RecommendationEvent).filter(RecommendationEvent.recommendation_id == rec_id).order_by(RecommendationEvent.event_timestamp.asc()).all()
+        return session.query(RecommendationEvent).filter(RecommendationEvent.recommendation_id == rec_id).order_by(RecommendationEvent.event_timestamp.asc(), RecommendationEvent.id.asc()).all()
 
     def get_watched_channels_summary(self, session: Session, user_id: int) -> List[Dict[str, Any]]:
         from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
