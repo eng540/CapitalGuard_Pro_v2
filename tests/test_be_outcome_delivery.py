@@ -324,3 +324,46 @@ async def test_success_send_failure_never_triggers_a_second_failure_message(regi
     await _run(q, s, rec.id, bot)
     assert bot.attempts == 1 and bot.sent == [] and bot.chat_ids == [CHAT]
     assert _state(s, rec.id)[0].count("SL_UPDATED") == 1 and shown == [1]
+
+
+async def test_two_ordered_lifecycle_closes_do_not_wait_for_unused_outbox_card_quote(registry):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    s = registry()
+    first = _make_rec(s, 7901)
+    second = _make_rec(s, 7902)
+    rec_ids = [first.id, second.id]
+    repo = RecommendationRepository()
+    notifier = MagicMock()
+    life = LifecycleService(repo, notifier, outbox_service=PublicationOutboxService(repo, notifier))
+    gate = asyncio.Event()
+
+    async def stalled_quote(*args, **kwargs):
+        await gate.wait()
+        return Decimal('123')
+
+    price = AsyncMock(side_effect=stalled_quote)
+    life.alert_service = types.SimpleNamespace(
+        price_service=types.SimpleNamespace(get_cached_price=price),
+        remove_single_trigger=AsyncMock(), note_committed_mutation=MagicMock(),
+    )
+
+    async def drive():
+        for rec_id in rec_ids:
+            await life.close_recommendation_async(
+                rec_id, None, Decimal('59560'), s, reason='SL_HIT', rebuild_alerts=False,
+            )
+
+    await asyncio.wait_for(drive(), timeout=1)
+    price.assert_not_awaited()
+    with s.bind.connect() as conn:
+        for rec_id in rec_ids:
+            assert conn.execute(RecommendationEvent.__table__.select().where(
+                RecommendationEvent.recommendation_id == rec_id,
+                RecommendationEvent.event_type == 'FINAL_CLOSE',
+            )).one()
+            operations = conn.execute(PublicationDelivery.__table__.select().where(
+                PublicationDelivery.recommendation_id == rec_id,
+            )).all()
+            assert {row.operation for row in operations} == {'CLOSE', 'UPDATE'}
