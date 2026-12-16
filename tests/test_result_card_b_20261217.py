@@ -896,3 +896,54 @@ def test_legacy_audited_hit_after_first_terminal_or_two_terminals_never_claims()
     assert "كل الأهداف" not in _dashboard(after)
     two = _legacy([_audit(1, _TERMS2)] + _legacy_hits() + [FINAL(), _ev("FINAL_CLOSE", 11, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
     assert "كل الأهداف" not in _dashboard(two)
+
+
+@pytest.mark.asyncio
+async def test_native_scalar_actual_writer_to_persisted_read_to_mapped_card(db_session, monkeypatch):
+    """The REAL native writer (_stage_native_ordinary_exits) stages TP hits, a PARTIAL and the
+    terminal AUTO_FINAL close on a real ORM row in one transaction; the rows are committed, reloaded
+    and mapped by the actual repository mapper; the actual card shows the completion claim. Only the
+    price-planner input (venue observations) is a stub, in isolation: no production, no network."""
+    from types import SimpleNamespace as NS
+    from unittest.mock import MagicMock
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
+    from capitalguard.infrastructure.db.models.recommendation import RecommendationStatusEnum
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+
+    service = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
+    service.outbox_service = None
+    service.alert_service = None
+    analyst = UserRepository(db_session).find_or_create(telegram_id=93210, first_name="N")
+    rev = "native-rev-1"
+    rec = Recommendation(analyst_id=analyst.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("95"),
+                         targets=[{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}],
+                         status=RecommendationStatusEnum.ACTIVE, market="Spot", order_type="LIMIT",
+                         native_order_kind="LIMIT", native_acceptance_revision=rev,
+                         open_size_percent=D("100"), exit_strategy="MANUAL_CLOSE_ONLY",
+                         profit_stop_active=False, profit_stop_mode="NONE", notes="")
+    db_session.add(rec)
+    db_session.flush()
+    db_session.add(RecommendationEvent(recommendation_id=rec.id, event_type="ACTIVATED",
+                                       event_data={"mode": "NATIVE_LIMIT", "revision": rev, "contract_price": "100"}))
+    db_session.commit()
+
+    obs = lambda seq, price: NS(sequence=seq, venue_ts_ms=seq * 1000, price=D(price))
+    plan = [NS(kind="TARGET", target_index=1, written_price=D("110"), observation=obs(1, "110")),
+            NS(kind="TARGET", target_index=2, written_price=D("120"), observation=obs(2, "120"))]
+    planner = lambda **kw: plan if len(kw.get("points") or ()) > 1 else ()
+    ok = await service._stage_native_ordinary_exits(
+        db_session, rec, rev, {}, 2, "digest", ("p", "q"), obs(0, "100"), lambda point: {}, planner)
+    assert ok is True
+    db_session.commit()
+    db_session.expire_all()
+    stored = db_session.query(Recommendation).filter(Recommendation.id == rec.id).one()
+    types = [e.event_type for e in sorted(stored.events, key=lambda e: e.id)]
+    assert types.count("TP1_HIT") == 1 and types.count("TP2_HIT") == 1 and "FINAL_CLOSE" in types
+    hit = next(e for e in stored.events if e.event_type == "TP2_HIT")
+    assert hit.event_data["revision"] == rev and hit.event_data["contract_price"] == "120"  # the real payload
+    for _e in stored.events:  # SQLite drops tzinfo; production timestamptz is aware
+        if _e.event_timestamp.tzinfo is None:
+            _e.event_timestamp = _e.event_timestamp.replace(tzinfo=timezone.utc)
+    entity = RecommendationRepository._to_entity(stored)  # the actual read model
+    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(entity)
