@@ -68,7 +68,7 @@ async def test_never_writes_an_unverified_chat(chat_type, chat_id):
 async def test_mismatched_readback_is_not_success(caplog):
     bot = bot_at_menu(MenuButtonCommands(), entry('https://old.example.com'))
     assert not await configure_owner_web_app_menu(bot, URL, OWNER)
-    assert 'verification_failed' in caplog.text
+    assert 'verification_failed step=get_menu_readback reason=origin_mismatch' in caplog.text
     assert 'old.example.com' not in caplog.text
     assert URL not in caplog.text
 
@@ -78,6 +78,31 @@ async def test_bot_error_is_nonfatal_and_details_are_not_logged(caplog):
     bot = bot_at_menu()
     bot.get_chat.side_effect = RuntimeError('private transport failure details')
     assert not await configure_owner_web_app_menu(bot, URL, OWNER)
-    assert 'verification_failed' in caplog.text
+    assert 'verification_failed step=get_chat reason=request_failed' in caplog.text
     assert 'private transport failure details' not in caplog.text
     bot.set_chat_menu_button.assert_not_awaited()
+
+
+def test_production_uvicorn_config_emits_success_marker_without_enabling_http_trace():
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import asyncio
+from logging.config import dictConfig
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock
+from telegram import MenuButtonWebApp, WebAppInfo
+from uvicorn.config import LOGGING_CONFIG
+from capitalguard.interfaces.telegram.owner_web_app_menu import configure_owner_web_app_menu
+
+dictConfig(LOGGING_CONFIG)
+url = 'https://example.com'
+bot = Obj(get_chat=AsyncMock(return_value=Obj(type='private', id=1)),
+          get_chat_menu_button=AsyncMock(return_value=MenuButtonWebApp(text='Open CapitalGuard Web', web_app=WebAppInfo(url=url))))
+assert asyncio.run(configure_owner_web_app_menu(bot, url, 1))
+"""
+    run = subprocess.run([sys.executable, '-c', script], env={**os.environ, 'PYTHONPATH': 'src'}, text=True, capture_output=True, check=True)
+    assert 'telegram_owner_web_app_menu verified' in run.stderr
+    assert 'https://example.com' not in run.stderr
