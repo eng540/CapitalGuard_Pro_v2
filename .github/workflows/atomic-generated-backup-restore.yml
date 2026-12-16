@@ -60,6 +60,14 @@ jobs:
       - name: Verify Core image includes both supported client majors
         run: |
           grep -q 'apt-get install -y --no-install-recommends postgresql-client-15 postgresql-client-18' Dockerfile
+          # The runner image carries an unrelated third-party apt repo (packages.microsoft.com)
+          # whose CDN intermittently answers 403, failing the whole apt-get update before any
+          # client is installed (observed on the #785 merge run and on this PR's PG15 leg, while
+          # the same step's PG18 leg passed). The backup clients never come from that repo, so
+          # drop only its source entry; every repo the step actually uses is still verified.
+          for f in /etc/apt/sources.list.d/*; do
+            if sudo grep -q 'packages\.microsoft\.com' "$f" 2>/dev/null; then sudo rm -f "$f"; fi
+          done
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-client-15 postgresql-client-18
           for major in 15 18; do
