@@ -301,3 +301,87 @@ def test_undated_events_order_by_recorded_id_after_dated_ones():
     manual = _ev("FINAL_CLOSE", 9, {"mode": "MANUAL"}, eid=7)
     out = _dashboard(_closed_rec(events=[manual, undated_sl]))  # list order scrambled on purpose
     assert "أُغلقت يدوياً" in out and "بالوقف" not in out
+
+
+# --- Independent review round 2 (on 882a6955): actual mappings and producer payloads ---
+
+def test_recommendation_partial_events_weight_the_result_and_auto_final_with_final_hit_is_targets():
+    # Actual producer payloads: TP hits carry price only; PARTIAL carries lifecycle_close_percent;
+    # the final-target close records reason AUTO_FINAL (never TP_HIT/AUTO_CLOSE_FINAL_TP).
+    rec = _orm_recommendation(
+        targets=[{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}],
+        exit_price=D("120"),
+        events=[_orm_event("TP1_HIT", 5, {"price": 110.0, "mode": "AUTO"}),
+                _orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 30.0, "mode": "AUTO"}),
+                _orm_event("TP2_HIT", 8, {"price": 120.0, "mode": "AUTO"}),
+                _orm_event("PARTIAL", 8, {"price": 120.0, "lifecycle_close_percent": 50.0, "mode": "AUTO"}),
+                _orm_event("FINAL_CLOSE", 9, {"price": 120.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "💚 +17.00%" in out  # 30%@110 + 50%@120 + 20%@120 - never the 20.00% last-exit figure
+    assert "مخارج موزونة الحجم" in out and "أُغلقت بتحقيق كل الأهداف" in out
+
+
+def test_auto_final_without_the_final_target_hit_never_claims_all_targets():
+    rec = _orm_recommendation(
+        targets=[{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}],
+        exit_price=D("110"),
+        events=[_orm_event("TP1_HIT", 5, {"price": 110.0, "mode": "AUTO"}),
+                _orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 30.0, "mode": "AUTO"}),
+                _orm_event("FINAL_CLOSE", 9, {"price": 110.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "💚 +10.00%" in out and "كل الأهداف" not in out
+
+
+def test_actual_repository_usertrade_entity_keeps_its_stored_weighted_result():
+    from capitalguard.infrastructure.db.models.recommendation import UserTrade, UserTradeStatusEnum
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    trade = UserTrade(user_id=1, public_ref="UT-77", asset="BTCUSDT", side="LONG", entry=D("100"),
+                      stop_loss=D("95"), targets=[{"price": "110", "close_percent": 100}],
+                      status=UserTradeStatusEnum.CLOSED, close_price=D("110"),
+                      pnl_percentage=D("8.5"), pnl_basis="WEIGHTED_EXITS", open_size_percent=D("0"),
+                      activated_at=T)
+    entity = RecommendationRepository._to_entity_from_user_trade(trade)  # the actual read model
+    out = _dashboard(entity)
+    assert "💚 +8.50%" in out and "مخارج موزونة الحجم" in out  # stored weighted, never derived 10.00%
+    assert "Exit: <code>110" in out
+
+
+def test_produced_close_reason_inventory_matches_renderer_knowledge():
+    """Owner 155178312 item 3: every FINAL_CLOSE reason the producers actually emit, pinned to its
+    display outcome. Producers: close_recommendation_async default MANUAL_CLOSE and its callers
+    (management MANUAL/MANUAL_PRICE, alert CloseAction fallback CLOSE; strategy engine
+    PROFIT_STOP_HIT/TIME_BASED_CLOSE; alert SL_HIT), the is_system allowlist (SL_HIT/TP_HIT/
+    PARTIAL_FINAL/AUTO_CLOSE_FINAL_TP), and the replay/native terminal stagers (SL_HIT/AUTO_FINAL).
+    A produced reason must never map to a claim without the record's own evidence."""
+    from capitalguard.interfaces.telegram.ui_texts import _close_reason_of
+    PINNED = {
+        "MANUAL_CLOSE": "MANUAL", "MANUAL": "MANUAL", "MANUAL_PRICE": "MANUAL", "CLOSE": "MANUAL",
+        "SL_HIT": "STOP",
+        "TP_HIT": "CORROBORATED_TARGETS", "AUTO_CLOSE_FINAL_TP": "CORROBORATED_TARGETS",
+        "AUTO_FINAL": "CORROBORATED_TARGETS",
+        "PARTIAL_FINAL": "UNDECLARED", "PROFIT_STOP_HIT": "UNDECLARED", "TIME_BASED_CLOSE": "UNDECLARED",
+    }
+
+    def rendered_reason(reason, mode, final_hit):
+        evs = []
+        if final_hit:
+            evs.append(SimpleNamespace(event_type="TP2_HIT", event_timestamp=T, id=1,
+                                       event_data={"price": 120.0, "mode": "AUTO"}))
+        evs.append(SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T + timedelta(minutes=1),
+                                   id=2, event_data={"reason": reason, "mode": mode}))
+        rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                          {"price": "120", "close_percent": 50}]),
+                          events=evs)
+        return _close_reason_of(rec)
+
+    for produced, klass in PINNED.items():
+        mode = "MANUAL" if klass == "MANUAL" else "AUTO"
+        got = rendered_reason(produced, mode, final_hit=True)
+        if klass in ("MANUAL", "STOP"):
+            assert got == klass, (produced, got)
+        elif klass == "CORROBORATED_TARGETS":
+            assert got == "TARGETS", (produced, got)
+            # the same produced reason WITHOUT the record's own final-hit evidence claims nothing
+            assert rendered_reason(produced, mode, final_hit=False) is None, produced
+        else:
+            assert got is None, (produced, got)

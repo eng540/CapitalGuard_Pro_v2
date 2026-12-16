@@ -163,22 +163,42 @@ def recommendation_recorded_result(rec: Any) -> dict:
         return {"value": weighted, "basis": "WEIGHTED_EXITS" if weighted is not None else None,
                 "derive_allowed": False}
     events = list(getattr(rec, "events", None) or ())
-    partials = [e for e in events if _is_partial(getattr(e, "event_type", ""))]
-    if partials:
+    # Actual producer payloads: Recommendation partial accounting lives in PARTIAL events
+    # (lifecycle_close_percent); UserTrade mirrors use SOURCE_PARTIAL/MANUAL_PARTIAL_CLOSE.
+    # A TP*_HIT row carries no accounting by itself and never fabricates an exit row.
+    exit_rows = []
+    for e in sorted(events, key=lambda e: (getattr(e, "event_timestamp", None) is None,
+                                           str(getattr(e, "event_timestamp", None) or ""),
+                                           getattr(e, "id", 0) or 0)):
+        etype = str(getattr(e, "event_type", "") or "")
+        if etype != "PARTIAL" and not _is_partial(etype):
+            continue
+        data = getattr(e, "event_data", None) or {}
+        pct = _d(data.get("lifecycle_close_percent", data.get("amount")))
+        if data.get("mode") in ("NATIVE_BREAKOUT", "NATIVE_LIMIT"):
+            pct = _d(data.get("original_close_percent")) or pct
+        if pct is None or pct <= 0:
+            continue
+        exit_rows.append({"price": data.get("price"), "pct": pct})
+    if exit_rows:
         exit_px = getattr(rec, "exit_price", None)
         if exit_px in (None, "", 0):
             exit_px = getattr(rec, "close_price", None)  # UserTrade stores the close price
         side = getattr(rec, "side", "LONG")
         side = getattr(side, "value", side)
-        probe = exits_from_events(events, exit_px, None)
-        closed = sum((_d(r.get("pct")) or Decimal(0)) for r in probe[:-1])
+        closed = sum(r["pct"] for r in exit_rows)
         res = position_result(getattr(rec, "entry", None), side,
-                              exits_from_events(events, exit_px, Decimal(100) - closed))
+                              exit_rows + [{"price": exit_px, "pct": Decimal(100) - closed}])
         if res["basis"] == "WEIGHTED_EXITS" and abs(res["closed_pct"] - Decimal(100)) < Decimal("0.05"):
             return {"value": res["weighted_price_return_pct"], "basis": "WEIGHTED_EXITS",
                     "derive_allowed": False}
         return {"value": None, "basis": "EXITS_INCOMPLETE", "derive_allowed": False}
-    return {"value": getattr(rec, "pnl_percentage", None),
+    stored = getattr(rec, "pnl_percentage", None)
+    if stored is None:
+        # The repository's UserTrade read model maps the stored result as final_pnl_percentage
+        # (repository.py:435) - the card must not lose it and fall to last-exit arithmetic.
+        stored = getattr(rec, "final_pnl_percentage", None)
+    return {"value": stored,
             "basis": getattr(rec, "pnl_basis", None),
             "derive_allowed": True}
 

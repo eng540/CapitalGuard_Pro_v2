@@ -444,7 +444,10 @@ def _close_reason_of(rec) -> str | None:
             mode = str(data.get('mode') or '').upper()
             # The producer's reason is caller-supplied: 'all targets' stands only when the record
             # itself shows the final target was hit; otherwise the claim is not made.
-            if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP') and final_target_hit:
+            # Actual producers record the final-target close as AUTO_FINAL (lifecycle_service:
+            # TP path, native plan path, replay path). AUTO_FINAL alone is never proof: the
+            # record's own final-target hit is required either way.
+            if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP', 'AUTO_FINAL') and final_target_hit:
                 reason = 'TARGETS'
             elif recorded == 'SL_HIT':
                 reason = 'STOP'
