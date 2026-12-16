@@ -63,6 +63,13 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.queryByText("إجمالي القيمة")).toBeNull();
   });
 
+  it("an unsuccessful Core reply is a load failure, never an empty portfolio", () => {
+    queryState = { isLoading: false, isError: false, data: { ok: false, error: { code: "INTERNAL_ERROR" } } };
+    render(<Workspace />);
+    expect(screen.getByText("تعذر تحميل القراءة الحية")).toBeTruthy();
+    expect(screen.queryByText("مراكز مفتوحة: 0 · من Core الآن")).toBeNull();
+  });
+
   it("renders an explicit empty state when Core reports no open positions", () => {
     queryState = { ...queryState, data: { ...(queryState.data as object), portfolio: { open_position_count: 0, positions: [] } } };
     render(<Workspace />);

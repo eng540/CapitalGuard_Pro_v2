@@ -43,7 +43,7 @@ const statusViews: Record<CoreStatusKey, { label: string; icon: ReactNode; class
   LIVE: { label: "حي", icon: <Sparkles className="h-3.5 w-3.5" />, className: "bg-cyan-400/10 text-cyan-200 ring-cyan-400/20" },
   CANONICAL: { label: "معتمد", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
   REPLAYED: { label: "اكتمل Replay", icon: <CheckCircle2 className="h-3.5 w-3.5" />, className: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20" },
-  UNKNOWN: { label: "غير محددة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-white/5 text-muted-foreground ring-white/10" },
+  UNKNOWN: { label: "حالة غير معرّفة في الواجهة", icon: <Clock3 className="h-3.5 w-3.5" />, className: "bg-white/5 text-muted-foreground ring-white/10" },
 };
 
 export function StatusPill({ value }: { value: string }) {
