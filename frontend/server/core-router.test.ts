@@ -53,6 +53,43 @@ describe("CapitalGuard Core tRPC routes", () => {
     expect(() => telegramIdFromWebSession("core-route-test")).toThrow("CAPITALGUARD_TMA_SESSION_REQUIRED");
   });
 
+  it("forwards explicit paper proof in the existing signed detail route without caching or a browser actor", async () => {
+    const ref = "REC-0123456789ABCDEF0123456789";
+    const proof = { ok: true, schema_version: "paper-event-proof.1", public_ref: ref, status: "CLOSED",
+      open_size_percent: "0", paper_proof: { stage: "UNAVAILABLE" }, events: [] };
+    const upstream = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(JSON.stringify(proof)));
+    vi.stubGlobal("fetch", upstream);
+    const context = coreContext();
+    const setHeader = vi.fn();
+    const caller = appRouter.createCaller({ ...context, res: { ...context.res, setHeader } as TrpcContext["res"],
+      user: { ...context.user!, openId: "telegram:123456" } });
+    await expect(caller.capitalguard.recommendationDetail({ publicRef: ref, paper_proof: true })).resolves.toEqual(proof);
+    expect(String(upstream.mock.calls[0][0])).toBe(`https://core.example/api/webapp/read-models/trader/123456/recommendations/${ref}?paper_proof=true`);
+    expect(upstream.mock.calls[0][1]).toMatchObject({ cache: "no-store", redirect: "error", headers: { Authorization: "Bearer private-service-key" } });
+    expect(setHeader).toHaveBeenCalledWith("Cache-Control", "no-store");
+    const raw = caller.capitalguard.recommendationDetail as (payload: unknown) => Promise<unknown>;
+    await expect(raw({ publicRef: ref, paper_proof: true, telegramId: 111 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(raw({ publicRef: "USR-000012/T-0003", paper_proof: true })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(appRouter.createCaller({ ...context, user: null }).capitalguard.recommendationDetail({ publicRef: ref, paper_proof: true })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(appRouter.createCaller(context).capitalguard.recommendationDetail({ publicRef: ref, paper_proof: true })).rejects.toThrow("CAPITALGUARD_TMA_SESSION_REQUIRED");
+    expect(upstream).toHaveBeenCalledTimes(1);
+    upstream.mockResolvedValueOnce(new Response(JSON.stringify({ detail: "Recommendation was not found" }), { status: 404 }));
+    await expect(caller.capitalguard.recommendationDetail({ publicRef: ref, paper_proof: true })).rejects.toThrow("CAPITALGUARD_CORE_API_404");
+    expect(upstream).toHaveBeenCalledTimes(2); // A denied proof is never retried as a different projection.
+  });
+
+  it("does not append paper proof by default or with an explicit false", async () => {
+    const own = { ok: true, schema_version: "trader-recommendation.1", as_of: "2026-12-16T10:00:00Z", item: { public_ref: "USR-000012/T-0003" } };
+    const upstream = vi.fn(async (_url: string | URL | Request) => new Response(JSON.stringify(own)));
+    vi.stubGlobal("fetch", upstream);
+    const context = coreContext();
+    const caller = appRouter.createCaller({ ...context, user: { ...context.user!, openId: "telegram:123456" } });
+    const ref = own.item.public_ref;
+    await expect(caller.capitalguard.recommendationDetail({ publicRef: ref })).resolves.toEqual(own);
+    await expect(caller.capitalguard.recommendationDetail({ publicRef: ref, paper_proof: false })).resolves.toEqual(own);
+    for (const [url] of upstream.mock.calls) expect(String(url)).toBe("https://core.example/api/webapp/read-models/trader/123456/recommendations/USR-000012%2FT-0003");
+  });
+
   it("derives the UserTrade close actor from the Telegram session and forwards no client actor field", async () => {
     let requestUrl = "";
     let requestBody = "";

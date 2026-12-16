@@ -344,13 +344,32 @@ export async function coreGetTraderRecommendations(telegramId: number, fetchImpl
   return result as { schema_version: string; as_of: string; items: CoreTraderRecommendation[] };
 }
 
-export async function coreGetTraderRecommendationDetail(telegramId: number, publicRef: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ schema_version: string; as_of: string; item: CoreTraderRecommendation }> {
+function recommendationDetailPath(telegramId: number, publicRef: string) {
   if (!Number.isSafeInteger(telegramId) || telegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
   const normalizedRef = publicRef.trim();
   if (!normalizedRef || normalizedRef.length > 80) throw new Error("CAPITALGUARD_PUBLIC_REF_REQUIRED");
-  const result = await coreReadOnlyFetch(`/api/webapp/read-models/trader/${telegramId}/recommendations/${encodeURIComponent(normalizedRef)}`, {}, fetchImpl, env);
+  return `/api/webapp/read-models/trader/${telegramId}/recommendations/${encodeURIComponent(normalizedRef)}`;
+}
+
+export async function coreGetTraderRecommendationDetail(telegramId: number, publicRef: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ schema_version: string; as_of: string; item: CoreTraderRecommendation }> {
+  const result = await coreReadOnlyFetch(recommendationDetailPath(telegramId, publicRef), {}, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || typeof (result as { schema_version?: unknown }).schema_version !== "string" || !(result as { item?: unknown }).item) throw new Error("CAPITALGUARD_CORE_RECOMMENDATION_DETAIL_INVALID");
   return result as { schema_version: string; as_of: string; item: CoreTraderRecommendation };
+}
+
+export async function coreGetTraderRecommendationPaperProof(telegramId: number, publicRef: string, fetchImpl: typeof fetch = fetch, env = process.env) {
+  const ref = publicRef.trim();
+  if (!/^REC-[0-9A-F]{26}$/.test(ref)) throw new Error("CAPITALGUARD_PAPER_PUBLIC_REF_REQUIRED");
+  const result = await coreReadOnlyFetch(query(recommendationDetailPath(telegramId, ref), { paper_proof: "true" }), { cache: "no-store", redirect: "error" }, fetchImpl, env);
+  if (!result || typeof result !== "object") throw new Error("CAPITALGUARD_CORE_PAPER_PROOF_INVALID");
+  const { ok, schema_version, public_ref, status, open_size_percent, paper_proof, events } = result as Record<string, unknown>;
+  if (ok !== true || schema_version !== "paper-event-proof.1" || public_ref !== ref || typeof status !== "string"
+      || typeof open_size_percent !== "string" || !paper_proof || typeof paper_proof !== "object"
+      || Array.isArray(paper_proof) || typeof (paper_proof as { stage?: unknown }).stage !== "string" || !Array.isArray(events)) {
+    throw new Error("CAPITALGUARD_CORE_PAPER_PROOF_INVALID");
+  }
+  // Core owns the allowlisted evidence projection and checks analyst/record ownership.
+  return { ok, schema_version, public_ref, status, open_size_percent, paper_proof, events };
 }
 
 export async function coreCloseUserTrade(input: CoreUserTradeCloseInput, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreUserTradeCloseConfirmation> {

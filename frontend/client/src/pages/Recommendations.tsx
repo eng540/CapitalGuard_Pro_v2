@@ -108,7 +108,7 @@ export default function Recommendations() {
   function DetailSheet() {
     const Sheet = ({ children }: { children: React.ReactNode }) => <section className="fixed inset-x-4 bottom-4 z-50 mx-auto max-w-xl rounded-3xl border border-cyan-300/20 bg-slate-950/95 p-5 shadow-2xl backdrop-blur" aria-live="polite"><div className="flex items-start justify-between gap-4"><div><p className="font-mono text-xs text-cyan-300">{selectedRef}</p><h2 className="mt-1 text-lg font-semibold">تفاصيل قراءة من Core</h2></div><button type="button" onClick={() => selectRecommendation("")} aria-label="إغلاق التفاصيل" className="rounded-lg p-2 text-muted-foreground hover:bg-white/10"><X className="h-4 w-4" /></button></div>{children}</section>;
     if (detailQuery.isLoading) return <Sheet><p className="mt-4 text-sm text-muted-foreground">جارٍ التحقق من الملكية وتحميل التفاصيل…</p></Sheet>;
-    if (detailQuery.isError || !detailQuery.data) return <Sheet><p className="mt-4 text-sm text-rose-200">التفاصيل غير متاحة لهذا الحساب أو تعذر الاتصال بـCore.</p></Sheet>;
+    if (detailQuery.isError || !detailQuery.data || !("item" in detailQuery.data)) return <Sheet><p className="mt-4 text-sm text-rose-200">التفاصيل غير متاحة لهذا الحساب أو تعذر الاتصال بـCore.</p></Sheet>;
     const item = detailQuery.data.item;
     const remainingOpenSizePercent = Number(item.open_size_percent);
     const partialAvailable = Number.isFinite(remainingOpenSizePercent) && remainingOpenSizePercent > 0;
