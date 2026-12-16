@@ -909,6 +909,9 @@ def test_legacy_audited_hit_after_first_terminal_or_two_terminals_never_claims()
     assert "كل الأهداف" not in _dashboard(two)
 
 
+_DROP = object()
+
+
 @pytest.mark.asyncio
 async def test_native_scalar_actual_writer_to_persisted_read_to_mapped_card(db_session, monkeypatch):
     """The REAL native writer (_stage_native_ordinary_exits) stages TP hits, a PARTIAL and the
@@ -958,17 +961,55 @@ async def test_native_scalar_actual_writer_to_persisted_read_to_mapped_card(db_s
             _e.event_timestamp = _e.event_timestamp.replace(tzinfo=timezone.utc)
     entity = RecommendationRepository._to_entity(stored)  # the actual read model
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(entity)
-    # persisted-terminal negatives: the same real rows with the terminal's identity altered in memory
+    # Evidence-matrix negatives on the SAME real persisted rows (payloads altered in memory only).
     close = next(e for e in stored.events if e.event_type == "FINAL_CLOSE")
-    assert close.event_data["sequence"] == hit.event_data["sequence"] and close.event_data["revision"] == rev  # real identity
-    original = dict(close.event_data)
-    for field, bad in (("sequence", 99), ("venue_ts_ms", 1), ("contract_price", "119"), ("revision", "other-rev")):
-        close.event_data = {**original, field: bad}
-        out = _dashboard(RecommendationRepository._to_entity(stored))
-        assert "كل الأهداف" not in out, field  # claim withheld
-        if field != "revision":  # Core itself refuses a foreign-revision cohort result (no number invented)
-            assert "💚 +17.00%" in out, field
-    close.event_data = original
+    hits = {e.event_type: e for e in stored.events if e.event_type in ("TP1_HIT", "TP2_HIT")}
+    assert close.event_data["sequence"] == hits["TP2_HIT"].event_data["sequence"] and close.event_data["revision"] == rev  # real identity
+    saved = {id(e): dict(e.event_data) for e in (close, *hits.values())}
+
+    def card_with(mutations):
+        for event, change in mutations:
+            data = dict(saved[id(event)])
+            for key, val in change.items():
+                data.pop(key, None) if val is _DROP else data.__setitem__(key, val)
+            event.event_data = data
+        try:
+            return _dashboard(RecommendationRepository._to_entity(stored))
+        finally:
+            for e in (close, *hits.values()):
+                e.event_data = saved[id(e)]
+
+    final_hit, first_hit = hits["TP2_HIT"], hits["TP1_HIT"]
+    value_kept = {
+        "terminal sequence mismatch": [(close, {"sequence": 99})],
+        "terminal venue time mismatch": [(close, {"venue_ts_ms": 1})],
+        "terminal contract price mismatch": [(close, {"contract_price": "119"})],
+        "both venue times missing": [(close, {"venue_ts_ms": _DROP}), (final_hit, {"venue_ts_ms": _DROP})],
+        "both sequences missing": [(close, {"sequence": _DROP}), (final_hit, {"sequence": _DROP})],
+        "bool sequence on both": [(close, {"sequence": True}), (final_hit, {"sequence": True})],
+        "earlier hit venue time missing": [(first_hit, {"venue_ts_ms": _DROP})],
+        "earlier hit sequence missing": [(first_hit, {"sequence": _DROP})],
+        "earlier hit after the terminal": [(first_hit, {"sequence": 50, "venue_ts_ms": 50000})],
+        "earlier hit other revision": [(first_hit, {"revision": "other-rev"})],
+        "earlier hit contract price off": [(first_hit, {"contract_price": "111"})],
+    }
+    for label, mutations in value_kept.items():
+        out = card_with(mutations)
+        assert "كل الأهداف" not in out, label  # completion label withheld
+        assert "💚 +17.00%" in out, label  # Core's measured value untouched
+    # a foreign terminal revision, or a terminal mode foreign to the row cohort, makes Core itself
+    # refuse the cohort result (actual card: no measured result): no number invented, no label
+    for label, mutations in {
+            "foreign terminal revision": [(close, {"revision": "other-rev"})],
+            "shared wrong cohort mode": [(close, {"mode": "NATIVE_BREAKOUT"}), (final_hit, {"mode": "NATIVE_BREAKOUT"}),
+                                         (first_hit, {"mode": "NATIVE_BREAKOUT"})]}.items():
+        out = card_with(mutations)
+        assert "كل الأهداف" not in out and "لا نتيجة قابلة للقياس" in out and "17.00%" not in out, label
+    # a recorded targets edit before the terminal (native scalar targets are editable without a revision change)
+    entity = RecommendationRepository._to_entity(stored)
+    edit = _orm_event("TP_UPDATED", -1, {"mode": "MANUAL"})
+    entity.events = [edit, *entity.events]
+    assert "كل الأهداف" not in _dashboard(entity)
 
 
 def test_legacy_stale_trigger_price_hit_after_amendment_never_claims():

@@ -467,8 +467,7 @@ def _hit_proves_target(rec, event, target, native: bool) -> bool:
     if term is None:
         return False
     if native:
-        mode = str(data.get('mode') or '')
-        return (mode.startswith('NATIVE_') and mode != 'NATIVE_PLAN'
+        return (data.get('mode') == f"NATIVE_{getattr(rec, 'native_order_kind', None)}"
                 and data.get('revision') == getattr(rec, 'native_acceptance_revision', None)
                 and _exact_text_price(data.get('contract_price')) == term)
     return _exact_text_price(data.get('price')) == term
@@ -480,14 +479,18 @@ def _close_reason_of(rec) -> str | None:
     only with recorded completion evidence in the FINAL_CLOSE payload; anything undocumented stays
     undeclared (None) - never guessed from priority or substrings.
 
-    Corroboration for the all-targets claim is evaluated as of the terminal event, never including
-    later evidence, and only when the recorded order is reliable (every event dated). Mutable
-    linked/ordinary Recommendation routes claim it ONLY on actual immutable revision evidence: the
-    newest recorded audit revision's exact terms must be the current terms and every current target
-    needs a price-bound hit recorded after that revision and no later than the terminal. Unlinked
-    personal terms are immutable (no writer edits them), so every current target needs its own
-    exactly-bound documented hit. Anything short of that keeps the measured value and withholds
-    the claim."""
+    The all-targets claim needs a recorded binding between each hit and the terms, evaluated as of
+    the FIRST terminal event only and only when the recorded order is reliable (every relevant event
+    carries an aware timestamp; one terminal; no terms-edit marker before it). Proven routes:
+      - unlinked personal (immutable terms): exact str(price) hit for every target;
+      - native scalar: every hit and the terminal carry the writer's identity (mode NATIVE_<row
+        kind>, the row's acceptance revision, integer venue sequence and venue_ts_ms, exact
+        contract_price) and the final hit and the terminal share the SAME identity.
+    Ordinary legacy Recommendations and linked copies carry no hit-level binding: never claimed.
+    Native scalar targets can be edited without a revision change (update_targets_for_user_async
+    refuses only PLAN and stage_terms_amendment skips native rows) but every edit writes the
+    TP_UPDATED marker, so a marker before the terminal withholds the claim.
+    Anything short of that keeps the measured value and known reason and withholds the claim."""
     targets = getattr(rec, 'targets', None)
     t_list = list(targets.values if hasattr(targets, 'values') else (targets or []))
     final_index = len(t_list)
@@ -571,26 +574,32 @@ def _close_reason_of(rec) -> str | None:
         relevant = [e for e in events if re.fullmatch(r'TP\d+_HIT', str(_get_attr(e, 'event_type') or '').upper())
                     or str(_get_attr(e, 'event_type') or '').upper() in _TERMINAL_EVENTS | _TERMS_EDIT_EVENTS]
         if all(_event_ts(e) is not None for e in relevant):
+            def _venue(data):
+                seq, ts = data.get('sequence'), data.get('venue_ts_ms')
+                ok = all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (seq, ts))
+                return (seq, ts) if ok else None
+
             def native_identity_ok(hit):
-                """The native writer stages each exit with one detail dict (revision, venue
-                sequence, venue_ts_ms, contract_price) shared by the TP hit and the terminal close.
-                The terminal must be a native FINAL_CLOSE of this row's revision; the final-target
-                hit must carry the SAME sequence, venue timestamp and contract price; earlier hits
-                must carry an earlier-or-equal venue sequence."""
+                """The native writer stages each exit with ONE detail dict (mode NATIVE_<kind>,
+                revision, venue sequence, venue_ts_ms, contract_price) shared by the TP hit and the
+                terminal close. Every field must be valid on both records; the final-target hit and
+                the terminal must carry the SAME identity; earlier hits need a valid venue identity
+                no later than the terminal's."""
                 t = getattr(first_terminal, 'event_data', None) or {}
                 h = getattr(hit, 'event_data', None) or {}
+                expected_mode = f"NATIVE_{getattr(rec, 'native_order_kind', None)}"
+                row_rev = getattr(rec, 'native_acceptance_revision', None)
                 if (str(_get_attr(first_terminal, 'event_type') or '').upper() != 'FINAL_CLOSE'
-                        or str(t.get('mode') or '') != str(h.get('mode') or '')
-                        or t.get('revision') != getattr(rec, 'native_acceptance_revision', None)
-                        or t.get('revision') != h.get('revision')):
+                        or t.get('mode') != expected_mode or h.get('mode') != expected_mode
+                        or t.get('revision') != row_rev or h.get('revision') != row_rev):
                     return False
-                ts_seq, hs_seq = t.get('sequence'), h.get('sequence')
-                if not isinstance(ts_seq, int) or not isinstance(hs_seq, int) or isinstance(ts_seq, bool) or isinstance(hs_seq, bool):
+                tv, hv = _venue(t), _venue(h)
+                if tv is None or hv is None:
                     return False
                 if hit is proof_hits.get(final_index):
-                    return (hs_seq == ts_seq and h.get('venue_ts_ms') == t.get('venue_ts_ms')
-                            and _exact_text_price(h.get('contract_price')) == _exact_text_price(t.get('contract_price')))
-                return hs_seq <= ts_seq
+                    t_price = _exact_text_price(t.get('contract_price'))
+                    return hv == tv and t_price is not None and t_price == _exact_text_price(h.get('contract_price'))
+                return hv[0] <= tv[0] and hv[1] <= tv[1]
 
             def ordered_before_terminal(hit):
                 if first_terminal is None:
