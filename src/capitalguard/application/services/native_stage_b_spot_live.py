@@ -28,6 +28,9 @@ _EXTENSION_READ_SECONDS = 2
 # state can pause it.
 _STREAM_STALL_SECONDS = 30
 _RECONNECT_SECONDS = 1.0
+_WORKER_RESTART_MIN_SECONDS = 1.0
+_WORKER_RESTART_MAX_SECONDS = 30.0
+_WORKER_STABLE_SECONDS = 60.0
 _VERIFY_INTERVAL_SECONDS = 10.0
 _WRITER_RENEW_SECONDS = 1200.0
 _GATE_RETRY_SECONDS = 2.0
@@ -88,6 +91,7 @@ class LiveSpotEvidenceOwner:
         self._capture_rows_evicted = 0
         self._writer_status = "idle"
         self._writer_restarts = 0
+        self._observer_restarts = dict.fromkeys(('capture', 'audit', 'gap-recovery'), 0)
         self._stream_retry_not_before = 0.0
 
     def close_admission(self):
@@ -147,6 +151,7 @@ class LiveSpotEvidenceOwner:
             'native_spot_capture_retention_floor': self._spool[0]['id'] if self._spool else None,
             'native_spot_writer_status': self._writer_status,
             'native_spot_writer_restarts': self._writer_restarts,
+            'native_spot_observer_restarts': self._observer_restarts.copy(),
             'native_spot_capture_last_live_age_seconds': (
                 round(time.monotonic() - self._last_live_at, 1)
                 if getattr(self, '_last_live_at', None) is not None else None),
@@ -469,7 +474,7 @@ class LiveSpotEvidenceOwner:
         if rows.get(through) != anchor:
             return False
         wanted = through - watermark
-        if wanted > len(rows):
+        if not 0 < wanted <= len(rows):
             return False
         prefix = [rows.get(i) for i in range(watermark + 1, through + 1)]
         prev = self._spool[-1]
@@ -486,6 +491,9 @@ class LiveSpotEvidenceOwner:
         return True
 
     async def _recover_capture_gaps(self, client):
+        # The previous attempt may have consumed the wake before failing.
+        if self._pending_live and not self._capture_overflow:
+            self._gap_event.set()
         while not self._closing:
             await self._gap_event.wait()
             self._gap_event.clear()
@@ -505,7 +513,8 @@ class LiveSpotEvidenceOwner:
                     if self._pending_live:
                         self._gap_event.set()
                     continue
-                if page and any(isinstance(row, dict) and row.get('id') == anchor['id'] for row in page):
+                if (anchor['id'] in self._pending_live and page
+                        and any(isinstance(row, dict) and row.get('id') == anchor['id'] for row in page)):
                     gap = (self._last_live_id, anchor['id'] - 1)
                     if not self._spool_gaps or self._spool_gaps[-1] != gap:
                         self._record_gap(*gap)
@@ -767,25 +776,38 @@ class LiveSpotEvidenceOwner:
                 self._page_event.set()  # process the retained prefix now
                 await asyncio.sleep(_GATE_RETRY_SECONDS)
 
-    async def _isolate_continuous_worker(self, name, worker, *args):
-        try:
-            await worker(*args)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # A downstream fault may stop that work; it cannot cancel capture.
-            # Do not restart an unexpected writer failure with unknown settlement.
-            _log.error("native_spot independent task stopped task=%s error=%s", name, type(exc).__name__)
+    async def _supervise_observer(self, name, worker, client):
+        """Restart only the failed observer; keep evidence and provider cooldowns."""
+        delay = _WORKER_RESTART_MIN_SECONDS
+        while not self._closing:
+            started = time.monotonic()
+            try:
+                await worker(client)
+                if self._closing:
+                    return
+                reason = 'unexpected_return'
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reason = type(exc).__name__
+            if self._closing:
+                return
+            if time.monotonic() - started >= _WORKER_STABLE_SECONDS:
+                delay = _WORKER_RESTART_MIN_SECONDS
+            self._observer_restarts[name] += 1
+            _log.error('native_spot observer restarting task=%s reason=%s delay_seconds=%s', name, reason, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _WORKER_RESTART_MAX_SECONDS)
 
     async def run(self):
         """Runtime owner: one socket, ordered recovery, independent audit and paper writer."""
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
-            def child(name, fn, *args):
-                return asyncio.create_task(self._isolate_continuous_worker(name, fn, *args), name=name)
+            def child(name, fn):
+                return asyncio.create_task(self._supervise_observer(name, fn, client), name=f'native-spot-{name}')
 
-            tasks = [asyncio.create_task(self._capture_loop(client), name='native-spot-capture'),
-                     child('native-spot-verify', self._verify_loop, client),
-                     child('native-spot-gap-recovery', self._recover_capture_gaps, client)]
+            tasks = [child('capture', self._capture_loop),
+                     child('audit', self._verify_loop),
+                     child('gap-recovery', self._recover_capture_gaps)]
             if self._on_verified_page is not None:
                 tasks.append(asyncio.create_task(self._supervise_writer(), name='native-spot-writer'))
             try:

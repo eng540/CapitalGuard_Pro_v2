@@ -441,8 +441,8 @@ async def _await_state(check, seconds=3):
 
 
 @_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
-@_pytest.mark.parametrize('stall', ['alert', 'index', 'writer'])
-async def test_runtime_records_ordered_ws_while_existing_alert_index_or_writer_is_stalled(factory, gate_table, monkeypatch, stall):
+@_pytest.mark.parametrize('stall', ['alert', 'index', 'writer', 'gap-recovery', 'capture', 'audit'])
+async def test_runtime_records_ordered_ws_after_stall_or_observer_death(factory, gate_table, monkeypatch, stall):
     from unittest.mock import MagicMock
     from capitalguard.application.services.alert_service import AlertService
     from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -469,7 +469,20 @@ async def test_runtime_records_ordered_ws_while_existing_alert_index_or_writer_i
     # Prove the buffered page commits its bound cut, entry and partial
     # without borrowing a retry/idle tick from the writer.
     monkeypatch.setattr(live, '_WRITER_IDLE_SECONDS', 30.0)
-    rig.rest_stall = asyncio.Event()  # even first audit must not be a writer prerequisite
+    monkeypatch.setattr(live, '_WORKER_RESTART_MIN_SECONDS', 0.01)
+    rig.rest_stall = None if stall == 'audit' else asyncio.Event()
+    if stall in ('gap-recovery', 'audit'):
+        fetch_page = owner._fetch_recent_page
+        failed = False
+
+        async def kill_on_fetch(client):
+            nonlocal failed
+            if not failed and asyncio.current_task().get_name() == f'native-spot-{stall}':
+                failed = True
+                raise RuntimeError('fixture: observer died after consuming its wake')
+            return await fetch_page(client)
+
+        monkeypatch.setattr(owner, '_fetch_recent_page', kill_on_fetch)
     started = asyncio.Event()
     index_release = threading.Event()
     writer_release = threading.Event()
@@ -502,7 +515,7 @@ async def test_runtime_records_ordered_ws_while_existing_alert_index_or_writer_i
         if stall == 'alert':
             await asyncio.wait_for(startup, 2)
             await alert.price_queue.put({'symbol': 'ETHUSDT', 'market': 'Futures', 'low': 9, 'high': 10, 'close': 10})
-        if stall != 'writer':
+        if stall in ('alert', 'index'):
             await asyncio.wait_for(started.wait(), 2)
         if stall == 'index':
             assert not startup.done()
@@ -540,9 +553,35 @@ async def test_runtime_records_ordered_ws_while_existing_alert_index_or_writer_i
             assert stored()[2] == ['CREATED_PENDING']
             assert owner._writer_restarts == 0 and owner._writer_status == 'reconciling_claim'
             writer_release.set()
+        elif stall == 'gap-recovery':
+            # No subsequent WS wake: the restarted recovery must re-arm the
+            # consumed signal and recover 12 and 13 from this exact page.
+            rig.page = [(12, '99'), (13, '101'), (14, '120')]
+            await rig.feed((14, '120'))
+        elif stall == 'capture':
+            record = owner._record_live_row
+            failed = False
+
+            def kill_after_record(row):
+                nonlocal failed
+                record(row)
+                if row['id'] == 12 and not failed:
+                    failed = True
+                    raise RuntimeError('fixture: unexpected socket-loop failure')
+
+            monkeypatch.setattr(owner, '_record_live_row', kill_after_record)
+            await rig.feed((12, '99'))
+            await _await_state(lambda: owner._observer_restarts['capture'] == 1)
+            await rig.feed((13, '101'), (14, '120'))
+            await _await_state(lambda: owner._generation >= 2)
         else:
+            if stall == 'audit':
+                rig.page = [(10, '95'), (11, '96'), (12, '99'), (13, '101'), (14, '120')]
+                await _await_state(lambda: owner._observer_restarts['audit'] == 1 and owner._checks[1] >= 1)
             await rig.feed((12, '99'), (13, '101'), (14, '120'))
         await _await_state(lambda: 'PARTIAL' in stored()[2])
+        if stall in owner._observer_restarts:
+            assert owner.diagnostics()['native_spot_observer_restarts'][stall] == 1
         if stall == 'writer':
             assert owner._writer_restarts == 1 and owner._writer_status == 'recording'
             await rig.feed((14, '120'), (15, '121'))
@@ -551,13 +590,15 @@ async def test_runtime_records_ordered_ws_while_existing_alert_index_or_writer_i
 
         assert _spool_ids(owner) == [10, 11, 12, 13, 14] + ([15] if stall == "writer" else [])
         assert stored()[1:] == (50, ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL'])
-        assert owner._checks[1] == 0
+        if stall != 'audit':
+            assert owner._checks[1] == 0
         assert not index_release.is_set() and not alert_release.is_set()
     finally:
         index_release.set()
         writer_release.set()
         alert_release.set()
-        rig.rest_stall.set()
+        if rig.rest_stall is not None:
+            rig.rest_stall.set()
         await asyncio.gather(startup, return_exceptions=True)
         owner.close_admission()
         for task in children:
