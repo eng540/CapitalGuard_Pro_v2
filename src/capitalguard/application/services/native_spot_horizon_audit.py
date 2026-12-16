@@ -18,6 +18,47 @@ def _int(value):
     return type(value) is int and value >= 0
 
 
+def _activation_progress(progress, events):
+    """Select only the receipt retained at activation after a proven exit advanced the working marker."""
+    marker = _dict(progress.get('acceptance_order'))
+    effect = _dict(marker.get('effect'))
+    kind = effect.get('event')
+    expected = 'PARTIAL' if kind == 'PARTIAL' else 'FINAL_CLOSE' if kind == 'EXIT_BATCH' else None
+    receipt = _dict(progress.get('spot_activation_receipt'))
+    if expected is None or not receipt:
+        return progress
+    checkpoint = progress.get('checkpoint')
+    saved = _dict(receipt.get('acceptance_order'))
+    saved_effect = _dict(saved.get('effect'))
+    if (set(receipt) != {'acceptance_order', 'checkpoint', 'verified_through', 'verified_prefix_sha256'}
+            or not _proof_point(checkpoint) or not _int(saved_effect.get('sequence'))
+            or any(marker.get(key) != saved.get(key) for key in ('v', 'revision', 'fence_sequence', 'by_sequence'))
+            or not _int(effect.get('sequence')) or checkpoint['sequence'] != effect['sequence']
+            or not _int(marker.get('verified_through')) or checkpoint['sequence'] > marker['verified_through']
+            or checkpoint['sequence'] <= saved_effect['sequence']
+            or progress.get('verified_through') != marker['verified_through']
+            or not _proof_hash(progress.get('verified_prefix_sha256'))):
+        return progress  # proof fails closed against the incompatible working marker
+    activation = [e for e in events if e.event_type == 'ACTIVATED']
+    if len(activation) != 1 or not _int(activation[0].id):
+        return progress
+    matches = []
+    for event in events:
+        if (event.event_type != expected or event.recommendation_id != activation[0].recommendation_id
+                or not _int(event.id) or event.id <= activation[0].id):
+            continue
+        data = _dict(event.event_data)
+        if (data.get('mode') == 'NATIVE_BREAKOUT' and data.get('revision') == marker.get('revision')
+                and data.get('sequence') == checkpoint['sequence']
+                and data.get('venue_ts_ms') == checkpoint['venue_ts_ms']
+                and _proof_price(data.get('observation_price')) is not None
+                and Decimal(data['observation_price']) == Decimal(checkpoint['price'])):
+            matches.append(event)
+    if len(matches) != 1:
+        return progress
+    return {**progress, **receipt}
+
+
 def paper_activation_horizon_verdict(rec, events):
     """Do not substitute a later EXIT_BATCH marker for missing original proof."""
     revision = getattr(rec, 'native_acceptance_revision', None)
@@ -27,7 +68,7 @@ def paper_activation_horizon_verdict(rec, events):
         return None
     creates = [e for e in events if e.event_type in ('CREATED_PENDING', 'CREATED_ACTIVE')]
     activations = [e for e in events if e.event_type == 'ACTIVATED']
-    progress = _dict(getattr(rec, 'native_entry_progress', None))
+    progress = _activation_progress(_dict(getattr(rec, 'native_entry_progress', None)), events)
     marker = _dict(progress.get('acceptance_order'))
     effect = _dict(marker.get('effect'))
     if (len(creates) != 1 or creates[0].event_type != 'CREATED_PENDING'
@@ -88,6 +129,18 @@ def _proof_hash(value):
             and all(c in '0123456789abcdef' for c in value))
 
 
+def has_recorded_paper_activation_price(rec, events):
+    """Native written price lives in the same-revision activation ledger event, not the legacy fill column."""
+    matches = [e for e in events if e.event_type == 'ACTIVATED']
+    if (len(matches) != 1 or matches[0].recommendation_id != rec.id
+            or not is_native_spot_paper_revision(rec.native_acceptance_revision)):
+        return False
+    data = _dict(matches[0].event_data)
+    price = _proof_price(data.get('contract_price'))
+    return (price is not None and data.get('mode') == 'NATIVE_BREAKOUT'
+            and data.get('revision') == rec.native_acceptance_revision and Decimal(price) == rec.entry)
+
+
 def paper_acceptance_details(rec, events, verdict):
     """Project exact owner-requested durable paper stages, not venue or process diagnostics.
 
@@ -132,6 +185,7 @@ def paper_acceptance_details(rec, events, verdict):
                 ('acceptance_order', 'verified_through', 'verified_prefix_sha256'))):
             return unavailable
         return {'stage': 'CUT_BOUND', **details}
+    progress = _activation_progress(progress, events)
     activated = next((event for event in events if event.event_type == 'ACTIVATED'), None)
     data = _dict(getattr(activated, 'event_data', None))
     checkpoint = progress['checkpoint']

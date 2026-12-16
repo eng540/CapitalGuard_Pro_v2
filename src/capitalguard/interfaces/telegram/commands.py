@@ -164,7 +164,10 @@ def _h(value) -> str:
     return html.escape(str(value if value is not None else ""))
 
 
-_BASIS_ACTIVATION_TEXT = {"NONE": "غير مخزن", "ZERO_OR_INVALID": "صفر أو غير صالح", "STORED": "مخزن"}
+_BASIS_ACTIVATION_TEXT = {
+    "NONE": "غير مخزن", "ZERO_OR_INVALID": "صفر أو غير صالح", "STORED": "مخزن",
+    "STORED_EVENT": "محفوظ في سجل التفعيل بالسعر المكتوب",
+}
 _BASIS_PATH_TEXT = {
     "LEGACY": "قياسي",
     "NATIVE_WEIGHTED": "دليل عائد أصيل موزون صالح",

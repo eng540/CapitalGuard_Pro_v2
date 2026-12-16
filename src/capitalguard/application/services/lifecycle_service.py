@@ -1627,6 +1627,7 @@ class LifecycleService:
                 'verified_through': suffix[-1].sequence, 'by_sequence': True,
                 'effect': {'event': 'ACTIVATED', 'sequence': effect.sequence}},
         }
+        self._retain_native_spot_activation_receipt(rec)
         self._stage_pending_recommendation_activation(session, rec, {
             'mode': 'NATIVE_BREAKOUT', 'revision': revision, 'contract_price': str(evidence.written_price),
             'observation_price': str(effect.price), 'sequence': effect.sequence, 'venue_ts_ms': effect.venue_ts_ms,
@@ -1634,6 +1635,18 @@ class LifecycleService:
         })
         note_activation(evidence.exact_touch)
         return True
+
+    @staticmethod
+    def _retain_native_spot_activation_receipt(rec):
+        # In the same transaction as the original activation, keep the exact
+        # proof independently of the checkpoint that exits must advance.
+        # Never reconstruct it from a later effect or from market history.
+        progress = rec.native_entry_progress
+        rec.native_entry_progress = {**progress, 'spot_activation_receipt': {
+            key: progress[key] for key in (
+                'acceptance_order', 'checkpoint', 'verified_through', 'verified_prefix_sha256',
+            )
+        }}
 
     def _native_spot_exit_cursor(self, revision, fence_sequence, point, digest):
         return {'revision': revision, 'fence_sequence': fence_sequence, 'point': self._native_stage_b_point_record(point),
@@ -1916,6 +1929,8 @@ class LifecycleService:
 
         # The horizon was verified, but points after the entry decision have
         # not been consumed by a target/stop evaluator. Do not checkpoint them.
+        if by_sequence and kind == 'BREAKOUT':
+            self._retain_native_spot_activation_receipt(rec)
         self._stage_pending_recommendation_activation(session, rec, {
             'mode': f'NATIVE_{kind}', 'revision': revision, 'contract_price': str(evidence.written_price),
             'observation_price': str(evidence.observation.price), 'sequence': evidence.observation.sequence,

@@ -73,8 +73,12 @@ class AuditService:
                 })
             flags = self._basis_flags(rec, events_orm) if include_basis else None
             if paper_proof and flags and 'paper_horizon' in flags:
-                from capitalguard.application.services.native_spot_horizon_audit import paper_acceptance_details
+                from capitalguard.application.services.native_spot_horizon_audit import (
+                    has_recorded_paper_activation_price, paper_acceptance_details,
+                )
 
+                if flags['activation_price_flag'] == 'NONE' and has_recorded_paper_activation_price(rec, events_orm):
+                    flags['activation_price_flag'] = 'STORED_EVENT'
                 flags['paper_proof'] = paper_acceptance_details(rec, events_orm, flags['paper_horizon'])
             return formatted_events, flags
 

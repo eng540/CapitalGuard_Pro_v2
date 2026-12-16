@@ -165,3 +165,66 @@ def test_exact_owner_proof_distinguishes_fence_from_eligible_suffix_and_effect(f
         ordinary = msg.reply_html.await_args.args[0]
         assert 'أفق قبول Spot الورقي: مثبت' in ordinary
         assert 'دليل الحالة الورقية' not in ordinary
+
+
+@pytest.mark.parametrize('via_entry_suffix', (False, True))
+def test_original_paper_activation_proof_survives_partial_and_final_close(factory, via_entry_suffix):
+    rid = _accept(factory, paper=True, targets=[
+        {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+    ])
+    repo = RecommendationRepository()
+    audit = AuditService(repo, UserRepository)
+    writer = NativeSpotSequenceDispatch(LifecycleService(repo, None), factory, factory.begin, paper_analyst=3696045)
+
+    def drive(*points):
+        asyncio.run(writer.apply(writer.snapshot(), points))
+
+    def read():
+        with factory() as session:
+            events, flags = audit.get_recommendation_events_with_basis_for_user(rid, '3696045', session=session, paper_proof=True)
+            assert not session.new and not session.dirty and not session.deleted
+            return events, flags, deepcopy(session.get(Recommendation, rid).native_entry_progress)
+
+    fence = _point(10, '96')
+    drive(fence)
+    prefix = (fence, _point(11, '99'))
+    if via_entry_suffix:
+        for _ in range(3):
+            drive(*prefix)
+        assert read()[2]['spot_entry_cursor']['point']['sequence'] == 11
+        prefix = ()  # the durable pending cursor now owns the original prefix
+    prefix = (*prefix, _point(12, '101'), _point(13, '110'))
+    for _ in range(3):
+        drive(*prefix)
+    _, active, _ = read()
+    wanted = active['paper_proof']
+    assert wanted['stage'] == 'ACTIVATION_PROVED' and wanted['activation_sequence'] == 12
+    for _ in range(2):
+        drive(_point(14, '119'), _point(15, '121'))
+    events, partial, working = read()
+    assert [e['type'] for e in events] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL']
+    assert working['acceptance_order']['effect'] == {'event': 'PARTIAL', 'sequence': 15}
+    assert partial['paper_proof'] == wanted
+    assert partial['activation_price_flag'] == 'STORED_EVENT'
+    for _ in range(2):
+        drive(_point(16, '89'))
+    events, closed, working = read()
+    assert [e['type'] for e in events] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE']
+    assert working['acceptance_order']['effect'] == {'event': 'EXIT_BATCH', 'sequence': 16}
+    assert closed['paper_proof'] == wanted
+    assert closed['result_path'] == 'NATIVE_WEIGHTED'
+    assert events[-1]['data']['remaining_close_percent'] == '50'
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        # An old row without the original retained receipt cannot use its
+        # newer exit marker as evidence of the original activation.
+        rec.native_entry_progress = {k: v for k, v in working.items() if k != 'spot_activation_receipt'}
+        _, flags = audit.get_recommendation_events_with_basis_for_user(rid, '3696045', session=session, paper_proof=True)
+        assert flags['paper_proof'] == {'stage': 'UNAVAILABLE'}
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        forged = deepcopy(working)
+        forged['spot_activation_receipt']['acceptance_order']['revision'] = 'not-the-same-acceptance'
+        rec.native_entry_progress = forged
+        _, flags = audit.get_recommendation_events_with_basis_for_user(rid, '3696045', session=session, paper_proof=True)
+        assert flags['paper_proof'] == {'stage': 'UNAVAILABLE'}
