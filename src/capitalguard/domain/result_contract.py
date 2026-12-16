@@ -57,6 +57,8 @@ class Availability(str, Enum):
     NOT_ENTERED = "NOT_ENTERED"                      # never activated: no result, not 0
     SHARES_UNKNOWN = "SHARES_UNKNOWN"                # exit shares not stated: no total return, no R
     SHARES_INVALID = "SHARES_INVALID"                # stated shares not a clean 100%: refuse to invent
+    RISK_UNCALCULABLE = "RISK_UNCALCULABLE"          # entry == stop: no risk basis, R and blend uncalculable
+    INVALID_VALUE = "INVALID_VALUE"                  # a MEASURED record whose value is not a finite number
     NO_RESULT = "NO_RESULT"                          # unavailable; never rendered as 0
 
 
@@ -129,6 +131,8 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         availability = Availability.NOT_ENTERED
     elif note == "SHARES_INVALID":
         availability = Availability.SHARES_INVALID
+    elif note == "NO_RISK_BASIS":
+        availability = Availability.RISK_UNCALCULABLE  # uncalculable risk is its own reason, never "unknown shares"
     elif pnl is None and (status in {"CLOSED_STOP", "CLOSED_TARGETS"} or any_hit):
         availability = Availability.SHARES_UNKNOWN  # legs exist but their shares were never stated
     elif pnl is None and status == "OPEN":
@@ -166,7 +170,8 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         "value_exact": _exact(pnl),
         "unit": ResultUnit.PRICE_RETURN_PCT.value,
         "availability": availability.value,
-        "denominator": 1 if availability not in {Availability.NOT_ENTERED, Availability.NO_RESULT} else 0,
+        # Only an actually measured value counts into a denominator; every unavailable reason is 0.
+        "denominator": 1 if availability in {Availability.MEASURED, Availability.PARTIAL_REALIZED_ONLY} else 0,
         "scope": scope,
         "basis": ResultBasis.MEASURED.value,
         "sign": classify_sign(pnl).value,
@@ -234,14 +239,21 @@ def batch_contract(contracts: Sequence[Mapping[str, Any]], *, scope: str) -> dic
     for c in contracts:
         av = c.get("availability")
         if av == Availability.MEASURED.value:
-            measured.append(c)
+            v = _dec(c.get("value_exact"))
+            if v is None:
+                v = _dec(c.get("value"))
+            if v is None or not v.is_finite():
+                # a measured record must hold a valid finite number; an invalid one is excluded, never coerced to 0
+                excluded[Availability.INVALID_VALUE.value] = excluded.get(Availability.INVALID_VALUE.value, 0) + 1
+                continue
+            measured.append(v)
         elif av == Availability.PARTIAL_REALIZED_ONLY.value:
             partial.append(c)
         else:
             excluded[str(av)] = excluded.get(str(av), 0) + 1
     total = None
     if measured:
-        total = sum((_dec(c.get("value_exact")) or _dec(c.get("value")) or Decimal(0) for c in measured), Decimal(0))
+        total = sum(measured, Decimal(0))
     return {
         "contract_version": CONTRACT_VERSION,
         "kind": "SUM_OF_TRADE_PRICE_RETURNS",

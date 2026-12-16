@@ -137,6 +137,10 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         if invalid:
             close_pcts = None                # shares not a clean 100%: refuse to invent a blended result
             out["pnl_note"] = "SHARES_INVALID"
+    if close_pcts and len(close_pcts) == len(levels.targets) and not risk:
+        # entry == stop: there is no initial risk, so R and the blended result are uncalculable -
+        # a category of its own, never "unknown shares".
+        out["pnl_note"] = "NO_RISK_BASIS"
     if close_pcts and len(close_pcts) == len(levels.targets) and risk:
         weights, legs = Decimal(0), []
         for n, (_when, price) in sorted(hits.items()):
@@ -148,9 +152,12 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         if status != "OPEN" or weights > 0:
             pnl_pct = sum(w * sign * (p - entry_price) / entry_price * 100 for w, p in legs)
             r_mult = sum(w * sign * (p - entry_price) / risk for w, p in legs)
-            # PR A: a partial result declares its residual; a closed position has none.
+            # PR A: a partial result declares its residual; a closed position has none. A near-tolerance
+            # over-allocation is normalized transparently: realized never exceeds 100%, residual never below 0.
             residual_share = (Decimal(1) - realized_share) if status == "OPEN" else Decimal(0)
-            out["realized_pct"] = _str(realized_share * 100)
+            if residual_share < 0:
+                residual_share = Decimal(0)
+            out["realized_pct"] = _str(min(realized_share, Decimal(1)) * 100)
             out["residual_pct"] = _str(residual_share * 100)
             if status == "OPEN":
                 out["pnl_note"] = "REALIZED_PART_ONLY"

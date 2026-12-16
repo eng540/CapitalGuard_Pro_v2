@@ -230,3 +230,49 @@ def test_actual_card_consumer_output_unchanged_by_the_contract_key():
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "95")])
     without_key = measurement_card({k: v for k, v in m.items() if k != "result_contract"})
     assert measurement_card(m) == without_key  # additive only: the existing consumer sees no change
+
+
+# --- Second reviewer-hold follow-ups: unavailable denominator, risk category, valid-value batch, in-bounds residual ---
+
+def test_unavailable_individual_results_have_no_measured_denominator():
+    unknown = measure(Levels("LONG", D(100), D(90), (D(110), D(120))), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
+    invalid = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.6"))),
+                      [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])["result_contract"]
+    unentered = measure(Levels("LONG", D(100), D(90), (D(110),)), [])["result_contract"]
+    assert unknown["denominator"] == 0 and invalid["denominator"] == 0 and unentered["denominator"] == 0
+    measured = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
+    assert measured["denominator"] == 1
+
+
+def test_uncalculable_risk_is_its_own_category_not_unknown_shares():
+    lv = Levels("LONG", D(100), D(100), (D(110),))  # entry == stop: no risk basis
+    m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("SL", 5, "100")])
+    c = m["result_contract"]
+    assert m["pnl_note"] == "NO_RISK_BASIS" and c["availability"] == "RISK_UNCALCULABLE"
+    assert c["value"] is None and c["r_multiple"] is None and c["denominator"] == 0
+
+
+def test_batch_excludes_a_measured_record_with_an_invalid_value_never_coercing_zero():
+    from capitalguard.domain.result_contract import batch_contract
+    good = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
+    bad = {"availability": "MEASURED", "value": "abc", "value_exact": "abc"}
+    nonfinite = {"availability": "MEASURED", "value": "Infinity", "value_exact": "Infinity"}
+    nullval = {"availability": "MEASURED", "value": None, "value_exact": None}
+    b = batch_contract([good, bad, nonfinite, nullval], scope="SIMULATION_BATCH")
+    assert b["denominator"] == 1 and b["measured_count"] == 1 and b["value"] == "10.00"
+    assert b["excluded"] == {"INVALID_VALUE": 3} and b["total_input_count"] == 4
+
+
+def test_near_tolerance_over_allocation_keeps_residual_in_bounds():
+    lv = Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.6"), D("0.401"), D("0")))
+    m = measure(lv, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
+    c = m["result_contract"]
+    assert m["status"] == "OPEN" and c["availability"] == "PARTIAL_REALIZED_ONLY"
+    assert c["realized_pct"] == "100.00" and c["residual_pct"] == "0.00"  # 100.1% allocation normalized, never negative
+    # a per-leg share above 100% is refused outright; only a multi-leg near-tolerance total can overflow
+    rejected = measure(Levels("LONG", D(100), D(90), (D(110),), (D("1.0009"),)),
+                       [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]
+    assert rejected["availability"] == "SHARES_INVALID" and rejected["value"] is None
+    closed = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5009"))),
+                     [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])["result_contract"]
+    assert closed["realized_pct"] == "100.00" and closed["residual_pct"] == "0.00"

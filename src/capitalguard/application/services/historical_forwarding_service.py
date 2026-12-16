@@ -956,8 +956,14 @@ class HistoricalForwardingService:
             if pcts is not None and abs(sum(pcts) - 1) > Decimal("0.001"):
                 pcts = None
             if events and signal.entry is not None and signal.stop_loss is not None and signal.side and levels:
+                # PR A: carry the market context into the contract. market_assumed True = the post did not
+                # state the market (pre-filled); False = stated; None = legacy or tracked row.
+                _ma = replay.get("market_assumed")
+                _market = getattr(signal, "market", None)
                 item["measurement"] = measure(
-                    Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)), tuple(levels), tuple(pcts) if pcts else None),
+                    Levels(str(signal.side), Decimal(str(signal.entry)), Decimal(str(signal.stop_loss)), tuple(levels), tuple(pcts) if pcts else None,
+                           market=str(_market) if _market else None,
+                           market_basis="ASSUMED" if _ma is True else ("WRITTEN" if _ma is False else None)),
                     events, replay.get("measurement_candles"), window_start=start)
                 if dropped:
                     item["measurement"]["targets_renumbered"] = True
