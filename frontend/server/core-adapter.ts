@@ -362,14 +362,20 @@ export async function coreGetTraderRecommendationPaperProof(telegramId: number, 
   if (!/^REC-[0-9A-F]{26}$/.test(ref)) throw new Error("CAPITALGUARD_PAPER_PUBLIC_REF_REQUIRED");
   const result = await coreReadOnlyFetch(query(recommendationDetailPath(telegramId, ref), { paper_proof: "true" }), { cache: "no-store", redirect: "error" }, fetchImpl, env);
   if (!result || typeof result !== "object") throw new Error("CAPITALGUARD_CORE_PAPER_PROOF_INVALID");
-  const { ok, schema_version, public_ref, status, open_size_percent, paper_proof, events } = result as Record<string, unknown>;
+  const { ok, schema_version, public_ref, status, open_size_percent, paper_proof, events, committed_lifecycle } = result as Record<string, unknown>;
   if (ok !== true || schema_version !== "paper-event-proof.1" || public_ref !== ref || typeof status !== "string"
       || typeof open_size_percent !== "string" || !paper_proof || typeof paper_proof !== "object"
       || Array.isArray(paper_proof) || typeof (paper_proof as { stage?: unknown }).stage !== "string" || !Array.isArray(events)) {
     throw new Error("CAPITALGUARD_CORE_PAPER_PROOF_INVALID");
   }
   // Core owns the allowlisted evidence projection and checks analyst/record ownership.
-  return { ok, schema_version, public_ref, status, open_size_percent, paper_proof, events };
+  // Accept the earlier Core shape during independent Core/Web rollouts; only expose the two safe fields.
+  const lifecycle = committed_lifecycle as { latest_event?: unknown; event_count?: unknown } | null | undefined;
+  const lifecycleFields = lifecycle && (lifecycle.latest_event === null || (typeof lifecycle.latest_event === "string" && /^(CREATED_PENDING|ACTIVATED|PARTIAL|FINAL_CLOSE|TP[1-9][0-9]?_HIT)$/.test(lifecycle.latest_event)))
+    && lifecycle.event_count === events.length
+    ? { committed_lifecycle: { latest_event: lifecycle.latest_event, event_count: lifecycle.event_count } }
+    : {};
+  return { ok, schema_version, public_ref, status, open_size_percent, paper_proof, events, ...lifecycleFields };
 }
 
 export async function coreCloseUserTrade(input: CoreUserTradeCloseInput, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreUserTradeCloseConfirmation> {
