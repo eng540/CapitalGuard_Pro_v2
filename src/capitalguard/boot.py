@@ -163,6 +163,7 @@ def build_services(ptb_app: Optional[Application] = None, *,
             live_spot = LiveSpotEvidenceOwner(PostgresSpotProbeGate(engine), on_verified_page=sequence_dispatch)
             alert_service.native_stage_b_evidence_owner = live_spot
             services['native_spot_evidence_owner'] = live_spot
+            notifier.native_spot_card_quote_reader = live_spot.live_card_quote
 
         # --- Trade Facade (wraps creation + lifecycle) ---
         trade_service_facade = TradeService(

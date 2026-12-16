@@ -1099,3 +1099,37 @@ def test_timing_clock_failure_before_commit_does_not_stop_write(monkeypatch):
         assert context.committed_effects == []
     finally:
         trace._ACTIVE.reset(token)
+
+
+async def test_display_reads_current_corroborated_socket_only_without_writer(monkeypatch):
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    monkeypatch.setitem(globals(), 'EPOCH', int(datetime.now(timezone.utc).timestamp() * 1_000_000))
+    rig = Rig(monkeypatch)
+    owner = live.LiveSpotEvidenceOwner(Gate(), Dispatch())
+    rig.page = [(101, '42798.10'), (102, '42801.25')]
+    async with rig.client() as client:
+        capture = asyncio.create_task(owner._capture_loop(client))
+        audit = asyncio.create_task(owner._verify_loop(client))
+        try:
+            await rig.feed((101, '42798.10'), (102, '42801.25'))
+            async with asyncio.timeout(1):
+                while owner.live_card_quote('BTCUSDT') is None:
+                    await asyncio.sleep(0.005)
+            quote = owner.live_card_quote('BTCUSDT')
+            assert (quote.market, quote.source, quote.price) == ('Spot', 'BINANCE_WS', Decimal('42801.25'))
+            assert quote.observed_at == datetime.fromtimestamp((EPOCH + 102) / 1_000_000, timezone.utc)
+            assert owner.live_card_quote('ETHUSDT') is None
+            await rig.feed((104, '42802.50'))
+            async with asyncio.timeout(1):
+                while not owner._pending_live:
+                    await asyncio.sleep(0.005)
+            assert owner.live_card_quote('BTCUSDT') is None  # a buffered jump is not display proof
+            assert not owner._on_verified_page.calls
+            assert not owner._gate.claim_calls
+        finally:
+            for task in (capture, audit):
+                task.cancel()
+            await asyncio.gather(capture, audit, return_exceptions=True)
+    assert owner._card_live_tick is None

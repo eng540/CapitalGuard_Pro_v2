@@ -63,9 +63,11 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 log = logging.getLogger(__name__)
 
-async def _render_observed_card(context, rec):
+async def _render_observed_card(context, rec, *, channel_refresh=False):
     notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
     if isinstance(notifier, TelegramNotifier):
+        if channel_refresh:
+            return await notifier.render_trade_card(rec, context.bot.username, channel_refresh=True)
         return await notifier.render_trade_card(rec, context.bot.username)
     return await build_trade_card_text(rec, context.bot.username)
 
@@ -668,7 +670,7 @@ class PortfolioController:
                     await query.answer("⚠️ Signal Not Found")
                     return
             rec_entity = lifecycle.repo._to_entity(rec_orm)
-            text = await _render_observed_card(context, rec_entity)
+            text = await _render_observed_card(context, rec_entity, channel_refresh=True)
 
             # Refresh uses only the existing, verified destination.
             kb = (public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id)
