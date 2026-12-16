@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from telegram import Bot, MenuButtonWebApp, WebAppInfo
 
-_log = logging.getLogger(__name__)
+_log = logging.getLogger("uvicorn.error.capitalguard.telegram_owner_web_app_menu")
 _LABEL = "Open CapitalGuard Web"
 _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z", re.ASCII)
 
@@ -34,40 +34,53 @@ def _https_origin(value: str) -> str:
     raise ValueError("invalid Web application origin")
 
 
-def _matches(entry: object, origin: str) -> bool:
-    return (
-        isinstance(entry, MenuButtonWebApp)
-        and entry.text == _LABEL
-        and entry.web_app.url in (origin, origin + "/")
-    )
-
-
-async def _set_private_menu(bot: Bot, chat_id: int, origin: str) -> None:
-    chat = await bot.get_chat(chat_id)
-    if chat.type != "private" or chat.id != chat_id:
-        raise ValueError("owner chat could not be verified")
-    current = await bot.get_chat_menu_button(chat_id=chat_id)
-    if _matches(current, origin):
-        return
-    if not await bot.set_chat_menu_button(
-        chat_id=chat_id,
-        menu_button=MenuButtonWebApp(text=_LABEL, web_app=WebAppInfo(url=origin)),
-    ):
-        raise RuntimeError("Telegram rejected the owner menu update")
-    if not _matches(await bot.get_chat_menu_button(chat_id=chat_id), origin):
-        raise RuntimeError("Telegram owner menu did not match readback")
+def _mismatch(entry: object, origin: str) -> str | None:
+    if not isinstance(entry, MenuButtonWebApp):
+        return "type_mismatch"
+    if entry.text != _LABEL:
+        return "title_mismatch"
+    if entry.web_app.url not in (origin, origin + "/"):
+        return "origin_mismatch"
+    return None
 
 
 async def configure_owner_web_app_menu(bot: Bot, web_url: str | None, chat_id: int | None) -> bool:
     if not web_url and chat_id is None:
         return False
+    step = "validate_config"
+
+    def fail(reason: str) -> bool:
+        # Only fixed vocabulary, never an exception, identity or request value.
+        _log.warning("telegram_owner_web_app_menu verification_failed step=%s reason=%s", step, reason)
+        return False
+
     try:
         if not web_url or chat_id is None or chat_id <= 0:
-            raise ValueError("owner Web menu needs two settings")
-        await asyncio.wait_for(_set_private_menu(bot, chat_id, _https_origin(web_url)), timeout=6)
+            return fail("missing_setting")
+        origin = _https_origin(web_url)
+        async with asyncio.timeout(6):
+            step = "get_chat"
+            chat = await bot.get_chat(chat_id)
+            if chat.type != "private" or chat.id != chat_id:
+                return fail("chat_mismatch")
+            step = "get_existing_menu"
+            current = await bot.get_chat_menu_button(chat_id=chat_id)
+            if _mismatch(current, origin) is not None:
+                step = "set_owner_menu"
+                if not await bot.set_chat_menu_button(
+                    chat_id=chat_id,
+                    menu_button=MenuButtonWebApp(text=_LABEL, web_app=WebAppInfo(url=origin)),
+                ):
+                    return fail("rejected")
+                step = "get_menu_readback"
+                mismatch = _mismatch(await bot.get_chat_menu_button(chat_id=chat_id), origin)
+                if mismatch is not None:
+                    return fail(mismatch)
+    except TimeoutError:
+        return fail("timeout")
+    except ValueError:
+        return fail("invalid_origin" if step == "validate_config" else "invalid_response")
     except Exception:
-        # Bot API exceptions can contain request metadata. Log no values or exception text.
-        _log.warning("telegram_owner_web_app_menu verification_failed")
-        return False
+        return fail("request_failed")
     _log.info("telegram_owner_web_app_menu verified")
     return True
