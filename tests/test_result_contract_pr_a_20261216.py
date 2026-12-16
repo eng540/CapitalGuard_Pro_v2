@@ -282,12 +282,16 @@ def test_contradictory_weights_rejected_pnl_r_and_remainder_reconcile():
     c = m["result_contract"]
     assert c["value_exact"] == "14.995" and c["value"] == "15.00" and c["r_multiple"]["value_exact"] == "1.4995"
     assert c["realized_pct"] == "99.95" and c["residual_pct"] == "0.00"  # 0.05% dust never hidden
-    # OPEN with the full 100% already realized at targets: residual 0 is consistent (0% left at TP3).
+    assert c["unallocated_pct"] == "0.05" and c["complete"] is False  # exposed, and it does not count as complete
+    # OPEN replay with the full 100% already realized at targets: economically complete (0% left at TP3),
+    # measured in full, R not partial; the replay state stays OPEN - no close event is invented.
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.5"), D("0.5"), D("0"))),
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")])
     c = m["result_contract"]
-    assert c["availability"] == "PARTIAL_REALIZED_ONLY" and c["realized_pct"] == "100.00" and c["residual_pct"] == "0.00"
-    assert c["value_exact"] == "15" and c["r_multiple"]["partial"] is True
+    assert m["status"] == "OPEN" and c["close_reason"] == "OPEN"
+    assert c["availability"] == "MEASURED" and "OPEN_FULLY_REALIZED" in c["notes"]
+    assert c["complete"] is True and c["realized_pct"] == "100.00" and c["residual_pct"] == "0.00"
+    assert c["value_exact"] == "15" and c["r_multiple"]["partial"] is False
     # OPEN partial: realized + residual always reconcile to the whole position.
     m = measure(Levels("LONG", D(100), D(90), (D(110), D(120), D(130)), (D("0.3995"), D("0.3"), D("0.3"))),
                 [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
@@ -335,3 +339,59 @@ def test_attach_carries_actual_series_provenance_or_explicit_missing():
     F._attach_measurement(item, assumed, events, {}, "COMPLETED", T)
     c = item["measurement"]["result_contract"]
     assert c["market"] is None and c["market_basis"] is None  # explicit missing provenance, never a guess
+
+
+# --- Fourth reviewer-hold: one matrix over allocation, zero/missing/malformed, completeness, R, aggregate eligibility ---
+
+def test_allocation_matrix_completeness_and_aggregate_eligibility():
+    from capitalguard.domain.result_contract import batch_contract
+    E = [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("TP2", 6, "120")]
+
+    def contract(targets, shares, events=E, cls=Levels):
+        return measure(cls("LONG", D(100), D(90), tuple(D(t) for t in targets),
+                         tuple(D(s) for s in shares) if shares is not None else None), events)["result_contract"]
+
+    exact = contract([110, 120], ["0.5", "0.5"])                                   # exact 100%
+    assert (exact["availability"], exact["complete"]) == ("MEASURED", True) and exact["unallocated_pct"] == "0.00"
+    under = contract([110, 120], ["0.4995", "0.5"])                                # 99.95%: measured, exposed, not complete
+    assert (under["availability"], under["complete"], under["unallocated_pct"]) == ("MEASURED", False, "0.05")
+    over = contract([110, 120], ["0.5", "0.5009"])                                 # over 100%: rejected
+    assert over["availability"] == "SHARES_INVALID" and over["value"] is None
+    zero = contract([110, 120], ["0", "0"])                                        # explicit all-zero: refused
+    assert zero["availability"] == "SHARES_INVALID"
+    missing = contract([110, 120], None)                                           # never stated: unknown, no value
+    assert missing["availability"] == "SHARES_UNKNOWN" and missing["value"] is None
+    open_full = contract([110, 120, 130], ["0.5", "0.5", "0"])                     # OPEN, 100% settled: complete, R total
+    assert open_full["availability"] == "MEASURED" and open_full["complete"] is True and open_full["r_multiple"]["partial"] is False
+    open_part = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
+                        [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]  # OPEN, funded remainder
+    assert open_part["availability"] == "PARTIAL_REALIZED_ONLY" and open_part["complete"] is False
+    assert open_part["r_multiple"]["partial"] is True and open_part["residual_pct"] == "50.00"
+    stop_filled = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.5"))),
+                          [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110"), ev("SL", 9, "90")])["result_contract"]
+    assert stop_filled["complete"] is True and stop_filled["unallocated_pct"] == "0.00"  # stop top-up accounts the rest
+
+    b = batch_contract([exact, under, open_full, open_part, stop_filled], scope="SIMULATION_BATCH")
+    assert b["measured_count"] == 3 and b["denominator"] == 3                       # exact + open_full + stop_filled
+    assert b["excluded"] == {"INCOMPLETE_ALLOCATION": 1} and b["incomplete"][0]["unallocated_pct"] == "0.05"
+    assert b["partial_count"] == 1 and b["partials"][0]["residual_pct"] == "50.00"
+    assert b["total_input_count"] == 5 == b["measured_count"] + b["partial_count"] + sum(b["excluded"].values())
+
+
+def test_explicit_zero_price_is_malformed_named_result_not_missing_not_crash():
+    c = measure(Levels("LONG", D(100), D(90), (D(110),)),
+                [{"type": "ACTIVATED", "timestamp": T, "price": "0"}, ev("TP1", 5, "110")])["result_contract"]
+    assert c["availability"] == "INVALID_VALUE" and c["value"] is None and c["denominator"] == 0
+    missing_price = measure(Levels("LONG", D(100), D(90), (D(110),)),
+                            [{"type": "ACTIVATED", "timestamp": T, "price": None}, ev("TP1", 5, "110")])
+    assert missing_price["result_contract"]["availability"] == "MEASURED"  # missing event price -> planned entry, not malformed
+
+
+def test_malformed_share_is_named_invalid_not_an_omission():
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, market=None,
+                          targets=[{"price": 110, "close_percent": "abc"}, {"price": 120, "close_percent": 50}])
+    item = {}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")], {}, "COMPLETED", T)
+    assert "measurement" in item and item["measurement"]["result_contract"]["availability"] == "SHARES_INVALID"

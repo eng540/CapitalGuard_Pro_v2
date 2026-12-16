@@ -954,7 +954,14 @@ class HistoricalForwardingService:
             levels = [Decimal(str(t["price"])) for t in targets]
             # Invalid stated splits go to the engine as-is so they are marked SHARES_INVALID,
             # never collapsed into SHARES_UNKNOWN (reviewer hold). Only a missing split is unknown.
-            pcts = [Decimal(str(t["close_percent"])) / 100 for t in targets] if targets and all(t.get("close_percent") for t in targets) else None
+            # A malformed share becomes NaN (the engine refuses it as SHARES_INVALID) instead of
+            # raising here and omitting the result entirely: zero, missing and malformed stay distinct.
+            def _share(t: dict) -> Decimal:
+                try:
+                    return Decimal(str(t.get("close_percent"))) / 100
+                except Exception:  # noqa: BLE001 - malformed share -> NaN -> SHARES_INVALID downstream
+                    return Decimal("NaN")
+            pcts = [_share(t) for t in targets] if targets and all(t.get("close_percent") is not None for t in targets) else None
             if events and signal.entry is not None and signal.stop_loss is not None and signal.side and levels:
                 # PR A: carry the actual source/series provenance into the contract: the signal's own
                 # stated market (WRITTEN), else the series the replay actually used (ASSUMED, with a

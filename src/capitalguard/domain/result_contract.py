@@ -126,6 +126,9 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
     note = measurement.get("pnl_note")
     notes: list[str] = []
     any_hit = any(t.get("hit") for t in measurement.get("targets") or [])
+    realized = _dec(measurement.get("realized_pct"))
+    residual = _dec(measurement.get("residual_pct"))
+    unallocated = _dec(measurement.get("unallocated_pct"))
 
     if status == "NOT_ENTERED":
         availability = Availability.NOT_ENTERED
@@ -133,6 +136,8 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         availability = Availability.SHARES_INVALID
     elif note == "NO_RISK_BASIS":
         availability = Availability.RISK_UNCALCULABLE  # uncalculable risk is its own reason, never "unknown shares"
+    elif note == "INVALID_PRICE":
+        availability = Availability.INVALID_VALUE  # explicit malformed input (e.g. a 0 price), distinct from missing
     elif pnl is None and (status in {"CLOSED_STOP", "CLOSED_TARGETS"} or any_hit):
         availability = Availability.SHARES_UNKNOWN  # legs exist but their shares were never stated
     elif pnl is None and status == "OPEN":
@@ -140,23 +145,29 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         notes.append("OPEN_NO_REALIZED_LEGS")
     elif pnl is None:
         availability = Availability.NO_RESULT
-    elif status == "OPEN" or note == "REALIZED_PART_ONLY":
-        availability = Availability.PARTIAL_REALIZED_ONLY
-        notes.append("REALIZED_PART_ONLY")
     else:
-        availability = Availability.MEASURED
+        # Economic completeness is allocation coverage, not the replay lifecycle state: an OPEN
+        # replay whose funded allocation is 100% settled is fully measured (no invented close).
+        if realized is not None and realized >= Decimal("100"):
+            availability = Availability.MEASURED
+            if status == "OPEN":
+                notes.append("OPEN_FULLY_REALIZED")
+        elif status == "OPEN" or note == "REALIZED_PART_ONLY":
+            availability = Availability.PARTIAL_REALIZED_ONLY
+            notes.append("REALIZED_PART_ONLY")
+        else:
+            availability = Availability.MEASURED
 
     close_reason = _STATUS_TO_CLOSE_REASON.get(status, CloseReason.UNKNOWN)
-    realized = _dec(measurement.get("realized_pct"))
-    residual = _dec(measurement.get("residual_pct"))
+    complete = realized is not None and realized >= Decimal("100")
 
     r_block: Optional[dict[str, Any]] = None
     if r_mult is not None:
-        # R exists only because the scope has a stored, comparable initial risk; a partial R is
-        # flagged so it can never be shown as a total R.
+        # R exists only because the scope has a stored, comparable initial risk; it is partial when
+        # the funded allocation is not fully settled, so it can never be shown as a total R.
         r_block = {"value": _qs(r_mult), "value_exact": _exact(r_mult),
                    "unit": ResultUnit.R_MULTIPLE.value,
-                   "partial": availability == Availability.PARTIAL_REALIZED_ONLY}
+                   "partial": not complete}
 
     declared: Optional[dict[str, Any]] = None
     if claim:
@@ -178,6 +189,8 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         "close_reason": close_reason.value,
         "realized_pct": _qs(realized),
         "residual_pct": _qs(residual),
+        "unallocated_pct": _qs(unallocated),
+        "complete": complete,
         "r_multiple": r_block,
         "costs_included": False,
         "net_after_costs_label_allowed": may_label_net_after_costs(False),
@@ -234,7 +247,7 @@ def batch_contract(contracts: Sequence[Mapping[str, Any]], *, scope: str) -> dic
     realized-only results are counted and carried with their declared residual, never inside
     the total; every unavailable input is counted under its availability reason so the count
     always reconciles: total_input == measured + partial + sum(excluded)."""
-    measured, partial = [], []
+    measured, partial, incomplete = [], [], []
     excluded: dict[str, int] = {}
     for c in contracts:
         av = c.get("availability")
@@ -245,6 +258,12 @@ def batch_contract(contracts: Sequence[Mapping[str, Any]], *, scope: str) -> dic
             if v is None or not v.is_finite():
                 # a measured record must hold a valid finite number; an invalid one is excluded, never coerced to 0
                 excluded[Availability.INVALID_VALUE.value] = excluded.get(Availability.INVALID_VALUE.value, 0) + 1
+                continue
+            if c.get("complete") is not True:
+                # covers only the allocated legs: the unallocated share is exposed and it never counts
+                # as a complete result in the total
+                excluded["INCOMPLETE_ALLOCATION"] = excluded.get("INCOMPLETE_ALLOCATION", 0) + 1
+                incomplete.append({"value": c.get("value"), "unallocated_pct": c.get("unallocated_pct")})
                 continue
             measured.append(v)
         elif av == Availability.PARTIAL_REALIZED_ONLY.value:
@@ -265,6 +284,7 @@ def batch_contract(contracts: Sequence[Mapping[str, Any]], *, scope: str) -> dic
         "measured_count": len(measured),
         "partial_count": len(partial),
         "partials": [{"value": c.get("value"), "residual_pct": c.get("residual_pct")} for c in partial],
+        "incomplete": incomplete,
         "excluded": excluded,
         "total_input_count": len(list(contracts)),
         "scope": scope,
