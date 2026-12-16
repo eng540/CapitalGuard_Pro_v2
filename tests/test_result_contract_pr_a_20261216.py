@@ -563,3 +563,49 @@ def test_malformed_accepted_legs_carry_no_fallback_price_and_no_planned_marker()
     # the absent case keeps its positive marker
     m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, None)])
     assert m["planned_price_fallback"] == ["TP1"] and m["timeline"][1]["planned"] is True
+
+
+# --- Reviewer precedence: INVALID_PRICE is primary; secondary reasons preserved; SL on both surfaces ---
+
+def test_invalid_price_is_primary_over_shares_and_risk_reasons():
+    # malformed accepted price + contradictory shares: INVALID_VALUE primary, SHARES_INVALID preserved
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.6"))),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "abc")])
+    c = m["result_contract"]
+    assert m["pnl_note"] == "INVALID_PRICE" and m["pnl_note_secondary"] == "SHARES_INVALID"
+    assert c["availability"] == "INVALID_VALUE" and c["denominator"] == 0 and "SECONDARY:SHARES_INVALID" in c["notes"]
+    # malformed accepted price + entry == stop: INVALID_VALUE primary, NO_RISK_BASIS preserved
+    m = measure(Levels("LONG", D(100), D(100), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("SL", 5, "0")])
+    c = m["result_contract"]
+    assert m["pnl_note"] == "INVALID_PRICE" and m["pnl_note_secondary"] == "NO_RISK_BASIS"
+    assert c["availability"] == "INVALID_VALUE" and "SECONDARY:NO_RISK_BASIS" in c["notes"]
+    # malformed accepted exit + never-stated shares: INVALID_VALUE primary, SHARES_UNKNOWN preserved
+    m = measure(Levels("LONG", D(100), D(90), (D(110), D(120))), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "0")])
+    c = m["result_contract"]
+    assert c["availability"] == "INVALID_VALUE" and "SECONDARY:SHARES_UNKNOWN" in c["notes"]
+    # no malformed price: the other reasons keep their own names
+    assert measure(Levels("LONG", D(100), D(90), (D(110), D(120)), (D("0.5"), D("0.6"))),
+                   [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])["result_contract"]["availability"] == "SHARES_INVALID"
+    assert measure(Levels("LONG", D(100), D(100), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("SL", 5, "100")])["result_contract"]["availability"] == "RISK_UNCALCULABLE"
+
+
+def test_malformed_accepted_sl_marker_matrix_at_engine_and_attach():
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, market=None,
+                          targets=[{"price": 110, "close_percent": 100}])
+    for bad in ("abc", "0", "-5", "Infinity"):
+        m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("SL", 5, bad)])
+        c = m["result_contract"]
+        assert c["availability"] == "INVALID_VALUE" and c["value"] is None and c["denominator"] == 0, bad
+        assert m["planned_price_fallback"] == [] and m["timeline"][1]["price"] is None and m["timeline"][1]["planned"] is False, bad
+        assert all("PLANNED_PRICE_FALLBACK" not in n for n in c["notes"]), bad
+        item = {}
+        F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("SL", 5, bad)], {}, "COMPLETED", T)
+        c = item["measurement"]["result_contract"]
+        assert c["availability"] == "INVALID_VALUE" and c["denominator"] == 0, bad
+        assert item["measurement"]["planned_price_fallback"] == [], bad
+    # absent SL price keeps the positive marker on both surfaces
+    m = measure(Levels("LONG", D(100), D(90), (D(110),)), [ev("ACTIVATED", 0, "100"), ev("SL", 5, None)])
+    assert m["planned_price_fallback"] == ["SL"] and m["timeline"][1]["planned"] is True
+    assert m["result_contract"]["availability"] == "MEASURED" and m["result_contract"]["value"] == "-10.00"

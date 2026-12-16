@@ -145,7 +145,10 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
     elif note == "NO_RISK_BASIS":
         availability = Availability.RISK_UNCALCULABLE  # uncalculable risk is its own reason, never "unknown shares"
     elif note == "INVALID_PRICE":
-        availability = Availability.INVALID_VALUE  # explicit malformed input (e.g. a 0 price), distinct from missing
+        availability = Availability.INVALID_VALUE  # explicit malformed input: primary reason, distinct from missing
+        secondary = measurement.get("pnl_note_secondary")
+        if secondary:
+            notes.append("SECONDARY:" + str(secondary))  # e.g. shares also invalid, or risk uncalculable
     elif pnl is None and (status in {"CLOSED_STOP", "CLOSED_TARGETS"} or any_hit):
         availability = Availability.SHARES_UNKNOWN  # legs exist but their shares were never stated
     elif pnl is None and status == "OPEN":

@@ -172,6 +172,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
     # Realized legs: only when the source states how much closes at each target (otherwise the blend would be invented).
     pnl_pct = r_mult = None
     realized_share = unallocated_share = None   # raw shares (0-1) for the contract: completeness is decided pre-rounding
+    shares_invalid = False
     close_pcts = levels.close_pcts
     explicit_shares = close_pcts is not None
     if not close_pcts and len(levels.targets) == 1:
@@ -189,15 +190,23 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                    or (_tot != 0 and (_tot > 1 or _tot < Decimal("0.999"))))
         if invalid:
             close_pcts = None                # shares not a clean 100%: refuse to invent a blended result
-            out["pnl_note"] = "SHARES_INVALID"
-    if close_pcts and len(close_pcts) == len(levels.targets) and not risk:
+            shares_invalid = True
+    # PR A (reviewer precedence): a malformed accepted price is the PRIMARY reason, even when shares
+    # are also invalid or risk is uncalculable; the secondary reason is preserved alongside.
+    if invalid_price_seen or entry_price is None or entry_price <= 0:
+        out["pnl_note"] = "INVALID_PRICE"
+        if shares_invalid:
+            out["pnl_note_secondary"] = "SHARES_INVALID"
+        elif close_pcts and len(close_pcts) == len(levels.targets) and not risk:
+            out["pnl_note_secondary"] = "NO_RISK_BASIS"
+        elif levels.close_pcts is None and hits:
+            out["pnl_note_secondary"] = "SHARES_UNKNOWN"
+    elif close_pcts and len(close_pcts) == len(levels.targets) and not risk:
         # entry == stop: there is no initial risk, so R and the blended result are uncalculable -
         # a category of its own, never "unknown shares".
         out["pnl_note"] = "NO_RISK_BASIS"
-    elif close_pcts and len(close_pcts) == len(levels.targets) and (invalid_price_seen or entry_price is None or entry_price <= 0):
-        # an explicit non-positive or non-finite entry or exit price is malformed input:
-        # a named result, never a silent fill, a measured value, or an omission.
-        out["pnl_note"] = "INVALID_PRICE"
+    elif shares_invalid:
+        out["pnl_note"] = "SHARES_INVALID"
     if close_pcts and len(close_pcts) == len(levels.targets) and risk and not invalid_price_seen and entry_price is not None and entry_price > 0:
         weights, legs = Decimal(0), []
         for n, (_when, price) in sorted(hits.items()):
