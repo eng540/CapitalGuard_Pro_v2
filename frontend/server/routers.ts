@@ -2,6 +2,7 @@ import { COOKIE_NAME } from "@shared/const";
 import { z } from "zod";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { sdk, SESSION_TTL_MS } from "./_core/sdk";
+import { clientNetworkKey, webResourceLimits, withRpcPermit } from "./_core/resource-limits";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { capitalguardRouter } from "./capitalguard";
@@ -15,7 +16,7 @@ export const appRouter = router({
     me: publicProcedure.query(opts => opts.ctx.user),
     telegram: publicProcedure
       .input(z.object({ initData: z.string().trim().min(20).max(10_000) }))
-      .mutation(async ({ ctx, input }) => {
+      .mutation(({ ctx, input }) => withRpcPermit(ctx.limits ?? webResourceLimits, "login", clientNetworkKey(ctx.req), ctx.res, async () => {
         const identity = await authenticateTelegramInitData(input.initData);
         await db.upsertUser({
           openId: identity.openId,
@@ -34,7 +35,7 @@ export const appRouter = router({
           maxAge: SESSION_TTL_MS,
         });
         return user;
-      }),
+      })),
     logout: publicProcedure.mutation(async ({ ctx }) => {
       await sdk.revokeRequestSession(ctx.req);
       const cookieOptions = getSessionCookieOptions(ctx.req);

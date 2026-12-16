@@ -1,4 +1,9 @@
 import type { Express, Request, Response } from "express";
+import { miniAppJson } from "./request-boundary";
+import {
+  clientNetworkKey, MINIAPP_RESPONSE_BYTES, ORDINARY_JSON_BYTES, readBoundedBody,
+  type WebResourceLimits, webResourceLimits, writeRateLimit,
+} from "./resource-limits";
 
 // The standalone Web origin serves the existing Core-only form assets and their
 // fixed API routes. Core remains the sole implementation and authenticates the
@@ -19,14 +24,23 @@ const routes = {
 } satisfies Record<string, { methods: string[]; query: string[] }>;
 const preservedHeaders = ["content-type", "content-security-policy", "referrer-policy"] as const;
 
-export function registerTelegramMiniAppForwarding(app: Express, env = process.env, send: typeof fetch = fetch) {
+export function registerTelegramMiniAppForwarding(app: Express, env = process.env, send: typeof fetch = fetch, limits: WebResourceLimits = webResourceLimits) {
   for (const [path, route] of Object.entries(routes)) {
-    app.all(path, async (req: Request, res: Response) => {
+    app.all(path, (req: Request, res: Response, next) => {
       res.set({ "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" });
       if (!route.methods.includes(req.method) || req.path !== path) {
         res.set("Allow", route.methods.join(", ")).sendStatus(405);
         return;
       }
+      if (path !== "/ready" && !path.startsWith("/static/")) {
+        const permit = limits.enter(req.method === "GET" ? "miniRead" : "miniWrite", clientNetworkKey(req));
+        if ("retryAfter" in permit) { writeRateLimit(res, permit.retryAfter); return; }
+        res.once("finish", permit.release);
+        res.once("close", permit.release);
+      }
+      if (req.method === "GET") next();
+      else miniAppJson(req, res, next);
+    }, async (req: Request, res: Response) => {
       const source = new URLSearchParams(req.originalUrl.split("?").slice(1).join("?"));
       let target: URL;
       try {
@@ -46,34 +60,38 @@ export function registerTelegramMiniAppForwarding(app: Express, env = process.en
         }
         if (values.length === 1) target.searchParams.set(key, values[0]);
       }
-      const opts: RequestInit = { method: req.method, redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10_000) };
+      const disconnected = new AbortController();
+      const opts: RequestInit = {
+        method: req.method, redirect: "error", cache: "no-store",
+        signal: AbortSignal.any([AbortSignal.timeout(10_000), disconnected.signal]),
+      };
       if (req.method !== "GET") {
         if (!req.is("application/json") || !req.body || Array.isArray(req.body) || typeof req.body !== "object") {
           res.sendStatus(415);
           return;
         }
         opts.body = JSON.stringify(req.body);
-        if (Buffer.byteLength(opts.body) > 32_768) {
+        if (Buffer.byteLength(opts.body) > ORDINARY_JSON_BYTES) {
           res.sendStatus(413);
           return;
         }
         opts.headers = { "Content-Type": "application/json" };
       }
+      const onClose = () => disconnected.abort();
+      res.once("close", onClose);
       try {
         // No cookie, bearer, client-supplied headers, open redirects or retries.
         const upstream = await send(target, opts);
-        const data = await upstream.arrayBuffer();
-        if (data.byteLength > 2_097_152) {
-          res.sendStatus(502);
-          return;
-        }
+        const data = await readBoundedBody(upstream, MINIAPP_RESPONSE_BYTES);
         for (const header of preservedHeaders) {
           const value = upstream.headers.get(header);
           if (value) res.set(header, value);
         }
-        res.status(upstream.status).send(Buffer.from(data));
+        res.status(upstream.status).send(data);
       } catch {
-        res.sendStatus(502);
+        if (!res.destroyed) res.sendStatus(502);
+      } finally {
+        res.off("close", onClose);
       }
     });
   }
