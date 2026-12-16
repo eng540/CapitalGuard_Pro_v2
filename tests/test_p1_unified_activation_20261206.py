@@ -288,3 +288,80 @@ async def test_rolled_back_enclosing_savepoint_discards_handoff(registry, monkey
     svc.alert_service.add_trigger_data.assert_not_awaited()
     announced.assert_not_awaited()
     assert s.get(Recommendation, entity.id) is None
+
+
+@pytest.mark.parametrize('preselected', [False, True])
+async def test_paper_breakout_review_never_delivers_to_active_channels(registry, monkeypatch, preselected):
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+
+    session = registry()
+    service, _ = _service(monkeypatch)
+    analyst, channel = _analyst(session, 880006)
+    service.native_spot_sequence_only = True
+    service.native_stage_b_acceptance_enabled = True
+    service.native_spot_paper_analyst = analyst.telegram_user_id
+    monkeypatch.setattr(ch, 'get_service', lambda *a: service)
+    monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
+    edit = AsyncMock()
+    monkeypatch.setattr(ch, 'safe_edit_message', edit)
+    token = 'p' * 20
+    target = {'price': Decimal('110'), 'close_percent': 50}
+    draft = dict(PAYLOAD, market='Spot', order_type='BREAKOUT', token=token,
+                 input_mode='text_signal', targets=[target])
+    # Exact refusal when the old callback supplies its automatic channel selection.
+    with pytest.raises(cs.RecommendationValidationError, match='cannot publish to channels'):
+        await service.create_and_publish_recommendation_async(str(analyst.telegram_user_id), session,
+            target_channel_ids={channel.telegram_channel_id}, **draft)
+    state = {ch.DRAFT_KEY: draft}
+    if preselected:
+        state[ch.CHANNEL_PICKER_KEY] = {channel.telegram_channel_id}
+    query = types.SimpleNamespace(
+        data=ch.CallbackBuilder.create(ch.CallbackNamespace.RECOMMENDATION, 'publish', token[:12]),
+        answer=AsyncMock(), from_user=types.SimpleNamespace(id=analyst.telegram_user_id),
+    )
+    await inspect.unwrap(ch.review_handler)(types.SimpleNamespace(callback_query=query),
+        types.SimpleNamespace(user_data=state), db_session=session, db_user=analyst)
+    rec = session.query(Recommendation).one()
+    assert rec.native_order_kind == 'BREAKOUT' and not rec.is_shadow and rec.status.name == 'PENDING'
+    assert rec.targets[0]['close_percent'] == 50
+    assert session.query(PublicationDelivery).count() == 0
+    assert 'دون نشر' in edit.await_args.kwargs['text']
+
+
+async def test_paper_review_has_save_without_channel_picker():
+    from capitalguard.interfaces.telegram.keyboards import review_final_keyboard
+
+    paper = [b for row in review_final_keyboard('p' * 20, paper_only=True).inline_keyboard for b in row]
+    ordinary = [b for row in review_final_keyboard('p' * 20).inline_keyboard for b in row]
+    assert 'حفظ الحالة الورقية' in paper[0].text
+    assert all('Select Channels' not in b.text for b in paper)
+    assert any('Select Channels' in b.text for b in ordinary)
+    assert paper[0].callback_data == ordinary[0].callback_data
+
+
+@pytest.mark.parametrize('message, code, visible', [
+    ('Native Spot is limited to its dedicated paper analyst.', 'PAPER_ANALYST_REQUIRED', 'حساب المحلل المخصص'),
+    ('untrusted-credential-sentinel', 'UNMAPPED_VALIDATION', 'راجع السوق والنوع'),
+])
+async def test_publish_now_validation_maps_to_arabic_and_safe_log(monkeypatch, caplog, message, code, visible):
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+
+    token = 'v' * 20
+    query = types.SimpleNamespace(
+        data=ch.CallbackBuilder.create(ch.CallbackNamespace.RECOMMENDATION, 'publish', token[:12]),
+        answer=AsyncMock(), from_user=types.SimpleNamespace(id=880006),
+    )
+    svc = MagicMock(native_spot_sequence_only=True)
+    svc.create_and_publish_recommendation_async = AsyncMock(side_effect=cs.RecommendationValidationError(message))
+    edit = AsyncMock()
+    monkeypatch.setattr(ch, 'get_service', lambda *a: svc)
+    monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
+    monkeypatch.setattr(ch, 'safe_edit_message', edit)
+    state = {ch.DRAFT_KEY: dict(PAYLOAD, order_type='BREAKOUT', token=token)}
+    await inspect.unwrap(ch.review_handler)(types.SimpleNamespace(callback_query=query),
+        types.SimpleNamespace(user_data=state), db_session=MagicMock(), db_user=types.SimpleNamespace(id=1))
+    shown = edit.await_args.kwargs['text']
+    assert visible in shown and 'خطأ غير متوقع' not in shown
+    assert f'route=publish_now code={code}' in caplog.text
+    assert message not in shown and message not in caplog.text
+    svc.schedule_activation_after_commit.assert_not_called()
