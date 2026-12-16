@@ -187,13 +187,12 @@ class StatusDeterminer:
                 return StatusIcons.CANCELLED
 
             if status_value == RecommendationStatus.CLOSED.value:
-                # A recommendation cancelled or auto-invalidated before activation is CLOSED with a
-                # PENDING_CANCELLED, INVALIDATED or REVERSED_BEFORE_ENTRY event (no entry, no result). Show the same cancelled icon a cancelled user
-                # trade gets, not the closed-with-result check.
-                for _ev in (_get_attr(item, 'events') or []):
-                    if str(_get_attr(_ev, 'event_type') or '').upper() in ('PENDING_CANCELLED', 'INVALIDATED', 'REVERSED_BEFORE_ENTRY'):
-                        return StatusIcons.CANCELLED
-                return StatusIcons.CLOSED
+                # A recommendation terminated before entry is CLOSED with a PENDING_CANCELLED,
+                # INVALIDATED or REVERSED_BEFORE_ENTRY event and no activation/close evidence at
+                # all - the same guarded rule the card applies (ui_texts._terminated_before_entry):
+                # a genuinely closed trade with an old such event keeps its closed icon.
+                from capitalguard.interfaces.telegram.ui_texts import _terminated_before_entry
+                return StatusIcons.CANCELLED if _terminated_before_entry(item) else StatusIcons.CLOSED
                 
             if status_value in [RecommendationStatus.ACTIVE.value, UserTradeStatus.ACTIVATED.value]:
                 entry_dec = _to_decimal(effective_entry(item))
@@ -327,7 +326,7 @@ async def build_open_recs_keyboard(
                 elif pnl is not None and _basis == "EXITS_INCOMPLETE":
                     pnl_str = pnl_str.replace("PnL:", "PnL (partial data):", 1)
                 card_lines = [
-                    f"🏁 {source_label} • {asset} ({side})",
+                    f"{status_icon} {source_label} • {asset} ({side})",
                     f"ID: {identity_text}",
                     *([channel_line] if channel_line else []),
                     pnl_str,
