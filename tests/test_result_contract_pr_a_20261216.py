@@ -395,3 +395,54 @@ def test_malformed_share_is_named_invalid_not_an_omission():
     item = {}
     F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")], {}, "COMPLETED", T)
     assert "measurement" in item and item["measurement"]["result_contract"]["availability"] == "SHARES_INVALID"
+
+
+# --- Fifth reviewer-hold: pre-rounding completeness, invalid explicit exit prices, full boundary matrix ---
+
+def test_sub_rounding_residual_is_not_complete_and_r_stays_partial():
+    from capitalguard.domain.result_contract import batch_contract
+    m = measure(Levels("LONG", D(100), D(90), (D(110),), (D("0.99996"),)),
+                [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "110")])
+    c = m["result_contract"]
+    assert c["realized_pct"] == "100.00" and c["realized_exact"] == "99.996"  # display rounds, truth is kept
+    assert c["complete"] is False and c["unallocated_exact"] == "0.004" and c["unallocated_pct"] == "0.00"
+    assert c["r_multiple"]["partial"] is True
+    b = batch_contract([c], scope="SIMULATION_BATCH")
+    assert b["measured_count"] == 0 and b["excluded"] == {"INCOMPLETE_ALLOCATION": 1}  # never enters a complete total
+
+
+def test_explicit_invalid_exit_prices_are_unavailable_never_measured():
+    base = [ev("ACTIVATED", 0, "100")]
+    for bad in ("0", "-5", "Infinity", "-Infinity", "NaN"):
+        c = measure(Levels("LONG", D(100), D(90), (D(110),)), base + [ev("TP1", 5, bad)])["result_contract"]
+        assert c["availability"] == "INVALID_VALUE" and c["value"] is None, bad
+        c = measure(Levels("LONG", D(100), D(90), (D(110),)), base + [ev("SL", 5, bad)])["result_contract"]
+        assert c["availability"] == "INVALID_VALUE" and c["value"] is None, bad
+
+
+def test_entry_and_exit_boundary_matrix_missing_fallback_vs_malformed():
+    L = lambda: Levels("LONG", D(100), D(90), (D(110),))
+    # missing exit price: legitimate named fallback to the planned level, still measured
+    c = measure(L(), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, None)])["result_contract"]
+    assert c["availability"] == "MEASURED" and c["value"] == "10.00"
+    # non-numeric (unparseable) price: the missing path, planned fallback
+    c = measure(L(), [ev("ACTIVATED", 0, "abc"), ev("TP1", 5, "110")])["result_contract"]
+    assert c["availability"] == "MEASURED" and c["value"] == "10.00"
+    # explicit zero / negative / non-finite entry: malformed, never a measured value
+    for bad in ("0", "-100", "Infinity"):
+        c = measure(L(), [ev("ACTIVATED", 0, bad), ev("TP1", 5, "110")])["result_contract"]
+        assert c["availability"] == "INVALID_VALUE" and c["value"] is None, bad
+    # no signed-to-zero conversion: a tiny negative result keeps its sign
+    c = measure(Levels("LONG", D("10000"), D("9000"), (D("11000"),)), [ev("ACTIVATED", 0, "10000"), ev("SL", 5, "9999.6")])["result_contract"]
+    assert c["value"] == "-0.00" and c["value_exact"] == "-0.004" and c["sign"] == "LOSS"
+
+
+def test_invalid_exit_price_at_the_actual_attach_consumer():
+    from types import SimpleNamespace
+    from capitalguard.application.services.historical_forwarding_service import HistoricalForwardingService as F
+    sig = SimpleNamespace(side="LONG", entry=100, stop_loss=90, market=None,
+                          targets=[{"price": 110, "close_percent": 100}])
+    item = {}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "0")], {}, "COMPLETED", T)
+    c = item["measurement"]["result_contract"]
+    assert c["availability"] == "INVALID_VALUE" and c["value"] is None and c["denominator"] == 0

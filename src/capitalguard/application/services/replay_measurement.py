@@ -50,7 +50,9 @@ def _minutes(a: datetime | None, b: datetime | None) -> int | None:
 
 
 def _str(value: Decimal | None) -> str | None:
-    return None if value is None else str(value.quantize(Q))
+    if value is None or not value.is_finite():
+        return None   # PR A: a non-finite computed value is unavailable, never a crash
+    return str(value.quantize(Q))
 
 
 def _price(value: Decimal | None) -> str | None:
@@ -58,6 +60,8 @@ def _price(value: Decimal | None) -> str | None:
     decimals keep the two-decimal form used before; percentages and R values stay on _str."""
     if value is None:
         return None
+    if not value.is_finite():
+        return str(value)   # PR A: malformed input stays visible; the contract marks the result INVALID_VALUE
     d = value.normalize()
     if d.as_tuple().exponent >= -2:
         return str(value.quantize(Q))
@@ -90,7 +94,11 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         out["result_contract"] = measurement_contract(out, market=levels.market, market_basis=levels.market_basis)
         return out
     entry_time = entry_ev[1]
-    # PR A: an explicit 0 price is malformed input, never a missing value filled from the plan.
+    # PR A: an explicit non-positive or non-finite price is malformed input, never a missing value
+    # filled from the plan; a non-numeric (unparseable) value is missing and takes the named fallback.
+    def _bad_price(p: Decimal | None) -> bool:
+        return p is not None and (not p.is_finite() or p <= 0)
+    invalid_price_seen = _bad_price(entry_ev[2])
     entry_price = entry_ev[2] if entry_ev[2] is not None else levels.entry
     hits: dict[int, tuple[datetime | None, Decimal | None]] = {}
     stop_ev = None
@@ -104,11 +112,15 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             after_close.append(kind)   # P0-2: after a terminal event nothing counts (not in state, not in the accounting)
             continue
         if kind.startswith("TP") and kind[2:].isdigit() and int(kind[2:]) not in hits:
-            hits[int(kind[2:])] = (when, price if price is not None else levels.targets[int(kind[2:]) - 1])
+            if _bad_price(price):
+                invalid_price_seen = True   # an explicitly invalid exit price must not enter measured P&L/R
+            hits[int(kind[2:])] = (when, price if price is not None and not _bad_price(price) else levels.targets[int(kind[2:]) - 1])
             timeline.append({"event": kind, "time": when.isoformat() if when else None, "price": _price(hits[int(kind[2:])][1]),
                              "minutes_from_entry": _minutes(entry_time, when)})
         elif kind in {"SL", "SL_HIT", "STOP_LOSS"} and stop_ev is None:
-            stop_ev = (when, price if price is not None else levels.stop)
+            if _bad_price(price):
+                invalid_price_seen = True
+            stop_ev = (when, price if price is not None and not _bad_price(price) else levels.stop)
             timeline.append({"event": "SL", "time": when.isoformat() if when else None, "price": _price(stop_ev[1]),
                              "minutes_from_entry": _minutes(entry_time, when)})
             closed = True
@@ -122,6 +134,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
 
     # Realized legs: only when the source states how much closes at each target (otherwise the blend would be invented).
     pnl_pct = r_mult = None
+    realized_share = unallocated_share = None   # raw shares (0-1) for the contract: completeness is decided pre-rounding
     close_pcts = levels.close_pcts
     explicit_shares = close_pcts is not None
     if not close_pcts and len(levels.targets) == 1:
@@ -144,10 +157,11 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         # entry == stop: there is no initial risk, so R and the blended result are uncalculable -
         # a category of its own, never "unknown shares".
         out["pnl_note"] = "NO_RISK_BASIS"
-    elif close_pcts and len(close_pcts) == len(levels.targets) and (entry_price is None or entry_price <= 0):
-        # an explicit non-positive entry price is malformed input: a named result, never a silent fill or omission.
+    elif close_pcts and len(close_pcts) == len(levels.targets) and (invalid_price_seen or entry_price is None or entry_price <= 0):
+        # an explicit non-positive or non-finite entry or exit price is malformed input:
+        # a named result, never a silent fill, a measured value, or an omission.
         out["pnl_note"] = "INVALID_PRICE"
-    if close_pcts and len(close_pcts) == len(levels.targets) and risk and entry_price is not None and entry_price > 0:
+    if close_pcts and len(close_pcts) == len(levels.targets) and risk and not invalid_price_seen and entry_price is not None and entry_price > 0:
         weights, legs = Decimal(0), []
         for n, (_when, price) in sorted(hits.items()):
             w = close_pcts[n - 1]
@@ -161,15 +175,17 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             # PR A: a partial result declares its residual; a closed position has none. Weights can
             # never exceed 100% (over-total shares are refused above), so the same realized_share feeds
             # the legs, the percentage and the residual: calculation and presentation cannot diverge.
-            residual_share = (Decimal(1) - realized_share) if status == "OPEN" else Decimal(0)
+            unallocated_share = Decimal(1) - realized_share
+            residual_share = unallocated_share if status == "OPEN" else Decimal(0)
             out["realized_pct"] = _str(realized_share * 100)
             out["residual_pct"] = _str(residual_share * 100)
             # The share of the original position the allocation never accounts for (0 when stop-filled).
-            out["unallocated_pct"] = _str((Decimal(1) - realized_share) * 100)
+            out["unallocated_pct"] = _str(unallocated_share * 100)
             if status == "OPEN":
                 out["pnl_note"] = "REALIZED_PART_ONLY"
     first_tp_min = min((_minutes(entry_time, h[0]) for h in hits.values() if h[0]), default=None)
-    planned_rr = (abs(levels.targets[-1] - entry_price) / risk) if (levels.targets and risk) else None
+    ep_ok = entry_price is not None and entry_price.is_finite() and entry_price > 0  # PR A: malformed entry blocks derived math
+    planned_rr = (abs(levels.targets[-1] - entry_price) / risk) if (levels.targets and risk and ep_ok) else None
     out.update(status=status, entry_price=_price(entry_price), pnl_pct=_str(pnl_pct), r_multiple=_str(r_mult),
                planned_rr=_str(planned_rr), time_to_first_target_min=first_tp_min,
                ambiguity_count=sum(1 for e in evs if e[0] == "AMBIGUOUS"),
@@ -177,8 +193,8 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                duration_min=_minutes(entry_time, close_time),
                time_to_entry_min=_minutes(window_start, entry_time),
                targets=[{"n": i + 1, "level": _price(level),
-                         "planned_pct": _str(sign * (level - entry_price) / entry_price * 100) if entry_price else None,
-                         "planned_r": _str(sign * (level - entry_price) / risk) if risk and entry_price else None,
+                         "planned_pct": _str(sign * (level - entry_price) / entry_price * 100) if ep_ok else None,
+                         "planned_r": _str(sign * (level - entry_price) / risk) if risk and ep_ok else None,
                          "hit": (i + 1) in hits, "time": hits[i + 1][0].isoformat() if (i + 1) in hits and hits[i + 1][0] else None,
                          "minutes_from_entry": _minutes(entry_time, hits[i + 1][0]) if (i + 1) in hits else None}
                         for i, level in enumerate(levels.targets)])
@@ -200,15 +216,17 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
             mfe, mfe_t = f, c.open_time
         if mae is None or a > mae:
             mae, mae_t = a, c.open_time
-    if used and entry_price:
+    if used and ep_ok:
         mfe, mae = max(mfe, Decimal(0)), max(mae, Decimal(0))
         out.update(mfe_pct=_str(mfe / entry_price * 100), mae_pct=_str(mae / entry_price * 100),
                    mfe_r=_str(mfe / risk) if risk else None, mae_r=_str(mae / risk) if risk else None,
                    mfe_time=mfe_t.isoformat(), mae_time=mae_t.isoformat(), candles_used=used)
     else:
         out.update(mfe_pct=None, mae_pct=None, mfe_r=None, mae_r=None, candles_used=used)
-    # PR A: sign and availability are decided on the raw unrounded values, never on the rounded display strings.
+    # PR A: sign, completeness and R status are decided on the raw unrounded values, never on the
+    # rounded display strings, so a sub-rounding residual can never pass as complete.
     out["result_contract"] = measurement_contract(out, raw_pnl=pnl_pct, raw_r=r_mult,
+                                                  raw_realized=realized_share, raw_unallocated=unallocated_share,
                                                   market=levels.market, market_basis=levels.market_basis)
     return out
 

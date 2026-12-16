@@ -114,7 +114,9 @@ _STATUS_TO_CLOSE_REASON = {
 def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping[str, Any]] = None, *,
                          scope: str = "SIMULATION", market: Optional[str] = None,
                          market_basis: Optional[str] = None,
-                         raw_pnl: Optional[Decimal] = None, raw_r: Optional[Decimal] = None) -> dict:  # noqa: C901
+                         raw_pnl: Optional[Decimal] = None, raw_r: Optional[Decimal] = None,
+                         raw_realized: Optional[Decimal] = None,
+                         raw_unallocated: Optional[Decimal] = None) -> dict:  # noqa: C901
     """Map one replay-measurement result dict onto the contract. Read-only: nothing in the
     measurement is changed, recomputed differently, or smoothed. `claim` (what the source stated)
     is carried next to the measured value under its own basis; the two are not judged here.
@@ -126,9 +128,11 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
     note = measurement.get("pnl_note")
     notes: list[str] = []
     any_hit = any(t.get("hit") for t in measurement.get("targets") or [])
-    realized = _dec(measurement.get("realized_pct"))
+    # Raw shares decide completeness and R status; the rounded strings are display-only, so a
+    # sub-rounding residual (e.g. 0.004%) can never pass as complete.
+    realized = raw_realized * 100 if raw_realized is not None else _dec(measurement.get("realized_pct"))
     residual = _dec(measurement.get("residual_pct"))
-    unallocated = _dec(measurement.get("unallocated_pct"))
+    unallocated = raw_unallocated * 100 if raw_unallocated is not None else _dec(measurement.get("unallocated_pct"))
 
     if status == "NOT_ENTERED":
         availability = Availability.NOT_ENTERED
@@ -188,8 +192,10 @@ def measurement_contract(measurement: Mapping[str, Any], claim: Optional[Mapping
         "sign": classify_sign(pnl).value,
         "close_reason": close_reason.value,
         "realized_pct": _qs(realized),
+        "realized_exact": _exact(realized),
         "residual_pct": _qs(residual),
         "unallocated_pct": _qs(unallocated),
+        "unallocated_exact": _exact(unallocated),
         "complete": complete,
         "r_multiple": r_block,
         "costs_included": False,
