@@ -1388,7 +1388,6 @@ class LifecycleService:
                     or session.query(UserTrade.id).filter_by(source_recommendation_id=rec_id).first())
 
     @staticmethod
-    @staticmethod
     def _native_acceptance_order_marker(revision, stored, window, *, effect_event, effect_sequence):
         """Boundary validation (fence re-proven) plus the durable effect, recorded together.
 
@@ -1446,6 +1445,124 @@ class LifecycleService:
         rec.native_eligible_at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=point.venue_ts_ms + 1)
         rec.native_entry_progress = {'plan_fence': marker}
         return marker, plan.close_interval_ms
+
+    async def stage_native_spot_exit_suffix(self, session, item_id, *, revision, points, paper_analyst):
+        """Resume Spot exits from a committed, completely evaluated cursor.
+
+        The immutable acceptance fence identifies the case; the separate
+        cursor identifies the exact next unprocessed print. Neither can fill
+        a hole in the supplied venue sequence. For legacy ACTIVE rows the
+        last effect itself, not the larger verified horizon, can seed a resume
+        only after matching the committed event and its exact point.
+        """
+        from capitalguard.application.services.native_stage_b_evidence import find_stage_b_exit_evidence
+        from capitalguard.application.services.native_stage_b_spot_sequence import spot_point_from_record
+        from capitalguard.application.services.native_stage_b_recovery import verify_stage_b_continuity
+
+        if not points:
+            return False
+        rec = self.repo.get_for_update(session, item_id)
+        if rec is None:
+            return False
+        session.refresh(rec)
+        previous = rec.native_entry_progress
+        if (rec.status is not RecommendationStatusEnum.ACTIVE or rec.is_shadow
+                or (rec.market, rec.asset, rec.native_order_kind, rec.native_price_policy)
+                != ('Spot', 'BTCUSDT', 'BREAKOUT', 'WRITTEN_FIXED')
+                or rec.native_acceptance_revision != revision or not isinstance(previous, dict)
+                or not self._native_spot_in_paper_scope(session, rec, paper_analyst)):
+            return False
+        fence = previous.get('sequence_fence')
+        cut = previous.get('cut')
+        marker = previous.get('acceptance_order')
+        cursor = previous.get('spot_exit_cursor')
+        if not all(isinstance(value, dict) for value in (fence, cut, marker)):
+            return False
+        prior = spot_point_from_record(fence.get('point'))
+        first = spot_point_from_record(cut.get('first_eligible'))
+        effect = spot_point_from_record(previous.get('checkpoint'))
+        if (prior is None or first is None or effect is None
+                or fence.get('revision') != revision or cut.get('revision') != revision
+                or cut.get('recommendation_id') != item_id or cut.get('version') != 2
+                or cut.get('eligible_at_ms') is not None or cut.get('prior') != fence.get('point')
+                or first.sequence != prior.sequence + 1 or first.venue_ts_us < prior.venue_ts_us
+                or not first.sequence <= effect.sequence
+                or effect.venue_ts_us < first.venue_ts_us
+                or marker.get('v') != 2 or marker.get('revision') != revision
+                or marker.get('by_sequence') is not True or marker.get('fence_sequence') != prior.sequence):
+            return False
+        if cursor is None and 'spot_exit_cursor' not in previous:
+            # verified_through on older ACTIVE rows covered transport, not
+            # consumption. Re-evaluate everything strictly after the last
+            # committed financial effect, even inside that old horizon.
+            stamped = marker.get('effect')
+            bound = previous.get('bound_through')
+            verified = previous.get('verified_through')
+            if (not isinstance(stamped, dict) or stamped.get('sequence') != effect.sequence
+                    or type(bound) is not int or type(verified) is not int
+                    or not first.sequence <= bound <= verified or not effect.sequence <= verified
+                    or marker.get('verified_through') != verified):
+                return False
+            event_kind = {'ACTIVATED': 'ACTIVATED', 'PARTIAL': 'PARTIAL', 'EXIT_BATCH': 'PARTIAL'}.get(stamped.get('event'))
+            matching = []
+            for event in session.query(RecommendationEvent).filter_by(recommendation_id=item_id,
+                                                                      event_type=event_kind).all():
+                data = event.event_data or {}
+                if (data.get('revision') == revision and data.get('mode') == 'NATIVE_BREAKOUT'
+                        and data.get('sequence') == effect.sequence and data.get('venue_ts_ms') == effect.venue_ts_ms
+                        and _to_decimal(data.get('observation_price')) == effect.price):
+                    matching.append(event)
+            if event_kind is None or len(matching) != 1:
+                return False
+            consumed = effect
+            chain = hashlib.sha256(json.dumps({'revision': revision, 'fence': prior.sequence,
+                'event_id': matching[0].id, 'point': previous['checkpoint']}, sort_keys=True).encode()).hexdigest()
+        else:
+            if (not isinstance(cursor, dict) or cursor.get('revision') != revision
+                    or cursor.get('fence_sequence') != prior.sequence):
+                return False
+            consumed = spot_point_from_record(cursor.get('point'))
+            if (consumed is None or consumed.sequence < effect.sequence
+                    or consumed.venue_ts_us < effect.venue_ts_us):
+                return False
+            chain = cursor.get('sha256')
+        if not isinstance(chain, str) or len(chain) != 64 or any(c not in '0123456789abcdef' for c in chain):
+            return False
+        if any(point != consumed for point in points if point.sequence == consumed.sequence):
+            return False
+        suffix = tuple(point for point in points if point.sequence > consumed.sequence)
+        if not suffix or suffix[0].venue_ts_us is None or suffix[0].venue_ts_us < consumed.venue_ts_us:
+            return False
+        checked = verify_stage_b_continuity(series=consumed.series, eligible_at_ms=None,
+            after=consumed.sequence, through=suffix[-1].sequence, points=suffix)
+        if checked is None or checked.points != suffix:
+            return False
+        for point in suffix:
+            record = json.dumps(self._native_stage_b_point_record(point), sort_keys=True, separators=(',', ':'))
+            chain = hashlib.sha256((chain + record).encode()).hexdigest()
+        try:
+            with session.begin_nested():
+                staged = await self._stage_native_ordinary_exits(
+                    session, rec, revision, previous, suffix[-1].sequence, chain, suffix, effect,
+                    self._native_stage_b_point_record, find_stage_b_exit_evidence,
+                    spot_cursor=self._native_spot_exit_cursor(revision, prior.sequence, suffix[-1], chain),
+                )
+                if staged:
+                    progress = rec.native_entry_progress
+                    rec.native_entry_progress = {**progress, 'acceptance_order': {
+                        **marker, 'verified_through': suffix[-1].sequence,
+                        'effect': {'event': ('EXIT_BATCH' if rec.status is RecommendationStatusEnum.CLOSED else 'PARTIAL'),
+                                   'sequence': progress['checkpoint']['sequence']},
+                    }}
+                return staged
+        except _NativeFollowerResultOutOfRange as exc:
+            session.info.pop(FOLLOWER_NOTICES_KEY, None)
+            logger.warning('Native Spot exit suffix held: follower accounting cannot be persisted (%s)', type(exc).__name__)
+            return False
+
+    def _native_spot_exit_cursor(self, revision, fence_sequence, point, digest):
+        return {'revision': revision, 'fence_sequence': fence_sequence, 'point': self._native_stage_b_point_record(point),
+                'sha256': digest}
 
     async def stage_native_stage_b(self, session: Session, item_id: int, *, revision: str,
                                         evidence_item_id: int, stored, window, points, paper_analyst=None, final_candle=None,
@@ -1658,6 +1775,8 @@ class LifecycleService:
                     staged = await self._stage_native_ordinary_exits(
                         session, rec, revision, previous, window.through, prefix_digest(window.through),
                         suffix.points, checkpoint, point_record, find_stage_b_exit_evidence,
+                        spot_cursor=(self._native_spot_exit_cursor(revision, stored.original.prior.sequence,
+                                     suffix.points[-1], prefix_digest(window.through)) if by_sequence else None),
                     )
                 if staged:
                     # The one place the acceptance-order marker may be written: an explicit
@@ -1671,7 +1790,8 @@ class LifecycleService:
                         rec.native_entry_progress = {**progress_now,
                                                      'acceptance_order': self._native_acceptance_order_marker(
                                                          revision, stored, window,
-                                                         effect_event='EXIT_BATCH',
+                                                         effect_event=('EXIT_BATCH' if rec.status is RecommendationStatusEnum.CLOSED
+                                                                       else 'PARTIAL') if by_sequence else 'EXIT_BATCH',
                                                          effect_sequence=checkpoint_seq)}
                 return staged
             except _NativeFollowerResultOutOfRange as exc:
@@ -1726,7 +1846,7 @@ class LifecycleService:
         return True
 
     async def _stage_native_ordinary_exits(self, session, rec, revision, previous, through, digest,
-                                           points, checkpoint, point_record, planner):
+                                           points, checkpoint, point_record, planner, *, spot_cursor=None):
         # Only ordinary stops are decided; do not silently replace profit-stop semantics.
         if rec.profit_stop_active or rec.profit_stop_mode != 'NONE' or not rec.targets:
             return False
@@ -1756,7 +1876,7 @@ class LifecycleService:
                 return False
         pending = tuple(level for level in levels if f'TP{level[0]}_HIT' not in done)
         plan = planner(points=points, side=rec.side, stop=rec.stop_loss, pending_targets=pending)
-        if not plan:
+        if plan is None or (not plan and spot_cursor is None):
             return False
         # Start with committed allocations, not target milestones or current
         # target configuration. Old native partials retain their stored prices.
@@ -1780,6 +1900,10 @@ class LifecycleService:
         if exits and (prior['basis'] != WEIGHTED or _stored_open_size(prior['open_pct']) != rec.open_size_percent):
             return False
         if not exits and rec.open_size_percent != Decimal(100):
+            return False
+        if not plan:
+            if spot_cursor is not None:
+                rec.native_entry_progress = {**previous, 'spot_exit_cursor': spot_cursor}
             return False
         # Compute the complete batch before writes: a malformed allocation must
         # not let a valid-looking prefix advance the checkpoint.
@@ -1840,7 +1964,8 @@ class LifecycleService:
             self._enqueue_native_exit_notice(session, rec, channels, item, 'CLOSE')
             break
         rec.native_entry_progress = {**previous, 'verified_through': through, 'verified_prefix_sha256': digest,
-                                     'checkpoint': point_record(last)}
+                                     'checkpoint': point_record(last),
+                                     **({'spot_exit_cursor': spot_cursor} if spot_cursor is not None else {})}
         # Durable follower rows/events are staged; private delivery is not yet
         # wired for this disabled native path. Never send pre-commit.
         session.info.pop(FOLLOWER_NOTICES_KEY, None)

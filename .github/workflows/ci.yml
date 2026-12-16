@@ -214,7 +214,7 @@ jobs:
               "tests.test_pg_stage_b_native_evaluator": 18,
               "tests.test_pg_native_stage_b_spot_reader": 19,
               "tests.test_pg_native_spot_probe_gate": 6,
-              "tests.test_pg_native_spot_sequence": 8,
+              "tests.test_pg_native_spot_sequence": 16,
               "tests.test_native_spot_continuous": 14,
               "tests.test_pg_paper_miniapp_launch": 1,
               "tests.test_outbox_native_loop_isolation": 2,
