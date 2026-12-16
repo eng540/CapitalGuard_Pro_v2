@@ -57,6 +57,10 @@ MAX_BACKUPS = 7                          # أقصى عدد للنسخ المحف
 INITIAL_BACKUP_DELAY_SECONDS = 30 * 60
 BACKUP_INTERVAL_SECONDS = 12 * 3600
 MAX_TELEGRAM_SIZE = 45 * 1024 * 1024    # 45MB (Telegram limit 50MB مع هامش أمان)
+# Announced restore bound: the decompressed dump may never exceed this. A gzip container can
+# expand far beyond its archive size, so the restore path counts inflated bytes and refuses
+# BEFORE any psql client starts - an overflow means no partial restore, ever.
+MAX_RESTORE_DECOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024   # 2 GB (current real dump ~0.37 GB)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -419,13 +423,30 @@ class BackupService:
 
         restore_path = backup_file_path
         if await asyncio.to_thread(is_pg_dump, backup_file_path) and str(backup_file_path).endswith(".gz"):
-            # Same restore path, on a temporary plain copy of the same dump.
+            # Same restore path, on a temporary plain copy of the same dump - bounded while
+            # inflating: crossing the announced cap raises before psql ever runs, and the
+            # partial temp file is removed in the same except path.
             def _inflate() -> str:
                 fd, tmp = tempfile.mkstemp(prefix="restore_inflate_", suffix=".sql", dir=tempfile.gettempdir())
-                with os.fdopen(fd, "wb") as out_f, gzip.open(backup_file_path, "rb") as gz_f:
-                    shutil.copyfileobj(gz_f, out_f, length=1024 * 1024)
+                written = 0
+                try:
+                    with os.fdopen(fd, "wb") as out_f, gzip.open(backup_file_path, "rb") as gz_f:
+                        while True:
+                            chunk = gz_f.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > MAX_RESTORE_DECOMPRESSED_BYTES:
+                                raise BackupError("decompressed backup exceeds the announced restore size cap")
+                            out_f.write(chunk)
+                except Exception:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+                    raise
                 return tmp
             restore_path = await asyncio.to_thread(_inflate)
+        elif os.path.getsize(backup_file_path) > MAX_RESTORE_DECOMPRESSED_BYTES:
+            raise BackupError("decompressed backup exceeds the announced restore size cap")
         try:
             return await BackupService._restore_plain(restore_path, major, connection)
         finally:
@@ -515,7 +536,7 @@ class BackupService:
                 )
 
             if response.status_code == 200:
-                cycle_log.info(f"✅ Backup sent to Telegram admin (chat_id={admin_id})")
+                cycle_log.info("✅ Backup sent to Telegram admin")
                 return True
             else:
                 logger.error("Telegram send failed: HTTP %s", response.status_code)
