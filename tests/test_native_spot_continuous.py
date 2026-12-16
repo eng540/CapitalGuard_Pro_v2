@@ -821,3 +821,98 @@ async def test_postcommit_first_socket_row_binds_during_stalled_effect_and_disco
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
         await owner.drain()
+
+
+def _captured_row(i=10, price='95'):
+    from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
+    source = BoundedSpotEvidenceSource('BTCUSDT', 1)
+    assert source.observe_stream_trade(json.loads(_frame(i, price)), generation=1, time_unit='us')
+    return source.freeze_horizon()[0]
+
+
+def _fence_sequence(factory, rec_id):
+    from capitalguard.infrastructure.db.models import Recommendation
+    with factory() as session:
+        progress = session.get(Recommendation, rec_id).native_entry_progress or {}
+    point = (progress.get('sequence_fence') or {}).get('point') or {}
+    return point.get('sequence')
+
+
+def _acceptance_lane_owner(factory, gate_table, monkeypatch):
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    rig = Rig(monkeypatch)
+    client = rig.client()
+    monkeypatch.setattr(live.httpx, 'AsyncClient', lambda **_: client)
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                          factory.begin, paper_analyst=3696045, writer_fence=gate_table.fences_writer)
+    return rig, dispatch, live.LiveSpotEvidenceOwner(gate_table, dispatch)
+
+
+@_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
+async def test_frozen_acceptance_rewakes_after_overflow_without_new_admission(factory, gate_table, monkeypatch):
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    rec_id = await asyncio.to_thread(_accept, factory, paper=True)
+    rig, dispatch, owner = _acceptance_lane_owner(factory, gate_table, monkeypatch)
+    bind_calls = []
+    original_bind = dispatch.bind_acceptance_only
+
+    def counting_bind(ids, point):
+        bind_calls.append((tuple(ids), point.sequence))
+        return original_bind(ids, point)
+
+    monkeypatch.setattr(dispatch, 'bind_acceptance_only', counting_bind)
+    owner._capture_overflow = True  # capture evidence held when the lane first wakes
+    with factory() as session:
+        revision = session.get(Recommendation, rec_id).native_acceptance_revision
+    identity = (rec_id, revision)
+    owner._armed_acceptances[identity] = _captured_row()
+    owner._acceptance_work.set()
+    runner = asyncio.create_task(owner.run())
+    try:
+        await asyncio.sleep(0.15)  # several _GATE_RETRY_SECONDS passes (0.02)
+        assert bind_calls == []  # overflow skips attempts but must not consume the wake
+        owner._capture_overflow = False
+        await _await_state(lambda: _fence_sequence(factory, rec_id) == 10)
+        assert bind_calls == [((identity,), 10)]  # same frozen row, no new admission
+    finally:
+        owner.close_admission()
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        await owner.drain()
+
+
+@_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
+async def test_frozen_acceptance_rewakes_after_bind_task_restart(factory, gate_table, monkeypatch):
+    from capitalguard.infrastructure.db.models import Recommendation
+
+    rec_id = await asyncio.to_thread(_accept, factory, paper=True)
+    rig, dispatch, owner = _acceptance_lane_owner(factory, gate_table, monkeypatch)
+    attempts = []
+    original_bind = dispatch.bind_acceptance_only
+
+    def dying_bind(ids, point):
+        attempts.append(point.sequence)
+        if len(attempts) == 1:
+            raise ValueError('fixture: acceptance lane died')
+        return original_bind(ids, point)
+
+    monkeypatch.setattr(dispatch, 'bind_acceptance_only', dying_bind)
+    with factory() as session:
+        revision = session.get(Recommendation, rec_id).native_acceptance_revision
+    owner.arm_paper_acceptance(rec_id, revision)
+    runner = asyncio.create_task(owner.run())
+    try:
+        await rig.feed((9, '94'), (10, '95'))  # capture qualifies on the second contiguous row
+        # The supervisor restarts the lane; the same frozen row is retried.
+        await _await_state(lambda: _fence_sequence(factory, rec_id) == 10)
+        assert owner._observer_restarts['acceptance-bind'] == 1
+        assert attempts == [10, 10]
+    finally:
+        owner.close_admission()
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        await owner.drain()

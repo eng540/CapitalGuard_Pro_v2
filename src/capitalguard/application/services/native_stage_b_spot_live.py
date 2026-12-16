@@ -689,30 +689,32 @@ class LiveSpotEvidenceOwner:
         # One structural writer only. A slow effect, audit, or discovery
         # cannot choose a later point for a locally confirmed acceptance.
         loop = asyncio.get_running_loop()
+        # A supervisor restart re-enters here with the wake event cleared:
+        # prime it whenever a frozen row still waits for its commit.
+        if any(row is not None for row in self._armed_acceptances.values()):
+            self._acceptance_work.set()
         while not self._closing:
             await self._acceptance_work.wait()
             self._acceptance_work.clear()
-            if self._capture_overflow:
-                continue
-            retry = False
-            for identity, row in tuple(self._armed_acceptances.items()):
-                if row is None or self._closing or self._capture_overflow:
-                    continue
-                points = verified_sequence_points('BTCUSDT', (row['id'], (row,)))
-                if not points:
-                    continue
-                _log.info('native_spot acceptance fence_attempt item=%s sequence=%s', identity[0], points[0].sequence)
-                self._acceptance_executor = loop.run_in_executor(
-                    None, self._on_verified_page.bind_acceptance_only, (identity,), points[0])
-                settled = await asyncio.shield(self._acceptance_executor)
-                if identity in settled:
-                    self._armed_acceptances.pop(identity, None)
-                    self._page_event.set()  # writer can now evaluate the original successor
-                else:
-                    retry = True  # retry the same point, never a new fence
-            if retry and not self._closing:
-                # One bounded pause after trying every candidate; a failed
-                # bind never parks the other armed acceptances.
+            if not self._capture_overflow:
+                for identity, row in tuple(self._armed_acceptances.items()):
+                    if row is None or self._closing or self._capture_overflow:
+                        continue
+                    points = verified_sequence_points('BTCUSDT', (row['id'], (row,)))
+                    if not points:
+                        continue
+                    _log.info('native_spot acceptance fence_attempt item=%s sequence=%s', identity[0], points[0].sequence)
+                    self._acceptance_executor = loop.run_in_executor(
+                        None, self._on_verified_page.bind_acceptance_only, (identity,), points[0])
+                    settled = await asyncio.shield(self._acceptance_executor)
+                    if identity in settled:
+                        self._armed_acceptances.pop(identity, None)
+                        self._page_event.set()  # writer can now evaluate the original successor
+            if not self._closing and any(row is not None for row in self._armed_acceptances.values()):
+                # Never strand a frozen row: re-wake after overflow, a failed
+                # or ambiguous commit, or a restart, always on the same point.
+                # One bounded pause per pass so a failing bind never parks the
+                # other armed acceptances.
                 await asyncio.sleep(_GATE_RETRY_SECONDS)
                 self._acceptance_work.set()
 
