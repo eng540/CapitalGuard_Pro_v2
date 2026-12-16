@@ -34,6 +34,15 @@ def _https_origin(value: str) -> str:
     raise ValueError("invalid Web application origin")
 
 
+def configured_web_app_origin(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return _https_origin(value)
+    except ValueError:
+        return None
+
+
 def _mismatch(entry: object, origin: str) -> str | None:
     if not isinstance(entry, MenuButtonWebApp):
         return "type_mismatch"

@@ -34,3 +34,21 @@ def test_analyst_reply_button_routes_to_existing_private_creation_conversation(m
     assert [row[0].callback_data for row in main_creation_keyboard().inline_keyboard] == [
         'method_interactive', 'method_quick', 'method_editor', 'method_text',
     ]
+
+
+def test_existing_web_app_buttons_use_the_public_web_origin_without_changing_chat_scope(monkeypatch):
+    from capitalguard.interfaces.telegram.commands import get_portfolio_inline_keyboard
+    from capitalguard.interfaces.telegram.text_signal_handler import _preview_form_url
+
+    web = 'https://capitalguard-web-production.up.railway.app'
+    monkeypatch.setattr(settings, 'TELEGRAM_WEB_APP_URL', web + '/')
+    monkeypatch.setattr(settings, 'TELEGRAM_WEBHOOK_URL', 'https://old-core.example/webhook/telegram')
+    assert main_creation_keyboard(private=True).inline_keyboard[0][0].web_app.url == web + '/new'
+    assert not any(button.web_app for row in main_creation_keyboard().inline_keyboard for button in row)
+    assert get_portfolio_inline_keyboard().inline_keyboard[0][0].web_app.url == web + '/portfolio'
+    assert _preview_form_url({'form_actor': 111, 'pid': 'test-draft'}) == web + '/preview/values?draft=test-draft'
+    assert _preview_form_url({'pid': 'test-draft'}) is None
+    monkeypatch.setattr(settings, 'TELEGRAM_WEB_APP_URL', 'https://old-core.example/webhook/telegram')
+    assert not any(button.web_app for row in main_creation_keyboard(private=True).inline_keyboard for button in row)
+    assert get_portfolio_inline_keyboard() is None
+    assert _preview_form_url({'form_actor': 111, 'pid': 'test-draft'}) is None
