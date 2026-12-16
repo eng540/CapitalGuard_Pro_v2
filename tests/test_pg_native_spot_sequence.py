@@ -730,3 +730,48 @@ def test_active_spot_resumes_after_original_fence_eviction_without_skipping_miss
         assert events[3].event_data['original_close_percent'] == '50'
         assert events[4].event_data['remaining_close_percent'] == '50'
         assert rec.native_entry_progress['sequence_fence']['point']['sequence'] == 10
+
+
+def test_legacy_active_spot_uses_committed_effect_not_verified_horizon(factory):
+    rid = _accept(factory, paper=True, targets=[
+        {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+    ])
+
+    def drive(*page):
+        dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                             factory.begin, paper_analyst=3696045)
+        asyncio.run(dispatch.apply(dispatch.snapshot(), page))
+
+    fence = _point(10, '96')
+    drive(fence)
+    # 13 was verified at activation, but the writer committed only the
+    # effect at 12. Treating verified_through as consumed would miss TP1.
+    prefix = (fence, _point(11, '99'), _point(12, '101'), _point(13, '121'))
+    for _ in range(2):
+        drive(*prefix)
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        prev = rec.native_entry_progress
+        assert rec.status is RecommendationStatusEnum.ACTIVE and rec.open_size_percent == 100
+        assert prev['verified_through'] == 13 and prev['checkpoint']['sequence'] == 12
+        assert 'spot_exit_cursor' not in prev
+
+    drive(_point(14, '89'))  # closer than the old fence, but still skips unexamined TP1
+    with factory() as session:
+        assert session.get(Recommendation, rid).native_entry_progress == prev
+    for _ in range(2):
+        drive(_point(13, '121'))
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        assert rec.open_size_percent == 50 and rec.native_entry_progress['spot_exit_cursor']['point']['sequence'] == 13
+    for _ in range(2):
+        drive(_point(14, '89'))
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        events = sorted(rec.events, key=lambda e: e.id)
+        assert rec.exit_price == 90 and rec.open_size_percent == 0
+        assert [e.event_type for e in events] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE']
+        assert [e.event_data['sequence'] for e in events[1:]] == [12, 13, 13, 14]
+        assert events[3].event_data['original_close_percent'] == '50'
+        assert events[4].event_data['remaining_close_percent'] == '50'
+        assert rec.native_entry_progress['sequence_fence'] == prev['sequence_fence']

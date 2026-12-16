@@ -184,7 +184,7 @@ class NativeSpotSequenceDispatch:
             self._bound_transaction(session)
             rows = session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision,
                                           Recommendation.native_entry_progress['sequence_fence'],
-                                          Recommendation.native_entry_progress['spot_exit_cursor'])
+                                          Recommendation.status)
                 .join(User, User.id == Recommendation.analyst_id)
                 .where(User.telegram_user_id == self.paper_analyst, User.user_type == UserType.ANALYST,
                        Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX), Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
@@ -193,9 +193,9 @@ class NativeSpotSequenceDispatch:
                 .order_by(Recommendation.id)).tuples().all()
             identities = [(item_id, revision) for item_id, revision, _, _ in rows]
             fences = {}
-            for item_id, revision, marker, cursor in rows:
-                if isinstance(cursor, dict):
-                    continue  # the locked writer validates the durable resume cursor
+            for item_id, revision, marker, status in rows:
+                if status is RecommendationStatusEnum.ACTIVE:
+                    continue  # a locked active writer can reconcile an evicted fence
                 sequence = _snapshot_fence_sequence(revision, marker)
                 if sequence is not None:
                     fences[item_id, revision] = sequence
@@ -253,7 +253,9 @@ class NativeSpotSequenceDispatch:
                     if not isinstance(progress, dict):
                         note(Match.SCOPE_HELD)
                         return
-                    if 'spot_exit_cursor' in progress:
+                    fence_sequence = _snapshot_fence_sequence(revision, progress.get('sequence_fence'))
+                    if ('spot_exit_cursor' in progress or (rec.status.value == 'ACTIVE'
+                            and fence_sequence is not None and all(p.sequence != fence_sequence for p in points))):
                         await self.lifecycle.stage_native_spot_exit_suffix(
                             session, item_id, revision=revision, points=points, paper_analyst=self.paper_analyst)
                         return  # write_scope still owns the durable commit

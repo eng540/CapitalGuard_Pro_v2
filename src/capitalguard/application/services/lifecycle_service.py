@@ -1451,8 +1451,9 @@ class LifecycleService:
 
         The immutable acceptance fence identifies the case; the separate
         cursor identifies the exact next unprocessed print. Neither can fill
-        a hole in the supplied venue sequence. Legacy cases without a sealed
-        cursor must still supply the original full prefix to seed one.
+        a hole in the supplied venue sequence. For legacy ACTIVE rows the
+        last effect itself, not the larger verified horizon, can seed a resume
+        only after matching the committed event and its exact point.
         """
         from capitalguard.application.services.native_stage_b_evidence import find_stage_b_exit_evidence
         from capitalguard.application.services.native_stage_b_spot_sequence import spot_point_from_record
@@ -1475,24 +1476,56 @@ class LifecycleService:
         cut = previous.get('cut')
         marker = previous.get('acceptance_order')
         cursor = previous.get('spot_exit_cursor')
-        if not all(isinstance(value, dict) for value in (fence, cut, marker, cursor)):
+        if not all(isinstance(value, dict) for value in (fence, cut, marker)):
             return False
         prior = spot_point_from_record(fence.get('point'))
         first = spot_point_from_record(cut.get('first_eligible'))
-        consumed = spot_point_from_record(cursor.get('point'))
         effect = spot_point_from_record(previous.get('checkpoint'))
-        if (prior is None or first is None or consumed is None or effect is None
+        if (prior is None or first is None or effect is None
                 or fence.get('revision') != revision or cut.get('revision') != revision
                 or cut.get('recommendation_id') != item_id or cut.get('version') != 2
                 or cut.get('eligible_at_ms') is not None or cut.get('prior') != fence.get('point')
                 or first.sequence != prior.sequence + 1 or first.venue_ts_us < prior.venue_ts_us
-                or not first.sequence <= effect.sequence <= consumed.sequence
-                or effect.venue_ts_us > consumed.venue_ts_us
+                or not first.sequence <= effect.sequence
+                or effect.venue_ts_us < first.venue_ts_us
                 or marker.get('v') != 2 or marker.get('revision') != revision
-                or marker.get('by_sequence') is not True or marker.get('fence_sequence') != prior.sequence
-                or cursor.get('revision') != revision or cursor.get('fence_sequence') != prior.sequence):
+                or marker.get('by_sequence') is not True or marker.get('fence_sequence') != prior.sequence):
             return False
-        chain = cursor.get('sha256')
+        if cursor is None and 'spot_exit_cursor' not in previous:
+            # verified_through on older ACTIVE rows covered transport, not
+            # consumption. Re-evaluate everything strictly after the last
+            # committed financial effect, even inside that old horizon.
+            stamped = marker.get('effect')
+            bound = previous.get('bound_through')
+            verified = previous.get('verified_through')
+            if (not isinstance(stamped, dict) or stamped.get('sequence') != effect.sequence
+                    or type(bound) is not int or type(verified) is not int
+                    or not first.sequence <= bound <= verified or not effect.sequence <= verified
+                    or marker.get('verified_through') != verified):
+                return False
+            event_kind = {'ACTIVATED': 'ACTIVATED', 'PARTIAL': 'PARTIAL', 'EXIT_BATCH': 'PARTIAL'}.get(stamped.get('event'))
+            matching = []
+            for event in session.query(RecommendationEvent).filter_by(recommendation_id=item_id,
+                                                                      event_type=event_kind).all():
+                data = event.event_data or {}
+                if (data.get('revision') == revision and data.get('mode') == 'NATIVE_BREAKOUT'
+                        and data.get('sequence') == effect.sequence and data.get('venue_ts_ms') == effect.venue_ts_ms
+                        and _to_decimal(data.get('observation_price')) == effect.price):
+                    matching.append(event)
+            if event_kind is None or len(matching) != 1:
+                return False
+            consumed = effect
+            chain = hashlib.sha256(json.dumps({'revision': revision, 'fence': prior.sequence,
+                'event_id': matching[0].id, 'point': previous['checkpoint']}, sort_keys=True).encode()).hexdigest()
+        else:
+            if (not isinstance(cursor, dict) or cursor.get('revision') != revision
+                    or cursor.get('fence_sequence') != prior.sequence):
+                return False
+            consumed = spot_point_from_record(cursor.get('point'))
+            if (consumed is None or consumed.sequence < effect.sequence
+                    or consumed.venue_ts_us < effect.venue_ts_us):
+                return False
+            chain = cursor.get('sha256')
         if not isinstance(chain, str) or len(chain) != 64 or any(c not in '0123456789abcdef' for c in chain):
             return False
         if any(point != consumed for point in points if point.sequence == consumed.sequence):
