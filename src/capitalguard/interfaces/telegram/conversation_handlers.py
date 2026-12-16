@@ -668,6 +668,66 @@ def _stage_plan_terms(draft, actor_id):
         draft[_PLAN_REVIEW_KEY] = {'actor_id': actor_id, 'revision': draft['token'], 'digest': digest}
 
 
+_REVIEW_VALIDATION_ERRORS = {
+    'Market must be Spot or Futures.': ('INVALID_MARKET', 'اختر السوق Spot أو Futures.'),
+    'Side must be Long or Short.': ('INVALID_SIDE', 'اختر الاتجاه LONG أو SHORT.'),
+    'Side must be LONG or SHORT.': ('INVALID_SIDE', 'اختر الاتجاه LONG أو SHORT.'),
+    'Spot recommendations support Long only.': ('SPOT_LONG_ONLY', 'اختر LONG للسوق الفوري أو غيّر السوق.'),
+    'Leverage must be an integer between 1 and 125.': ('INVALID_LEVERAGE', 'أدخل رافعة صحيحة من 1 إلى 125.'),
+    'Leverage applies to Futures only; Spot recommendations carry no leverage.': ('SPOT_LEVERAGE', 'احذف الرافعة من توصية Spot.'),
+    'Entry and SL must be positive finite Decimals.': ('INVALID_PRICE', 'أدخل سعر دخول ووقفاً رقميين أكبر من صفر.'),
+    'Targets must be a non-empty list.': ('MISSING_TARGETS', 'أضف هدفاً واحداً على الأقل.'),
+    'Targets close percentages must total at most 100.': ('INVALID_TARGET_SHARES', 'اضبط حصص الأهداف بين 0% و100% لكل هدف، ومجموعها لا يتجاوز 100%.'),
+    'LONG SL must be < Entry.': ('LONG_STOP', 'ضع وقف LONG تحت سعر الدخول.'),
+    'LONG targets must be > Entry.': ('LONG_TARGETS', 'ضع كل أهداف LONG فوق سعر الدخول.'),
+    'SHORT SL must be > Entry.': ('SHORT_STOP', 'ضع وقف SHORT فوق سعر الدخول.'),
+    'SHORT targets must be < Entry.': ('SHORT_TARGETS', 'ضع كل أهداف SHORT تحت سعر الدخول.'),
+    'Entry and SL cannot be equal.': ('SAME_ENTRY_AND_STOP', 'اجعل سعر الوقف مختلفاً عن سعر الدخول.'),
+    'تعذر التحقق من السعر': ('PRICE_UNAVAILABLE', 'تعذّر التحقق من السعر الحي. حدّث السعر ثم راجع الطلب.'),
+    'سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET.': (
+        'STOP_ENTRY_ALREADY_REACHED', 'اضبط دخول STOP_MARKET أمام السعر الحي: أعلى منه للشراء وأدنى منه للبيع.'),
+    'Only analysts can create recommendations.': ('ANALYST_REQUIRED', 'أنشئ التوصية من حساب محلل نشط.'),
+    'Native BREAKOUT evidence is unavailable.': ('BREAKOUT_UNAVAILABLE', 'مصدر دليل BREAKOUT غير متاح. انتظر عودته قبل إنشاء الحالة.'),
+    'Native Spot is limited to its dedicated paper analyst.': ('PAPER_ANALYST_REQUIRED', 'استخدم حساب المحلل المخصص للحالات الورقية.'),
+    'Native BREAKOUT currently requires the BTCUSDT Spot evidence source.': ('PAPER_MARKET_REQUIRED', 'اختر BTCUSDT على Spot لحالة BREAKOUT الورقية.'),
+    'Paper-only native Spot recommendations cannot publish to channels.': ('PAPER_CHANNELS_FORBIDDEN', 'احفظ الحالة الورقية دون اختيار قنوات نشر.'),
+    'One or more selected channels are not active for this analyst.': ('INACTIVE_CHANNEL', 'اختر قنوات نشر نشطة لحساب المحلل فقط.'),
+    'Structured entry needs the reviewed venue evidence scope.': ('PLAN_REVIEW_REQUIRED', 'راجع خطة الدخول ومصدر دليلها وأكّدها من جديد.'),
+    'The reviewed plan or ordered market source is not available.': ('PLAN_SOURCE_UNAVAILABLE', 'خطة الدخول أو مصدر دليلها غير متاح. راجع الخطة ومصدرها.'),
+    'Structured acceptance needs the existing PostgreSQL writer.': ('PLAN_STORAGE_UNAVAILABLE', 'حفظ خطة الدخول غير متاح الآن. انتظر عودة الخدمة قبل المحاولة.'),
+    'Invalid venue MARKET confirmation.': ('MARKET_REVIEW_INVALID', 'أعد فتح المعاينة وأكّد سعر السوق الحالي.'),
+    'A fresh venue-timed price is required. Refresh the form price.': ('QUOTE_STALE', 'حدّث سعر السوق في المعاينة ثم أعد المراجعة.'),
+}
+
+
+def _review_validation_error(exc):
+    """Return a fixed code and Arabic action; never echo runtime exception content."""
+    if len(exc.args) == 1 and type(exc.args[0]) is str:
+        message = exc.args[0]
+        if message in _REVIEW_VALIDATION_ERRORS:
+            return _REVIEW_VALIDATION_ERRORS[message]
+        if _SAFE_PRICES_PATTERN.fullmatch(message):
+            return 'INVALID_TARGET_PRICE', 'أدخل سعراً أكبر من صفر لكل هدف.'
+    return 'UNMAPPED_VALIDATION', 'رُفضت بيانات التوصية. افتح معاينة جديدة وراجع السوق والنوع ومستويات الأسعار.'
+
+
+async def _finish_invalid_review(query, context, exc, route):
+    code, reason = _review_validation_error(exc)
+    log.warning('Recommendation review validation rejected route=%s code=%s', route, code)
+    await safe_edit_message(query, text=f'⚠️ {reason}\nابدأ معاينة جديدة بالنص أو بالأمر /newrec.')
+    clean_creation_state(context)
+    return ConversationHandler.END
+
+
+def _is_paper_breakout(draft, context, creation_service=None):
+    # Routing only. CreationService still owns the actor, market and channel fences.
+    if str(draft.get('order_type', '')).upper() != 'BREAKOUT':
+        return False
+    if creation_service is None:
+        creation_service = get_service(context, 'creation_service', CreationService)
+    return getattr(creation_service, 'native_spot_sequence_only', False) is True
+
+
 async def _save_reviewed_draft(service, user_id, db_session, draft):
     if str(draft.get('order_type')).upper() != 'MARKET':
         if draft.get('input_mode') == 'text_signal' and draft.get('entry_plan_terms') is not None:
@@ -795,7 +855,11 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif not draft.get("token"):
             draft["token"] = str(uuid.uuid4())
         preview_price = await price_service.get_cached_price(draft["asset"], draft.get("market", "Futures"))
-    await message.reply_html(build_review_text_with_price(draft, preview_price), reply_markup=review_final_keyboard(draft["token"]))
+    paper = _is_paper_breakout(draft, context)
+    card = build_review_text_with_price(draft, preview_price)
+    if paper:
+        card += "\n\nحالة ورقية، تُحفظ دون نشر في القنوات."
+    await message.reply_html(card, reply_markup=review_final_keyboard(draft["token"], paper_only=paper))
     return AWAITING_REVIEW
 
 
@@ -851,8 +915,12 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             # ✅ Move service retrieval *inside* the block
             creation_service = get_service(context, "creation_service", CreationService)
             
-            all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=True)  # Outbox-only publication path.
-            selected_ids = context.user_data.get(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in all_channels})
+            paper = _is_paper_breakout(draft, context, creation_service)
+            if paper:
+                selected_ids = set()
+            else:
+                all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=True)
+                selected_ids = context.user_data.get(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in all_channels})
             draft['target_channel_ids'] = selected_ids
             
             created_rec_entity, _ = await _save_reviewed_draft(creation_service, str(query.from_user.id), db_session, draft)
@@ -860,7 +928,8 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             display_ref = getattr(created_rec_entity, "display_ref", None) or f"REC-{created_rec_entity.id}"
             public_ref = getattr(created_rec_entity, "public_ref", None)
             identity = f"{display_ref} · {public_ref}" if public_ref and public_ref != display_ref else display_ref
-            msg = f"✅ تم الحفظ! (ID: {identity})\n\nجاري النشر الآن في {len(selected_ids)} قناة..."
+            msg = (f"✅ حُفظت الحالة الورقية دون نشر. (ID: {identity})" if paper else
+                   f"✅ تم الحفظ! (ID: {identity})\n\nجاري النشر الآن في {len(selected_ids)} قناة...")
             await safe_edit_message(query, text=msg)
 
             # P1: activation runs after this handler's transaction commits (one path for bot, web and TradingView).
@@ -872,6 +941,8 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             return ConversationHandler.END
 
         elif action == "choose_channels":
+            if _is_paper_breakout(draft, context):
+                return await show_review_card(update, context)
             all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
             selected_ids = context.user_data.setdefault(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in all_channels if ch.is_active})
             keyboard = build_channel_picker_keyboard(draft['token'], all_channels, selected_ids)
@@ -890,6 +961,8 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
 
     except TelegramMarketReviewRequired as exc:
         return await _renew_market_review(update, context, exc)
+    except RecommendationValidationError as exc:
+        return await _finish_invalid_review(query, context, exc, 'publish_now')
     except Exception as e:
         log.error("Review handler error (%s)", type(e).__name__)
         await safe_edit_message(query, text="❌ خطأ غير متوقع. يرجى المحاولة مرة أخرى.")
@@ -925,6 +998,8 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             clean_creation_state(context)
             return ConversationHandler.END
 
+        if _is_paper_breakout(draft, context):
+            return await show_review_card(update, context)
         all_channels = ChannelRepository(db_session).list_by_analyst(db_user.id, only_active=False)
         selected_ids = context.user_data.get(CHANNEL_PICKER_KEY, set())
 
@@ -976,6 +1051,8 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     except TelegramMarketReviewRequired as exc:
         return await _renew_market_review(update, context, exc)
+    except RecommendationValidationError as exc:
+        return await _finish_invalid_review(query, context, exc, 'channel_picker')
     except Exception as e:
         log.error("Error in channel picker (%s)", type(e).__name__)
         await safe_edit_message(query, text="❌ حدث خطأ. يرجى المحاولة مرة أخرى.")

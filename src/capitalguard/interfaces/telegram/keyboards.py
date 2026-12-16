@@ -646,16 +646,16 @@ def order_type_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🚨 Stop Market", callback_data="type_STOP_MARKET")],
     ])
 
-def review_final_keyboard(review_token: str) -> InlineKeyboardMarkup:
-    """Final review keyboard using CallbackBuilder."""
-    short_token = review_token[:12] 
+def review_final_keyboard(review_token: str, *, paper_only: bool = False) -> InlineKeyboardMarkup:
+    """Review action for normal publishing or for a paper save without channels."""
+    short_token = review_token[:12]
     ns = CallbackNamespace.RECOMMENDATION
+    notes = InlineKeyboardButton("📝 Add Notes", callback_data=CallbackBuilder.create(ns, "add_notes", short_token))
+    channels = InlineKeyboardButton("📢 Select Channels", callback_data=CallbackBuilder.create(ns, "choose_channels", short_token))
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Publish Now", callback_data=CallbackBuilder.create(ns, "publish", short_token))],
-        [
-            InlineKeyboardButton("📢 Select Channels", callback_data=CallbackBuilder.create(ns, "choose_channels", short_token)),
-            InlineKeyboardButton("📝 Add Notes", callback_data=CallbackBuilder.create(ns, "add_notes", short_token))
-        ],
+        [InlineKeyboardButton("✅ حفظ الحالة الورقية" if paper_only else "✅ Publish Now",
+                              callback_data=CallbackBuilder.create(ns, "publish", short_token))],
+        [notes] if paper_only else [channels, notes],
         [InlineKeyboardButton("❌ Cancel Creation", callback_data=CallbackBuilder.create(ns, "cancel", short_token))],
     ])
 
