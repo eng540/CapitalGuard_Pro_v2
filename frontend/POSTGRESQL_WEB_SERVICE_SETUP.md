@@ -7,7 +7,7 @@
 ## إعداد Railway
 
 1. داخل مشروع Railway نفسه، أنشئ PostgreSQL جديدة باسم واضح مثل `capitalguard-web-postgres`.
-2. أنشئ خدمة Web جديدة من المستودع، واضبط **Root Directory** إلى `frontend`.
+2. أنشئ خدمة Web جديدة من المستودع، واضبط **Root Directory** إلى `/frontend` و**Config File Path** إلى `/frontend/railway.toml`.
 3. في Variables لخدمة Web، أنشئ reference من رابط PostgreSQL الجديدة إلى `DATABASE_URL`.
 4. لا تستخدم رابط PostgreSQL الذي تملكه خدمة Core، حتى لو كان في المشروع نفسه.
 5. أنشئ `JWT_SECRET` فريدًا عبر `openssl rand -base64 48` وأضفه للخدمة فقط.
@@ -18,8 +18,8 @@
 تحتوي `drizzle/0000_*.sql` على baseline PostgreSQL خاص بقاعدة Web. أثناء النشر يستدعي Railway:
 
 ```text
-pnpm run db:migrate
-node dist/index.js
+npx --yes pnpm@10.4.1 run db:migrate
+npx --yes pnpm@10.4.1 run start
 ```
 
 لا يولد التطبيق migration عند التشغيل. أي تغيير مستقبلي يبدأ بتعديل schema ثم `pnpm run db:generate` ومراجعة SQL ودمجه في PR، ثم يطبقه `db:migrate` على PostgreSQL Web فقط.

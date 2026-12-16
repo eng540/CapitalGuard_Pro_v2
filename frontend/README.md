@@ -4,32 +4,34 @@
 
 ## Railway deployment
 
-Create a **second Railway service** from this repository and set its **Root Directory** to `frontend`. Railway then reads `frontend/railway.toml` and runs:
+Set up the Web application as a separate service, such as `CapitalGuard Web`, in the approved environment. Do not replace the Python Core/Bot service or point Web at Core PostgreSQL.
 
-```text
-npx --yes pnpm@10.4.1 install --frozen-lockfile && npx --yes pnpm@10.4.1 build
-npx --yes pnpm@10.4.1 exec drizzle-kit migrate && node dist/index.js
-```
+| Railway service setting | Required selection |
+|---|---|
+| Repository and branch | `eng540/CapitalGuard_Pro_v2`, `main` at the reviewed commit |
+| Root Directory | `/frontend` |
+| Config File Path | `/frontend/railway.toml` (absolute within the repository; independent of Root Directory) |
+| Builder and runtime | Railpack, Node 22 from `frontend/package.json`; no Web Dockerfile |
+| Build Command | `npx --yes pnpm@10.4.1 install --frozen-lockfile && npx --yes pnpm@10.4.1 build` |
+| Start Command | `npx --yes pnpm@10.4.1 run db:migrate && npx --yes pnpm@10.4.1 run start` |
+| Healthcheck | `/health` (Web liveness, not authenticated Core readiness) |
 
-The pinned `npx` invocation intentionally avoids a Corepack signature issue observed during the verified export build. The runtime starts the already-built Node entrypoint directly and does not require package installation on every request.
+The repository-root `Dockerfile` and `railway.toml` belong to Core. [Railway does not resolve a config file relative to the service root](https://docs.railway.com/deployments/monorepo). Review both paths before the first deploy. Web starts the built `dist/index.js` in production mode; startup applies only the already-reviewed Web migrations against the dedicated Web database and does not generate a schema. Use one replica for the initial migration, and let Railway supply `PORT`.
 
-The Railway start command runs `db:migrate` only; it never generates a schema at runtime. Every migration is reviewed and committed under `frontend/drizzle/` before deployment. Use one replica during the initial migration deployment.
+## Environment variable names
 
-The application already binds to Railway's assigned `PORT`; no custom Dockerfile is needed for this ordinary Node service. Do **not** replace the existing Core service or deploy this directory over the Telegram Bot service.
+- Web server: `DATABASE_URL`, `JWT_SECRET`, `CAPITALGUARD_CORE_BASE_URL`, `CAPITALGUARD_CORE_API_KEY`.
+- Public branding: `VITE_APP_TITLE` and optional `VITE_APP_LOGO`.
+- Optional Web issuer: `CAPITALGUARD_WEB_APP_ID`. `CAPITALGUARD_OWNER_TELEGRAM_ID` is for Web owner actions, not required for the signed recommendation-detail read.
+- Core keeps its existing `API_KEY` and configured paper analyst; do not put the Core key in a `VITE_` field or set a Telegram bot token in Web. Legacy OAuth stays disabled for the Telegram-first route.
 
-## Required environment variables
+Only the operator sets values in the service. See [environment boundaries](ENVIRONMENT_VARIABLES.md) and the [separate Web PostgreSQL setup](POSTGRESQL_WEB_SERVICE_SETUP.md).
 
-| Variable | Scope | Purpose |
-|---|---|---|
-| `DATABASE_URL` | Server only | Dedicated PostgreSQL database for Web SaaS users, roles, preferences, and audit views. It must not be the Core PostgreSQL connection string. |
-| `JWT_SECRET` | Server only | Signs Web SaaS sessions. Use a unique high-entropy secret. |
-| `CAPITALGUARD_CORE_BASE_URL` | Server only | Base URL of the existing Core API, for example `https://capitalguardprov2-production-b4ea.up.railway.app`. |
-| `CAPITALGUARD_CORE_API_KEY` | Server only | A narrow service key used only by the server-side read adapter. Never use a `VITE_` prefix. |
-| `VITE_APP_TITLE` | Public build value | Browser title and UI identity. |
+## Deployment check
 
-The initial template still includes Manus OAuth variables: `VITE_APP_ID`, `OAUTH_SERVER_URL`, and `VITE_OAUTH_PORTAL_URL`. They are valid only when deploying through the Manus environment. For an independent Railway/Vercel release, replace the template OAuth adapter with a CapitalGuard-owned login provider or Telegram Mini App `initData` verification before going live.
-
-Use `environment.template.txt` for a copyable list of variables and `ENVIRONMENT_VARIABLES.md` for scope and deployment notes. Both files are visible in GitHub and contain no real secret.
+1. Verify Railway built the intended GitHub commit and Web `/health` returns `service: capitalguard-web`. Verify the intended Core endpoint separately using Core `/ready`; the two health checks are not interchangeable.
+2. Open the deployed HTTPS Web app from the authorized Telegram Mini App to obtain the existing signed session. A direct browser visit does not establish one. The operator must link the correct deployed HTTPS URL to the existing bot launch; no new auth mechanism or bot token in Web is needed.
+3. Through the existing protected `capitalguard.recommendationDetail` procedure, request `paper_proof: true` for an existing qualifying `REC-…`. The actor is derived from the session and must not be supplied by the client. Report only success/status and the proof stage or the exact gate that blocked the read. This smoke test must not create a recommendation, publish, or expose an authorization value.
 
 ## Core integration safety
 

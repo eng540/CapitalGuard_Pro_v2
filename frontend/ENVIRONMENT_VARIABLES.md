@@ -6,7 +6,7 @@ This file is intentionally visible in GitHub. It explains every variable needed 
 |---|---:|---|---|
 | `DATABASE_URL` | Yes | Railway/Vercel server environment | Dedicated PostgreSQL database for the Web service. Do not point it at Core PostgreSQL. |
 | `JWT_SECRET` | Yes | Server environment only | Signs web-session cookies. Generate a unique random value. |
-| `CAPITALGUARD_CORE_BASE_URL` | Yes | Server environment only | The Core URL: `https://capitalguardprov2-production-b4ea.up.railway.app`. |
+| `CAPITALGUARD_CORE_BASE_URL` | Yes | Server environment only | Base URL of the verified Core service in the same approved environment. Do not use a sample or stale domain. |
 | `CAPITALGUARD_CORE_API_KEY` | Yes | Server environment only | Read-only Core service key. Never use a `VITE_` prefix. |
 | `CAPITALGUARD_WEB_APP_ID` | No | Server environment | Stable, non-secret issuer label for Web session JWTs. Defaults to `capitalguard-web`. |
 | `CAPITALGUARD_OWNER_TELEGRAM_ID` | Required for Web owner actions | Server environment only | Numeric Telegram ID of the platform owner. It promotes only the matching `telegram:<id>` Web session to `admin`; it is not a bot token. |
@@ -15,7 +15,7 @@ This file is intentionally visible in GitHub. It explains every variable needed 
 
 ## Railway
 
-Create a **separate Web PostgreSQL service** and a separate Web application service with root directory `frontend`. Railway sets `PORT` automatically; do not create it manually. Reference the Web PostgreSQL URL as `DATABASE_URL`, then deploy. Keep the Core/Bot service and Core PostgreSQL unchanged.
+Create a **separate Web PostgreSQL service** and a separate Web application service with Root Directory `/frontend` and Config File Path `/frontend/railway.toml`. Railway sets `PORT` automatically; do not create it manually. Reference the Web PostgreSQL URL as `DATABASE_URL`, then deploy. Keep the Core/Bot service and Core PostgreSQL unchanged.
 
 The committed `frontend/drizzle/0000_*.sql` migration creates only `web_*` tables and web enums. The service runs `db:migrate` before startup; it does not generate or alter any Core migration.
 
