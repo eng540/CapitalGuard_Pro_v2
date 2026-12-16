@@ -916,3 +916,186 @@ async def test_frozen_acceptance_rewakes_after_bind_task_restart(factory, gate_t
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
         await owner.drain()
+
+
+@_pytest.mark.skipif(not _PG_URL, reason='disposable PostgreSQL only')
+@_pytest.mark.parametrize('broken_timing_sink', (False, True))
+async def test_effect_timing_commits_from_live_rows_while_evidence_checks_are_parked(
+    factory, gate_table, monkeypatch, caplog, broken_timing_sink,
+):
+    import logging
+    import re
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    rec_id = await asyncio.to_thread(_accept, factory, paper=True, targets=[
+        {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+    ])
+    rig = Rig(monkeypatch)
+    rig.rest_stall = asyncio.Event()
+    client = rig.client()
+    monkeypatch.setattr(live.httpx, 'AsyncClient', lambda **_: client)
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                          factory.begin, paper_analyst=3696045, writer_fence=gate_table.fences_writer)
+    owner = live.LiveSpotEvidenceOwner(gate_table, dispatch)
+    discovery_parked = asyncio.Event()
+
+    async def parked_proof(_client):
+        discovery_parked.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(owner, '_discover_committed_acceptances', parked_proof)
+    caplog.set_level(logging.INFO, logger='uvicorn.error.capitalguard.native_spot')
+    dropped = []
+    info = live._log.info
+
+    def sink(message, *args, **kwargs):
+        if broken_timing_sink and message.startswith('native_spot effect_timing ') and not dropped:
+            dropped.append(args[1])
+            raise OSError('fixture: diagnostics sink closed')
+        return info(message, *args, **kwargs)
+
+    monkeypatch.setattr(live._log, 'info', sink)
+    with factory() as session:
+        revision = session.get(Recommendation, rec_id).native_acceptance_revision
+    owner.arm_paper_acceptance(rec_id, revision)
+
+    def effects():
+        return [r.getMessage() for r in caplog.records if r.getMessage().startswith('native_spot effect_timing ')]
+
+    runner = asyncio.create_task(owner.run())
+    try:
+        await asyncio.wait_for(discovery_parked.wait(), 2)
+        await rig.feed((9, '94'), (10, '95'))
+        await _await_state(lambda: _fence_sequence(factory, rec_id) == 10)
+        # One transport, no later audit response or proof discovery required.
+        # One row is enough to advance each effect; do not send an extra tick
+        # after the result that the test is waiting for.
+        await rig.feed((11, '99'), (12, '101'))
+        await _await_state(lambda: dropped if broken_timing_sink else len(effects()) == 1)
+        with factory() as session:
+            assert sum(e.event_type == 'ACTIVATED' for e in session.get(Recommendation, rec_id).events) == 1
+        assert owner._writer_restarts == 0  # logging failed after commit, not the writer
+        await rig.feed((13, '121'))
+        await _await_state(lambda: len(effects()) == 3 - int(broken_timing_sink))
+        await rig.feed((14, '89'))
+        await _await_state(lambda: len(effects()) == 4 - int(broken_timing_sink))
+        assert owner._writer_restarts == 0
+        assert dropped == (['ACTIVATED'] if broken_timing_sink else [])
+        assert owner._effect_timing_log_failures == int(broken_timing_sink)
+        assert not rig.rest_stall.is_set() and owner._checks[0] == 0
+        with factory() as session:
+            rec = session.get(Recommendation, rec_id)
+            stored = sorted(rec.events, key=lambda event: event.id)
+            assert rec.open_size_percent == 0
+            assert [(row.event_type, row.event_data.get('sequence')) for row in stored[1:]] == [
+                ('ACTIVATED', 12), ('TP1_HIT', 13), ('PARTIAL', 13), ('FINAL_CLOSE', 14),
+            ]
+        expected = [('ACTIVATED', 12), ('TP1_HIT', 13), ('PARTIAL', 13), ('FINAL_CLOSE', 14)]
+        for message, (kind, sequence) in zip(effects(), expected[int(broken_timing_sink):]):
+            assert f'item={rec_id} event={kind} sequence={sequence} venue_us={EPOCH + sequence}' in message
+            durations = dict(re.findall(r'(\w+)_ms=(\d+\.\d+)', message))
+            assert set(durations) == {'receipt_to_contiguous', 'contiguous_to_batch', 'batch_to_apply',
+                                      'apply_to_staged', 'staged_to_commit', 'receipt_to_commit'}
+            measured = sum(float(value) for key, value in durations.items() if key != 'receipt_to_commit')
+            assert abs(measured - float(durations['receipt_to_commit'])) < .005
+            assert revision not in message
+    finally:
+        owner.close_admission()
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        await owner.drain()
+
+
+def test_effect_timing_does_not_emit_rolled_back_or_unconfirmed_samples():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from capitalguard.application.services.native_stage_b_spot_trace import (
+        _ACTIVE, ProbeTrace, note_timed_effect, timed_effect_savepoint, timed_effect_write_scope,
+    )
+
+    @contextmanager
+    def committed():
+        yield object()
+
+    @contextmanager
+    def unconfirmed():
+        yield object()
+        raise RuntimeError('no commit confirmation')
+
+    trace = ProbeTrace(((71, 'fixture'),), batch_start_ns=1)
+    point = SimpleNamespace(sequence=12, venue_ts_us=EPOCH + 12)
+    token = _ACTIVE.set(trace)
+    try:
+        with pytest.raises(RuntimeError), timed_effect_write_scope(unconfirmed, 71):
+            note_timed_effect('ACTIVATED', point)
+        assert trace.committed_effects == []
+        with timed_effect_write_scope(committed, 71):
+            with pytest.raises(ValueError), timed_effect_savepoint():
+                note_timed_effect('PARTIAL', point)
+                raise ValueError('savepoint rolled back')
+            assert trace.committed_effects == []
+            with timed_effect_savepoint():
+                note_timed_effect('ACTIVATED', point)
+        _, _, _, effects = trace.committed_effects[0]
+        assert [(kind, sequence) for kind, sequence, _, _ in effects] == [('ACTIVATED', 12)]
+    finally:
+        _ACTIVE.reset(token)
+
+
+async def test_timing_emitter_cannot_mask_original_writer_error(monkeypatch):
+    dispatch = Dispatch()
+    failure = RuntimeError('original writer settlement error')
+
+    async def failed_apply(*args, **kwargs):
+        raise failure
+
+    def failed_log(_trace):
+        raise OSError('unavailable timing emitter')
+
+    owner = live.LiveSpotEvidenceOwner(Gate(held=False), dispatch)
+    owner._spool.append(_captured_row())
+    owner._capture_qualified = True
+    owner._page_event.set()
+    monkeypatch.setattr(dispatch, 'apply', failed_apply)
+    monkeypatch.setattr(owner, '_log_committed_timing', failed_log)
+    with pytest.raises(RuntimeError) as exc:
+        await owner._writer_loop()
+    assert exc.value is failure
+    assert not owner._writer_safe_to_finish
+    assert owner._effect_timing_log_failures == 1
+
+
+def test_timing_clock_failure_before_commit_does_not_stop_write(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from capitalguard.application.services import native_stage_b_spot_trace as trace
+
+    def unavailable_clock():
+        raise OSError('timing clock unavailable')
+
+    committed = []
+
+    @contextmanager
+    def write():
+        yield object()
+        committed.append(True)
+
+    stamps = iter((1, None, 3))
+
+    def sampled_clock():
+        stamp = next(stamps)
+        return stamp if stamp is not None else unavailable_clock()
+
+    context = trace.ProbeTrace(((71, 'fixture'),), batch_start_ns=1)
+    token = trace._ACTIVE.set(context)
+    try:
+        monkeypatch.setattr(trace.time, 'monotonic_ns', sampled_clock)
+        with trace.timed_effect_write_scope(write, 71):
+            trace.note_timed_effect('ACTIVATED', SimpleNamespace(sequence=12, venue_ts_us=EPOCH + 12))
+        assert committed == [True]
+        assert context.committed_effects == []
+    finally:
+        trace._ACTIVE.reset(token)

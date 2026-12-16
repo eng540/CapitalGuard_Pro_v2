@@ -215,7 +215,7 @@ jobs:
               "tests.test_pg_native_stage_b_spot_reader": 19,
               "tests.test_pg_native_spot_probe_gate": 8,
               "tests.test_pg_native_spot_sequence": 18,
-              "tests.test_native_spot_continuous": 19,
+              "tests.test_native_spot_continuous": 24,
               "tests.test_pg_paper_miniapp_launch": 1,
               "tests.test_pg_spot_private_horizon_20261215": 11,
               "tests.test_pg_paper_evidence_read_model": 2,
