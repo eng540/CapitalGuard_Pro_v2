@@ -91,6 +91,8 @@ class LiveSpotEvidenceOwner:
         self._capture_rows_evicted = 0
         self._writer_status = "idle"
         self._writer_restarts = 0
+        self._acceptance_live_event = asyncio.Event()
+        self._acceptance_live_row = None
         self._observer_restarts = dict.fromkeys(('capture', 'audit', 'gap-recovery'), 0)
         self._stream_retry_not_before = 0.0
 
@@ -560,6 +562,12 @@ class LiveSpotEvidenceOwner:
                     self._record_gap(last, head['id'])
                     continue
                 self._drain_contiguous_live()
+                if (self._capture_qualified and not self._pending_live and not self._capture_overflow
+                        and self._last_live_id == head['id'] and not self._acceptance_live_event.is_set()):
+                    # A genuinely received WS row, not a REST audit or a
+                    # previously buffered point returned by a recovery page.
+                    self._acceptance_live_row = head
+                    self._acceptance_live_event.set()
                 if self._pending_live:
                     self._gap_event.set()
 
@@ -640,6 +648,31 @@ class LiveSpotEvidenceOwner:
                 attempts + 1, int(ok), head['id'],
             )
 
+    async def _bind_waiting_acceptances(self):
+        dispatch = self._on_verified_page
+        bind = getattr(dispatch, 'bind_acceptance_only', None)
+        # Test/probe adapters which don't own durable paper state need no bind.
+        if not callable(bind):
+            return
+        try:
+            snapshot = await asyncio.wait_for(asyncio.to_thread(dispatch.snapshot), timeout=3)
+            if not getattr(snapshot, 'unbound', ()):
+                return
+            # Do not use the current head: it may have reached this process
+            # before the case's acceptance transaction became visible.
+            self._acceptance_live_event.clear()
+            await asyncio.wait_for(self._acceptance_live_event.wait(), timeout=2)
+            if self._closing or self._capture_overflow or self._pending_live:
+                return
+            row = self._acceptance_live_row
+            if not row:
+                return
+            points = verified_sequence_points('BTCUSDT', (row['id'], (row,)))
+            if points:
+                await asyncio.to_thread(bind, snapshot, points[0])
+        except (SQLAlchemyError, TimeoutError) as exc:
+            _log_swallowed(_log, 'native_spot:acceptance_sample', exc, level=logging.DEBUG)
+
     async def _writer_loop(self, claim=None):
         """Background writer. The claim is taken and released here; capture and
         corroboration never wait for either. Order is preserved by handling one
@@ -673,12 +706,15 @@ class LiveSpotEvidenceOwner:
                 if claim is None:
                     claim = await asyncio.to_thread(self._gate.claim)
                     if claim is None:
+                        self._writer_status = 'awaiting_claim'
+                        await self._bind_waiting_acceptances()
                         await asyncio.sleep(_GATE_RETRY_SECONDS)
                         continue
                     if not await asyncio.to_thread(self._gate.begin_observation, claim):
                         claim = None
                         continue
                     self._writer_safe_to_finish = True
+                    self._writer_status = 'recording'
                     renew_at = time.monotonic() + _WRITER_RENEW_SECONDS
                 elif not self._writer_safe_to_finish:
                     raise _WriterSettlementUnconfirmed()
@@ -731,7 +767,7 @@ class LiveSpotEvidenceOwner:
         """Recover a dead recording task without releasing an ambiguous claim."""
         claim = None
         while not self._closing:
-            self._writer_status = 'recording'
+            self._writer_status = 'awaiting_claim' if claim is None else 'recording'
             try:
                 await self._writer_loop(claim)
                 return  # normal shutdown only

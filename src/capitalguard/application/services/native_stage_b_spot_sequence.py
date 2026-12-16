@@ -1,5 +1,6 @@
 """Sequence evidence for the existing native Spot evaluator, not an execution clock."""
 import asyncio
+import logging
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
@@ -20,13 +21,18 @@ from capitalguard.application.services.native_stage_b_recovery import (
 )
 
 
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+
+_log = logging.getLogger("uvicorn.error.capitalguard.native_spot")
+
 _SPOT_SERIES = StageBSeries('binance-spot-individual-trade', 'Spot', 'BTCUSDT', 'TRADE', 0)
 
 
 class _SequenceSnapshot(tuple):
-    def __new__(cls, identities, fences):
+    def __new__(cls, identities, fences, unbound=()):
         snapshot = super().__new__(cls, identities)
         snapshot.fences = MappingProxyType(fences)
+        snapshot.unbound = tuple(unbound)
         return snapshot
 
 
@@ -184,16 +190,17 @@ class NativeSpotSequenceDispatch:
             self._bound_transaction(session)
             rows = session.execute(select(Recommendation.id, Recommendation.native_acceptance_revision,
                                           Recommendation.native_entry_progress['sequence_fence'],
-                                          Recommendation.status, Recommendation.native_entry_progress['spot_entry_cursor'])
+                                          Recommendation.status, Recommendation.native_entry_progress['spot_entry_cursor'],
+                                          Recommendation.native_entry_progress.is_(None))
                 .join(User, User.id == Recommendation.analyst_id)
                 .where(User.telegram_user_id == self.paper_analyst, User.user_type == UserType.ANALYST,
                        Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX), Recommendation.asset == 'BTCUSDT', Recommendation.market == 'Spot',
                        Recommendation.native_order_kind == 'BREAKOUT', Recommendation.is_shadow.is_(False),
                        Recommendation.status.in_((RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE)))
                 .order_by(Recommendation.id)).tuples().all()
-            identities = [(item_id, revision) for item_id, revision, _, _, _ in rows]
+            identities = [(item_id, revision) for item_id, revision, _, _, _, _ in rows]
             fences = {}
-            for item_id, revision, marker, status, pending_cursor in rows:
+            for item_id, revision, marker, status, pending_cursor, _ in rows:
                 if status is not RecommendationStatusEnum.PENDING or isinstance(pending_cursor, dict):
                     continue  # cursor validation happens under the case lock
                 sequence = _snapshot_fence_sequence(revision, marker)
@@ -202,7 +209,29 @@ class NativeSpotSequenceDispatch:
                     # the stored fence is allowed to be exactly one before
                     # the first retained point, even though it is not present.
                     fences[item_id, revision] = sequence
-            return _SequenceSnapshot(identities, fences)
+            unbound = [(item_id, revision) for item_id, revision, _, status, _, missing in rows
+                       if missing and status is RecommendationStatusEnum.PENDING]
+            return _SequenceSnapshot(identities, fences, unbound)
+
+    def bind_acceptance_only(self, committed, point):
+        """The row lock admits one immutable non-financial fence, never an effect.
+
+        Caller must snapshot already-committed identities before observing
+        this live point. The separate process gate still guards every effect.
+        """
+        if not isinstance(committed, _SequenceSnapshot) or self._closing:
+            return
+        for item_id, revision in committed.unbound:
+            if self._closing:
+                return
+            try:
+                with self.write_scope() as session:
+                    self._bound_transaction(session)
+                    asyncio.run(self.lifecycle.bind_native_spot_sequence(
+                        session, item_id, revision=revision, fence=point, paper_analyst=self.paper_analyst,
+                    ))
+            except SQLAlchemyError as exc:
+                _log_swallowed(_log, 'native_spot:acceptance_bind', exc, level=logging.WARNING)
 
     async def apply(self, committed, points, *, claim=None):
         if not points:
