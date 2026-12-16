@@ -28,7 +28,8 @@ _EXTENSION_READ_SECONDS = 2
 # state can pause it.
 _STREAM_STALL_SECONDS = 30
 _RECONNECT_SECONDS = 1.0
-_VERIFY_INTERVAL_SECONDS = 2.0
+_VERIFY_INTERVAL_SECONDS = 10.0
+_WRITER_RENEW_SECONDS = 1200.0
 _GATE_RETRY_SECONDS = 2.0
 _WRITER_IDLE_SECONDS = 5.0
 _SPOOL_MAX_ROWS = 20000
@@ -71,8 +72,13 @@ class LiveSpotEvidenceOwner:
         self._spool_gaps = deque(maxlen=_MAX_GAP_RECORDS)  # (after_id, before_id), ordered
         self._verified_pending = None       # latest corroborated page, supersedes older ones
         self._page_event = asyncio.Event()
-        self._new_data = asyncio.Event()
+        self._writer_safe_to_finish = False
+        self._capture_qualified = False
         self._writer_claim = None
+        self._pending_live = {}
+        self._gap_event = asyncio.Event()
+        self._capture_overflow = False
+        self._stream_retry_not_before = 0.0
 
     def close_admission(self):
         self._closing = True
@@ -87,7 +93,7 @@ class LiveSpotEvidenceOwner:
         # it here keeps a routine redeploy from freezing admission for the full
         # observation hold; a crash still recovers through the bounded expiry.
         claim = self._writer_claim
-        if claim is not None:
+        if claim is not None and self._writer_safe_to_finish:
             self._writer_claim = None
             try:
                 await asyncio.to_thread(self._gate.finish, claim, 60)
@@ -124,14 +130,15 @@ class LiveSpotEvidenceOwner:
                 if getattr(self, '_last_live_at', None) is not None else None),
         }
 
-    def _back_off(self, headers):
+    def _back_off(self, headers, *, stream=False):
         # Duplicate, missing or invalid guidance is not permission to retry.
         try:
             retry = headers.get('Retry-After', '')
         except (LookupError, ValueError):
             retry = ''
         delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 10 else float('inf')
-        self._retry_not_before = time.monotonic() + max(60, delay)
+        field = "_stream_retry_not_before" if stream else "_retry_not_before"
+        setattr(self, field, time.monotonic() + max(60, delay))
         return None if delay == float('inf') else max(60, delay)
 
     async def _observe(self, client, eligible=None):
@@ -386,7 +393,8 @@ class LiveSpotEvidenceOwner:
         self._last_live_at = time.monotonic()
         while len(self._spool) > _SPOOL_MAX_ROWS:
             self._spool.popleft()
-        self._new_data.set()
+        if self._capture_qualified:
+            self._page_event.set()
 
     def _record_gap(self, after_id, before_id):
         if before_id is None or before_id < after_id:
@@ -408,94 +416,117 @@ class LiveSpotEvidenceOwner:
         payload = json.loads(raw)
         return payload if isinstance(payload, list) else None
 
-    def _splice_recovered(self, page):
-        """Fill (watermark .. page head] from the platform's own recent page.
+    def _drain_contiguous_live(self):
+        while self._last_live_id + 1 in self._pending_live:
+            row = self._pending_live.pop(self._last_live_id + 1)
+            if row['venue_time'] < self._spool[-1]['venue_time']:
+                self._record_gap(self._last_live_id, row['id'])
+                self._capture_overflow = True  # contradictory sequence, fail closed
+                return
+            self._record_live_row(row)
 
-        Only rows the platform returns with exact ids and fields are spliced,
-        in order. A prefix older than the retained window is recorded as an
-        unrecovered gap and never invented.
-        Returns the contiguous recovered rows, oldest first.
-        """
+    def _splice_recovered(self, page, anchor):
+        """Splice only a complete prefix confirmed against the WS jump anchor."""
         watermark = self._last_live_id
-        if watermark is None or not isinstance(page, list):
-            return []
-        rows = []
+        if self._capture_overflow or not isinstance(page, list):
+            return False
+        rows = {}
         for raw in page:
             row = self._normalize_page_row(raw)
-            if row is None:
-                return []
-            if row['id'] > watermark:
-                if rows and rows[-1]['id'] == row['id']:
-                    return []  # duplicate identity inside the platform page
-                rows.append(row)
-        rows.sort(key=lambda r: r['id'])
-        if not rows or rows[0]['id'] != watermark + 1:
-            return []  # caller records the gap once it can see where it ends
-        if any(new['id'] != old['id'] + 1 or new['venue_time'] < old['venue_time']
-               for old, new in zip(rows, rows[1:])):
-            return []
-        for row in rows:
+            if row is None or row['id'] in rows:
+                return False
+            rows[row['id']] = row
+        through = anchor['id']
+        if rows.get(through) != anchor:
+            return False
+        wanted = through - watermark
+        if wanted > len(rows):
+            return False
+        prefix = [rows.get(i) for i in range(watermark + 1, through + 1)]
+        prev = self._spool[-1]
+        for row in prefix:
+            if (row is None or row['venue_time'] < prev['venue_time']
+                    or self._pending_live.get(row['id'], row) != row):
+                return False
+            prev = row
+        for row in prefix:
+            self._pending_live.pop(row['id'], None)
             self._record_live_row(row)
-        _log.info("native_spot capture recovered rows=%d through=%s", len(rows), rows[-1]['id'])
-        return rows
+        self._drain_contiguous_live()
+        _log.info("native_spot capture recovered rows=%d through=%s", len(prefix), through)
+        return True
+
+    async def _recover_capture_gaps(self, client):
+        while not self._closing:
+            await self._gap_event.wait()
+            self._gap_event.clear()
+            if not self._pending_live or self._capture_overflow:
+                continue
+            wait = self._retry_not_before - time.monotonic()
+            if wait == float('inf'):
+                continue
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if self._capture_overflow or not self._pending_live:
+                continue
+            anchor = self._pending_live[min(self._pending_live)]
+            try:
+                page = await self._fetch_recent_page(client)
+                if self._splice_recovered(page, anchor):
+                    if self._pending_live:
+                        self._gap_event.set()
+                    continue
+                if page and any(isinstance(row, dict) and row.get('id') == anchor['id'] for row in page):
+                    gap = (self._last_live_id, anchor['id'] - 1)
+                    if not self._spool_gaps or self._spool_gaps[-1] != gap:
+                        self._record_gap(*gap)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (418, 429):
+                    self._back_off(exc.response.headers)
+            except (OSError, ValueError, TimeoutError, httpx.HTTPError):
+                pass
+            # Retry a lagging/failed page without delaying socket receives.
+            await asyncio.sleep(_VERIFY_INTERVAL_SECONDS)
+            self._gap_event.set()
 
     async def _capture_connection(self, client):
         self._generation += 1
         generation = self._generation
         source = BoundedSpotEvidenceSource('BTCUSDT', generation)
         async with websockets.connect(WS, open_timeout=5, close_timeout=1, max_size=4096, max_queue=16) as ws:
-            if self._last_live_id is not None:
-                # Immediate platform recovery of anything missed while the
-                # socket was down, before new live rows are accepted.
-                self._splice_recovered(await self._fetch_recent_page(client))
             while not self._closing:
                 packet = await asyncio.wait_for(ws.recv(), timeout=_STREAM_STALL_SECONDS)
                 payload = json.loads(packet)
                 if not source.observe_stream_trade(payload, generation=generation, time_unit='us'):
-                    note(Receipt.WS_REJECTED)
                     return
                 head = source.freeze_horizon()[0]
+                self._last_live_at = time.monotonic()
+                if self._capture_overflow:
+                    continue  # feed stays connected; unordered evidence is never submitted
                 last = self._last_live_id
                 if last is not None and head['id'] <= last:
                     retained = next((r for r in self._spool if r['id'] == head['id']), None)
                     if retained is not None and retained != head:
-                        note(Receipt.WS_REJECTED)  # contradictory identity: drop this socket
+                        self._capture_overflow = True
+                        self._record_gap(head['id'], head['id'])
                         return
-                    continue  # exact duplicate or row older than the retained window
-                if last is None or head['id'] == last + 1:
+                    continue
+                if last is None:
                     self._record_live_row(head)
                     continue
-                # Stream gap while connected: recover from the platform now,
-                # not on the next cycle. The platform page can lag the socket,
-                # so only a page that has seen the jumped row may declare the
-                # prefix unrecoverable; otherwise reconnect and splice fresh.
-                page_covers_head = False
-                for _ in range(2):
-                    page = await self._fetch_recent_page(client)
-                    self._splice_recovered(page)
-                    if isinstance(page, list) and page:
-                        tail = self._normalize_page_row(page[-1])
-                        page_covers_head = tail is not None and tail['id'] >= head['id']
-                    last = self._last_live_id
-                    if last is not None and head['id'] <= last + 1:
-                        break
-                    if page_covers_head:
-                        break
-                    await asyncio.sleep(0.5)
-                if last is not None and head['id'] <= last:
+                if self._pending_live.setdefault(head['id'], head) != head or len(self._pending_live) > _SPOOL_MAX_ROWS:
+                    self._capture_overflow = True
+                    self._pending_live.clear()
+                    self._record_gap(last, head['id'])
                     continue
-                if last is not None and head['id'] == last + 1:
-                    self._record_live_row(head)
-                    continue
-                if not page_covers_head:
-                    return  # platform record behind the socket: reconnect and re-splice
-                self._record_gap(last, head['id'] - 1)
-                self._record_live_row(head)
+                self._drain_contiguous_live()
+                if self._pending_live:
+                    self._gap_event.set()
 
     async def _capture_loop(self, client):
         while not self._closing:
-            wait = self._retry_not_before - time.monotonic()
-            if self._retry_not_before == float('inf'):
+            wait = self._stream_retry_not_before - time.monotonic()
+            if self._stream_retry_not_before == float('inf'):
                 await asyncio.Future()  # provider ban without guidance: park, cancellable
             elif wait > 0:
                 await asyncio.sleep(wait)
@@ -503,7 +534,7 @@ class LiveSpotEvidenceOwner:
                 await self._capture_connection(client)
             except websockets.InvalidStatusCode as exc:
                 if exc.status_code in (418, 429):
-                    self._back_off(exc.headers)
+                    self._back_off(exc.headers, stream=True)
                 _log.info("native_spot capture socket rejected status=%s", exc.status_code)
             except (OSError, ValueError, TimeoutError, httpx.HTTPError, websockets.WebSocketException) as exc:
                 _log.info("native_spot capture reconnect reason=%s", type(exc).__name__)
@@ -513,13 +544,15 @@ class LiveSpotEvidenceOwner:
     async def _verify_loop(self, client):
         """Background corroboration. Capture never waits for this loop."""
         while not self._closing:
-            try:
-                await asyncio.wait_for(self._new_data.wait(), timeout=_VERIFY_INTERVAL_SECONDS)
-            except TimeoutError:
-                pass
-            self._new_data.clear()
+            await asyncio.sleep(_VERIFY_INTERVAL_SECONDS)
             if not self._spool or time.monotonic() < self._retry_not_before:
                 continue
+            # Freeze two independently captured anchors before requesting REST.
+            # Data arriving during HTTP I/O stays available to the writer.
+            if len(self._spool) < 2:
+                continue
+            anchors = (self._spool[-2], self._spool[-1])
+            head = anchors[-1]
             attempts, successes, _, last_success = self._checks
             try:
                 page = await self._fetch_recent_page(client)
@@ -531,18 +564,20 @@ class LiveSpotEvidenceOwner:
             except (OSError, ValueError, TimeoutError, httpx.HTTPError) as exc:
                 self._checks = (attempts + 1, successes, False, last_success)
                 continue
-            head = self._spool[-1]
             rows = {}
             ok = isinstance(page, list) and bool(page)
             if ok:
                 for raw in page:
                     row = self._normalize_page_row(raw)
-                    if row is None or row['id'] > head['id']:
+                    if row is None:
+                        ok = False
+                        break
+                    if row['id'] > head['id']:
                         continue
                     if rows.setdefault(row['id'], row) != row:
                         ok = False
                         break
-            if ok and rows.get(head['id']) != head:
+            if ok and any(rows.get(anchor['id']) != anchor for anchor in anchors):
                 ok = False
             ordered = ()
             if ok:
@@ -559,9 +594,8 @@ class LiveSpotEvidenceOwner:
             now = time.monotonic()
             self._checks = (attempts + 1, successes + int(ok), ok, now if ok else last_success)
             if ok:
-                # Latest corroborated page supersedes: pages are ordered suffixes
-                # of the same venue sequence, so an older pending page adds nothing.
-                self._verified_pending = (head['id'], ordered)
+                self._verified_pending = (head['id'], ordered)  # audit only; no writer queue replacement
+                self._capture_qualified = True
                 self._page_event.set()
                 note(Receipt.VERIFIED)
 
@@ -574,6 +608,7 @@ class LiveSpotEvidenceOwner:
         # an active stream to one write per minute. A crash still recovers
         # through the existing bounded observation hold.
         claim = None
+        renew_at = 0.0
         try:
             while not self._closing:
                 try:
@@ -581,41 +616,57 @@ class LiveSpotEvidenceOwner:
                 except TimeoutError:
                     pass
                 self._page_event.clear()
-                page, self._verified_pending = self._verified_pending, None
-                if page is None:
+                if not self._capture_qualified or not self._spool or self._capture_overflow:
                     continue
                 if claim is None:
                     claim = await asyncio.to_thread(self._gate.claim)
                     if claim is None:
-                        # Another claim is live (e.g. a bounded hold): keep
-                        # capturing; retry without disturbing the holder.
-                        self._verified_pending = page
                         await asyncio.sleep(_GATE_RETRY_SECONDS)
                         continue
                     if not await asyncio.to_thread(self._gate.begin_observation, claim):
-                        self._verified_pending = page
                         claim = None
                         continue
+                    self._writer_safe_to_finish = True
+                    renew_at = time.monotonic() + _WRITER_RENEW_SECONDS
+                elif not self._writer_safe_to_finish:
+                    continue  # SQL result ambiguous; retain hold, never resume speculatively
+                elif time.monotonic() >= renew_at:
+                    if not await asyncio.to_thread(self._gate.begin_observation, claim):
+                        claim = None  # stale token can never write; re-acquire only through the normal gate
+                        continue
+                    renew_at = time.monotonic() + _WRITER_RENEW_SECONDS
                 try:
                     eligible = await asyncio.wait_for(
                         asyncio.to_thread(self._on_verified_page.snapshot), timeout=3)
                 except (SQLAlchemyError, TimeoutError):
-                    self._verified_pending = page
                     await asyncio.sleep(_GATE_RETRY_SECONDS)
                     continue
-                points = verified_sequence_points('BTCUSDT', page)
+                if not eligible or self._capture_overflow:
+                    continue
+                # Read the contiguous retained prefix, never the latest REST page.
+                # The existing locked writer checks each exact original fence and
+                # its durable checkpoint on every retry. No dangling queue item
+                # can be lost while the executor awaits commit.
+                points = verified_sequence_points('BTCUSDT', (self._spool[-1]['id'], tuple(self._spool)))
                 if not points:
                     continue
-                await self._on_verified_page.apply(eligible, points, claim=claim)
+                trace = ProbeTrace(eligible)
+                context = _ACTIVE.set(trace)
+                self._writer_safe_to_finish = False
+                try:
+                    await self._on_verified_page.apply(eligible, points, claim=claim)
+                    self._writer_safe_to_finish = trace.write_settled() and self._on_verified_page.writer_settled()
+                finally:
+                    _ACTIVE.reset(context)
         finally:
-            # drain() releases the claim after the dispatch writer settles.
             self._writer_claim = claim
 
     async def _run_continuous_candidate(self):
         # Draft only. Production keeps the original bounded probe below.
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
             tasks = [asyncio.create_task(self._capture_loop(client), name='native-spot-capture'),
-                     asyncio.create_task(self._verify_loop(client), name='native-spot-verify')]
+                     asyncio.create_task(self._verify_loop(client), name='native-spot-verify'),
+                     asyncio.create_task(self._recover_capture_gaps(client), name='native-spot-gap-recovery')]
             if self._on_verified_page is not None:
                 tasks.append(asyncio.create_task(self._writer_loop(), name='native-spot-writer'))
             try:

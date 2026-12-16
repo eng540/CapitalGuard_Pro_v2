@@ -5,6 +5,7 @@ dispatch. The real owner loops, spool, ordering checks and recovery run.
 """
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 
 import httpx
@@ -76,6 +77,8 @@ class Rig:
         self.page = []
         self.rest_calls = 0
         self.rest_stall = None  # optional asyncio.Event gate on the first REST call
+        self.gap_stall = None
+        self.gap_started = asyncio.Event()
 
         rig = self
 
@@ -104,6 +107,7 @@ class Rig:
 
         monkeypatch.setattr(live.websockets, 'connect', connect)
         self.transport = httpx.MockTransport(handler)
+
         monkeypatch.setattr(live, '_RECONNECT_SECONDS', 0.01)
         monkeypatch.setattr(live, '_VERIFY_INTERVAL_SECONDS', 0.02)
         monkeypatch.setattr(live, '_GATE_RETRY_SECONDS', 0.02)
@@ -119,7 +123,8 @@ class Rig:
 
 async def _run(owner, rig, seconds=1.0, writer=True):
     tasks = [asyncio.create_task(owner._capture_loop(rig.client())),
-             asyncio.create_task(owner._verify_loop(rig.client()))]
+             asyncio.create_task(owner._verify_loop(rig.client())),
+             asyncio.create_task(owner._recover_capture_gaps(rig.client()), name="gap-test")]
     if writer:
         tasks.append(asyncio.create_task(owner._writer_loop()))
     await asyncio.sleep(seconds)
@@ -198,10 +203,10 @@ async def test_unrecoverable_prefix_is_recorded_and_never_fabricated(monkeypatch
     await asyncio.sleep(0.1)
     await rig.feed(14)
     await task
-    assert _spool_ids(owner) == [10, 11, 14]  # no invented rows for 12,13
-    assert list(owner._spool_gaps) == [(11, 13)]  # (after_id, before_id) in order
-    # Corroboration covers only what the platform returned; the gap stays visible.
-    assert [r['id'] for r in owner._verified_pending[1]] == [13, 14]
+    assert _spool_ids(owner) == [10, 11]  # ordered watermark never crosses uncovered prefix
+    assert sorted(owner._pending_live) == [14]  # raw live row is not lost or treated as verified
+    assert list(owner._spool_gaps) == [(11, 13)]
+    assert owner._verified_pending is None
 
 
 async def test_stalled_corroboration_does_not_stop_capture(monkeypatch):
@@ -222,6 +227,35 @@ async def test_stalled_corroboration_does_not_stop_capture(monkeypatch):
     assert _spool_ids(owner) == [10, 11, 12, 13, 14, 15]
     assert owner._checks[1] >= 1  # corroboration caught up afterwards
     assert owner._verified_pending[0] == 15
+
+
+async def test_stalled_gap_recovery_keeps_receiving_live_rows(monkeypatch):
+    rig = Rig(monkeypatch)
+    rig.gap_stall = asyncio.Event()
+    owner = live.LiveSpotEvidenceOwner(Gate(held=True), Dispatch())
+    actual_fetch = owner._fetch_recent_page
+
+    async def fetch(client):
+        if asyncio.current_task().get_name() == 'gap-test':
+            rig.gap_started.set()
+            await rig.gap_stall.wait()
+        return await actual_fetch(client)
+
+    monkeypatch.setattr(owner, '_fetch_recent_page', fetch)
+    rig.page = [(i,) for i in range(10, 19)]
+    task = asyncio.create_task(_run(owner, rig, seconds=0.6))
+    await rig.feed(10, 11, 14)
+    try:
+        await asyncio.wait_for(rig.gap_started.wait(), timeout=0.3)
+        await rig.feed(15, 16, 17, 18)
+        await asyncio.sleep(0.05)
+        assert _spool_ids(owner) == [10, 11]
+        assert sorted(owner._pending_live) == [14, 15, 16, 17, 18]
+    finally:
+        rig.gap_stall.set()
+        await task
+    assert _spool_ids(owner) == list(range(10, 19))
+    assert owner._pending_live == {}
 
 
 # ----------------------------------------------------------------------
@@ -264,15 +298,26 @@ def gate_table(engine):
 async def test_pg_capture_under_foreign_claim_then_writer_commits_once(factory, gate_table, monkeypatch):
     from capitalguard.application.services.lifecycle_service import LifecycleService
     from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
-    from capitalguard.infrastructure.db.models import Recommendation, RecommendationEvent
+    from capitalguard.infrastructure.db.models import Recommendation
     from capitalguard.infrastructure.db.repository import RecommendationRepository
 
     rid = await asyncio.to_thread(_accept, factory, paper=True, targets=[
         {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
     ])
-    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
-                                          factory.begin, paper_analyst=3696045)
     gate = gate_table
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                          factory.begin, paper_analyst=3696045, writer_fence=gate.fences_writer)
+    stalled, release = threading.Event(), threading.Event()
+    armed = threading.Event()
+    apply_sync = dispatch._apply_sync
+
+    def stalled_writer(*args, **kwargs):
+        if armed.is_set() and not stalled.is_set():
+            stalled.set()
+            assert release.wait(4), "test did not release the writer"
+        return apply_sync(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "_apply_sync", stalled_writer)
     foreign = await asyncio.to_thread(gate.claim)
     assert foreign, 'fixture could not take the claim'
 
@@ -306,8 +351,21 @@ async def test_pg_capture_under_foreign_claim_then_writer_commits_once(factory, 
             marker = s.get(Recommendation, rid).native_entry_progress['sequence_fence']
             assert marker['point']['sequence'] == 11
 
-        rig.page = [(10, '95'), (11, '96'), (12, '99'), (13, '101'), (14, '120')]
-        await rig.feed((12, '99'), (13, '101'), (14, '120'))
+        armed.set()
+        await rig.feed((12, '99'))
+        assert await asyncio.to_thread(stalled.wait, 2)
+        # A newer REST window no longer contains the committed fence. Capture
+        # still observes both later rows and the writer uses the retained prefix.
+        rig.page = [(13, '101'), (14, '120')]
+        await rig.feed((13, '101'), (14, '120'))
+        for _ in range(30):
+            if _spool_ids(owner) == [10, 11, 12, 13, 14]:
+                break
+            await asyncio.sleep(0.01)
+        assert _spool_ids(owner) == [10, 11, 12, 13, 14]
+        with factory() as s:
+            assert s.get(Recommendation, rid).status.value == 'PENDING'
+        release.set()
         for _ in range(50):
             await asyncio.sleep(0.1)
             with factory() as s:
@@ -323,6 +381,7 @@ async def test_pg_capture_under_foreign_claim_then_writer_commits_once(factory, 
             assert events.count('PARTIAL') == 1
             assert rec.open_size_percent == 50
     finally:
+        release.set()
         owner.close_admission()
         for task in tasks:
             task.cancel()
@@ -334,4 +393,7 @@ async def test_pg_capture_under_foreign_claim_then_writer_commits_once(factory, 
         await owner.drain()
     with gate.engine.begin() as conn:
         leftover = conn.execute(_text('SELECT claim FROM native_spot_probe_gate WHERE id=1')).scalar_one()
-    assert leftover is None  # graceful drain released the writer's claim
+    # Shutdown may interrupt an in-flight SQL await. Its claim must stay held
+    # unless the writer observed settlement before stopping.
+    if owner._writer_safe_to_finish:
+        assert leftover is None
