@@ -310,18 +310,41 @@ async def test_paper_breakout_review_never_delivers_to_active_channels(registry,
     draft = dict(PAYLOAD, market='Spot', order_type='BREAKOUT', token=token,
                  input_mode='text_signal', targets=[target])
     if inline_text:
-        from capitalguard.interfaces.telegram import text_signal_handler as tsh
-        parsed = types.SimpleNamespace(stage='READ', data={
-            'asset': 'BTCUSDT', 'side': 'LONG', 'entry': Decimal('100'), 'stop_loss': Decimal('90'),
-            'targets': [target, {'price': Decimal('120'), 'close_percent': 50}],
-            'market': 'Futures', 'order_type': 'MARKET',  # reader defaults cannot override the text
-        })
-        monkeypatch.setattr(tsh, 'read_signal_text', AsyncMock(return_value=parsed))
-        preview = await tsh.build_preview_from_text(
-            'BTCUSDT LONG Spot BREAKOUT | Entry: 100 | Stop: 90 | TP1: 110@50% | TP2: 120@50%',
-            analyst.id, 1, None,
-        )
-        assert not tsh.preview_blockers(preview)
+        from capitalguard.application.services import historical_single_truth as hs
+        from capitalguard.interfaces.telegram import historical_forwarding_handler as hf
+        from capitalguard.interfaces.telegram import text_signal_handler as tsh, unrecognized_text as ut
+
+        reply = {
+            'message_kind': 'SIGNAL', 'asset': {'value': 'BTCUSDT', 'evidence': 'BTCUSDT'},
+            'side': {'value': 'LONG', 'source': 'STATED', 'evidence': 'LONG'},
+            'entry_kind': 'SINGLE', 'entries': [{'price': '100', 'evidence': 'Entry: 100'}],
+            'stop_loss': {'value': '90', 'evidence': 'Stop: 90'},
+            'targets': [{'price': '110', 'pct': 50, 'evidence': 'TP1: 110@50%'},
+                        {'price': '120', 'pct': 50, 'evidence': 'TP2: 120@50%'}],
+            'market': {'value': 'SPOT', 'evidence': 'Spot'},
+        }
+        provider = AsyncMock(return_value=reply)
+        monkeypatch.setenv('AI_SERVICE_URL', 'https://reader.example.invalid')
+        monkeypatch.setenv('HISTORICAL_AI_ROUTING_MODE', 'SINGLE_TRUTH')
+        monkeypatch.setattr(hs, 'make_reader_call', lambda *_: provider)
+        monkeypatch.setattr(tsh, '_resolve_db_user', lambda *_: analyst)
+        send_preview = AsyncMock()
+        monkeypatch.setattr(tsh, 'send_creation_preview', send_preview)
+        historical = AsyncMock()
+        monkeypatch.setattr(hf, 'direct_historical_forward_handler', historical)
+        monkeypatch.setattr(ut, '_RATE', {})
+        raw_text = 'BTCUSDT LONG Spot BREAKOUT | Entry: 100 | Stop: 90 | TP1: 110@50% | TP2: 120@50%'
+        message = types.SimpleNamespace(text=raw_text, message_id=1, date=None)
+        update = types.SimpleNamespace(update_id=91, message=message,
+                                       effective_user=types.SimpleNamespace(id=analyst.telegram_user_id))
+        context = types.SimpleNamespace(chat_data={ut.SNAPSHOT_KEY: (91, False)})
+        await ut.reply_if_unhandled(update, context)
+        historical.assert_not_awaited()
+        send_preview.assert_awaited_once()
+        provider.assert_awaited_once()
+        assert provider.await_args.args[0] == raw_text.replace(' | ', '\n')
+        preview = send_preview.await_args.args[2]
+        assert preview['raw_text'] == raw_text and not tsh.preview_blockers(preview)
         rendered = tsh.render_preview_card(preview)
         assert 'السوق: <b>Spot</b>' in rendered and 'نوع الطلب: <b>BREAKOUT</b>' in rendered
         draft = {**tsh.seed_draft_from_preview(preview), 'token': token}
