@@ -43,6 +43,7 @@ class LiveSpotEvidenceOwner:
         self._retry_not_before = 0.0
         self._closing = False
         self._last_probe_log_outcome = None
+        self._deferred_finish = None
         # Log correlation only: not a user, provider, persisted claim or record ID.
         try:
             self._probe_log_epoch = token_hex(8)
@@ -192,14 +193,38 @@ class LiveSpotEvidenceOwner:
             return False
         return True
 
+    async def _finish_settled_observation(self):
+        deferred = self._deferred_finish
+        if deferred is None:
+            return False
+        claim, writer, trace, sequence = deferred
+        if not writer.done():
+            return False
+        # Consume once. An unconfirmed finish is still governed by the same
+        # bounded DB hold, as for an ordinary finish with the original token.
+        self._deferred_finish = None
+        if (writer.cancelled() or writer.exception() is not None
+                or not trace.write_settled() or not trace.verified_transport_settled()):
+            self._log_observation("native_spot deferred finish epoch=%s seq=%d outcome=held_unconfirmed", sequence)
+            return False
+        confirmed = await asyncio.to_thread(self._gate.finish, claim, 60)
+        self._log_observation("native_spot deferred finish epoch=%s seq=%d outcome=%s", sequence,
+                              'confirmed' if confirmed else 'unconfirmed')
+        # Do not issue a second provider observation in this scheduler tick.
+        return True
+
     async def probe_once(self, client):
         if self._closing or time.monotonic() < self._retry_not_before:
             self._report_probe("admission_closed" if self._closing else "local_retry_wait")
+            return False
+        if await self._finish_settled_observation():
             return False
         claim = await asyncio.to_thread(self._gate.claim)
         if claim is None:
             self._report_probe("claim_not_confirmed")
             return False
+        # A newly granted claim supersedes any in-memory witness from an expired hold.
+        self._deferred_finish = None
         attempts, successes, _, last_success = self._checks
         delay = 60
         # Snapshot committed identities before opening the venue connection.
@@ -228,9 +253,10 @@ class LiveSpotEvidenceOwner:
         observation_deadline = loop.time() + _OBSERVATION_SECONDS
         trace = ProbeTrace(eligible, observation_deadline=observation_deadline)
         trace_token = _ACTIVE.set(trace)
+        timeout = asyncio.timeout_at(observation_deadline)
         try:
-            observe = self._observe(client, eligible) if eligible else self._observe(client)
-            page = await asyncio.wait_for(observe, timeout=observation_deadline - loop.time())
+            async with timeout:
+                page = await (self._observe(client, eligible) if eligible else self._observe(client))
             ok = bool(page)
             result = 'page_verified' if ok else 'page_unverified'
         except websockets.InvalidStatusCode as exc:
@@ -265,8 +291,23 @@ class LiveSpotEvidenceOwner:
             # final worker report cannot race this check.
             dispatch = self._on_verified_page
             writer_settled = getattr(dispatch, 'writer_settled', None)
-            if ((dispatch is not None and (writer_settled is None or not writer_settled()))
-                    or not trace.write_settled() or not trace.verified_transport_settled()):
+            writer_pending = dispatch is not None and (writer_settled is None or not writer_settled())
+            write_confirmed, transport_closed = trace.write_settled(), trace.verified_transport_settled()
+            if writer_pending or not write_confirmed or not transport_closed:
+                # A timeout may cancel only the *await* of the shielded writer.
+                # Keep the original token and exact future only for that case;
+                # never release early on a provider or database ambiguity.
+                get_pending = getattr(dispatch, 'pending_writer', None)
+                if (timeout.expired() and writer_pending and write_confirmed and transport_closed
+                        and trace.has_verified_transport() and callable(get_pending)):
+                    writer = get_pending()
+                    if writer is not None:
+                        self._deferred_finish = (claim, writer, trace, observation)
+                self._log_observation(
+                    "native_spot settlement held epoch=%s seq=%d deadline=%s writer_pending=%s write_confirmed=%s transport_closed=%s deferred=%s",
+                    observation, timeout.expired(), writer_pending, write_confirmed, transport_closed,
+                    self._deferred_finish is not None,
+                )
                 delay = None
                 ok = False
                 result = 'observation_unconfirmed'

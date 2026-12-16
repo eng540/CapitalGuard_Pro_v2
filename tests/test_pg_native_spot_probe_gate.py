@@ -635,3 +635,91 @@ async def test_evicted_old_fences_do_not_spend_suffix_writer_deadline(gate, fact
     assert [effect['sequence'] for effect in _events(factory, rid)[2]] == [104]
     assert matched and entered == [rid, rid, rid]
     assert all(proof(item_id) == {'stage': 'FENCE_ONLY', 'fence': 10} for item_id in old_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('late_sql_uncertainty', [False, True])
+async def test_timed_out_verified_writer_settles_same_claim_then_records_ordered_partial_once(
+        gate, factory, monkeypatch, late_sql_uncertainty):
+    """No new provider I/O while a shielded transaction's completion is unknown."""
+    from threading import Event
+    from types import SimpleNamespace
+
+    from capitalguard.application.services import native_stage_b_spot_live as live
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.application.services.native_stage_b_spot_sequence import NativeSpotSequenceDispatch
+    from capitalguard.application.services.native_stage_b_spot_trace import _ACTIVE, Receipt, Write, note
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    from tests.test_pg_native_spot_sequence import _point
+    from tests.test_pg_stage_b_native_evaluator import _accept
+
+    rid = await asyncio.to_thread(_accept, factory, paper=True, targets=[
+        {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+    ])
+    dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory, factory.begin,
+                                          paper_analyst=3696045, writer_fence=gate.fences_writer)
+    owner = LiveSpotEvidenceOwner(gate, dispatch)
+    process_peer = PostgresSpotProbeGate(gate.engine)
+    release = Event()
+    pass_one = Event()
+    real_apply_sync = dispatch._apply_sync
+    count = 0
+    socket = SimpleNamespace(closed=True)
+    early = tuple(_point(n, p) for n, p in ((10, '95'), (11, '96')))
+    later = early + tuple(_point(n, p) for n, p in ((12, '99'), (13, '101'), (14, '120'), (15, '119')))
+
+    def delayed(*args):
+        real_apply_sync(*args)
+        if not pass_one.is_set():
+            pass_one.set()
+            assert release.wait(5)
+            if late_sql_uncertainty:
+                args[-1].note(Write.SQL_UNCONFIRMED)
+
+    async def observe(client, snapshot):
+        nonlocal count
+        count += 1
+        note(Receipt.VERIFIED)
+        _ACTIVE.get().mark_verified_socket(socket)
+        if count == 1:
+            await owner._apply_verified(snapshot, early)
+        else:
+            # Successive in-band transactions on the same proven series commit
+            # the cut, crossing, and target. Reapplying does not duplicate any event.
+            for _ in range(4):
+                await owner._apply_verified(snapshot, later)
+        return True
+
+    monkeypatch.setattr(dispatch, '_apply_sync', delayed)
+    monkeypatch.setattr(owner, '_observe', observe)
+    monkeypatch.setattr(live, '_OBSERVATION_SECONDS', 0.5)
+    try:
+        assert not await owner.probe_once(None)
+        assert pass_one.is_set()
+        assert owner.diagnostics()['native_spot_probe_attempts'] == 1
+        assert owner.diagnostics()['native_spot_probe_matches'] == 0
+        assert not await owner.probe_once(None)
+        assert process_peer.claim() is None and count == 1
+    finally:
+        release.set()
+        await dispatch.drain()
+    assert not await owner.probe_once(None)  # settle, don't observe in this tick
+    assert count == 1 and process_peer.claim() is None  # cooldown or ambiguous hold still applies
+    if late_sql_uncertainty:
+        with gate.engine.begin() as c:
+            assert c.execute(text('SELECT claim IS NOT NULL AND claim_expires_at > clock_timestamp() FROM native_spot_probe_gate WHERE id=1')).scalar_one()
+        return
+    with gate.engine.begin() as c:
+        assert c.execute(text('SELECT claim IS NULL AND not_before > clock_timestamp() FROM native_spot_probe_gate WHERE id=1')).scalar_one()
+        # Only advance the disposable fixture's cooldown; production uses real time.
+        c.execute(text("UPDATE native_spot_probe_gate SET not_before = clock_timestamp() - interval '1s'"))
+    monkeypatch.setattr(live, '_OBSERVATION_SECONDS', 12)
+    assert await owner.probe_once(None)
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        events = sorted(rec.events, key=lambda e: e.id)
+        assert [e.event_type for e in events] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL']
+        assert [e.event_data['sequence'] for e in events[1:]] == [13, 14, 14]
+        assert events[-1].event_data['original_close_percent'] == '50'
+        assert rec.open_size_percent == 50
