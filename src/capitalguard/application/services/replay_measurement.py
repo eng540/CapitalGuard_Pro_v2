@@ -94,11 +94,25 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
         out["result_contract"] = measurement_contract(out, market=levels.market, market_basis=levels.market_basis)
         return out
     entry_time = entry_ev[1]
-    # PR A: an explicit non-positive or non-finite price is malformed input, never a missing value
-    # filled from the plan; a non-numeric (unparseable) value is missing and takes the named fallback.
+    # PR A: only ABSENT data (None/empty) takes the planned-level fallback. A supplied value that is
+    # non-positive, non-finite or unparseable is malformed input: INVALID_VALUE, never measured P&L/R.
     def _bad_price(p: Decimal | None) -> bool:
         return p is not None and (not p.is_finite() or p <= 0)
-    invalid_price_seen = _bad_price(entry_ev[2])
+
+    def _malformed_price(value: Any) -> bool:
+        if value is None or value == "":
+            return False
+        try:
+            Decimal(str(value).replace(",", ""))
+            return False
+        except Exception:  # noqa: BLE001 - supplied but unparseable is malformed, not missing
+            return True
+
+    malformed_price_seen = any(
+        _malformed_price(_ev(e, "price"))
+        for e in events
+        if str(_ev(e, "type") or "").upper().startswith(("TP", "SL", "ENTRY", "ACTIVATED", "STOP")))
+    invalid_price_seen = _bad_price(entry_ev[2]) or malformed_price_seen
     entry_price = entry_ev[2] if entry_ev[2] is not None else levels.entry
     hits: dict[int, tuple[datetime | None, Decimal | None]] = {}
     stop_ev = None

@@ -425,9 +425,11 @@ def test_entry_and_exit_boundary_matrix_missing_fallback_vs_malformed():
     # missing exit price: legitimate named fallback to the planned level, still measured
     c = measure(L(), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, None)])["result_contract"]
     assert c["availability"] == "MEASURED" and c["value"] == "10.00"
-    # non-numeric (unparseable) price: the missing path, planned fallback
+    # supplied but unparseable entry or exit: malformed, INVALID_VALUE, never measured
     c = measure(L(), [ev("ACTIVATED", 0, "abc"), ev("TP1", 5, "110")])["result_contract"]
-    assert c["availability"] == "MEASURED" and c["value"] == "10.00"
+    assert c["availability"] == "INVALID_VALUE" and c["value"] is None
+    c = measure(L(), [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "abc")])["result_contract"]
+    assert c["availability"] == "INVALID_VALUE" and c["value"] is None
     # explicit zero / negative / non-finite entry: malformed, never a measured value
     for bad in ("0", "-100", "Infinity"):
         c = measure(L(), [ev("ACTIVATED", 0, bad), ev("TP1", 5, "110")])["result_contract"]
@@ -446,3 +448,9 @@ def test_invalid_exit_price_at_the_actual_attach_consumer():
     F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "0")], {}, "COMPLETED", T)
     c = item["measurement"]["result_contract"]
     assert c["availability"] == "INVALID_VALUE" and c["value"] is None and c["denominator"] == 0
+    item = {}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, "abc")], {}, "COMPLETED", T)
+    assert item["measurement"]["result_contract"]["availability"] == "INVALID_VALUE"
+    item = {}
+    F._attach_measurement(item, sig, [ev("ACTIVATED", 0, "100"), ev("TP1", 5, None)], {}, "COMPLETED", T)
+    assert item["measurement"]["result_contract"]["availability"] == "MEASURED"  # absent price: planned fallback
