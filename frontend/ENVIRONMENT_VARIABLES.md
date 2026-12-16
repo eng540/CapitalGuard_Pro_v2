@@ -27,7 +27,7 @@ For the Core-owned live read models and audited Web commands, set the same rotat
 
 `CAPITALGUARD_ENABLE_LEGACY_OAUTH` remains disabled by default. Do not enable it on Railway unless a separately configured, real OAuth provider is introduced and reviewed.
 
-The Mini App must be configured in BotFather with the final HTTPS Railway domain or custom domain. A normal browser intentionally receives a prompt to open the application through the CapitalGuard bot.
+For the private owner menu on the existing bot, set `TELEGRAM_WEB_APP_URL` to the final HTTPS Web origin and `TELEGRAM_WEB_APP_OWNER_CHAT_ID` to the owner's existing private chat ID, on **Core only**. On startup Core checks the private chat, updates only its Menu button if needed, and verifies the result with `getChatMenuButton`. Look for `telegram_owner_web_app_menu verified`, then open **Open CapitalGuard Web** in that private Telegram chat. These settings do not change the webhook, public menus, inline creator/portfolio buttons, BotFather short-name links, or the signed authentication flow. Leave both unset to skip reconciliation; that does not clear a previously set Telegram button. A normal browser intentionally receives a prompt to open the application through Telegram.
 
 ## Vercel
 

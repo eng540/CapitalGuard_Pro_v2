@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     TELEGRAM_BOT_TOKEN: str | None = None
     TELEGRAM_CHAT_ID: str | None = None
     TELEGRAM_WEBHOOK_URL: str | None = None
+    TELEGRAM_WEB_APP_URL: str | None = None
+    TELEGRAM_WEB_APP_OWNER_CHAT_ID: int | None = Field(default=None, gt=0)
     TELEGRAM_WEBHOOK_SECRET: str | None = None
     TELEGRAM_CHANNEL_INVITE_LINK: str | None = None
     TELEGRAM_ADMIN_CHAT_ID: str | None = None
