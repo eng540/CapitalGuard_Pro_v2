@@ -44,6 +44,10 @@ import httpx
 from capitalguard.config import settings
 
 logger = logging.getLogger(__name__)
+# Cycle-level backup lines must reach the Railway-visible uvicorn error logger (the same pattern
+# as the q9 cycle log); this module's own INFO lines never surface there, which hid a successful
+# delivery tonight. Delivery/backup logic is unchanged - only the sink these lines use.
+cycle_log = logging.getLogger("uvicorn.error.capitalguard.backup")
 
 # ✅ BUG-B1 FIX: لا شيء على مستوى الوحدة — المجلد يُنشأ فقط عند الحاجة
 BACKUP_DIR = Path("backups")
@@ -369,7 +373,7 @@ class BackupService:
             raise
 
         file_size = backup_path.stat().st_size
-        logger.info(
+        cycle_log.info(
             f"✅ Backup created: {backup_path.name} "
             f"({file_size / 1024 / 1024:.1f} MB)"
         )
@@ -381,7 +385,7 @@ class BackupService:
             gz_path = await asyncio.to_thread(_gzip_backup, backup_path)
             if _generated_dump_major(str(gz_path)) == major:
                 backup_path.unlink(missing_ok=True)
-                logger.info(
+                cycle_log.info(
                     f"✅ Backup compressed: {gz_path.name} "
                     f"({gz_path.stat().st_size / 1024 / 1024:.1f} MB)"
                 )
@@ -511,7 +515,7 @@ class BackupService:
                 )
 
             if response.status_code == 200:
-                logger.info(f"✅ Backup sent to Telegram admin (chat_id={admin_id})")
+                cycle_log.info(f"✅ Backup sent to Telegram admin (chat_id={admin_id})")
                 return True
             else:
                 logger.error("Telegram send failed: HTTP %s", response.status_code)
@@ -543,7 +547,7 @@ async def _notify_admin(token: str, admin_id: str, text: str) -> None:
 async def run_backup_cycle(token: str, admin_id: str) -> None:
     """One scheduled backup. F-73: a backup that was created but NOT delivered (over the Telegram size limit or a
     network error), or that failed, now tells the admin in plain text instead of only writing a log line."""
-    logger.info("auto_backup_loop: Starting scheduled backup...")
+    cycle_log.info("auto_backup_loop: Starting scheduled backup...")
     try:
         backup_path = await BackupService.create_backup()
         sent = await BackupService.send_backup_to_telegram(
@@ -575,7 +579,7 @@ async def auto_backup_loop() -> None:
         )
         return
 
-    logger.info("auto_backup_loop: started — first backup in %d minutes.", INITIAL_BACKUP_DELAY_SECONDS // 60)
+    cycle_log.info("auto_backup_loop: started — first backup in %d minutes.", INITIAL_BACKUP_DELAY_SECONDS // 60)
 
     delay = INITIAL_BACKUP_DELAY_SECONDS
     while True:
