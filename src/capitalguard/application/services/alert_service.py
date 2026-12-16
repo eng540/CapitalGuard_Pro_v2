@@ -242,6 +242,8 @@ class AlertService:
         self._patch_seq: int = 0
         self._recent_patches: Dict[Any, Any] = {}  # (item_type, id) -> (seq, Decimal stop)
         self._inflight_reads: List[int] = []
+        self._index_read_ticket = 0
+        self._index_applied_read_ticket = 0
         self._workers_started: int = 0
         self._workers_cleaned: int = 0
         # Set when a post-commit index rebuild could not be scheduled (loop not running yet or already closed).
@@ -1493,26 +1495,35 @@ class AlertService:
 
     async def build_triggers_index(self) -> bool:
         log.info("AlertService: Building triggers index from DB...")
-        with self._diag_lock:
-            seq0 = self._patch_seq
-            self._inflight_reads.append(seq0)
-        try:
-            return await self._build_triggers_index_inner(seq0)
-        finally:
-            with self._diag_lock:
-                self._inflight_reads.remove(seq0)
-                floor = min(self._inflight_reads) if self._inflight_reads else None
-                self._recent_patches = {
-                    k: v for k, v in self._recent_patches.items() if floor is not None and v[0] > floor
-                }
+        return await self._rebuild_index_from_committed_rows()
 
     async def build_triggers_index_preserving_state(self) -> bool:
-        """Same read and swap as build_triggers_index, but the strategy engine's running per-item state is kept."""
+        """Same read and swap, preserving the strategy engine's per-item state."""
+        return await self._rebuild_index_from_committed_rows(preserve_engine_state=True)
+
+    async def _rebuild_index_from_committed_rows(self, preserve_engine_state=False) -> bool:
         with self._diag_lock:
             seq0 = self._patch_seq
             self._inflight_reads.append(seq0)
+            self._index_read_ticket += 1
+            read_ticket = self._index_read_ticket
         try:
-            return await self._build_triggers_index_inner(seq0, True)
+            # The effect-causing symbol still waits for a fresh index before
+            # judging its next tick. Synchronous SQL and dictionary building
+            # must not park the reader and every other symbol's workers.
+            new_index = await asyncio.to_thread(self._read_trigger_index)
+            if new_index is None:
+                return False
+            if self._triggers_lock is not None:
+                async with self._triggers_lock:
+                    applied = self._apply_new_index(new_index, seq0, preserve_engine_state, read_ticket=read_ticket)
+            else:
+                with self._sync_lock:
+                    applied = self._apply_new_index(new_index, seq0, preserve_engine_state, read_ticket=read_ticket)
+            if applied is not False:
+                log.info("AlertService: index built: %d symbols, %d triggers.",
+                         len(new_index), sum(len(v) for v in new_index.values()))
+            return True  # a newer successfully applied read also satisfies this refresh
         finally:
             with self._diag_lock:
                 self._inflight_reads.remove(seq0)
@@ -1521,14 +1532,14 @@ class AlertService:
                     k: v for k, v in self._recent_patches.items() if floor is not None and v[0] > floor
                 }
 
-    async def _build_triggers_index_inner(self, seq0: int, preserve_engine_state: bool = False) -> bool:
+    def _read_trigger_index(self):
         try:
+            # This UoW is opened, queried and closed in the executor thread.
             with session_scope() as session:
                 items = self.repo.list_all_active_triggers_data(session)
-        except Exception as _e:
-            log.error("Failed reading triggers from DB. (%s)", type(_e).__name__)
-            return False
-
+        except Exception as exc:
+            log.error("Failed reading triggers from DB. (%s)", type(exc).__name__)
+            return None
         new_index: Dict[str, List[Dict[str, Any]]] = {}
         for d in items:
             if not d:
@@ -1539,27 +1550,18 @@ class AlertService:
                     continue
                 key = f"{asset.upper()}:{index_market(d.get('market', 'Futures'))}"
                 new_index.setdefault(key, []).append(d)
-            except Exception as _e:
-                log.error("Failed to process trigger item: %s (%s)", d.get("id"), type(_e).__name__)
-
-        if self._triggers_lock is not None:
-            async with self._triggers_lock:
-                self._apply_new_index(new_index, seq0, preserve_engine_state)
-        else:
-            with self._sync_lock:
-                self._apply_new_index(new_index, seq0, preserve_engine_state)
-
-        total = sum(len(v) for v in new_index.values())
-        log.info(
-            "AlertService: index built — %d symbols, %d triggers.",
-            len(new_index), total,
-        )
-        return True
+            except Exception as exc:
+                log.error("Failed to process trigger item: %s (%s)", d.get("id"), type(exc).__name__)
+        return new_index
 
     def _apply_new_index(self, new_index: Dict, read_started_seq: Optional[int] = None,
-                         preserve_engine_state: bool = False) -> None:
+                         preserve_engine_state: bool = False, *, read_ticket: Optional[int] = None):
         now = time.monotonic()
         with self._diag_lock:
+            if read_ticket is not None:
+                if read_ticket < self._index_applied_read_ticket:
+                    return False  # do not let a parked read overwrite a newer snapshot
+                self._index_applied_read_ticket = read_ticket
             # A stop edit that committed (and was patched) after this rebuild started reading may be missing from
             # the rows it read. Re-apply the latest such patch per item; the swap and the re-apply are atomic with
             # respect to apply_committed_stop (same lock), so no edit falls between the old and the new dict.
