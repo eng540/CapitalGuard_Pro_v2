@@ -123,10 +123,23 @@ def note_activation(exact_touch):
 _TIMED_EFFECTS = ContextVar('native_spot_timed_effects', default=None)
 
 
+def effect_timing_ns():
+    try:
+        return time.monotonic_ns()
+    except Exception:
+        return None  # clock sampling is not a prerequisite for the market or writer
+
+
 def note_timed_effect(kind, observation):
     staged = _TIMED_EFFECTS.get()
-    if staged is not None:
-        staged.append((kind, observation.sequence, observation.venue_ts_us, time.monotonic_ns()))
+    if staged is None:
+        return
+    try:
+        stamp = effect_timing_ns()
+        if stamp is not None:
+            staged.append((kind, observation.sequence, observation.venue_ts_us, stamp))
+    except Exception:
+        return  # do not turn a diagnostic sample failure into a ledger rollback
 
 
 @contextmanager
@@ -141,7 +154,10 @@ def timed_effect_savepoint():
     token = _TIMED_EFFECTS.set(child)
     try:
         yield
-        parent.extend(child)
+        try:
+            parent.extend(child)
+        except Exception:
+            child.clear()  # the savepoint succeeded even if diagnostics could not advance
     finally:
         _TIMED_EFFECTS.reset(token)
 
@@ -155,13 +171,18 @@ def timed_effect_write_scope(write_scope, item_id):
         return
     captured = []
     token = _TIMED_EFFECTS.set(captured)
-    apply_start = time.monotonic_ns()
+    apply_start = effect_timing_ns()
     try:
         with write_scope() as session:
             yield session
-        if captured:
+        if captured and apply_start is not None:
             # The scope exited normally, after its existing commit. A raised
             # or ambiguous commit does not emit a committed timing sample.
-            trace.committed_effects.append((item_id, apply_start, time.monotonic_ns(), tuple(captured)))
+            try:
+                committed_at = effect_timing_ns()
+                if committed_at is not None:
+                    trace.committed_effects.append((item_id, apply_start, committed_at, tuple(captured)))
+            except Exception:
+                captured.clear()  # the successful write scope remains successful
     finally:
         _TIMED_EFFECTS.reset(token)

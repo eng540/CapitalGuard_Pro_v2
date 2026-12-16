@@ -1043,3 +1043,59 @@ def test_effect_timing_does_not_emit_rolled_back_or_unconfirmed_samples():
         assert [(kind, sequence) for kind, sequence, _, _ in effects] == [('ACTIVATED', 12)]
     finally:
         _ACTIVE.reset(token)
+
+
+async def test_timing_emitter_cannot_mask_original_writer_error(monkeypatch):
+    dispatch = Dispatch()
+    failure = RuntimeError('original writer settlement error')
+
+    async def failed_apply(*args, **kwargs):
+        raise failure
+
+    def failed_log(_trace):
+        raise OSError('unavailable timing emitter')
+
+    owner = live.LiveSpotEvidenceOwner(Gate(held=False), dispatch)
+    owner._spool.append(_captured_row())
+    owner._capture_qualified = True
+    owner._page_event.set()
+    monkeypatch.setattr(dispatch, 'apply', failed_apply)
+    monkeypatch.setattr(owner, '_log_committed_timing', failed_log)
+    with pytest.raises(RuntimeError) as exc:
+        await owner._writer_loop()
+    assert exc.value is failure
+    assert not owner._writer_safe_to_finish
+    assert owner._effect_timing_log_failures == 1
+
+
+def test_timing_clock_failure_before_commit_does_not_stop_write(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from capitalguard.application.services import native_stage_b_spot_trace as trace
+
+    def unavailable_clock():
+        raise OSError('timing clock unavailable')
+
+    committed = []
+
+    @contextmanager
+    def write():
+        yield object()
+        committed.append(True)
+
+    stamps = iter((1, None, 3))
+
+    def sampled_clock():
+        stamp = next(stamps)
+        return stamp if stamp is not None else unavailable_clock()
+
+    context = trace.ProbeTrace(((71, 'fixture'),), batch_start_ns=1)
+    token = trace._ACTIVE.set(context)
+    try:
+        monkeypatch.setattr(trace.time, 'monotonic_ns', sampled_clock)
+        with trace.timed_effect_write_scope(write, 71):
+            trace.note_timed_effect('ACTIVATED', SimpleNamespace(sequence=12, venue_ts_us=EPOCH + 12))
+        assert committed == [True]
+        assert context.committed_effects == []
+    finally:
+        trace._ACTIVE.reset(token)

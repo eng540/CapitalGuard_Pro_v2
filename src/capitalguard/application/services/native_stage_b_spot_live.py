@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
 from capitalguard.application.services.native_stage_b_recovery import StageBSeries
 from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
-from capitalguard.application.services.native_stage_b_spot_trace import _ACTIVE, Coverage, ProbeTrace, Receipt, note
+from capitalguard.application.services.native_stage_b_spot_trace import _ACTIVE, Coverage, ProbeTrace, Receipt, effect_timing_ns, note
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 
@@ -430,7 +430,7 @@ class LiveSpotEvidenceOwner:
         self._last_live_id = row['id']
         self._last_live_at = time.monotonic()
         receipt, _ = self._receipt_by_sequence.get(row['id'], (None, None))
-        self._receipt_by_sequence[row['id']] = (receipt, time.monotonic_ns())
+        self._receipt_by_sequence[row['id']] = (receipt, effect_timing_ns())
         while len(self._spool) > _SPOOL_MAX_ROWS:
             old = self._spool.popleft()
             self._receipt_by_sequence.pop(old['id'], None)
@@ -548,7 +548,7 @@ class LiveSpotEvidenceOwner:
         async with websockets.connect(WS, open_timeout=5, close_timeout=1, max_size=4096, max_queue=16) as ws:
             while not self._closing:
                 packet = await asyncio.wait_for(ws.recv(), timeout=_STREAM_STALL_SECONDS)
-                received_ns = time.monotonic_ns()
+                received_ns = effect_timing_ns()
                 payload = json.loads(packet)
                 if not source.observe_stream_trade(payload, generation=generation, time_unit='us'):
                     return
@@ -756,7 +756,7 @@ class LiveSpotEvidenceOwner:
         # Only committed effects, never per input row or pre-commit SQL. A
         # REST-recovered or evicted receipt stays unknown, not time zero.
         def elapsed(start, end):
-            return '-' if start is None or end < start else f'{(end - start) / 1_000_000:.3f}'
+            return '-' if start is None or end is None or end < start else f'{(end - start) / 1_000_000:.3f}'
 
         for item, applying, committed, effects in trace.committed_effects:
             for kind, sequence, venue_us, staged in effects:
@@ -835,7 +835,7 @@ class LiveSpotEvidenceOwner:
                 # The existing locked writer checks each exact original fence and
                 # its durable checkpoint on every retry. No dangling queue item
                 # can be lost while the executor awaits commit.
-                batch_start_ns = time.monotonic_ns()
+                batch_start_ns = effect_timing_ns()
                 page = (self._spool[-1]['id'], tuple(self._spool))
                 points = await asyncio.to_thread(verified_sequence_points, 'BTCUSDT', page)
                 if not points or self._capture_overflow:
@@ -856,7 +856,12 @@ class LiveSpotEvidenceOwner:
                         verify_owner = self._writer_safe_to_finish and trace.fence_refused()
                     finally:
                         _ACTIVE.reset(context)
-                        self._log_committed_timing(trace)
+                        try:
+                            self._log_committed_timing(trace)
+                        except Exception:
+                            # Any emitter/formatting failure must also leave
+                            # the original writer outcome (or error) intact.
+                            self._effect_timing_log_failures = min(2**31 - 1, self._effect_timing_log_failures + 1)
                     if not self._writer_safe_to_finish:
                         raise _WriterSettlementUnconfirmed()
                     if verify_owner or not trace.followup_needed():
