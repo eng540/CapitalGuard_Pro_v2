@@ -117,3 +117,32 @@ def test_restore_inflates_gzip_and_cleans_tmp(monkeypatch, tmp_path):
     fed = seen["cmd"][-1]
     assert fed.endswith(".sql") and not fed.endswith(".gz")
     assert not Path(fed).exists()  # temp inflate removed
+
+
+def test_restore_upload_suffix_acceptance():
+    from capitalguard.interfaces.telegram.admin_commands import _restore_upload_suffix, _RESTORE_TMP_RE
+
+    assert _restore_upload_suffix("backup_pg_20261216_003034.sql.gz") == ".sql.gz"
+    assert _restore_upload_suffix("backup_pg_20261216_003034.sql") == ".sql"
+    assert _restore_upload_suffix("dump.gz") is None
+    assert _restore_upload_suffix("dump.sql.gz.exe") is None
+    assert _restore_upload_suffix(None) is None
+    assert _restore_upload_suffix(123) is None
+    hexid = "a" * 32
+    assert _RESTORE_TMP_RE.match(f"backups/restore_{hexid}.sql")
+    assert _RESTORE_TMP_RE.match(f"backups/restore_{hexid}.sql.gz")
+    assert not _RESTORE_TMP_RE.match(f"backups/restore_{hexid}.gz")
+    assert not _RESTORE_TMP_RE.match(f"backups/restore_{hexid}.sql.gz.bak")
+    assert not _RESTORE_TMP_RE.match("other/restore_" + hexid + ".sql")
+
+
+def test_restore_upload_filter_matches_only_restore_dumps():
+    from types import SimpleNamespace
+    from capitalguard.interfaces.telegram.admin_commands import _RestoreDumpUploadFilter
+
+    f = _RestoreDumpUploadFilter()
+    assert f.filter(SimpleNamespace(document=SimpleNamespace(file_name="x.sql"))) is True
+    assert f.filter(SimpleNamespace(document=SimpleNamespace(file_name="x.sql.gz"))) is True
+    assert f.filter(SimpleNamespace(document=SimpleNamespace(file_name="x.gz"))) is False
+    assert f.filter(SimpleNamespace(document=SimpleNamespace(file_name="x.pdf"))) is False
+    assert f.filter(SimpleNamespace(document=None)) is False

@@ -390,6 +390,9 @@ class BackupService:
                 gz_path.unlink(missing_ok=True)
                 logger.warning("compressed backup header mismatch; keeping plain dump")
         except Exception as gz_exc:  # noqa: BLE001
+            # A partial .gz must never linger: cleanup counts it, and a corrupt container
+            # must not reach the restore acceptance checks.
+            backup_path.with_name(backup_path.name + ".gz").unlink(missing_ok=True)
             logger.warning("backup compression skipped (%s)", type(gz_exc).__name__)
 
         # ✅ BUG-B4 FIX: تنظيف النسخ القديمة

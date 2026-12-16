@@ -1,4 +1,5 @@
 """The real restore service, using only self-generated data on a disposable PG cluster."""
+import gzip
 import os
 from pathlib import Path
 import re
@@ -77,8 +78,11 @@ async def test_generated_clean_dump_restores_and_sql_error_rolls_back(databases,
         clean = Path(await backup.BackupService.create_backup())
         assert backup.is_pg_dump(str(clean)) and clean.stat().st_size > 0
         assert backup._generated_dump_major(str(clean)) == major
+        # F-84: the delivered backup may be the gzip container of the same plain dump;
+        # derived fixtures are built from the plain bytes either way.
+        clean_plain = gzip.open(clean, 'rb').read() if str(clean).endswith('.gz') else clean.read_bytes()
         invalid = tmp_path / 'generated-with-synthetic-error.sql'
-        invalid.write_bytes(clean.read_bytes() + b'\nSELECT missing_synthetic_column FROM public.proof;\n')
+        invalid.write_bytes(clean_plain + b'\nSELECT missing_synthetic_column FROM public.proof;\n')
         monkeypatch.setattr(backup.settings, 'DATABASE_URL', target.render_as_string(hide_password=False))
 
         with pytest.raises(backup.BackupError, match='^psql restore failed$') as error:
@@ -92,7 +96,7 @@ async def test_generated_clean_dump_restores_and_sql_error_rolls_back(databases,
         incompatible = tmp_path / 'generated-with-alternate-header.sql'
         other_major = 18 if major == 15 else 15
         incompatible.write_bytes(re.sub(rb'(-- Dumped (?:from database|by pg_dump) version )\d+\.\d+',
-                                      lambda m: m[1] + f'{other_major}.0'.encode(), clean.read_bytes(), count=2))
+                                      lambda m: m[1] + f'{other_major}.0'.encode(), clean_plain, count=2))
         with pytest.raises(backup.BackupError, match='does not match target PostgreSQL version'):
             await backup.BackupService.restore_backup(str(incompatible))
         # A moving endpoint between the read and restore must still fail on the
