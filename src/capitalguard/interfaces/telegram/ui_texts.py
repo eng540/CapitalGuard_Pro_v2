@@ -414,7 +414,8 @@ _PRE_ENTRY_TERMINAL_EVENTS = frozenset({'PENDING_CANCELLED', 'INVALIDATED', 'REV
 def _terminal_event_sort_key(event):
     ts = _get_attr(event, 'event_timestamp')
     if isinstance(ts, datetime):
-        ts = ts.replace(tzinfo=None)
+        # Recorded timestamps are UTC; normalize an aware value before the naive comparison.
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None) if ts.tzinfo is not None else ts
     else:
         ts = datetime.min
     return (ts, _get_attr(event, 'id') or 0)
@@ -422,53 +423,100 @@ def _terminal_event_sort_key(event):
 
 _TERMS_EDIT_EVENTS = frozenset({'TP_UPDATED', 'SOURCE_TARGETS_UPDATED'})
 
-
-def _price_close(a, b) -> bool:
-    """Recorded hit prices are configured trigger levels: UserTrade keeps the string, a
-    Recommendation serializes through float (lifecycle_service._stage_recommendation_target), so a
-    genuine high-precision match can drift. Compare with a small relative tolerance; an unparseable
-    side is never a match."""
-    if a is None or b is None:
-        return False
-    diff = abs(a - b)
-    return diff <= max(Decimal('0.00000001'), abs(b) * Decimal('0.000000000001'))
+# The only actual immutable revision evidence on the mutable Recommendation routes
+# (recommendation_audit_evidence.py): the lifecycle owner records RECOMMENDATION_AUDIT_ELIGIBLE
+# (revision 1, initial terms) and RECOMMENDATION_AUDIT_AMENDED (one per recorded amendment) with
+# the exact terms in the payload. The TP_UPDATED marker itself carries no terms.
+_REVISION_EVENTS = frozenset({'RECOMMENDATION_AUDIT_ELIGIBLE', 'RECOMMENDATION_AUDIT_AMENDED'})
 
 
-def _hit_matches_target(event, target) -> bool:
-    hit_price = _to_decimal((getattr(event, 'event_data', None) or {}).get('price'), default=None)
+def _target_price(target):
     raw = target.get('price') if isinstance(target, dict) else getattr(target, 'price', None)
     raw = getattr(raw, 'value', raw)  # unwrap a domain Price value object
-    return _price_close(hit_price, _to_decimal(raw, default=None))
+    return _to_decimal(raw, default=None)
+
+
+def _target_share(target):
+    raw = (target.get('close_percent', 0) if isinstance(target, dict)
+           else getattr(target, 'close_percent', 0))
+    return _to_decimal(raw, default=None)
+
+
+def _hit_matches_term(event, term_price) -> bool:
+    """Bind a recorded hit to a terms price. Exact-text producers match exactly: the personal
+    UserTrade writer records str(price) (lifecycle_service.process_user_trade_tp_hit_event). The
+    one demonstrated lossy producer is the Recommendation TP hit, serialized through float
+    (lifecycle_service._stage_recommendation_target), so only a float payload gets the small
+    relative tolerance. An unparseable side is never a match."""
+    raw = (getattr(event, 'event_data', None) or {}).get('price')
+    if raw is None or term_price is None:
+        return False
+    hit = _to_decimal(raw, default=None)
+    if hit is None:
+        return False
+    if isinstance(raw, float):  # the demonstrated float-serialization producer only
+        return abs(hit - term_price) <= max(Decimal('0.00000001'), abs(term_price) * Decimal('0.000000000001'))
+    return hit == term_price
+
+
+def _same_terms(revision_targets, current_targets) -> bool:
+    """The recorded revision terms must BE the current terms - every price and every share. A
+    share change at unchanged prices is a different revision and proves nothing."""
+    if not isinstance(revision_targets, (list, tuple)) or len(revision_targets) != len(current_targets):
+        return False
+    for recorded, current in zip(revision_targets, current_targets):
+        rp, cp = _target_price(recorded), _target_price(current)
+        rs, cs = _target_share(recorded), _target_share(current)
+        if rp is None or cp is None or rs is None or cs is None or rp != cp or rs != cs:
+            return False
+    return True
 
 
 def _close_reason_of(rec) -> str | None:
     """The recorded reason the trade ended: from the LAST terminal event (SL_HIT / FINAL_CLOSE) in
     actual recorded order only. Partial target hits are never a close reason; 'all targets' is said
     only with recorded completion evidence in the FINAL_CLOSE payload; anything undocumented stays
-    undeclared (None) - never guessed from priority or substrings."""
+    undeclared (None) - never guessed from priority or substrings.
+
+    Corroboration for the all-targets claim is evaluated as of the terminal event, never including
+    later evidence, and only when the recorded order is reliable (every event dated). Mutable
+    linked/ordinary Recommendation routes claim it ONLY on actual immutable revision evidence: the
+    newest recorded audit revision's exact terms must be the current terms and every current target
+    needs a price-bound hit recorded after that revision and no later than the terminal. Unlinked
+    personal terms are immutable (no writer edits them), so every current target needs its own
+    exactly-bound documented hit. Anything short of that keeps the measured value and withholds
+    the claim."""
     targets = getattr(rec, 'targets', None)
-    t_list = targets.values if hasattr(targets, 'values') else (targets or [])
+    t_list = list(targets.values if hasattr(targets, 'values') else (targets or []))
     final_index = len(t_list)
     events = sorted((getattr(rec, 'events', None) or ()), key=_terminal_event_sort_key)
     reason = None
-    final_target_hit = False
     saw_terminal = False
     hits: dict[int, object] = {}
+    frozen_hits: dict[int, object] = {}  # corroboration as of the first terminal, never after it
+    frozen = False
     last_edit_key = None
+    last_revision = None  # (sort key, recorded terms targets) of the newest audit revision event
+    unreliable_order = any(not isinstance(_get_attr(e, 'event_timestamp'), datetime) for e in events)
     for event in events:
         etype = str(_get_attr(event, 'event_type') or '').upper()
+        if etype in _TERMS_EDIT_EVENTS and frozen:
+            continue  # evidence after the first terminal never contributes
         if etype in _TERMS_EDIT_EVENTS:
-            last_edit_key = _terminal_event_sort_key(event)  # terms mutated: hits must postdate this
-            final_target_hit = False
+            last_edit_key = _terminal_event_sort_key(event)  # terms mutated: earlier hits prove nothing
             hits = {}
+            continue
+        if etype in _REVISION_EVENTS and frozen:
+            continue
+        if etype in _REVISION_EVENTS:
+            terms = (getattr(event, 'event_data', None) or {}).get('terms') or {}
+            last_revision = (_terminal_event_sort_key(event), terms.get('targets'))
             continue
         tp_match = re.fullmatch(r'TP(\d+)_HIT', etype)
         if tp_match and final_index:
             idx = int(tp_match.group(1))
-            if 1 <= idx <= final_index and _hit_matches_target(event, t_list[idx - 1]):
-                hits[idx] = event  # price-bound to the CURRENT terms (and post-edit by reset above)
-                if idx == final_index:
-                    final_target_hit = True
+            if 1 <= idx <= final_index:
+                hits[idx] = event  # price binding happens against the chosen terms source below
         if etype == 'SL_HIT':
             saw_terminal = True
             reason = 'STOP'
@@ -494,7 +542,7 @@ def _close_reason_of(rec) -> str | None:
             # AUTO_FINAL/PROFIT_STOP_HIT/TIME_BASED_CLOSE and persists them with mode MANUAL);
             # a MANUAL mode without a recorded reason claims nothing. No guessing.
             if recorded in ('TP_HIT', 'AUTO_CLOSE_FINAL_TP', 'AUTO_FINAL'):
-                reason = 'TARGETS'  # candidate: gated on full current-terms proof after the loop
+                reason = 'TARGETS'  # candidate: gated on the proof below, never the payload alone
             elif recorded == 'SL_HIT':
                 reason = 'STOP'
             elif recorded in ('MANUAL_CLOSE', 'MANUAL', 'MANUAL_PRICE', 'CLOSE'):
@@ -503,16 +551,36 @@ def _close_reason_of(rec) -> str | None:
                 # automatic without an approved display name (PARTIAL_FINAL / PROFIT_STOP_HIT /
                 # TIME_BASED_CLOSE), unknown reasons, and bare modes: nothing declared
                 reason = None
-    # Full current-terms proof: with no terms edit on record, the price-bound final hit suffices.
-    # After ANY terms edit, every current target must have a post-edit, price-bound hit - the final
-    # hit alone never proves earlier targets or the current revision (independent review on
-    # 4828aa3e). Where that cannot be established the claim is withheld, the value still shows.
-    targets_proven = (final_target_hit if last_edit_key is None
-                      else final_target_hit and len(hits) == final_index and final_index > 0)
-    if reason == 'TARGETS' and not targets_proven:
-        reason = None  # the completion claim needs full current-terms proof, never the payload alone
+        if etype in ('SL_HIT', 'MANUAL_CLOSE', 'SOURCE_CLOSED', 'RETRO_SETTLED', 'FINAL_CLOSE') and not frozen:
+            frozen_hits = dict(hits)  # the FIRST documented terminal freezes the evidence; nothing after contributes
+            frozen = True
+    proof_hits = frozen_hits if frozen else hits
     personal_family = (getattr(rec, 'record_family', None) == 'USER_TRADE'
                        or hasattr(rec, 'close_price') or hasattr(rec, 'final_pnl_percentage'))
+    targets_proven = False
+    if final_index and not unreliable_order:
+        if personal_family:
+            # Unlinked personal terms are immutable; a recorded edit marker means a linked/managed
+            # route - mutable, so the claim is withheld entirely. Otherwise every current target
+            # needs its own documented hit, bound exactly, no later than the terminal.
+            targets_proven = last_edit_key is None and all(
+                idx in proof_hits and _hit_matches_term(proof_hits[idx], _target_price(t_list[idx - 1]))
+                for idx in range(1, final_index + 1))
+        elif last_revision is not None and _same_terms(last_revision[1], t_list):
+            # Mutable Recommendation-family route with actual immutable revision evidence whose
+            # recorded terms ARE the current terms: every current target needs a price-bound hit
+            # recorded after that revision and no later than the terminal. After an edit this
+            # proof does not exist (the producers deduplicate TP*_HIT by type, so a hit is never
+            # re-recorded), and a marker with matching prices alone never binds a hit to a terms
+            # revision (independent review on d0903a28) - the claim is withheld, the value shows.
+            revision_key, revision_targets = last_revision
+            targets_proven = all(
+                idx in proof_hits
+                and _terminal_event_sort_key(proof_hits[idx]) > revision_key
+                and _hit_matches_term(proof_hits[idx], _target_price(revision_targets[idx - 1]))
+                for idx in range(1, final_index + 1))
+    if reason == 'TARGETS' and not targets_proven:
+        reason = None  # the completion claim needs the record's own proof, never the payload alone
     if reason is None and targets_proven and not saw_terminal and personal_family:
         status = str(getattr(getattr(rec, 'status', None), 'value', getattr(rec, 'status', '')) or '').upper()
         if status == 'CLOSED':

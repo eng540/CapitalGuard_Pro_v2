@@ -173,6 +173,15 @@ def _ev(event_type, minutes, data=None, eid=None):
                            event_data=data or {}, id=eid)
 
 
+def _rev(targets, minutes, kind="RECOMMENDATION_AUDIT_ELIGIBLE"):
+    # actual immutable revision evidence shape (recommendation_audit_evidence.py): exact terms
+    return _ev(kind, minutes, {"schema": 1, "terms": {"targets": targets}})
+
+
+def _orm_rev(targets, minutes, kind="RECOMMENDATION_AUDIT_ELIGIBLE"):
+    return _orm_event(kind, minutes, {"schema": 1, "terms": {"targets": targets}})
+
+
 def _dashboard(rec):
     from capitalguard.interfaces.telegram.ui_texts import _build_status_dashboard
     return _build_status_dashboard(rec)
@@ -192,7 +201,7 @@ def test_close_reason_partial_target_then_stop_is_stop():
 
 
 def test_close_reason_documented_targets_completion_only():
-    rec = _closed_rec(events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+    rec = _closed_rec(events=[_rev([{"price": "110", "close_percent": 50}], -1), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
                               _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
     bare = _closed_rec(events=[_ev("FINAL_CLOSE", 9, {"mode": "AUTO"})])  # no documented reason
@@ -295,7 +304,7 @@ def test_targets_claim_requires_the_records_own_final_target_hit():
     # corroborated fixture: TP2 (final) hit before the close
     rec2 = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
                                                        {"price": "120", "close_percent": 50}]),
-                       events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 30}),
+                       events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 30}),
                                _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50}),
                                _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec2)
@@ -316,7 +325,8 @@ def test_recommendation_partial_events_weight_the_result_and_auto_final_with_fin
     rec = _orm_recommendation(
         targets=[{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}],
         exit_price=D("120"),
-        events=[_orm_event("TP1_HIT", 5, {"price": 110.0, "mode": "AUTO"}),
+        events=[_orm_rev([{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}], -1),
+                _orm_event("TP1_HIT", 5, {"price": 110.0, "mode": "AUTO"}),
                 _orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 30.0, "mode": "AUTO"}),
                 _orm_event("TP2_HIT", 8, {"price": 120.0, "mode": "AUTO"}),
                 _orm_event("PARTIAL", 8, {"price": 120.0, "lifecycle_close_percent": 50.0, "mode": "AUTO"}),
@@ -374,8 +384,10 @@ def test_produced_close_reason_inventory_matches_renderer_knowledge():
         assert _close_reason_of(rec) is None, etype
 
     def rendered_reason(reason, mode, final_hit):
-        evs = []
+        evs = [_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -5)]
         if final_hit:
+            evs.append(SimpleNamespace(event_type="TP1_HIT", event_timestamp=T - timedelta(minutes=1), id=0,
+                                       event_data={"price": 110.0, "mode": "AUTO"}))
             evs.append(SimpleNamespace(event_type="TP2_HIT", event_timestamp=T, id=1,
                                        event_data={"price": 120.0, "mode": "AUTO"}))
         evs.append(SimpleNamespace(event_type="FINAL_CLOSE", event_timestamp=T + timedelta(minutes=1),
@@ -418,7 +430,8 @@ def test_full_allocation_takes_no_zero_weight_terminal_row():
     rec = _orm_recommendation(
         targets=[{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}],
         exit_price=D("120"),
-        events=[_orm_event("TP1_HIT", 5, {"price": 110.0, "mode": "AUTO"}),
+        events=[_orm_rev([{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}], -1),
+                _orm_event("TP1_HIT", 5, {"price": 110.0, "mode": "AUTO"}),
                 _orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 30.0, "mode": "AUTO"}),
                 _orm_event("TP2_HIT", 8, {"price": 120.0, "mode": "AUTO"}),
                 _orm_event("PARTIAL", 8, {"price": 120.0, "lifecycle_close_percent": 70.0, "mode": "AUTO"}),
@@ -696,7 +709,7 @@ def test_hit_without_recorded_price_cannot_corroborate():
 def test_price_bound_final_hit_still_corroborates():
     rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
                                                       {"price": "120", "close_percent": 50}]),
-                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
+                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110", "amount": 50}),
                               _ev("TP2_HIT", 7, {"mode": "AUTO", "price": "120", "amount": 50}),
                               _ev("FINAL_CLOSE", 9, {"reason": "AUTO_CLOSE_FINAL_TP", "mode": "AUTO"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
@@ -717,16 +730,63 @@ def test_terms_edit_then_partial_recompletion_withholds_claim():
     assert "كل الأهداف" not in out and "💚 +10.00%" in out  # measured value kept, claim withheld
 
 
-def test_terms_edit_then_full_recompletion_claims():
-    # every current target hit post-edit at its current price: the claim stands
+def test_terms_edit_with_audit_amendment_but_no_post_amendment_hits_withholds_claim():
+    # actual marker + audit amendment records, hits only from the old revision: no claim
     rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "125", "close_percent": 50},
                                                       {"price": "130", "close_percent": 50}]),
-                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110"}),
+                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1),
+                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
                               _ev("TP_UPDATED", 6, {"mode": "MANUAL"}),
-                              _ev("TP1_HIT", 7, {"mode": "AUTO", "price": "125"}),
-                              _ev("TP2_HIT", 8, {"mode": "AUTO", "price": "130"}),
+                              _rev([{"price": "125", "close_percent": 50}, {"price": "130", "close_percent": 50}], 6,
+                                   kind="RECOMMENDATION_AUDIT_AMENDED"),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 130.0}),
                               _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
-    assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_mutable_route_without_audit_revision_evidence_withholds_claim():
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 120.0}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+    out = _dashboard(rec)
+    assert "كل الأهداف" not in out and "💚 +10.00%" in out
+
+
+def test_revision_with_changed_shares_at_same_prices_withholds_claim():
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]),
+                      events=[_rev([{"price": "110", "close_percent": 30}, {"price": "120", "close_percent": 70}], -1),
+                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                              _ev("TP2_HIT", 7, {"mode": "AUTO", "price": 120.0}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_hit_recorded_after_the_terminal_is_not_corroboration():
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]),
+                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1),
+                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"}),
+                              _ev("TP2_HIT", 12, {"mode": "AUTO", "price": 120.0})])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_undated_event_makes_ordering_unreliable_and_withholds_claim():
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}]),
+                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1),
+                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                              SimpleNamespace(event_type="TP2_HIT", event_timestamp=None, id=3,
+                                              event_data={"mode": "AUTO", "price": 120.0}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+    assert "كل الأهداف" not in _dashboard(rec)
+
+
+def test_exact_text_personal_hit_is_not_tolerance_matched():
+    # personal UserTrade hits are exact str(price): a near-miss string proves nothing
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 100}]),
+                      record_family="USER_TRADE", close_price=D("110"),
+                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": "110.000000001", "amount": 100})])
+    assert "كل الأهداف" not in _dashboard(rec)
 
 
 def test_linked_personal_stale_final_hit_before_edit_withholds_claim():
@@ -746,6 +806,19 @@ def test_precision_tolerant_price_match_keeps_genuine_completion():
     # a Recommendation serializes the hit price through float: a genuine high-precision match
     # must not be suppressed by exact-string comparison
     rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "45000.12345678", "close_percent": 100}]),
-                      events=[_ev("TP1_HIT", 5, {"mode": "AUTO", "price": float("45000.12345678")}),
+                      events=[_rev([{"price": "45000.12345678", "close_percent": 100}], -1), _ev("TP1_HIT", 5, {"mode": "AUTO", "price": float("45000.12345678")}),
                               _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(rec)
+
+
+def test_first_terminal_freezes_evidence_even_with_a_later_second_terminal():
+    # FINAL_CLOSE (AUTO_FINAL) then a later MANUAL_CLOSE-less repeat terminal: a hit between the two
+    # terminals must not corroborate the first close
+    rec = _closed_rec(targets=SimpleNamespace(values=[{"price": "110", "close_percent": 50},
+                                                      {"price": "120", "close_percent": 50}]),
+                      events=[_rev([{"price": "110", "close_percent": 50}, {"price": "120", "close_percent": 50}], -1),
+                              _ev("TP1_HIT", 5, {"mode": "AUTO", "price": 110.0}),
+                              _ev("FINAL_CLOSE", 9, {"reason": "AUTO_FINAL", "mode": "AUTO"}),
+                              _ev("TP2_HIT", 10, {"mode": "AUTO", "price": 120.0}),
+                              _ev("FINAL_CLOSE", 11, {"reason": "AUTO_FINAL", "mode": "AUTO"})])
+    assert "كل الأهداف" not in _dashboard(rec)
