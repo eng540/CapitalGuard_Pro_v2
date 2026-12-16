@@ -1,5 +1,6 @@
 """Credential-free native Spot transport. Receipt is not execution authority."""
 import asyncio
+from collections import deque
 from contextvars import ContextVar
 import json
 import logging
@@ -11,8 +12,10 @@ import websockets
 from sqlalchemy.exc import SQLAlchemyError
 
 from capitalguard.application.services.native_stage_b_spot_source import BoundedSpotEvidenceSource
+from capitalguard.application.services.native_stage_b_recovery import StageBSeries
 from capitalguard.application.services.native_stage_b_spot_sequence import verified_sequence_points
 from capitalguard.application.services.native_stage_b_spot_trace import _ACTIVE, Coverage, ProbeTrace, Receipt, note
+from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 
 WS = 'wss://data-stream.binance.vision/ws/btcusdt@trade?timeUnit=MICROSECOND'
@@ -20,11 +23,29 @@ REST = 'https://data-api.binance.vision/api/v3/trades'
 _MAX_PAYLOAD = 262144
 _OBSERVATION_SECONDS = 12
 _EXTENSION_READ_SECONDS = 2
+# Continuous reader: capture and the claim/writer are independent. The stream
+# is never opened inside a gate claim, and no probe, reservation or writer
+# state can pause it.
+_STREAM_STALL_SECONDS = 30
+_RECONNECT_SECONDS = 1.0
+_WORKER_RESTART_MIN_SECONDS = 1.0
+_WORKER_RESTART_MAX_SECONDS = 30.0
+_WORKER_STABLE_SECONDS = 60.0
+_VERIFY_INTERVAL_SECONDS = 10.0
+_WRITER_RENEW_SECONDS = 1200.0
+_GATE_RETRY_SECONDS = 2.0
+_WRITER_IDLE_SECONDS = 5.0
+_SPOOL_MAX_ROWS = 20000
+_MAX_GAP_RECORDS = 64
 # Reserve part of the existing observation deadline to hand a proven prefix
 # to the bounded writer; this does not extend the probe or the provider hold.
 _EXTENSION_WRITE_RESERVE_SECONDS = 2
 _PROBE_CLAIM = ContextVar("native_spot_probe_claim", default=None)
 _log = logging.getLogger("uvicorn.error.capitalguard.native_spot")
+
+
+class _WriterSettlementUnconfirmed(RuntimeError):
+    """The owner must wait out its token instead of restarting a writer blindly."""
 
 
 class LiveSpotEvidenceOwner:
@@ -52,6 +73,27 @@ class LiveSpotEvidenceOwner:
             self._probe_log_epoch = None
         self._probe_log_sequence = 0
 
+        # Continuous reader state (capture task owns the spool on this loop).
+        self._spool = deque()               # normalized rows in venue id order
+        self._last_live_id = None           # highest venue id ever accepted
+        self._spool_gaps = deque(maxlen=_MAX_GAP_RECORDS)  # (after_id, before_id), ordered
+        self._verified_pending = None       # latest corroborated page, supersedes older ones
+        self._page_event = asyncio.Event()
+        self._writer_safe_to_finish = False
+        self._capture_qualified = False
+        self._continuous_live_rows = 0
+        self._writer_trace = None
+        self._writer_claim = None
+        self._pending_live = {}
+        self._gap_event = asyncio.Event()
+        self._capture_overflow = False
+        self._capture_hold_reason = None
+        self._capture_rows_evicted = 0
+        self._writer_status = "idle"
+        self._writer_restarts = 0
+        self._observer_restarts = dict.fromkeys(('capture', 'audit', 'gap-recovery'), 0)
+        self._stream_retry_not_before = 0.0
+
     def close_admission(self):
         self._closing = True
         if self._on_verified_page is not None:
@@ -60,6 +102,23 @@ class LiveSpotEvidenceOwner:
     async def drain(self):
         if self._on_verified_page is not None:
             await self._on_verified_page.drain()
+        # Graceful shutdown only: the writer loop is stopped and the dispatch
+        # writer settled, so the held claim is no longer ambiguous. Releasing
+        # it here keeps a routine redeploy from freezing admission for the full
+        # observation hold; a crash still recovers through the bounded expiry.
+        claim = self._writer_claim
+        dispatch = self._on_verified_page
+        # If cancellation interrupted only the shielded await, drain has now
+        # waited for the exact executor; examine its trace before any finish.
+        settled = (self._writer_safe_to_finish or (
+            self._writer_trace is not None and self._writer_trace.write_settled()
+            and dispatch is not None and dispatch.writer_settled()))
+        if claim is not None and settled:
+            self._writer_claim = None
+            try:
+                await asyncio.to_thread(self._gate.finish, claim, 60)
+            except Exception as exc:
+                _log_swallowed(_log, 'native_stage_b_spot_live:drain_finish', exc, level=logging.WARNING)
 
     async def recover(self, item_id, revision):
         # The provider contract has no ordering witness at the durable acceptance
@@ -84,16 +143,29 @@ class LiveSpotEvidenceOwner:
             'native_spot_probe_matches': successes,
             'native_spot_transport_verified': ok and last_success is not None and time.monotonic() - last_success < 180,
             'native_spot_acceptance_order_verified': acceptance_order,
+            'native_spot_capture_rows_retained': len(self._spool),
+            'native_spot_capture_unrecovered_gaps': int(bool(self._pending_live) or self._capture_overflow),
+            'native_spot_capture_hold_reason': self._capture_hold_reason,
+            'native_spot_capture_rows_waiting_for_gap': len(self._pending_live),
+            'native_spot_capture_rows_evicted': self._capture_rows_evicted,
+            'native_spot_capture_retention_floor': self._spool[0]['id'] if self._spool else None,
+            'native_spot_writer_status': self._writer_status,
+            'native_spot_writer_restarts': self._writer_restarts,
+            'native_spot_observer_restarts': self._observer_restarts.copy(),
+            'native_spot_capture_last_live_age_seconds': (
+                round(time.monotonic() - self._last_live_at, 1)
+                if getattr(self, '_last_live_at', None) is not None else None),
         }
 
-    def _back_off(self, headers):
+    def _back_off(self, headers, *, stream=False):
         # Duplicate, missing or invalid guidance is not permission to retry.
         try:
             retry = headers.get('Retry-After', '')
         except (LookupError, ValueError):
             retry = ''
         delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 10 else float('inf')
-        self._retry_not_before = time.monotonic() + max(60, delay)
+        field = "_stream_retry_not_before" if stream else "_retry_not_before"
+        setattr(self, field, time.monotonic() + max(60, delay))
         return None if delay == float('inf') else max(60, delay)
 
     async def _observe(self, client, eligible=None):
@@ -329,11 +401,418 @@ class LiveSpotEvidenceOwner:
         )
         return ok
 
-    async def run(self):
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
+    # ------------------------------------------------------------------
+    # Continuous reader: capture, corroboration and writing are three
+    # independent tasks. None of them ever blocks the stream.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_page_row(raw):
+        if not isinstance(raw, dict):
+            return None
+        return BoundedSpotEvidenceSource.normalize_row(
+            StageBSeries('binance-spot-individual-trade', 'Spot', 'BTCUSDT', 'TRADE', 0),
+            sequence=raw.get('id'), micros=raw.get('time'), price=raw.get('price'))
+
+    def _record_live_row(self, row):
+        self._spool.append(row)
+        self._last_live_id = row['id']
+        self._last_live_at = time.monotonic()
+        while len(self._spool) > _SPOOL_MAX_ROWS:
+            self._spool.popleft()
+            self._capture_rows_evicted += 1
+        if self._continuous_live_rows >= 2:
+            self._capture_qualified = True
+            self._page_event.set()
+
+    def _record_gap(self, after_id, before_id):
+        if before_id is None or before_id < after_id:
+            return
+        self._spool_gaps.append((after_id, before_id))
+        _log.info("native_spot capture unrecovered gap after_id=%s before_id=%s", after_id, before_id)
+
+    def _hold_capture_evidence(self, reason):
+        self._capture_overflow = True
+        self._capture_hold_reason = reason
+        _log.error("native_spot capture evidence held reason=%s; socket receives continue", reason)
+
+    async def _fetch_recent_page(self, client):
+        async with client.stream('GET', REST, params={'symbol': 'BTCUSDT', 'limit': BoundedSpotEvidenceSource.MAX_PAGE_ROWS},
+                                 headers={'X-MBX-TIME-UNIT': 'MICROSECOND'}) as response:
+            if response.status_code in (418, 429):
+                raise httpx.HTTPStatusError('Provider throttle', request=response.request, response=response)
+            response.raise_for_status()
+            raw = bytearray()
+            async for chunk in response.aiter_bytes(8192):
+                if len(raw) + len(chunk) > _MAX_PAYLOAD:
+                    return None
+                raw.extend(chunk)
+        payload = json.loads(raw)
+        return payload if isinstance(payload, list) else None
+
+    def _drain_contiguous_live(self):
+        while self._last_live_id + 1 in self._pending_live:
+            row = self._pending_live.pop(self._last_live_id + 1)
+            if row['venue_time'] < self._spool[-1]['venue_time']:
+                self._record_gap(self._last_live_id, row['id'])
+                self._hold_capture_evidence("nonmonotonic_order")
+                return
+            self._record_live_row(row)
+
+    def _splice_recovered(self, page, anchor):
+        """Splice only a complete prefix confirmed against the WS jump anchor."""
+        watermark = self._last_live_id
+        if self._capture_overflow or not isinstance(page, list):
+            return False
+        rows = {}
+        for raw in page:
+            row = self._normalize_page_row(raw)
+            if row is None or row['id'] in rows:
+                return False
+            rows[row['id']] = row
+        through = anchor['id']
+        if rows.get(through) != anchor:
+            return False
+        wanted = through - watermark
+        if not 0 < wanted <= len(rows):
+            return False
+        prefix = [rows.get(i) for i in range(watermark + 1, through + 1)]
+        prev = self._spool[-1]
+        for row in prefix:
+            if (row is None or row['venue_time'] < prev['venue_time']
+                    or self._pending_live.get(row['id'], row) != row):
+                return False
+            prev = row
+        for row in prefix:
+            self._pending_live.pop(row['id'], None)
+            self._record_live_row(row)
+        self._drain_contiguous_live()
+        _log.info("native_spot capture recovered rows=%d through=%s", len(prefix), through)
+        return True
+
+    async def _recover_capture_gaps(self, client):
+        # The previous attempt may have consumed the wake before failing.
+        if self._pending_live and not self._capture_overflow:
+            self._gap_event.set()
+        while not self._closing:
+            await self._gap_event.wait()
+            self._gap_event.clear()
+            if not self._pending_live or self._capture_overflow:
+                continue
+            wait = self._retry_not_before - time.monotonic()
+            if wait == float('inf'):
+                continue
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if self._capture_overflow or not self._pending_live:
+                continue
+            anchor = self._pending_live[min(self._pending_live)]
+            try:
+                page = await self._fetch_recent_page(client)
+                if self._splice_recovered(page, anchor):
+                    if self._pending_live:
+                        self._gap_event.set()
+                    continue
+                if (anchor['id'] in self._pending_live and page
+                        and any(isinstance(row, dict) and row.get('id') == anchor['id'] for row in page)):
+                    gap = (self._last_live_id, anchor['id'] - 1)
+                    if not self._spool_gaps or self._spool_gaps[-1] != gap:
+                        self._record_gap(*gap)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (418, 429):
+                    self._back_off(exc.response.headers)
+            except (OSError, ValueError, TimeoutError, httpx.HTTPError) as exc:
+                _log_swallowed(_log, "native_spot:gap_recovery_retry", exc, level=logging.DEBUG)
+            # Retry a lagging/failed page without delaying socket receives.
+            await asyncio.sleep(_VERIFY_INTERVAL_SECONDS)
+            self._gap_event.set()
+
+    async def _capture_connection(self, client):
+        self._generation += 1
+        generation = self._generation
+        source = BoundedSpotEvidenceSource('BTCUSDT', generation)
+        async with websockets.connect(WS, open_timeout=5, close_timeout=1, max_size=4096, max_queue=16) as ws:
             while not self._closing:
-                await self.probe_once(client)
-                # No overlap, no immediate retry on failures or throttling.
-                if self._retry_not_before == float('inf'):
-                    await asyncio.Future()  # keep shutdown cancellable without retrying
-                await asyncio.sleep(max(60, self._retry_not_before - time.monotonic()))
+                packet = await asyncio.wait_for(ws.recv(), timeout=_STREAM_STALL_SECONDS)
+                payload = json.loads(packet)
+                if not source.observe_stream_trade(payload, generation=generation, time_unit='us'):
+                    return
+                head = source.freeze_horizon()[0]
+                self._last_live_at = time.monotonic()
+                if self._capture_overflow:
+                    continue  # feed stays connected; unordered evidence is never submitted
+                last = self._last_live_id
+                if last is not None and head['id'] <= last:
+                    retained = next((r for r in self._spool if r['id'] == head['id']), None)
+                    if retained is not None and retained != head:
+                        self._hold_capture_evidence("conflicting_retained_trade")
+                        self._record_gap(head['id'], head['id'])
+                        return
+                    continue
+                self._continuous_live_rows += 1
+                if last is None:
+                    self._record_live_row(head)
+                    continue
+                conflicting = self._pending_live.setdefault(head['id'], head) != head
+                if conflicting or len(self._pending_live) > _SPOOL_MAX_ROWS:
+                    self._hold_capture_evidence('conflicting_buffered_trade' if conflicting else 'gap_buffer_capacity_exhausted')
+                    self._pending_live.clear()
+                    self._record_gap(last, head['id'])
+                    continue
+                self._drain_contiguous_live()
+                if self._pending_live:
+                    self._gap_event.set()
+
+    async def _capture_loop(self, client):
+        while not self._closing:
+            wait = self._stream_retry_not_before - time.monotonic()
+            if self._stream_retry_not_before == float('inf'):
+                await asyncio.Future()  # provider ban without guidance: park, cancellable
+            elif wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                await self._capture_connection(client)
+            except websockets.InvalidStatusCode as exc:
+                if exc.status_code in (418, 429):
+                    self._back_off(exc.headers, stream=True)
+                _log.info("native_spot capture socket rejected status=%s", exc.status_code)
+            except (OSError, ValueError, TimeoutError, httpx.HTTPError, websockets.WebSocketException) as exc:
+                _log.info("native_spot capture reconnect reason=%s", type(exc).__name__)
+            if not self._closing:
+                await asyncio.sleep(_RECONNECT_SECONDS)
+
+    async def _verify_loop(self, client):
+        """Background corroboration. Capture never waits for this loop."""
+        while not self._closing:
+            await asyncio.sleep(_VERIFY_INTERVAL_SECONDS)
+            if not self._spool or time.monotonic() < self._retry_not_before:
+                continue
+            # Freeze two independently captured anchors before requesting REST.
+            # Data arriving during HTTP I/O stays available to the writer.
+            if len(self._spool) < 2:
+                continue
+            anchors = (self._spool[-2], self._spool[-1])
+            head = anchors[-1]
+            attempts, successes, _, last_success = self._checks
+            try:
+                page = await self._fetch_recent_page(client)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (418, 429):
+                    self._back_off(exc.response.headers)
+                self._checks = (attempts + 1, successes, False, last_success)
+                continue
+            except (OSError, ValueError, TimeoutError, httpx.HTTPError) as exc:
+                self._checks = (attempts + 1, successes, False, last_success)
+                continue
+            rows = {}
+            ok = isinstance(page, list) and bool(page)
+            if ok:
+                for raw in page:
+                    row = self._normalize_page_row(raw)
+                    if row is None:
+                        ok = False
+                        break
+                    if row['id'] > head['id']:
+                        continue
+                    if rows.setdefault(row['id'], row) != row:
+                        ok = False
+                        break
+            if ok and any(rows.get(anchor['id']) != anchor for anchor in anchors):
+                ok = False
+            ordered = ()
+            if ok:
+                ordered = tuple(rows[key] for key in sorted(rows))
+                if any(new['id'] != old['id'] + 1 or new['venue_time'] < old['venue_time']
+                       for old, new in zip(ordered, ordered[1:])):
+                    ok = False
+            if ok:
+                first = ordered[0]['id']
+                # Every retained captured row inside the corroborated window must
+                # match the platform record exactly, recovered rows included.
+                if any(rows.get(r['id']) != r for r in self._spool if first <= r['id'] <= head['id']):
+                    ok = False
+            now = time.monotonic()
+            self._checks = (attempts + 1, successes + int(ok), ok, now if ok else last_success)
+            if ok:
+                self._verified_pending = (head['id'], ordered)  # audit only; no writer queue replacement
+            self._log_observation(
+                "native_spot continuous audit epoch=%s attempt=%d match=%d covered_through=%d",
+                attempts + 1, int(ok), head['id'],
+            )
+
+    async def _writer_loop(self, claim=None):
+        """Background writer. The claim is taken and released here; capture and
+        corroboration never wait for either. Order is preserved by handling one
+        page at a time through the existing single-writer dispatch."""
+        # Once taken, the claim is held until graceful drain: releasing it
+        # costs the gate's minimum 60s admission cooldown, which would throttle
+        # an active stream to one write per minute. A crash still recovers
+        # through the existing bounded observation hold.
+        renew_at = 0.0
+        verify_owner = False
+        try:
+            while not self._closing:
+                try:
+                    await asyncio.wait_for(self._page_event.wait(), timeout=_WRITER_IDLE_SECONDS)
+                except TimeoutError as exc:
+                    _log_swallowed(_log, "native_spot:writer_idle", exc, level=logging.DEBUG)
+                self._page_event.clear()
+                if not self._capture_qualified or not self._spool or self._capture_overflow:
+                    continue
+                if verify_owner and claim is not None:
+                    owns = await asyncio.to_thread(self._gate.ownership, claim)
+                    if owns is None:
+                        await asyncio.sleep(_GATE_RETRY_SECONDS)
+                        continue  # an unobserved outcome grants no handoff
+                    verify_owner = False
+                    if not owns:
+                        claim = None
+                        self._writer_trace = None
+                    else:
+                        renew_at = 0.0  # explicitly re-confirm bounded same-token settlement
+                if claim is None:
+                    claim = await asyncio.to_thread(self._gate.claim)
+                    if claim is None:
+                        await asyncio.sleep(_GATE_RETRY_SECONDS)
+                        continue
+                    if not await asyncio.to_thread(self._gate.begin_observation, claim):
+                        claim = None
+                        continue
+                    self._writer_safe_to_finish = True
+                    renew_at = time.monotonic() + _WRITER_RENEW_SECONDS
+                elif not self._writer_safe_to_finish:
+                    raise _WriterSettlementUnconfirmed()
+                elif time.monotonic() >= renew_at:
+                    if not await asyncio.to_thread(self._gate.begin_observation, claim):
+                        verify_owner = True
+                        await asyncio.sleep(_GATE_RETRY_SECONDS)
+                        continue
+                    renew_at = time.monotonic() + _WRITER_RENEW_SECONDS
+                try:
+                    eligible = await asyncio.wait_for(
+                        asyncio.to_thread(self._on_verified_page.snapshot), timeout=3)
+                except (SQLAlchemyError, TimeoutError):
+                    await asyncio.sleep(_GATE_RETRY_SECONDS)
+                    continue
+                if not eligible or self._capture_overflow:
+                    continue
+                # Read the contiguous retained prefix, never the latest REST page.
+                # The existing locked writer checks each exact original fence and
+                # its durable checkpoint on every retry. No dangling queue item
+                # can be lost while the executor awaits commit.
+                page = (self._spool[-1]['id'], tuple(self._spool))
+                points = await asyncio.to_thread(verified_sequence_points, 'BTCUSDT', page)
+                if not points or self._capture_overflow:
+                    continue
+                # A fence bind, cut bind and activation each require a distinct
+                # commit before their successor. Drive these immediately for
+                # the captured horizon; no next audit, tick or timer needed.
+                for _ in range(4):
+                    if self._closing or self._capture_overflow:
+                        break
+                    trace = ProbeTrace(eligible)
+                    self._writer_trace = trace
+                    context = _ACTIVE.set(trace)
+                    self._writer_safe_to_finish = False
+                    try:
+                        await self._on_verified_page.apply(eligible, points, claim=claim)
+                        self._writer_safe_to_finish = trace.write_settled() and self._on_verified_page.writer_settled()
+                        verify_owner = self._writer_safe_to_finish and trace.fence_refused()
+                    finally:
+                        _ACTIVE.reset(context)
+                    if not self._writer_safe_to_finish:
+                        raise _WriterSettlementUnconfirmed()
+                    if verify_owner or not trace.followup_needed():
+                        break
+        finally:
+            self._writer_claim = claim
+
+    async def _supervise_writer(self):
+        """Recover a dead recording task without releasing an ambiguous claim."""
+        claim = None
+        while not self._closing:
+            self._writer_status = 'recording'
+            try:
+                await self._writer_loop(claim)
+                return  # normal shutdown only
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._writer_status = 'reconciling_claim'
+                _log.error("native_spot writer stopped type=%s; reconciling claim", type(exc).__name__)
+                claim = self._writer_claim
+                # No overlapping executor, and no assumption about a result
+                # whose await failed. The transaction's trace and the exact
+                # future are both needed before the same token may continue.
+                dispatch = self._on_verified_page
+                await dispatch.drain()
+                trace = self._writer_trace
+                settled = dispatch.writer_settled() and (trace is None or trace.write_settled())
+                while not self._closing and claim is not None:
+                    try:
+                        owns = await asyncio.to_thread(self._gate.ownership, claim)
+                    except Exception as exc:
+                        _log.warning("native_spot writer ownership unavailable type=%s", type(exc).__name__)
+                        owns = None
+                    if owns is False:
+                        # Deadline/other owner confirmed; the stale token is
+                        # never reused. The usual acquire+fence and committed
+                        # lifecycle checkpoint establish authority anew.
+                        claim = None
+                        self._writer_claim = None
+                        self._writer_trace = None
+                        break
+                    if owns is True and settled:
+                        # _writer_loop renews this SAME token with a CAS before
+                        # any new work, in case ownership moves after this read.
+                        self._writer_safe_to_finish = True
+                        break
+                    self._writer_status = 'waiting_for_settlement_or_expiry'
+                    await asyncio.sleep(_GATE_RETRY_SECONDS)
+                if self._closing:
+                    return
+                self._writer_restarts += 1
+                _log.info("native_spot writer resumed ownership=%s", 'same_token' if claim else 'normal_admission')
+                self._page_event.set()  # process the retained prefix now
+                await asyncio.sleep(_GATE_RETRY_SECONDS)
+
+    async def _supervise_observer(self, name, worker, client):
+        """Restart only the failed observer; keep evidence and provider cooldowns."""
+        delay = _WORKER_RESTART_MIN_SECONDS
+        while not self._closing:
+            started = time.monotonic()
+            try:
+                await worker(client)
+                if self._closing:
+                    return
+                reason = 'unexpected_return'
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reason = type(exc).__name__
+            if self._closing:
+                return
+            if time.monotonic() - started >= _WORKER_STABLE_SECONDS:
+                delay = _WORKER_RESTART_MIN_SECONDS
+            self._observer_restarts[name] += 1
+            _log.error('native_spot observer restarting task=%s reason=%s delay_seconds=%s', name, reason, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _WORKER_RESTART_MAX_SECONDS)
+
+    async def run(self):
+        """Runtime owner: one socket, ordered recovery, independent audit and paper writer."""
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
+            def child(name, fn):
+                return asyncio.create_task(self._supervise_observer(name, fn, client), name=f'native-spot-{name}')
+
+            tasks = [child('capture', self._capture_loop),
+                     child('audit', self._verify_loop),
+                     child('gap-recovery', self._recover_capture_gaps)]
+            if self._on_verified_page is not None:
+                tasks.append(asyncio.create_task(self._supervise_writer(), name='native-spot-writer'))
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)

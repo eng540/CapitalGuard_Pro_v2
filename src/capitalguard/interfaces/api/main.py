@@ -239,6 +239,19 @@ def _register_background_task(task: asyncio.Task) -> None:
     task.add_done_callback(_on_background_task_done)
 
 
+async def _start_market_observers(alert_service, native_spot):
+    if native_spot is not None:
+        _register_background_task(asyncio.create_task(native_spot.run(), name='native-spot-evidence'))
+
+    def build_initial_alert_index():
+        # The AlertService loop and its locks do not exist until start().
+        # Do the initial blocking database read off the API/capture loop too.
+        return asyncio.run(alert_service.build_triggers_index())
+
+    await asyncio.to_thread(build_initial_alert_index)
+    alert_service.start()
+
+
 # ✅ WEBAPP SUPPORT: Mount static files for WebApp
 app.mount("/static", StaticFiles(directory="src/capitalguard/interfaces/api/static"), name="static")
 
@@ -355,12 +368,8 @@ async def on_startup():
     alert_service: AlertService = app.state.services.get("alert_service")
     if not alert_service:
         raise RuntimeError("AlertService is required; refusing to start without it.")
-    await alert_service.build_triggers_index()
-    alert_service.start()
+    await _start_market_observers(alert_service, app.state.services.get('native_spot_evidence_owner'))
     log.info("AlertService background tasks started.")
-    native_spot = app.state.services.get('native_spot_evidence_owner')
-    if native_spot is not None:
-        _register_background_task(asyncio.create_task(native_spot.run(), name='native-spot-evidence'))
 
     publication_outbox = app.state.services.get("publication_outbox_service")
     if publication_outbox:

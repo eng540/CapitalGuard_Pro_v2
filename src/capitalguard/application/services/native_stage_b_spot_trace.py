@@ -50,6 +50,8 @@ class ProbeTrace:
         self._lock = Lock()
         self._verified_socket = None
         self._write_unconfirmed = False
+        self._fence_refused = False
+        self._followup = False
 
     def mark_verified_socket(self, socket):
         # Only after the corroborating REST stream has fully exited.
@@ -66,9 +68,22 @@ class ProbeTrace:
         with self._lock:
             return not self._write_unconfirmed
 
+    def fence_refused(self):
+        with self._lock:
+            return self._fence_refused
+
+    def followup_needed(self):
+        with self._lock:
+            return self._followup
+
     def note(self, verdict):
         with self._lock:
             # Internal admission evidence must survive multi-candidate log redaction.
+            if (verdict is Coverage.CUT_STAGED or verdict is Coverage.FENCE_COMMITTED
+                    or verdict is Write.ACTIVATION_COMMIT_CONFIRMED):
+                self._followup = True
+            if verdict is Write.FENCE_REFUSED:
+                self._fence_refused = True
             if verdict is Write.SQL_UNCONFIRMED:
                 self._write_unconfirmed = True
             if type(verdict) is Receipt or (self._singleton and type(verdict) in (Coverage, Match, Write)):

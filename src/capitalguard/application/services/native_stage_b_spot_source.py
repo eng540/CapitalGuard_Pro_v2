@@ -29,15 +29,22 @@ class BoundedSpotEvidenceSource:
         self._observed = {}
         self._invalid = False
 
-    def _normalize(self, *, sequence, micros, price):
+    @staticmethod
+    def normalize_row(series, *, sequence, micros, price):
+        """One normalized individual-trade row, or None. Shared by the live
+        observer and the continuous reader's platform-page recovery so both
+        apply exactly the same validation."""
         if (type(sequence) is not int or type(micros) is not int
                 or not 10**15 <= micros < 10**17):
             return None
-        ms_row = dict(kind='INDIVIDUAL_TRADE', source=self.series.source, market='Spot', symbol=self.series.symbol,
+        ms_row = dict(kind='INDIVIDUAL_TRADE', source=series.source, market='Spot', symbol=series.symbol,
                       id=sequence, venue_time=micros // 1000, time_unit='ms', price=price)
-        if parse_stage_b_trade(series=self.series, row=ms_row) is None:
+        if parse_stage_b_trade(series=series, row=ms_row) is None:
             return None
         return {**ms_row, 'venue_time': micros, 'time_unit': 'us'}
+
+    def _normalize(self, *, sequence, micros, price):
+        return self.normalize_row(self.series, sequence=sequence, micros=micros, price=price)
 
     def observe_stream_trade(self, payload, *, generation: int, time_unit: str) -> bool:
         """Only raw WS trades can advance the horizon; REST never writes it."""
