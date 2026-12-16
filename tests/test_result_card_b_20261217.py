@@ -366,6 +366,12 @@ def test_produced_close_reason_inventory_matches_renderer_knowledge():
         "AUTO_FINAL": "CORROBORATED_TARGETS",
         "PARTIAL_FINAL": "UNDECLARED", "PROFIT_STOP_HIT": "UNDECLARED", "TIME_BASED_CLOSE": "UNDECLARED",
     }
+    # persisted terminal EVENT types without a FINAL_CLOSE payload (source mirror + retro settlement):
+    # documented, terminal, and undeclared - the writer-flow and mirror tests pin their real shapes
+    for etype in ("SOURCE_CLOSED", "RETRO_SETTLED"):
+        rec = _closed_rec(events=[SimpleNamespace(event_type=etype, event_timestamp=T, id=2,
+                                                  event_data={"mode": "AUTO", "reason": "SOURCE"})])
+        assert _close_reason_of(rec) is None, etype
 
     def rendered_reason(reason, mode, final_hit):
         evs = []
@@ -464,6 +470,7 @@ async def test_personal_usertrade_actual_final_target_writer_flow(db_session, mo
     assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out  # weighted, never "لا نتيجة"
     # the targets claim comes from the record alone (last TP hit + CLOSED), no FINAL_CLOSE exists
     assert "أُغلقت بتحقيق كل الأهداف" in _dashboard(stored)
+    assert "أُغلقت بتحقيق كل الأهداف" in out  # and it survives the actual mapped read path
 
 
 def test_malformed_personal_tp_accounting_is_no_result_never_a_substitute():
@@ -535,3 +542,122 @@ def test_malformed_present_partial_evidence_is_no_result_never_a_substitute():
         events=[_orm_event("PARTIAL", 5, {"price": 110.0, "lifecycle_close_percent": 0, "mode": "AUTO"}),
                 _orm_event("FINAL_CLOSE", 9, {"price": 110.0, "reason": "AUTO_FINAL", "mode": "AUTO"})])
     assert "⚪ لا نتيجة قابلة للقياس" in _dashboard(zero)
+
+
+# --- Owner 155385741 item 1: the remaining four actual UserTrade close paths, writer->card ---
+
+def _lc_service(monkeypatch, db_session):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, MagicMock
+    from capitalguard.application.services import lifecycle_service as lifecycle_module
+    from capitalguard.application.services.lifecycle_service import LifecycleService
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    service = LifecycleService(repo=RecommendationRepository(), notifier=MagicMock())
+    service._notify_user_trade_update = AsyncMock()
+    service._notify_trade_event = AsyncMock()
+    async def _cad(session, obj, rebuild_alerts=True):
+        session.commit()
+    service._commit_and_dispatch = AsyncMock(side_effect=_cad)
+    service.alert_service = None
+    monkeypatch.setattr(lifecycle_module, "session_scope", lambda: nullcontext(db_session))
+    return service
+
+
+def _personal(db_session, telegram_id, targets, status=None):
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
+    from capitalguard.infrastructure.db.repository import UserRepository
+    user = UserRepository(db_session).find_or_create(telegram_id=telegram_id, first_name="B")
+    user.is_active = True
+    trade = UserTrade(user_id=user.id, asset="BTCUSDT", side="LONG", entry=D("100"),
+                      stop_loss=D("95"), targets=targets,
+                      status=status or UserTradeStatus.ACTIVATED)
+    db_session.add(trade)
+    db_session.commit()
+    return trade
+
+
+@pytest.mark.asyncio
+async def test_path_sl_after_partial_counts_each_share_once(db_session, monkeypatch):
+    service = _lc_service(monkeypatch, db_session)
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    trade = _personal(db_session, 94101, [{"price": "110", "close_percent": 50.0},
+                                          {"price": "120", "close_percent": 50.0}])
+    await service.process_user_trade_tp_hit_event(trade.id, 1, D("110"))
+    await service.process_user_trade_sl_hit_event(trade.id, D("95"))
+    db_session.expire_all()
+    from capitalguard.infrastructure.db.models import UserTrade
+    stored = db_session.query(UserTrade).filter(UserTrade.id == trade.id).one()
+    assert str(stored.pnl_percentage) == "2.5000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 50%*10 + 50%*(-5)
+    out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
+    assert "💚 +2.50%" in out and "مخارج موزونة الحجم" in out and "أُغلق المتبقي بالوقف" in out
+
+
+@pytest.mark.asyncio
+async def test_path_manual_close_after_partials_counts_each_share_once(db_session, monkeypatch):
+    service = _lc_service(monkeypatch, db_session)
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    trade = _personal(db_session, 94102, [{"price": "110", "close_percent": 50.0},
+                                          {"price": "120", "close_percent": 50.0}])
+    await service.process_user_trade_tp_hit_event(trade.id, 1, D("110"))
+    await service.close_user_trade_async("94102", trade.id, D("112"), db_session)
+    db_session.expire_all()
+    from capitalguard.infrastructure.db.models import UserTrade
+    stored = db_session.query(UserTrade).filter(UserTrade.id == trade.id).one()
+    assert str(stored.pnl_percentage) == "11.0000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 50%*10 + 50%*12
+    out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
+    assert "💚 +11.00%" in out and "مخارج موزونة الحجم" in out and "أُغلقت يدوياً" in out
+
+
+@pytest.mark.asyncio
+async def test_path_source_partial_then_source_closed_mirror_counts_once(db_session, monkeypatch):
+    service = _lc_service(monkeypatch, db_session)
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+    from capitalguard.infrastructure.db.models.recommendation import Recommendation, RecommendationStatusEnum
+    analyst = UserRepository(db_session).find_or_create(telegram_id=94103, first_name="A")
+    rec = Recommendation(analyst_id=analyst.id, asset="BTCUSDT", side="LONG", entry=D("100"),
+                         stop_loss=D("95"), targets=[{"price": "110", "close_percent": 50},
+                                                     {"price": "120", "close_percent": 50}],
+                         status=RecommendationStatusEnum.ACTIVE, market="Futures")
+    db_session.add(rec)
+    db_session.commit()
+    trader = UserRepository(db_session).find_or_create(telegram_id=94104, first_name="T")
+    tracked = UserTrade(user_id=trader.id, asset="BTCUSDT", side="LONG", entry=D("100"),
+                        stop_loss=D("95"), targets=[{"price": "110", "close_percent": 50},
+                                                    {"price": "120", "close_percent": 50}],
+                        status=UserTradeStatus.ACTIVATED, activated_at=T,
+                        source_recommendation_id=rec.id, source_type="TRACKED_RECOMMENDATION")
+    db_session.add(tracked)
+    db_session.commit()
+    await service._sync_tracked_trades_from_recommendation(
+        db_session, rec, "SOURCE_PARTIAL", {"price": "110", "lifecycle_close_percent": 50.0, "mode": "AUTO"})
+    db_session.commit()  # _sync runs inside the caller's transaction in production
+    await service._sync_tracked_trades_from_recommendation(
+        db_session, rec, "SOURCE_CLOSED", {"price": "120", "mode": "AUTO"})
+    db_session.commit()
+    db_session.expire_all()
+    stored = db_session.query(UserTrade).filter(UserTrade.id == tracked.id).one()
+    assert str(stored.pnl_percentage) == "15.0000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 50%*10 + 50%*20
+    out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
+    assert "💚 +15.00%" in out and "مخارج موزونة الحجم" in out
+
+
+@pytest.mark.asyncio
+async def test_path_retro_settlement_counts_each_share_once(db_session, monkeypatch):
+    service = _lc_service(monkeypatch, db_session)
+    from capitalguard.infrastructure.db.models import UserTrade, UserTradeStatus
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+    trade = _personal(db_session, 94105, [{"price": "110", "close_percent": 40.0},
+                                          {"price": "120", "close_percent": 60.0}],
+                      status=UserTradeStatus.PENDING_ACTIVATION)
+    result = await service.settle_retro_user_trade(
+        trade.id, D("120"), T + timedelta(minutes=9), "M3 retro test",
+        tps=[{"index": 1, "price": "110", "at": T + timedelta(minutes=5)},
+             {"index": 2, "price": "120", "at": T + timedelta(minutes=8)}],
+        entry={"at": T, "price": "100"})
+    assert result == "CLOSED"
+    db_session.expire_all()
+    stored = db_session.query(UserTrade).filter(UserTrade.id == trade.id).one()
+    assert str(stored.pnl_percentage) == "16.0000" and stored.pnl_basis == "WEIGHTED_EXITS"  # 40%*10 + 60%*20
+    out = _dashboard(RecommendationRepository._to_entity_from_user_trade(stored))
+    assert "💚 +16.00%" in out and "مخارج موزونة الحجم" in out

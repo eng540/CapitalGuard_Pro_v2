@@ -468,6 +468,10 @@ class RecommendationRepository:
             if getattr(trade, 'source_recommendation_id', None) is not None and stored_source_type in (None, 'FORWARD'):
                 stored_source_type = 'TRACKED_RECOMMENDATION'
             setattr(trade_entity, 'source_type', stored_source_type or 'DIRECT_INPUT')
+            # PR B: the closed card's result reason is read from the record's OWN events (owner
+            # 155385741 item 2) - the read model must carry them, or the reason can never render.
+            trade_entity.events = list(getattr(trade, 'events', None) or [])
+            trade_entity.record_family = 'USER_TRADE'  # the read path's family marker for the card
             setattr(trade_entity, 'source_recommendation_id', trade.source_recommendation_id)
             setattr(trade_entity, 'orm_status_value', safe_trade_status.value) # Use normalized value
             setattr(trade_entity, 'market_assumed', getattr(trade, 'market_assumed', None))

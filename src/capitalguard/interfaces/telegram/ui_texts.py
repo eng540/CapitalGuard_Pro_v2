@@ -435,14 +435,19 @@ def _close_reason_of(rec) -> str | None:
     for event in events:
         etype = str(_get_attr(event, 'event_type') or '').upper()
         tp_match = re.fullmatch(r'TP(\d+)_HIT', etype)
-        if tp_match and final_index and int(tp_match.group(1)) >= final_index:
-            final_target_hit = True  # the record's OWN proof the last target was reached
+        if tp_match and final_index and int(tp_match.group(1)) == final_index:
+            # the record's OWN proof the last CURRENT target was reached: a hit index beyond the
+            # current target count belongs to an older revision and proves nothing
+            final_target_hit = True
         if etype == 'SL_HIT':
             saw_terminal = True
             reason = 'STOP'
         elif etype == 'MANUAL_CLOSE':
             saw_terminal = True
             reason = 'MANUAL'  # the personal writer's own terminal event (lifecycle_service.py:2980)
+        elif etype in ('SOURCE_CLOSED', 'RETRO_SETTLED'):
+            saw_terminal = True
+            reason = None  # documented terminals with no approved display reason: undeclared, never guessed
         elif etype == 'FINAL_CLOSE':
             saw_terminal = True
             data = getattr(event, 'event_data', None) or {}
@@ -468,7 +473,9 @@ def _close_reason_of(rec) -> str | None:
                 # automatic without an approved display name (PARTIAL_FINAL / PROFIT_STOP_HIT /
                 # TIME_BASED_CLOSE), unknown reasons, and bare modes: nothing declared
                 reason = None
-    if reason is None and final_target_hit and not saw_terminal:
+    personal_family = (getattr(rec, 'record_family', None) == 'USER_TRADE'
+                       or hasattr(rec, 'close_price') or hasattr(rec, 'final_pnl_percentage'))
+    if reason is None and final_target_hit and not saw_terminal and personal_family:
         status = str(getattr(getattr(rec, 'status', None), 'value', getattr(rec, 'status', '')) or '').upper()
         if status == 'CLOSED':
             # Personal final-target path evidence: that writer records the last TP*_HIT and closes

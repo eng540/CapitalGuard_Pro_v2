@@ -166,9 +166,11 @@ def recommendation_recorded_result(rec: Any) -> dict:
     # Actual producer payloads: Recommendation partial accounting lives in PARTIAL events
     # (lifecycle_close_percent); UserTrade mirrors use SOURCE_PARTIAL/MANUAL_PARTIAL_CLOSE.
     # A TP*_HIT row carries no accounting by itself and never fabricates an exit row.
-    # Record family: a personal UserTrade (close_price / final_pnl_percentage shape) accounts in
-    # TP*_HIT amounts; a Recommendation accounts in PARTIAL events and its TP*_HIT is a milestone.
-    personal_family = hasattr(rec, "close_price") or hasattr(rec, "final_pnl_percentage")
+    # Record family: a personal UserTrade (close_price / final_pnl_percentage shape, or the read
+    # model's marker) accounts in TP*_HIT amounts; a Recommendation accounts in PARTIAL events and
+    # its TP*_HIT is a milestone.
+    personal_family = (getattr(rec, "record_family", None) == "USER_TRADE"
+                       or hasattr(rec, "close_price") or hasattr(rec, "final_pnl_percentage"))
     exit_rows = []
     malformed = False
     for e in sorted(events, key=lambda e: (getattr(e, "event_timestamp", None) is None,
@@ -198,6 +200,7 @@ def recommendation_recorded_result(rec: Any) -> dict:
         exit_px = getattr(rec, "exit_price", None)
         if exit_px in (None, "", 0):
             exit_px = getattr(rec, "close_price", None)  # UserTrade stores the close price
+        exit_px = getattr(exit_px, "value", exit_px)  # unwrap domain value objects
         side = getattr(rec, "side", "LONG")
         side = getattr(side, "value", side)
         closed = sum(r["pct"] for r in exit_rows)
@@ -208,7 +211,9 @@ def recommendation_recorded_result(rec: Any) -> dict:
         # declares INCOMPLETE - it is never normalized or accepted.
         remaining = Decimal(100) - closed
         exits = exit_rows + [{"price": exit_px, "pct": remaining}] if remaining > 0 else list(exit_rows)
-        res = position_result(getattr(rec, "entry", None), side, exits)
+        entry = getattr(rec, "entry", None)
+        entry = getattr(entry, "value", entry)  # unwrap domain value objects (Price)
+        res = position_result(entry, side, exits)
         if res["basis"] == "WEIGHTED_EXITS" and abs(res["closed_pct"] - Decimal(100)) <= Decimal("0.05"):
             return {"value": res["weighted_price_return_pct"], "basis": "WEIGHTED_EXITS",
                     "derive_allowed": False}
