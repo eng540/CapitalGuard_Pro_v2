@@ -775,3 +775,37 @@ def test_legacy_active_spot_uses_committed_effect_not_verified_horizon(factory):
         assert events[3].event_data['original_close_percent'] == '50'
         assert events[4].event_data['remaining_close_percent'] == '50'
         assert rec.native_entry_progress['sequence_fence'] == prev['sequence_fence']
+
+
+def test_pending_spot_keeps_examined_predecessor_after_rolling_retention(factory):
+    rid = _accept(factory, paper=True, targets=[
+        {'price': '120', 'close_percent': 50}, {'price': '140', 'close_percent': 50},
+    ])
+
+    def drive(*page):
+        dispatch = NativeSpotSequenceDispatch(LifecycleService(RecommendationRepository(), None), factory,
+                                             factory.begin, paper_analyst=3696045)
+        asyncio.run(dispatch.apply(dispatch.snapshot(), page))
+
+    fence = _point(10, '96')
+    drive(fence)
+    for _ in range(2):
+        drive(fence, _point(11, '98'), _point(12, '99'))
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        assert rec.status is RecommendationStatusEnum.PENDING
+        assert rec.native_entry_progress['spot_entry_cursor']['point']['sequence'] == 12
+    drive(_point(14, '121'))  # gap after the examined pending prefix
+    with factory() as session:
+        assert session.get(Recommendation, rid).status is RecommendationStatusEnum.PENDING
+    # The last examined price was below entry. Ordered crossing is visible
+    # even though neither it nor the original fence is in the new window.
+    for _ in range(3):
+        drive(_point(13, '101'), _point(14, '121'), _point(15, '89'))
+    with factory() as session:
+        rec = session.get(Recommendation, rid)
+        events = sorted(rec.events, key=lambda e: e.id)
+        assert [e.event_type for e in events] == ['CREATED_PENDING', 'ACTIVATED', 'TP1_HIT', 'PARTIAL', 'FINAL_CLOSE']
+        assert [e.event_data['sequence'] for e in events[1:]] == [13, 14, 14, 15]
+        assert rec.native_entry_progress['sequence_fence']['point']['sequence'] == 10
+        assert rec.exit_price == 90 and rec.open_size_percent == 0
