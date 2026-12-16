@@ -35,6 +35,10 @@ MARKET_UNPROVEN = "MARKET_UNPROVEN"
 ENTRY_REJECTED = "ENTRY_REJECTED"  # fixed outcome code in the existing Q9 ledger, not a fill/close
 INTERVAL = "1m"           # the evaluator's interval; grouping is by (symbol, interval) with interval fixed
 ROUND_TIME_CAP_SECONDS = 60.0   # V5-03: one round stops starting new work once this much time has passed
+# In-round scheduling bound (V5-03 unchanged): one group's market-data wait may never starve the
+# round's other picks. A group whose fetch exceeds this slice is deferred with its case named and
+# the round moves to the next group, so every picked group gets its fetch attempted within the cap.
+GROUP_FETCH_BUDGET_SECONDS = 25.0
 ATTEMPT_LIMIT_24H = 3           # V5-03: at most three completion attempts per item in any 24 hours
 ATTEMPT_WINDOW = timedelta(hours=24)
 # Rounds are hourly. A committed attempt younger than this is the same logical round - or an
@@ -64,6 +68,10 @@ class _RoundDeadlineReached(RuntimeError):
 
 class _RoundTransportRetryDoesNotFit(RuntimeError):
     """Defer this group's uncompleted transport retry; later groups may still fit."""
+
+
+class _GroupFetchBudgetExceeded(RuntimeError):
+    """This group's own fetch spent its announced slice of the round; other groups still get theirs."""
 
 
 def _hit_target_indices(events) -> set[int]:
@@ -539,14 +547,10 @@ class SimulationCompletionService:
             if delay >= remaining:
                 raise _RoundTransportRetryDoesNotFit()
 
-        if provider is None:
+        default_provider = provider is None
+        if default_provider:
             from capitalguard.infrastructure.market.binance_client import BinanceClient
             from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
-
-            # Only automated Q9 has this deadline. The same paginator and venue gate remain in charge.
-            provider = BinanceHistoricalOhlcvProvider(client=BinanceClient(
-                before_ohlcv_send=assert_time_remains, before_ohlcv_transport_retry=require_retry_time,
-            ))
         picked, unproven, admission = self.open_signals(session, cap=cap, now=now)
         round_at = now.isoformat()
         picked_ids = [signal.id for signal, _, _ in picked]
@@ -633,13 +637,34 @@ class SimulationCompletionService:
             groups.setdefault(key, []).append((signal, start))
         results = [{"signal_id": signal_id, "status": MARKET_UNPROVEN, "new_events": 0}
                    for signal_id in unproven]
-        for (_symbol, _market, _fallback), items in groups.items():
+        # Cheapest window first: the group whose earliest start is newest is served before a group
+        # whose fetch must page a long history, so a slow group can never starve the cheap ones.
+        ordered_groups = sorted(groups.items(), key=lambda kv: min(start for _s, start in kv[1]), reverse=True)
+        for (_symbol, _market, _fallback), items in ordered_groups:
             if self._clock() - round_started >= ROUND_TIME_CAP_SECONDS:
                 break   # round budget spent: the rest wait for the next cycle, untouched
             earliest = min(start for _signal, start in items)
             fetch_started = self._clock()
+            if default_provider:
+                # Only automated Q9 has these deadlines. The same paginator and venue gate remain in
+                # charge; the per-group budget is checked before every page, mid-fetch.
+                def assert_fetch_budget(_started=fetch_started):
+                    if self._clock() - _started >= GROUP_FETCH_BUDGET_SECONDS:
+                        raise _GroupFetchBudgetExceeded()
+                provider = BinanceHistoricalOhlcvProvider(client=BinanceClient(
+                    before_ohlcv_send=lambda: (assert_time_remains(), assert_fetch_budget()),
+                    before_ohlcv_transport_retry=require_retry_time,
+                ))
             try:
                 candles = self._fetch_gap(session, items[0][0], start=earliest, end=now, provider=provider)
+            except _GroupFetchBudgetExceeded:
+                elapsed["fetch"] += self._clock() - fetch_started
+                # The group announced its slice is spent: no partial replay, no attempt charged, no
+                # deferral priority - and the round moves on instead of starving the other groups.
+                log.info("q9 sweep: group fetch budget spent for %s/%s; group deferred, round continues", _symbol, _market)
+                for item, _ in items:
+                    observe(item.id, "NOT_CHECKED", DEFERRED_OWN_FETCH, "FETCH", "NONE")
+                continue
             except _RoundTransportRetryDoesNotFit:
                 elapsed["fetch"] += self._clock() - fetch_started
                 # This fetch did not finish. Do not replay a partial prefix or charge a budget slot.
