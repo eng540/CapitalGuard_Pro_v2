@@ -406,6 +406,17 @@ def _recorded_plan_basis_line(rec) -> str:
     return ''
 
 
+# Terminations before any entry: no activation, no exit, no result ever happened. The card must say
+# so instead of "TRADE CLOSED" with an unavailable result. Mirrors the list icon (keyboards.py:194)
+# and the analyst-ledger termination set (analyst_discovery_service.py:115).
+_PRE_ENTRY_TERMINAL_EVENTS = frozenset({'PENDING_CANCELLED', 'INVALIDATED', 'REVERSED_BEFORE_ENTRY'})
+
+
+def _terminated_before_entry(rec) -> bool:
+    return any(str(_get_attr(e, 'event_type') or '').upper() in _PRE_ENTRY_TERMINAL_EVENTS
+               for e in (getattr(rec, 'events', None) or ()))
+
+
 def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) -> str:
     status = _get_attr(rec, 'status')
     if getattr(rec, 'source_plan_monitor', False):
@@ -418,8 +429,7 @@ def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) ->
     status_str = getattr(status, 'value', status)
     if status_str == 'PENDING':
         return '⏳ <b>بانتظار دليل الدخول</b>'
-    if status_str == 'CLOSED' and any(getattr(e, 'event_type', None) == 'PENDING_CANCELLED'
-                                      for e in (getattr(rec, 'events', None) or ())):
+    if status_str == 'CLOSED' and _terminated_before_entry(rec):
         return '🚫 <b>أُلغيت قبل التفعيل</b>\nلا خروج ولا نتيجة'
     if status_str == 'CLOSED':
         from capitalguard.application.services.position_returns import recorded_recommendation_result
@@ -449,10 +459,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
                     txt += f" (Diff: {abs(float(dist)):.2f}%)"
             return txt
             
-        if status_str == "CLOSED" and any(
-            getattr(event, "event_type", None) == "PENDING_CANCELLED"
-            for event in (getattr(rec, "events", None) or ())
-        ):
+        if status_str == "CLOSED" and _terminated_before_entry(rec):
             return "🚫 <b>CANCELLED BEFORE ACTIVATION</b>\nNo entry or result was recorded."
 
         if status_str == "CLOSED":
