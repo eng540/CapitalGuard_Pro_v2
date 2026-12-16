@@ -105,7 +105,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         **({"entry_high": data["entry_high"]} if data.get("entry_high") is not None else {}),
         "entry_note": data.get("entry_note"),  # range/ladder note, shown like the historical path
         "notes": None,
-        "order_type": None,                    # never pre-chosen
+        "order_type": None,                    # the typed preview installs source-proven order types below
         "awaiting_field": None,
     }
 
@@ -602,10 +602,12 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     decision = await read_signal_text(raw_text, user_id)
     if not _readable(decision):
         return None
-    from capitalguard.application.services.signal_text_facts import close_stop, entry_zone
+    from capitalguard.application.services.signal_text_facts import close_stop, entry_zone, explicit_market_and_order_type
     from capitalguard.application.services.stop_close_evidence import stop_line_close_frames
 
     data = dict(decision.data or {})
+    # Only source-proven selectors can drive the draft, even if the reader suggests others.
+    data["market"], stated_order_type = explicit_market_and_order_type(raw_text)
     if not (data.get("entry_terms") or data.get("entry_high")) and entry_zone(raw_text):
         data["entry_unread"] = True  # A source range does not permit release of its scalar projection.
     stated_close = close_stop(raw_text)
@@ -614,6 +616,7 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     if data.get("stop_close") and stated_close and stated_close["price"] == data.get("stop_loss"):
         data["stop_direction"] = stated_close["direction"]
     preview = new_preview_state(raw_text, data, message_id, message_date)
+    preview["order_type"] = stated_order_type
     if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         resolved = await _resolve_market_entry(raw_text, message_date, preview.get("asset"))
         if resolved and resolved.get("price"):

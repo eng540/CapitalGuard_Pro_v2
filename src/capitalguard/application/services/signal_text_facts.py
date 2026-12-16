@@ -225,3 +225,30 @@ def fix_units(raw: str, data: dict) -> tuple[dict, list]:
     if targets:
         out["targets"] = targets
     return out, notes
+
+
+# Explicit fields in the analyst's typed creation path, not mentions in prose.
+_MARKET_LABEL = re.compile(r"(?:market|السوق|سوق)\s*[:：]\s*(.+)", re.I)
+_ORDER_LABEL = re.compile(r"(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：]\s*(.+)", re.I)
+_MARKET_TOKEN = re.compile(r"spot|futures|سبوت|فوري|فيوتشر", re.I)
+_ORDER_TOKEN = re.compile(r"stop[ _-]+market|limit|market|breakout|ستوب +ماركت|محدّد|محدد", re.I)
+_HEADER = re.compile(r"(?:(?:#?\w+)\s+(?:LONG|SHORT)\s+)?"
+                     rf"(?P<market>{_MARKET_TOKEN.pattern})\s+(?P<order>{_ORDER_TOKEN.pattern})", re.I)
+
+
+def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[str]]:
+    """Read labeled lines or a compact market/order header; conflicts stay unset."""
+    markets, orders = set(), set()
+    for line in text.splitlines():
+        line = line.strip()
+        header = _HEADER.fullmatch(line)
+        market_label, order_label = _MARKET_LABEL.fullmatch(line), _ORDER_LABEL.fullmatch(line)
+        m = header['market'] if header else market_label[1] if market_label else line
+        o = header['order'] if header else order_label[1] if order_label else line
+        if _MARKET_TOKEN.fullmatch(m):
+            markets.add('Spot' if m.lower() in {'spot', 'سبوت', 'فوري'} else 'Futures')
+        if _ORDER_TOKEN.fullmatch(o):
+            kind = re.sub(r"[ _-]+", "_", o.upper())
+            orders.add({'ستوب_ماركت': 'STOP_MARKET', 'محدّد': 'LIMIT', 'محدد': 'LIMIT'}.get(kind, kind))
+    return (next(iter(markets)) if len(markets) == 1 else None,
+            next(iter(orders)) if len(orders) == 1 else None)
