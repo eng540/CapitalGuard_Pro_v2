@@ -1540,8 +1540,10 @@ class LifecycleService:
         for point in suffix:
             record = json.dumps(self._native_stage_b_point_record(point), sort_keys=True, separators=(',', ':'))
             chain = hashlib.sha256((chain + record).encode()).hexdigest()
+        from capitalguard.application.services.native_stage_b_spot_trace import timed_effect_savepoint
+
         try:
-            with session.begin_nested():
+            with timed_effect_savepoint(), session.begin_nested():
                 staged = await self._stage_native_ordinary_exits(
                     session, rec, revision, previous, suffix[-1].sequence, chain, suffix, effect,
                     self._native_stage_b_point_record, find_stage_b_exit_evidence,
@@ -1565,7 +1567,7 @@ class LifecycleService:
         from capitalguard.application.services.native_stage_b_evidence import find_stage_b_entry_evidence
         from capitalguard.application.services.native_stage_b_recovery import verify_stage_b_continuity
         from capitalguard.application.services.native_stage_b_spot_sequence import spot_point_from_record
-        from capitalguard.application.services.native_stage_b_spot_trace import note_activation
+        from capitalguard.application.services.native_stage_b_spot_trace import note_activation, note_timed_effect
 
         rec = self.repo.get_for_update(session, item_id)
         if rec is None:
@@ -1633,6 +1635,7 @@ class LifecycleService:
             'observation_price': str(effect.price), 'sequence': effect.sequence, 'venue_ts_ms': effect.venue_ts_ms,
             'exact_touch': evidence.exact_touch, 'verified_through': suffix[-1].sequence,
         })
+        note_timed_effect('ACTIVATED', effect)
         note_activation(evidence.exact_touch)
         return True
 
@@ -1669,7 +1672,9 @@ class LifecycleService:
             StageBPoint, StageBRecoveryWindow,
         )
 
-        from capitalguard.application.services.native_stage_b_spot_trace import Coverage, Match, note, note_activation
+        from capitalguard.application.services.native_stage_b_spot_trace import (
+            Coverage, Match, note, note_activation, note_timed_effect, timed_effect_savepoint,
+        )
 
         if type(evidence_item_id) is not int or evidence_item_id != item_id:
             return False
@@ -1859,7 +1864,7 @@ class LifecycleService:
                 # Savepoint only: the caller still owns the one durable commit.
                 # A late follower range refusal must also discard any staged TP,
                 # outbox row and source close from this same candidate batch.
-                with session.begin_nested():
+                with timed_effect_savepoint(), session.begin_nested():
                     staged = await self._stage_native_ordinary_exits(
                         session, rec, revision, previous, window.through, prefix_digest(window.through),
                         suffix.points, checkpoint, point_record, find_stage_b_exit_evidence,
@@ -1938,11 +1943,14 @@ class LifecycleService:
             'verified_through': window.through,
         })
         if by_sequence and kind == 'BREAKOUT':
+            note_timed_effect('ACTIVATED', evidence.observation)
             note_activation(evidence.exact_touch)
         return True
 
     async def _stage_native_ordinary_exits(self, session, rec, revision, previous, through, digest,
                                            points, checkpoint, point_record, planner, *, spot_cursor=None):
+        from capitalguard.application.services.native_stage_b_spot_trace import note_timed_effect
+
         # Only ordinary stops are decided; do not silently replace profit-stop semantics.
         if rec.profit_stop_active or rec.profit_stop_mode != 'NONE' or not rec.targets:
             return False
@@ -2034,11 +2042,13 @@ class LifecycleService:
             last = observed
             if item.kind == 'TARGET':
                 self._stage_recommendation_target(session, rec, item.target_index, written, mode, detail)
+                note_timed_effect(f'TP{item.target_index}_HIT', observed)
                 if not terminal_target:
                     rec.open_size_percent = result['open_pct'] + allocated
                     _, _, partial = self._stage_recommendation_partial(
                         session, rec, allocated, written, mode=mode, evidence={**detail, **accounting, 'price': str(written)},
                     )
+                    note_timed_effect('PARTIAL', observed)
                     await self._sync_tracked_trades_from_recommendation(
                         session, rec, 'SOURCE_PARTIAL', partial, mode=mode, defer_index=True,
                     )
@@ -2054,6 +2064,7 @@ class LifecycleService:
             detail['remaining_close_percent'] = str(allocated)
             detail['price'] = str(written)
             terminal = self._stage_recommendation_close(session, rec, written, reason=reason, mode=mode, evidence=detail)
+            note_timed_effect('FINAL_CLOSE', observed)
             await self._sync_tracked_trades_from_recommendation(
                 session, rec, 'SOURCE_CLOSED', terminal, mode=mode, defer_index=True,
             )

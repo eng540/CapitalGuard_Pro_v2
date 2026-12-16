@@ -1,7 +1,9 @@
 """Best-effort, bounded diagnostics for one admitted native Spot probe."""
+from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
 from threading import Lock
+import time
 
 
 class Receipt(str, Enum):
@@ -42,8 +44,10 @@ class Write(str, Enum):
 
 
 class ProbeTrace:
-    def __init__(self, eligible, *, observation_deadline=None):
+    def __init__(self, eligible, *, observation_deadline=None, batch_start_ns=None):
         self.observation_deadline = observation_deadline
+        self.batch_start_ns = batch_start_ns
+        self.committed_effects = []
         self._singleton = eligible is not None and len(eligible) == 1
         self._multi = eligible is not None and len(eligible) > 1
         self._seen = set()
@@ -114,3 +118,50 @@ def note_activation(exact_touch):
     if _ACTIVE.get() is not None:
         _ACTIVATION_STAGED.set(True)
         note(Match.EXACT_TOUCH_STAGED if exact_touch else Match.ORDERED_CROSS_STAGED)
+
+
+_TIMED_EFFECTS = ContextVar('native_spot_timed_effects', default=None)
+
+
+def note_timed_effect(kind, observation):
+    staged = _TIMED_EFFECTS.get()
+    if staged is not None:
+        staged.append((kind, observation.sequence, observation.venue_ts_us, time.monotonic_ns()))
+
+
+@contextmanager
+def timed_effect_savepoint():
+    # Scope this inside the outer transaction and outside its SQL savepoint;
+    # a rolled back savepoint must never emit a confirmed effect sample.
+    parent = _TIMED_EFFECTS.get()
+    if parent is None:
+        yield
+        return
+    child = []
+    token = _TIMED_EFFECTS.set(child)
+    try:
+        yield
+        parent.extend(child)
+    finally:
+        _TIMED_EFFECTS.reset(token)
+
+
+@contextmanager
+def timed_effect_write_scope(write_scope, item_id):
+    trace = _ACTIVE.get()
+    if not isinstance(trace, ProbeTrace) or trace.batch_start_ns is None:
+        with write_scope() as session:
+            yield session
+        return
+    captured = []
+    token = _TIMED_EFFECTS.set(captured)
+    apply_start = time.monotonic_ns()
+    try:
+        with write_scope() as session:
+            yield session
+        if captured:
+            # The scope exited normally, after its existing commit. A raised
+            # or ambiguous commit does not emit a committed timing sample.
+            trace.committed_effects.append((item_id, apply_start, time.monotonic_ns(), tuple(captured)))
+    finally:
+        _TIMED_EFFECTS.reset(token)

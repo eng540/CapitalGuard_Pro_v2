@@ -77,6 +77,7 @@ class LiveSpotEvidenceOwner:
 
         # Continuous reader state (capture task owns the spool on this loop).
         self._spool = deque()               # normalized rows in venue id order
+        self._receipt_by_sequence = {}      # bounded with the spool and pending WS rows
         self._last_live_id = None           # highest venue id ever accepted
         self._spool_gaps = deque(maxlen=_MAX_GAP_RECORDS)  # (after_id, before_id), ordered
         self._verified_pending = None       # latest corroborated page, supersedes older ones
@@ -427,8 +428,11 @@ class LiveSpotEvidenceOwner:
         self._spool.append(row)
         self._last_live_id = row['id']
         self._last_live_at = time.monotonic()
+        receipt, _ = self._receipt_by_sequence.get(row['id'], (None, None))
+        self._receipt_by_sequence[row['id']] = (receipt, time.monotonic_ns())
         while len(self._spool) > _SPOOL_MAX_ROWS:
-            self._spool.popleft()
+            old = self._spool.popleft()
+            self._receipt_by_sequence.pop(old['id'], None)
             self._capture_rows_evicted += 1
         if self._continuous_live_rows >= 2:
             self._capture_qualified = True
@@ -543,6 +547,7 @@ class LiveSpotEvidenceOwner:
         async with websockets.connect(WS, open_timeout=5, close_timeout=1, max_size=4096, max_queue=16) as ws:
             while not self._closing:
                 packet = await asyncio.wait_for(ws.recv(), timeout=_STREAM_STALL_SECONDS)
+                received_ns = time.monotonic_ns()
                 payload = json.loads(packet)
                 if not source.observe_stream_trade(payload, generation=generation, time_unit='us'):
                     return
@@ -558,6 +563,7 @@ class LiveSpotEvidenceOwner:
                         self._record_gap(head['id'], head['id'])
                         return
                     continue
+                self._receipt_by_sequence.setdefault(head['id'], (received_ns, None))
                 self._continuous_live_rows += 1
                 if last is None:
                     self._record_live_row(head)
@@ -565,6 +571,8 @@ class LiveSpotEvidenceOwner:
                 conflicting = self._pending_live.setdefault(head['id'], head) != head
                 if conflicting or len(self._pending_live) > _SPOOL_MAX_ROWS:
                     self._hold_capture_evidence('conflicting_buffered_trade' if conflicting else 'gap_buffer_capacity_exhausted')
+                    for sequence in self._pending_live:
+                        self._receipt_by_sequence.pop(sequence, None)
                     self._pending_live.clear()
                     self._record_gap(last, head['id'])
                     continue
@@ -743,6 +751,23 @@ class LiveSpotEvidenceOwner:
         except (SQLAlchemyError, TimeoutError) as exc:
             _log_swallowed(_log, 'native_spot:acceptance_sample', exc, level=logging.DEBUG)
 
+    def _log_committed_timing(self, trace):
+        # Only committed effects, never per input row or pre-commit SQL. A
+        # REST-recovered or evicted receipt stays unknown, not time zero.
+        def elapsed(start, end):
+            return '-' if start is None or end < start else f'{(end - start) / 1_000_000:.3f}'
+
+        for item, applying, committed, effects in trace.committed_effects:
+            for kind, sequence, venue_us, staged in effects:
+                received, contiguous = self._receipt_by_sequence.get(sequence, (None, None))
+                batch = trace.batch_start_ns
+                _log.info('native_spot effect_timing item=%s event=%s sequence=%s venue_us=%s '
+                          'receipt_to_contiguous_ms=%s contiguous_to_batch_ms=%s batch_to_apply_ms=%s '
+                          'apply_to_staged_ms=%s staged_to_commit_ms=%s receipt_to_commit_ms=%s',
+                          item, kind, sequence, venue_us, elapsed(received, contiguous) if contiguous is not None else '-',
+                          elapsed(contiguous, batch), elapsed(batch, applying), elapsed(applying, staged),
+                          elapsed(staged, committed), elapsed(received, committed))
+
     async def _writer_loop(self, claim=None):
         """Background writer. The claim is taken and released here; capture and
         corroboration never wait for either. Order is preserved by handling one
@@ -804,6 +829,7 @@ class LiveSpotEvidenceOwner:
                 # The existing locked writer checks each exact original fence and
                 # its durable checkpoint on every retry. No dangling queue item
                 # can be lost while the executor awaits commit.
+                batch_start_ns = time.monotonic_ns()
                 page = (self._spool[-1]['id'], tuple(self._spool))
                 points = await asyncio.to_thread(verified_sequence_points, 'BTCUSDT', page)
                 if not points or self._capture_overflow:
@@ -814,7 +840,7 @@ class LiveSpotEvidenceOwner:
                 for _ in range(4):
                     if self._closing or self._capture_overflow:
                         break
-                    trace = ProbeTrace(eligible)
+                    trace = ProbeTrace(eligible, batch_start_ns=batch_start_ns)
                     self._writer_trace = trace
                     context = _ACTIVE.set(trace)
                     self._writer_safe_to_finish = False
@@ -824,6 +850,7 @@ class LiveSpotEvidenceOwner:
                         verify_owner = self._writer_safe_to_finish and trace.fence_refused()
                     finally:
                         _ACTIVE.reset(context)
+                        self._log_committed_timing(trace)
                     if not self._writer_safe_to_finish:
                         raise _WriterSettlementUnconfirmed()
                     if verify_owner or not trace.followup_needed():

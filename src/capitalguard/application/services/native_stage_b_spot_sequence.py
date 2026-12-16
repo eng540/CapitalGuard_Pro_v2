@@ -13,7 +13,7 @@ from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX, is_nati
 
 from capitalguard.application.services.native_stage_b_input import parse_stage_b_trade
 from capitalguard.application.services.native_stage_b_spot_trace import (
-    _ACTIVATION_STAGED, _ACTIVE, Coverage, Match, Write, note,
+    _ACTIVATION_STAGED, _ACTIVE, Coverage, Match, Write, note, timed_effect_write_scope,
 )
 from capitalguard.application.services.native_stage_b_recovery import (
     StageBEligibilityBoundary, StageBPoint, StageBRecoveryWindow, StageBSeries, StageBStoredAcceptance,
@@ -275,7 +275,7 @@ class NativeSpotSequenceDispatch:
 
     async def _apply_one(self, item_id, revision, points, *, claim=None):
         try:
-            with self.write_scope() as session:
+            with timed_effect_write_scope(self.write_scope, item_id) as session:
                 self._bound_transaction(session)
                 if self.writer_fence is not None and not self.writer_fence(session, claim):
                     note(Write.FENCE_REFUSED)
