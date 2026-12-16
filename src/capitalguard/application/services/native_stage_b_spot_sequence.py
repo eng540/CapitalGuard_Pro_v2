@@ -114,6 +114,11 @@ class NativeSpotSequenceDispatch:
             # until its transaction has committed or rolled back and closed.
             await asyncio.wait((writer,))
 
+    def pending_writer(self):
+        """An in-process witness, never a durable proof or claim token."""
+        writer = self._writer
+        return writer if writer is not None and not writer.done() else None
+
     def writer_settled(self):
         # The async observing task can time out while the shielded executor still
         # owns a transaction. A cancelled or exceptional future is not a witness.
