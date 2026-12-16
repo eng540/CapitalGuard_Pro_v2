@@ -1508,22 +1508,7 @@ class AlertService:
             self._index_read_ticket += 1
             read_ticket = self._index_read_ticket
         try:
-            # The effect-causing symbol still waits for a fresh index before
-            # judging its next tick. Synchronous SQL and dictionary building
-            # must not park the reader and every other symbol's workers.
-            new_index = await asyncio.to_thread(self._read_trigger_index)
-            if new_index is None:
-                return False
-            if self._triggers_lock is not None:
-                async with self._triggers_lock:
-                    applied = self._apply_new_index(new_index, seq0, preserve_engine_state, read_ticket=read_ticket)
-            else:
-                with self._sync_lock:
-                    applied = self._apply_new_index(new_index, seq0, preserve_engine_state, read_ticket=read_ticket)
-            if applied is not False:
-                log.info("AlertService: index built: %d symbols, %d triggers.",
-                         len(new_index), sum(len(v) for v in new_index.values()))
-            return True  # a newer successfully applied read also satisfies this refresh
+            return await self._build_triggers_index_inner(seq0, preserve_engine_state, read_ticket=read_ticket)
         finally:
             with self._diag_lock:
                 self._inflight_reads.remove(seq0)
@@ -1531,6 +1516,25 @@ class AlertService:
                 self._recent_patches = {
                     k: v for k, v in self._recent_patches.items() if floor is not None and v[0] > floor
                 }
+
+    async def _build_triggers_index_inner(self, seq0, preserve_engine_state=False, *, read_ticket=None):
+        # The effect-causing symbol still waits for a fresh index before
+        # judging its next tick. Synchronous SQL and dictionary building
+        # must not park the reader and every other symbol's workers.
+        new_index = await asyncio.to_thread(self._read_trigger_index)
+        if new_index is None:
+            return False
+        kwargs = {} if read_ticket is None else {'read_ticket': read_ticket}
+        if self._triggers_lock is not None:
+            async with self._triggers_lock:
+                applied = self._apply_new_index(new_index, seq0, preserve_engine_state, **kwargs)
+        else:
+            with self._sync_lock:
+                applied = self._apply_new_index(new_index, seq0, preserve_engine_state, **kwargs)
+        if applied is not False:
+            log.info("AlertService: index built: %d symbols, %d triggers.",
+                     len(new_index), sum(len(v) for v in new_index.values()))
+        return True  # a newer successfully applied read also satisfies this refresh
 
     def _read_trigger_index(self):
         try:
