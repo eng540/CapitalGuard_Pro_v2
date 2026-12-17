@@ -696,6 +696,7 @@ _C_BUCKET_AR = {
     "measurement_failed": "تعذر قياسها",
     "other_unclassified": "غير مصنفة",
     "target_study": "دراسة أهداف",
+    "unavailable": "غير متاحة",
 }
 
 _C_BASIS_AR = {

@@ -718,3 +718,51 @@ def test_admitted_claim_compares_only_to_its_same_study_owner_reviewed_original(
     claim.raw_text = "Trade closed.\nNet result: +11%"
     db_session.flush()
     assert compare_claim_to_reviewed_original(db_session, **args) == {"status": "ORIGINAL_COMPARISON_UNAVAILABLE"}
+
+
+def test_c_batch_summary_through_the_real_finalizer_counts_a_duplicate_once(db_session):
+    """The C batch contract consumes the real finalizer's items: a duplicate receipt enters the
+    duplicate bucket exactly once, and the canonical batch's replayed item is measured."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    first = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10),
+        limit=3, provider=FakeProvider(_candles(high=111)))
+    assert first["status"] == "COMPLETED"
+
+    duplicate_batch = HistoricalForwardingService().start_batch(
+        db_session, channel_catalog_id=batch.channel_catalog_id, requested_by_user_id=77,
+        expected_source_chat_id=-1007001, mode="SINGLE", max_records=1)
+    duplicate = HistoricalForwardingService().stage_message(
+        db_session,
+        batch_id=duplicate_batch.id,
+        message=ForwardedMessageInput(
+            receiver_chat_id=701, receiver_message_id=8001, forwarding_user_id=77,
+            source_chat_id=-1007001, source_message_id=7001, source_origin_type="CHANNEL",
+            source_message_timestamp=SOURCE_TIME,
+            raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
+            metadata={"source_title": "Canonical historical source"}),
+    )
+    assert duplicate.validation_status == "DUPLICATE"
+    result = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=duplicate_batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10),
+        limit=3, provider=FakeProvider(_candles(high=111)))
+    assert result["items"][0]["status"] == "ALREADY_REGISTERED"
+
+    dup_contract = summarize_batch(db_session, duplicate_batch.id, items=result["items"])
+    b = dup_contract["inputs"]["breakdown"]
+    assert b["duplicate"] == 1
+    assert dup_contract["inputs"]["received"] == 1
+    assert dup_contract["inputs"]["accounted"] == 1  # one receipt, exactly one bucket
+    assert dup_contract["inputs"]["reconciled"] is True
+    assert dup_contract["outcome"]["measurable"]["count"] == 0
+
+    canonical = summarize_batch(db_session, batch.id, items=first["items"])
+    cb = canonical["inputs"]["breakdown"]
+    assert cb["closed_targets"] == 1
+    # this signal states no close shares: the canonical measurement is SHARES_INVALID, named as
+    # a not-measurable exclusion - never silently counted, never turned into a measured result
+    assert canonical["outcome"]["not_measurable"] == {"SHARES_INVALID": 1}
+    assert canonical["outcome"]["measurable"]["count"] == 0
+    assert canonical["inputs"]["received"] == 1 and canonical["inputs"]["reconciled"] is True

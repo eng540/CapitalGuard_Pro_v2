@@ -807,11 +807,13 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         return
     search = " ".join(search_tokens).strip() or None
     service = AnalystDiscoveryService(minimum_sample_size=5)
+    # Fetch wide first: the C contract sorts the full candidate set, then the display slices -
+    # a legacy top-10 must never decide who enters the contract ranking.
     records = service.find_analysts(
         db_session,
         search=search,
         include_ineligible=True,
-        limit=10,
+        limit=100,
         window_days=window_days,
     )
     if not records:
@@ -839,6 +841,7 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         ),
         reverse=True,
     )
+    contracts = contracts[:10]
     for record, contract in contracts:
         measurable = contract["outcome"]["measurable"]
         c_eligibility = contract["eligibility"]
@@ -892,17 +895,39 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         # Static text only: int() errors echo the user's raw token.
         await update.message.reply_html("⚠️ days يجب أن تكون رقمًا بين 1 و3650")
         return
-    channel_codes = [filters["channel"]] if filters.get("channel") else None
-    rows = AnalystComparisonService(minimum_sample_size=5).compare_channels(
-        db_session,
-        analyst.id,
-        channel_codes=channel_codes,
-        asset=filters.get("asset"),
-        market=filters.get("market"),
-        window_days=window_days,
+    channel_codes = {filters["channel"].strip().upper()} if filters.get("channel") else None
+    # Channel selection comes from the C contract population itself (all linked channels of the
+    # analyst's counted records, any lifecycle state): a legacy closed-only population must never
+    # make a channel disappear from the comparison.
+    from sqlalchemy import select
+
+    from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
+    from capitalguard.infrastructure.db.models.recommendation_channel_ref import RecommendationChannelRef
+    from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
+
+    channel_query = (
+        select(ChannelCatalog)
+        .join(RecommendationChannelRef, RecommendationChannelRef.channel_catalog_id == ChannelCatalog.id)
+        .join(Recommendation, Recommendation.id == RecommendationChannelRef.recommendation_id)
+        .where(
+            Recommendation.analyst_id == analyst.id,
+            Recommendation.is_shadow.is_(False),
+            scalar_recommendation_projection(),
+            (Recommendation.native_acceptance_revision.is_(None)
+             | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
+        )
+        .distinct()
+        .order_by(ChannelCatalog.channel_code)
     )
+    rows = [
+        {"channel_id": c.id, "channel_code": c.channel_code, "channel_title": c.title}
+        for c in db_session.execute(channel_query).scalars().all()
+        if channel_codes is None or str(c.channel_code or "").strip().upper() in channel_codes
+    ]
     if not rows:
-        await update.message.reply_html("📭 لا توجد نتائج مغلقة مرتبطة بقنوات هذا المحلل بعد.")
+        await update.message.reply_html("📭 لا توجد قنوات مرتبطة بسجلات هذا المحلل بعد.")
         return
 
     lines = [

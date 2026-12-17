@@ -224,17 +224,24 @@ def summarize_records(
 
                 exit_price = getattr(record, "exit_price", None)
                 base = effective_entry(record)
-                try:
-                    _base = _D(str(getattr(base, "value", base)))
-                    _exit = _D(str(getattr(exit_price, "value", exit_price)))
-                    derivable = _base.is_finite() and _exit.is_finite() and _base > 0 and _exit > 0
-                except Exception:
-                    derivable = False
+                side = str(getattr(record, "side", "") or "").upper()
+                invalid_inputs = False
+                if exit_price is not None:
+                    try:
+                        _base = _D(str(getattr(base, "value", base)))
+                        _exit = _D(str(getattr(exit_price, "value", exit_price)))
+                        values_ok = _base.is_finite() and _exit.is_finite() and _base > 0 and _exit > 0
+                    except Exception:
+                        values_ok = False
+                    # Strict validated inputs: an unknown side or a malformed value must never
+                    # become a measured zero - the exclusion is named, not hidden.
+                    invalid_inputs = not (values_ok and side in ("LONG", "SHORT"))
+                derivable = exit_price is not None and not invalid_inputs
                 if derivable:
-                    value = price_return_pct(base, exit_price, getattr(record, "side", "LONG"))
+                    value = price_return_pct(base, exit_price, side)
                     basis = "LEGACY_LAST_EXIT"
             if value is None:
-                reason = str(basis or "NO_RESULT")
+                reason = "INVALID_DERIVATION_INPUT" if invalid_inputs else str(basis or "NO_RESULT")
                 not_measurable[reason] = not_measurable.get(reason, 0) + 1
                 continue
             try:
@@ -351,17 +358,35 @@ _MEASUREMENT_BUCKET = {
 }
 
 
-def _has_recorded_stop(measurement: Mapping[str, Any]) -> bool:
-    """Recorded SL evidence inside the measurement's own timeline/events; a status label alone
-    never proves a stop close (reviewer, same rule as stored records)."""
+_ACTIVATION_EVENTS = ("ACTIVATED", "ENTRY", "ENTRY_HIT")
+_STOP_EVENTS = ("SL_HIT", "STOP_HIT", "STOP", "SL", "STOP_LOSS")
+
+
+def _timeline_types(measurement: Mapping[str, Any]) -> list[str]:
+    types: list[str] = []
     for entry in list(measurement.get("timeline") or []) + list(measurement.get("events") or []):
         if isinstance(entry, Mapping):
-            etype = str(entry.get("type") or entry.get("event_type") or entry.get("event") or "").upper()
+            types.append(str(entry.get("type") or entry.get("event_type") or entry.get("event") or "").upper())
         else:
-            etype = str(entry or "").upper()
-        if etype in ("SL_HIT", "STOP_HIT", "STOP", "SL", "STOP_LOSS"):
-            return True
-    return False
+            types.append(str(entry or "").upper())
+    return types
+
+
+def _has_activation_evidence(measurement: Mapping[str, Any]) -> bool:
+    """Recorded activation/entry evidence in the measurement's own timeline: the same rule the
+    records path applies, so the target basis is derived consistently from activation evidence."""
+    return any(etype in _ACTIVATION_EVENTS for etype in _timeline_types(measurement))
+
+
+def _has_recorded_stop(measurement: Mapping[str, Any]) -> bool:
+    """Recorded SL evidence inside the measurement's own timeline/events; a status label alone
+    never proves a stop close (reviewer, same rule as stored records), and the stop marker must
+    follow the recorded entry: a stop before any activation proves nothing about the trade."""
+    types = _timeline_types(measurement)
+    entry_at = next((i for i, etype in enumerate(types) if etype in _ACTIVATION_EVENTS), None)
+    if entry_at is None:
+        return False
+    return any(etype in _STOP_EVENTS for etype in types[entry_at + 1:])
 
 
 def classify_measurement(measurement: Mapping[str, Any]) -> str:
@@ -410,7 +435,8 @@ def summarize_measurements(
         bucket = classify_measurement(measurement)
         buckets[bucket] = buckets.get(bucket, 0) + 1
 
-        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL)
+        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL) \
+            and _has_activation_evidence(measurement)
         if at_risk:
             targets = list(measurement.get("targets") or [])
             if not targets:
@@ -419,11 +445,20 @@ def summarize_measurements(
                 target_total += len(targets)
                 target_hits += sum(1 for t in targets if isinstance(t, Mapping) and t.get("hit"))
 
+        # A nonfinite realized share is invalid evidence, screened BEFORE the contract derivation
+        # (the derivation itself refuses to carry it) and before any comparison.
+        realized_raw = measurement.get("realized_pct")
+        nonfinite_share = False
+        if realized_raw is not None:
+            try:
+                nonfinite_share = not Decimal(str(realized_raw)).is_finite()
+            except (InvalidOperation, ValueError):
+                nonfinite_share = True
         contract = measurement.get("result_contract")
         if not isinstance(contract, Mapping) or "availability" not in contract:
-            contract = measurement_contract(measurement)
-        availability = str(contract.get("availability") or "")
-        raw_value = contract.get("value_exact") or contract.get("value")
+            contract = None if nonfinite_share else measurement_contract(measurement)
+        availability = "INVALID_VALUE" if nonfinite_share else str((contract or {}).get("availability") or "")
+        raw_value = (contract or {}).get("value_exact") or (contract or {}).get("value")
         # Only complete, finite MEASURED outcomes count (reviewer): partial realized-only results
         # and incomplete allocations are named exclusions, never inside the measured total.
         if availability == "MEASURED" and contract.get("complete") is not True:
@@ -440,7 +475,8 @@ def summarize_measurements(
                 realized_value = Decimal(str(realized)) if realized is not None else None
             except (InvalidOperation, ValueError):
                 realized_value = None  # malformed realized share: not partial, never a crash
-            if realized_value is not None and realized_value > 0:
+            if realized_value is not None and realized_value.is_finite() and realized_value > 0:
+                # a nonfinite share is invalid evidence, screened before any comparison
                 active_partial += 1
             continue
         if bucket not in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL):
@@ -512,12 +548,27 @@ def summarize_batch(
         elif status != "INGESTED":
             intake[BUCKET_INCOMPLETE] += 1  # staged/unknown intake state: needs completion, named
 
+    receipt_status = {r.id: str(r.validation_status or "").upper() for r in receipts}
     measurements: list[Mapping[str, Any]] = []
     pending = 0
     failed = 0
     target_study = 0
     other_items = 0
+    unavailable = 0
+    seen_receipt_ids: set[int] = set()
     for item in items or []:
+        rid = item.get("receipt_id")
+        try:
+            rid = int(rid) if rid is not None else None
+        except (TypeError, ValueError):
+            rid = None
+        if rid is not None:
+            seen_receipt_ids.add(rid)
+            rstatus = receipt_status.get(rid, "")
+            # Each receipt enters exactly one bucket: a duplicate or rejected receipt was already
+            # counted in the intake buckets, so its progression item never counts again.
+            if item.get("duplicate") or rstatus == "DUPLICATE" or rstatus.startswith("REJECTED"):
+                continue
         status = str(item.get("status") or "").upper()
         measurement = item.get("measurement")
         if isinstance(measurement, Mapping) and measurement.get("status"):
@@ -528,8 +579,15 @@ def summarize_batch(
             failed += 1
         elif status in ("REPLAY_PENDING", "REPLAY_NOT_RUN", "NOT_MATERIALIZED", "REPLAY_PARTIAL"):
             pending += 1  # awaiting or partially measured: named as pending, never a failure claim
+        elif status in ("FINAL", "REPLAYED", "COMPLETED"):
+            unavailable += 1  # finished yet no measurement attached: explicitly unavailable
         else:
             other_items += 1  # unknown item state: visible, never dropped
+    # Recovered ingested rows with no progression item at all: explicitly unavailable, named.
+    unavailable += sum(
+        1 for rid, rstatus in receipt_status.items()
+        if rstatus == "INGESTED" and rid not in seen_receipt_ids
+    )
 
     contract = summarize_measurements(
         measurements,
@@ -542,6 +600,8 @@ def summarize_batch(
     breakdown[BUCKET_PENDING] = breakdown.get(BUCKET_PENDING, 0) + pending
     breakdown[BUCKET_MEASUREMENT_FAILED] = breakdown.get(BUCKET_MEASUREMENT_FAILED, 0) + failed
     breakdown[BUCKET_OTHER] = breakdown.get(BUCKET_OTHER, 0) + other_items
+    if unavailable:
+        breakdown["unavailable"] = breakdown.get("unavailable", 0) + unavailable
     if target_study:
         breakdown["target_study"] = breakdown.get("target_study", 0) + target_study
     contract["inputs"]["accounted"] = sum(breakdown.values())
@@ -623,6 +683,9 @@ def summarize_channel(
     # never the raw inputs, plus the effective cutoff actually used.
     norm_asset = asset.strip().upper() if asset else None
     norm_market = market.strip() if market else None
+    # The requested window and the clamped window actually applied are declared separately:
+    # max(1, int(window_days)) decides the cutoff, and the scope shows both.
+    applied_window_days = max(1, int(window_days)) if window_days else None
     created_from = None
     if analyst_id is not None:
         query = query.where(Recommendation.analyst_id == analyst_id)
@@ -630,14 +693,15 @@ def summarize_channel(
         query = query.where(Recommendation.asset == norm_asset)
     if norm_market:
         query = query.where(Recommendation.market == norm_market)
-    if window_days:
-        created_from = datetime.now(timezone.utc) - timedelta(days=max(1, int(window_days)))
+    if applied_window_days:
+        created_from = datetime.now(timezone.utc) - timedelta(days=applied_window_days)
         query = query.where(Recommendation.created_at >= created_from)
     records = session.execute(query).scalars().all()
     return summarize_records(
         records,
         scope={"kind": "channel", "id": int(channel_catalog_id), "analyst_id": analyst_id,
                "asset": norm_asset, "market": norm_market, "window_days": window_days,
+               "window_days_applied": applied_window_days,
                "created_from": created_from.isoformat() if created_from else None},
         min_sample=min_sample,
     )

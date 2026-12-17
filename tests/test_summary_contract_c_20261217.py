@@ -162,20 +162,21 @@ def test_measurements_classify_and_count_with_a_contract():
     not_entered = _engine_measure("LONG", 100, 90, (("110", 100),), (("CANCELLED", "100"),))
     open_partial = _engine_measure("LONG", 100, 90, (("110", 50), ("120", 50)),
                                    (("ACTIVATED", "100"), ("TP1", "110")))
-    invalid_close = {"status": "CLOSED_STOP", "targets": [], "timeline": [{"type": "SL_HIT"}],
+    no_entry_stop = {"status": "CLOSED_STOP", "targets": [], "timeline": [{"type": "SL_HIT"}],
                      "result_contract": {"availability": "SHARES_INVALID", "value": None}}
-    items = [closed_targets, closed_stop, not_entered, open_partial, invalid_close]
+    items = [closed_targets, closed_stop, not_entered, open_partial, no_entry_stop]
     contract = summarize_measurements(items, scope={"kind": "batch", "id": 21},
                                       intake={"duplicate": 2, "extraction_failed": 1}, min_sample=1)
     b = contract["inputs"]["breakdown"]
-    assert (b["closed_targets"], b["closed_stop"], b["expired_before_entry"], b["active"]) == (1, 2, 1, 1)
+    # a stop marker with no preceding entry proves nothing: the close is manual, named as such
+    assert (b["closed_targets"], b["closed_stop"], b["closed_manual"], b["expired_before_entry"], b["active"]) == (1, 1, 1, 1, 1)
     assert (b["duplicate"], b["extraction_failed"]) == (2, 1)
     assert contract["inputs"]["reconciled"] is True
     m = contract["outcome"]["measurable"]
     assert (m["count"], m["win"], m["loss"]) == (2, 1, 1)
     th = contract["outcome"]["target_hits"]
     assert th["unit"] == "TARGETS_OF_ACTIVATED_RECORDS" and th["basis"] == "ACTIVATED_RECORDS"
-    assert th["hit"] <= th["of"] and th["of"] == 4  # only at-risk records' targets (partial open included)
+    assert (th["hit"], th["of"], th["unjudgeable"]) == (2, 4, 0)  # activation-evidence basis, partial open included
     assert contract["active_partial"] == 1
     assert contract["outcome"]["not_measurable"] == {"SHARES_INVALID": 1}
     assert contract["r_multiple"]["availability"] == "NOT_ELIGIBLE"
@@ -183,9 +184,17 @@ def test_measurements_classify_and_count_with_a_contract():
 
 
 def test_replay_stop_requires_recorded_stop_evidence():
-    from capitalguard.application.services.summary_contract import BUCKET_CLOSED_MANUAL, classify_measurement
+    from capitalguard.application.services.summary_contract import (
+        BUCKET_CLOSED_MANUAL, BUCKET_CLOSED_STOP, classify_measurement,
+    )
     no_evidence = {"status": "CLOSED_STOP", "targets": [], "timeline": []}
     assert classify_measurement(no_evidence) == BUCKET_CLOSED_MANUAL  # a status label is not proof
+    stop_before_entry = {"status": "CLOSED_STOP", "targets": [],
+                         "timeline": [{"type": "SL_HIT"}, {"type": "ACTIVATED"}]}
+    assert classify_measurement(stop_before_entry) == BUCKET_CLOSED_MANUAL  # the stop must FOLLOW the entry
+    stop_after_entry = {"status": "CLOSED_STOP", "targets": [],
+                        "timeline": [{"type": "ENTRY"}, {"type": "SL"}]}
+    assert classify_measurement(stop_after_entry) == BUCKET_CLOSED_STOP
 
 
 def test_partial_and_incomplete_outcomes_are_named_exclusions_not_measured():
@@ -422,7 +431,8 @@ def test_channel_scope_declares_normalized_filters_and_cutoff_from_uncleaned_inp
     scope = contract["scope"]
     assert scope["asset"] == "BTCUSDT"  # the applied filter, not the raw " btcusdt "
     assert scope["market"] == "Futures"
-    assert scope["window_days"] == -5  # raw value declared, but the applied window is max(1, -5) = 1 day
+    assert scope["window_days"] == -5  # requested value declared...
+    assert scope["window_days_applied"] == 1  # ...separately from the clamped applied window
     assert scope["created_from"] == (fixed_now - timedelta(days=1)).isoformat()
 
 
@@ -439,41 +449,59 @@ def _make_batch(db_session, statuses):
             batch_id=batch.id, receiver_chat_id=-1001, receiver_message_id=9000 + n,
             source_origin_type="CHANNEL_POST", content_hash=f"{n:064d}", validation_status=status))
     db_session.flush()
-    return batch
+    return batch, list(batch.receipts) if hasattr(batch, "receipts") else None
+
+
+def _batch_receipts(db_session, batch):
+    from sqlalchemy import select
+
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
+    return list(db_session.execute(
+        select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.batch_id == batch.id)
+        .order_by(HistoricalForwardReceipt.id)
+    ).scalars().all())
 
 
 def test_batch_summary_names_unavailable_and_pending_items(db_session):
     """The real finalizer's item shapes: a pending item and an item whose measurement is
-    unavailable are each named, never dropped or counted as failures."""
+    unavailable are each named, never dropped or counted as failures - and a recovered ingested
+    row with no progression item is explicitly unavailable."""
     from capitalguard.application.services.summary_contract import summarize_batch
-    batch = _make_batch(db_session, ["INGESTED", "INGESTED", "INGESTED"])
+    batch, _ = _make_batch(db_session, ["INGESTED", "INGESTED", "INGESTED"])
+    receipts = _batch_receipts(db_session, batch)
     measured = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
-    unavailable = {"status": "NOT_MATERIALIZED", "measurement": {"status": "NO_MEASUREMENT", "targets": [], "timeline": [],
-                                                                 "result_contract": {"availability": "NO_MEASUREMENT", "value": None}}}
-    pending = {"status": "REPLAY_PENDING"}
-    contract = summarize_batch(db_session, batch.id, items=[{"status": "FINAL", "measurement": measured}, unavailable, pending])
+    unavailable = {"receipt_id": receipts[1].id, "status": "FINAL"}  # finished, no measurement attached
+    pending = {"receipt_id": receipts[2].id, "status": "REPLAY_PENDING"}
+    contract = summarize_batch(db_session, batch.id,
+                               items=[{"receipt_id": receipts[0].id, "status": "FINAL", "measurement": measured},
+                                      unavailable, pending])
     b = contract["inputs"]["breakdown"]
     assert b["pending"] == 1
     assert b["closed_targets"] == 1
+    assert b["unavailable"] == 1  # finished yet nothing to show: named, not silent
     assert contract["inputs"]["received"] == 3 and contract["inputs"]["reconciled"] is True
-    nm = contract["outcome"]["not_measurable"]
-    assert nm.get("NO_MEASUREMENT") == 1
 
 
 def test_batch_summary_consumes_canonical_measurements_with_real_receipts(db_session):
     """Real stored receipts + real engine measurements through summarize_batch: intake buckets
-    come from the receipts, outcomes from the attached canonical Phase A measurements."""
+    come from the receipts, outcomes from the attached canonical Phase A measurements, and a
+    duplicate receipt's progression item never counts it a second time."""
     from capitalguard.application.services.summary_contract import summarize_batch
-    batch = _make_batch(db_session, ["INGESTED", "INGESTED", "DUPLICATE", "REJECTED_UNPARSEABLE"])
+    batch, _ = _make_batch(db_session, ["INGESTED", "INGESTED", "DUPLICATE", "REJECTED_UNPARSEABLE"])
+    receipts = _batch_receipts(db_session, batch)
     m1 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
     m2 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("SL_HIT", "89")))
-    c1 = summarize_batch(db_session, batch.id, items=[{"status": "FINAL", "measurement": m1},
-                                                      {"status": "FINAL", "measurement": m2}], min_sample=10)
-    c2 = summarize_batch(db_session, batch.id, items=[{"status": "FINAL", "measurement": m1},
-                                                      {"status": "FINAL", "measurement": m2}], min_sample=10)
+    duplicate_item = {"receipt_id": receipts[2].id, "status": "ALREADY_REGISTERED", "duplicate": True,
+                      "previous_receipt_id": receipts[0].id}
+    items = [{"receipt_id": receipts[0].id, "status": "FINAL", "measurement": m1},
+             {"receipt_id": receipts[1].id, "status": "FINAL", "measurement": m2},
+             duplicate_item]
+    c1 = summarize_batch(db_session, batch.id, items=items, min_sample=10)
+    c2 = summarize_batch(db_session, batch.id, items=items, min_sample=10)
     assert c1 == c2
     contract = c1
     b = contract["inputs"]["breakdown"]
+    # the duplicate enters the duplicate bucket ONCE; its progression item adds nothing
     assert (b["closed_targets"], b["closed_stop"], b["duplicate"], b["extraction_failed"]) == (1, 1, 1, 1)
     assert (b["active"], b["pending"]) == (0, 0)
     assert contract["inputs"]["received"] == 4 and contract["inputs"]["reconciled"] is True
@@ -485,6 +513,41 @@ def test_batch_summary_consumes_canonical_measurements_with_real_receipts(db_ses
     # batch gate is the declared denominator: the ratio shows with its denominator, whatever the sample
     assert contract["eligibility"]["ratios_shown"] is True
     assert contract["eligibility"]["gate"] == "DECLARED_DENOMINATOR"
+
+
+def test_batch_summary_names_recovered_rows_without_items_unavailable(db_session):
+    """An ingested receipt that the progression never produced an item for is explicitly
+    unavailable - recovered rows lacking a measurement are named, never dropped."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch, _ = _make_batch(db_session, ["INGESTED", "INGESTED"])
+    receipts = _batch_receipts(db_session, batch)
+    m1 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
+    contract = summarize_batch(db_session, batch.id,
+                               items=[{"receipt_id": receipts[0].id, "status": "FINAL", "measurement": m1}])
+    b = contract["inputs"]["breakdown"]
+    assert b["closed_targets"] == 1 and b["unavailable"] == 1
+    assert contract["inputs"]["received"] == 2 and contract["inputs"]["reconciled"] is True
+
+
+def test_legacy_derivation_rejects_unknown_side_and_malformed_values():
+    """Strict validated inputs: an unknown side or a malformed exit must never become a
+    measured zero - the exclusion is named INVALID_DERIVATION_INPUT."""
+    from capitalguard.application.services.summary_contract import summarize_records
+    unknown_side = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl=None)
+    unknown_side.side = "SIDEWAYS"
+    unknown_side.exit_price = "95"
+    unknown_side.entry = "100"
+    contract = summarize_records([unknown_side], scope={"kind": "analyst", "id": 9}, min_sample=1)
+    assert contract["outcome"]["measurable"]["count"] == 0
+    assert contract["outcome"]["not_measurable"].get("INVALID_DERIVATION_INPUT") == 1
+
+
+def test_nonfinite_active_share_is_never_partial():
+    from capitalguard.application.services.summary_contract import summarize_measurements
+    active = {"status": "OPEN", "realized_pct": "Infinity", "targets": [],
+              "timeline": [{"type": "ENTRY"}]}
+    contract = summarize_measurements([active], scope={"kind": "batch", "id": 23}, min_sample=1)
+    assert contract["active_partial"] == 0  # nonfinite shares are screened before comparison
 
 
 def test_summarize_analyst_excludes_native_paper_rows(db_session):
