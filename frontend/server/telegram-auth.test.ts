@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { authenticateTelegramInitData, classifyTelegramAuthFailure, parseFreshTelegramInitData, TELEGRAM_AUTH_SERVICE_MESSAGE, telegramAuthRejection, telegramAuthServiceError } from "./telegram-auth";
+import { authenticateTelegramInitData, classifyTelegramAuthFailure, parseFreshTelegramInitData, TELEGRAM_AUTH_SERVICE_MESSAGE, TelegramAuthRejectionError, telegramAuthRejection, telegramAuthServiceError } from "./telegram-auth";
 
 const NOW_MS = 1_780_000_000_000;
 
@@ -77,13 +77,31 @@ describe("Telegram-first authentication", () => {
     expect(mapped.message).not.toContain("core.internal");
   });
 
-  it("maps only proven Telegram auth rejections to FORBIDDEN", () => {
+  it("maps only typed Telegram auth rejections to FORBIDDEN", () => {
     for (const code of ["TELEGRAM_AUTH_INVALID", "TELEGRAM_AUTH_EXPIRED", "CAPITALGUARD_TMA_INITDATA_INVALID", "CAPITALGUARD_TMA_AUTH_DENIED"]) {
-      const mapped = telegramAuthRejection(new Error(code));
+      const mapped = telegramAuthRejection(new TelegramAuthRejectionError(code));
       expect(mapped).not.toBeNull();
       expect(mapped?.code).toBe("FORBIDDEN");
       expect(mapped?.message).toBe(code);
     }
+  });
+
+  it("never maps an untyped error to FORBIDDEN, even when its text matches a deny code", () => {
+    for (const code of ["TELEGRAM_AUTH_INVALID", "TELEGRAM_AUTH_EXPIRED", "CAPITALGUARD_TMA_INITDATA_INVALID", "CAPITALGUARD_TMA_AUTH_DENIED"]) {
+      expect(telegramAuthRejection(new Error(code))).toBeNull();
+    }
+  });
+
+  it("raises typed rejections from verification and untyped errors for contract failures", async () => {
+    const denied = await authenticateTelegramInitData(initData(), async () => {
+      throw new Error("CAPITALGUARD_TMA_AUTH_DENIED");
+    }, NOW_MS).catch((error: unknown) => error);
+    expect(denied).toBeInstanceOf(TelegramAuthRejectionError);
+    expect((denied as Error).message).toBe("CAPITALGUARD_TMA_AUTH_DENIED");
+
+    const contract = await authenticateTelegramInitData(initData(), async () => ({} as { telegram_id: number }), NOW_MS).catch((error: unknown) => error);
+    expect(contract).not.toBeInstanceOf(TelegramAuthRejectionError);
+    expect((contract as Error).message).toBe("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
   });
 
   it("never disguises an upstream or server failure as an auth rejection", () => {

@@ -110,14 +110,21 @@ describe("auth.telegram HTTP boundary", () => {
     expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
   });
 
-  it("never leaks raw upstream or internal error text in a 5xx", async () => {
-    fixture.verify.mockRejectedValueOnce(new Error("socket closed at core.internal:8080"));
-    const { status, body } = await callTelegramAuth(signed());
-    expect(status).toBe(500);
-    expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
-    expect(body).not.toContain("socket");
-    expect(body).not.toContain("core.internal");
-    expect(body).not.toContain("stack");
+  it("never leaks raw upstream or internal error text in a 5xx, and logs only the bounded class", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      fixture.verify.mockRejectedValueOnce(new Error("socket closed at core.internal:8080"));
+      const { status, body } = await callTelegramAuth(signed());
+      expect(status).toBe(500);
+      expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
+      expect(body).not.toContain("socket");
+      expect(body).not.toContain("core.internal");
+      expect(body).not.toContain("stack");
+      expect(log).toHaveBeenCalledWith("Telegram auth failure (%s)", "unexpected");
+      expect(log.mock.calls.flat().join(" ")).not.toContain("socket");
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("keeps a persistence failure a fixed 500 without raw error text", async () => {
@@ -128,5 +135,14 @@ describe("auth.telegram HTTP boundary", () => {
     expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
     expect(body).not.toContain("db.internal");
     expect(body).not.toContain("ETIMEDOUT");
+  });
+
+  it("keeps a downstream error a 500 even when its text equals a verifier deny code", async () => {
+    fixture.verify.mockResolvedValueOnce({ telegram_id: 123456 });
+    fixture.upsertUser.mockRejectedValueOnce(new Error("TELEGRAM_AUTH_INVALID"));
+    const { status, body } = await callTelegramAuth(signed());
+    expect(status).toBe(500);
+    expect(errorOf(body).data?.code).toBe("INTERNAL_SERVER_ERROR");
+    expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
   });
 });

@@ -19,24 +19,26 @@ export type TelegramWebIdentity = {
   role?: "trader" | "analyst" | "admin";
 };
 
-function authError(code: string): Error {
-  return new Error(code);
+/** A proven Telegram auth rejection. Only verification and local initData
+ * validation may raise this type; downstream (persistence, session, cookie)
+ * failures can never be one, even if their text matches a known deny code. */
+export class TelegramAuthRejectionError extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(reason);
+    this.name = "TelegramAuthRejectionError";
+    this.reason = reason;
+  }
 }
 
-// Fixed codes that prove the Telegram identity itself was rejected. Anything
-// else - Core outage, timeout, rejected service key, unexpected payload - is
-// an upstream/server problem and must keep surfacing as a server error.
-const TELEGRAM_AUTH_REJECTIONS: ReadonlySet<string> = new Set([
-  "TELEGRAM_AUTH_INVALID",
-  "TELEGRAM_AUTH_EXPIRED",
-  "CAPITALGUARD_TMA_INITDATA_INVALID",
-  "CAPITALGUARD_TMA_AUTH_DENIED",
-]);
+function authError(code: string): TelegramAuthRejectionError {
+  return new TelegramAuthRejectionError(code);
+}
 
 /** Maps a proven Telegram auth rejection to an honest FORBIDDEN (HTTP 403); returns null for every other failure. */
 export function telegramAuthRejection(error: unknown): TRPCError | null {
-  if (error instanceof Error && TELEGRAM_AUTH_REJECTIONS.has(error.message)) {
-    return new TRPCError({ code: "FORBIDDEN", message: error.message });
+  if (error instanceof TelegramAuthRejectionError) {
+    return new TRPCError({ code: "FORBIDDEN", message: error.reason });
   }
   return null;
 }
@@ -97,11 +99,22 @@ export async function authenticateTelegramInitData(
   nowMs = Date.now(),
 ): Promise<TelegramWebIdentity> {
   if (!initData.trim() || initData.length > 10_000) throw authError("TELEGRAM_AUTH_INVALID");
-  const verified = await verify(initData);
+  let verified: { telegram_id: number; role?: TelegramWebIdentity["role"] };
+  try {
+    verified = await verify(initData);
+  } catch (error) {
+    // Only the verifier's own fixed deny codes become typed rejections, and
+    // only here at the verification boundary; every other verifier failure
+    // (contract, outage, service key, transport) stays an untyped error.
+    if (error instanceof Error && (error.message === "CAPITALGUARD_TMA_AUTH_DENIED" || error.message === "CAPITALGUARD_TMA_INITDATA_INVALID")) {
+      throw new TelegramAuthRejectionError(error.message);
+    }
+    throw error;
+  }
   // A malformed verifier result is a service contract failure, not a user denial.
   if (!verified || typeof verified.telegram_id !== "number" || !Number.isSafeInteger(verified.telegram_id) || verified.telegram_id <= 0
     || (verified.role !== undefined && verified.role !== "admin" && verified.role !== "analyst" && verified.role !== "trader")) {
-    throw authError("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
+    throw new Error("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
   }
   const identity = parseFreshTelegramInitData(initData, nowMs);
   if (identity.openId !== `telegram:${verified.telegram_id}`) throw authError("TELEGRAM_AUTH_INVALID");

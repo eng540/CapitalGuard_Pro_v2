@@ -17,8 +17,18 @@ export const appRouter = router({
     telegram: publicProcedure
       .input(z.object({ initData: z.string().trim().min(20).max(10_000) }))
       .mutation(({ ctx, input }) => withRpcPermit(ctx.limits ?? webResourceLimits, "login", clientNetworkKey(ctx.req), ctx.res, async () => {
+        // Only verification and local initData validation can reject the user:
+        // the typed rejection raised inside this block maps to HTTP 403.
+        let identity;
         try {
-          const identity = await authenticateTelegramInitData(input.initData);
+          identity = await authenticateTelegramInitData(input.initData);
+        } catch (error) {
+          throw telegramAuthRejection(error) ?? telegramAuthServiceError(error);
+        }
+        // Downstream persistence/session work is always a server error on
+        // failure - fixed public copy, bounded private classification - even
+        // if its error text happens to match a known verifier deny code.
+        try {
           await db.upsertUser({
             openId: identity.openId,
             name: identity.name,
@@ -37,12 +47,7 @@ export const appRouter = router({
           });
           return user;
         } catch (error) {
-          // Only a proven Telegram auth rejection reaches the user as HTTP 403
-          // (FORBIDDEN) with its fixed code. Every other failure - upstream
-          // contract, outage, persistence or session - stays a server error,
-          // with fixed public copy and a bounded server-side diagnostic; raw
-          // error text never crosses the boundary.
-          throw telegramAuthRejection(error) ?? telegramAuthServiceError(error);
+          throw telegramAuthServiceError(error);
         }
       })),
     logout: publicProcedure.mutation(async ({ ctx }) => {
