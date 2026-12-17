@@ -152,12 +152,13 @@
             sideEl.innerText = signalData.side + (Number.isFinite(levNum) && levNum > 0 ? ` ${levNum}x` : '');
             sideEl.className = `badge ${signalData.side.toLowerCase()}`;
 
-            const pnl = parseFloat(signalData.pnl);
+            const pnl = signalData.pnl;
+            const observed = Number.isFinite(pnl);
             const pnlEl = document.getElementById('pnl');
-            pnlEl.innerText = (pnl > 0 ? "+" : "") + pnl.toFixed(2) + "%";
-            pnlEl.style.color = pnl >= 0 ? "var(--green)" : "var(--red)";
+            pnlEl.innerText = observed ? (pnl > 0 ? "+" : "") + pnl.toFixed(2) + "%" : "غير متاح";
+            pnlEl.style.color = observed ? (pnl >= 0 ? "var(--green)" : "var(--red)") : "";
             
-            document.getElementById('livePrice').innerText = signalData.live_price;
+            document.getElementById('livePrice').innerText = signalData.live_price ?? 'غير متاح';
 
             // 2. Progress Tracker Logic
             renderTracker();
@@ -165,13 +166,12 @@
 
         function renderTracker() {
             const entry = signalData.entry;
-            const lastTp = signalData.targets[signalData.targets.length - 1].price;
+            const lastTp = signalData.targets.at(-1)?.price;
             const live = signalData.live_price;
             
             // Calculate progress % (0 to 100) based on price range [Entry -> Final TP]
             let totalRange = Math.abs(lastTp - entry);
-            let currentDist = Math.abs(live - entry);
-            let progress = (currentDist / totalRange) * 100;
+            let progress = Number.isFinite(live) && totalRange > 0 ? Math.abs(live - entry) / totalRange * 100 : 0;
             
             // Cap at 0-100
             if (signalData.side === 'LONG' && live < entry) progress = 0;
@@ -190,7 +190,7 @@
             // Add TP Dots
             signalData.targets.forEach((t, i) => {
                 let tpDist = Math.abs(t.price - entry);
-                let pos = (tpDist / totalRange) * 100;
+                let pos = totalRange > 0 ? (tpDist / totalRange) * 100 : 0;
                 let isHit = t.hit;
                 createDot(pos, `TP${i+1}`, isHit);
             });
@@ -212,7 +212,8 @@
 
         function initChart() {
             // Convert symbol for TradingView (e.g., BTCUSDT -> BINANCE:BTCUSDT)
-            const symbol = `BINANCE:${signalData.asset.replace('/', '')}`;
+            if (!['Spot', 'Futures'].includes(signalData.market)) return;
+            const symbol = `BINANCE:${signalData.asset.replace('/', '')}${signalData.market === 'Futures' ? '.P' : ''}`;
             
             new TradingView.widget({
                 "container_id": "tv_chart_container",

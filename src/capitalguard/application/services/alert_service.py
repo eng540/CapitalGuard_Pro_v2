@@ -353,6 +353,15 @@ class AlertService:
             return sum(len(v) for k, v in list(self.active_triggers.items()) if (k.partition(":")[2] or "Futures") == market)
         return sum(len(v) for v in list(self.active_triggers.values()))
 
+    def scalar_spot_trigger_count(self) -> int:
+        """Count indexed scalar Spot recommendations, not plans, paper rows, or user copies."""
+        with self._diag_lock:
+            return sum(
+                t.get("item_type") == "recommendation" and t.get("native_order_kind") is None
+                for key, triggers in self.active_triggers.items() if key.endswith(":Spot")
+                for t in triggers
+            )
+
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
         if self._last_tick_at is None:

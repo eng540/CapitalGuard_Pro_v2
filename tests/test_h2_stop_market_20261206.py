@@ -363,3 +363,37 @@ def test_keyboard_card_uses_activation_price():
     assert "PnL: -1.94%" in text and "Entry: 103" in text
     text2 = _text(_item(None))
     assert "PnL: +1.00%" in text2 and "Entry: 100" in text2
+
+
+@pytest.mark.parametrize('market,price,events,hit', [
+    ('Spot', 130.0, ['CREATED_ACTIVE'], False),
+    ('Futures', 130.0, ['CREATED_ACTIVE'], False),
+    ('Spot', 100.0, ['CREATED_ACTIVE', 'TP1_HIT'], True),
+    ('Futures', None, ['CREATED_ACTIVE', 'TP1_HIT'], True),
+    ('Spot', 0, ['CREATED_ACTIVE'], False),
+    ('Spot', float('nan'), ['CREATED_ACTIVE'], False),
+])
+def test_signal_details_distinguishes_venue_quote_from_recorded_hit(monkeypatch, market, price, events, hit):
+    import contextlib
+    from datetime import datetime, timezone
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock
+
+    webapp = webapp_mod()
+    monkeypatch.setattr(webapp, 'session_scope', lambda: contextlib.nullcontext(object()))
+    rec = _ent(None)
+    rec.market = market
+    rec.targets.values = [NS(price=NS(value=D('110')))]
+    rec.events = [NS(event_type=e, event_timestamp=datetime.now(timezone.utc), event_data={}) for e in events]
+    repo = NS(get=lambda *_: object(), _to_entity=lambda _: rec)
+    ps = NS(get_cached_price=AsyncMock(return_value=price))
+    out = asyncio.run(webapp.get_signal_details(1, _req({'lifecycle_service': NS(repo=repo), 'price_service': ps})))
+    assert out['ok'] is True
+    signal = out['signal']
+    assert signal['market'] == market
+    assert signal['targets'][0]['hit'] is hit
+    ps.get_cached_price.assert_awaited_once_with('BTCUSDT', market, allow_coingecko=False)
+    if price is None or not (price > 0):
+        assert signal['live_price'] is None and signal['pnl'] is None
+    else:
+        assert signal['live_price'] == price and signal['pnl'] == price - 100

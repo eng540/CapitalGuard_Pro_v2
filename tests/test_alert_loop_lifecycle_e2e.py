@@ -37,14 +37,17 @@ D = Decimal
 
 
 class _Env:
-    def __init__(self, registry, side, status, entry, sl, targets, honour_rebuild, real_scheduler=False):
+    def __init__(self, registry, side, status, entry, sl, targets, honour_rebuild, real_scheduler=False, market="Futures", created_active=False):
         self.s = registry()
         self.repo = RecommendationRepository()
         user = UserRepository(self.s).find_or_create(telegram_id=7911, first_name="A")
         rec = Recommendation(analyst_id=user.id, asset="BTCUSDT", side=side, entry=D(entry), stop_loss=D(sl),
-                             targets=targets, status=status, market="Futures")
+                             targets=targets, status=status, market=market)
         self.s.add(rec)
         self.s.commit()
+        self.s.flush()
+        if created_active:
+            self.s.add(RecommendationEvent(recommendation_id=rec.id, event_type="CREATED_ACTIVE", event_data={"mode": "MARKET"}))
         self.s.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=CHANNEL, telegram_message_id=20))
         self.s.commit()
         self.rec_id = rec.id
@@ -767,3 +770,31 @@ async def test_null_market_commit_signal_key_matches_the_index_key(registry, mon
         assert e.types()[:3] == ["ACTIVATED", "TP1_HIT", "PARTIAL"]
     finally:
         await e.stop()
+
+
+@pytest.mark.parametrize('market', ['Spot', 'Futures'])
+@pytest.mark.parametrize('effect', ['target', 'stop', 'limit'])
+async def test_published_scalar_market_and_direction_queue_channel_events(registry, market, effect):
+    pending = effect == 'limit'
+    env = _Env(registry, 'LONG', RecommendationStatusEnum.PENDING if pending else RecommendationStatusEnum.ACTIVE,
+               '100', '90', TP2, True, market=market, created_active=not pending)
+    await env.start()
+    key = f'BTCUSDT:{market}'
+    wrong_key = f'BTCUSDT:{"Spot" if market == "Futures" else "Futures"}'
+    initial = [] if pending else ['CREATED_ACTIVE']
+    assert env.svc.scalar_spot_trigger_count() == (1 if market == 'Spot' else 0)
+    try:
+        low, high = {'target': ('110', '111'), 'stop': ('88', '89'), 'limit': ('99', '100')}[effect]
+        await env.feed(low, high, key=wrong_key)
+        assert env.types() == initial and env.deliveries() == []
+        if pending:
+            await env.feed('102', '109', key=key)
+            assert env.types() == [] and env.deliveries() == []
+        await env.feed(low, high, key=key)
+        assert env.types() == initial + {'target': ['TP1_HIT', 'PARTIAL'], 'stop': ['FINAL_CLOSE'], 'limit': ['ACTIVATED']}[effect]
+        rows = env.s.query(PublicationDelivery).filter_by(recommendation_id=env.rec_id).all()
+        operations = {r.operation for r in rows}
+        assert ('CLOSE' if effect == 'stop' else 'REPLY') in operations
+        assert rows and all(r.status == 'PENDING' and r.telegram_channel_id == CHANNEL for r in rows)
+    finally:
+        await env.stop()

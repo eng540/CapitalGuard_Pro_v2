@@ -648,8 +648,11 @@ def readiness_check():
     tick_age = alert_service.last_tick_age_seconds() if alert_service else None
     degraded_symbols = alert_service.degraded_symbols() if alert_service else []
     symbol_ages = alert_service.symbol_tick_ages() if alert_service else {}
+    spot_enabled = spot_feed_enabled()
+    spot_count_reader = getattr(alert_service, "scalar_spot_trigger_count", None)
+    spot_count = spot_count_reader() if callable(spot_count_reader) else None
     spot_checks, spot_red = {}, False
-    if spot_feed_enabled():
+    if spot_enabled:
         # Per-market view, only when the Spot feed is on (flag off keeps the exact contract above).
         # A Futures tick must never make a dead Spot feed look healthy: ages, degraded and blind are split per market.
         futures_ages = {k: v for k, v in symbol_ages.items() if k.endswith(":Futures")}
@@ -666,7 +669,7 @@ def readiness_check():
             "alert_spot_feed_blind": spot_blind,                  # service-wide per market, debounced
         }
         spot_red = spot_blind
-    feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_feed_enabled() else None))
+    feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_enabled else None))
     startup_complete = bool(app.state.ready)
     checks = {
         "startup_complete": startup_complete,
@@ -680,10 +683,12 @@ def readiness_check():
         # positions and stay on the authenticated diagnostics route.
         # Any-symbol tick age alone never proves a subscribed symbol is live,
         # and any degraded symbol must go red.
-        "alert_stream": ("binance-um-futures-aggtrade+binance-spot-aggtrade" if spot_feed_enabled() else "binance-um-futures-aggtrade"),
+        "alert_stream": ("binance-um-futures-aggtrade+binance-spot-aggtrade" if spot_enabled else "binance-um-futures-aggtrade"),
         "alert_symbols_watched": len(symbol_ages),
         "alert_degraded_symbols": len(degraded_symbols),
         "alert_feed_blind": feed_blind,
+        "alert_scalar_spot_feed_enabled": spot_enabled,
+        "alert_scalar_spot_triggers_without_feed": (0 if spot_enabled else spot_count),
         **spot_checks,
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
         "historical_stuck_receipts": _stuck_receipt_count() if startup_complete else None,

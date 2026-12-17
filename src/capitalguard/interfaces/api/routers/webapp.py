@@ -1980,38 +1980,34 @@ async def get_signal_details(rec_id: int, request: Request):
         if rec is None:
             return {"ok": False, "error": "Signal not found"}
 
-        # Fetch Live Price
-        live_price = await price_svc.get_cached_price(rec.asset.value, rec.market, force_refresh=False)
-        if not live_price:
-             live_price = float(_to_decimal(rec.entry.value))
+        # Quotes show the current venue observation, not an execution or a
+        # fallback to the planned entry/aggregated price from another source.
+        import math
+        from capitalguard.infrastructure.market.market_venue import venue_for_market
 
-        # Calculate PnL
+        market = venue_for_market(rec.market)
+        quote = (await price_svc.get_cached_price(rec.asset.value, market, allow_coingecko=False)
+                 if price_svc is not None and market is not None else None)
+        try:
+            candidate = float(quote) if not isinstance(quote, bool) else float('nan')
+            live_price = candidate if math.isfinite(candidate) and candidate > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            live_price = None
+
         _eff = effective_entry(rec)
         entry_val = _to_decimal(getattr(_eff, 'value', _eff))
         side_val = rec.side.value
-        pnl = float(price_return_pct(entry_val, live_price, side_val))
+        pnl = price_return_pct(entry_val, live_price, side_val, strict=True) if live_price is not None else None
 
-        # Format Targets
+        # A target is recorded as hit only by its persisted lifecycle event.
+        hit_events = {e.event_type for e in rec.events}
         targets_ui = []
-        hit_targets = set()
-        # Basic hit detection from events
-        for e in rec.events:
-             if "TP" in e.event_type and "HIT" in e.event_type:
-                 try: hit_targets.add(int(''.join(filter(str.isdigit, e.event_type))))
-                 except ValueError as _exc: _log_swallowed(log, "webapp:1561", _exc, level=logging.DEBUG)
-
         for i, t in enumerate(rec.targets.values, 1):
             t_price = _to_decimal(t.price.value)
-            is_hit = i in hit_targets
-            # Also check live price if active
-            if not is_hit and rec.status == RecommendationStatusEnum.ACTIVE:
-                 if side_val == "LONG" and live_price >= t_price: is_hit = True
-                 elif side_val == "SHORT" and live_price <= t_price: is_hit = True
-            
             targets_ui.append({
                 "price": float(t_price),
                 "roi": round(float(price_return_pct(entry_val, t_price, side_val)), 1),
-                "hit": is_hit
+                "hit": f"TP{i}_HIT" in hit_events,
             })
 
         # Format Timeline
@@ -2029,8 +2025,9 @@ async def get_signal_details(rec_id: int, request: Request):
             "side": side_val,
             "entry": float(entry_val),
             "stop_loss": float(_to_decimal(rec.stop_loss.value)),
+            "market": market,
             "live_price": live_price,
-            "pnl": pnl,
+            "pnl": float(pnl) if pnl is not None else None,
             "leverage": _display_leverage(rec),
             "status": rec.status.value,
             "targets": targets_ui,
