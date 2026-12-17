@@ -7,7 +7,7 @@ import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { capitalguardRouter } from "./capitalguard";
 import * as db from "./db";
-import { authenticateTelegramInitData, telegramAuthRejection } from "./telegram-auth";
+import { authenticateTelegramInitData, telegramAuthRejection, telegramAuthServiceError } from "./telegram-auth";
 
 export const appRouter = router({
     // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
@@ -37,10 +37,12 @@ export const appRouter = router({
           });
           return user;
         } catch (error) {
-          // A proven Telegram auth rejection reaches the user as HTTP 403
-          // (FORBIDDEN), never as a server error; every other failure is
-          // rethrown unchanged.
-          throw telegramAuthRejection(error) ?? error;
+          // Only a proven Telegram auth rejection reaches the user as HTTP 403
+          // (FORBIDDEN) with its fixed code. Every other failure - upstream
+          // contract, outage, persistence or session - stays a server error,
+          // with fixed public copy and a bounded server-side diagnostic; raw
+          // error text never crosses the boundary.
+          throw telegramAuthRejection(error) ?? telegramAuthServiceError(error);
         }
       })),
     logout: publicProcedure.mutation(async ({ ctx }) => {

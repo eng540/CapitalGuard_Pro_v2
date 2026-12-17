@@ -5,15 +5,21 @@ import type { Server } from "node:http";
 import superjson from "superjson";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { appRouter } from "./routers";
+import { TELEGRAM_AUTH_SERVICE_MESSAGE } from "./telegram-auth";
 
 const CANARY = "CANARYSECRET-initdata-fragment-0001";
 
 const fixture = vi.hoisted(() => ({
   verify: vi.fn(),
+  upsertUser: vi.fn(),
 }));
 vi.mock("./core-adapter", async importOriginal => ({
   ...await importOriginal<typeof import("./core-adapter")>(),
   coreVerifyTelegramInitData: fixture.verify,
+}));
+vi.mock("./db", async importOriginal => ({
+  ...await importOriginal<typeof import("./db")>(),
+  upsertUser: fixture.upsertUser,
 }));
 
 // Mirror the production server ("start": "NODE_ENV=production") so the error
@@ -80,11 +86,12 @@ describe("auth.telegram HTTP boundary", () => {
     expect(errorOf(body).message).toBe("TELEGRAM_AUTH_INVALID");
   });
 
-  it("keeps an upstream outage as a server error, never an auth rejection", async () => {
+  it("keeps an upstream outage as a server error with fixed public copy, never an auth rejection", async () => {
     fixture.verify.mockRejectedValueOnce(new Error("CAPITALGUARD_CORE_UNAVAILABLE"));
     const { status, body } = await callTelegramAuth(signed());
     expect(status).toBe(500);
     expect(errorOf(body).data?.code).toBe("INTERNAL_SERVER_ERROR");
+    expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
   });
 
   it("keeps a rejected Web-to-Core service key as a server error, not a user auth failure", async () => {
@@ -92,5 +99,34 @@ describe("auth.telegram HTTP boundary", () => {
     const { status, body } = await callTelegramAuth(signed());
     expect(status).toBe(500);
     expect(errorOf(body).data?.code).toBe("INTERNAL_SERVER_ERROR");
+    expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
+  });
+
+  it("treats an invalid upstream success envelope or identity as a 500 contract failure, not a user denial", async () => {
+    fixture.verify.mockRejectedValueOnce(new Error("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID"));
+    const { status, body } = await callTelegramAuth(signed());
+    expect(status).toBe(500);
+    expect(errorOf(body).data?.code).toBe("INTERNAL_SERVER_ERROR");
+    expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
+  });
+
+  it("never leaks raw upstream or internal error text in a 5xx", async () => {
+    fixture.verify.mockRejectedValueOnce(new Error("socket closed at core.internal:8080"));
+    const { status, body } = await callTelegramAuth(signed());
+    expect(status).toBe(500);
+    expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
+    expect(body).not.toContain("socket");
+    expect(body).not.toContain("core.internal");
+    expect(body).not.toContain("stack");
+  });
+
+  it("keeps a persistence failure a fixed 500 without raw error text", async () => {
+    fixture.verify.mockResolvedValueOnce({ telegram_id: 123456 });
+    fixture.upsertUser.mockRejectedValueOnce(new Error("ETIMEDOUT db.internal:5432"));
+    const { status, body } = await callTelegramAuth(signed());
+    expect(status).toBe(500);
+    expect(errorOf(body).message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
+    expect(body).not.toContain("db.internal");
+    expect(body).not.toContain("ETIMEDOUT");
   });
 });

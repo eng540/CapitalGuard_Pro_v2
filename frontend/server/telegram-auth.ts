@@ -41,6 +41,29 @@ export function telegramAuthRejection(error: unknown): TRPCError | null {
   return null;
 }
 
+// Fixed public copy for every non-rejection auth failure. Clients never see
+// upstream or internal error text; the server log carries only this bounded
+// classification, never exception text, initData, tokens or payloads.
+export const TELEGRAM_AUTH_SERVICE_MESSAGE = "TELEGRAM_AUTH_SERVICE_UNAVAILABLE";
+
+export function classifyTelegramAuthFailure(error: unknown): string {
+  const code = error instanceof Error ? error.message : "";
+  if (code === "CAPITALGUARD_CORE_UNAVAILABLE") return "core_unavailable";
+  if (code === "CAPITALGUARD_CORE_TIMEOUT" || code === "CAPITALGUARD_CORE_CANCELLED") return "core_timeout";
+  if (code === "CAPITALGUARD_CORE_API_401" || code === "CAPITALGUARD_CORE_API_403:Core service authorization rejected") return "core_service_key_rejected";
+  if (code === "CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID") return "verify_contract_invalid";
+  if (code === "TELEGRAM_WEB_USER_NOT_PERSISTED") return "user_persistence_failed";
+  if (code.startsWith("CAPITALGUARD_CORE_API_5")) return "core_api_5xx";
+  if (code.startsWith("CAPITALGUARD_CORE_API_")) return "core_api_other";
+  return "unexpected";
+}
+
+/** Converts a non-rejection auth failure into a fixed public 5xx with a bounded server-side diagnostic. */
+export function telegramAuthServiceError(error: unknown): TRPCError {
+  console.error("Telegram auth failure (%s)", classifyTelegramAuthFailure(error));
+  return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: TELEGRAM_AUTH_SERVICE_MESSAGE });
+}
+
 /** Parses only after Core has verified Telegram's HMAC signature. */
 export function parseFreshTelegramInitData(initData: string, nowMs = Date.now()): TelegramWebIdentity {
   const params = new URLSearchParams(initData);
@@ -75,6 +98,11 @@ export async function authenticateTelegramInitData(
 ): Promise<TelegramWebIdentity> {
   if (!initData.trim() || initData.length > 10_000) throw authError("TELEGRAM_AUTH_INVALID");
   const verified = await verify(initData);
+  // A malformed verifier result is a service contract failure, not a user denial.
+  if (!verified || typeof verified.telegram_id !== "number" || !Number.isSafeInteger(verified.telegram_id) || verified.telegram_id <= 0
+    || (verified.role !== undefined && verified.role !== "admin" && verified.role !== "analyst" && verified.role !== "trader")) {
+    throw authError("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
+  }
   const identity = parseFreshTelegramInitData(initData, nowMs);
   if (identity.openId !== `telegram:${verified.telegram_id}`) throw authError("TELEGRAM_AUTH_INVALID");
   return verified.role ? { ...identity, role: verified.role } : identity;

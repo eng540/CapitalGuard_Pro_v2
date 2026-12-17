@@ -128,7 +128,14 @@ describe("CapitalGuard Core adapter", () => {
     await expect(coreVerifyTelegramInitData("auth_date=1&user=%7B%7D", rejectedFetch as typeof fetch, {
       CAPITALGUARD_CORE_BASE_URL: "https://core.example",
       CAPITALGUARD_CORE_API_KEY: "private-service-key",
-    })).rejects.toThrow("CAPITALGUARD_TMA_INITDATA_INVALID");
+    })).rejects.toThrow("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
+
+    // An invalid upstream identity is a contract failure, never a user denial.
+    const invalidIdentityFetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+    await expect(coreVerifyTelegramInitData("auth_date=1&user=%7B%7D", invalidIdentityFetch as typeof fetch, {
+      CAPITALGUARD_CORE_BASE_URL: "https://core.example",
+      CAPITALGUARD_CORE_API_KEY: "private-service-key",
+    })).rejects.toThrow("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
 
     let requestUrl = "";
     let requestBody = "";

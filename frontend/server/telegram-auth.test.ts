@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { authenticateTelegramInitData, parseFreshTelegramInitData, telegramAuthRejection } from "./telegram-auth";
+import { authenticateTelegramInitData, classifyTelegramAuthFailure, parseFreshTelegramInitData, TELEGRAM_AUTH_SERVICE_MESSAGE, telegramAuthRejection, telegramAuthServiceError } from "./telegram-auth";
 
 const NOW_MS = 1_780_000_000_000;
 
@@ -49,6 +49,32 @@ describe("Telegram-first authentication", () => {
         throw new Error("CAPITALGUARD_TMA_AUTH_DENIED");
       }, NOW_MS),
     ).rejects.toThrow("CAPITALGUARD_TMA_AUTH_DENIED");
+  });
+
+  it("treats a malformed verifier result as a contract failure, not a user denial", async () => {
+    for (const broken of [{}, { telegram_id: -4 }, { telegram_id: Number.MAX_SAFE_INTEGER + 1 }, { telegram_id: 123456, role: "superuser" }]) {
+      await expect(authenticateTelegramInitData(initData(), async () => broken as { telegram_id: number }, NOW_MS))
+        .rejects.toThrow("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID");
+    }
+    expect(telegramAuthRejection(new Error("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID"))).toBeNull();
+  });
+
+  it("serves a fixed public 5xx with bounded diagnostics for non-rejection failures", () => {
+    expect(classifyTelegramAuthFailure(new Error("CAPITALGUARD_CORE_UNAVAILABLE"))).toBe("core_unavailable");
+    expect(classifyTelegramAuthFailure(new Error("CAPITALGUARD_CORE_TIMEOUT"))).toBe("core_timeout");
+    expect(classifyTelegramAuthFailure(new Error("CAPITALGUARD_CORE_API_403:Core service authorization rejected"))).toBe("core_service_key_rejected");
+    expect(classifyTelegramAuthFailure(new Error("CAPITALGUARD_TMA_VERIFY_CONTRACT_INVALID"))).toBe("verify_contract_invalid");
+    expect(classifyTelegramAuthFailure(new Error("CAPITALGUARD_CORE_API_502:Bad Gateway"))).toBe("core_api_5xx");
+    expect(classifyTelegramAuthFailure(new Error("TELEGRAM_WEB_USER_NOT_PERSISTED"))).toBe("user_persistence_failed");
+    expect(classifyTelegramAuthFailure(new Error("socket closed at core.internal:8080"))).toBe("unexpected");
+    expect(classifyTelegramAuthFailure("not-an-error")).toBe("unexpected");
+
+    const raw = new Error("socket closed at core.internal:8080");
+    const mapped = telegramAuthServiceError(raw);
+    expect(mapped.code).toBe("INTERNAL_SERVER_ERROR");
+    expect(mapped.message).toBe(TELEGRAM_AUTH_SERVICE_MESSAGE);
+    expect(mapped.message).not.toContain("socket");
+    expect(mapped.message).not.toContain("core.internal");
   });
 
   it("maps only proven Telegram auth rejections to FORBIDDEN", () => {
