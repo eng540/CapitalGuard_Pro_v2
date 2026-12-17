@@ -3,6 +3,7 @@
 No historical source, price, market-result writer, follower write or direct Telegram call.
 """
 import hashlib
+import hmac
 import json
 import logging
 from datetime import datetime, timezone
@@ -157,12 +158,71 @@ def administrative_receipts(ids, *, actor, key):
             if not exact or len({d.telegram_channel_id for d in exact}) != len(exact):
                 return None
             for d in exact:
-                p = d.payload_json
-                reply = p.get('telegram_reply_message_id')
-                if d.status != 'SENT' or type(reply) is not int or reply <= 0 or reply == p.get('lifecycle_reply_to'):
-                    reply = None
-                pairs.append({'rec_id': event.recommendation_id, 'channel_id': d.telegram_channel_id,
-                              'original_post_id': p.get('lifecycle_reply_to'), 'reply_message_id': reply,
-                              'delivery_status': d.status, 'attempts': d.attempts,
-                              'sent_at': _utc(d.sent_at).isoformat() if d.sent_at is not None else None})
+                pairs.append(_receipt_row(event.recommendation_id, d))
         return pairs
+
+
+def _receipt_row(rec_id, delivery):
+    """Project the original and a proven ACK identity separately, for both private readers."""
+    payload = delivery.payload_json
+    anchor = payload.get('lifecycle_reply_to')
+    reply = payload.get('telegram_reply_message_id')
+    if delivery.status != 'SENT' or type(reply) is not int or reply <= 0 or reply == anchor:
+        reply = None
+    return {'rec_id': rec_id, 'channel_id': delivery.telegram_channel_id, 'original_post_id': anchor,
+            'reply_message_id': reply, 'delivery_status': delivery.status, 'attempts': delivery.attempts,
+            'sent_at': _utc(delivery.sent_at).isoformat() if delivery.sent_at is not None else None}
+
+
+def exact_channel_receipt(rec_id, event_id, channel_id, anchor, *, actor, key=None):
+    """Owner's already existing ordinary event, exact channel and confirmed original, read-only.
+
+    Private admin identity is checked by the existing command; recommendation ownership
+    is checked again here. The returned key confirms the exact immutable scope, not identity.
+    """
+    from capitalguard.application.services.publication_outbox_service import (
+        _CHANNEL_NOTICE_OPERATIONS, _is_live_channel_notice, _LIVE_NOTICE_KEY, PublicationOutboxService,
+    )
+    from capitalguard.infrastructure.db.models import RecommendationEvent, User
+
+    if (any(type(i) is not int or not 0 < i <= 2**31 - 1 for i in (rec_id, event_id, anchor))
+            or type(actor) is not int or not 0 < actor < 2**63
+            or type(channel_id) is not int or not (-2**63 <= channel_id < 0)
+            or (key is not None and (not isinstance(key, str) or len(key) != 64 or not key.isascii()))):
+        return None
+    with independent_read_session() as db:
+        owned_event = db.query(RecommendationEvent.event_type).select_from(RecommendationEvent).join(
+            Recommendation, Recommendation.id == RecommendationEvent.recommendation_id,
+        ).join(User, User.id == Recommendation.analyst_id).filter(
+            RecommendationEvent.recommendation_id == rec_id, RecommendationEvent.id == event_id,
+            User.telegram_user_id == actor, User.is_active.is_(True),
+        ).one_or_none()
+        if owned_event is None or owned_event[0] == EVENT:
+            return None  # the eight remain under their existing exact-batch projection
+        original = PublicationOutboxService._original_live_post(db, rec_id, channel_id)
+        if original is None or original[1] != anchor:
+            return None
+        receipt_keys = [PublicationOutboxService._key(rec_id, channel_id, op, f'event:{event_id}')
+                        for op in (_LIVE_NOTICE_KEY, *_CHANNEL_NOTICE_OPERATIONS)]
+        candidates = db.query(PublicationDelivery).filter(
+            PublicationDelivery.recommendation_id == rec_id, PublicationDelivery.telegram_channel_id == channel_id,
+            PublicationDelivery.idempotency_key.in_(receipt_keys),
+        ).limit(2).all()
+        if len(candidates) != 1:
+            return None
+        delivery = candidates[0]
+        payload = delivery.payload_json
+        if (not isinstance(payload, dict) or not _is_live_channel_notice(delivery)
+                or payload.get('administrative_scope_ids') is not None
+                or type(payload.get('lifecycle_reply_create_id')) is not int
+                or type(payload.get('lifecycle_reply_to')) is not int
+                or (payload.get('lifecycle_reply_create_id'), payload.get('lifecycle_reply_to')) != original
+                or (delivery.status == 'SENT' and delivery.telegram_message_id != anchor)):
+            return None
+        expected = hashlib.sha256(json.dumps(['exact-channel-receipt-v1', actor, rec_id, event_id,
+            channel_id, original[0], anchor, delivery.id], separators=(',', ':')).encode()).hexdigest()
+        if key is None:
+            return {'key': expected}
+        if not hmac.compare_digest(expected, key):
+            return None
+        return {**_receipt_row(rec_id, delivery), 'event_id': event_id}
