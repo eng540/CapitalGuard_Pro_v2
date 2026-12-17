@@ -752,11 +752,46 @@ export async function coreReplayReviewedBatchFromBinance(input: CoreHistoricalBa
  * receives or stores a bot token; it accepts identity data only after this
  * server-to-server check succeeds.
  */
+// The Railway edge has returned brief 502s during a single-replica handover.
+// Retry only this read, never a login/session write, a role denial, or a Core command.
+const WORKSPACE_ROLE_GATEWAY_RETRY_DELAYS_MS = [750, 2_250, 5_000] as const;
+
+function workspaceRoleRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) return resolve();
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
 export async function coreReadWorkspaceRole(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ role: "user" | "trader" | "analyst" | "admin"; canCreateRecommendation: boolean }> {
-  const result = await coreReadOnlyFetch(query("/api/webapp/identity/workspace-role", { actor_telegram_id: String(actorTelegramId) }), {}, fetchImpl, env) as { role?: unknown; can_create_recommendation?: unknown } | null;
-  const role = result?.role;
-  if (role !== "user" && role !== "trader" && role !== "analyst" && role !== "admin") throw new Error("CAPITALGUARD_CORE_WORKSPACE_ROLE_INVALID");
-  return { role, canCreateRecommendation: result?.can_create_recommendation === true };
+  const path = query("/api/webapp/identity/workspace-role", { actor_telegram_id: String(actorTelegramId) });
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), getRequestTimeoutMs(env));
+  try {
+    for (let retry = 0; ; retry++) {
+      try {
+        const result = await coreReadOnlyFetch(path, { method: "GET", signal: deadline.signal }, fetchImpl, env) as { role?: unknown; can_create_recommendation?: unknown } | null;
+        if (deadline.signal.aborted) throw new Error("CAPITALGUARD_CORE_TIMEOUT");
+        const role = result?.role;
+        if (role !== "user" && role !== "trader" && role !== "analyst" && role !== "admin") throw new Error("CAPITALGUARD_CORE_WORKSPACE_ROLE_INVALID");
+        return { role, canCreateRecommendation: result?.can_create_recommendation === true };
+      } catch (error) {
+        if (deadline.signal.aborted) throw new Error("CAPITALGUARD_CORE_TIMEOUT");
+        const delay = WORKSPACE_ROLE_GATEWAY_RETRY_DELAYS_MS[retry];
+        if ((error as CoreCommandError | undefined)?.status !== 502 || delay === undefined) throw error;
+        await workspaceRoleRetryDelay(delay, deadline.signal);
+        if (deadline.signal.aborted) throw new Error("CAPITALGUARD_CORE_TIMEOUT");
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function coreVerifyTelegramInitData(initData: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ ok: true; telegram_id: number; role?: "user" | "admin" | "analyst" | "trader" }> {
