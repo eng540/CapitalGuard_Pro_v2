@@ -49,3 +49,30 @@ it("does not paint an authorized-but-stale proof while real TanStack authorizati
   expect(await screen.findByText("FRESHLY-AUTHORIZED")).toBeTruthy();
   expect(screen.queryByText("CACHED-ONLY")).toBeNull();
 });
+
+it("removes an already visible proof on real paused revalidation and restores it only after renewed authorization", async () => {
+  const client = new QueryClient({defaultOptions:{queries:{retry:false}}});
+  let authorizeAgain!: (data: ReturnType<typeof response>) => void;
+  revalidate.mockResolvedValueOnce(response("INITIALLY-AUTHORIZED"));
+  revalidate.mockImplementation(() => new Promise(resolve => { authorizeAgain = resolve; }));
+  onlineManager.setOnline(true);
+  const route = memoryLocation({path:"/analysts/AN-1/proof/REC-EXACT?market=Futures"});
+  render(<QueryClientProvider client={client}><Router hook={route.hook} searchHook={route.searchHook}>
+    <Route path="/analysts/:code/proof/:ref"><AnalystProof/></Route>
+  </Router></QueryClientProvider>);
+  expect(await screen.findByText("INITIALLY-AUTHORIZED")).toBeTruthy();
+  act(() => {
+    onlineManager.setOnline(false);
+    void client.invalidateQueries({queryKey:proofKey});
+  });
+  await waitFor(() => expect(lifecycle).toMatchObject({fetchStatus:"paused",isSuccess:true,isFetching:false}));
+  expect(screen.queryByText("INITIALLY-AUTHORIZED")).toBeNull();
+  expect(revalidate).toHaveBeenCalledTimes(1);
+  act(() => onlineManager.setOnline(true));
+  await waitFor(() => expect(lifecycle.fetchStatus).toBe("fetching"));
+  expect(screen.queryByText("INITIALLY-AUTHORIZED")).toBeNull();
+  expect(screen.queryByText("REAUTHORIZED")).toBeNull();
+  act(() => authorizeAgain(response("REAUTHORIZED")));
+  expect(await screen.findByText("REAUTHORIZED")).toBeTruthy();
+  expect(screen.queryByText("INITIALLY-AUTHORIZED")).toBeNull();
+});
