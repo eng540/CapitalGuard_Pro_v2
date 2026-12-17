@@ -804,3 +804,29 @@ def test_fallback_stop_claim_withheld_when_order_is_unproven():
               "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
                          {"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"}]}
     assert classify_measurement(proven) == BUCKET_CLOSED_STOP  # distinct proven order stands
+
+
+def test_fallback_multiple_markers_require_all_readable_and_unambiguous_terminal_order():
+    """Reviewer blocker: with several relevant markers, an unreadable one is never dropped to
+    let another pair fake a stop, and a later/tied activation makes the order unproven."""
+    from capitalguard.application.services.summary_contract import BUCKET_CLOSED_MANUAL, BUCKET_CLOSED_STOP, classify_measurement
+    unreadable_marker = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                         "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
+                                    {"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"},
+                                    {"type": "SL_HIT", "timestamp": "not-a-time"}]}
+    assert classify_measurement(unreadable_marker) == BUCKET_CLOSED_MANUAL  # every marker must be readable
+    later_activation = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                        "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
+                                   {"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"},
+                                   {"type": "ACTIVATED", "timestamp": "2026-12-01T12:06:00+00:00"}]}
+    assert classify_measurement(later_activation) == BUCKET_CLOSED_MANUAL  # terminal order ambiguous
+    tied_terminal = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                     "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
+                                {"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"},
+                                {"type": "ACTIVATED", "timestamp": "2026-12-01T12:05:00+00:00"}]}
+    assert classify_measurement(tied_terminal) == BUCKET_CLOSED_MANUAL
+    clean_multi = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                   "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
+                              {"type": "ACTIVATED", "timestamp": "2026-12-01T12:01:00+00:00"},
+                              {"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"}]}
+    assert classify_measurement(clean_multi) == BUCKET_CLOSED_STOP  # all readable, terminal stop

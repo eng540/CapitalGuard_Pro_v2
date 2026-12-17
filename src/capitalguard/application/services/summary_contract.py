@@ -422,23 +422,20 @@ def _has_recorded_stop(measurement: Mapping[str, Any]) -> bool:
         entry_at = next((i for i, etype in enumerate(types) if etype in _ACTIVATION_EVENTS), None)
         return entry_at is not None and any(etype in _STOP_EVENTS for etype in types[entry_at + 1:])
     events = list(measurement.get("events") or [])
-    activation_times = [
-        dt for dt, etype in (
-            (_event_dt(e), str((e.get("type") or e.get("event_type") or e.get("event") or "") if isinstance(e, Mapping) else (e or "")).upper())
-            for e in events
-        )
-        if etype in _ACTIVATION_EVENTS and dt is not None
+    relevant = [
+        (_event_dt(e), str((e.get("type") or e.get("event_type") or e.get("event") or "") if isinstance(e, Mapping) else (e or "")).upper())
+        for e in events
     ]
-    stop_times = [
-        dt for dt, etype in (
-            (_event_dt(e), str((e.get("type") or e.get("event_type") or e.get("event") or "") if isinstance(e, Mapping) else (e or "")).upper())
-            for e in events
-        )
-        if etype in _STOP_EVENTS and dt is not None
-    ]
+    relevant = [(dt, etype) for dt, etype in relevant if etype in _ACTIVATION_EVENTS or etype in _STOP_EVENTS]
+    activation_times = [dt for dt, etype in relevant if etype in _ACTIVATION_EVENTS]
+    stop_times = [dt for dt, etype in relevant if etype in _STOP_EVENTS]
     if not activation_times or not stop_times:
-        return False  # order unproven: the stop claim is withheld
-    return max(stop_times) > min(activation_times)  # a tied time proves nothing
+        return False
+    if any(dt is None for dt, _ in relevant):
+        return False  # EVERY sequence-relevant marker must be readable; a dropped one can fake order
+    # Unambiguous terminal order: the latest relevant marker is a stop strictly after the latest
+    # activation. A later or tied activation makes the order unproven and the claim is withheld.
+    return max(stop_times) > max(activation_times)
 
 
 def classify_measurement(measurement: Mapping[str, Any]) -> str:
