@@ -437,10 +437,11 @@ def summarize_measurements(
         if bucket == BUCKET_ACTIVE:
             realized = measurement.get("realized_pct")
             try:
-                if realized is not None and Decimal(str(realized)) > 0:
-                    active_partial += 1
+                realized_value = Decimal(str(realized)) if realized is not None else None
             except (InvalidOperation, ValueError):
-                pass
+                realized_value = None  # malformed realized share: not partial, never a crash
+            if realized_value is not None and realized_value > 0:
+                active_partial += 1
             continue
         if bucket not in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL):
             # A non-closed record with an explicit non-measured availability is still named
