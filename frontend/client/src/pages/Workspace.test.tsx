@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let queryState: Record<string, unknown>;
@@ -101,6 +101,38 @@ describe("Workspace R4.1 live read model", () => {
     expect(screen.getAllByText("UT-42").length).toBeGreaterThan(0);
     expect(screen.getAllByText("BTCUSDT").length).toBeGreaterThan(0);
     expect(screen.queryByText("إجمالي القيمة")).toBeNull();
+  });
+
+  it.each([false, true])("distinguishes absent or invalid prices from measured PnL, stale=%s", (stale) => {
+    const data = queryState.data as { portfolio: { positions: object[]; open_position_count: number } };
+    const base = data.portfolio.positions[0];
+    const cases = [
+      { price: null, pnl: 0, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: undefined, pnl: 0, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: Infinity, pnl: 0, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: NaN, pnl: 0, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: 0, pnl: -100, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: -1, pnl: -100.01, display: "غير متاح", tone: "text-muted-foreground" },
+      { price: 70000, priceDisplay: "70000", pnl: 0, display: "0.00%", tone: "text-muted-foreground" },
+      { price: 70500, priceDisplay: "70500", pnl: 0.71, display: "+0.71%", tone: "text-emerald-300" },
+      { price: 69500, priceDisplay: "69500", pnl: -0.71, display: "-0.71%", tone: "text-rose-300" },
+      { price: 70000, priceDisplay: "70000", pnl: Infinity, display: "غير متاح", tone: "text-muted-foreground" },
+    ];
+    data.portfolio = { open_position_count: cases.length, positions: cases.map(({ price, pnl }, i) => ({ ...base, id: 100 + i, live_price: price, pnl_live_pct: pnl })) };
+    queryState.isError = stale;
+    render(<Workspace />);
+    const table = within(screen.getByRole("table"));
+    expect(table.getByRole("columnheader", { name: stale ? "PnL (آخر قراءة ناجحة)" : "PnL حي" })).toBeTruthy();
+    const rows = table.getAllByRole("row").slice(1);
+    expect(rows).toHaveLength(cases.length);
+    rows.forEach((row, i) => {
+      const cells = within(row).getAllByRole("cell");
+      const price = cells[3];
+      const pnl = cells[7];
+      expect(price.textContent).toBe(cases[i].priceDisplay ?? "غير متاح");
+      expect(pnl.textContent?.trim()).toBe(cases[i].display);
+      expect(pnl.classList.contains(cases[i].tone)).toBe(true);
+    });
   });
 
   it("an unsuccessful Core reply is a load failure, never an empty portfolio", () => {
