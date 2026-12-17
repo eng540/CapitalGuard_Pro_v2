@@ -84,7 +84,7 @@ def test_trader_export_uses_personal_scalar_scope_and_stored_result(db_session):
     assert snap['row_count'] == 4
     assert snap['outcome']['denominator'] == 1 and snap['outcome']['losses'] == 1
     assert snap['outcome']['not_measurable'] == {'NO_RESULT': 1}
-    assert snap['scope']['outside_scope'] == ['AUDIT_WATCH', 'STRUCTURED_PLAN', 'NATIVE_PAPER']
+    assert snap['scope']['outside_scope'] == ['AUDIT_WATCH', 'STRUCTURED_PLAN', 'NATIVE_PAPER', 'SHADOW']
     assert sum(row['price_return_pct'] is not None for row in snap['rows']) == 1
 
 
@@ -169,7 +169,7 @@ async def test_web_route_is_private_and_echoes_same_metadata_as_csv(monkeypatch,
     assert json.loads(lines['أعداد الحالات']) == received.json()['outcome']['lifecycle_counts']
 
 
-def test_native_paper_link_is_outside_both_trader_rows_and_performance_denominator(db_session):
+def test_stored_out_of_scope_links_are_excluded_from_trader_rows_and_denominator(db_session):
     from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
     from capitalguard.infrastructure.db.performance_repository import PerformanceRepository
 
@@ -179,16 +179,24 @@ def test_native_paper_link_is_outside_both_trader_rows_and_performance_denominat
     paper.native_acceptance_revision = PAPER_REVISION_PREFIX + 'a' * 32
     paper.native_order_kind = 'LIMIT'
     regular = _rec(db_session, analyst.id, RecommendationStatus.PENDING)
+    shadow = _rec(db_session, analyst.id, RecommendationStatus.PENDING)
+    shadow.is_shadow = True
+    plan = _rec(db_session, analyst.id, RecommendationStatus.PENDING)
+    plan.entry_plan_terms = {"kind": "fixture-plan"}
     for source, asset, status, pnl in (
         (paper, 'EXCLUDED_PAPER_CLOSED', UserTradeStatus.CLOSED, Decimal('95')),
         (paper, 'EXCLUDED_PAPER_UNPRICED', UserTradeStatus.CLOSED, None),
         (paper, 'EXCLUDED_PAPER_ACTIVE', UserTradeStatus.ACTIVATED, None),
+        (shadow, 'EXCLUDED_SHADOW', UserTradeStatus.CLOSED, Decimal('80')),
+        (plan, 'EXCLUDED_PLAN', UserTradeStatus.CLOSED, Decimal('97')),
+        (None, 'EXCLUDED_WATCH', UserTradeStatus.CLOSED, Decimal('98')),
         (regular, 'INCLUDED_REGULAR_LINK', UserTradeStatus.CLOSED, Decimal('2')),
         (None, 'INCLUDED_DIRECT', UserTradeStatus.CLOSED, Decimal('-3')),
     ):
         db_session.add(UserTrade(user_id=trader.id, source_recommendation_id=source.id if source else None,
                                  asset=asset, side='LONG', market='Spot', entry=Decimal(100), stop_loss=Decimal(90),
-                                 targets=[], status=status, activated_at=NOW, pnl_percentage=pnl))
+                                 targets=[], status=status, activated_at=NOW, pnl_percentage=pnl,
+                                 tracking_kind="WATCH" if asset == "EXCLUDED_WATCH" else None))
     db_session.flush()
     snapshot = ledger.read_private_ledger(db_session, trader.telegram_user_id)
     assert {r['asset'] for r in snapshot['rows']} == {'INCLUDED_REGULAR_LINK', 'INCLUDED_DIRECT'}
@@ -199,5 +207,5 @@ def test_native_paper_link_is_outside_both_trader_rows_and_performance_denominat
     assert snapshot['outcome']['not_measurable'] == {'NO_RESULT': 0}
     assert perf.get_trader_funnel_metrics(trader.id)['total_logged'] == 2
     assert len(perf.get_closed_activated_trades_for_user(trader.id)) == 2
-    assert 'NATIVE_PAPER' in snapshot['scope']['outside_scope']
-    assert 'EXCLUDED_PAPER' not in ledger_csv(snapshot).decode('utf-8-sig')
+    assert set(snapshot['scope']['outside_scope']) == {'NATIVE_PAPER', 'SHADOW', 'AUDIT_WATCH', 'STRUCTURED_PLAN'}
+    assert 'EXCLUDED_' not in ledger_csv(snapshot).decode('utf-8-sig')

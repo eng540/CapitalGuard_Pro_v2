@@ -3,7 +3,7 @@ from typing import List, Dict, Any, Optional
 from decimal import Decimal
 from datetime import timezone
 from sqlalchemy.orm import Session
-from sqlalchemy import select, func, case, and_
+from sqlalchemy import select, func, case, and_, or_
 from capitalguard.infrastructure.db.models import Recommendation, UserTrade, UserTradeEvent, UserTradeStatusEnum
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
 from capitalguard.infrastructure.db.plan_projection import scalar_user_trade_projection
@@ -12,14 +12,17 @@ def personal_performance_population(user_id: int):
     """Trader population shared by complete ledger rows, funnel and settled performance.
 
     A linked recommendation supplies only an eligibility exclusion, never the trade's result.
-    The persisted native-paper revision remains authoritative regardless of rollout flags or
-    whether the personal copy itself has a source marker. Ordinary direct and linked rows stay.
+    The source shadow flag and persisted native-paper revision remain authoritative regardless
+    of rollout flags or whether the personal copy has its own marker. Ordinary direct and linked rows stay.
     """
     return and_(
         UserTrade.user_id == user_id,
         UserTrade.is_personal,
         scalar_user_trade_projection(),
-        ~UserTrade.source_recommendation.has(Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
+        ~UserTrade.source_recommendation.has(or_(
+            Recommendation.is_shadow.is_(True),
+            Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX),
+        )),
     )
 
 
@@ -47,7 +50,7 @@ class PerformanceRepository:
             log.error(f"Error calculating funnel metrics for user {user_id} ({type(e).__name__})"); return {"error": "internal"}
     def get_activated_portfolio_summary(self, user_id: int, watched_channel_id: Optional[int] = None) -> Dict[str, Any]:
         """The one owner of the closed-activated performance selection (CLOSED, activated, priced, personal) and of
-        its cumulative sum and basis split. Native-paper linked trades are outside this population.
+        its cumulative sum and basis split. Shadow and native-paper links are outside this population.
         watched_channel_id scopes the SAME selection to one watched channel
         («محافظ القنوات»); no caller re-implements any part of it."""
         try:

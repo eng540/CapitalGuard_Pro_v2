@@ -108,7 +108,7 @@ def read_private_ledger(session: Session, actor_telegram_id: int) -> dict[str, A
                              basis=(record.pnl_basis or 'LEGACY_LAST_EXIT') if value is not None else record.pnl_basis,
                              reason=reason))
         scope = {'kind': 'PERSONAL_SCALAR_TRADES', 'period': 'ALL', 'market': 'ALL',
-                 'outside_scope': ['AUDIT_WATCH', 'STRUCTURED_PLAN', 'NATIVE_PAPER']}
+                 'outside_scope': ['AUDIT_WATCH', 'STRUCTURED_PLAN', 'NATIVE_PAPER', 'SHADOW']}
         outcome = {
             'method': contract['scope'], 'unit': 'PRICE_RETURN_PCT',
             'denominator': contract['denominator'], 'wins': report['winning_trades'],
