@@ -493,6 +493,18 @@ export async function coreCreateHistoricalIntake(input: { actorTelegramId: numbe
   return result as unknown as CoreHistoricalIntakeResponse;
 }
 
+export async function coreReadHistoricalIntakeOutcome(actorTelegramId: number, operationKey: string, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ state: "NOT_VISIBLE" } | { state: "SAVED"; batchId: number; batchRef: string }> {
+  const raw = await coreReadOnlyFetch("/api/webapp/historical/intake/outcome", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ actor_telegram_id: actorTelegramId, operation_key: operationKey }),
+  }, fetchImpl, env) as { ok?: boolean; state?: string; batch_id?: number; batch_ref?: string };
+  if (raw?.ok && raw.state === "NOT_VISIBLE") return { state: "NOT_VISIBLE" };
+  if (raw?.ok && raw.state === "SAVED" && typeof raw.batch_id === "number" && Number.isSafeInteger(raw.batch_id) && raw.batch_id > 0 && typeof raw.batch_ref === "string") {
+    return { state: "SAVED", batchId: raw.batch_id, batchRef: raw.batch_ref };
+  }
+  throw new Error("CAPITALGUARD_HISTORICAL_INTAKE_OUTCOME_INVALID");
+}
+
 export async function coreListHistoricalIntake(actorTelegramId: number, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreHistoricalIntakeListResponse> {
   if (!Number.isSafeInteger(actorTelegramId) || actorTelegramId <= 0) throw new Error("CAPITALGUARD_TMA_TELEGRAM_ID_REQUIRED");
   const result = await coreReadOnlyFetch(query("/api/webapp/historical/intake", { actor_telegram_id: String(actorTelegramId), limit: "25" }), {}, fetchImpl, env);

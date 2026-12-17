@@ -224,6 +224,27 @@ class HistoricalWebIntakeService:
             },
         }
 
+    def read_intake_outcome(self, session: Session, *, actor_id: int, operation_key: str) -> dict[str, Any]:
+        """Look up the actor-owned result without trusting or replaying submitted content."""
+        identity = historical_web_intake_identity(
+            authenticated_actor_id=actor_id, idempotency_key=operation_key, validated_payload={},
+        )
+        result = session.execute(select(HistoricalImportBatch.id, HistoricalImportBatch.batch_ref).join(
+            WebCommandAudit, WebCommandAudit.target_id == HistoricalImportBatch.id,
+        ).where(
+            WebCommandAudit.actor_user_id == actor_id,
+            HistoricalImportBatch.requested_by_user_id == actor_id,
+            WebCommandAudit.idempotency_key == identity.storage_key,
+            WebCommandAudit.command_type == "HISTORICAL_WEB_INTAKE",
+            WebCommandAudit.target_type == "HISTORICAL_IMPORT_BATCH",
+            WebCommandAudit.status == "COMPLETED",
+        )).one_or_none()
+        if result is None:
+            # A writer could still be uncommitted. Absence is not permission
+            # to make another attempt with a different operation key.
+            return {"ok": True, "state": "NOT_VISIBLE"}
+        return {"ok": True, "state": "SAVED", "batch_id": result.id, "batch_ref": result.batch_ref}
+
     def create_batch_once(self, session: Session, *, actor_id: int, operation_key: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Own the durable command and its one batch, but never commit the caller's transaction."""
         try:

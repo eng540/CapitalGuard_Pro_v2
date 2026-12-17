@@ -27,14 +27,34 @@ export function historicalIntakeAttempts() {
     } catch { /* Ignore malformed storage. */ }
   }
 
+  async function slots(account: string) {
+    const owner = await digest(JSON.stringify(["historical-intake-account-v1", account]));
+    return [`cg:historical-intake:v1:historical:${owner}`, `cg:historical-intake:v1:smart-dropzone:${owner}`] as const;
+  }
+
+  function at(slot: string) {
+    const raw = stored(slot);
+    const local = fallback.get(slot);
+    return local && (raw === undefined || raw === local.prior) ? local.attempt : parse(raw);
+  }
+
+  async function outstanding(account: string) {
+    return (await slots(account)).flatMap(slot => {
+      const attempt = at(slot);
+      return attempt ? [{ slot, ...attempt }] : [];
+    });
+  }
+
   return {
+    outstanding,
+    async match(account: string, payload: unknown) {
+      const fingerprint = await digest(JSON.stringify(["historical-intake-payload-v1", account, payload]));
+      return (await outstanding(account)).find(attempt => attempt.fingerprint === fingerprint);
+    },
     async prepare(account: string, payload: unknown) {
-      const [owner, fingerprint] = await Promise.all([
-        digest(JSON.stringify(["historical-intake-account-v1", account])),
-        digest(JSON.stringify(["historical-intake-payload-v1", account, payload])),
+      const [[slot, legacySlot], fingerprint] = await Promise.all([
+        slots(account), digest(JSON.stringify(["historical-intake-payload-v1", account, payload])),
       ]);
-      const slot = `cg:historical-intake:v1:historical:${owner}`;
-      const legacySlot = `cg:historical-intake:v1:smart-dropzone:${owner}`;
       const raw = stored(slot);
       const local = fallback.get(slot);
       const useLocal = local && (raw === undefined || raw === local.prior);

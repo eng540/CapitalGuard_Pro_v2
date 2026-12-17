@@ -18,6 +18,7 @@ async def test_real_historical_intake_route_preserves_multi_file_origins(mixed, 
     actor = UserRepository(db_session).find_or_create(telegram_id=940351, user_type=UserType.ANALYST, is_active=True)
     monkeypatch.setattr(webapp.settings, "API_KEY", "synthetic-transport-key")
     monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
+    monkeypatch.setattr(webapp, "independent_read_session", lambda: nullcontext(db_session))
     app = FastAPI()
     app.include_router(webapp.router)
     link = "https://t.me/fixture/7"
@@ -33,8 +34,15 @@ async def test_real_historical_intake_route_preserves_multi_file_origins(mixed, 
         response = await client.post("/api/webapp/historical/intake", json={"actor_telegram_id": actor.telegram_user_id,
                                      "idempotency_key": "synthetic-w5-upload-0001", "source_kind": source, "input_mode": mode,
                                      "items": [item_a, item_b]})
+        rival = UserRepository(db_session).find_or_create(telegram_id=940352, user_type=UserType.ANALYST, is_active=True)
+        endpoint = "/api/webapp/historical/intake/outcome"
+        found = await client.post(endpoint, json={"actor_telegram_id": actor.telegram_user_id, "operation_key": "synthetic-w5-upload-0001"})
+        foreign = await client.post(endpoint, json={"actor_telegram_id": rival.telegram_user_id, "operation_key": "synthetic-w5-upload-0001"})
     assert response.status_code == 200, response.text
     batch = response.json()["batch"]
+    assert found.json() == {"ok": True, "state": "SAVED", "batch_id": batch["id"], "batch_ref": batch["ref"]}
+    assert found.headers["Cache-Control"] == "no-store"
+    assert foreign.json() == {"ok": True, "state": "NOT_VISIBLE"}
     assert batch["source_kind"] == source and batch["metadata"]["input_mode"] == mode and batch["total_records"] == 2
     rows = db_session.execute(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.batch_id == batch["id"])
                               .order_by(HistoricalForwardReceipt.id)).scalars().all()
@@ -43,3 +51,31 @@ async def test_real_historical_intake_route_preserves_multi_file_origins(mixed, 
         ("TELEGRAM_EXPORT", -101, 1, link, "UNVERIFIED"),
         (("WEB_UPLOAD", None, None, link, "UNVERIFIED") if mixed else ("TELEGRAM_EXPORT", -102, 2, link, "UNVERIFIED")),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "mode", "origin"), [
+    ("TELEGRAM_EXPORT", "TELEGRAM_EXPORT", "TELEGRAM_EXPORT"),
+    ("MANUAL_ADMIN_IMPORT", "UPLOAD", "WEB_UPLOAD"),
+    ("MANUAL_ADMIN_IMPORT", "PASTE", "WEB_LINK"),
+])
+async def test_real_historical_intake_persists_single_form_provenance(source, mode, origin, monkeypatch, db_session):
+    actor = UserRepository(db_session).find_or_create(telegram_id=940353, user_type=UserType.ANALYST, is_active=True)
+    monkeypatch.setattr(webapp.settings, "API_KEY", "synthetic-transport-key")
+    monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
+    app = FastAPI()
+    app.include_router(webapp.router)
+    link = "https://t.me/fixture/11"
+    item = {"item_key": "item-1", "raw_text": "Example fixture", "source_origin_type": origin, "source_uri": link}
+    if origin == "TELEGRAM_EXPORT":
+        item.update(source_chat_id=-101, source_message_id=11)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid",
+                                 headers={"Authorization": "Bearer synthetic-transport-key"}) as client:
+        response = await client.post("/api/webapp/historical/intake", json={"actor_telegram_id": actor.telegram_user_id,
+                                     "idempotency_key": "synthetic-w5-single-0001", "source_kind": source, "input_mode": mode,
+                                     "items": [item]})
+    assert response.status_code == 200, response.text
+    batch = response.json()["batch"]
+    assert (batch["source_kind"], batch["metadata"]["input_mode"]) == (source, mode)
+    receipt = db_session.execute(select(HistoricalForwardReceipt).where(HistoricalForwardReceipt.batch_id == batch["id"])).scalar_one()
+    assert (receipt.source_origin_type, receipt.metadata_json["source_uri"], receipt.metadata_json["source_verification"]) == (origin, link, "UNVERIFIED")
