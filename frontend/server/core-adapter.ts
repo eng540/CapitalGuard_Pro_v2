@@ -1,3 +1,4 @@
+import type { HistoricalCorrectionEntry } from "@shared/web-intake";
 import { INTAKE_JSON_BYTES } from "./_core/resource-limits";
 const HEALTH_TIMEOUT_MS = 10_000;
 const CORE_REQUEST_TIMEOUT_MS = 15_000;
@@ -120,6 +121,8 @@ export type CoreHistoricalIntakeBatch = {
     missing_fields: string[];
     conflicting_fields: string[];
     canonical: Record<string, unknown>;
+    correction_history?: HistoricalCorrectionEntry[];
+    correction_history_partial?: boolean;
     rejection_reason: string | null;
     metadata: Record<string, unknown>;
   }>;
@@ -519,7 +522,7 @@ export async function coreGetHistoricalIntakeReport(batchId: number, actorTelegr
   return result as CoreHistoricalIntakeReportResponse;
 }
 
-export async function coreCorrectHistoricalItem(input: { actorTelegramId: number; batchId: number; itemId: number; fields: CoreHistoricalCorrectionFields; idempotencyKey: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreHistoricalIntakeResponse> {
+export async function coreCorrectHistoricalItem(input: { actorTelegramId: number; batchId: number; itemId: number; fields: CoreHistoricalCorrectionFields; idempotencyKey: string; note?: string }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<CoreHistoricalIntakeResponse> {
   if (!Number.isSafeInteger(input.actorTelegramId) || input.actorTelegramId <= 0 || !Number.isSafeInteger(input.batchId) || input.batchId <= 0 || !Number.isSafeInteger(input.itemId) || input.itemId <= 0) throw new Error("CAPITALGUARD_HISTORICAL_CORRECTION_INPUT_INVALID");
   const key = input.idempotencyKey.trim();
   if (key.length < 16 || key.length > 128) throw new Error("CAPITALGUARD_HISTORICAL_CORRECTION_IDEMPOTENCY_INVALID");
@@ -527,6 +530,7 @@ export async function coreCorrectHistoricalItem(input: { actorTelegramId: number
     actor_telegram_id: input.actorTelegramId,
     item_id: input.itemId,
     fields: input.fields,
+    note: input.note,
     idempotency_key: key,
   }, fetchImpl, env);
   if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !(result as { batch?: unknown }).batch) throw new Error("CAPITALGUARD_HISTORICAL_CORRECTION_INVALID");
@@ -548,6 +552,20 @@ export async function coreGetTraderHistorical(telegramId: number, fetchImpl: typ
 }
 
 export type CoreSignalDiscoveryItem = { public_ref: string | null; analyst_code: string | null; analyst_name: string | null; asset: string; side: string; status: string; pnl_pct: number | null; created_at: string | null; closed_at: string | null };
+
+type ChannelFollowingItem = { id: number; title: string | null; following: boolean; version: string };
+export async function coreReadChannelFollowing(telegramId: number, afterId: number) {
+  const result = await coreReadOnlyFetch(query("/api/webapp/channel-following", { actor_telegram_id: String(telegramId), after_id: String(afterId) }));
+  if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true || !Array.isArray((result as { items?: unknown }).items)) {
+    throw new Error("CAPITALGUARD_CHANNEL_FOLLOWING_INVALID");
+  }
+  return result as { ok: true; items: ChannelFollowingItem[]; next_after_id: number | null };
+}
+export async function coreSetChannelFollowing(telegramId: number, input: { watchId: number; following: boolean; expectedVersion: string }) {
+  return coreCommand(`/api/webapp/channel-following/${input.watchId}`, {
+    actor_telegram_id: telegramId, following: input.following, expected_version: input.expectedVersion,
+  }, fetch, process.env) as Promise<{ ok: true; item: ChannelFollowingItem }>;
+}
 
 export async function coreGetSignalDiscovery(input: { asset?: string; windowDays: number; minPnlPct?: number }, fetchImpl: typeof fetch = fetch, env = process.env): Promise<{ as_of: string; window_days: number; items: CoreSignalDiscoveryItem[] }> {
   const params: Record<string, string> = { window_days: String(input.windowDays) };

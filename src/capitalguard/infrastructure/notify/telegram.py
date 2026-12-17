@@ -161,7 +161,7 @@ class TelegramNotifier:
     async def edit_recommendation_card_by_ids(self, channel_id: Union[int, str], 
                                             message_id: int, 
                                             rec: Recommendation, 
-                                            bot_username: str = None, *, plan_delivery_id: int | None = None) -> bool:
+                                            bot_username: str = None, *, plan_delivery_id: int | None = None, scalar_delivery_id: int | None = None) -> bool:
         is_plan = carries_plan(rec)
         if is_plan and (type(plan_delivery_id) is not int or plan_delivery_id <= 0):
             return False
@@ -173,7 +173,7 @@ class TelegramNotifier:
         keyboard = None
         if rec.status != RecommendationStatus.CLOSED:
             keyboard = (public_channel_keyboard(rec.id, uname, plan_delivery_id=plan_delivery_id) if is_plan
-                        else public_channel_keyboard(rec.id, uname))
+                        else public_channel_keyboard(rec.id, uname, scalar_delivery_id=scalar_delivery_id))
             
         return await self._edit_text(channel_id, message_id, text, keyboard)
 

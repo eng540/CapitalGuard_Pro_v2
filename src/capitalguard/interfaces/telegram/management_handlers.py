@@ -52,6 +52,7 @@ from capitalguard.interfaces.telegram.auth import require_active_user, get_db_us
 from capitalguard.infrastructure.db.models import User, UserTradeStatusEnum
 from capitalguard.domain.protection_policy import ProtectionPolicyError
 from capitalguard.domain.entities import UserType as UserTypeEntity
+from capitalguard.application.services.scalar_source_access import resolve_scalar_source
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.plan_source_access import authorize_plan_source, carries_plan
 from capitalguard.application.services.price_service import PriceService
@@ -673,8 +674,12 @@ class PortfolioController:
             text = await _render_observed_card(context, rec_entity, channel_refresh=True)
 
             # Refresh uses only the existing, verified destination.
-            kb = (public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id)
-                  if grant else public_channel_keyboard(rec_id, context.bot.username))
+            if grant:
+                kb = public_channel_keyboard(rec_id, context.bot.username, plan_delivery_id=grant.source.delivery_id)
+            else:
+                source = resolve_scalar_source(db_session, rec_id=rec_id, channel_id=query.message.chat_id,
+                                               message_id=query.message.message_id)
+                kb = public_channel_keyboard(rec_id, context.bot.username, scalar_delivery_id=source.delivery_id if source else None)
             
             outcome = await _edit_message_outcome(context.bot, query.message.chat_id, query.message.message_id, text, kb)
             has_price = getattr(rec_entity, "live_price", None) is not None

@@ -29,6 +29,7 @@ from .auth import require_active_user, require_analyst_user
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.plan_source_access import authorize_plan_source
+from capitalguard.application.services.scalar_source_access import authorize_scalar_source
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
 from capitalguard.application.services.analyst_profile_service import AnalystProfileService
@@ -219,6 +220,49 @@ def _basis_flags_line(flags: dict) -> str:
 
 # --- Commands ---
 
+_SCALAR_TRACK_LINK = re.compile(r"track_(post_)?([1-9][0-9]{0,17})")
+_SCALAR_TRACK_UNAVAILABLE = "⚠️ تعذر التحقق من المنشور المصدر. افتح رابط المتابعة من المنشور الأصلي أو حدّث بطاقته."
+
+
+async def _start_linked_scalar_monitor(update, context, db_session, token, account):
+    match = _SCALAR_TRACK_LINK.fullmatch(token)
+    actor_id = getattr(getattr(update, "effective_user", None), "id", None)
+    chat = getattr(update, "effective_chat", None)
+    if (type(actor_id) is not int or getattr(chat, "type", None) != "private"
+            or getattr(chat, "id", None) != actor_id or account.telegram_user_id != actor_id or not account.is_active):
+        await update.effective_message.reply_text(_SCALAR_TRACK_UNAVAILABLE)
+        return
+    if match is None:
+        reply = "❌ Invalid link."
+    else:
+        identifier = int(match.group(2))
+        grant = await authorize_scalar_source(db_session, context.bot, actor_telegram_id=actor_id,
+                                               delivery_id=identifier if match.group(1) else None,
+                                               rec_id=None if match.group(1) else identifier)
+        if grant is None:
+            reply = _SCALAR_TRACK_UNAVAILABLE
+        else:
+            trade = get_service(context, "trade_service", TradeService)
+            rid = grant.source.recommendation_id
+            result = await trade.create_trade_from_recommendation(str(actor_id), rid, db_session=db_session, scalar_source_grant=grant)
+            if result.get("success"):
+                source_ref = result.get("source_public_ref") or f"REC-{result.get('source_recommendation_id', rid)}"
+                source_label = result.get("source_analyst_code") or "Analyst Signal"
+                channel_label = result.get("channel_code") or "Channel not resolved"
+                status_label = result.get("status") or "WATCHLIST"
+                reply = (
+                    "✅ <b>Tracking Started</b>\n"
+                    f"📡 <b>Source:</b> {_h(source_label)} · {_h(channel_label)}\n"
+                    f"🆔 <b>UserTrade:</b> <code>{_h(result.get('display_ref') or result.get('public_ref'))}</code>\n"
+                    f"🔗 <b>Recommendation:</b> <code>{_h(source_ref)}</code>\n"
+                    f"📌 <b>Asset:</b> #{_h(result['asset'])} · <b>Status:</b> {_h(status_label)}"
+                )
+            else:
+                reply = f"⚠️ {_h(result.get('error') or _SCALAR_TRACK_UNAVAILABLE)}"
+    await _reply_with_menu(update, context, reply, account=account,
+                           baseline_markup=get_main_menu_keyboard(account.user_type == UserType.ANALYST))
+
+
 _PLAN_TRACK_LINK = re.compile(r"track_plan_([1-9][0-9]{0,9})")
 _PLAN_TRACK_UNAVAILABLE = "⚠️ رابط متابعة الخطة غير متاح."
 
@@ -289,35 +333,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sessi
         db_user.is_active = True
         db_session.commit()
 
-    # 4. Handle Deep Links
+    # Scalar follows retain the normal updates subscription and activation
+    # gates above; the publication-source check is a separate, additional gate.
     if context.args and context.args[0].startswith("track_"):
-        try:
-            rec_id = int(context.args[0].split('_')[1])
-            trade_service = get_service(context, "trade_service", TradeService)
-            result = await trade_service.create_trade_from_recommendation(str(user.id), rec_id, db_session=db_session)
-            
-            if result.get('success'):
-                source_ref = result.get('source_public_ref') or f"REC-{result.get('source_recommendation_id', rec_id)}"
-                source_label = result.get('source_analyst_code') or "Analyst Signal"
-                channel_label = result.get('channel_code') or "Channel not resolved"
-                status_label = result.get('status') or "WATCHLIST"
-                confirmation = (
-                    "✅ <b>Tracking Started</b>\n"
-                    f"📡 <b>Source:</b> {_h(source_label)} · {_h(channel_label)}\n"
-                    f"🆔 <b>UserTrade:</b> <code>{_h(result.get('display_ref') or result.get('public_ref'))}</code>\n"
-                    f"🔗 <b>Recommendation:</b> <code>{_h(source_ref)}</code>\n"
-                    f"📌 <b>Asset:</b> #{_h(result['asset'])} · <b>Status:</b> {_h(status_label)}"
-                )
-                reply = confirmation
-            else:
-                reply = f"⚠️ {_h(result.get('error'))}"
-        except Exception:
-            reply = "❌ Invalid link."
-        await _reply_with_menu(update, context, reply, account=db_user,
-                               baseline_markup=get_main_menu_keyboard(db_user.user_type == UserType.ANALYST))
-        return
+        return await _start_linked_scalar_monitor(update, context, db_session, context.args[0], db_user)
 
-    # 5. Welcome Message
+    # Welcome Message
     if role_menu.private_user(update) is None:
         is_analyst = (db_user.user_type == UserType.ANALYST)
         is_admin = str(user.id) == str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", ""))

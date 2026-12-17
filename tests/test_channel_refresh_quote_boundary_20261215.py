@@ -47,9 +47,19 @@ async def test_public_callback_uses_existing_scoped_quote_or_says_unavailable(mo
     ctx = SimpleNamespace(bot_data={'services':services},bot=bot)
     q = SimpleNamespace(data='rec:refresh:7',message=SimpleNamespace(chat_id=-101,message_id=87),answer=AsyncMock())
     update = SimpleNamespace(callback_query=q,effective_chat=SimpleNamespace(type='channel'))
+    # Keep price assertions independent of DB reads. A positive fixture
+    # also verifies that the exact source supplied by Core survives refresh.
+    lookups = []
+    def source(_session, **scope):
+        lookups.append(scope)
+        return SimpleNamespace(delivery_id=88) if case == "same_market" else None
+    monkeypatch.setattr(h, "resolve_scalar_source", source)
     await inspect.unwrap(h.on_public_refresh_callback)(update,ctx,None,db_user=SimpleNamespace(is_active=True))
     kwargs = bot.edit_message_text.await_args.kwargs
     assert (kwargs['chat_id'],kwargs['message_id'])==(-101,87)
+    assert lookups == [{"rec_id": 7, "channel_id": -101, "message_id": 87}]
+    if case == "same_market":
+        assert kwargs["reply_markup"].inline_keyboard[0][0].url.endswith("track_post_88")
     assert ('Price: <code>92.000</code>' in kwargs['text']) if expected else ('Price: ⚪ غير متاح' in kwargs['text'])
     assert 'Price: <code>100.000</code>' not in kwargs['text']
     price.assert_not_awaited()
@@ -104,6 +114,8 @@ async def test_channel_case_uses_typed_entry_and_market_scoped_display(monkeypat
     if market == 'Spot':
         assert 'Price: ⚪ غير متاح' in before  # authenticated preview/publish consumers do not gain a quote source
     notifier.native_spot_card_quote_reader.assert_not_called()
+    # Quote fixtures do not carry a saved scalar delivery; that lookup is tested separately.
+    monkeypatch.setattr(h, "resolve_scalar_source", lambda *_args, **_kwargs: None)
     await inspect.unwrap(h.on_public_refresh_callback)(update, ctx, None, db_user=SimpleNamespace(is_active=True))
     text = bot.edit_message_text.await_args.kwargs['text']
     assert f'Price: <code>{Decimal(quote):,.2f}</code>' in text
