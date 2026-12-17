@@ -51,11 +51,11 @@ describe("Telegram-first authentication", () => {
     ).rejects.toThrow("CAPITALGUARD_TMA_AUTH_DENIED");
   });
 
-  it("maps only proven Telegram auth rejections to UNAUTHORIZED", () => {
+  it("maps only proven Telegram auth rejections to FORBIDDEN", () => {
     for (const code of ["TELEGRAM_AUTH_INVALID", "TELEGRAM_AUTH_EXPIRED", "CAPITALGUARD_TMA_INITDATA_INVALID", "CAPITALGUARD_TMA_AUTH_DENIED"]) {
       const mapped = telegramAuthRejection(new Error(code));
       expect(mapped).not.toBeNull();
-      expect(mapped?.code).toBe("UNAUTHORIZED");
+      expect(mapped?.code).toBe("FORBIDDEN");
       expect(mapped?.message).toBe(code);
     }
   });

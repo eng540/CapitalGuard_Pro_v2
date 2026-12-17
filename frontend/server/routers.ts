@@ -37,8 +37,9 @@ export const appRouter = router({
           });
           return user;
         } catch (error) {
-          // A proven Telegram auth rejection reaches the user as UNAUTHORIZED,
-          // never as a server error; every other failure is rethrown unchanged.
+          // A proven Telegram auth rejection reaches the user as HTTP 403
+          // (FORBIDDEN), never as a server error; every other failure is
+          // rethrown unchanged.
           throw telegramAuthRejection(error) ?? error;
         }
       })),

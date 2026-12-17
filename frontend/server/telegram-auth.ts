@@ -33,10 +33,10 @@ const TELEGRAM_AUTH_REJECTIONS: ReadonlySet<string> = new Set([
   "CAPITALGUARD_TMA_AUTH_DENIED",
 ]);
 
-/** Maps a proven Telegram auth rejection to an honest UNAUTHORIZED; returns null for every other failure. */
+/** Maps a proven Telegram auth rejection to an honest FORBIDDEN (HTTP 403); returns null for every other failure. */
 export function telegramAuthRejection(error: unknown): TRPCError | null {
   if (error instanceof Error && TELEGRAM_AUTH_REJECTIONS.has(error.message)) {
-    return new TRPCError({ code: "UNAUTHORIZED", message: error.message });
+    return new TRPCError({ code: "FORBIDDEN", message: error.message });
   }
   return null;
 }
