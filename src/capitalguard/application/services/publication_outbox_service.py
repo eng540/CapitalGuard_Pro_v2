@@ -1,4 +1,5 @@
 import asyncio
+import json
 import inspect
 import logging
 from html import escape
@@ -20,6 +21,7 @@ from capitalguard.infrastructure.db.models import (
 from capitalguard.application.services.identity_service import IdentityService
 from capitalguard.domain.entry_plan import reviewed_plan_terms
 from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+from capitalguard.application.services.publication_pickup_trace import PickupScan, PickupTrace, Stamp, pickup_stamp
 from capitalguard.domain.ports import NotificationReplyAnchorUnavailable
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.observability.metrics import (
@@ -32,14 +34,17 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 logger = logging.getLogger(__name__)
 
 _COMMIT_WAKES = 'publication_due_worker_wakes_v1'
+_COMMIT_PICKUP = 'publication_pickup_samples_v1'
 
 
-def _wake_on_outer_commit(session: Session, service) -> None:
+def _wake_on_outer_commit(session: Session, service, pickup: tuple[int, Stamp] | None = None) -> None:
     if not isinstance(session, Session):
         return
     transaction = session.get_nested_transaction() or session.get_transaction()
     if transaction is not None:
         session.info.setdefault(_COMMIT_WAKES, {}).setdefault(transaction, set()).add(service)
+        if pickup is not None:
+            session.info.setdefault(_COMMIT_PICKUP, {}).setdefault(transaction, {}).setdefault(service, pickup)
 
 
 @event.listens_for(Session, 'after_commit')
@@ -50,21 +55,30 @@ def _committed_wake(session: Session) -> None:
     nested = session.get_nested_transaction()
     transaction = nested or session.get_transaction()
     workers = pending.pop(transaction, ())
+    pickup = session.info.get(_COMMIT_PICKUP)
+    staged = pickup.pop(transaction, {}) if pickup is not None else {}
     if nested is not None:
         if workers:
             pending.setdefault(nested.parent, set()).update(workers)
+        if staged:
+            parent = pickup.setdefault(nested.parent, {})
+            for worker, stamp in staged.items():
+                parent.setdefault(worker, stamp)
         return
     for worker in workers:
+        if worker in staged:
+            worker._pickup_trace.producer_committed(*staged[worker])
         worker._notify_committed_insert()
 
 
 @event.listens_for(Session, 'after_transaction_end')
 def _drop_uncommitted_wake(session: Session, transaction) -> None:
-    pending = session.info.get(_COMMIT_WAKES)
-    if pending is not None:
-        pending.pop(transaction, None)
-        if not pending:
-            session.info.pop(_COMMIT_WAKES, None)
+    for key in (_COMMIT_WAKES, _COMMIT_PICKUP):
+        pending = session.info.get(key)
+        if pending is not None:
+            pending.pop(transaction, None)
+            if not pending:
+                session.info.pop(key, None)
 
 
 def _safe_error_code(exc: BaseException) -> str:
@@ -132,6 +146,7 @@ class PublicationOutboxService:
         max_attempts: int = 5,
         processing_lease_seconds: float = PROCESSING_LEASE_SECONDS,
         shadow_grace_seconds: float = 3600.0,
+        pickup_trace_lab_channel: int | None = None,
     ):
         self.repo = repo
         self.notifier = notifier
@@ -144,6 +159,8 @@ class PublicationOutboxService:
         self._worker_task: Optional[asyncio.Task] = None
         self._worker_loop: Optional[asyncio.AbstractEventLoop] = None
         self._due_signal: Optional[asyncio.Event] = None
+        self._pickup_trace = (PickupTrace(pickup_trace_lab_channel)
+                              if type(pickup_trace_lab_channel) is int and pickup_trace_lab_channel < 0 else None)
 
     def _notify_committed_insert(self) -> None:
         # Core producers share this worker; SQLAlchemy may commit in a worker thread.
@@ -259,7 +276,7 @@ class PublicationOutboxService:
         operation: str,
         event_key: str,
         payload: Optional[Dict[str, Any]] = None,
-        *, wake_worker: bool = True,
+        *, wake_worker: bool = True, measure_pickup: bool = False,
     ) -> List[PublicationDelivery]:
         cohort = session.query(Recommendation.native_acceptance_revision, Recommendation.native_order_kind, Recommendation.entry_plan_terms).filter(
             Recommendation.id == recommendation_id
@@ -305,7 +322,10 @@ class PublicationOutboxService:
                 session.add(delivery)
                 session.flush()
                 if wake_worker:
-                    _wake_on_outer_commit(session, self)
+                    probe = self._pickup_trace
+                    pickup = ((delivery.id, pickup_stamp()) if probe and live_notice and measure_pickup
+                              and operation in ('REPLY', 'CLOSE') and probe.wants(channel_id) else None)
+                    _wake_on_outer_commit(session, self, pickup)
             deliveries.append(delivery)
         return deliveries
 
@@ -505,6 +525,10 @@ class PublicationOutboxService:
             )
             if single_send:
                 claim = claim.filter(func.coalesce(PublicationDelivery.attempts, 0) == 0)
+            probe = self._pickup_trace
+            measuring = probe is not None and probe.row_id == delivery_id
+            if measuring:
+                probe.mark(delivery_id, 'claim_started')
             claimed = claim.update(
                 {
                     PublicationDelivery.status: PublicationDeliveryStatus.PROCESSING.value,
@@ -512,8 +536,12 @@ class PublicationOutboxService:
                 },
                 synchronize_session=False,
             )
+            if measuring:
+                probe.mark(delivery_id, 'claim_sql_returned')
             session.commit()
             claimed_at = datetime.now(timezone.utc)
+            if measuring and claimed == 1:
+                probe.mark(delivery_id, 'claim_committed')
             if claimed != 1:
                 session.expire_all()
                 current = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
@@ -821,12 +849,16 @@ class PublicationOutboxService:
             session.commit()
         return recovered
 
-    def _collect_due_work(self, limit: int) -> list[tuple[int, int]]:
+    def _collect_due_work(self, limit: int, *, scan: PickupScan | None = None) -> list[tuple[int, int]]:
+        if scan is not None:
+            scan.thread_started = pickup_stamp()
         # The worker's maintenance/collection reads may wait on the database.
         # Keep the sessions and their cleanup within the same calling thread.
         self.recover_stale_processing()
         with session_scope() as session:
             now = datetime.now(timezone.utc)
+            if scan is not None:
+                scan.query_started = pickup_stamp()
             deliveries = session.query(PublicationDelivery).filter(
                 PublicationDelivery.status.in_([
                     PublicationDeliveryStatus.PENDING.value,
@@ -835,6 +867,8 @@ class PublicationOutboxService:
                 PublicationDelivery.next_attempt_at <= now,
             ).order_by(PublicationDelivery.next_attempt_at.asc(), PublicationDelivery.id.asc()).limit(limit).with_for_update(skip_locked=True).all()
             work = [(delivery.id, delivery.recommendation_id) for delivery in deliveries]
+            if scan is not None:
+                scan.rows_read = pickup_stamp()
             OUTBOX_QUEUE_SIZE.set(len(work))
         return work
 
@@ -847,15 +881,34 @@ class PublicationOutboxService:
         # The API worker shares its loop with Native Spot. An outbox scan or
         # projection read waiting on the DB must not park that loop. Delivery
         # remains serial here; do not change claims, sends or idempotency.
-        work = (await asyncio.to_thread(self._collect_due_work, limit) if isolate_reads
-                else self._collect_due_work(limit))
+        probe = self._pickup_trace
+        scan = probe.scan() if probe is not None else None
+        kwargs = {'scan': scan} if scan is not None else {}
+        work = (await asyncio.to_thread(self._collect_due_work, limit, **kwargs) if isolate_reads
+                else self._collect_due_work(limit, **kwargs))
         processed = 0
         for delivery_id, recommendation_id in work:
-            entity = (await asyncio.to_thread(self._load_delivery_entity, recommendation_id) if isolate_reads
-                      else self._load_delivery_entity(recommendation_id))
-            if entity:
-                await self._deliver_one(delivery_id, entity)
-                processed += 1
+            measuring = probe is not None and probe.row_id == delivery_id
+            if measuring:
+                probe.seen(delivery_id, scan)
+                probe.mark(delivery_id, 'entity_load_started')
+            try:
+                entity = (await asyncio.to_thread(self._load_delivery_entity, recommendation_id) if isolate_reads
+                          else self._load_delivery_entity(recommendation_id))
+                if measuring:
+                    probe.mark(delivery_id, 'entity_loaded')
+                if entity:
+                    await self._deliver_one(delivery_id, entity)
+                    processed += 1
+            finally:
+                # Report after the normal delivery attempt, so logging cannot delay its claim or send.
+                if measuring:
+                    try:
+                        if sample := probe.result(delivery_id):
+                            logger.info('PublicationPickupTrace %s', json.dumps(sample, separators=(',', ':')))
+                    except Exception as exc:
+                        # Record only the exception type; diagnostic errors cannot change delivery.
+                        _log_swallowed(logger, 'publication_outbox:pickup_trace_sink', exc)
         return processed
 
     async def run_worker(self, interval_seconds: float = 15.0) -> None:

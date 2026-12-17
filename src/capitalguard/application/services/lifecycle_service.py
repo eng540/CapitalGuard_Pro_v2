@@ -379,6 +379,7 @@ class LifecycleService:
         text: str,
         db_session: Session,
         operation: str = "REPLY",
+        *, measure_pickup: bool = False,
     ):
         """Queue a channel reply; the financial event never waits on Telegram."""
         rec = self.repo.get(db_session, rec_id)
@@ -407,6 +408,7 @@ class LifecycleService:
                 operation,
                 event_key,
                 payload={"text": text},
+                **({'measure_pickup': True} if measure_pickup else {}),
             )
             db_session.commit()
             return
@@ -824,6 +826,8 @@ class LifecycleService:
             f"✅ Signal Closed at {_format_price(exit_price)}" + (f"\n{scalar_notice_time(venue_crossing)}" if crossing_fields else ""),
             db_session,
             operation="CLOSE",
+            **({'measure_pickup': True} if scalar_exit and venue_crossing is not None
+               and venue_crossing.source == 'LIVE_AGGTRADE' else {}),
         )
         await self._commit_and_dispatch(db_session, rec, rebuild_alerts=rebuild_alerts)
         return self.repo._to_entity(rec)
@@ -1450,7 +1454,9 @@ class LifecycleService:
             await self.notify_reply(
                 rec_orm.id, 
                 f"🎯 Hit TP{target_index} at {_format_price(price)}!\n{scalar_notice_time(venue_crossing)}",
-                db_session=s
+                db_session=s,
+                **({'measure_pickup': True} if venue_crossing is not None
+                   and venue_crossing.source == 'LIVE_AGGTRADE' else {}),
             )
             s.flush()
 
