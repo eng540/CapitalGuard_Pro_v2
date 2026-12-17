@@ -181,6 +181,8 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
         telegram_channel_id=-1001,
         telegram_message_id=501,
     ))
+    create, = service.enqueue_create_deliveries(db_session, recommendation.id, [-1001])
+    create.status, create.telegram_message_id = 'SENT', 501
     delivery = service.enqueue_operation(
         db_session,
         recommendation.id,

@@ -24,7 +24,7 @@ class WorkerInterrupted(BaseException):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('market', ['Spot', 'Futures'])
 @pytest.mark.parametrize('operation', ['REPLY', 'CLOSE'])
-@pytest.mark.parametrize('case', ['sent', 'absent', 'invalid', 'ambiguous_binding', 'changed', 'deleted_on_telegram', 'ambiguous', 'crash', 'legacy_retry'])
+@pytest.mark.parametrize('case', ['sent', 'absent', 'invalid', 'ambiguous_binding', 'missing_create', 'conflicting_create', 'changed_create', 'changed', 'deleted_on_telegram', 'ambiguous', 'crash', 'legacy_retry'])
 async def test_live_channel_notice_never_falls_back_or_resends(db_session, monkeypatch, market, operation, case):
     rec = _recommendation(db_session)
     rec.market = market
@@ -47,8 +47,17 @@ async def test_live_channel_notice_never_falls_back_or_resends(db_session, monke
         if case == 'ambiguous_binding':
             db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=CHANNEL,
                                             telegram_message_id=502))
+    if case != 'missing_create':
+        create, = outbox.enqueue_create_deliveries(db_session, rec.id, [CHANNEL])
+        create.status, create.telegram_message_id = 'SENT', 502 if case == 'conflicting_create' else 501
     delivery = outbox.enqueue_operation(db_session, rec.id, [CHANNEL], operation, 'event:1', {'text': 'move'})[0]
     did, rid = delivery.id, rec.id
+    if case == 'changed_create':
+        # Same bound post, but a different CREATE database row. This is not the original proof.
+        create.status = 'FAILED'
+        db_session.add(PublicationDelivery(recommendation_id=rid, telegram_channel_id=CHANNEL,
+                                         operation='CREATE', status='SENT', telegram_message_id=501,
+                                         idempotency_key='test:replacement-create'))
     if case == 'changed':
         anchor.telegram_message_id = 502
     if case == 'legacy_retry':
@@ -85,7 +94,7 @@ async def test_live_channel_notice_never_falls_back_or_resends(db_session, monke
     else:
         assert row.status == 'FAILED' and row.sent_at is None
         expected = ('LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED'
-                    if case in {'absent', 'invalid', 'ambiguous_binding', 'changed', 'deleted_on_telegram'}
+                    if case in {'absent', 'invalid', 'ambiguous_binding', 'missing_create', 'conflicting_create', 'changed_create', 'changed', 'deleted_on_telegram'}
                     else 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED')
         assert row.last_error == expected
 

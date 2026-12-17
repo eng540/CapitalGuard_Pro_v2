@@ -8,9 +8,10 @@ import pytest
 
 from capitalguard.application.services.lifecycle_service import LifecycleService
 from capitalguard.application.services import publication_outbox_service as _outbox
-from capitalguard.infrastructure.db.models import PublishedMessage
+from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
 from capitalguard.infrastructure.db.repository import RecommendationRepository
-from tests.test_publication_outbox import _recommendation, _session_scope_for
+from tests.test_publication_outbox import _recommendation
+from tests.test_reconcile_independent_session import registry  # noqa: F401 (independent storage reads)
 
 SECRET = "SECRET-bot-token-123456:ABCDEF"
 
@@ -89,17 +90,30 @@ def test_notify_user_trade_update_failure_logs_type_only(caplog):
 
 
 @pytest.mark.asyncio
-async def test_channel_reply_failure_logs_durable_safe_state(db_session, monkeypatch, caplog):
-    rec = _recommendation(db_session)
-    db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=-1001, telegram_message_id=501))
+async def test_channel_reply_failure_logs_durable_safe_state(registry, caplog):
     repo = RecommendationRepository()
     notifier = SimpleNamespace(post_notification_reply=AsyncMock(side_effect=KeyError(SECRET)))
     service = _outbox.PublicationOutboxService(repo, notifier)
-    monkeypatch.setattr(_outbox, "session_scope", lambda: _session_scope_for(db_session))
-    delivery, = service.enqueue_operation(db_session, rec.id, [-1001], 'REPLY', 'event:1', {'text': 'hi'})
-    result = await service._deliver_one(delivery.id, repo._to_entity(rec))
+    with registry() as setup:
+        rec = _recommendation(setup)
+        rid = rec.id
+        setup.add(PublishedMessage(recommendation_id=rid, telegram_channel_id=-1001, telegram_message_id=501))
+        create, = service.enqueue_create_deliveries(setup, rid, [-1001])
+        create.status, create.telegram_message_id = 'SENT', 501
+        delivery, = service.enqueue_operation(setup, rid, [-1001], 'REPLY', 'event:1', {'text': 'hi'})
+        did = delivery.id
+        setup.commit()
+    result = await service._deliver_one(did, service._load_delivery_entity(rid))
     assert result['item']['error'] == 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED'
+    with registry() as inspector:
+        saved = inspector.get(PublicationDelivery, did)
+        assert (saved.status, saved.last_error, saved.attempts, saved.sent_at) == (
+            'FAILED', 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED', 1, None)
     _assert_clean(caplog, 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED')
+    restarted = _outbox.PublicationOutboxService(repo, notifier)
+    assert await restarted.process_due_once() == 0
+    assert (await restarted._deliver_one(did, restarted._load_delivery_entity(rid),
+                                         allow_failed_retry=True))['bucket'] == 'skipped'
     notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, 'hi', require_reply=True)
 
 

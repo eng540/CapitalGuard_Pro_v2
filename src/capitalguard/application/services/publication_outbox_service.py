@@ -137,24 +137,24 @@ class PublicationOutboxService:
                 session.flush()
 
     @staticmethod
-    def _original_live_post(session: Session, recommendation_id: int, channel_id: int) -> int | None:
+    def _original_live_post(session: Session, recommendation_id: int, channel_id: int) -> tuple[int, int] | None:
         # The legacy table does not enforce uniqueness for this pair. Ambiguous bindings
         # fail closed, but must not throw inside the financial event's transaction.
+        if type(channel_id) is not int or channel_id >= 0:
+            return None
         candidates = session.query(PublishedMessage.telegram_message_id).filter_by(
             recommendation_id=recommendation_id, telegram_channel_id=channel_id,
         ).limit(2).all()
         if len(candidates) != 1 or not _valid_post_id(candidates[0][0]):
             return None
         original_id = candidates[0][0]
-        # Imported legacy posts may have only the canonical mapping. Whenever a confirmed CREATE
-        # delivery also exists, it must certify this very same post, never a replacement.
-        sent_creates = session.query(PublicationDelivery.telegram_message_id).filter_by(
+        sent_creates = session.query(PublicationDelivery.id, PublicationDelivery.telegram_message_id).filter_by(
             recommendation_id=recommendation_id, telegram_channel_id=channel_id,
             operation=PublicationDeliveryOperation.CREATE.value, status=PublicationDeliveryStatus.SENT.value,
         ).limit(2).all()
-        if sent_creates and (len(sent_creates) != 1 or sent_creates[0][0] != original_id):
+        if len(sent_creates) != 1 or sent_creates[0][1] != original_id:
             return None
-        return original_id
+        return sent_creates[0][0], original_id
 
     def enqueue_operation(
         self,
@@ -189,8 +189,10 @@ class PublicationOutboxService:
                 delivery_payload = payload or {}
                 if live_notice:
                     # Only the persisted channel binding can set this pin; never take it from callers.
-                    delivery_payload = {**delivery_payload, 'lifecycle_reply_to':
-                                        self._original_live_post(session, recommendation_id, channel_id)}
+                    source = self._original_live_post(session, recommendation_id, channel_id)
+                    create_id, post_id = source if source is not None else (None, None)
+                    delivery_payload = {**delivery_payload, 'lifecycle_reply_to': post_id,
+                                        'lifecycle_reply_create_id': create_id}
                 delivery = PublicationDelivery(
                     recommendation_id=recommendation_id,
                     telegram_channel_id=channel_id,
@@ -418,7 +420,13 @@ class PublicationOutboxService:
         try:
             with session_scope() as session:
                 if live_notice:
-                    target_message_id = self._original_live_post(session, recommendation_id, channel_id)
+                    source = self._original_live_post(session, recommendation_id, channel_id)
+                    pinned_create_id = payload.get('lifecycle_reply_create_id')
+                    pinned_post_id = payload.get('lifecycle_reply_to')
+                    if (not _valid_post_id(pinned_create_id) or not _valid_post_id(pinned_post_id)
+                            or source != (pinned_create_id, pinned_post_id)):
+                        raise NotificationReplyAnchorUnavailable()
+                    target_message_id = pinned_post_id
                 else:
                     existing = session.query(PublishedMessage).filter_by(
                         recommendation_id=recommendation_id,
@@ -429,10 +437,6 @@ class PublicationOutboxService:
                 if (ordered_notice or 'ordered_spot_reply_to' in payload) and (type(pinned) is not int or pinned <= 0
                                                                                or pinned != target_message_id):
                     raise OrderedSpotDestinationChanged()
-                if live_notice:
-                    original_id = payload.get('lifecycle_reply_to')
-                    if not _valid_post_id(original_id) or original_id != target_message_id:
-                        raise NotificationReplyAnchorUnavailable()
                 is_plan = getattr(recommendation_entity, 'native_order_kind', None) == 'PLAN'
                 plan_delivery_id = delivery_id if is_plan and operation == PublicationDeliveryOperation.CREATE.value else None
                 scalar_delivery_id = None

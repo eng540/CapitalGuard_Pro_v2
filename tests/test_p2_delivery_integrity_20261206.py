@@ -41,6 +41,9 @@ def _setup(db_session, monkeypatch, op, notifier, max_attempts=3, shadow=False, 
     svc = PublicationOutboxService(repo, notifier, max_attempts=max_attempts)
     if op != "CREATE":
         db_session.add(PublishedMessage(recommendation_id=rec.id, telegram_channel_id=-1001, telegram_message_id=501))
+        if op in ('REPLY', 'CLOSE'):
+            create, = svc.enqueue_create_deliveries(db_session, rec.id, [-1001])
+            create.status, create.telegram_message_id = 'SENT', 501
         d = svc.enqueue_operation(db_session, rec.id, [-1001], op, "e:1", payload=payload)[0]
     else:
         d = svc.enqueue_create_deliveries(db_session, rec.id, [-1001])[0]
