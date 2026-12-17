@@ -26,9 +26,11 @@ function ChoiceCard<T extends string>({ value, selected, title, detail, onSelect
   return <button type="button" onClick={() => onSelect(value)} className={`rounded-2xl border p-4 text-right transition ${selected ? "border-cyan-300 bg-cyan-300/10 shadow-[0_0_0_1px_rgba(103,232,249,.15)]" : "border-white/10 bg-white/[.02] hover:border-white/25"}`}><p className="font-semibold">{title}</p><p className="mt-1 text-xs text-muted-foreground">{detail}</p></button>;
 }
 
-function ComposerError({ error }: { error: { message: string } | null | undefined }) {
+function ComposerError({ error }: { error: { message: string; data?: unknown } | null | undefined }) {
   if (!error) return null;
-  const validation = analystValidationMessage(error.message);
+  const data = error.data;
+  const reason = data && typeof data === "object" && "analystPreviewReason" in data ? data.analystPreviewReason : undefined;
+  const validation = analystValidationMessage(typeof reason === "string" ? reason : error.message);
   return <div className="rounded-2xl border border-rose-400/20 bg-rose-500/10 p-4 text-sm text-rose-100"><p className="font-semibold">تحقق حقل: {validation.title}</p><p className="mt-1">{validation.message}</p></div>;
 }
 
