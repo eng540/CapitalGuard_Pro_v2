@@ -12,6 +12,7 @@ import re
 import html
 import json
 from decimal import Decimal
+from pathlib import Path
 import hmac
 import time
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -23,14 +24,16 @@ from typing import List, Dict, Any, Optional, Tuple
 import redis
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from telegram import Update, BotCommand
 from telegram.ext import Application, ContextTypes, BasePersistence
 
 from capitalguard.config import settings, validate_r5_noncommercial_controls
 from capitalguard.boot import bootstrap_app, build_services
 from capitalguard.interfaces.telegram.handlers import register_all_handlers
-from capitalguard.interfaces.telegram.owner_web_app_menu import configure_default_web_app_menu, configure_owner_web_app_menu
+from capitalguard.interfaces.telegram.owner_web_app_menu import (
+    configure_default_web_app_menu, configure_owner_web_app_menu, configured_web_app_origin,
+)
 from capitalguard.interfaces.telegram.handler_flow import safe_update_error_handler, track_private_events_dispatch
 from capitalguard.interfaces.api.routers import auth as auth_router
 from capitalguard.interfaces.api.routers import webapp as webapp_router
@@ -839,7 +842,17 @@ async def serve_dashboard():
 
 @app.get("/new")
 async def serve_creator():
-    return FileResponse("src/capitalguard/interfaces/api/static/create_trade.html")
+    # Keep the existing no-redirect Web proxy and armed paper panel working.
+    # The ordinary creation flow has exactly one renderer on the Web origin.
+    origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL)
+    content = Path(__file__).with_name('static').joinpath('creator_launch.html').read_text(encoding='utf-8')
+    link = (f'<a href="{html.escape(origin, quote=True)}/analyst/workspace">فتح نموذج إنشاء التوصية</a>'
+            if origin else '<p>نموذج إنشاء التوصية غير متاح الآن.</p>')
+    return HTMLResponse(content.replace('<!-- CANONICAL_CREATOR_LINK -->', link), headers={
+        'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'none'; script-src 'self' https://telegram.org; connect-src 'self'; base-uri 'none'; form-action 'none'",
+    })
+
 
 @app.get("/preview/values", include_in_schema=False)
 async def serve_preview_values():

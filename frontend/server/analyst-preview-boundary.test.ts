@@ -12,7 +12,7 @@ const core = "https://core.example/api/webapp/recommendations/preview";
 let server: Server;
 let url: string;
 const actor = { id: 23, openId: "telegram:123456", email: null, name: "Lab", loginMethod: "telegram", role: "analyst" as const, createdAt: new Date(), updatedAt: new Date(), lastSignedIn: new Date() };
-const input = { asset: "BTCUSDT", market: "Spot", side: "LONG", orderType: "MARKET", entry: 0, stopLoss: 45483.50, targetsRaw: "45987.60@40 46147.99@60", channelIds: [-10001], marketEntryBand: { min: "45781.37", max: "45873.03" } };
+const input = { asset: "BTCUSDT", market: "Spot", side: "LONG", orderType: "MARKET", entry: 0, stopLoss: 45483.50, targetsRaw: "45987.60@40 46147.99@60", channelIds: [-10001], marketSlippagePct: "0.10" };
 
 beforeAll(async () => {
   vi.stubEnv("CAPITALGUARD_CORE_BASE_URL", "https://core.example");
@@ -37,7 +37,8 @@ async function preview(payload: unknown, coreStatus = 200) {
   const responseBody = await response.text();
   expect(upstream).toHaveBeenCalledTimes(1);
   expect(String(upstream.mock.calls[0][0])).toBe(core);
-  expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toMatchObject({ order_type: "MARKET", market_entry_band: input.marketEntryBand });
+  expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toMatchObject({ order_type: "MARKET", market_slippage_pct: input.marketSlippagePct });
+  expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).not.toHaveProperty("market_entry_band");
   return { status: response.status, result: JSON.parse(responseBody)[0], responseBody };
 }
 
@@ -46,6 +47,8 @@ describe("Analyst MARKET signed preview HTTP boundary", () => {
     ["VALIDATION_ERROR", "Signed entry must be strictly inside the approved MARKET band.", "MARKET_PREVIEW_OUTSIDE_BAND"],
     ["VALIDATION_ERROR", "A fresh venue-timed price is required. Refresh the form price.", "MARKET_PREVIEW_QUOTE_STALE"],
     ["VALIDATION_ERROR", "The MARKET entry band must be strictly between the stop and first target.", "MARKET_PREVIEW_INVALID_BAND"],
+    ["VALIDATION_ERROR", "لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.", "MARKET_PREVIEW_QUOTE_STALE"],
+    ["VALIDATION_ERROR", "نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.", "MARKET_PREVIEW_INVALID_BAND"],
     ["INVALID_TARGETS", "At least one valid target is required", "INVALID_TARGETS"],
     ["VALIDATION_ERROR", "synthetic-private-canary", "VALIDATION_ERROR"],
   ])("maps a signed-preview business rejection %s (%s) to a safe explicit HTTP 400", async (code, message, expected) => {
@@ -69,7 +72,7 @@ describe("Analyst MARKET signed preview HTTP boundary", () => {
   });
 
   it("preserves the token, exact band, signed price and expiry on successful HTTP 200", async () => {
-    const card = { schema_version: 1, mode: "PREVIEW", asset: "BTCUSDT", market: "Spot", order_type: "MARKET", entry: "45866.22", market_entry_band: input.marketEntryBand, market_review_expires_at: "2026-12-17T12:44:11+00:00" };
+    const card = { schema_version: 1, mode: "PREVIEW", asset: "BTCUSDT", market: "Spot", order_type: "MARKET", entry: "45866.22", market_slippage_pct: input.marketSlippagePct, market_entry_band:{min:"45820.35378",max:"45912.08622"}, market_review_observed_at:"2026-12-17T12:34:11+00:00", market_review_expires_at: "2026-12-17T12:44:11+00:00" };
     const ref = `preview-v1-${"a".repeat(64)}`;
     const { status, result } = await preview({ ok: true, preview: card, preview_token: "isolation-token", attempt_ref: ref });
     expect(status).toBe(200);

@@ -41,7 +41,7 @@ from capitalguard.application.services.scalar_source_access import ScalarSourceG
 from capitalguard.application.services.telegram_market_entry import (
     VENUE, exact_storable_price,
 )
-from capitalguard.application.services.web_venue_quote import remaining_web_venue_ms, resolve_web_venue_quote
+from capitalguard.application.services.web_venue_quote import allowed_venue_quote_sources, remaining_web_venue_ms, resolve_web_venue_quote
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.application.services.recommendation_audit_evidence import SCHEMA as REC_AUDIT_SCHEMA
 from capitalguard.domain.value_objects import close_percent_total_is_valid
@@ -496,31 +496,33 @@ class CreationService:
         effective_entry = entry
         live_price = None
         market_review = {}
-        band = kwargs.get("market_entry_band")
-        if band is not None and order_type != OrderTypeEnum.MARKET:
-            raise RecommendationValidationError("An entry band is only available for MARKET.")
+        slippage = kwargs.get('market_slippage_pct')
+        if kwargs.get('market_entry_band') is not None:
+            raise RecommendationValidationError('حدود MARKET اليدوية أُلغيت. استخدم حقل الانزلاق المسموح أو اختر LIMIT.')
+        if slippage is not None and order_type != OrderTypeEnum.MARKET:
+            raise RecommendationValidationError('الانزلاق المسموح لأمر MARKET فقط.')
         if order_type == OrderTypeEnum.MARKET:
             from capitalguard.application.services.price_service import PriceService
+            from capitalguard.domain.preview_binding import PreviewBindingError, market_review_terms
+            if entry != 0:
+                raise RecommendationValidationError('لا تكتب سعر دخول لأمر MARKET؛ استخدم LIMIT لسعر مكتوب.')
             asset = PriceService()._normalize_symbol(asset)
-            quote, remaining = await resolve_web_venue_quote(self.price_service, getattr(self, "alert_service", None),
-                asset, market, cached_only=True)
+            quote, remaining = await resolve_web_venue_quote(self.price_service, getattr(self, 'alert_service', None),
+                asset, market, cached_only=False)
             if not remaining:
-                raise RecommendationValidationError('A fresh venue-timed price is required. Refresh the form price.')
+                raise RecommendationValidationError('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.')
             live_price = effective_entry = quote.price
-            from capitalguard.domain.preview_binding import PreviewBindingError, market_band_width_pct, validated_market_entry_band
-            if band is None:
-                raise RecommendationValidationError("An approved MARKET entry band is required.")
             try:
-                lower, upper = validated_market_entry_band(band, effective_entry, side, stop_loss, targets[0]["price"])
-            except (PreviewBindingError, IndexError) as exc:
-                raise RecommendationValidationError(str(exc) if isinstance(exc, PreviewBindingError) else "MARKET targets are required.") from exc
+                pct, lower, upper, ratio = market_review_terms(slippage, effective_entry, side, stop_loss,
+                                                               [target['price'] for target in targets])
+            except PreviewBindingError as exc:
+                raise RecommendationValidationError(str(exc)) from exc
             if exact_storable_price(effective_entry) is None:
-                raise RecommendationValidationError("The observed MARKET entry cannot be stored without rounding.")
-            market_review = {
-                "market_entry_band": band,
-                "market_entry_band_width_pct": market_band_width_pct(lower, upper, effective_entry),
-                "_market_observation": {"observed_at": quote.observed_at.isoformat(), "source": quote.source, "band": band},
-            }
+                raise RecommendationValidationError('لا يمكن حفظ سعر المعاينة بدقّته الأصلية.')
+            band = {'min': format(lower, 'f'), 'max': format(upper, 'f')}
+            market_review = {'market_entry_band': band, 'market_slippage_pct': pct,
+                'market_review_observed_at': quote.observed_at.isoformat(), 'worst_case_reward_risk_ratio': ratio,
+                '_market_observation': {'observed_at': quote.observed_at.isoformat(), 'source': quote.source, 'band': band}}
 
 
         self.validate_recommendation_data(side, effective_entry, stop_loss, targets)
@@ -629,7 +631,7 @@ class CreationService:
             from capitalguard.application.services.price_service import PriceService
             asset = PriceService()._normalize_symbol(asset)
         elif any(x is not None for x in (_web_venue_market_quote, _web_market_confirmation_quote,
-                                         _signed_market_preview_token, kwargs.get('market_entry_band'))):
+                                         _signed_market_preview_token, kwargs.get('market_entry_band'), kwargs.get('market_slippage_pct'))):
             raise RecommendationValidationError('Invalid venue MARKET confirmation.')
         leverage_x = _validate_leverage_x(kwargs.get('leverage_x'), market)
         target_channel_ids = set(kwargs.get("target_channel_ids") or set())
@@ -646,39 +648,43 @@ class CreationService:
         market_audit = {}
         if order_type == OrderTypeEnum.MARKET:
             from capitalguard.config import settings
-            from capitalguard.domain.preview_binding import (PreviewBindingError, exact_price_delta, market_entry_band,
-                recommendation_content_hash, validated_market_entry_band, verify_preview_token)
+            from capitalguard.domain.preview_binding import (PreviewBindingError, exact_price_delta,
+                market_review_terms, price_in_market_review_band, market_outside_review_message, recommendation_content_hash, verify_preview_token)
             if not (isinstance(_web_venue_market_quote, CardObservedQuote) and
-                    isinstance(_web_market_confirmation_quote, CardObservedQuote) and
-                    _signed_market_preview_token and kwargs.get('market_entry_band') is not None):
+                    isinstance(_web_market_confirmation_quote, CardObservedQuote) and _signed_market_preview_token):
                 raise RecommendationValidationError('MARKET requires a reviewed venue price. Use LIMIT for an explicitly entered price.')
-            if entry != 0 or not user.is_active:
+            if entry != 0 or not user.is_active or kwargs.get('market_entry_band') is not None:
                 raise RecommendationValidationError('Invalid venue MARKET confirmation.')
             current = _web_market_confirmation_quote
             reviewed = _web_venue_market_quote
-            final_entry = reviewed.price
-            permitted_sources = ('BINANCE_WS', 'BINANCE_REST') if market == 'Futures' else ('BINANCE_WS',)
             try:
                 claims = verify_preview_token(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN, _signed_market_preview_token,
-                    user.telegram_user_id, recommendation_content_hash(kwargs, format(final_entry, 'f')))
+                    user.telegram_user_id, recommendation_content_hash(kwargs, format(reviewed.price, 'f')))
                 observation = claims['market_observation']
-                lower, upper = validated_market_entry_band(kwargs['market_entry_band'], final_entry, side, sl, targets[0]['price'])
-                if (market_entry_band(observation['band']) != (lower, upper) or
+                pct, lower, upper, _ = market_review_terms(kwargs.get('market_slippage_pct'), reviewed.price, side, sl,
+                                                          [target['price'] for target in targets])
+                if (observation['band'] != {'min': format(lower, 'f'), 'max': format(upper, 'f')} or
                     (reviewed.symbol, reviewed.market) != (asset, market) or
-                    reviewed.source not in permitted_sources or observation['source'] != reviewed.source or
-                    datetime.fromisoformat(observation['observed_at']) != reviewed.observed_at or
-                    exact_storable_price(final_entry) is None):
+                    reviewed.source not in allowed_venue_quote_sources(market) or observation['source'] != reviewed.source or
+                    datetime.fromisoformat(observation['observed_at']) != reviewed.observed_at):
                     raise PreviewBindingError('market evidence')
             except (KeyError, IndexError, TypeError, ValueError, ArithmeticError) as exc:
-                raise RecommendationValidationError('Invalid signed MARKET confirmation. Nothing was saved.') from exc
-            if not remaining_web_venue_ms(current, asset, market) or not lower < current.price < upper:
-                raise RecommendationValidationError('A fresh venue price inside the approved band is required. Re-preview; nothing was saved.')
+                raise RecommendationValidationError('المعاينة الموقّعة غير صالحة أو منتهية. اطلب معاينة جديدة؛ لم تُحفظ توصية.') from exc
+            if not remaining_web_venue_ms(current, asset, market):
+                raise RecommendationValidationError('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.')
+            if not price_in_market_review_band(current.price, lower, upper):
+                raise RecommendationValidationError(market_outside_review_message(reviewed.price, current.price, pct))
+            final_entry = exact_storable_price(current.price)
+            if final_entry is None:
+                raise RecommendationValidationError('لا يمكن حفظ سعر السوق الفعلي بدقّته الأصلية.')
             status = RecommendationStatusEnum.ACTIVE
             market_audit = {'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry),
-                            'entry_source': VENUE, 'venue_observed_at': reviewed.observed_at.isoformat(),
+                            'entry_source': VENUE, 'venue_observed_at': current.observed_at.isoformat(),
                             'mode': 'MARKET', 'execution_evidence': False, 'confirmed_venue_price': format(current.price, 'f'),
-                            'confirmed_price_delta': exact_price_delta(current.price, final_entry),
-                            'confirmed_venue_observed_at': current.observed_at.isoformat(), 'confirmed_venue_source': current.source}
+                            'confirmed_price_delta': exact_price_delta(current.price, reviewed.price),
+                            'confirmed_venue_observed_at': current.observed_at.isoformat(), 'confirmed_venue_source': current.source,
+                            'reviewed_venue_price': format(reviewed.price, 'f'), 'reviewed_venue_observed_at': reviewed.observed_at.isoformat(),
+                            'market_slippage_pct': pct}
 
         else:
             status, final_entry = RecommendationStatusEnum.PENDING, entry

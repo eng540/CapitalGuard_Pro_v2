@@ -16,6 +16,7 @@ Design (locked 2026-12-07, owner greenlight):
   closed to it on any lookup error.
 """
 import logging
+import re
 import os
 import uuid
 from dataclasses import replace
@@ -214,7 +215,8 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
     blockers: List[str] = []
     missing = [lbl for key, lbl in (("asset", "الأصل"), ("side", "الاتجاه"), ("entry", "الدخول"),
                                     ("stop_loss", "الوقف"), ("targets", "الأهداف"))
-               if preview.get(key) in (None, "", [])]
+               if preview.get(key) in (None, "", []) and (key != "entry" or _is_forward(preview)
+                    or str(preview.get("order_type")).upper() != "MARKET")]
     if missing:
         blockers.append("حقول ناقصة: " + "، ".join(missing))
     if not preview.get("market") and not _is_forward(preview):
@@ -356,6 +358,9 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
         "market": "Spot" if _is_spot(preview) else "Futures",
         "order_type": str(preview["order_type"]).strip().upper(),
     }
+    if draft['order_type'] == 'MARKET':
+        from capitalguard.domain.preview_binding import market_slippage_pct
+        draft['market_slippage_pct'] = market_slippage_pct(preview.get('market_slippage_pct'))
     if structured:
         draft['entry_plan_terms'] = canonical_entry_plan_from_preview(preview).as_terms()
     if _has_leverage(preview):
@@ -401,7 +406,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     side = str(preview.get("side") or "").upper()
     icon = "🟢" if side == "LONG" else "🔴" if side == "SHORT" else "⚪"
     entry = _fmt(preview.get("entry"))
-    if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+    if preview.get("order_type") != "MARKET" and preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         entry = "بالسعر الحالي (لم يُحدَّد رقم)"
     fwd = _is_forward(preview)
     review_only = preview.get("review_only") is True
@@ -440,8 +445,14 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         f"السوق: <b>{_fmt(preview.get('market'))}</b>",
         *([] if fwd else [f"نوع الطلب: <b>{_fmt(preview.get('order_type'))}</b>"]),
         (f"الدخول: أوامر متعددة. قيمة الحقل للتحرير فقط: <code>{entry}</code>" if ladder
-         else f"الدخول: <code>{entry}</code>"),
+         else f"السعر المستخرج من النص (غير موثّق، لن يُسجّل دخول MARKET): <code>{entry}</code>"
+         if not fwd and str(preview.get('order_type')).upper() == 'MARKET' else f"الدخول: <code>{entry}</code>"),
     ]
+    if not fwd and str(preview.get('order_type')).upper() == 'MARKET':
+        from capitalguard.domain.preview_binding import market_slippage_pct
+        lines.append(f"الانزلاق المسموح: <b>{_h(market_slippage_pct(preview.get('market_slippage_pct')))}%</b> (قابل للتعديل).")
+    if preview.get('order_type_inferred') and preview.get('order_type') == 'LIMIT':
+        lines.append('اقتُرح LIMIT لأن النص يذكر دخولاً رقمياً ولا يحدد نوع الطلب. يمكنك تغييره قبل الاعتماد.')
     if preview.get("entry_resolved_from_market"):
         lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس من النص. يمكن تغييره من التعديل.")
     if preview.get("entry_note") and not (preview.get("entry_terms") and not fwd):
@@ -472,7 +483,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
-                     else "اضغط «إنشاء التوصية» للانتقال إلى بطاقة المراجعة النهائية (اختيار القنوات ثم النشر).")
+                     else "اطلب المعاينة الموقعة لمراجعة الشروط والقنوات. لا نشر قبل التأكيد.")
     return "\n".join(lines)
 
 
@@ -529,7 +540,8 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([mk_row] + edit_rows + [
             [InlineKeyboardButton("🔁 إعادة المحاكاة", callback_data=f"txtrec:rr:{pid}"),
              InlineKeyboardButton("👁️ متابعة", callback_data=f"txtrec:fw:{pid}")], [cancel_btn]])
-    actions = [[InlineKeyboardButton("✅ إنشاء التوصية", callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
+    proceed = "معاينة موقّعة" if str(preview.get("order_type")).upper() == "MARKET" else "✅ إنشاء التوصية"
+    actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
     return InlineKeyboardMarkup(edit_rows + actions + [[cancel_btn]])
 
 
@@ -612,7 +624,7 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     """Read + build the preview state. None => not previewable (caller delegates to the
     historical path's honest states)."""
     from capitalguard.application.services.signal_text_facts import (
-        close_stop, entry_zone, explicit_market_and_order_type, typed_draft_reader_text,
+        close_stop, draft_order_type_mentioned, entry_zone, explicit_market_and_order_type, typed_draft_reader_text,
     )
     reader_text = typed_draft_reader_text(raw_text)
     layout = "pipe_template" if reader_text != raw_text else "as_received"
@@ -638,7 +650,13 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
         data["stop_direction"] = stated_close["direction"]
     preview = new_preview_state(raw_text, data, message_id, message_date)
     preview["order_type"] = stated_order_type
-    if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+    scalar_entry = str(preview.get("entry") or "")
+    if (stated_order_type is None and not draft_order_type_mentioned(raw_text) and re.fullmatch(r'\d+(?:\.\d+)?', scalar_entry)
+            and not any(preview.get(k) for k in ('entry_high','entry_terms','entry_unread'))
+            and str(preview.get('entry_kind') or '').upper() not in ('MARKET','ZONE')):
+        preview['order_type'] = 'LIMIT'
+        preview['order_type_inferred'] = True
+    if preview.get("order_type") != "MARKET" and preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         resolved = await _resolve_market_entry(raw_text, message_date, preview.get("asset"))
         if resolved and resolved.get("price"):
             preview["entry"] = resolved["price"]
@@ -666,7 +684,7 @@ def _is_analyst_user(update: Update, db_user) -> bool:
     Import path mirrors auth.py (UserType lives in infrastructure.db.models)."""
     try:
         from capitalguard.infrastructure.db.models import UserType
-        return bool(db_user and db_user.user_type == UserType.ANALYST)
+        return bool(db_user and db_user.is_active and db_user.user_type == UserType.ANALYST)
     except Exception as exc:
         log.warning("text-signal analyst check failed: error_type=%s", type(exc).__name__)
         return False
@@ -689,12 +707,11 @@ async def try_text_signal_preview_for_analyst(update: Update, context: ContextTy
             raw_text = (message.text or "").strip()
             preview = await build_preview_from_text(raw_text, db_user.id, message_id, message.date)
             if preview is None:
-                reason = "READER_NOT_PREVIEWABLE"
-            else:
-                phase = "send"
-                await send_creation_preview(message, context, preview)
-                log.info("text-signal route update_id=%s message_id=%s result=PREVIEW_SENT", update_id, message_id)
-                return True
+                preview = new_preview_state(raw_text, {}, message_id, message.date)
+            phase = "send"
+            await send_creation_preview(message, context, preview)
+            log.info("text-signal route update_id=%s message_id=%s result=PREVIEW_SENT", update_id, message_id)
+            return True
         log.info("text-signal route update_id=%s message_id=%s result=%s", update_id, message_id, reason)
     except Exception as exc:
         log.warning("text-signal route update_id=%s message_id=%s result=ERROR phase=%s error_type=%s",
@@ -1028,7 +1045,7 @@ def validate_field_input(field: str, text: str):
 
 
 # One message, same preview and reply registry. Omitted or empty fields are unchanged.
-_VALUE_FIELDS = ("asset", "side", "market", "order_type", "entry", "targets", "stop", "stop_condition", "leverage", "notes")
+_VALUE_FIELDS = ("asset", "side", "market", "order_type", "entry", "targets", "stop", "stop_condition", "leverage", "notes", "market_slippage_pct")
 
 
 def _value_terms(preview):
@@ -1041,7 +1058,9 @@ def _value_terms(preview):
         entry = f"{terms[0]['price']}..{terms[0]['price_to']}"
     elif preview.get("entry_high") is not None and entry is not None:
         entry = f"{entry}..{preview['entry_high']}"
+    from capitalguard.domain.preview_binding import market_slippage_pct
     return {
+        "market_slippage_pct": market_slippage_pct(preview.get('market_slippage_pct')) if not _is_forward(preview) and str(preview.get('order_type')).upper() == 'MARKET' else None,
         "asset": preview.get("asset"), "side": preview.get("side"), "market": preview.get("market"),
         "order_type": preview.get("order_type"),
         "entry": entry,
@@ -1112,6 +1131,10 @@ def apply_preview_value_fields(preview, parts):
             if val.upper() not in _ORDER_TYPES:
                 raise ValueError("نوع الطلب: LIMIT أو MARKET أو STOP_MARKET.")
             result[key] = val.upper()
+            result.pop('order_type_inferred', None)
+        elif key == 'market_slippage_pct':
+            from capitalguard.domain.preview_binding import market_slippage_pct
+            result[key] = market_slippage_pct(val)
         elif key == "entry":
             if ".." in val:
                 from capitalguard.interfaces.telegram.parsers import parse_number
@@ -1156,6 +1179,10 @@ def apply_preview_value_fields(preview, parts):
             if key == "notes" and value and len(value) > 500:
                 raise ValueError("الملاحظات لا تتجاوز 500 حرف.")
             result[field] = value
+    if _is_forward(result) or str(result.get('order_type')).upper() != 'MARKET':
+        if 'market_slippage_pct' in changes:
+            raise ValueError('الانزلاق المسموح لأمر MARKET فقط.')
+        result.pop('market_slippage_pct', None)
     if result.get("entry_resolved_from_market") and any(result[k] != preview.get(k) for k in ("asset", "market")):
         result["entry"] = None  # The original candle price belongs to the previous symbol/market.
         result.pop("entry_resolved_from_market", None)

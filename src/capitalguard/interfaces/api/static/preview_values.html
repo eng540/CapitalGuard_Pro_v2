@@ -20,6 +20,7 @@
       <label>السوق<select id="market"><option value="">لم يُحدّد</option><option value="Spot">فوري (Spot)</option><option value="Futures">عقود (Futures)</option></select></label>
       <label>نوع الطلب<select id="order_type"><option value="">لم يُحدّد</option><option value="LIMIT">محدد (LIMIT)</option><option value="MARKET">سوق (MARKET)</option><option value="STOP_MARKET">وقف سوق</option></select></label>
     </div></section>
+    <label id="slippage-label" hidden>الانزلاق المسموح لأمر السوق (%)<input id="market_slippage_pct" dir="ltr" inputmode="decimal" maxlength="10" autocomplete="off" placeholder="0.10"></label>
     <section aria-labelledby="entry-title"><div class="section-line"><h2 id="entry-title">الدخول</h2><p id="entry-sum" class="pill" hidden></p></div>
       <p id="entry-warning" class="caption" hidden></p>
       <label>شكل الدخول<select id="entry-mode"><option value="single">سعر واحد</option><option value="weighted">دخولان موزّعان</option><option value="range">نطاق سعري</option></select></label>

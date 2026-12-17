@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>إنشاء توصية جديدة الآن | CapitalGuard</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>إنشاء توصية جديدة الآن</h1>
+    <!-- CANONICAL_CREATOR_LINK -->
+    <details id="paper-breakout" hidden>
+      <summary>اختبار ورقي منفصل: اختراق BTCUSDT الفوري، بلا نشر</summary>
+      <p>هذه مستويات اختبار فقط. راجع معاينة Core قبل الحفظ.</p>
+      <label>الدخول <input id="paper-entry" type="number" min="0" step="any"></label>
+      <label>الوقف <input id="paper-stop" type="number" min="0" step="any"></label>
+      <label>الهدف <input id="paper-target" type="number" min="0" step="any"></label>
+      <button type="button" id="paper-preview">معاينة الاختبار الورقي</button>
+      <button type="button" id="paper-confirm" disabled>حفظ الاختبار دون نشر</button>
+      <p id="paper-result" role="status" aria-live="polite"></p>
+    </details>
+  </main>
+  <script type="module" src="/static/paper_breakout.js"></script>
+</body>
+</html>

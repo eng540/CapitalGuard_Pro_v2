@@ -123,7 +123,7 @@ def test_registered_last_in_the_real_app_without_changing_other_groups():
         return {g: len(h) for g, h in app.handlers.items()}
 
     real = groups(True)
-    assert real.get(-1) == 1 and real.get(3) == 2
+    assert real.get(-1) == 1 and real.get(3) == 3
     assert max(g for g in real) == 3 and min(g for g in real) == -1
     assert real.get(2) == 1 and real.get(0, 0) > 5 and real.get(1, 0) >= 2
 
@@ -287,3 +287,15 @@ import pytest as _pytest
 def _clean_limiters():
     ut._HINTS.clear(); ut._NOTICE.clear(); ut._RATE.clear(); ut._PHOTO_DAY.clear()
     yield
+
+
+def test_explicit_audit_preempts_even_an_open_creation_input(monkeypatch):
+    from unittest.mock import AsyncMock
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hf
+    app,bot=_build()
+    audit=AsyncMock()
+    monkeypatch.setattr(hf,'direct_historical_forward_handler',audit)
+    monkeypatch.setattr(ut,'typed_read_allowed',lambda *_:True)
+    _run(app,_update(app,'/new'),_update(app,'/audit_text'),_update(app,'BTCUSDT LONG 100 90 110'))
+    audit.assert_awaited_once()
+    assert 'saved' not in bot._out

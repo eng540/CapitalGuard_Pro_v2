@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   const $ = id => document.getElementById(id);
-  const baseFields = ['asset', 'side', 'market', 'order_type', 'stop', 'leverage', 'notes'];
+  const baseFields = ['asset', 'side', 'market', 'order_type', 'stop', 'leverage', 'notes', 'market_slippage_pct'];
   const app = window.Telegram?.WebApp;
   const draft = new URLSearchParams(location.search).get('draft');
   const form = $('editor');
@@ -54,11 +54,11 @@
     return {mode, price:el.querySelector('.price').value.trim()};
   }
   function fields() {
-    return {...Object.fromEntries(baseFields.map(key => [key, $(key).value.trim()])), entry:entryValues(), targets:targets(),
+    return {...Object.fromEntries(baseFields.map(key => [key, key==='market_slippage_pct' ? norm($(key).value.trim()) : $(key).value.trim()])), entry:entryValues(), targets:targets(),
       stop_condition:$('stop-condition').value === 'close' ? $('stop-frame').value : $('stop-condition').value};
   }
   const equal = (a,b) => JSON.stringify(a) === JSON.stringify(b);
-  const delta = current => Object.fromEntries(Object.entries(current).filter(([key,val]) => !equal(val, baseline[key])));
+  const delta = current => Object.fromEntries(Object.entries(current).filter(([key,val]) => !equal(val, baseline[key]) && (key!=='market_slippage_pct'||(current.order_type==='MARKET' && val))));
   const norm = value => value.replace(/[٠-٩]/g, digit => String(digit.charCodeAt(0)-1632)).replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0)-1776)).replaceAll('٫','.').replaceAll('٬','');
   const scale = 10n ** 24n;
   const percent = value => `\u2066${value}%\u2069`;
@@ -86,6 +86,11 @@
     if (changes.targets && !item.targets.length) return 'أضف هدفاً واحداً على الأقل.';
     if (item.entry.mode === 'weighted' && (eSum !== 100n*scale || item.entry.rows.some(r => (number(r.share) || 0n) <= 0n))) return `مجموع وزني الدخول يجب أن يكون ${percent(100)}، وكلاهما موجب.`;
     if (item.entry.mode === 'range' && e.length === 2 && e[0] === e[1]) return 'أدخل حدين مختلفين لنطاق الدخول.';
+    if (item.order_type==='MARKET' && item.market_slippage_pct) {
+      const pct=number(item.market_slippage_pct);
+      if (!/^[0-9]{1,2}(?:\.[0-9]{1,6})?$/.test(item.market_slippage_pct) || pct===null || pct<scale/100n || pct>scale)
+        return 'الانزلاق المسموح بين 0.01% و1.00%، حتى ست منازل عشرية.';
+    }
     if (changes.stop_condition && !item.stop_condition) return 'اختر شرط الوقف.';
     if (item.leverage && (lev===null || lev<scale || lev>125n*scale || lev%scale!==0n)) return 'الرافعة يجب أن تكون عدداً صحيحاً بين 1 و125.';
     if (item.market === 'Spot' && (item.side === 'SHORT' || item.leverage)) return 'السوق الفوري يدعم الشراء فقط وبدون رافعة.';
@@ -101,6 +106,7 @@
   function refresh() {
     if (!baseline) return;
     const current = fields(), changes = delta(current);
+    $('slippage-label').hidden=current.order_type!=='MARKET';
     const tSum = tally($('target-sum'), current.targets,true), eSum = tally($('entry-sum'), current.entry.rows || [], current.entry.mode==='weighted');
     const useText = $('fallback').open;
     const error = useText ? '' : issue(current, changes, tSum, eSum);

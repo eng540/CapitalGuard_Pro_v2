@@ -89,7 +89,8 @@ class WebAppSignal(BaseModel):
     order_type: str
     entry: float
     reviewed_market_entry: str | None = None
-    market_entry_band: MarketEntryBand | None = None
+    market_entry_band: MarketEntryBand | None = None  # deprecated; rejected rather than silently reinterpreted
+    market_slippage_pct: str | None = None
     stop_loss: float
     targets_raw: str
     notes: Optional[str] = None
@@ -693,31 +694,18 @@ async def preview_recommendation_webapp(payload: WebAppSignal, request: Request)
         service = request.app.state.services.get("creation_service") if request.app.state.services else None
         if not service:
             return {"ok": False, "error": {"code": "SERVICE_UNAVAILABLE", "message": "Recommendation service unavailable"}}
-        targets = _submitted_web_targets(payload.targets_raw)
-        band = getattr(payload, "market_entry_band", None)
-        if not targets:
+        recommendation = _web_recommendation_from_payload(payload)
+        if not recommendation['targets']:
             return {"ok": False, "error": {"code": "INVALID_TARGETS", "message": "At least one valid target is required"}}
         with session_scope() as session:
             preview = await service.preview_recommendation_async(
-                user_id=str(actor_telegram_id),
-                db_session=session,
-                asset=payload.asset,
-                side=payload.side,
-                market=payload.market,
-                order_type=payload.order_type,
-                entry=Decimal(str(payload.entry)),
-                stop_loss=Decimal(str(payload.stop_loss)),
-                targets=targets,
-                notes=(payload.notes or '').strip(),
-                **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
-                target_channel_ids={int(channel_id) for channel_id in (payload.channel_ids or [])},
-                explicit_channel_selection=True,
-                **({"market_entry_band": band.model_dump()} if band else {}),
+                user_id=str(actor_telegram_id), db_session=session,
+                explicit_channel_selection=True, **recommendation,
             )
         # W4: the confirmation will have to prove it matches THIS previewed content.
         from capitalguard.domain.preview_binding import bind_analyst_preview
         return {"ok": True, **bind_analyst_preview(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN,
-                                                 actor_telegram_id, _web_recommendation_from_payload(payload), preview)}
+                                                 actor_telegram_id, recommendation, preview)}
     except HTTPException:
         raise
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -813,6 +801,7 @@ def _web_recommendation_from_payload(payload: WebAppSignal) -> dict:
         "targets": targets,
         "notes": (payload.notes or '').strip(),
         **({"market_entry_band": band.model_dump()} if band else {}),
+        **({"market_slippage_pct": value} if (value := getattr(payload, "market_slippage_pct", None)) is not None else {}),
         **({"leverage_x": _lx} if (_lx := _web_leverage_x(payload)) is not None else {}),
         "target_channel_ids": {
             int(channel_id) for channel_id in (payload.channel_ids or [])

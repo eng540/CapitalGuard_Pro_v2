@@ -24,7 +24,7 @@ export function analystValidationMessage(rawError: string): AnalystValidationMes
     return { field: "entry", title: "سعر المنصة غير حديث", message: "لم يتوفر سعر سوق حديث ومؤرّخ. لم تُحفظ توصية؛ انتظر سعراً حديثاً وأعد المعاينة." };
   }
   if (raw === "market_preview_invalid_band") {
-    return { field: "entry", title: "نطاق دخول السوق", message: "أدخل حدّين مختلفين داخل المسافة بين الوقف والهدف الأول، ثم أعد المعاينة." };
+    return { field: "entry", title: "نطاق دخول السوق", message: "عدّل الانزلاق أو الوقف والأهداف حتى يبقى نطاق السعر داخل الوقف وأقرب هدف، ثم أعد المعاينة." };
   }
   if (raw === "market_preview_already_used") {
     return { field: "entry", title: "المعاينة استُخدمت سابقاً", message: "لم تُنشأ توصية جديدة. تحقّق من نتيجة المحاولة السابقة أولاً." };

@@ -42,11 +42,13 @@ from .management_handlers import portfolio_command_entry, my_trades_command_entr
 log = logging.getLogger(__name__)
 
 # --- Keyboards Helper ---
-def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False, *, test_layout: bool = False) -> ReplyKeyboardMarkup:
+def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False, *, test_layout: bool = False, private: bool = False) -> ReplyKeyboardMarkup:
     """Preserve the existing keyboard except in the explicitly opted-in display scope."""
     keyboard = [[KeyboardButton("/admin")]] if is_admin and test_layout else []
     if is_analyst:
-        keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT)])
+        visual_origin = configured_web_app_origin(settings.TELEGRAM_WEB_APP_URL) if private else None
+        keyboard.append([KeyboardButton(VISUAL_CREATOR_ENTRY_TEXT, web_app=WebAppInfo(url=f'{visual_origin}/analyst/workspace')
+                                        if visual_origin else None)])
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("/channels")])
     else:
         keyboard.append([KeyboardButton("📂 My Portfolio"), KeyboardButton("📱 Web Portfolio")])
@@ -61,7 +63,7 @@ def get_main_menu_keyboard(is_analyst: bool = False, is_admin: bool = False, *, 
 def keyboard_for_menu(menu):
     if not menu.active or not (menu.analyst or menu.trader):
         return ReplyKeyboardRemove()
-    return get_main_menu_keyboard(menu.analyst, menu.owner, test_layout=True)
+    return get_main_menu_keyboard(menu.analyst, menu.owner, test_layout=True, private=True)
 
 
 async def _dispatch_menu(update, context, account, dispatch):

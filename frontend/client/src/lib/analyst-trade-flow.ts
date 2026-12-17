@@ -48,39 +48,55 @@ export function analystMarketQuoteRefreshDelay(raw: unknown, symbol: string, mar
 // Fixed-scale integers compare exact wire decimals regardless of JS Number rounding.
 function exactUnits(value: string | number): bigint | null {
   const text = String(value);
-  if (!/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/.test(text)) return null;
+  if (!/^[0-9]{1,24}(?:\.[0-9]{1,32})?$/.test(text)) return null;
   const [whole, fraction = ""] = text.split(".");
-  return BigInt(whole + fraction.padEnd(24, "0"));
+  return BigInt(whole + fraction.padEnd(32, "0"));
 }
-export function validMarketEntryBand(min: string, max: string) {
-  const lo = exactUnits(min), hi = exactUnits(max);
-  return lo !== null && hi !== null && lo > BigInt(0) && hi > lo;
+const scale = BigInt("1" + "0".repeat(32));
+export const defaultSlippagePct = "0.10";
+export function validSlippagePct(value: string) {
+  if (!/^[0-9]{1,2}(?:\.[0-9]{1,6})?$/.test(value)) return false;
+  const exact = exactUnits(value)!;
+  return exact >= scale / BigInt(100) && exact <= scale;
 }
-export function exactMarketPriceDelta(entry: string, shown: string | null) {
-  if (!shown) return null;
-  const signed = exactUnits(entry), indicative = exactUnits(shown);
-  if (signed === null || indicative === null) return null;
-  const delta = signed - indicative;
-  const digits = (delta < BigInt(0) ? -delta : delta).toString().padStart(25, "0");
-  const decimal = digits.slice(-24).replace(/0+$/, "");
-  return (delta < BigInt(0) ? "-" : delta > BigInt(0) ? "+" : "") + digits.slice(0,-24) + (decimal ? `.${decimal}` : "");
+function exactText(value: bigint) {
+  const digits = (value < BigInt(0) ? -value : value).toString().padStart(33, "0");
+  const fraction = digits.slice(-32).replace(/0+$/, "");
+  return (value < BigInt(0) ? "-" : "") + digits.slice(0,-32) + (fraction ? `.${fraction}` : "");
+}
+export function indicativeSlippageBand(price: string | null, pct: string) {
+  const n = price ? exactUnits(price) : null;
+  if (n === null || n <= BigInt(0) || !validSlippagePct(pct)) return null;
+  const span = n * exactUnits(pct)! / (BigInt(100) * scale);
+  return {min: exactText(n - span), max: exactText(n + span)};
+}
+export function exactMarketPriceDelta(entry: string, live: string | null) {
+  const reviewed = exactUnits(entry), observed = live ? exactUnits(live) : null;
+  if (reviewed === null || observed === null) return null;
+  const delta = observed - reviewed;
+  return (delta > BigInt(0) ? "+" : "") + exactText(delta);
+}
+export function priceInsideSlippageBand(price: string | null, band?: {min:string;max:string}) {
+  const n = price ? exactUnits(price) : null;
+  const lo = band && exactUnits(band.min), hi = band && exactUnits(band.max);
+  return n !== null && lo != null && hi != null && lo > BigInt(0) && n >= lo && n <= hi;
 }
 
 type ReviewTerms = Omit<CoreAnalystRecommendationInput, "actorTelegramId">;
 export function signedMarketReviewProblem(preview: CoreAnalystRecommendationPreview, submitted: ReviewTerms, now: number) {
   const expiry = Date.parse(preview.market_review_expires_at ?? "");
   if (!Number.isFinite(expiry) || expiry <= now) return "EXPIRED";
-  const band = submitted.marketEntryBand;
-  if (!band || !validMarketEntryBand(band.min, band.max)) return "TERMS";
-  const lo = exactUnits(band.min)!, hi = exactUnits(band.max)!, price = exactUnits(preview.entry);
-  if (price === null || price <= lo || price >= hi) return "OUTSIDE";
+  const pct = submitted.marketSlippagePct ?? defaultSlippagePct;
+  const band = indicativeSlippageBand(preview.entry, pct);
+  if (!band || !priceInsideSlippageBand(preview.entry, preview.market_entry_band)) return "TERMS";
   const eq = (a: string | number, b: string | number) => exactUnits(a) !== null && exactUnits(a) === exactUnits(b);
   const cardBounds = preview.market_entry_band;
   const targets = submitted.targetsRaw.split(/\s+/).map(t => t.split("@"));
   const channels = preview.publication?.channels;
   if (!preview.preview_token || preview.order_type !== "MARKET" || preview.asset !== submitted.asset ||
       preview.side !== submitted.side || preview.market !== submitted.market || !cardBounds ||
-      !eq(cardBounds.min, band.min) || !eq(cardBounds.max, band.max) || !eq(preview.stop_loss, submitted.stopLoss) ||
+      !eq(cardBounds.min, band.min) || !eq(cardBounds.max, band.max) || !eq(preview.market_slippage_pct ?? "", pct) ||
+      !Number.isFinite(Date.parse(preview.market_review_observed_at ?? "")) || !eq(preview.stop_loss, submitted.stopLoss) ||
       !Array.isArray(preview.targets) || targets.length !== preview.targets.length ||
       targets.some(([p,w],i) => !eq(p, preview.targets[i].price) || !eq(w, preview.targets[i].close_percent)) ||
       !Array.isArray(channels) || preview.publication.eligible_channel_count !== channels.length ||

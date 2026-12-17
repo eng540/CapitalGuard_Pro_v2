@@ -299,3 +299,12 @@ def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[s
             orders.add({'ستوب_ماركت': 'STOP_MARKET', 'محدّد': 'LIMIT', 'محدد': 'LIMIT'}.get(kind, kind))
     return (next(iter(markets)) if len(markets) == 1 else None,
             next(iter(orders)) if len(orders) == 1 else None)
+
+
+def draft_order_type_mentioned(text: str) -> bool:
+    """Keep conflicting or malformed explicit order types unresolved instead of guessing LIMIT."""
+    for raw in text.splitlines():
+        for segment in [raw.strip(), *_selector_segments(raw.strip()), *[part.strip() for part in raw.split('|')]]:
+            if _ORDER_LABEL.fullmatch(segment) or _HEADER.fullmatch(segment) or _ORDER_TOKEN.fullmatch(segment):
+                return True
+    return False

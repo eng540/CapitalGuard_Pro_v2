@@ -25,12 +25,13 @@ from typing import Optional, Dict, ClassVar
 
 import httpx
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
-from capitalguard.infrastructure.market.market_venue import FUTURES
+from capitalguard.infrastructure.market.market_venue import FUTURES, SPOT
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
 
 BINANCE_SPOT_TICKER = "https://api.binance.com/api/v3/ticker/price"
+BINANCE_SPOT_AGGTRADE = "https://api.binance.com/api/v3/aggTrades"
 BINANCE_FUT_TICKER  = "https://fapi.binance.com/fapi/v1/ticker/price"
 
 BINANCE_BLOCKED_CODES = {418, 429, 451, 403}  # 418=IP Ban, 429=Rate Limit, 451=Geo-Block, 403=Forbidden
@@ -120,6 +121,29 @@ class BinancePricing:
         if not price.is_finite() or price <= 0:
             return None
         return CardObservedQuote(symbol.upper(), FUTURES, 'BINANCE_REST', price, observed)
+
+    @classmethod
+    async def get_timed_spot_price(cls, symbol: str, timeout: float = 4.0) -> Optional[CardObservedQuote]:
+        """Reuse the Binance client, but read a real executed Spot print, not its untimed ticker."""
+        symbol = symbol.upper()
+        try:
+            response = await cls._get_client().get(BINANCE_SPOT_AGGTRADE, params={'symbol': symbol, 'limit': 1}, timeout=timeout)
+            if not response.is_success:
+                return None
+            rows = response.json()
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+                return None
+            print_row = rows[0]
+            stamp, agg_id, raw = print_row.get('T'), print_row.get('a'), print_row.get('p')
+            if type(stamp) is not int or stamp <= 0 or type(agg_id) is not int or agg_id < 0 or not isinstance(raw, str):
+                return None
+            observed = datetime.fromtimestamp(stamp / 1000, timezone.utc)
+            price = Decimal(raw)
+            if not price.is_finite() or price <= 0:
+                return None
+            return CardObservedQuote(symbol, SPOT, 'BINANCE_SPOT_AGGTRADE', price, observed)
+        except (httpx.RequestError, InvalidOperation, ValueError, OverflowError, OSError):
+            return None
 
     @classmethod
     async def get_spot_display_price(cls, symbol: str, timeout: float = 4.0) -> Optional[SpotReceiptQuote]:

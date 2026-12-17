@@ -21,7 +21,7 @@ describe("analystValidationMessage", () => {
 it.each([
   ["MARKET_PREVIEW_OUTSIDE_BAND", "خارج نطاق"],
   ["MARKET_PREVIEW_QUOTE_STALE", "لم يتوفر سعر سوق حديث"],
-  ["MARKET_PREVIEW_INVALID_BAND", "داخل المسافة بين الوقف والهدف الأول"],
+  ["MARKET_PREVIEW_INVALID_BAND", "داخل الوقف وأقرب هدف"],
 ])("renders the specific MARKET preview rejection %s", (reason, detail) => {
   const error = analystValidationMessage(reason);
   expect(error.field).toBe("entry");

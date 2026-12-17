@@ -94,7 +94,7 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
                 prompt = Message(message_id=99, date=now, chat=chat, from_user=User(id=1, first_name="b", is_bot=True))
                 reply = Message(message_id=100, date=now, chat=chat,
                                 from_user=User(id=555, first_name="T", is_bot=False), reply_to_message=prompt,
-                                text="market=Futures\norder_type=MARKET\ntargets=48000@100")
+                                text="market=Futures\norder_type=MARKET\ntargets=48000@100\nmarket_slippage_pct=0.30")
                 reply.set_bot(app.bot)
                 await app.process_update(Update(update_id=21, message=reply))
                 assert preview["pid"] != old_token and preview["market"] == "Futures" and preview["order_type"] == "MARKET"
@@ -102,16 +102,15 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
                 assert "rec_creation_draft" not in app.user_data[555]
             await app.process_update(cb(app, 2, f"txtrec:ok:{preview['pid']}"))
             if via_editor:
-                # The editor chooses a type; it must not silently grant entry bounds. Use the
-                # real market-prices conversation message to approve both explicit decimals.
-                assert 'token' not in app.user_data[555][ch.DRAFT_KEY]
-                band_terms = Message(message_id=101, date=now, chat=Chat(id=555, type='private'),
-                                     from_user=User(id=555, first_name='T', is_bot=False),
-                                     text='46000 46990 47010 48000@100')
-                band_terms.set_bot(app.bot)
-                await app.process_update(Update(update_id=22, message=band_terms))
+                # Reviewed MARKET uses an exact signed default before the final publish action.
                 signed = app.user_data[555][ch.DRAFT_KEY][ch._MARKET_REVIEW_KEY]
-                assert signed['preview']['entry'] == '47000' and signed['preview']['market_entry_band'] == {'min':'46990','max':'47010'}
+                card = signed['preview']
+                assert (card['asset'],card['market'],card['side']) == ('BTCUSDT','Futures','LONG')
+                assert Decimal(card['entry'])==47000 and Decimal(card['stop_loss'])==46000
+                assert Decimal(str(card['targets'][0]['price']))==48000 and Decimal(str(card['targets'][0]['close_percent']))==100
+                assert {k:Decimal(v) for k,v in card['market_entry_band'].items()}=={'min':Decimal('46859'),'max':Decimal('47141')}
+                assert card['market_slippage_pct']=='0.3'
+                assert not db_session.new
             token = app.user_data[555]["rec_creation_draft"]["token"][:12]
             calls.append(("MARK", "review"))
             await app.process_update(cb(app, 3, f"rec:{action}:{token}"))

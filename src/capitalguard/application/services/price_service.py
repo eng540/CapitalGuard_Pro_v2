@@ -169,6 +169,20 @@ class PriceService:
         price_cache.set(key, quote if quote is not None else False, ttl_seconds=10)
         return quote
 
+    async def get_timed_spot_quote(self, symbol: str, *, cached_only: bool = False) -> Optional[CardObservedQuote]:
+        if os.getenv('MARKET_DATA_PROVIDER', 'binance').lower() != 'binance':
+            return None
+        normalized = self._normalize_symbol(symbol)
+        key = f'price:venue-observed:spot:{normalized}'
+        value = price_cache.get(key)
+        if value is not None:
+            return value if isinstance(value, CardObservedQuote) else None
+        if cached_only:
+            return None
+        quote = await BinancePricing.get_timed_spot_price(normalized)
+        price_cache.set(key, quote if quote is not None else False, ttl_seconds=10)
+        return quote
+
     async def get_spot_display_quote(self, symbol: str) -> Optional[SpotReceiptQuote]:
         if os.getenv("MARKET_DATA_PROVIDER", "binance").lower() != "binance":
             return None
