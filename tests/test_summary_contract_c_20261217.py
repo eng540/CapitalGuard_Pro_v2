@@ -1,0 +1,133 @@
+"""C summary contract tests (owner 153857997 / evaluation item 4 of 153273711).
+
+Fixtures mirror the actual producer shapes: a Recommendation-like record carries a status enum,
+events with (event_type, event_data, event_timestamp), a targets container with .values, and
+Price-like value objects; a legacy closed record carries stored pnl_percentage/pnl_basis. Per-record
+results flow through the real result_card_service.recommendation_recorded_result.
+"""
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace as NS
+
+import pytest
+
+from capitalguard.application.services.summary_contract import (
+    BUCKET_ACTIVE, BUCKET_CANCELLED, BUCKET_CLOSED_STOP, BUCKET_CLOSED_TARGETS,
+    BUCKET_EXPIRED_BEFORE_ENTRY, BUCKET_OTHER, BUCKET_PENDING,
+    classify_record, summarize_records,
+)
+from capitalguard.domain.entities import RecommendationStatus
+
+_T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def _ev(etype, minute=1, data=None):
+    return NS(event_type=etype, event_data=data or {}, event_timestamp=_T0 + timedelta(minutes=minute), id=minute)
+
+
+def _targets(n=2):
+    return NS(values=[NS(price=NS(value=100 + i), close_percent=100 // n) for i in range(1, n + 1)])
+
+
+def _rec(status, events=(), targets=2, pnl=None, basis=None):
+    return NS(
+        status=NS(value=status),
+        events=list(events),
+        targets=_targets(targets) if targets else NS(values=[]),
+        entry=NS(value=100),
+        exit_price=NS(value=105) if pnl is not None else None,
+        side=NS(value="LONG"),
+        pnl_percentage=pnl,
+        pnl_basis=basis,
+    )
+
+
+def test_classification_covers_every_lifecycle_state():
+    assert classify_record(_rec("PENDING")) == BUCKET_PENDING
+    assert classify_record(_rec("ACTIVE", [_ev("ACTIVATED", 1)])) == BUCKET_ACTIVE
+    assert classify_record(_rec("CANCELLED")) == BUCKET_CANCELLED
+    assert classify_record(_rec("CLOSED", [_ev("FINAL_CLOSE", 2)])) == BUCKET_EXPIRED_BEFORE_ENTRY
+    stop = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 3)], pnl="-5.0", basis="LEGACY_LAST_EXIT")
+    assert classify_record(stop) == BUCKET_CLOSED_STOP
+    full = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("TP1_HIT", 2), _ev("TP2_HIT", 3), _ev("FINAL_CLOSE", 4)],
+                pnl="8.0", basis="LEGACY_LAST_EXIT")
+    assert classify_record(full) == BUCKET_CLOSED_TARGETS
+    partial_close = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("TP1_HIT", 2), _ev("FINAL_CLOSE", 4)],
+                         pnl="3.0", basis="LEGACY_LAST_EXIT")
+    assert classify_record(partial_close) == BUCKET_CLOSED_STOP  # terminal without all-targets evidence
+    no_terminal = _rec("CLOSED", [_ev("ACTIVATED", 1)])
+    assert classify_record(no_terminal) == BUCKET_OTHER  # named, never hidden
+    weird = _rec("SOME_FUTURE_STATE")
+    assert classify_record(weird) == BUCKET_OTHER
+
+
+def test_reconciliation_declares_unaccounted_instead_of_balancing_silently():
+    recs = [_rec("PENDING"), _rec("ACTIVE", [_ev("ACTIVATED")])]
+    contract = summarize_records(recs, scope={"kind": "channel", "id": 7}, received=5,
+                                 intake={"duplicate": 1, "extraction_failed": 1})
+    assert contract["inputs"]["accounted"] == 4
+    assert contract["inputs"]["unaccounted"] == 1
+    assert contract["inputs"]["reconciled"] is False
+    balanced = summarize_records(recs, scope={"kind": "channel", "id": 7}, received=4,
+                                 intake={"duplicate": 1, "extraction_failed": 1})
+    assert balanced["inputs"]["reconciled"] is True
+    assert balanced["inputs"]["breakdown"]["duplicate"] == 1
+    assert balanced["inputs"]["breakdown"]["extraction_failed"] == 1
+
+
+def test_outcome_counts_and_breakeven_is_not_a_loss():
+    win = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="5.00", basis="LEGACY_LAST_EXIT")
+    loss = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="-3.00", basis="LEGACY_LAST_EXIT")
+    tie = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="0.00", basis="LEGACY_LAST_EXIT")
+    contract = summarize_records([win, loss, tie], scope={"kind": "analyst", "id": 1}, min_sample=1)
+    m = contract["outcome"]["measurable"]
+    assert (m["count"], m["win"], m["loss"], m["breakeven"]) == (3, 1, 1, 1)
+    assert m["win_rate_pct"] == round(100.0 / 3, 2)
+
+
+def test_ratios_gated_below_the_settled_minimum_sample():
+    recs = [_rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="1.0", basis="LEGACY_LAST_EXIT")
+            for _ in range(9)]
+    contract = summarize_records(recs, scope={"kind": "channel", "id": 3})  # default min 10
+    assert contract["eligibility"]["ratios_shown"] is False
+    assert contract["eligibility"]["reason"] == "SAMPLE_BELOW_MINIMUM"
+    assert contract["outcome"]["measurable"]["win_rate_pct"] is None
+    recs.append(_rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="-1.0", basis="LEGACY_LAST_EXIT"))
+    contract = summarize_records(recs, scope={"kind": "channel", "id": 3})
+    assert contract["eligibility"]["ratios_shown"] is True
+    assert contract["outcome"]["measurable"]["win_rate_pct"] == 90.0
+
+
+def test_target_hits_reported_separately_with_unjudgeable():
+    recs = [
+        _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("TP1_HIT", 2), _ev("FINAL_CLOSE", 3)], targets=2,
+             pnl="2.0", basis="LEGACY_LAST_EXIT"),
+        _rec("ACTIVE", [_ev("ACTIVATED", 1)], targets=0),  # no target data: unjudgeable
+    ]
+    contract = summarize_records(recs, scope={"kind": "batch", "id": 11}, min_sample=1)
+    th = contract["outcome"]["target_hits"]
+    assert (th["hit"], th["of"], th["unjudgeable"]) == (1, 2, 1)
+    assert contract["outcome"]["measurable"]["win_rate_pct"] == 100.0  # only the measurable closed
+
+
+def test_r_block_is_never_a_partial_total():
+    mixed = [
+        _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="1.0", basis="LEGACY_LAST_EXIT"),
+        _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl=None, basis="EXITS_INCOMPLETE"),
+    ]
+    contract = summarize_records(mixed, scope={"kind": "channel", "id": 9}, min_sample=1)
+    assert contract["r_multiple"] == {"availability": "NOT_ELIGIBLE", "reason": "INCOMPLETE_RESULTS"}
+    assert contract["outcome"]["not_measurable"] == {"EXITS_INCOMPLETE": 1}
+    clean = [mixed[0]]
+    contract = summarize_records(clean, scope={"kind": "channel", "id": 9}, min_sample=1)
+    assert contract["r_multiple"]["availability"] == "NOT_ELIGIBLE"  # no stored risk series in v1
+    assert contract["r_multiple"]["reason"] == "RISK_SERIES_NOT_STORED"
+
+
+def test_active_partial_flag_and_unparsable_value_is_named():
+    partial_active = _rec("ACTIVE", [_ev("ACTIVATED", 1), _ev("PARTIAL", 2, {"lifecycle_close_percent": "50", "price": "101"})])
+    bad_value = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="not-a-number", basis="LEGACY_LAST_EXIT")
+    contract = summarize_records([partial_active, bad_value], scope={"kind": "batch", "id": 5}, min_sample=1)
+    assert contract["active_partial"] == 1
+    assert contract["outcome"]["not_measurable"] == {"UNPARSABLE_VALUE": 1}
+    assert contract["inputs"]["reconciled"] is True
