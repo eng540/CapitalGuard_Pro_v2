@@ -24,6 +24,7 @@ differently; per-record results come from result_card_service.recommendation_rec
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping, Optional
 
 # Lifecycle buckets for stored records. Every value is a fixed, documented vocabulary.
@@ -61,6 +62,10 @@ _TERMINAL_FINAL = "FINAL_CLOSE"
 _ACTIVATED = "ACTIVATED"
 _TP_HIT_SUFFIX = "_HIT"
 _TARGET_STATUSES = {"PENDING", "ACTIVE", "CLOSED", "CANCELLED"}
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _status_of(record: Any) -> str:
@@ -667,7 +672,19 @@ def summarize_batch(
     contract["inputs"]["accounted"] = sum(breakdown.values())
     contract["inputs"]["unaccounted"] = contract["inputs"]["received"] - contract["inputs"]["accounted"]
     contract["inputs"]["reconciled"] = contract["inputs"]["unaccounted"] == 0
+    # Disjoint reasons for the received records excluded from the win-rate denominator.
+    # The separate outcome.not_measurable preserves engine reasons where available.
+    closed_buckets = {BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL}
+    excluded = {bucket: count for bucket, count in breakdown.items() if bucket not in closed_buckets and count}
+    measured = contract["outcome"]["measurable"]
+    unmeasurable_closed = measured["closed_records"] - measured["count"]
+    if unmeasurable_closed:
+        excluded["closed_without_measurement"] = unmeasurable_closed
+    if contract["inputs"]["unaccounted"] > 0:
+        excluded["other_unclassified"] = excluded.get("other_unclassified", 0) + contract["inputs"]["unaccounted"]
+    contract["outcome"]["denominator"] = {"count": measured["count"], "excluded": excluded}
     return contract
+
 def summarize_analyst(
     session: Any,
     analyst_id: int,
@@ -677,8 +694,6 @@ def summarize_analyst(
 ) -> dict[str, Any]:
     """The C contract for one analyst's recommendations (read-only). The ratio is shown with its
     declared denominator (analyst scope); the count reconciles every stored record."""
-    from datetime import datetime, timedelta, timezone
-
     from sqlalchemy import select
 
     from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
@@ -700,7 +715,7 @@ def summarize_analyst(
     applied_window_days = max(1, int(window_days)) if window_days else None
     created_from = None
     if applied_window_days:
-        created_from = datetime.now(timezone.utc) - timedelta(days=applied_window_days)
+        created_from = _utc_now() - timedelta(days=applied_window_days)
         query = query.where(Recommendation.created_at >= created_from)
     records = session.execute(query).scalars().all()
     return summarize_records(
@@ -724,8 +739,6 @@ def list_population_channels(
     """The monitored channels linked to an analyst's C contract population - the ONE population
     definition (shadow/projection/native-paper excluded, same normalized filters and cutoff the
     per-channel summary applies), consumed by command selection and summary alike."""
-    from datetime import datetime, timedelta, timezone
-
     from sqlalchemy import select
 
     from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
@@ -737,7 +750,7 @@ def list_population_channels(
     norm_asset = asset.strip().upper() if asset else None
     norm_market = market.strip() if market else None
     applied_window_days = max(1, int(window_days)) if window_days else None
-    effective_as_of = as_of or datetime.now(timezone.utc)
+    effective_as_of = as_of or _utc_now()
     query = (
         select(ChannelCatalog)
         .join(RecommendationChannelRef, RecommendationChannelRef.channel_catalog_id == ChannelCatalog.id)
@@ -775,8 +788,6 @@ def summarize_channel(
 ) -> dict[str, Any]:
     """The C contract for one monitored channel's recommendations (read-only). The channel scope
     always enforces the settled 10 gate inside the contract."""
-    from datetime import datetime, timedelta, timezone
-
     from sqlalchemy import select
 
     from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
@@ -813,7 +824,7 @@ def summarize_channel(
     if norm_market:
         query = query.where(Recommendation.market == norm_market)
     if applied_window_days:
-        created_from = (as_of or datetime.now(timezone.utc)) - timedelta(days=applied_window_days)
+        created_from = (as_of or _utc_now()) - timedelta(days=applied_window_days)
         query = query.where(Recommendation.created_at >= created_from)
     records = session.execute(query).scalars().all()
     return summarize_records(
