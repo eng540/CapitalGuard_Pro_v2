@@ -1,0 +1,131 @@
+"""Owner-directed closure of explicitly reviewed, held scalar Spot records.
+
+No historical source, price, market-result writer, follower write or direct Telegram call.
+"""
+import hashlib
+import json
+import logging
+from datetime import datetime, timezone
+
+from capitalguard.domain.administrative_closure import EVENT, REASON
+from capitalguard.domain.native_spot_paper import is_native_spot_paper_revision
+from capitalguard.infrastructure.db.models import (
+    PublicationDelivery, PublishedMessage, Recommendation,
+    RecommendationStatusEnum as Status, UserTrade, UserTradeStatusEnum,
+)
+from capitalguard.infrastructure.db.uow import independent_read_session, independent_write_session
+from capitalguard.infrastructure.market.market_venue import canonical_market, scalar_spot_cutover_utc, spot_feed_enabled
+
+log = logging.getLogger(__name__)
+
+NOTICE = ('إغلاق إداري بقرار المالك بعد إصلاح سبب انقطاع تغذية Spot السابقة. '
+          'هذه ليست نتيجة سوق، ولا تسجّل سعر خروج أو عائداً للإغلاق.')
+
+
+class Refused(Exception):
+    pass
+
+
+def _utc(value):
+    return value.replace(tzinfo=timezone.utc) if value.utcoffset() is None else value.astimezone(timezone.utc)
+
+
+def _destination_set(db, outbox, row_id, lock):
+    # Bind the complete union of recorded original channels. A legacy mapping without a
+    # unique confirmed CREATE, or a CREATE without a matching mapping, is a blocker.
+    originals = db.query(PublishedMessage).filter_by(recommendation_id=row_id)
+    creates = db.query(PublicationDelivery).filter_by(recommendation_id=row_id, operation='CREATE', status='SENT')
+    if lock:
+        originals, creates = originals.with_for_update(), creates.with_for_update()
+    channels = {r.telegram_channel_id for r in originals} | {r.telegram_channel_id for r in creates}
+    bindings = [(c, outbox._original_live_post(db, row_id, c)) for c in sorted(channels)]
+    if not bindings or any(pin is None for _, pin in bindings):
+        raise Refused(f'ORIGINAL_CHANNEL_POST_NOT_PROVEN:{row_id}')
+    return bindings
+
+
+def _read(db, lifecycle, ids, actor, apply_key, *, lock):
+    outbox = lifecycle.outbox_service
+    now = datetime.now(timezone.utc)
+    queue = db.query(Recommendation).filter(Recommendation.id.in_(ids)).order_by(Recommendation.id)
+    rows = (queue.with_for_update() if lock else queue).all()
+    if [r.id for r in rows] != list(ids):
+        raise Refused('EXACT_SCOPE_NOT_FOUND')
+    existing = [[e for e in row.events if e.event_type == EVENT] for row in rows]
+    if apply_key and all(row.status == Status.CLOSED and len(events) == 1
+                         and events[0].event_data.get('scope_key') == apply_key
+                         and events[0].event_data.get('owner_admin_id') == actor
+                         and events[0].event_data.get('scope_ids') == list(ids)
+                         for row, events in zip(rows, existing, strict=True)):
+        return {'status': 'ALREADY_CLOSED', 'rows': [(r.id, _utc(r.closed_at).isoformat()) for r in rows]}
+    cutoff = scalar_spot_cutover_utc()
+    if not spot_feed_enabled() or cutoff is None or cutoff >= now:
+        raise Refused('LIVE_SPOT_CUTOVER_NOT_ESTABLISHED')
+    reviewed = []
+    for row, events in zip(rows, existing, strict=True):
+        if (events or row.status not in (Status.PENDING, Status.ACTIVE) or row.closed_at is not None
+                or row.exit_price is not None or row.is_shadow or canonical_market(row.market) != 'Spot'
+                or row.native_order_kind is not None or is_native_spot_paper_revision(row.native_acceptance_revision)
+                or row.created_at is None or _utc(row.created_at) >= cutoff):
+            raise Refused(f'NOT_OPEN_HELD_SCALAR_SPOT:{row.id}')
+        for personal in (True, False):
+            linked = db.query(UserTrade.id).filter(UserTrade.source_recommendation_id == row.id,
+                UserTrade.is_personal.is_(personal),
+                UserTrade.status.notin_((UserTradeStatusEnum.CLOSED, UserTradeStatusEnum.CANCELLED)))
+            if (linked.with_for_update() if lock else linked).first() is not None:
+                raise Refused(f'OPEN_FOLLOWER_OUTSIDE_SCOPE:{row.id}')
+        bindings = _destination_set(db, outbox, row.id, lock)
+        reviewed.append((row.id, row.public_ref, row.status.value, _utc(row.updated_at).isoformat(),
+                         [e.id for e in row.events], bindings))
+    key = hashlib.sha256(json.dumps([EVENT, REASON, NOTICE, actor, cutoff.isoformat(), reviewed],
+                                   ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    if not lock:
+        return {'status': 'REVIEW_REQUIRED', 'key': key, 'rows': reviewed}
+    if apply_key != key:
+        raise Refused('REVIEWED_SCOPE_CHANGED')
+    for row, review in zip(rows, reviewed, strict=True):
+        event_key = lifecycle._stage_administrative_recommendation_close(db, row, now, actor, key, ids)
+        channels = [c for c, _ in review[-1]]
+        notices = outbox.enqueue_operation(db, row.id, channels, 'CLOSE', event_key,
+                                          payload={'text': NOTICE, 'administrative_scope_ids': list(ids)})
+        pins = [(n.telegram_channel_id, (n.payload_json.get('lifecycle_reply_create_id'),
+                                       n.payload_json.get('lifecycle_reply_to'))) for n in notices]
+        if pins != review[-1]:
+            raise Refused(f'CHANNEL_BINDING_CHANGED_UNDER_LOCK:{row.id}')
+        outbox.enqueue_operation(db, row.id, channels, 'UPDATE', event_key)
+    return {'status': 'CLOSED', 'key': key, 'rows': [(row.id, now.isoformat()) for row in rows]}
+
+
+def administrative_spot(lifecycle, ids, *, actor, apply_key=None):
+    if (type(actor) is not int or actor <= 0 or not 1 <= len(ids) <= 8
+            or any(type(i) is not int or not 1 <= i <= 999999999 for i in ids)
+            or len(set(ids)) != len(ids)):
+        return {'status': 'REFUSED', 'reason': 'INVALID_EXACT_SCOPE'}
+    if not lifecycle.outbox_service:
+        return {'status': 'REFUSED', 'reason': 'DURABLE_CHANNEL_DELIVERY_UNAVAILABLE'}
+    result = None
+    try:
+        with (independent_write_session() if apply_key else independent_read_session()) as db:
+            result = _read(db, lifecycle, tuple(sorted(ids)), actor, apply_key, lock=bool(apply_key))
+    except Refused as exc:
+        return {'status': 'REFUSED', 'reason': str(exc)}
+    except Exception as exc:
+        log.warning('Spot administrative closure was interrupted: %s', type(exc).__name__)
+        return {'status': 'COMMIT_UNCONFIRMED' if result and result['status'] == 'CLOSED' else 'FAILED'}
+    return result
+
+
+def pending_notice_ids(db):
+    """Retain the entire batch's hold until every original-anchored notice is acknowledged."""
+    scope = PublicationDelivery.payload_json['administrative_scope_ids']
+    rows = db.query(PublicationDelivery.payload_json).filter(
+        PublicationDelivery.operation == 'CLOSE', PublicationDelivery.status != 'SENT',
+        scope.as_string().isnot(None),
+    ).all()
+    ids = set()
+    for payload, in rows:
+        batch = payload.get('administrative_scope_ids')
+        if not isinstance(batch, list) or not 1 <= len(batch) <= 8 or any(type(i) is not int or i <= 0 for i in batch):
+            raise ValueError('Invalid administrative notice scope')
+        ids.update(batch)
+    return frozenset(ids)

@@ -15,6 +15,8 @@ const labels: Record<string, string> = {
   UNPUBLISHED_OR_NOT_AUTHORIZED: "غير المنشور أو غير المأذون", WEIGHTED_EXITS: "خروجات موزونة",
   LEGACY_LAST_EXIT: "آخر خروج قديم", EXITS_INCOMPLETE: "خروجات غير مكتملة", NO_RESULT: "لا نتيجة مسجلة",
   INVALID_DERIVATION_INPUT: "أسعار أو اتجاه غير صالح للقياس", INVALID_VALUE: "قيمة غير صالحة", UNPARSABLE_VALUE: "قيمة غير قابلة للقراءة",
+  administratively_closed: "إغلاق إداري بلا نتيجة سوق، مستبعد من الفوز والخسارة وR",
+  ADMINISTRATIVELY_CLOSED: "إغلاق إداري بلا نتيجة سوق",
   active: "نشطة", pending: "معلقة", cancelled: "ملغاة", expired_before_entry: "انتهت قبل الدخول",
   ACTIVE: "نشطة", PENDING: "معلقة", CANCELLED: "ملغاة", EXPIRED_BEFORE_ENTRY: "انتهت قبل الدخول",
   CLOSE: "مغلقة", CLOSED: "مغلقة", other_unclassified: "غير مصنفة", OTHER_UNCLASSIFIED: "غير مصنفة",

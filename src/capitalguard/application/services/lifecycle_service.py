@@ -711,6 +711,33 @@ class LifecycleService:
         ))
         return actual_close, pnl, partial_event_data
 
+    @staticmethod
+    def _stage_administrative_recommendation_close(session, rec, now, actor, key, ids):
+        from capitalguard.domain.administrative_closure import EVENT, REASON
+
+        event = RecommendationEvent(recommendation_id=rec.id, event_type=EVENT, event_timestamp=now,
+            event_data={'mode': 'ADMINISTRATIVE', 'reason': REASON, 'market_result': False,
+                        'owner_admin_id': actor, 'scope_key': key, 'scope_ids': list(ids),
+                        'prior_status': rec.status.value, 'decision': 'OWNER_DIRECTED_ADMINISTRATIVE_CLOSE'})
+        rec.status = RecommendationStatusEnum.CLOSED
+        rec.closed_at = now
+        rec.open_size_percent = Decimal(0)
+        rec.profit_stop_active = False
+        session.add(event)
+        session.flush()
+        return f'event:{event.id}'
+
+    def administrative_spot(self, ids, *, actor, apply_key=None):
+        from capitalguard.application.services.spot_administrative_closure import administrative_spot
+
+        result = administrative_spot(self, ids, actor=actor, apply_key=apply_key)
+        if result['status'] in ('CLOSED', 'ALREADY_CLOSED') and self.alert_service is not None:
+            try:
+                self.alert_service.schedule_administrative_index_refresh()
+            except Exception as exc:
+                logger.warning('Administrative closure index rebuild scheduling failed: %s', type(exc).__name__)
+        return result
+
     async def close_recommendation_async(self, rec_id: int, user_id: Optional[str], exit_price: Decimal, 
                                          db_session: Optional[Session] = None, reason: str = "MANUAL_CLOSE", 
                                          rebuild_alerts: bool = True, *, venue_crossing: ScalarCrossing | None = None):

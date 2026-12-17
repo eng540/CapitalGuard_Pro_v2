@@ -680,6 +680,10 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
                     txt += f" (Diff: {abs(float(dist)):.2f}%)"
             return txt
             
+        if status_str == "CLOSED" and any(
+                _get_attr(e, 'event_type') == 'ADMINISTRATIVE_CLOSE' for e in (_get_attr(rec, 'events') or ())):
+            return '⛔ <b>إغلاق إداري بسبب انقطاع تغذية Spot السابقة</b>\nليس نتيجة سوق. لا سعر خروج ولا عائد للإغلاق. غير محتسب في الفوز والخسارة وR.'
+
         if status_str == "CLOSED" and _terminated_before_entry(rec):
             return "🚫 <b>CANCELLED BEFORE ACTIVATION</b>\nNo entry or result was recorded."
 
