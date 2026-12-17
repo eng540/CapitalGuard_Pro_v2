@@ -60,15 +60,18 @@ def _verified_population(files):
 
 
 def _applies_population(ch, src):
-    for node in ast.walk(ch):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-            continue
-        if node.func.attr != "where" or not QUERY.search(ast.get_source_segment(src, node.func.value) or ""):
-            continue
-        if any(isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id == POPULATION
-               for arg in node.args):
-            return True
-    return False
+    calls = [node for node in ast.walk(ch) if isinstance(node, ast.Call)]
+    # For the shared-helper case inspect each visible query root, not just an argument
+    # in the same function. A guarded decoy cannot hide another unguarded query.
+    queries = {node for node in calls if (
+        (isinstance(node.func, ast.Name) and node.func.id == "select")
+        or (isinstance(node.func, ast.Attribute) and node.func.attr in ("query", "select"))
+    ) and QUERY.search(ast.get_source_segment(src, node) or "")}
+    scoped = {node.func.value for node in calls if isinstance(node.func, ast.Attribute)
+              and node.func.attr == "where" and any(
+                  isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id == POPULATION
+                  for arg in node.args)}
+    return bool(queries) and queries <= scoped
 
 
 A = "application/services/"
@@ -163,6 +166,7 @@ def personal_performance_population(user_id):
         scoped.replace("return select", "personal_performance_population(uid)\n    return select").replace(".where(personal_performance_population(uid))", ""),
         scoped.replace("where(personal_", "where(~personal_"),
         scoped.replace("where(personal_performance_population(uid))", "where(other_predicate(personal_performance_population(uid)))"),
+        "def read(uid):\n    select(UserTrade).where(personal_performance_population(uid))\n    return select(UserTrade)\n",
     ):
         assert unguarded_functions(sources={POPULATION_FILE: source, "scoped.py": imported + candidate}) == {("scoped.py", "read")}
     for before, after in (
