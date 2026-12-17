@@ -619,17 +619,16 @@ def market_composer_button(*, private: bool, asset=None, market=None, side=None)
 
 
 def main_creation_keyboard(*, private: bool = False) -> InlineKeyboardMarkup:
-    """The private primary entry is the same signed visual composer as the Web."""
+    """Prefer the signed visual composer without hiding distinct authoring methods."""
     visual = market_composer_button(private=private)
+    guided = InlineKeyboardButton('إنشاء موجّه في تيليجرام', callback_data='method_interactive')
+    editor = InlineKeyboardButton('المحرر النصي المنظّم', callback_data='method_editor')
+    quick = InlineKeyboardButton('سطر سريع للمحترفين (اختياري)', callback_data='method_quick')
+    text = InlineKeyboardButton('إنشاء توصية من نص (اختياري)', callback_data='method_text')
     if visual:
-        return InlineKeyboardMarkup([[visual], [InlineKeyboardButton('إنشاء توصية من نص (اختياري)', callback_data='method_text')]])
-    # Non-private callers never get a signed launcher. Existing restricted text states remain addressable.
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton('منشئ نصي اختياري', callback_data='method_interactive')],
-        [InlineKeyboardButton('أمر نصي سريع', callback_data='method_quick')],
-        [InlineKeyboardButton('لصق نص في المحرر', callback_data='method_editor')],
-        [InlineKeyboardButton('نص التوصية', callback_data='method_text')],
-    ])
+        return InlineKeyboardMarkup([[visual], [text], [guided], [editor], [quick]])
+    # Non-private callers never get a signed launcher.
+    return InlineKeyboardMarkup([[guided], [quick], [editor], [text]])
 
 
 def asset_choice_keyboard(recent_assets: List[str]) -> InlineKeyboardMarkup:
