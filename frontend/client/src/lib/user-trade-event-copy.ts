@@ -16,3 +16,26 @@ export function userTradeEventCopy(eventType: string): UserTradeEventCopy {
   if (/^TP\d+$/.test(normalized)) return { label: `تحقق ${normalized}`, source: "آلي", detail: "سجّل Core تحقق هدف ضمن دورة الحياة." };
   return { label: normalized.replaceAll("_", " "), source: "نظام", detail: "حدث مسجل من Core." };
 }
+
+const localizedEventAliases: Record<string, string> = {
+  TRADE_ACTIVATED: "تفعيل الصفقة",
+  SL_HIT: "تحقق وقف الخسارة",
+  FINAL_CLOSE: "الإغلاق النهائي",
+  PARTIAL: "إغلاق جزئي",
+  INVALIDATED: "إلغاء قبل الدخول",
+  WATCH_CONVERTED: "نُقلت إلى صفقات المتداول",
+  SOURCE_CANCELLED: "أُلغي التتبع تبعاً للمصدر",
+  SOURCE_CLOSED: "توقّف التتبع تبعاً للمصدر",
+  SOURCE_PARTIAL: "إغلاق جزئي تبعاً للمصدر",
+  SOURCE_SL_UPDATED: "تعديل الوقف تبعاً للمصدر",
+  SOURCE_TARGETS_UPDATED: "تعديل الأهداف تبعاً للمصدر",
+};
+
+export function localizedUserTradeEventLabel(eventType: string): string {
+  const normalized = eventType.trim().toUpperCase();
+  const target = /^TP([1-9]\d*)(?:_HIT)?$/.exec(normalized);
+  if (target) return `تحقق الهدف ${target[1]}`;
+  if (Object.hasOwn(localizedEventAliases, normalized)) return localizedEventAliases[normalized];
+  const copy = userTradeEventCopy(normalized);
+  return copy.source === "نظام" ? "حدث مسجّل في سجل الصفقة" : copy.label;
+}
