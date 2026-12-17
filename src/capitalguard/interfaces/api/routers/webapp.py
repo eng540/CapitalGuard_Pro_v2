@@ -14,9 +14,11 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
+from functools import partial, wraps
 from typing import List, NoReturn, Optional, Dict, Any
 from urllib.parse import parse_qs
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Request, HTTPException, BackgroundTasks, Header, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -333,8 +335,27 @@ def _require_workspace_actor(session, telegram_id: int, *, audit: bool = False):
     return user
 
 
+def _workspace_db_read(read):
+    """Run bounded synchronous workspace reads off the Core event loop.
+
+    Keep these reads out of the default thread capacity used by /health and
+    /ready. A waiting database connection must not block request admission.
+    """
+    @wraps(read)
+    async def isolated(*args, **kwargs):
+        request = kwargs["request"]
+        state = request.app.state
+        limiter = getattr(state, "workspace_db_read_limiter", None)
+        if limiter is None:
+            limiter = state.workspace_db_read_limiter = CapacityLimiter(4)
+        return await to_thread.run_sync(partial(read, *args, **kwargs), limiter=limiter)
+
+    return isolated
+
+
 @router.get("/identity/workspace-role")
-async def read_workspace_role(actor_telegram_id: int, request: Request):
+@_workspace_db_read
+def read_workspace_role(actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     with session_scope() as session:
         user = UserRepository(session).find_by_telegram_id(actor_telegram_id)
@@ -1242,7 +1263,8 @@ async def get_historical_web_intake(batch_id: int, actor_telegram_id: int, reque
 
 
 @router.get("/owner/review-batches")
-async def list_owner_review_batches(actor_telegram_id: int, request: Request):
+@_workspace_db_read
+def list_owner_review_batches(actor_telegram_id: int, request: Request):
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
@@ -1254,7 +1276,8 @@ async def list_owner_review_batches(actor_telegram_id: int, request: Request):
 
 
 @router.get("/owner/review-batches/{batch_id}/preview")
-async def preview_owner_batch_review(batch_id: int, actor_telegram_id: int, request: Request, page: int = 0):
+@_workspace_db_read
+def preview_owner_batch_review(batch_id: int, actor_telegram_id: int, request: Request, page: int = 0):
     require_core_service_key(request.headers.get("authorization"))
     try:
         with session_scope() as session:
@@ -1464,7 +1487,8 @@ async def execute_historical_replay_retry(receipt_id: int, command: HistoricalRe
 
 
 @router.get("/owner/operations-feed")
-async def get_operations_feed(actor_telegram_id: int, request: Request):
+@_workspace_db_read
+def get_operations_feed(actor_telegram_id: int, request: Request):
     """Owner-only merged operations feed; financial payloads stay inside Core."""
     require_core_service_key(request.headers.get("authorization"))
     try:
@@ -1489,7 +1513,8 @@ async def get_operations_feed(actor_telegram_id: int, request: Request):
 
 
 @router.get("/owner/r5-readiness")
-async def get_r5_readiness(actor_telegram_id: int, request: Request):
+@_workspace_db_read
+def get_r5_readiness(actor_telegram_id: int, request: Request):
     """Owner-only operational R5 snapshot; this endpoint can never enable commerce."""
     require_core_service_key(request.headers.get("authorization"))
     try:
@@ -1539,7 +1564,8 @@ async def get_r5_readiness(actor_telegram_id: int, request: Request):
 
 
 @router.get("/owner/historical-quality")
-async def get_historical_trust_quality(actor_telegram_id: int, request: Request, analyst_id: int | None = None, channel_id: int | None = None):
+@_workspace_db_read
+def get_historical_trust_quality(actor_telegram_id: int, request: Request, analyst_id: int | None = None, channel_id: int | None = None):
     """Owner-only, non-financial quality gate for historical trust evidence."""
     require_core_service_key(request.headers.get("authorization"))
     try:
@@ -1572,7 +1598,8 @@ async def get_historical_trust_quality(actor_telegram_id: int, request: Request,
 
 
 @router.get("/owner/historical-trust-readiness")
-async def get_historical_trust_readiness(actor_telegram_id: int, request: Request, analyst_id: int | None = None, channel_id: int | None = None):
+@_workspace_db_read
+def get_historical_trust_readiness(actor_telegram_id: int, request: Request, analyst_id: int | None = None, channel_id: int | None = None):
     """Owner-only fail-closed release gate for public historical ranking."""
     require_core_service_key(request.headers.get("authorization"))
     try:
