@@ -611,19 +611,10 @@ def summarize_batch(
     seen_receipt_ids: set[int] = set()
     for item in items or []:
         rid = item.get("receipt_id")
-        if isinstance(rid, bool):
-            rid = None  # a boolean is never a receipt identity (int(True) would alias receipt 1)
-        elif isinstance(rid, int):
-            pass
-        elif isinstance(rid, str) and rid.strip().isdigit():
-            try:
-                rid = int(rid.strip())
-            except ValueError:
-                rid = None  # oversized digit strings raise above the int conversion limit
-        else:
-            rid = None  # fractions, text, other forms: never a valid identity
-        if rid is None:
-            continue  # unbound progression (missing/unparseable receipt id) never counts
+        # The valid identity is an int alone (bool excluded): every other form - a numeric string
+        # included - is a malformed identity and its item enters no bucket, whatever it matches.
+        if isinstance(rid, bool) or not isinstance(rid, int):
+            continue  # unbound progression (missing/malformed receipt id) never counts
         rstatus = receipt_status.get(rid)
         if rstatus is None:
             continue  # an item naming a receipt outside this batch is never counted here

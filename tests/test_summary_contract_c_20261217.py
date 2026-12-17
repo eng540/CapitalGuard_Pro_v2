@@ -698,6 +698,23 @@ def test_batch_staged_receipt_with_duplicate_marker_enters_one_bucket(db_session
     assert contract["inputs"]["reconciled"] is True
 
 
+def test_batch_numeric_string_identity_enters_no_bucket(db_session):
+    """Owner's binding rule: the valid identity is int alone - a numeric STRING matching a real
+    receipt is a malformed identity and its item enters no bucket, whatever it matches."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch, _ = _make_batch(db_session, ["INGESTED"])
+    receipts = _batch_receipts(db_session, batch)
+    m1 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
+    items = [{"receipt_id": str(receipts[0].id), "status": "FINAL", "measurement": m1},
+             {"receipt_id": f" {receipts[0].id} ", "status": "FINAL", "measurement": m1}]
+    contract = summarize_batch(db_session, batch.id, items=items)
+    b = contract["inputs"]["breakdown"]
+    assert b["closed_targets"] == 0  # no bucket for a string identity, even an exact match
+    assert b["unavailable"] == 1  # the receipt itself is named unavailable, ledger reconciles
+    assert contract["inputs"]["received"] == 1 and contract["inputs"]["accounted"] == 1
+    assert contract["inputs"]["reconciled"] is True
+
+
 def test_batch_items_without_valid_identity_enter_no_bucket(db_session):
     """Owner's red case: missing, textual, fractional and boolean identities never count,
     whatever the item's form."""
@@ -774,6 +791,15 @@ def test_fallback_stop_claim_withheld_when_order_is_unproven():
                    "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
                               {"type": "SL_HIT"}]}
     assert classify_measurement(mixed_times) == BUCKET_CLOSED_MANUAL  # one side untimed: unproven
+    mixed_tz = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00"},  # naive
+                           {"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"}]}  # aware
+    # mixed naive/aware timestamps must never crash; naive is normalized, order proven here
+    assert classify_measurement(mixed_tz) == BUCKET_CLOSED_STOP
+    untimed_stop_timed_activation = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
+                                     "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
+                                                {"type": "SL_HIT"}]}
+    assert classify_measurement(untimed_stop_timed_activation) == BUCKET_CLOSED_MANUAL  # no invented order
     proven = {"status": "CLOSED_STOP", "targets": [], "timeline": [],
               "events": [{"type": "ACTIVATED", "timestamp": "2026-12-01T12:00:00+00:00"},
                          {"type": "SL_HIT", "timestamp": "2026-12-01T12:05:00+00:00"}]}
