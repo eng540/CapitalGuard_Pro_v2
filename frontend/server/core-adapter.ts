@@ -309,10 +309,12 @@ function previewRejection(result: unknown): CoreAnalystPreviewRejected["reason"]
     case "Signed entry must be strictly inside the approved MARKET band.":
       return "MARKET_PREVIEW_OUTSIDE_BAND";
     case "A fresh venue-timed price is required. Refresh the form price.":
+    case "لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.":
       return "MARKET_PREVIEW_QUOTE_STALE";
     case "An approved MARKET entry band is required.":
     case "invalid MARKET entry band":
     case "The MARKET entry band must be strictly between the stop and first target.":
+    case "نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.":
       return "MARKET_PREVIEW_INVALID_BAND";
     default:
       return "VALIDATION_ERROR";

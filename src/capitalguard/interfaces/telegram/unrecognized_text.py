@@ -15,7 +15,7 @@ import re
 import time
 
 from telegram import ReplyParameters, Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
+from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 from .session import KEY_AWAITING_INPUT
 
@@ -142,9 +142,24 @@ async def take_snapshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if not (_is_private_text(update) or _is_private_photo(update)):
             return
         text = (update.message.text or "").strip()
+        if (text and not text.startswith('/') and not getattr(update.message, 'forward_origin', None)
+                and context.chat_data.get(AUDIT_TEXT_UNTIL, 0) > time.monotonic()):
+            context.chat_data.pop(AUDIT_TEXT_UNTIL, None)
+            context.chat_data.pop(SNAPSHOT_KEY, None)
+            try:
+                if typed_read_allowed(getattr(update.effective_user, 'id', None)):
+                    from capitalguard.interfaces.telegram.historical_forwarding_handler import direct_historical_forward_handler
+                    await direct_historical_forward_handler(update, context)
+                else:
+                    await update.message.reply_text('بلغت حد القراءة المؤقت. لم تُنشأ توصية؛ استخدم /audit_text للمحاولة لاحقاً.')
+            except Exception as exc:
+                log.warning('explicit audit read failed: error_type=%s', type(exc).__name__)
+            raise ApplicationHandlerStop
         pending = bool(context.user_data.get(KEY_AWAITING_INPUT) or context.user_data.get("last_input_state"))
         handled = text.startswith("/") or pending or would_be_handled(context.application, update)
         context.chat_data[SNAPSHOT_KEY] = (update.update_id, handled)
+    except ApplicationHandlerStop:
+        raise
     except Exception as exc:
         log.warning("unrecognized_text snapshot error: error_type=%s", type(exc).__name__)
 
