@@ -33,3 +33,11 @@ export function analystVenueView(raw: unknown, symbol: string, market: AnalystMa
     Number(q.price_exact) === value ? q.price_exact : null;
   return expires > now ? { value, timed, stamp, expires, exact } : null;
 }
+
+export function analystMarketQuoteRefreshDelay(raw: unknown, symbol: string, market: AnalystMarket, fetchedAt: number, now: number) {
+  const view = analystVenueView(raw, symbol, market, fetchedAt, now);
+  // Renewal gets a real transport margin inside the unchanged 10s trust limit. Missing and display-only
+  // quotes use a bounded cadence; neither the start of a refresh nor its failure extends a quote's life.
+  if (!view?.timed) return 4000;
+  return Math.max(1200, Math.min(4000, view.expires - now - 3000));
+}

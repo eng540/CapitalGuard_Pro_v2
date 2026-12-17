@@ -581,8 +581,7 @@ class CreationService:
             if (type(reviewed) is not TelegramMarketReview or reviewed.origin not in (VENUE, MANUAL)
                     or str(kwargs.get('order_type')).upper() != 'MARKET'
                     or not user.is_active or user.telegram_user_id != reviewed.actor_id
-                    or reviewed.revision != kwargs.get('token') or positive_price(reviewed.entry) is None
-                    or (reviewed.origin == MANUAL and exact_manual_price(reviewed.entry) is None)
+                    or reviewed.revision != kwargs.get('token') or exact_manual_price(reviewed.entry) is None
                     or reviewed.terms != financial_terms(kwargs)):
                 raise TelegramMarketReviewRequired()
         
@@ -663,8 +662,10 @@ class CreationService:
             elif _telegram_market_review is not None:
                 fresh = positive_price(live)
                 if fresh is not None and _telegram_market_review.origin == VENUE:
-                    final_entry = fresh
-                    market_audit = {'entry_source': VENUE, 'observation': 'PRICE_OBSERVED', 'observed_price': str(fresh)}
+                    if fresh != _telegram_market_review.entry:
+                        raise TelegramMarketReviewRequired(fresh, reason="MARKET_REVIEW_CHANGED")
+                    final_entry = _telegram_market_review.entry
+                    market_audit = {'entry_source': VENUE, 'observation': 'PRICE_OBSERVED', 'observed_price': str(final_entry)}
                 elif fresh is None and _telegram_market_review.origin == MANUAL:
                     final_entry = _telegram_market_review.entry
                     market_audit = {'entry_source': MANUAL}

@@ -97,7 +97,7 @@ async def test_nonverified_manual_input_cannot_create_review(monkeypatch, option
 
 @pytest.mark.asyncio
 async def test_venue_return_after_manual_requires_new_review_no_write_and_rotates_token(monkeypatch):
-    h = harness(monkeypatch, [None, 104.0, 105.0])
+    h = harness(monkeypatch, [None, 104.0, 104.0])
     assert await type_prices(h, 'يدوي 97 80 110@100') == ch.AWAITING_REVIEW
     old = h.draft['token']
     assert await publish(h) == ch.AWAITING_REVIEW
@@ -105,10 +105,10 @@ async def test_venue_return_after_manual_requires_new_review_no_write_and_rotate
     assert h.draft['token'] != old and TelegramMarketReview.from_state(h.draft[ch._MARKET_REVIEW_KEY]).origin == VENUE
     assert h.draft['targets'][0]['price'] == Decimal('110')
     text = h.message.reply_html.await_args.args[0]
-    assert '104' in text and 'قد يتغير عند التأكيد' in text
+    assert '104' in text and 'يلزم معاينة جديدة إذا تغيّر السعر' in text
     assert await publish(h) == ch.ConversationHandler.END
-    assert h.db.add.call_args_list[0].args[0].entry == Decimal('105')
-    assert event_data(h)['entry_source'] == VENUE and event_data(h)['observed_price'] == '105.0'
+    assert h.db.add.call_args_list[0].args[0].entry == Decimal('104')
+    assert event_data(h)['entry_source'] == VENUE and event_data(h)['observed_price'] == '104.0'
 
 
 @pytest.mark.asyncio
@@ -223,3 +223,51 @@ async def test_channel_picker_confirmation_uses_same_manual_origin_boundary(monk
     assert await inspect.unwrap(ch.channel_picker_handler)(h.update, h.ctx, db_session=h.db, db_user=h.user) == ch.ConversationHandler.END
     assert event_data(h)['entry_source'] == MANUAL
     h.creator.schedule_activation_after_commit.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('market', ['Spot', 'Futures'])
+async def test_valid_moved_venue_price_never_creates_or_publishes_reviewed_market(monkeypatch, market):
+    h = harness(monkeypatch, ['104.12500000', '104.12500001', '104.12500001'])
+    h.draft['market'] = market
+    assert await type_prices(h, '80 110@100') == ch.AWAITING_REVIEW
+    original = h.draft['token']
+    assert await publish(h) == ch.AWAITING_REVIEW
+    h.db.add.assert_not_called()
+    h.creator.schedule_activation_after_commit.assert_not_called()
+    assert h.draft['token'] != original
+    assert TelegramMarketReview.from_state(h.draft[ch._MARKET_REVIEW_KEY]).entry == Decimal('104.12500001')
+    assert await publish(h) == ch.ConversationHandler.END
+    assert h.db.add.call_args_list[0].args[0].entry == Decimal('104.12500001')
+    assert event_data(h)['observed_price'] == '104.12500001'
+    h.creator.schedule_activation_after_commit.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_changed_review_in_channel_picker_leaves_real_database_and_outbox_empty(monkeypatch, db_session):
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
+
+    h = harness(monkeypatch, ['104.00', '104.01'])
+    analyst = UserRepository(db_session).find_or_create(
+        telegram_id=42, first_name='Fixture', user_type=core.UserTypeEntity.ANALYST, is_active=True,
+    )
+    h.user.id = analyst.id
+    h.creator.repo = RecommendationRepository()
+    h.db = db_session
+    channel = -10001
+    repo = lambda _: SimpleNamespace(list_by_analyst=lambda *_args, **_kw: [SimpleNamespace(telegram_channel_id=channel)])
+    monkeypatch.setattr(ch, 'ChannelRepository', repo)
+    monkeypatch.setattr(core, 'ChannelRepository', repo)
+    assert await type_prices(h, '80 110@100') == ch.AWAITING_REVIEW
+    h.ctx.user_data[ch.CHANNEL_PICKER_KEY] = {channel}
+    h.update.callback_query = SimpleNamespace(
+        id='fixture', from_user=h.actor, answer=AsyncMock(), message=h.message, edit_message_text=AsyncMock(),
+        data=ch.CallbackBuilder.create(ch.CallbackNamespace.PUBLICATION, ch.CallbackAction.CONFIRM, h.draft['token'][:12]),
+    )
+    h.update.message = None
+    assert await inspect.unwrap(ch.channel_picker_handler)(h.update, h.ctx, db_session=h.db, db_user=h.user) == ch.AWAITING_REVIEW
+    assert not db_session.query(core.Recommendation).count()
+    assert not db_session.query(core.RecommendationEvent).count()
+    assert not db_session.query(PublicationDelivery).count()
+    h.creator.schedule_activation_after_commit.assert_not_called()

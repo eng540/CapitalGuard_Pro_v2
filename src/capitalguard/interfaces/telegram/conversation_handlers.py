@@ -763,7 +763,11 @@ async def _renew_market_review(update, context, exc):
         else:
             draft['entry'] = exc.venue_price
             _stage_market_terms(draft, _market_actor(update), VENUE)
-            await update.callback_query.message.reply_text('عاد سعر السوق؛ يرجى اعتماد المعاينة الجديدة قبل الحفظ.')
+            await update.callback_query.message.reply_text(
+                'تغيّر سعر السوق. لم يُحفظ شيء؛ اعتمد المعاينة الجديدة قبل الحفظ.'
+                if exc.reason == 'MARKET_REVIEW_CHANGED'
+                else 'عاد سعر السوق؛ يرجى اعتماد المعاينة الجديدة قبل الحفظ.'
+            )
             next_state = await show_review_card(update, context)
             return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
     draft.pop('entry', None)
