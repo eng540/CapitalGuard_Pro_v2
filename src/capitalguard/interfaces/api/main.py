@@ -641,15 +641,37 @@ def readiness_check():
     intentionally unchanged (Railway healthcheck): a transient thread state
     must not trigger a restart loop.
     """
-    alert_service: AlertService | None = (
-        app.state.services.get("alert_service") if app.state.services else None
-    )
+    services = getattr(app.state, "services", None)
+    runtime_status = getattr(app.state, "runtime_status", "unknown")
+    telegram_ready = bool(getattr(app.state, "ptb_app", None))
+    degraded_tasks = getattr(app.state, "degraded_tasks", None)
+    alert_service: AlertService | None = services.get("alert_service") if services else None
     alert_thread_alive = bool(alert_service and alert_service.is_running())
     tick_age = alert_service.last_tick_age_seconds() if alert_service else None
     degraded_symbols = alert_service.degraded_symbols() if alert_service else []
     symbol_ages = alert_service.symbol_tick_ages() if alert_service else {}
+    spot_enabled = spot_feed_enabled()
+    def coverage_count(name):
+        reader = getattr(alert_service, name, None)
+        try:
+            count = reader() if callable(reader) else None
+        except Exception as exc:
+            _log_swallowed(log, "main:scalar_spot_coverage", exc, level=logging.WARNING)
+            count = None
+        return count if type(count) is int and count >= 0 else None
+
+    spot_count = coverage_count("scalar_spot_trigger_count")
+    spot_held = coverage_count("scalar_spot_reconciliation_held_count") if spot_enabled else 0
+    spot_without_feed = (0 if spot_enabled else spot_count) if spot_count is not None else None
+    spot_degradation = None
+    if spot_count is None or spot_held is None:
+        spot_degradation = "COVERAGE_UNVERIFIABLE"
+    elif spot_without_feed:
+        spot_degradation = "FEED_DISABLED_WITH_OPEN_RECOMMENDATIONS"
+    elif spot_held:
+        spot_degradation = "ORDERED_SPOT_RECONCILIATION_PENDING"
     spot_checks, spot_red = {}, False
-    if spot_feed_enabled():
+    if spot_enabled:
         # Per-market view, only when the Spot feed is on (flag off keeps the exact contract above).
         # A Futures tick must never make a dead Spot feed look healthy: ages, degraded and blind are split per market.
         futures_ages = {k: v for k, v in symbol_ages.items() if k.endswith(":Futures")}
@@ -666,13 +688,14 @@ def readiness_check():
             "alert_spot_feed_blind": spot_blind,                  # service-wide per market, debounced
         }
         spot_red = spot_blind
-    feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_feed_enabled() else None))
-    startup_complete = bool(app.state.ready)
+    feed_blind = _alert_feed_blind(alert_service, symbol_ages, market=("Futures" if spot_enabled else None))
+    monitoring_blind = feed_blind or spot_degradation is not None
+    startup_complete = bool(getattr(app.state, "ready", False)) and runtime_status == "ready"
     checks = {
         "startup_complete": startup_complete,
-        "telegram": bool(app.state.ptb_app),
-        "services": bool(app.state.services),
-        "background_tasks": sorted(app.state.degraded_tasks),
+        "telegram": telegram_ready,
+        "services": bool(services),
+        "background_tasks": sorted(degraded_tasks) if degraded_tasks is not None else None,
         "alert_service_thread": alert_thread_alive,
         "alert_last_tick_age_seconds": (round(tick_age, 1) if tick_age is not None else None),
         # Feed provenance visibility, aggregate only (unauthenticated route):
@@ -680,10 +703,14 @@ def readiness_check():
         # positions and stay on the authenticated diagnostics route.
         # Any-symbol tick age alone never proves a subscribed symbol is live,
         # and any degraded symbol must go red.
-        "alert_stream": ("binance-um-futures-aggtrade+binance-spot-aggtrade" if spot_feed_enabled() else "binance-um-futures-aggtrade"),
+        "alert_stream": ("binance-um-futures-aggtrade+binance-spot-aggtrade" if spot_enabled else "binance-um-futures-aggtrade"),
         "alert_symbols_watched": len(symbol_ages),
         "alert_degraded_symbols": len(degraded_symbols),
-        "alert_feed_blind": feed_blind,
+        "alert_feed_blind": monitoring_blind,
+        "alert_scalar_spot_feed_enabled": spot_enabled,
+        "alert_scalar_spot_triggers_without_feed": spot_without_feed,
+        "alert_scalar_spot_degradation": spot_degradation,
+        "alert_scalar_spot_reconciliation_held": spot_held,
         **spot_checks,
         # Informational (does not turn /ready red): receipts older than 10 min with no verdict. Counts only.
         "historical_stuck_receipts": _stuck_receipt_count() if startup_complete else None,
@@ -696,16 +723,18 @@ def readiness_check():
         # while PLAN_LIMITS_ENFORCED is false). Count only.
         "plan_meter_lock_timeouts": _plan_meter_lock_timeouts(),
     }
-    native_spot = app.state.services.get('native_spot_evidence_owner') if app.state.services else None
+    native_spot = services.get('native_spot_evidence_owner') if services else None
     if native_spot is not None:
         checks.update(native_spot.diagnostics())
         checks['native_spot_sequence_armed'] = bool(getattr(native_spot, '_on_verified_page', None))
     # Build identity (unauthenticated-safe): the git commit Railway injected at build time, so the serving
     # build is provable from the outside instead of inferred from deploy states. None when not running on Railway.
     build_commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA")
-    if not app.state.ready or not app.state.ptb_app or not app.state.services or app.state.degraded_tasks or not alert_thread_alive or degraded_symbols or feed_blind or spot_red:
-        raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": app.state.runtime_status, "build_commit": build_commit, "checks": checks})
-    return {"status": "ok", "runtime_status": app.state.runtime_status, "build_commit": build_commit, "checks": checks}
+    if (not startup_complete or not telegram_ready or not services or degraded_tasks is None or degraded_tasks
+            or not alert_thread_alive or degraded_symbols or monitoring_blind or spot_red):
+        raise HTTPException(status_code=503, detail={"status": "not_ready", "runtime_status": runtime_status,
+                                                    "build_commit": build_commit, "checks": checks})
+    return {"status": "ok", "runtime_status": runtime_status, "build_commit": build_commit, "checks": checks}
 
 _SEEN_UPDATES: "OrderedDict[int, float]" = OrderedDict()
 _SEEN_MAX = 2000

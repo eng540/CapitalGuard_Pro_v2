@@ -985,6 +985,7 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
     """One explicit private admin review. No automatic processing or age cutoff."""
     if not _is_admin_private_user(update):
         return
+    import re
     from datetime import datetime, timezone
     from sqlalchemy import select
     from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -995,9 +996,31 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
 
     try:
         if not context.args or len(context.args) != 1:
-            await update.effective_message.reply_text('الاستخدام: /close_stale_recommendations <رقم التوصية أو after:رقم>')
+            await update.effective_message.reply_text('الاستخدام: /close_stale_recommendations <رقم التوصية أو after:رقم أو spot_review:رقم>')
             return
         arg = context.args[0]
+        ordered = re.fullmatch(r'spot_(review|apply):([1-9][0-9]{0,8})(?::([0-9a-f]{64}))?', arg)
+        if ordered:
+            action, rid, proof_key = ordered.groups()
+            if (action == 'apply') != bool(proof_key):
+                await update.effective_message.reply_text('استخدم spot_review:رقم للقراءة أولاً؛ التطبيق يتطلب مفتاح المراجعة الكامل.')
+                return
+            service = StaleRecommendationClosureService(get_service(context, 'lifecycle_service', LifecycleService))
+            end = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            result = await service.ordered_spot(int(rid), end=end, apply_key=proof_key)
+            lines = [f'مصالحة Spot #{rid}: {result["status"]}']
+            for field in ('ref', 'market', 'order_type', 'row_status', 'last_event', 'last_at', 'eligibility_at', 'reason'):
+                if result.get(field) is not None:
+                    lines.append(f'{field}: {result[field]}')
+            if action == 'review' and result.get('proof_key'):
+                lines.append('وجهات الإشعار المثبتة (القناة / منشور الإسناد):')
+                lines.extend(f'{channel} / {post}' for channel, post in result['destinations'])
+                lines.append('طباعة سوق مؤهلة، لا تنفيذ صفقة:')
+                lines.extend(f'{kind} {target if target is not None else ""} · {at} UTC · {price} · agg {sequence}'
+                             for kind, target, at, price, sequence in result['effects'])
+                lines.append(f'/close_stale_recommendations spot_apply:{rid}:{result["proof_key"]}')
+            await update.effective_message.reply_text('\n'.join(lines))
+            return
         with independent_read_session() as session:
             if arg.startswith('after:') and arg[6:].isdigit() and len(arg[6:]) <= 9:
                 ids = list(session.scalars(select(Recommendation.id).where(

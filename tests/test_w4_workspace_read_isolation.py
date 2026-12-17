@@ -88,7 +88,8 @@ async def test_concurrent_role_reads_leave_actual_ready_route_responsive(monkeyp
     app.state.runtime_status = "ready"
     app.state.degraded_tasks = set()
     app.state.services = {"alert_service": SimpleNamespace(is_running=lambda: True, last_tick_age_seconds=lambda: 0,
-                                                               degraded_symbols=list, symbol_tick_ages=dict)}
+                                                               degraded_symbols=list, symbol_tick_ages=dict,
+                                                               scalar_spot_trigger_count=lambda: 0)}
     monkeypatch.setattr(main, "app", app)
     keeps_running, first = Event(), Event()
     tally_lock = Lock()

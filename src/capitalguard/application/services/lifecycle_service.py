@@ -660,12 +660,12 @@ class LifecycleService:
     # --- Recommendation Lifecycle Actions ---
 
     @staticmethod
-    def _stage_recommendation_close(session, rec, exit_price, *, reason, mode, evidence=None):
+    def _stage_recommendation_close(session, rec, exit_price, *, reason, mode, evidence=None, event_at=None):
         if getattr(rec, 'native_order_kind', None) == 'PLAN' and (mode != 'NATIVE_PLAN' or not (evidence or {}).get('plan_effect')):
             raise ValueError('A structured plan needs an ordered exit proof.')
         rec.status = RecommendationStatusEnum.CLOSED
         rec.exit_price = exit_price
-        rec.closed_at = datetime.now(timezone.utc)
+        rec.closed_at = event_at if event_at is not None else datetime.now(timezone.utc)
         rec.open_size_percent = Decimal(0)
         rec.profit_stop_active = False
 
@@ -679,11 +679,12 @@ class LifecycleService:
             recommendation_id=rec.id,
             event_type="FINAL_CLOSE",
             event_data=close_event_data,
+            **({"event_timestamp": event_at} if event_at is not None else {}),
         ))
         return close_event_data
 
     @staticmethod
-    def _stage_recommendation_partial(session, rec, close_percent, price, *, mode, evidence=None):
+    def _stage_recommendation_partial(session, rec, close_percent, price, *, mode, evidence=None, event_at=None):
         if getattr(rec, 'native_order_kind', None) == 'PLAN' and (mode != 'NATIVE_PLAN' or not (evidence or {}).get('plan_effect')):
             raise ValueError('A structured plan needs an ordered exit proof.')
         curr_pct = _to_decimal(rec.open_size_percent)
@@ -706,6 +707,7 @@ class LifecycleService:
             recommendation_id=rec.id,
             event_type="PARTIAL",
             event_data=partial_event_data,
+            **({"event_timestamp": event_at} if event_at is not None else {}),
         ))
         return actual_close, pnl, partial_event_data
 
@@ -941,6 +943,118 @@ class LifecycleService:
             self.outbox_service.enqueue_operation(session, rec.id, [user.telegram_user_id], 'FOLLOWER_NOTICE',
                                                   f'{evidence_key}:{trade.id}:{sequence}', payload={'text': text})
         return {'status': 'STAGED', 'audit_key': evidence_key}
+
+    @staticmethod
+    def ordered_spot_published_destinations(session, recommendation_id):
+        from sqlalchemy import and_
+        from capitalguard.infrastructure.db.models import PublicationDelivery, PublishedMessage
+
+        rows = session.query(PublishedMessage.telegram_channel_id, PublishedMessage.telegram_message_id).join(PublicationDelivery, and_(
+            PublicationDelivery.recommendation_id == PublishedMessage.recommendation_id,
+            PublicationDelivery.telegram_channel_id == PublishedMessage.telegram_channel_id,
+            PublicationDelivery.telegram_message_id == PublishedMessage.telegram_message_id,
+        )).filter(PublishedMessage.recommendation_id == recommendation_id, PublishedMessage.telegram_channel_id < 0,
+                  PublishedMessage.telegram_message_id > 0, PublicationDelivery.operation == 'CREATE',
+                  PublicationDelivery.status == 'SENT').distinct().order_by(PublishedMessage.telegram_channel_id,
+                                                                          PublishedMessage.telegram_message_id).all()
+        if len({channel for channel, _ in rows}) != len(rows):
+            return []  # never choose among multiple original messages in one destination
+        return [tuple(r) for r in rows]
+
+    def stage_ordered_spot_reconciliation(self, session, rec_id, candidate, replay, *, reviewed_destinations):
+        """Apply an already verified terminal Spot plan under the same scalar row lock.
+
+        The existing service obtains/pins the immutable public archive proof
+        before entering this transaction. The DB terms and history must still
+        match the reviewed input here. No direct Telegram call or commit.
+        """
+        from capitalguard.application.services.recommendation_audit_evidence import reconstruct_initial_terms
+        rec = self.repo.get_for_update(session, rec_id)
+        if rec is None:
+            return {'status': 'MISSING'}
+        session.refresh(rec)
+        if rec.status not in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE):
+            return {'status': 'ALREADY_TERMINAL'}
+        if rec.is_shadow or rec.native_order_kind is not None or is_native_spot_paper_revision(rec.native_acceptance_revision):
+            return {'status': 'REFUSED', 'reason': 'EXISTING_OWNER_OR_HANDOFF_NOT_COMPLETE'}
+        proof, refusal = reconstruct_initial_terms(rec, rec.events)
+        if refusal or proof != candidate:
+            return {'status': 'REFUSED', 'reason': refusal or 'EVIDENCE_CHANGED_UNDER_LOCK'}
+        start, terms, origin = proof
+        if terms['market'] != 'Spot' or not replay.effects:
+            return {'status': 'REFUSED', 'reason': 'ORDERED_SPOT_SCALAR_ONLY'}
+        # Refuse either linked population separately. A personal position and
+        # a WATCH monitor have different ownership rules; neither timeline may
+        # be backdated merely because the source recommendation was repaired.
+        for personal in (True, False):
+            if session.query(UserTrade.id).filter(
+                UserTrade.source_recommendation_id == rec_id,
+                UserTrade.is_personal.is_(personal),
+                UserTrade.status.notin_((UserTradeStatusEnum.CLOSED, UserTradeStatusEnum.CANCELLED)),
+            ).with_for_update().first() is not None:
+                return {'status': 'REFUSED', 'reason': 'FOLLOWER_TIMELINE_UNPROVEN'}
+        destinations = self.ordered_spot_published_destinations(session, rec.id)
+        if destinations != reviewed_destinations:
+            return {'status': 'REFUSED', 'reason': 'CHANNEL_BINDING_CHANGED_UNDER_LOCK'}
+        if not destinations or not self.outbox_service:
+            return {'status': 'REFUSED', 'reason': 'DURABLE_CHANNEL_DELIVERY_UNAVAILABLE'}
+
+        key = f'ordered:{origin}:{replay.key}'
+        mode = 'HISTORICAL_REPLAY'
+        detected = datetime.now(timezone.utc)
+
+        def notify(sequence, label, effect, *, suffix='', operation='REPLY'):
+            at = effect.trade.observed_at.isoformat()
+            text = (f'مصالحة بتأخر الرصد: {label} · {at} UTC\n'
+                    'أول طباعة سوق مؤهلة وفق السجل؛ لا تنفيذ صفقة مثبت.')
+            for channel_id, message_id in destinations:
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, [channel_id], operation, f'{key}:{sequence}{suffix}',
+                    payload={'text': text, 'ordered_spot_notice': True, 'ordered_spot_reply_to': message_id},
+                )
+
+        for sequence, effect in enumerate(replay.effects):
+            at = effect.trade.observed_at
+            evidence = {'audit_key': key, 'venue': 'BINANCE_SPOT', 'venue_aggregate_id': effect.trade.sequence,
+                        'venue_trade_price': str(effect.trade.price), 'observed_at': at.isoformat(),
+                        'late_detection_at': detected.isoformat(), 'execution_evidence': False}
+            if effect.kind == 'ACTIVATE':
+                if effect.price is not None:
+                    rec.entry_activation_price = effect.price
+                    rec.entry_activation_late = effect.late_activation
+                    evidence.update(activation_price=str(effect.price), late=effect.late_activation)
+                self._stage_pending_recommendation_activation(session, rec, {'mode': mode, **evidence}, event_at=at)
+                notify(sequence, 'تفعيل عند لمس الدخول', effect)
+            elif effect.kind == 'INVALIDATE':
+                self._stage_pending_recommendation_invalidation(session, rec, {'mode': mode, **evidence}, event_at=at)
+                notify(sequence, 'إلغاء بالوقف قبل التفعيل', effect, operation='CLOSE')
+            elif effect.kind == 'TARGET':
+                self._stage_recommendation_target(session, rec, effect.target, effect.price, mode,
+                                                  evidence=evidence, event_at=at)
+                notify(sequence, f'إصابة الهدف {effect.target}', effect)
+                amount = Decimal(terms['targets'][effect.target - 1]['close_percent'])
+                if amount > 0:
+                    actual, _, _ = self._stage_recommendation_partial(session, rec, amount, effect.price, mode=mode,
+                                                                       evidence=evidence, event_at=at)
+                    notify(sequence, f'حصة إغلاق مسجلة {actual:g}%', effect, suffix=':partial')
+            else:
+                if effect.kind not in ('STOP', 'FINAL_TARGET'):
+                    raise ValueError('Unrecognized ordered Spot effect')
+                reason = 'SL_HIT' if effect.kind == 'STOP' else 'AUTO_FINAL'
+                self._stage_recommendation_close(session, rec, effect.price, reason=reason, mode=mode,
+                                                 evidence=evidence, event_at=at)
+                notify(sequence, 'إغلاق بالوقف' if effect.kind == 'STOP' else 'إغلاق عند الهدف الأخير', effect,
+                       operation='CLOSE')
+        if rec.status != RecommendationStatusEnum.CLOSED:
+            raise ValueError('Ordered Spot repair requires a terminal plan')
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='VERIFIED_ORDERED_SPOT_RECONCILIATION',
+                                        event_data={'audit_key': key, 'proof_key': replay.key, 'origin_event_id': origin,
+                                                    'eligibility_at': start.isoformat(), 'archives': replay.archives,
+                                                    'late_detection_at': detected.isoformat(), 'execution_evidence': False}))
+        for channel_id, message_id in destinations:
+            self.outbox_service.enqueue_operation(session, rec.id, [channel_id], 'UPDATE', key,
+                                                  payload={'ordered_spot_reply_to': message_id})
+        return {'status': 'STAGED', 'audit_key': key}
 
     # --- Recommendation Updates ---
 
@@ -1278,9 +1392,10 @@ class LifecycleService:
     # --- Event Processors (System) ---
 
     @staticmethod
-    def _stage_recommendation_target(session, rec, index, price, mode, evidence=None):
+    def _stage_recommendation_target(session, rec, index, price, mode, evidence=None, event_at=None):
         session.add(RecommendationEvent(recommendation_id=rec.id, event_type=f'TP{index}_HIT',
-                                        event_data={'price': float(price), 'mode': mode, **(evidence or {})}))
+                                        event_data={'price': float(price), 'mode': mode, **(evidence or {})},
+                                        **({'event_timestamp': event_at} if event_at is not None else {})))
 
     async def process_tp_hit_event(self, item_id: int, target_index: int, price: Decimal):
         # Refuse an unusable trigger price before any write: notify_reply commits the TP event and queues
@@ -2202,11 +2317,12 @@ class LifecycleService:
                                                   payload={'text': f'{item.kind} at {_format_price(item.written_price)}'})
 
     @staticmethod
-    def _stage_pending_recommendation_activation(session: Session, rec: Recommendation, event_data: dict) -> None:
+    def _stage_pending_recommendation_activation(session: Session, rec: Recommendation, event_data: dict, *, event_at=None) -> None:
         """The sole activation transition; callers already hold the locked pending row."""
         rec.status = RecommendationStatusEnum.ACTIVE
-        rec.activated_at = datetime.now(timezone.utc)
-        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ACTIVATED', event_data=event_data))
+        rec.activated_at = event_at if event_at is not None else datetime.now(timezone.utc)
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='ACTIVATED', event_data=event_data,
+                                        **({'event_timestamp': event_at} if event_at is not None else {})))
 
     async def process_activation_event(self, item_id: int, activation_price=None, late: bool = False):
         with session_scope() as s:
@@ -2228,10 +2344,11 @@ class LifecycleService:
             await self._commit_and_dispatch(s, rec, rebuild_alerts=True)
 
     @staticmethod
-    def _stage_pending_recommendation_invalidation(session: Session, rec: Recommendation, event_data: dict) -> None:
+    def _stage_pending_recommendation_invalidation(session: Session, rec: Recommendation, event_data: dict, *, event_at=None) -> None:
         rec.status = RecommendationStatusEnum.CLOSED
-        rec.closed_at = datetime.now(timezone.utc)
-        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='INVALIDATED', event_data=event_data))
+        rec.closed_at = event_at if event_at is not None else datetime.now(timezone.utc)
+        session.add(RecommendationEvent(recommendation_id=rec.id, event_type='INVALIDATED', event_data=event_data,
+                                        **({'event_timestamp': event_at} if event_at is not None else {})))
 
     async def process_invalidation_event(self, item_id: int):
          with session_scope() as s:

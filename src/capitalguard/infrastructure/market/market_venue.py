@@ -62,3 +62,17 @@ def canonical_market(value: Any) -> Any:
     if low == "spot":
         return SPOT
     return value
+
+
+def scalar_spot_cutover_utc():
+    """An explicit stable incident boundary; never choose a new cutoff on restart."""
+    from datetime import datetime, timezone
+
+    raw = os.getenv('ALERT_SCALAR_SPOT_CUTOVER_UTC', '').strip()
+    try:
+        parsed = datetime.strptime(raw, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc) if len(raw) == 20 else None
+    except ValueError:
+        return None
+    if parsed is None or len(raw) != 20 or parsed.tzinfo != timezone.utc:
+        return None
+    return parsed

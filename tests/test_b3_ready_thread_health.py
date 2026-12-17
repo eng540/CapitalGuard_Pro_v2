@@ -13,31 +13,18 @@ from capitalguard.interfaces.api.main import app
 
 
 @pytest.fixture
-def ready_state():
-    saved = {
-        "ready": app.state.ready,
-        "ptb_app": app.state.ptb_app,
-        "services": app.state.services,
-        "runtime_status": app.state.runtime_status,
-        "degraded": set(app.state.degraded_tasks),
-    }
+def ready_state(monkeypatch):
     alert = MagicMock()
     alert.is_running.return_value = True
     alert.last_tick_age_seconds.return_value = 2.5
     alert.symbol_tick_ages.return_value = {"BTCUSDT:Futures": 2.5}
     alert.degraded_symbols.return_value = []
-    app.state.ready = True
-    app.state.ptb_app = MagicMock()
-    app.state.services = {"alert_service": alert}
-    app.state.runtime_status = "ready"
-    app.state.degraded_tasks.clear()
+    alert.scalar_spot_trigger_count.return_value = 0  # known, successful empty Spot coverage
+    for attr, value in {"ready": True, "ptb_app": MagicMock(), "services": {"alert_service": alert},
+                        "runtime_status": "ready", "degraded_tasks": set()}.items():
+        monkeypatch.setattr(app.state, attr, value, raising=False)
+    monkeypatch.delenv("ALERT_SPOT_FEED_ENABLED", raising=False)
     yield alert
-    app.state.ready = saved["ready"]
-    app.state.ptb_app = saved["ptb_app"]
-    app.state.services = saved["services"]
-    app.state.runtime_status = saved["runtime_status"]
-    app.state.degraded_tasks.clear()
-    app.state.degraded_tasks.update(saved["degraded"])
 
 
 def test_ready_200_when_thread_alive(ready_state):

@@ -177,16 +177,16 @@ class TelegramNotifier:
             
         return await self._edit_text(channel_id, message_id, text, keyboard)
 
-    async def post_notification_reply(self, chat_id: int, message_id: int, text: str) -> bool:
-        """True only when Telegram accepted the reply, so the outbox never records a failed reply as SENT."""
+    async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False) -> bool:
+        """Reconciliation requires the original attachment; ordinary replies keep their fallback."""
+        from telegram import ReplyParameters
+
+        if require_reply and (type(message_id) is not int or message_id <= 0):
+            return False
+        options = ({'reply_parameters': ReplyParameters(message_id=message_id, allow_sending_without_reply=False)}
+                   if require_reply else {'reply_to_message_id': message_id, 'allow_sending_without_reply': True})
         try:
-            await self.bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_to_message_id=message_id,
-                parse_mode=ParseMode.HTML,
-                allow_sending_without_reply=True
-            )
+            await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, **options)
             return True
         except Exception as e:
             log.error("Reply failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
