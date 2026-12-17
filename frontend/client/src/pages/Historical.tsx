@@ -5,7 +5,7 @@ import { IntakeBatchView } from "@/components/ForwardResultsInspector";
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
 import { historicalIntakeAttempts } from "@/lib/historical-intake-attempt";
-import { CheckCheck, ClipboardPaste, FileClock, Layers3, ShieldAlert, Upload, RefreshCw } from "lucide-react";
+import { ClipboardPaste, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { historicalSessionPath, readBatchIdFromLocation } from "@/lib/historical-session";
 
@@ -23,6 +23,7 @@ type IntakeItem = {
 };
 
 export type IntakeMode = "PASTE" | "UPLOAD" | "TELEGRAM_EXPORT";
+type IntakeFile = { name: string; text: string; mode: IntakeMode };
 type SourceKind = "TELEGRAM_EXPORT" | "MANUAL_ADMIN_IMPORT";
 
 export function parseIntakeText(value: string, mode: IntakeMode): { sourceKind: SourceKind; items: IntakeItem[] } {
@@ -79,16 +80,27 @@ export function parseIntakeText(value: string, mode: IntakeMode): { sourceKind: 
   return { sourceKind: "MANUAL_ADMIN_IMPORT", items: chunks.map((rawText, index) => ({ itemKey: `item-${index + 1}`, rawText, sourceOriginType: "WEB_PASTE" })) };
 }
 
+export function parseIntakeFiles(files: IntakeFile[]) {
+  const groups = files.map(file => parseIntakeText(file.text, file.mode));
+  const sourceKind: SourceKind = groups.every(group => group.sourceKind === "TELEGRAM_EXPORT") ? "TELEGRAM_EXPORT" : "MANUAL_ADMIN_IMPORT";
+  const items = groups.flatMap((group, index) => group.items.map(item => ({
+    ...item, itemKey: `file${index + 1}:${item.itemKey ?? "item"}`,
+  })));
+  return { sourceKind, items };
+}
+
 export default function Historical() {
   const historical = trpc.capitalguard.historicalWallet.useQuery();
   const [inputMode, setInputMode] = React.useState<IntakeMode>("PASTE");
   const [rawInput, setRawInput] = React.useState("");
+  const [sourceFiles, setSourceFiles] = React.useState<IntakeFile[]>([]);
+  const [sourceUri, setSourceUri] = React.useState("");
   const [batchLabel, setBatchLabel] = React.useState("");
   const [isPartial, setIsPartial] = React.useState(false);
   const [batchId, setBatchId] = React.useState<number | null>(() => readBatchIdFromLocation(typeof window === "undefined" ? "" : window.location.search));
   const selectBatch = React.useCallback((id: number) => {
     setBatchId(id);
-    if (typeof window !== "undefined") window.history.replaceState(null, "", historicalSessionPath(id));
+    if (typeof window !== "undefined") window.history.replaceState(null, "", historicalSessionPath(id, window.location.search, window.location.hash));
   }, []);
   React.useEffect(() => {
     if (typeof window === "undefined") return;
@@ -98,7 +110,7 @@ export default function Historical() {
   }, []);
   const intakeList = trpc.capitalguard.historicalIntakeList.useQuery(undefined, { refetchInterval: 10_000 });
   const account = trpc.auth.me.useQuery(undefined, { retry: false }).data?.openId;
-  const [intakeAttempts] = React.useState(() => historicalIntakeAttempts("historical"));
+  const [intakeAttempts] = React.useState(() => historicalIntakeAttempts());
   const accountNow = React.useRef(account);
   accountNow.current = account;
   const pending = React.useRef(false);
@@ -108,11 +120,22 @@ export default function Historical() {
   const rows = historical.data?.items ?? [];
   const intakeBatch = intake.isLoading || intake.isError ? undefined : intake.data?.batch;
 
-  const handleFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    setRawInput(await file.text());
-    setInputMode(file.name.toLowerCase().endsWith(".json") ? "TELEGRAM_EXPORT" : "UPLOAD");
+  const loadFiles = async (files: FileList | undefined | null) => {
+    if (!files?.length) return;
+    if (Array.from(files).reduce((sum, file) => sum + file.size, 0) >= 4 * 1024 * 1024) {
+      toast.error("حجم الملفات أكبر من حد الاستقبال. اختر ملفات أصغر.");
+      return;
+    }
+    try {
+      const values = await Promise.all(Array.from(files, async file => ({ name: file.name, text: await file.text(),
+        mode: (file.name.toLowerCase().endsWith(".json") ? "TELEGRAM_EXPORT" : "UPLOAD") as IntakeMode })));
+      if (values.some(value => !value.text.trim())) throw new Error("empty file");
+      setRawInput(values.length === 1 ? values[0].text : "");
+      setInputMode(values.length === 1 ? values[0].mode : "UPLOAD");
+      setSourceFiles(values.length === 1 ? [] : values);
+    } catch {
+      toast.error("تعذرت قراءة الملفات أو كان أحدها فارغًا. لم يُرسل أي محتوى.");
+    }
   };
 
   const submitIntake = async (event: React.FormEvent) => {
@@ -120,7 +143,11 @@ export default function Historical() {
     if (!account || pending.current) return;
     pending.current = true;
     try {
-      const { sourceKind, items } = parseIntakeText(rawInput, inputMode);
+      const { sourceKind, items: parsed } = sourceFiles.length ? parseIntakeFiles(sourceFiles) : parseIntakeText(rawInput, inputMode);
+      const link = sourceUri.trim();
+      // A manually supplied source link is metadata, not evidence of verification.
+      const items = link ? parsed.map(item => item.sourceUri ? item : { ...item, sourceUri: link,
+        sourceOriginType: item.sourceOriginType === "TELEGRAM_EXPORT" ? item.sourceOriginType : "WEB_LINK" }) : parsed;
       const payload = { sourceKind, inputMode, items, isPartial, batchLabel: batchLabel.trim() || undefined };
       const { slot, key } = await intakeAttempts.prepare(account, payload);
       if (accountNow.current !== account) return;
@@ -143,21 +170,22 @@ export default function Historical() {
     }
   };
 
-  return <DashboardLayout><div dir="rtl" className="mx-auto max-w-[1380px]">
-    <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">Historical Intelligence</p><h1 className="text-3xl font-semibold">الزمن ليس ملاحظة. إنه محرك القرار.</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">أدخل رسالة واحدة أو رسائل متعددة أو دفعة كاملة. يحتفظ النظام بمصدر كل عنصر وترتيبه وحالته، ثم يمرره إلى التحليل والمراجعة التاريخية دون إنشاء توصية أو صفقة حية.</p></div>
-    <div className="grid gap-4 md:grid-cols-3"><Mini icon={<FileClock/>} title="Temporal Router" detail="يفصل Live وHistorical وفق عمر المصدر وصلاحية السعر."/><Mini icon={<Layers3/>} title="Batch 1..N" detail="يحافظ على هوية كل رسالة وترتيبها وحالتها داخل الدفعة."/><Mini icon={<ShieldAlert/>} title="Financial Reconciliation" detail="يحجز تضارب PnL أو ترتيب الأحداث للمراجعة."/><Mini icon={<CheckCheck/>} title="Owner Review" detail="الاعتماد الصريح يسبق Evidence Ingestion دائمًا."/></div>
+  return <DashboardLayout><div dir="rtl" className="mx-auto min-w-0 max-w-[1380px]">
+    <div className="mb-8"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-violet-300">استقبال وتحليل ومراجعة</p><h1 className="text-3xl font-semibold">التدقيق التاريخي</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">ألصق رسالة أو ارفع ملفًا. يعرض Core ما استلمه واستخرجه وما يحتاج إلى مراجعة، دون إنشاء توصية أو صفقة حية. استقبال الصور عبر Telegram.</p></div>
 
     <section className="mt-6 rounded-3xl border border-cyan-400/20 bg-cyan-400/[.035] p-5">
-      <SectionTitle eyebrow="Historical Intake · 1..N" title="استقبال وتحليل المحتوى" action={<span className="text-xs text-cyan-200">لا توصية حية · لا UserTrade</span>}/>
-      <form onSubmit={submitIntake} className="mt-4 space-y-4">
+      <SectionTitle eyebrow="مدخل واحد" title="استقبال وتحليل المحتوى" action={<span className="text-xs text-cyan-200">لا توصية حية · لا UserTrade</span>}/>
+      <form onSubmit={submitIntake} onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); void loadFiles(event.dataTransfer.files); }} className="mt-4 space-y-4">
         <div className="grid gap-3 md:grid-cols-[180px_1fr_180px]">
           <label className="text-sm text-muted-foreground">نوع الإدخال<select value={inputMode} onChange={event => setInputMode(event.target.value as IntakeMode)} className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"><option value="PASTE">لصق نص</option><option value="UPLOAD">رفع ملف نصي/JSON</option><option value="TELEGRAM_EXPORT">Telegram Export</option></select></label>
           <label className="text-sm text-muted-foreground">اسم الدفعة (اختياري)<input value={batchLabel} onChange={event => setBatchLabel(event.target.value)} placeholder="مثال: قناة يناير 2025" className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"/></label>
           <label className="flex items-end gap-2 pb-2 text-sm text-muted-foreground"><input type="checkbox" checked={isPartial} onChange={event => setIsPartial(event.target.checked)} className="h-4 w-4"/> دفعة جزئية</label>
         </div>
-        <div className="flex flex-wrap gap-2"><label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground hover:border-cyan-300/40"><Upload className="h-4 w-4"/> اختيار ملف<input type="file" accept=".txt,.json,.csv" onChange={handleFile} className="hidden"/></label><span className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground"><ClipboardPaste className="h-4 w-4"/> للرسائل المتعددة استخدم فاصلًا مستقلًا: ---</span></div>
-        <textarea value={rawInput} onChange={event => setRawInput(event.target.value)} rows={9} placeholder={'ألصق رسالة واحدة، أو افصل الرسائل المتعددة بسطر --- مستقل.\n\nمثال:\n#BTCUSDT LONG\nEntry: 100\nSL: 95\nTP1: 105\n---\nUpdate: move stop to entry 100'} className="w-full rounded-2xl border border-white/10 bg-slate-950/80 p-4 font-mono text-sm leading-6 text-foreground outline-none ring-cyan-300/40 focus:ring-2"/>
-        <div className="flex flex-wrap items-center gap-3"><Button type="submit" disabled={!account || createIntake.isPending || !rawInput.trim()} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : "استقبال وتحليل المحتوى"}</Button><span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
+        <div className="flex flex-wrap gap-2"><label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground hover:border-cyan-300/40"><Upload className="h-4 w-4"/> اختيار ملفات<input type="file" accept=".txt,.json,.csv" multiple onChange={event => { void loadFiles(event.target.files); }} className="hidden"/></label><span className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-muted-foreground"><ClipboardPaste className="h-4 w-4"/> للرسائل المتعددة استخدم فاصلًا مستقلًا: ---</span></div>
+        <label className="block text-sm text-muted-foreground">رابط المصدر (اختياري، للتوثيق فقط)<input maxLength={500} value={sourceUri} onChange={event => setSourceUri(event.target.value)} placeholder="https://t.me/…" className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-foreground"/></label>
+        {sourceFiles.length > 0 && <div className="rounded-xl border border-white/10 p-3 text-sm"><p>ملفات الدفعة</p><ol className="ms-5 list-decimal">{sourceFiles.map((file, index) => <li key={`${file.name}:${index}`}><bdi>{file.name}</bdi></li>)}</ol><Button type="button" variant="ghost" onClick={() => { setSourceFiles([]); setInputMode("PASTE"); }}>إزالة الملفات</Button></div>}
+        {sourceFiles.length === 0 && <textarea aria-label="نص المحتوى" value={rawInput} onChange={event => setRawInput(event.target.value)} rows={9} placeholder={'ألصق رسالة واحدة، أو افصل الرسائل المتعددة بسطر --- مستقل.\n\nمثال:\n#BTCUSDT LONG\nEntry: 100\nSL: 95\nTP1: 105\n---\nUpdate: move stop to entry 100'} className="w-full rounded-2xl border border-white/10 bg-slate-950/80 p-4 font-mono text-sm leading-6 text-foreground outline-none ring-cyan-300/40 focus:ring-2"/>}
+        <div className="flex flex-wrap items-center gap-3"><Button type="submit" disabled={!account || createIntake.isPending || (!sourceFiles.length && !rawInput.trim())} className="bg-cyan-400 text-slate-950 hover:bg-cyan-300">{createIntake.isPending ? "جارٍ استقبال الدفعة…" : "استقبال وتحليل المحتوى"}</Button><span className="text-xs text-muted-foreground">يمكن أن تحتوي الدفعة على عنصر واحد أو حتى 5000 عنصر.</span></div>
       </form>
       {batchId !== null && intake.isLoading ? <p className="mt-5 rounded-2xl border border-cyan-400/15 bg-cyan-400/[.035] p-4 text-sm text-cyan-100">جارٍ تحميل جلسة الدفعة من Core…</p> : null}
       {batchId !== null && intake.isError ? <p className="mt-5 rounded-2xl border border-rose-400/20 bg-rose-400/[.05] p-4 text-sm text-rose-100">تعذر تحميل هذه الجلسة من Core؛ لم تُعرض بيانات قديمة أو بديلة.</p> : null}
@@ -170,4 +198,3 @@ export default function Historical() {
 }
 
 function HistoryCard({ record }: { record: { public_ref: string; asset: string | null; side: string | null; status: string; trust_tier: string; eligible_for_ranking: boolean; decision_timestamp: string | null } }) { return <article className="rounded-2xl border border-white/7 bg-white/[.025] p-4"><div className="flex items-start justify-between gap-3"><div><p className="font-mono text-[11px] text-violet-200">{record.public_ref}</p><p className="mt-1 text-sm font-medium">{record.asset ?? "—"} · {record.side ?? "—"}</p></div><StatusPill value={record.status}/></div><div className="mt-3 flex flex-wrap gap-2"><StatusPill value={record.trust_tier}/><span className="text-xs text-muted-foreground">{record.eligible_for_ranking ? "مؤهل للترتيب" : "غير مؤهل"}</span></div></article>; }
-function Mini({ icon, title, detail }: { icon: React.ReactNode; title: string; detail: string }) { return <div className="rounded-2xl border border-white/8 bg-card/70 p-5"><span className="inline-flex rounded-xl bg-violet-400/10 p-2 text-violet-300">{icon}</span><h3 className="mt-4 font-semibold">{title}</h3><p className="mt-2 text-xs leading-5 text-muted-foreground">{detail}</p></div>; }

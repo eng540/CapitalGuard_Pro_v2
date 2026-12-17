@@ -4,7 +4,6 @@ import { webResourceLimits, withRpcPermit } from "./_core/resource-limits";
 import { randomUUID } from "node:crypto";
 import { getWebUserCount } from "./db";
 import { adminProcedure, analystProcedure, ownUserTradeProcedure, protectedProcedure, router, traderProcedure } from "./_core/trpc";
-import { analyzeForwardText, smartAnalysisInput } from "./smart-analysis";
 import {   coreCancelPendingUserTrade, coreCloseUserTrade, coreConfirmAnalystRecommendation, coreCreateHistoricalIntake, coreCorrectHistoricalItem, coreGetAnalystAssets, coreGetAnalystDashboard, coreGetSignalDiscovery, coreListHistoricalIntake, coreGetHistoricalIntakeReport, coreGetAnalystPublicationChannels, coreGetAnalystRecommendationPublication, coreGetAnalysts, coreGetHistoricalIntake, coreGetHistoricalTrustQuality, coreGetHistoricalTrustReadiness, coreGetOperationsFeed, coreGetPrice, coreGetR5Readiness, coreGetSignal, coreGetTraderHistorical, coreGetTraderReadModel, coreGetTraderRecommendationDetail, coreGetTraderRecommendationPaperProof, coreGetTraderRecommendations, coreIngestHistoricalEvidence, coreListOwnerReviewBatches, coreMoveUserTradeStopToBreakeven, corePartialCloseUserTrade, corePreviewAnalystRecommendation, corePreviewHistoricalBatchReview, coreReplayHistoricalSignalFromBinance, coreReplayReviewedBatchFromBinance, coreRetryHistoricalReplay, coreReviewHistoricalBatch, coreUpdatePendingUserTradeEntry, probeCoreHealth } from "./core-adapter";
 import { coreAssignAnalyst, coreReadRecommendationAttempt, coreReadWorkspaceRole, HISTORICAL_INTAKE_KEY_REQUIRED } from "./core-adapter";
 import type { CoreAnalystReadModel } from "./core-adapter";
@@ -207,12 +206,6 @@ export const capitalguardRouter = router({
   historicalIntakeReport: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntakeReport(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
   historicalIntakeDetail: analystProcedure.input(z.object({ batchId: z.number().int().positive() })).query(({ ctx, input }) => coreGetHistoricalIntake(input.batchId, telegramIdFromWebSession(ctx.user.openId))),
     retryHistoricalReplay: adminProcedure.input(z.object({ receiptId: z.number().int().positive() })).mutation(({ ctx, input }) => coreRetryHistoricalReplay({ actorTelegramId: telegramIdFromWebSession(ctx.user.openId), receiptId: input.receiptId, idempotencyKey: randomUUID() })),
-  smartAnalyze: analystProcedure.input(smartAnalysisInput).mutation(({ ctx, input }) =>
-    withRpcPermit(ctx.limits ?? webResourceLimits, "analysis", ctx.user.openId, ctx.res, async () => {
-      const { role } = await coreReadWorkspaceRole(telegramIdFromWebSession(ctx.user.openId));
-      if (role !== "analyst" && role !== "admin") throw new TRPCError({ code: "FORBIDDEN", message: "Current Core historical-audit authority required." });
-      return analyzeForwardText(input.text);
-    })),
   core: router({
     health: protectedProcedure.query(() => probeCoreHealth()),
     price: protectedProcedure.input(z.object({ symbol: z.string().trim().min(3).max(24).regex(/^[A-Z0-9]+$/), market: z.enum(["Spot", "Futures"]).optional() })).query(({ input }) => coreGetPrice(input.symbol, undefined, undefined, input.market)),

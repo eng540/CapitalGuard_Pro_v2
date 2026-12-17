@@ -3,25 +3,25 @@ import { describe, expect, it } from "vitest";
 import { clientNetworkKey, createWebResourceLimits, readBoundedBody } from "./resource-limits";
 
 describe("per-process resource admission", () => {
-  it("keeps per-identity and per-worker analysis budgets, and releases in-flight slots", () => {
+  it("keeps per-identity and per-worker intake budgets, and releases in-flight slots", () => {
     let time = 0;
     const limits = createWebResourceLimits(() => time);
-    const active = limits.enter("analysis", "fixture-a");
+    const active = limits.enter("intake", "fixture-a");
     expect(active).toHaveProperty("release");
-    expect(limits.enter("analysis", "fixture-a")).toEqual({ retryAfter: 3 });
-    const others = ["b", "c", "d"].map(key => limits.enter("analysis", key));
+    expect(limits.enter("intake", "fixture-a")).toEqual({ retryAfter: 3 });
+    const others = ["b", "c", "d"].map(key => limits.enter("intake", key));
     expect(others.every(permit => "release" in permit)).toBe(true);
-    expect(limits.enter("analysis", "fixture-e")).toEqual({ retryAfter: 3 });
+    expect(limits.enter("intake", "fixture-e")).toEqual({ retryAfter: 3 });
     for (const permit of [active, ...others]) if ("release" in permit) { permit.release(); permit.release(); }
-    for (let n = 0; n < 5; n++) {
-      const permit = limits.enter("analysis", "fixture-a");
+    for (let n = 0; n < 3; n++) {
+      const permit = limits.enter("intake", "fixture-a");
       expect(permit).toHaveProperty("release");
       if ("release" in permit) permit.release();
     }
-    expect(limits.enter("analysis", "fixture-a")).toEqual({ retryAfter: 60 });
-    expect(limits.enter("intake", "fixture-a")).toHaveProperty("release");
+    expect(limits.enter("intake", "fixture-a")).toEqual({ retryAfter: 60 });
+    expect(limits.enter("rpcMutation", "fixture-a")).toHaveProperty("release");
     time = 60_001;
-    expect(limits.enter("analysis", "fixture-a")).toHaveProperty("release");
+    expect(limits.enter("intake", "fixture-a")).toHaveProperty("release");
   });
 
   it("has a worker-wide login budget even across distinct addresses", () => {

@@ -1,7 +1,7 @@
-/** Same-tab retry memory for one outstanding submission per authenticated account and form.
+/** Same-tab retry memory for one outstanding submission per authenticated account.
  * No raw form data or account identifier is persisted; nothing is submitted on load.
  */
-export function historicalIntakeAttempts(form: "historical" | "smart-dropzone") {
+export function historicalIntakeAttempts() {
   type Attempt = { fingerprint: string; key: string };
   // Only failed persistence needs a fallback. If storage was readable, remember
   // the value we failed to replace and defer to any newer value from another form instance.
@@ -33,13 +33,18 @@ export function historicalIntakeAttempts(form: "historical" | "smart-dropzone") 
         digest(JSON.stringify(["historical-intake-account-v1", account])),
         digest(JSON.stringify(["historical-intake-payload-v1", account, payload])),
       ]);
-      const slot = `cg:historical-intake:v1:${form}:${owner}`;
+      const slot = `cg:historical-intake:v1:historical:${owner}`;
+      const legacySlot = `cg:historical-intake:v1:smart-dropzone:${owner}`;
       const raw = stored(slot);
       const local = fallback.get(slot);
       const useLocal = local && (raw === undefined || raw === local.prior);
       if (!useLocal) fallback.delete(slot);
       const last = useLocal ? local.attempt : parse(raw);
       if (last?.fingerprint === fingerprint) return { slot, key: last.key };
+      // Retry an unresolved Radar submission with its original key when the same
+      // content is supplied through the unified form after deployment.
+      const legacy = parse(stored(legacySlot));
+      if (legacy?.fingerprint === fingerprint) return { slot: legacySlot, key: legacy.key };
       const attempt = { fingerprint, key: crypto.randomUUID() };
       try {
         window.sessionStorage.setItem(slot, JSON.stringify(attempt));

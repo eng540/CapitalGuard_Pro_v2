@@ -1,33 +1,39 @@
+import React, { lazy, Suspense } from "react";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/NotFound";
-import { Route, Switch } from "wouter";
+import { Redirect, Route, Switch, useSearch } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import TmaBridge from "./components/TmaBridge";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import Home from "./pages/Home";
-import Workspace from "./pages/Workspace";
-import Recommendations from "./pages/Recommendations";
-import Historical from "./pages/Historical";
-import Admin from "./pages/Admin";
-import SmartDropzone from "./pages/SmartDropzone";
-import AnalystWorkspace from "./pages/AnalystWorkspace";
 import { WorkspaceAccess } from "./components/WorkspaceAccess";
 
+const Workspace = lazy(() => import("./pages/Workspace"));
+const Recommendations = lazy(() => import("./pages/Recommendations"));
+const Historical = lazy(() => import("./pages/Historical"));
+const Admin = lazy(() => import("./pages/Admin"));
+const AnalystWorkspace = lazy(() => import("./pages/AnalystWorkspace"));
+
+function HistoricalAlias() {
+  const query = useSearch();
+  const hash = typeof window === "undefined" ? "" : window.location.hash;
+  return <Redirect to={`/historical${query ? `?${query}` : ""}${hash}`} replace />;
+}
+
 function Router() {
-  // make sure to consider if you need authentication for certain routes
   return (
     <Switch>
       <Route path={"/"} component={Home} />
       <Route path="/app"><WorkspaceAccess destination="positions"><Workspace /></WorkspaceAccess></Route>
-      <Route path="/radar"><WorkspaceAccess destination="audit"><SmartDropzone /></WorkspaceAccess></Route>
+      <Route path="/radar" component={HistoricalAlias} />
       <Route path="/portfolio"><WorkspaceAccess destination="positions"><Workspace /></WorkspaceAccess></Route>
       <Route path="/studio"><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
       <Route path="/recommendations"><WorkspaceAccess destination="positions"><Recommendations /></WorkspaceAccess></Route>
       <Route path="/analyst/workspace"><WorkspaceAccess destination="create"><AnalystWorkspace /></WorkspaceAccess></Route>
       <Route path="/historical"><WorkspaceAccess destination="audit"><Historical /></WorkspaceAccess></Route>
       <Route path="/admin"><WorkspaceAccess destination="operations"><Admin /></WorkspaceAccess></Route>
-      <Route path="/smart"><WorkspaceAccess destination="audit"><SmartDropzone /></WorkspaceAccess></Route>
+      <Route path="/smart" component={HistoricalAlias} />
       <Route path={"/404"} component={NotFound} />
       {/* Final fallback route */}
       <Route component={NotFound} />
@@ -50,7 +56,7 @@ function App() {
         <TooltipProvider>
           <TmaBridge />
           <Toaster />
-          <Router />
+          <Suspense fallback={<main dir="rtl" role="status" className="p-6">جارٍ تحميل الصفحة…</main>}><Router /></Suspense>
         </TooltipProvider>
       </ThemeProvider>
     </ErrorBoundary>

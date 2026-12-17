@@ -16,13 +16,13 @@ describe("Web client transport", () => {
         idempotencyKey: "1a000000-0000-4000-8000-000000000001",
         sourceKind: "MANUAL_ADMIN_IMPORT", inputMode: "PASTE", items: [{ rawText: "Fixture intake" }],
       }),
-      client.capitalguard.smartAnalyze.mutate({text:"ordinary analysis fixture"}),
+      client.capitalguard.trader.cancelPendingUserTrade.mutate({ publicRef: "T-001", idempotencyKey: "1a000000-0000-4000-8000-000000000002" }),
       client.auth.logout.mutate(),
     ]);
     expect(mockFetch).toHaveBeenCalledTimes(2);
     const [intake, ordinary] = mockFetch.mock.calls;
     expect(intake[0]).toBe("https://fixture.example/api/trpc/capitalguard.historicalIntake");
-    expect(ordinary[0]).toBe("https://fixture.example/api/trpc/capitalguard.smartAnalyze,auth.logout?batch=1");
+    expect(ordinary[0]).toBe("https://fixture.example/api/trpc/capitalguard.trader.cancelPendingUserTrade,auth.logout?batch=1");
     expect(mockFetch.mock.calls.every(([, init]) => init?.credentials === "include")).toBe(true);
   });
 });

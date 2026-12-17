@@ -1,10 +1,11 @@
 import React from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let historicalState: Record<string, unknown>;
 let intakeListState: Record<string, unknown>;
 let intakeDetailState: Record<string, unknown>;
+const submit = vi.fn();
 let intakeReportState: Record<string, unknown>;
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
@@ -17,14 +18,14 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("@/lib/trpc", () => ({ trpc: { auth: { me: { useQuery: () => ({ data: { openId: "fixture-owner" } }) } }, capitalguard: {
   historicalWallet: { useQuery: () => historicalState },
   historicalIntakeList: { useQuery: () => intakeListState },
-  historicalIntake: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
+  historicalIntake: { useMutation: () => ({ isPending: false, mutateAsync: submit }) },
   historicalCorrectItem: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
   historicalIntakeDetail: { useQuery: () => intakeDetailState },
   historicalIntakeReport: { useQuery: () => intakeReportState },
   retryHistoricalReplay: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
 } } }));
 
-import Historical, { parseIntakeText } from "./Historical";
+import Historical, { parseIntakeFiles, parseIntakeText } from "./Historical";
 import { IntakeBatchView } from "@/components/ForwardResultsInspector";
 import { historicalSessionPath, readBatchIdFromLocation } from "@/lib/historical-session";
 
@@ -32,6 +33,10 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
   afterEach(() => cleanup());
 
   beforeEach(() => {
+    submit.mockReset();
+    submit.mockResolvedValue({ batch: { id: 42, ref: "W5-42", result_status: "NO_CHANGE" } });
+    sessionStorage.clear();
+    window.history.replaceState(null, "", "/historical");
     historicalState = { isLoading: false, isError: false, data: { as_of: "2026-08-23T00:00:00Z", items: [] } };
     intakeListState = { isLoading: false, isError: false, data: { batches: [] } };
     intakeDetailState = { isLoading: false, isError: false, data: undefined };
@@ -72,6 +77,35 @@ describe("Historical R4.1 Core read model and 1..N intake", () => {
     expect(readBatchIdFromLocation("?batch=4.2")).toBeNull();
     expect(readBatchIdFromLocation("?batch=abc")).toBeNull();
     expect(historicalSessionPath(42)).toBe("/historical?batch=42");
+    expect(historicalSessionPath(42, "?keep=source&batch=11", "#intake")).toBe("/historical?keep=source&batch=42#intake");
+  });
+
+  it("uses one keyed submission, preserves optional source details, and opens the returned batch", async () => {
+    window.history.replaceState(null, "", "/historical?keep=source#intake");
+    const refetch = vi.fn();
+    intakeListState.refetch = refetch;
+    render(<Historical />);
+    fireEvent.change(screen.getByRole("textbox", { name: "نص المحتوى" }), { target: { value: "Fixture message" } });
+    fireEvent.change(screen.getByRole("textbox", { name: /رابط المصدر/ }), { target: { value: "https://t.me/fixture/7" } });
+    const submitButton = screen.getByRole("button", { name: "استقبال وتحليل المحتوى" });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton);
+    await waitFor(() => expect(window.location.search).toContain("batch=42"));
+    expect(window.location.search).toContain("keep=source");
+    expect(window.location.hash).toBe("#intake");
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ idempotencyKey: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      items: [expect.objectContaining({ rawText: "Fixture message", sourceUri: "https://t.me/fixture/7", sourceOriginType: "WEB_LINK" })] }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads separate Telegram exports without combining them into invalid JSON or colliding item keys", () => {
+    const result = parseIntakeFiles([1, 2].map(n => ({ name: `${n}.json`, mode: "TELEGRAM_EXPORT",
+      text: JSON.stringify({ id: -100 - n, messages: [{ id: 4, text: `fixture ${n}` }] }) })));
+    expect(result.sourceKind).toBe("TELEGRAM_EXPORT");
+    expect(result.items.map(({ itemKey, sourceChatId, sourceMessageId }) => [itemKey, sourceChatId, sourceMessageId])).toEqual([
+      ["file1:4", -101, 4], ["file2:4", -102, 4],
+    ]);
   });
 
   it("maps one message, separated multiple messages, and Telegram export to one 1..N contract", () => {

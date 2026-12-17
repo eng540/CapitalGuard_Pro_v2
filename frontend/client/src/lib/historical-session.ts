@@ -5,6 +5,8 @@ export function readBatchIdFromLocation(search: string): number | null {
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-export function historicalSessionPath(batchId: number): string {
-  return `/historical?batch=${encodeURIComponent(String(batchId))}`;
+export function historicalSessionPath(batchId: number, search = "", hash = ""): string {
+  const params = new URLSearchParams(search);
+  params.set("batch", String(batchId));
+  return `/historical?${params.toString()}${hash}`;
 }
