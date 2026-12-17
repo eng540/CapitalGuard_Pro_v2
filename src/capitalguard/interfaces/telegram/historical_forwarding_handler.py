@@ -6,6 +6,7 @@ import threading
 import logging
 import os
 import re
+from functools import wraps
 from html import escape
 from collections import Counter
 from contextlib import contextmanager
@@ -59,8 +60,8 @@ from capitalguard.infrastructure.db.models import (
     UserTradeStatusEnum,
     UserType,
 )
-from capitalguard.infrastructure.db.repository import ParsingRepository
-from capitalguard.infrastructure.db.uow import queue_telegram_after_commit, session_scope, uow_transaction
+from capitalguard.infrastructure.db.repository import ParsingRepository, UserRepository
+from capitalguard.infrastructure.db.uow import independent_read_session, queue_telegram_after_commit, session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
 from capitalguard.interfaces.telegram.handler_flow import consumes_update
@@ -2871,36 +2872,38 @@ async def historical_channels_cmd(update: Update, context: ContextTypes.DEFAULT_
     await update.message.reply_text("\n".join(lines))
 
 
-@uow_transaction
-@require_active_user
-async def historical_forward_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
-    """Read the current or requested batch without changing its state."""
-    if not update.message or not db_user:
-        if update.message:
-            await update.message.reply_text("🚫 An active account is required to inspect historical status.")
+async def historical_forward_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Read the current or requested batch without creating accounts or changing state."""
+    if not update.message:
         return
-
+    actor = update.effective_user
+    if actor is None or getattr(update.effective_chat, "type", None) != "private":
+        await update.message.reply_text("⚠️ Historical batch unavailable in this chat.")
+        return
     args = context.args or []
     if args:
-        if len(args) != 1 or not args[0].isascii() or not args[0].isdecimal() or not 0 < int(args[0]) < 2**31:
+        # Bound the lexical input before converting to a PostgreSQL INTEGER ID.
+        if len(args) != 1 or not re.fullmatch(r"[1-9][0-9]{0,9}", args[0]) or int(args[0]) >= 2**31:
             await update.message.reply_text("Usage: /historical_forward_status [batch_id]")
             return
         batch_id = int(args[0])
     else:
         batch_id = context.user_data.get(BATCH_KEY) or context.user_data.get(AUTO_BATCH_KEY)
-    if not batch_id:
-        await update.message.reply_text(
-            "ℹ️ No historical forwarding batch is active.\n"
-            "Forward any channel message here to start automatic historical intake."
-        )
-        return
-    batch = db_session.get(HistoricalImportBatch, batch_id)
-    if (not batch or getattr(update.effective_chat, "type", None) != "private" or
-            (batch.requested_by_user_id != db_user.id and not _is_admin_private_user(update))):
-        await update.message.reply_text("⚠️ Historical batch unavailable in this chat.")
-        return
-    view = _batch_review_view(db_session, batch)
-    await update.message.reply_text(view.text, parse_mode="HTML")
+    with independent_read_session() as session:
+        db_user = UserRepository(session).find_by_telegram_id(actor.id)
+        if db_user is None or not db_user.is_active:
+            text, parse_mode = "🚫 An existing active account is required to inspect historical status.", None
+        elif not batch_id:
+            text = ("ℹ️ No historical forwarding batch is active.\n"
+                    "Forward any channel message here to start automatic historical intake.")
+            parse_mode = None
+        else:
+            batch = session.get(HistoricalImportBatch, batch_id)
+            if batch is None or (batch.requested_by_user_id != db_user.id and not _is_admin_private_user(update)):
+                text, parse_mode = "⚠️ Historical batch unavailable in this chat.", None
+            else:
+                text, parse_mode = _batch_review_view(session, batch).text, "HTML"
+    await update.message.reply_text(text, parse_mode=parse_mode)
 
 
 @uow_transaction
@@ -3049,6 +3052,19 @@ async def historical_forward_message_handler(update: Update, context: ContextTyp
     return ConversationHandler.END if single else STAGING
 
 
+def _private_directed_finish(fn):
+    @wraps(fn)
+    async def guarded(update, context, *args, **kwargs):
+        if getattr(update.effective_chat, "type", None) != "private":
+            if update.message:
+                await update.message.reply_text("🚫 Historical batch finish is available only in a private chat.")
+            return ConversationHandler.END
+        return await fn(update, context, *args, **kwargs)
+
+    return guarded
+
+
+@_private_directed_finish
 @uow_transaction
 @require_active_user
 async def historical_forward_finish_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):

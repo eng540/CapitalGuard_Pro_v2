@@ -792,10 +792,16 @@ def _c_contract_lines(contract: Mapping[str, Any]) -> list[str]:
         lines.append(
             f"نسبة الفوز: {_text(measurable.get('win_rate_pct'))}% من {_text(measurable.get('count'))} مغلقة مقاسة"
         )
-    else:
+    elif not inputs.get("reconciled"):
+        lines.append("لا تُعرض نسبة فوز: لم يتطابق تصنيف المدخلات مع عدد المستلمة.")
+    elif not measurable.get("count"):
+        lines.append("لا تُعرض نسبة فوز: لا نتائج مغلقة مقاسة.")
+    elif measurable["count"] < (eligibility.get("min_sample") or 1):
         lines.append(
             f"لا تُعرض نسبة فوز: المقاسة {_text(measurable.get('count'))} دون الحد المعتمد {_text(eligibility.get('min_sample'))}"
         )
+    else:
+        lines.append("لا تُعرض نسبة فوز: النسبة غير متاحة من العقد.")
     if not_measurable:
         # Reason codes are internal vocabulary: the user sees the Arabic name, never the code.
         reasons = " · ".join(f"{_c_reason_ar(k)}: {_text(v)}" for k, v in sorted(not_measurable.items()))
