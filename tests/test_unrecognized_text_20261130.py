@@ -123,7 +123,7 @@ def test_registered_last_in_the_real_app_without_changing_other_groups():
         return {g: len(h) for g, h in app.handlers.items()}
 
     real = groups(True)
-    assert real.get(-1) == 1 and real.get(3) == 2
+    assert real.get(-1) == 1 and real.get(3) == 3
     assert max(g for g in real) == 3 and min(g for g in real) == -1
     assert real.get(2) == 1 and real.get(0, 0) > 5 and real.get(1, 0) >= 2
 

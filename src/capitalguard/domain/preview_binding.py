@@ -45,14 +45,17 @@ _PRICE = re.compile(r"[0-9]{1,24}(?:\.[0-9]{1,24})?")
 
 
 DEFAULT_MARKET_SLIPPAGE_PCT = '0.10'
+MIN_MARKET_SLIPPAGE_PCT = Decimal('0.01')
+MAX_MARKET_SLIPPAGE_PCT = Decimal('1.00')
+MARKET_SLIPPAGE_INPUT_ERROR = 'الانزلاق المسموح: أدخل نسبة بين 0.01% و1.00%، شاملة الطرفين، حتى ست منازل عشرية.'
 _SLIPPAGE = re.compile(r'[0-9]{1,2}(?:\.[0-9]{1,6})?', re.ASCII)
 
 
 def market_slippage_pct(raw=None) -> str:
     if raw is None:
         return DEFAULT_MARKET_SLIPPAGE_PCT
-    if not isinstance(raw, str) or not _SLIPPAGE.fullmatch(raw) or not 0 <= Decimal(raw) < 100:
-        raise PreviewBindingError('الانزلاق المسموح: أدخل نسبة من 0 إلى أقل من 100%، حتى ست منازل عشرية.')
+    if not isinstance(raw, str) or not _SLIPPAGE.fullmatch(raw) or not MIN_MARKET_SLIPPAGE_PCT <= Decimal(raw) <= MAX_MARKET_SLIPPAGE_PCT:
+        raise PreviewBindingError(MARKET_SLIPPAGE_INPUT_ERROR)
     value = format(Decimal(raw), 'f')
     if '.' in value:
         value = value.rstrip('0').rstrip('.')
@@ -77,6 +80,11 @@ def market_review_terms(raw, entry: Decimal, side: str, stop: Decimal, targets: 
         else:
             raise PreviewBindingError('نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.')
         return pct, lower, upper, format(ratio.quantize(Decimal('.0001')), 'f')
+
+
+def price_in_market_review_band(price: Decimal, lower: Decimal, upper: Decimal) -> bool:
+    """Both quoted slippage boundaries are accepted; stops and targets never are."""
+    return lower <= price <= upper
 
 
 def market_outside_review_message(reviewed, current, pct):

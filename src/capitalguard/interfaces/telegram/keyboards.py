@@ -622,7 +622,7 @@ def main_creation_keyboard(*, private: bool = False) -> InlineKeyboardMarkup:
     """The private primary entry is the same signed visual composer as the Web."""
     visual = market_composer_button(private=private)
     if visual:
-        return InlineKeyboardMarkup([[visual], [InlineKeyboardButton('نص اختياري للمحترفين', callback_data='method_text')]])
+        return InlineKeyboardMarkup([[visual], [InlineKeyboardButton('إنشاء توصية من نص (اختياري)', callback_data='method_text')]])
     # Non-private callers never get a signed launcher. Existing restricted text states remain addressable.
     return InlineKeyboardMarkup([
         [InlineKeyboardButton('منشئ نصي اختياري', callback_data='method_interactive')],

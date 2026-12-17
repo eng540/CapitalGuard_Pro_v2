@@ -649,7 +649,7 @@ class CreationService:
         if order_type == OrderTypeEnum.MARKET:
             from capitalguard.config import settings
             from capitalguard.domain.preview_binding import (PreviewBindingError, exact_price_delta,
-                market_review_terms, market_outside_review_message, recommendation_content_hash, verify_preview_token)
+                market_review_terms, price_in_market_review_band, market_outside_review_message, recommendation_content_hash, verify_preview_token)
             if not (isinstance(_web_venue_market_quote, CardObservedQuote) and
                     isinstance(_web_market_confirmation_quote, CardObservedQuote) and _signed_market_preview_token):
                 raise RecommendationValidationError('MARKET requires a reviewed venue price. Use LIMIT for an explicitly entered price.')
@@ -672,7 +672,7 @@ class CreationService:
                 raise RecommendationValidationError('المعاينة الموقّعة غير صالحة أو منتهية. اطلب معاينة جديدة؛ لم تُحفظ توصية.') from exc
             if not remaining_web_venue_ms(current, asset, market):
                 raise RecommendationValidationError('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.')
-            if not lower <= current.price <= upper:
+            if not price_in_market_review_band(current.price, lower, upper):
                 raise RecommendationValidationError(market_outside_review_message(reviewed.price, current.price, pct))
             final_entry = exact_storable_price(current.price)
             if final_entry is None:

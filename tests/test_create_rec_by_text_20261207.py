@@ -253,7 +253,7 @@ def test_real_analyst_gate_analyst_true_trader_false():
     # no patching of the gate itself: the import path and the role comparison must be real
     # (regression: UserType imported from the wrong module made the gate False for everyone)
     from capitalguard.infrastructure.db.models import UserType
-    assert tsh._is_analyst_user(None, SimpleNamespace(user_type=UserType.ANALYST)) is True
+    assert tsh._is_analyst_user(None, SimpleNamespace(user_type=UserType.ANALYST, is_active=True)) is True
     non_analyst = SimpleNamespace(user_type=UserType.TRADER) if hasattr(UserType, "TRADER") else SimpleNamespace(user_type=None)
     assert tsh._is_analyst_user(None, non_analyst) is False
     assert tsh._is_analyst_user(None, None) is False
@@ -265,13 +265,14 @@ def test_fork_fails_closed_on_lookup_error():
         assert asyncio.run(tsh.try_text_signal_preview_for_analyst(_upd(), ctx)) is False
 
 
-def test_fork_delegates_when_reading_not_previewable():
+def test_fork_opens_incomplete_editor_when_reading_not_previewable():
     ctx = _ctx()
     user = SimpleNamespace(id=1)
     with patch.object(tsh, "_resolve_db_user", return_value=user), \
          patch.object(tsh, "_is_analyst_user", return_value=True), \
          patch.object(tsh, "build_preview_from_text", AsyncMock(return_value=None)):
-        assert asyncio.run(tsh.try_text_signal_preview_for_analyst(_upd(), ctx)) is False
+        assert asyncio.run(tsh.try_text_signal_preview_for_analyst(_upd(), ctx)) is True
+    assert ctx.user_data[tsh.PREVIEW_KEY]["entry"] is None
 
 
 def test_fork_shows_preview_for_analyst_and_consumes_update():
@@ -536,15 +537,15 @@ def test_flow_b_received_text_builds_preview(monkeypatch):
     assert ctx.user_data[tsh.PREVIEW_KEY]["pid"] and upd.message.reply_html.await_count == 1
 
 
-def test_flow_b_unreadable_text_reprompts(monkeypatch):
+def test_flow_b_unreadable_text_opens_incomplete_editor(monkeypatch):
     ctx = _ctx()
     upd = _upd()
     monkeypatch.setattr(ch, "handle_timeout", AsyncMock(return_value=False))
     monkeypatch.setattr(ch, "update_creation_activity", lambda c: None)
     monkeypatch.setattr(tsh, "build_preview_from_text", AsyncMock(return_value=None))
     r = asyncio.run(_unwrap(ch.received_signal_text)(upd, ctx, MagicMock(), SimpleNamespace(id=1)))
-    assert r == ch.AWAIT_SIGNAL_TEXT and tsh.PREVIEW_KEY not in ctx.user_data
-    assert upd.message.reply_text.await_count == 1
+    assert r == ch.AWAIT_SIGNAL_TEXT and ctx.user_data[tsh.PREVIEW_KEY]["entry"] is None
+    assert upd.message.reply_html.await_count == 1
 
 
 # ---- 11b. plain typed text stays unowned (registry-gated replies only) ----

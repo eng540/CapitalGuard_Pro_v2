@@ -48,19 +48,21 @@ export function analystMarketQuoteRefreshDelay(raw: unknown, symbol: string, mar
 // Fixed-scale integers compare exact wire decimals regardless of JS Number rounding.
 function exactUnits(value: string | number): bigint | null {
   const text = String(value);
-  if (!/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/.test(text)) return null;
+  if (!/^[0-9]{1,24}(?:\.[0-9]{1,32})?$/.test(text)) return null;
   const [whole, fraction = ""] = text.split(".");
-  return BigInt(whole + fraction.padEnd(24, "0"));
+  return BigInt(whole + fraction.padEnd(32, "0"));
 }
-const scale = BigInt("1000000000000000000000000");
+const scale = BigInt(10)**BigInt(32);
 export const defaultSlippagePct = "0.10";
 export function validSlippagePct(value: string) {
-  return /^[0-9]{1,2}(?:\.[0-9]{1,6})?$/.test(value);
+  if (!/^[0-9]{1,2}(?:\.[0-9]{1,6})?$/.test(value)) return false;
+  const exact = exactUnits(value)!;
+  return exact >= scale / BigInt(100) && exact <= scale;
 }
 function exactText(value: bigint) {
-  const digits = (value < BigInt(0) ? -value : value).toString().padStart(25, "0");
-  const fraction = digits.slice(-24).replace(/0+$/, "");
-  return (value < BigInt(0) ? "-" : "") + digits.slice(0,-24) + (fraction ? `.${fraction}` : "");
+  const digits = (value < BigInt(0) ? -value : value).toString().padStart(33, "0");
+  const fraction = digits.slice(-32).replace(/0+$/, "");
+  return (value < BigInt(0) ? "-" : "") + digits.slice(0,-32) + (fraction ? `.${fraction}` : "");
 }
 export function indicativeSlippageBand(price: string | null, pct: string) {
   const n = price ? exactUnits(price) : null;

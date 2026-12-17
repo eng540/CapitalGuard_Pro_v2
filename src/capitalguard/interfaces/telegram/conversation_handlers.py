@@ -59,7 +59,7 @@ from capitalguard.infrastructure.db.models import Recommendation, UserType as Us
 from capitalguard.config import settings
 from capitalguard.application.services.web_command_service import (WebCommandError, WebCommandService, WebConfirmationPending,
     WebMarketPreviewAlreadyUsed, WebMarketReviewChanged)
-from capitalguard.domain.preview_binding import PreviewBindingError, bind_analyst_preview, market_slippage_pct
+from capitalguard.domain.preview_binding import PreviewBindingError, bind_analyst_preview, market_slippage_pct, MARKET_SLIPPAGE_INPUT_ERROR
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 
@@ -417,9 +417,8 @@ async def method_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
         
     if choice == "text":
         prompt = (
-            "📝 <b>قراءة نص خارجي</b>\n\n"
-            "الصق النص لاستخراج مستوياته فقط؛ لا حفظ ولا محاكاة. للتدقيق أعد توجيه المنشور من القناة الأصلية. "
-            "لإنشاء توصيتك افتح «إنشاء توصية»."
+            "📝 <b>إنشاء توصية من نص</b>\n\n"
+            "أرسل نص توصيتك الجديدة. ستحصل على معاينة قابلة للتعديل وتختار القنوات قبل الاعتماد والنشر."
         )
         await safe_edit_message(query, text=prompt)
         return AWAIT_SIGNAL_TEXT
@@ -449,8 +448,9 @@ async def received_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 @uow_transaction
 @require_active_user
+@require_analyst_user
 async def received_signal_text(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs) -> int:
-    """External paste is an extraction, never an author recommendation draft."""
+    """Private explicit authoring, shared by owner and assigned analysts."""
     from capitalguard.interfaces.telegram import text_signal_handler as tsh
     if await handle_timeout(update, context, CONVERSATION_TIMEOUT_CREATION, LAST_ACTIVITY_KEY_CREATION, clean_creation_state):
         return ConversationHandler.END
@@ -458,10 +458,8 @@ async def received_signal_text(update: Update, context: ContextTypes.DEFAULT_TYP
     raw_text = (update.message.text or "").strip()
     preview = await tsh.build_preview_from_text(raw_text, db_user.id, update.message.message_id, update.message.date)
     if preview is None:
-        await update.message.reply_text("⚠️ تعذّرت قراءة النص كتوصية. أعد الإرسال بصيغة أوضح، أو /cancel للخروج.")
-        return AWAIT_SIGNAL_TEXT
-    from capitalguard.interfaces.telegram.historical_forwarding_handler import unverified_reading_text
-    await update.message.reply_text(unverified_reading_text(preview))
+        preview = tsh.new_preview_state(raw_text, {}, update.message.message_id, update.message.date)
+    await tsh.send_creation_preview(update.message, context, preview)
     return AWAIT_SIGNAL_TEXT
 
 
@@ -487,9 +485,6 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     if preview.get("source") == "forward":
         # A forwarded draft can only be followed (watch only), never published: a hand-made txtrec:ok callback must not reach the review card.
         await query.answer("⚠️ الرسالة المحوّلة تُتابَع فقط.", show_alert=True)
-        return ConversationHandler.END
-    if str(preview.get('order_type')).upper() == 'MARKET':
-        await query.answer('افتح النموذج الموقّع لإنشاء توصية MARKET؛ النص لا يُنشر كتوصية.', show_alert=True)
         return ConversationHandler.END
     if not tsh.preview_is_fresh(preview):
         tsh.clear_preview(context)
@@ -820,7 +815,7 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message_text = str(exc)
             safe = ('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.',
                     'نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.',
-                    'الانزلاق المسموح: أدخل نسبة من 0 إلى أقل من 100%، حتى ست منازل عشرية.')
+                    MARKET_SLIPPAGE_INPUT_ERROR)
             await message.reply_text(message_text if message_text in safe else 'تعذرت المعاينة. راجع وقف الخسارة والأهداف والانزلاق.')
             return AWAITING_PRICES
         except (PreviewBindingError, KeyError, ValueError):
@@ -1562,7 +1557,7 @@ def register_conversation_handlers(app: Application):
             AWAITING_TYPE: [CallbackQueryHandler(type_handler, pattern="^type_")],
             AWAITING_PRICES: [MessageHandler(filters.TEXT & ~filters.COMMAND, prices_handler)],
             AWAIT_SIGNAL_TEXT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.REPLY & ~filters.FORWARDED, received_signal_text),
+                MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND & ~filters.REPLY & ~filters.FORWARDED, received_signal_text),
                 CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
             ],
             AWAITING_REVIEW: [CallbackQueryHandler(review_handler, pattern=f"^{CallbackNamespace.RECOMMENDATION.value}:")],

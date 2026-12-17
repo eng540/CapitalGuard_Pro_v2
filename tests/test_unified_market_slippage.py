@@ -72,3 +72,73 @@ async def test_spot_confirmation_reuses_only_genuine_cached_trade_timestamp():
     bad=await resolve_web_venue_quote(SimpleNamespace(get_timed_spot_quote=read),None,'BTCUSDT','Spot',cached_only=True,clock=lambda:now)
     assert bad==(None,0)
     assert hasattr(BinancePricing,'get_timed_spot_price')
+
+
+@pytest.mark.parametrize('raw', ['0', '0.009999', '1.000001', '10', '99.9', '-0.1', '1e-2'])
+def test_slippage_policy_rejects_outside_bounded_authoring_range(raw):
+    with pytest.raises(preview_binding.PreviewBindingError):
+        preview_binding.market_slippage_pct(raw)
+
+
+@pytest.mark.parametrize('entry,accepted', [('99', True), ('101', True), ('98.999999', False), ('101.000001', False)])
+def test_inclusive_exact_confirm_slippage_boundaries(entry, accepted):
+    _, lo, hi, _ = preview_binding.market_review_terms('1.00', Decimal('100'), 'LONG', Decimal('95'), [Decimal('108')])
+    assert preview_binding.price_in_market_review_band(Decimal(entry), lo, hi) is accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('who,active,role,preview_expected', [
+    ('owner', True, 'ANALYST', True), ('assigned', True, 'ANALYST', True),
+    ('trader', True, 'TRADER', False), ('visitor', False, 'TRADER', False),
+])
+async def test_explicit_text_requires_active_analyst_and_only_stages_editable_preview(monkeypatch, who, active, role, preview_expected):
+    from capitalguard.infrastructure.db.models import UserType
+    from capitalguard.interfaces.telegram import auth, conversation_handlers as ch, text_signal_handler as tsh
+    db_user = SimpleNamespace(id=7, is_active=active, user_type=UserType[role])
+    monkeypatch.setattr(auth, 'get_db_user', lambda *_: db_user)
+    monkeypatch.setattr(settings, 'TELEGRAM_ADMIN_CHAT_ID', '100')
+    monkeypatch.setattr(ch, 'handle_timeout', AsyncMock(return_value=False))
+    draft = {'source':'typed', 'asset':'BTCUSDT', 'order_type':'LIMIT'}
+    build = AsyncMock(return_value=draft)
+    monkeypatch.setattr(tsh, 'build_preview_from_text', build)
+    stage = AsyncMock()
+    monkeypatch.setattr(tsh,'send_creation_preview', stage)
+    writer = AsyncMock()
+    monkeypatch.setattr(ch, 'show_review_card', writer)
+    actor = SimpleNamespace(id=100 if who == 'owner' else 105)
+    message = SimpleNamespace(text='BTCUSDT LONG Entry 105', message_id=319, date=datetime.now(timezone.utc), reply_text=AsyncMock(), reply_html=AsyncMock())
+    update=SimpleNamespace(effective_user=actor, effective_chat=SimpleNamespace(type='private',id=actor.id), message=message)
+    ctx=SimpleNamespace(user_data={})
+    # Exercise the actual account and role decorators; transaction is outside this fixture.
+    await ch.received_signal_text.__wrapped__(update, ctx, db_session=object())
+    if preview_expected:
+        stage.assert_awaited_once_with(message,ctx,draft)
+        assert build.await_args.args[0] == message.text
+    else:
+        stage.assert_not_awaited(); build.assert_not_awaited(); message.reply_html.assert_awaited_once()
+    writer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('who,active,role,audit,creates', [('owner',True,'ANALYST',False,True),
+    ('assigned',True,'ANALYST',False,True), ('trader',True,'TRADER',False,False),
+    ('visitor',False,'ANALYST',False,False), ('analyst_audit',True,'ANALYST',True,False)])
+async def test_direct_paste_uses_shared_authoring_or_explicit_audit(monkeypatch, who, active, role, audit, creates):
+    import time
+    from capitalguard.infrastructure.db.models import UserType
+    from capitalguard.interfaces.telegram import unrecognized_text as ut, text_signal_handler as tsh, historical_forwarding_handler as hf
+    monkeypatch.setattr(tsh,'_resolve_db_user',lambda _: SimpleNamespace(id=7,is_active=active,user_type=UserType[role]))
+    monkeypatch.setattr(ut,'typed_read_allowed',lambda _:True)
+    draft={'asset':'BTCUSDT', 'order_type':'LIMIT'}
+    stage=AsyncMock(); reader=AsyncMock(return_value=draft); history=AsyncMock()
+    monkeypatch.setattr(tsh,'build_preview_from_text',reader)
+    monkeypatch.setattr(tsh,'send_creation_preview',stage)
+    monkeypatch.setattr(hf,'direct_historical_forward_handler',history)
+    actor=100 if who=='owner' else 105
+    message=SimpleNamespace(text='BTCUSDT LONG 100 95 110',message_id=1,date=datetime.now(timezone.utc))
+    update=SimpleNamespace(effective_user=SimpleNamespace(id=actor),message=message,update_id=11)
+    ctx=SimpleNamespace(chat_data={ut.SNAPSHOT_KEY:(11,False)},user_data={})
+    if audit: ctx.chat_data[ut.AUDIT_TEXT_UNTIL]=time.monotonic()+10
+    await ut.reply_if_unhandled(update,ctx)
+    if creates: stage.assert_awaited_once_with(message,ctx,draft); history.assert_not_awaited()
+    else: stage.assert_not_awaited(); reader.assert_not_awaited(); history.assert_awaited_once_with(update,ctx)

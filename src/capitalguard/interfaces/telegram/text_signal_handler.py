@@ -16,6 +16,7 @@ Design (locked 2026-12-07, owner greenlight):
   closed to it on any lookup error.
 """
 import logging
+import re
 import os
 import uuid
 from dataclasses import replace
@@ -402,7 +403,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     side = str(preview.get("side") or "").upper()
     icon = "🟢" if side == "LONG" else "🔴" if side == "SHORT" else "⚪"
     entry = _fmt(preview.get("entry"))
-    if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+    if preview.get("order_type") != "MARKET" and preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         entry = "بالسعر الحالي (لم يُحدَّد رقم)"
     fwd = _is_forward(preview)
     review_only = preview.get("review_only") is True
@@ -444,6 +445,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
          else f"السعر المستخرج من النص (غير موثّق، لن يُسجّل دخول MARKET): <code>{entry}</code>"
          if not fwd and str(preview.get('order_type')).upper() == 'MARKET' else f"الدخول: <code>{entry}</code>"),
     ]
+    if preview.get('order_type_inferred') and preview.get('order_type') == 'LIMIT':
+        lines.append('اقتُرح LIMIT لأن النص يذكر دخولاً رقمياً ولا يحدد نوع الطلب. يمكنك تغييره قبل الاعتماد.')
     if preview.get("entry_resolved_from_market"):
         lines.append("ℹ️ الدخول مأخوذ من سعر السوق وقت الرسالة (شمعة)، وليس من النص. يمكن تغييره من التعديل.")
     if preview.get("entry_note") and not (preview.get("entry_terms") and not fwd):
@@ -621,7 +624,7 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     """Read + build the preview state. None => not previewable (caller delegates to the
     historical path's honest states)."""
     from capitalguard.application.services.signal_text_facts import (
-        close_stop, entry_zone, explicit_market_and_order_type, typed_draft_reader_text,
+        close_stop, draft_order_type_mentioned, entry_zone, explicit_market_and_order_type, typed_draft_reader_text,
     )
     reader_text = typed_draft_reader_text(raw_text)
     layout = "pipe_template" if reader_text != raw_text else "as_received"
@@ -647,7 +650,13 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
         data["stop_direction"] = stated_close["direction"]
     preview = new_preview_state(raw_text, data, message_id, message_date)
     preview["order_type"] = stated_order_type
-    if preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
+    scalar_entry = str(preview.get("entry") or "")
+    if (stated_order_type is None and not draft_order_type_mentioned(raw_text) and re.fullmatch(r'\d+(?:\.\d+)?', scalar_entry)
+            and not any(preview.get(k) for k in ('entry_high','entry_terms','entry_unread'))
+            and str(preview.get('entry_kind') or '').upper() not in ('MARKET','ZONE')):
+        preview['order_type'] = 'LIMIT'
+        preview['order_type_inferred'] = True
+    if preview.get("order_type") != "MARKET" and preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
         resolved = await _resolve_market_entry(raw_text, message_date, preview.get("asset"))
         if resolved and resolved.get("price"):
             preview["entry"] = resolved["price"]
@@ -675,7 +684,7 @@ def _is_analyst_user(update: Update, db_user) -> bool:
     Import path mirrors auth.py (UserType lives in infrastructure.db.models)."""
     try:
         from capitalguard.infrastructure.db.models import UserType
-        return bool(db_user and db_user.user_type == UserType.ANALYST)
+        return bool(db_user and db_user.is_active and db_user.user_type == UserType.ANALYST)
     except Exception as exc:
         log.warning("text-signal analyst check failed: error_type=%s", type(exc).__name__)
         return False
@@ -698,12 +707,11 @@ async def try_text_signal_preview_for_analyst(update: Update, context: ContextTy
             raw_text = (message.text or "").strip()
             preview = await build_preview_from_text(raw_text, db_user.id, message_id, message.date)
             if preview is None:
-                reason = "READER_NOT_PREVIEWABLE"
-            else:
-                phase = "send"
-                await send_creation_preview(message, context, preview)
-                log.info("text-signal route update_id=%s message_id=%s result=PREVIEW_SENT", update_id, message_id)
-                return True
+                preview = new_preview_state(raw_text, {}, message_id, message.date)
+            phase = "send"
+            await send_creation_preview(message, context, preview)
+            log.info("text-signal route update_id=%s message_id=%s result=PREVIEW_SENT", update_id, message_id)
+            return True
         log.info("text-signal route update_id=%s message_id=%s result=%s", update_id, message_id, reason)
     except Exception as exc:
         log.warning("text-signal route update_id=%s message_id=%s result=ERROR phase=%s error_type=%s",

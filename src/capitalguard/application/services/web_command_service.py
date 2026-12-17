@@ -1225,7 +1225,7 @@ class WebCommandService:
             raise WebCommandError("Unsupported analyst confirmation surface.")
         actor = self.require_analyst(session, actor_telegram_id)
         from capitalguard.domain.preview_binding import (
-            PreviewBindingError, exact_price_delta, market_outside_review_message, market_review_terms,
+            PreviewBindingError, exact_price_delta, market_outside_review_message, market_review_terms, price_in_market_review_band,
             preview_attempt_ref, recommendation_content_hash, verify_preview_token,
         )
         from capitalguard.config import settings as _settings
@@ -1332,7 +1332,7 @@ class WebCommandService:
                 symbol, market, cached_only=False)
             if not remaining:
                 raise WebMarketReviewChanged('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة؛ لم تُنشأ توصية.')
-            if not lower <= market_confirmation_quote.price <= upper:
+            if not price_in_market_review_band(market_confirmation_quote.price, lower, upper):
                 raise WebMarketReviewChanged(market_outside_review_message(reviewed_entry, market_confirmation_quote.price, pct))
             market_confirmation = {
                 'reviewed_entry': reviewed_market_entry,
