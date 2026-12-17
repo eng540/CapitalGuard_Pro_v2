@@ -186,8 +186,15 @@ def summarize_records(
         buckets[bucket] = buckets.get(bucket, 0) + 1
         if bucket == BUCKET_ACTIVE and _has_partial_exit(record):
             active_partial += 1
+        # Activation evidence decides the target-hit basis consistently: a record counts only
+        # when its activation is recorded, not merely claimed by its status.
+        has_activation_evidence = any(
+            str(getattr(e, "event_type", "") or "").upper() == _ACTIVATED for e in _events_of(record)
+        )
 
-        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL)
+        at_risk = bucket in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL) or (
+            bucket == BUCKET_ACTIVE and has_activation_evidence
+        )
         if at_risk:
             # Only actually activated records enter the target-hit basis; pending, cancelled and
             # expired-before-entry targets were never at risk and never inflate the denominator.
@@ -213,9 +220,17 @@ def summarize_records(
                 # with the declared LEGACY_LAST_EXIT basis (same rule as the B card model).
                 from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
 
+                from decimal import Decimal as _D
+
                 exit_price = getattr(record, "exit_price", None)
                 base = effective_entry(record)
-                if exit_price is not None and base is not None:
+                try:
+                    _base = _D(str(getattr(base, "value", base)))
+                    _exit = _D(str(getattr(exit_price, "value", exit_price)))
+                    derivable = _base.is_finite() and _exit.is_finite() and _base > 0 and _exit > 0
+                except Exception:
+                    derivable = False
+                if derivable:
                     value = price_return_pct(base, exit_price, getattr(record, "side", "LONG"))
                     basis = "LEGACY_LAST_EXIT"
             if value is None:
@@ -228,6 +243,11 @@ def summarize_records(
                 sign = Decimal(str(value))
             except Exception:
                 not_measurable["UNPARSABLE_VALUE"] = not_measurable.get("UNPARSABLE_VALUE", 0) + 1
+                continue
+            if not sign.is_finite():
+                # A stored or derived value that is not a finite number is invalid evidence,
+                # never a measured result (reviewer: invalid must not become measured).
+                not_measurable["INVALID_VALUE"] = not_measurable.get("INVALID_VALUE", 0) + 1
                 continue
             measurable["count"] += 1
             basis_key = str(basis or "UNKNOWN")
@@ -289,7 +309,7 @@ def _build_contract(
         },
         "not_measurable": not_measurable,
         "target_hits": {"hit": target_hits, "of": target_total, "unjudgeable": target_unjudgeable,
-                        "basis": "ACTIVATED_RECORDS"},
+                        "basis": "ACTIVATED_RECORDS", "unit": "TARGETS_OF_ACTIVATED_RECORDS"},
     }
     if ratios_eligible and measurable["count"]:
         # Win rate over measurable closed only, with its denominator declared next to it.
@@ -331,10 +351,26 @@ _MEASUREMENT_BUCKET = {
 }
 
 
+def _has_recorded_stop(measurement: Mapping[str, Any]) -> bool:
+    """Recorded SL evidence inside the measurement's own timeline/events; a status label alone
+    never proves a stop close (reviewer, same rule as stored records)."""
+    for entry in list(measurement.get("timeline") or []) + list(measurement.get("events") or []):
+        if isinstance(entry, Mapping):
+            etype = str(entry.get("type") or entry.get("event_type") or entry.get("event") or "").upper()
+        else:
+            etype = str(entry or "").upper()
+        if etype in ("SL_HIT", "STOP_HIT", "STOP", "SL", "STOP_LOSS"):
+            return True
+    return False
+
+
 def classify_measurement(measurement: Mapping[str, Any]) -> str:
     """Classify one replay measurement dict by its recorded lifecycle status; an unrecognized
-    status lands in other_unclassified, never dropped."""
+    status lands in other_unclassified, never dropped. A stop close additionally requires
+    recorded stop evidence, else the close is manual/other, named as such."""
     status = str(measurement.get("status") or "").upper()
+    if status == "CLOSED_STOP" and not _has_recorded_stop(measurement):
+        return BUCKET_CLOSED_MANUAL
     return _MEASUREMENT_BUCKET.get(status, BUCKET_OTHER)
 
 
@@ -374,7 +410,7 @@ def summarize_measurements(
         bucket = classify_measurement(measurement)
         buckets[bucket] = buckets.get(bucket, 0) + 1
 
-        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP)
+        at_risk = bucket in (BUCKET_ACTIVE, BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL)
         if at_risk:
             targets = list(measurement.get("targets") or [])
             if not targets:
@@ -388,6 +424,15 @@ def summarize_measurements(
             contract = measurement_contract(measurement)
         availability = str(contract.get("availability") or "")
         raw_value = contract.get("value_exact") or contract.get("value")
+        # Only complete, finite MEASURED outcomes count (reviewer): partial realized-only results
+        # and incomplete allocations are named exclusions, never inside the measured total.
+        if availability == "MEASURED" and contract.get("complete") is not True:
+            realized = contract.get("realized_exact") or measurement.get("realized_pct")
+            try:
+                from decimal import Decimal as _D
+                availability = "PARTIAL_REALIZED_ONLY" if realized is not None and _D(str(realized)) < 100 else "INCOMPLETE_ALLOCATION"
+            except (InvalidOperation, ValueError):
+                availability = "INCOMPLETE_ALLOCATION"
 
         if bucket == BUCKET_ACTIVE:
             realized = measurement.get("realized_pct")
@@ -397,15 +442,22 @@ def summarize_measurements(
             except (InvalidOperation, ValueError):
                 pass
             continue
-        if bucket not in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP):
-            continue  # replay vocabulary has no manual-close status
-        if availability not in ("MEASURED", "PARTIAL_REALIZED_ONLY") or raw_value in (None, ""):
+        if bucket not in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL):
+            # A non-closed record with an explicit non-measured availability is still named
+            # (e.g. NO_MEASUREMENT): visible as an exclusion, never silently dropped.
+            if bucket == BUCKET_OTHER and availability and availability != "MEASURED":
+                not_measurable[availability] = not_measurable.get(availability, 0) + 1
+            continue
+        if availability != "MEASURED" or raw_value in (None, ""):
             not_measurable[availability or "NO_RESULT"] = not_measurable.get(availability or "NO_RESULT", 0) + 1
             continue
         try:
             sign = Decimal(str(raw_value))
         except (InvalidOperation, ValueError):
             not_measurable["UNPARSABLE_VALUE"] = not_measurable.get("UNPARSABLE_VALUE", 0) + 1
+            continue
+        if not sign.is_finite():
+            not_measurable["INVALID_VALUE"] = not_measurable.get("INVALID_VALUE", 0) + 1
             continue
         measurable["count"] += 1
         basis_key = str(contract.get("basis") or "MEASURED")
@@ -424,20 +476,25 @@ def summarize_measurements(
     )
 
 
-def summarize_batch(session: Any, batch_id: int, *, min_sample: int = DEFAULT_MIN_SAMPLE) -> dict[str, Any]:
-    """The C contract for one historical import batch, read-only from stored rows.
+def summarize_batch(
+    session: Any,
+    batch_id: int,
+    *,
+    items: Iterable[Mapping[str, Any]],
+    min_sample: int = DEFAULT_MIN_SAMPLE,
+) -> dict[str, Any]:
+    """The C contract for one historical import batch, read-only from stored rows and the
+    canonical progression items (auto_progression), whose item["measurement"] is the Phase A
+    engine measurement attached by the forwarding service - never raw replay JSON.
 
     Intake buckets come from the receipts' validation_status; outcome buckets and values come
-    from each ingested receipt's newest replay run, reusing the A measurement contract. The
-    declared received count is the batch's receipt total, so duplicates, extraction failures and
-    in-progress items reconcile against the source instead of disappearing.
+    from the canonical measurements. The declared received count is the batch's receipt total,
+    so duplicates, extraction failures and in-progress items reconcile against the source
+    instead of disappearing.
     """
     from sqlalchemy import select
 
-    from capitalguard.infrastructure.db.models.historical_forwarding import (
-        HistoricalForwardReceipt, HistoricalMessageRevision, HistoricalSignalMaterialization,
-        HistoricalReplayRun,
-    )
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
 
     receipts = list(
         session.execute(
@@ -445,47 +502,33 @@ def summarize_batch(session: Any, batch_id: int, *, min_sample: int = DEFAULT_MI
         ).scalars().all()
     )
     intake = {BUCKET_DUPLICATE: 0, BUCKET_EXTRACTION_FAILED: 0, BUCKET_INCOMPLETE: 0}
-    buckets_extra: dict[str, int] = {}
-    measurements: list[Mapping[str, Any]] = []
-    pending = 0
-    failed = 0
     for receipt in receipts:
         status = str(receipt.validation_status or "").upper()
         if status == "DUPLICATE":
             intake[BUCKET_DUPLICATE] += 1
-            continue
-        if status.startswith("REJECTED"):
+        elif status.startswith("REJECTED"):
             intake[BUCKET_EXTRACTION_FAILED] += 1
-            continue
-        if status != "INGESTED":
+        elif status != "INGESTED":
             intake[BUCKET_INCOMPLETE] += 1  # staged/unknown intake state: needs completion, named
-            continue
-        revision = session.execute(
-            select(HistoricalMessageRevision)
-            .where(HistoricalMessageRevision.receipt_id == receipt.id)
-            .order_by(HistoricalMessageRevision.revision_number.desc())
-        ).scalars().first()
-        materialization = None
-        if revision is not None:
-            materialization = session.execute(
-                select(HistoricalSignalMaterialization).where(
-                    HistoricalSignalMaterialization.revision_id == revision.id)
-            ).scalars().first()
-        if materialization is None:
-            pending += 1  # ingested but nothing materialized yet: awaiting, not a failure
-            continue
-        run = session.execute(
-            select(HistoricalReplayRun)
-            .where(HistoricalReplayRun.materialization_id == materialization.id)
-            .order_by(HistoricalReplayRun.id.desc())
-        ).scalars().first()
-        if run is None:
-            pending += 1
-            continue
-        if str(run.status) in ("FAILED", "REPLAY_FAILED"):
+
+    measurements: list[Mapping[str, Any]] = []
+    pending = 0
+    failed = 0
+    target_study = 0
+    other_items = 0
+    for item in items or []:
+        status = str(item.get("status") or "").upper()
+        measurement = item.get("measurement")
+        if isinstance(measurement, Mapping) and measurement.get("status"):
+            measurements.append(measurement)
+        elif status == "TARGET_STUDY":
+            target_study += 1
+        elif status in ("REPLAY_FAILED",):
             failed += 1
-            continue
-        measurements.append(dict(run.result_json or {}))
+        elif status in ("REPLAY_PENDING", "REPLAY_NOT_RUN", "NOT_MATERIALIZED", "REPLAY_PARTIAL"):
+            pending += 1  # awaiting or partially measured: named as pending, never a failure claim
+        else:
+            other_items += 1  # unknown item state: visible, never dropped
 
     contract = summarize_measurements(
         measurements,
@@ -494,14 +537,16 @@ def summarize_batch(session: Any, batch_id: int, *, min_sample: int = DEFAULT_MI
         intake=intake,
         min_sample=min_sample,
     )
-    contract["inputs"]["breakdown"][BUCKET_PENDING] += pending
-    contract["inputs"]["breakdown"][BUCKET_MEASUREMENT_FAILED] += failed
-    contract["inputs"]["accounted"] += pending + failed
+    breakdown = contract["inputs"]["breakdown"]
+    breakdown[BUCKET_PENDING] = breakdown.get(BUCKET_PENDING, 0) + pending
+    breakdown[BUCKET_MEASUREMENT_FAILED] = breakdown.get(BUCKET_MEASUREMENT_FAILED, 0) + failed
+    breakdown[BUCKET_OTHER] = breakdown.get(BUCKET_OTHER, 0) + other_items
+    if target_study:
+        breakdown["target_study"] = breakdown.get("target_study", 0) + target_study
+    contract["inputs"]["accounted"] = sum(breakdown.values())
     contract["inputs"]["unaccounted"] = contract["inputs"]["received"] - contract["inputs"]["accounted"]
     contract["inputs"]["reconciled"] = contract["inputs"]["unaccounted"] == 0
     return contract
-
-
 def summarize_analyst(
     session: Any,
     analyst_id: int,
@@ -515,6 +560,7 @@ def summarize_analyst(
 
     from sqlalchemy import select
 
+    from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
     from capitalguard.infrastructure.db.models import Recommendation
     from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
 
@@ -524,6 +570,9 @@ def summarize_analyst(
             Recommendation.analyst_id == analyst_id,
             Recommendation.is_shadow.is_(False),
             scalar_recommendation_projection(),
+            # The discovery scope always excluded native paper rows; the C summary keeps that.
+            (Recommendation.native_acceptance_revision.is_(None)
+             | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
         )
         .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
     )
@@ -569,19 +618,25 @@ def summarize_channel(
         )
         .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
     )
+    # Normalize once, query and declare the same values: the scope echoes the applied filters,
+    # never the raw inputs, plus the effective cutoff actually used.
+    norm_asset = asset.strip().upper() if asset else None
+    norm_market = market.strip() if market else None
+    created_from = None
     if analyst_id is not None:
         query = query.where(Recommendation.analyst_id == analyst_id)
-    if asset:
-        query = query.where(Recommendation.asset == asset.strip().upper())
-    if market:
-        query = query.where(Recommendation.market == market.strip())
+    if norm_asset:
+        query = query.where(Recommendation.asset == norm_asset)
+    if norm_market:
+        query = query.where(Recommendation.market == norm_market)
     if window_days:
-        since = datetime.now(timezone.utc) - timedelta(days=max(1, int(window_days)))
-        query = query.where(Recommendation.created_at >= since)
+        created_from = datetime.now(timezone.utc) - timedelta(days=max(1, int(window_days)))
+        query = query.where(Recommendation.created_at >= created_from)
     records = session.execute(query).scalars().all()
     return summarize_records(
         records,
         scope={"kind": "channel", "id": int(channel_catalog_id), "analyst_id": analyst_id,
-               "asset": asset, "market": market, "window_days": window_days},
+               "asset": norm_asset, "market": norm_market, "window_days": window_days,
+               "created_from": created_from.isoformat() if created_from else None},
         min_sample=min_sample,
     )

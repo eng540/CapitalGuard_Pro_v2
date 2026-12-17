@@ -902,7 +902,7 @@ async def _finalize_auto_batch_job(context: ContextTypes.DEFAULT_TYPE):
             summary_contract = None
             try:
                 from capitalguard.application.services.summary_contract import summarize_batch
-                summary_contract = summarize_batch(session, batch_id)
+                summary_contract = summarize_batch(session, batch_id, items=auto_progression.get("items"))
             except Exception as _c_exc:
                 # The C ledger is additive: the card still renders its intake counters, the
                 # failure is logged, and the user sees a named absence line - never a silent gap.

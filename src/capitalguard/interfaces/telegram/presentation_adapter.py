@@ -695,6 +695,7 @@ _C_BUCKET_AR = {
     "cancelled": "ملغاة",
     "measurement_failed": "تعذر قياسها",
     "other_unclassified": "غير مصنفة",
+    "target_study": "دراسة أهداف",
 }
 
 _C_BASIS_AR = {
@@ -708,7 +709,7 @@ _C_BASIS_AR = {
 
 def _c_basis_mix_ar(basis_mix: Mapping[str, Any]) -> str:
     return " · ".join(
-        f"{_C_BASIS_AR.get(str(k), str(k))} {_text(v)}" for k, v in sorted(basis_mix.items())
+        f"{_C_BASIS_AR.get(str(k), _text(str(k)))} {_text(v)}" for k, v in sorted(basis_mix.items())
     )
 
 

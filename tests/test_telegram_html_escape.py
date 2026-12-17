@@ -357,3 +357,71 @@ def _numeric_events_target(monkeypatch):
     """These tests exercise rendering/error text with a numeric id and no DB; reference resolution has its own tests."""
     from capitalguard.interfaces.telegram import commands as _c
     monkeypatch.setattr(_c, "_resolve_events_target", lambda session, user, raw: int(raw))
+
+
+@pytest.mark.anyio
+async def test_registered_find_analysts_command_receives_its_injections(monkeypatch, db_session):
+    """Regression (fcffebc9): the guards must stay on the registered command, not a helper.
+
+    Calls the command EXACTLY as telegram does - no db_session/db_user kwargs - so it only
+    works if @uow_transaction and @require_active_user wrap find_analysts_cmd itself.
+    """
+    from capitalguard.interfaces.telegram import commands as c
+
+    msg = _Msg()
+    update = types.SimpleNamespace(
+        message=msg, callback_query=None,
+        effective_user=types.SimpleNamespace(id=424242),
+    )
+    class _Scoped:
+        def __call__(self):
+            return db_session
+
+        def remove(self):
+            pass
+
+    monkeypatch.setattr("capitalguard.infrastructure.db.uow.SessionScoped", _Scoped())
+    monkeypatch.setattr(
+        "capitalguard.infrastructure.db.uow.UserRepository",
+        lambda session: types.SimpleNamespace(find_by_telegram_id=lambda tid: None),
+    )
+    active = types.SimpleNamespace(is_active=True)
+    monkeypatch.setattr("capitalguard.interfaces.telegram.auth.get_db_user", lambda *a, **k: active)
+    monkeypatch.setattr(c.AnalystDiscoveryService, "find_analysts", lambda self, *a, **k: [])
+    await c.find_analysts_cmd(update, types.SimpleNamespace(args=[]))
+    assert any("لا توجد ملفات" in sent for sent in msg.sent), "command never reached its guarded body"
+
+
+def test_basis_mix_formatter_is_pure_and_escapes_unknown_labels():
+    """Regression (fcffebc9): the formatter is undecorated and escapes every non-allowlist label."""
+    from capitalguard.interfaces.telegram import commands as c
+
+    assert not hasattr(c._c_basis_mix_note, "__wrapped__"), "helper must stay pure: no decorators on it"
+    note = c._c_basis_mix_note({"WEIGHTED_EXITS": 2, "EVIL<tag>": 1})
+    assert "EVIL<tag>" not in note and "EVIL&lt;tag&gt;" in note
+    assert c._c_basis_mix_note({}) == ""
+    assert c._c_basis_mix_note(None) == ""
+
+
+@pytest.mark.anyio
+async def test_find_analysts_shows_unknown_counts_from_the_contract(monkeypatch):
+    """Reviewer: unknown (unclassified) records are shown as a named count, not hidden."""
+    from capitalguard.application.services import summary_contract as sc
+    from capitalguard.interfaces.telegram import commands as c
+
+    class _D:
+        def find_analysts(self, *a, **k):
+            return [{"analyst_id": 7, "public_name": "N", "analyst_code": "C1",
+                     "specialty_market": None, "strategy_style": None, "freshness_days": None}]
+
+    unknown_contract = dict(_C_CONTRACT)
+    unknown_contract["inputs"] = dict(_C_CONTRACT["inputs"])
+    unknown_contract["inputs"]["breakdown"] = {"closed_stop": 1, "other_unclassified": 2}
+    monkeypatch.setattr(c, "AnalystDiscoveryService", lambda **k: _D())
+    monkeypatch.setattr(sc, "summarize_analyst", lambda *a, **k: unknown_contract)
+    msg = _Msg()
+    await _unwrap(c.find_analysts_cmd)(types.SimpleNamespace(message=msg), types.SimpleNamespace(args=[]),
+                                       db_session=None, db_user=None)
+    text = "\n".join(msg.sent)
+    assert "سجلات غير مصنفة: 2" in text
+    assert "Drawdown" not in text  # legacy-engine metrics are not displayed alongside the contract

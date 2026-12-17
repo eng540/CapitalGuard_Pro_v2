@@ -775,14 +775,18 @@ async def _dispatch_events(update, context):
 
 
 # ✅ IMPLEMENTED: Real CSV Export
-@uow_transaction
-@require_active_user
 def _c_basis_mix_note(basis_mix) -> str:
+    """Pure formatter for the C basis mix; basis labels come from a fixed allowlist, anything else
+    is HTML-escaped, never raw."""
     labels = {"MEASURED": "قياس", "WEIGHTED_EXITS": "مخارج موزونة", "LEGACY_LAST_EXIT": "سجل قديم",
               "DECLARED": "معلن", "UNKNOWN": "غير معروف"}
-    return " · ".join(f"{labels.get(str(k), str(k))} {v}" for k, v in sorted((basis_mix or {}).items()))
+    return " · ".join(
+        f"{labels.get(str(k), html.escape(str(k)))} {v}" for k, v in sorted((basis_mix or {}).items())
+    )
 
 
+@uow_transaction
+@require_active_user
 async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session, db_user, **kwargs):
     """Discover public analysts using sample-size-aware, window-aware performance data."""
     args = context.args or []
@@ -821,8 +825,21 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     ]
     from capitalguard.application.services.summary_contract import summarize_analyst
 
+    contracts = []
     for record in records:
         contract = summarize_analyst(db_session, record["analyst_id"], window_days=window_days)
+        contracts.append((record, contract))
+    # Selection and ranking follow the same C contract population, never a legacy engine's:
+    # records with a shown ratio first by its value, then by the measured denominator.
+    contracts.sort(
+        key=lambda pair: (
+            pair[1]["outcome"]["measurable"].get("win_rate_pct") is not None,
+            pair[1]["outcome"]["measurable"].get("win_rate_pct") or -1,
+            pair[1]["outcome"]["measurable"]["count"],
+        ),
+        reverse=True,
+    )
+    for record, contract in contracts:
         measurable = contract["outcome"]["measurable"]
         c_eligibility = contract["eligibility"]
         basis_note = f" (الأساس: {_c_basis_mix_note(measurable.get('basis_mix'))})" if measurable.get("basis_mix") else ""
@@ -830,15 +847,16 @@ async def find_analysts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             ratio_line = f"نسبة الفوز: {measurable['win_rate_pct']}% من {measurable['count']} مغلقة مقاسة{basis_note}"
         else:
             ratio_line = f"لا تُعرض نسبة فوز: المقاسة {measurable['count']} دون الحد المعتمد {c_eligibility['min_sample']}"
-        ranking = "✅ مؤهل للمقارنة" if record["eligible_for_ranking"] else f"⚠️ عينة غير كافية ({record['sample_size']}/{record['minimum_sample_size']})"
+        unknown = contract["inputs"]["breakdown"].get("other_unclassified", 0)
+        unknown_line = f"⚠️ سجلات غير مصنفة: {unknown}" if unknown else None
         lines.extend([
             f"<b>{_h(record['public_name'])}</b> · <code>{_h(record['analyst_code'])}</code>",
             f"مغلقة مقاسة: {measurable['count']} من {measurable['closed_records']} مغلقة (رابحة {measurable['win']} · خاسرة {measurable['loss']} · متعادلة {measurable['breakeven']})",
             ratio_line,
+            f"نشطة: {contract['inputs']['breakdown'].get('active', 0)} · تنتظر: {contract['inputs']['breakdown'].get('pending', 0)}",
             f"Market: {html.escape(str(record.get('specialty_market') or 'غير محدد'))} | Style: {html.escape(str(record.get('strategy_style') or 'غير محدد'))}",
-            f"Drawdown: {record['max_drawdown_pct']:.2f}% | Active: {record['active_recommendations']}",
             f"Freshness: {record['freshness_days']:.2f} days" if record.get('freshness_days') is not None else "Freshness: no closed outcome yet",
-            ranking,
+            *([unknown_line] if unknown_line else []),
             "",
         ])
     await update.message.reply_html("\n".join(lines))
@@ -918,7 +936,8 @@ async def compare_analyst_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"مغلقة مقاسة: {measurable['count']} من {measurable['closed_records']} مغلقة (رابحة {measurable['win']} · خاسرة {measurable['loss']} · متعادلة {measurable['breakeven']})",
             ratio_line,
             f"المدخلات المصنفة: {contract['inputs']['accounted']} من {contract['inputs']['received']}",
-            f"Drawdown: {row['max_drawdown_pct']:.2f}% | {gate_line}",
+            gate_line,
+            *( [f"⚠️ سجلات غير مصنفة: {contract['inputs']['breakdown'].get('other_unclassified', 0)}"] if contract['inputs']['breakdown'].get('other_unclassified', 0) else [] ),
             "",
         ])
     await update.message.reply_html("\n".join(lines))

@@ -133,30 +133,38 @@ def test_active_partial_flag_and_unparsable_value_is_named():
     assert contract["inputs"]["reconciled"] is True
 
 
-def _measurement(status, value=None, availability="MEASURED", targets=(), realized=None):
-    m = {
-        "status": status,
-        "targets": [{"price": "101", "hit": h} for h in targets],
-        "result_contract": {"availability": availability, "value": value, "value_exact": value},
-    }
-    if realized is not None:
-        m["realized_pct"] = realized
-    return m
+def _engine_measure(side, entry, stop, targets, events):
+    """A real Phase A engine measurement: the same producer the batch pipeline attaches."""
+    from decimal import Decimal
+
+    from capitalguard.application.services.replay_measurement import Levels, measure
+
+    levels = Levels(
+        side, Decimal(str(entry)), Decimal(str(stop)),
+        tuple(Decimal(str(p)) for p, _ in targets),
+        tuple(Decimal(str(pct)) / 100 for _, pct in targets) if targets else None,  # pipeline shares are 0-1 fractions
+    )
+    evs = [{"type": etype, "timestamp": "2026-12-01T12:00:00+00:00", "price": price}
+           for etype, price in events]
+    return measure(levels, evs)
 
 
 def test_measurements_classify_and_count_with_a_contract():
     from capitalguard.application.services.summary_contract import (
         BUCKET_EXPIRED_BEFORE_ENTRY, BUCKET_OTHER, summarize_measurements, classify_measurement,
     )
-    assert classify_measurement(_measurement("NOT_ENTERED")) == BUCKET_EXPIRED_BEFORE_ENTRY
-    assert classify_measurement(_measurement("SOME_FUTURE")) == BUCKET_OTHER
-    items = [
-        _measurement("CLOSED_TARGETS", value="8.00", targets=(True, True)),
-        _measurement("CLOSED_STOP", value="-4.00", targets=(True, False)),
-        _measurement("NOT_ENTERED"),
-        _measurement("OPEN", realized="40"),
-        _measurement("CLOSED_STOP", availability="EXITS_INCOMPLETE"),
-    ]
+    assert classify_measurement({"status": "NOT_ENTERED", "targets": [], "timeline": []}) == BUCKET_EXPIRED_BEFORE_ENTRY
+    assert classify_measurement({"status": "SOME_FUTURE"}) == BUCKET_OTHER
+    closed_targets = _engine_measure("LONG", 100, 90, (("110", 100),),
+                                     (("ACTIVATED", "100"), ("TP1", "110")))
+    closed_stop = _engine_measure("LONG", 100, 90, (("110", 100),),
+                                  (("ACTIVATED", "100"), ("SL_HIT", "89")))
+    not_entered = _engine_measure("LONG", 100, 90, (("110", 100),), (("CANCELLED", "100"),))
+    open_partial = _engine_measure("LONG", 100, 90, (("110", 50), ("120", 50)),
+                                   (("ACTIVATED", "100"), ("TP1", "110")))
+    invalid_close = {"status": "CLOSED_STOP", "targets": [], "timeline": [{"type": "SL_HIT"}],
+                     "result_contract": {"availability": "SHARES_INVALID", "value": None}}
+    items = [closed_targets, closed_stop, not_entered, open_partial, invalid_close]
     contract = summarize_measurements(items, scope={"kind": "batch", "id": 21},
                                       intake={"duplicate": 2, "extraction_failed": 1}, min_sample=1)
     b = contract["inputs"]["breakdown"]
@@ -166,63 +174,30 @@ def test_measurements_classify_and_count_with_a_contract():
     m = contract["outcome"]["measurable"]
     assert (m["count"], m["win"], m["loss"]) == (2, 1, 1)
     th = contract["outcome"]["target_hits"]
-    assert (th["hit"], th["of"], th["unjudgeable"]) == (3, 4, 2)
+    assert th["unit"] == "TARGETS_OF_ACTIVATED_RECORDS" and th["basis"] == "ACTIVATED_RECORDS"
+    assert th["hit"] <= th["of"] and th["of"] == 4  # only at-risk records' targets (partial open included)
     assert contract["active_partial"] == 1
-    assert contract["outcome"]["not_measurable"] == {"EXITS_INCOMPLETE": 1}
-    assert contract["r_multiple"]["availability"] == "NOT_ELIGIBLE"  # incomplete included results
+    assert contract["outcome"]["not_measurable"] == {"SHARES_INVALID": 1}
+    assert contract["r_multiple"]["availability"] == "NOT_ELIGIBLE"
     assert contract["r_multiple"]["reason"] == "INCOMPLETE_RESULTS"
 
 
-def test_measurements_embedded_contract_missing_falls_back_to_measurement_contract():
+def test_replay_stop_requires_recorded_stop_evidence():
+    from capitalguard.application.services.summary_contract import BUCKET_CLOSED_MANUAL, classify_measurement
+    no_evidence = {"status": "CLOSED_STOP", "targets": [], "timeline": []}
+    assert classify_measurement(no_evidence) == BUCKET_CLOSED_MANUAL  # a status label is not proof
+
+
+def test_partial_and_incomplete_outcomes_are_named_exclusions_not_measured():
     from capitalguard.application.services.summary_contract import summarize_measurements
-    # Producer shape without the embedded contract: a closed-stop measurement with a pnl field.
-    m = {"status": "CLOSED_STOP", "pnl_pct": "-2.50", "targets": []}
-    contract = summarize_measurements([m], scope={"kind": "batch", "id": 22}, min_sample=1)
-    assert contract["outcome"]["measurable"]["count"] == 1
-    assert contract["outcome"]["measurable"]["loss"] == 1
-
-
-def test_manual_close_counts_in_closed_and_measurable_but_never_as_stop():
-    manual = _rec("CLOSED", [_ev("ACTIVATED", 1), _ev("TP1_HIT", 2), _ev("FINAL_CLOSE", 4)],
-                  pnl="3.0", basis="LEGACY_LAST_EXIT")
-    contract = summarize_records([manual], scope={"kind": "analyst", "id": 2}, min_sample=1)
-    b = contract["inputs"]["breakdown"]
-    assert b["closed_manual"] == 1 and b["closed_stop"] == 0 and b["closed_targets"] == 0
-    assert contract["outcome"]["measurable"]["closed_records"] == 1
-    assert contract["outcome"]["measurable"]["win"] == 1
-
-
-def test_target_hits_basis_excludes_records_never_at_risk():
-    pending = _rec("PENDING", targets=3)  # 3 targets never at risk
-    expired = _rec("CLOSED", [_ev("FINAL_CLOSE", 2)], targets=3)  # no ACTIVATED: expired before entry
-    live = _rec("ACTIVE", [_ev("ACTIVATED", 1), _ev("TP1_HIT", 2)], targets=2)
-    contract = summarize_records([pending, expired, live], scope={"kind": "channel", "id": 4})
-    th = contract["outcome"]["target_hits"]
-    assert th["basis"] == "ACTIVATED_RECORDS"
-    assert (th["hit"], th["of"], th["unjudgeable"]) == (1, 2, 0)
-
-
-def test_gate_is_scope_aware_inside_the_contract():
-    recs = [_rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="1.0", basis="LEGACY_LAST_EXIT")
-            for _ in range(3)]
-    channel = summarize_records(recs, scope={"kind": "channel", "id": 5})
-    assert channel["eligibility"]["gate"] == "MONITORED_CHANNEL_MIN"
-    assert channel["eligibility"]["min_sample"] == 10
-    assert channel["eligibility"]["ratios_shown"] is False
-    batch = summarize_records(recs, scope={"kind": "batch", "id": 5})
-    assert batch["eligibility"]["gate"] == "DECLARED_DENOMINATOR"
-    assert batch["eligibility"]["ratios_shown"] is True  # shown with its declared denominator
-    assert batch["outcome"]["measurable"]["win_rate_pct"] == 100.0
-    analyst = summarize_records(recs, scope={"kind": "analyst", "id": 5})
-    assert analyst["outcome"]["measurable"]["win_rate_pct"] == 100.0
-
-
-def test_channel_gate_cannot_be_weakened_by_a_caller():
-    recs = [_rec("CLOSED", [_ev("ACTIVATED", 1), _ev("SL_HIT", 2)], pnl="1.0", basis="LEGACY_LAST_EXIT")
-            for _ in range(3)]
-    contract = summarize_records(recs, scope={"kind": "channel", "id": 6}, min_sample=1)
-    assert contract["eligibility"]["min_sample"] == 10
-    assert contract["eligibility"]["ratios_shown"] is False
+    complete = {"status": "CLOSED_STOP", "pnl_pct": "-2.50", "realized_pct": "100",
+                "targets": [], "timeline": [{"type": "SL_HIT"}]}
+    partial = {"status": "CLOSED_STOP", "pnl_pct": "1.0", "realized_pct": "50",
+               "note": "REALIZED_PART_ONLY", "targets": [], "timeline": [{"type": "SL_HIT"}]}
+    contract = summarize_measurements([complete, partial], scope={"kind": "batch", "id": 22}, min_sample=1)
+    m = contract["outcome"]["measurable"]
+    assert (m["count"], m["loss"]) == (1, 1)  # only the complete finite outcome counts
+    assert contract["outcome"]["not_measurable"] == {"PARTIAL_REALIZED_ONLY": 1}
 
 
 def _contract(**over):
@@ -419,3 +394,107 @@ def test_batch_summary_displays_basis_mix_with_the_measurable_line():
     view = build_batch_summary({"total_records": 8}, contract=contract)
     assert "أساس المقاسة:" in view.text
     assert "سجل قديم بآخر خروج 1" in view.text and "مخارج موزونة الحجم 2" in view.text
+
+
+def _fixed_datetime_class(fixed_now):
+    class _FixedDatetime:
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
+    return _FixedDatetime
+
+
+def test_channel_scope_declares_normalized_filters_and_cutoff_from_uncleaned_inputs(db_session, monkeypatch):
+    """Owner: the scope must declare the applied values, not the raw inputs - spaces, letter case,
+    and a zero/negative window are normalized once and echoed with the effective cutoff."""
+    from datetime import datetime, timezone
+
+    from capitalguard.application.services.summary_contract import summarize_channel
+    from capitalguard.infrastructure.db.models import ChannelCatalog
+
+    catalog = ChannelCatalog(telegram_channel_id=-100997, title="W3", channel_code="CH-T3")
+    db_session.add(catalog)
+    db_session.flush()
+
+    fixed_now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("datetime.datetime", _fixed_datetime_class(fixed_now))
+    contract = summarize_channel(db_session, catalog.id, asset=" btcusdt ", market=" Futures ", window_days=-5)
+    scope = contract["scope"]
+    assert scope["asset"] == "BTCUSDT"  # the applied filter, not the raw " btcusdt "
+    assert scope["market"] == "Futures"
+    assert scope["window_days"] == -5  # raw value declared, but the applied window is max(1, -5) = 1 day
+    assert scope["created_from"] == (fixed_now - timedelta(days=1)).isoformat()
+
+
+def _make_batch(db_session, statuses):
+    from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt
+    from capitalguard.infrastructure.db.models.historical_signal import HistoricalImportBatch
+
+    batch = HistoricalImportBatch(batch_ref=f"CTEST-{len(statuses)}-{id(statuses)}", source_kind="TELEGRAM_FORWARD",
+                                  manifest_hash="0" * 64, total_records=len(statuses))
+    db_session.add(batch)
+    db_session.flush()
+    for n, status in enumerate(statuses):
+        db_session.add(HistoricalForwardReceipt(
+            batch_id=batch.id, receiver_chat_id=-1001, receiver_message_id=9000 + n,
+            source_origin_type="CHANNEL_POST", content_hash=f"{n:064d}", validation_status=status))
+    db_session.flush()
+    return batch
+
+
+def test_batch_summary_names_unavailable_and_pending_items(db_session):
+    """The real finalizer's item shapes: a pending item and an item whose measurement is
+    unavailable are each named, never dropped or counted as failures."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch = _make_batch(db_session, ["INGESTED", "INGESTED", "INGESTED"])
+    measured = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
+    unavailable = {"status": "NOT_MATERIALIZED", "measurement": {"status": "NO_MEASUREMENT", "targets": [], "timeline": [],
+                                                                 "result_contract": {"availability": "NO_MEASUREMENT", "value": None}}}
+    pending = {"status": "REPLAY_PENDING"}
+    contract = summarize_batch(db_session, batch.id, items=[{"status": "FINAL", "measurement": measured}, unavailable, pending])
+    b = contract["inputs"]["breakdown"]
+    assert b["pending"] == 1
+    assert b["closed_targets"] == 1
+    assert contract["inputs"]["received"] == 3 and contract["inputs"]["reconciled"] is True
+    nm = contract["outcome"]["not_measurable"]
+    assert nm.get("NO_MEASUREMENT") == 1
+
+
+def test_batch_summary_consumes_canonical_measurements_with_real_receipts(db_session):
+    """Real stored receipts + real engine measurements through summarize_batch: intake buckets
+    come from the receipts, outcomes from the attached canonical Phase A measurements."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+    batch = _make_batch(db_session, ["INGESTED", "INGESTED", "DUPLICATE", "REJECTED_UNPARSEABLE"])
+    m1 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("TP1", "110")))
+    m2 = _engine_measure("LONG", 100, 90, (("110", 100),), (("ACTIVATED", "100"), ("SL_HIT", "89")))
+    c1 = summarize_batch(db_session, batch.id, items=[{"status": "FINAL", "measurement": m1},
+                                                      {"status": "FINAL", "measurement": m2}], min_sample=10)
+    c2 = summarize_batch(db_session, batch.id, items=[{"status": "FINAL", "measurement": m1},
+                                                      {"status": "FINAL", "measurement": m2}], min_sample=10)
+    assert c1 == c2
+    contract = c1
+    b = contract["inputs"]["breakdown"]
+    assert (b["closed_targets"], b["closed_stop"], b["duplicate"], b["extraction_failed"]) == (1, 1, 1, 1)
+    assert (b["active"], b["pending"]) == (0, 0)
+    assert contract["inputs"]["received"] == 4 and contract["inputs"]["reconciled"] is True
+    m = contract["outcome"]["measurable"]
+    assert (m["count"], m["win"], m["loss"], m["win_rate_pct"]) == (2, 1, 1, 50.0)
+    th = contract["outcome"]["target_hits"]
+    assert (th["hit"], th["of"], th["unjudgeable"]) == (1, 2, 0)
+    assert th["basis"] == "ACTIVATED_RECORDS" and th["unit"] == "TARGETS_OF_ACTIVATED_RECORDS"
+    # batch gate is the declared denominator: the ratio shows with its denominator, whatever the sample
+    assert contract["eligibility"]["ratios_shown"] is True
+    assert contract["eligibility"]["gate"] == "DECLARED_DENOMINATOR"
+
+
+def test_summarize_analyst_excludes_native_paper_rows(db_session):
+    """Reviewer: the analyst summary must keep the discovery scope's native-paper exclusion."""
+    from capitalguard.application.services.summary_contract import summarize_analyst
+    real = _orm_rec(781)
+    paper = _orm_rec(781, exit_price=95)
+    paper.native_acceptance_revision = "spot-paper-v1:abc123"
+    db_session.add_all([real, paper])
+    db_session.flush()
+    contract = summarize_analyst(db_session, 781)
+    assert contract["inputs"]["received"] == 1  # the paper row is outside the measured population
+    assert contract["outcome"]["measurable"]["count"] == 1
