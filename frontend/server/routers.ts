@@ -7,7 +7,7 @@ import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { capitalguardRouter } from "./capitalguard";
 import * as db from "./db";
-import { authenticateTelegramInitData } from "./telegram-auth";
+import { authenticateTelegramInitData, telegramAuthRejection } from "./telegram-auth";
 
 export const appRouter = router({
     // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
@@ -17,24 +17,30 @@ export const appRouter = router({
     telegram: publicProcedure
       .input(z.object({ initData: z.string().trim().min(20).max(10_000) }))
       .mutation(({ ctx, input }) => withRpcPermit(ctx.limits ?? webResourceLimits, "login", clientNetworkKey(ctx.req), ctx.res, async () => {
-        const identity = await authenticateTelegramInitData(input.initData);
-        await db.upsertUser({
-          openId: identity.openId,
-          name: identity.name,
-          loginMethod: identity.loginMethod,
-          role: identity.role,
-          lastSignedIn: new Date(),
-        });
-        const user = await db.getUserByOpenId(identity.openId);
-        if (!user) throw new Error("TELEGRAM_WEB_USER_NOT_PERSISTED");
+        try {
+          const identity = await authenticateTelegramInitData(input.initData);
+          await db.upsertUser({
+            openId: identity.openId,
+            name: identity.name,
+            loginMethod: identity.loginMethod,
+            role: identity.role,
+            lastSignedIn: new Date(),
+          });
+          const user = await db.getUserByOpenId(identity.openId);
+          if (!user) throw new Error("TELEGRAM_WEB_USER_NOT_PERSISTED");
 
-        await sdk.revokeRequestSession(ctx.req);
-        const sessionToken = await sdk.createSessionToken(user.openId);
-        ctx.res.cookie(COOKIE_NAME, sessionToken, {
-          ...getSessionCookieOptions(ctx.req),
-          maxAge: SESSION_TTL_MS,
-        });
-        return user;
+          await sdk.revokeRequestSession(ctx.req);
+          const sessionToken = await sdk.createSessionToken(user.openId);
+          ctx.res.cookie(COOKIE_NAME, sessionToken, {
+            ...getSessionCookieOptions(ctx.req),
+            maxAge: SESSION_TTL_MS,
+          });
+          return user;
+        } catch (error) {
+          // A proven Telegram auth rejection reaches the user as UNAUTHORIZED,
+          // never as a server error; every other failure is rethrown unchanged.
+          throw telegramAuthRejection(error) ?? error;
+        }
       })),
     logout: publicProcedure.mutation(async ({ ctx }) => {
       await sdk.revokeRequestSession(ctx.req);

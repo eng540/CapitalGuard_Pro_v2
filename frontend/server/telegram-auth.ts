@@ -1,3 +1,4 @@
+import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { coreVerifyTelegramInitData } from "./core-adapter";
 
@@ -20,6 +21,24 @@ export type TelegramWebIdentity = {
 
 function authError(code: string): Error {
   return new Error(code);
+}
+
+// Fixed codes that prove the Telegram identity itself was rejected. Anything
+// else - Core outage, timeout, rejected service key, unexpected payload - is
+// an upstream/server problem and must keep surfacing as a server error.
+const TELEGRAM_AUTH_REJECTIONS: ReadonlySet<string> = new Set([
+  "TELEGRAM_AUTH_INVALID",
+  "TELEGRAM_AUTH_EXPIRED",
+  "CAPITALGUARD_TMA_INITDATA_INVALID",
+  "CAPITALGUARD_TMA_AUTH_DENIED",
+]);
+
+/** Maps a proven Telegram auth rejection to an honest UNAUTHORIZED; returns null for every other failure. */
+export function telegramAuthRejection(error: unknown): TRPCError | null {
+  if (error instanceof Error && TELEGRAM_AUTH_REJECTIONS.has(error.message)) {
+    return new TRPCError({ code: "UNAUTHORIZED", message: error.message });
+  }
+  return null;
 }
 
 /** Parses only after Core has verified Telegram's HMAC signature. */

@@ -145,6 +145,20 @@ describe("CapitalGuard Core adapter", () => {
     expect(JSON.parse(requestBody)).toEqual({ init_data: "auth_date=1&user=%7B%7D" });
   });
 
+  it("maps only the Core verifier's own auth denials to a fixed rejection code", async () => {
+    const env = { CAPITALGUARD_CORE_BASE_URL: "https://core.example", CAPITALGUARD_CORE_API_KEY: "private-service-key" };
+    const deniedFetch = async () => new Response(JSON.stringify({ detail: "Authentication Failed" }), { status: 403 });
+    const invalidIdentityFetch = async () => new Response(JSON.stringify({ detail: "Telegram identity is invalid" }), { status: 403 });
+    const rejectedServiceKeyFetch = async () => new Response(JSON.stringify({ detail: "Core service authorization rejected" }), { status: 403 });
+    const outageFetch = async () => new Response(JSON.stringify({ detail: "Internal Server Error" }), { status: 500 });
+
+    await expect(coreVerifyTelegramInitData("auth_date=1&user=%7B%7D", deniedFetch as typeof fetch, env)).rejects.toThrow("CAPITALGUARD_TMA_AUTH_DENIED");
+    await expect(coreVerifyTelegramInitData("auth_date=1&user=%7B%7D", invalidIdentityFetch as typeof fetch, env)).rejects.toThrow("CAPITALGUARD_TMA_AUTH_DENIED");
+    // A rejected service key or an upstream outage is never an auth rejection.
+    await expect(coreVerifyTelegramInitData("auth_date=1&user=%7B%7D", rejectedServiceKeyFetch as typeof fetch, env)).rejects.toThrow("CAPITALGUARD_CORE_API_403:Core service authorization rejected");
+    await expect(coreVerifyTelegramInitData("auth_date=1&user=%7B%7D", outageFetch as typeof fetch, env)).rejects.toThrow("CAPITALGUARD_CORE_API_500:Internal Server Error");
+  });
+
   it("requests a trader read model only through the server-side Core adapter", async () => {
     let requestUrl = "";
     let authorization = "";

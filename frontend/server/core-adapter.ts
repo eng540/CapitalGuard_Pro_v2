@@ -638,6 +638,13 @@ export async function coreVerifyTelegramInitData(initData: string, fetchImpl: ty
     if (error instanceof Error && error.message === "CAPITALGUARD_CORE_COMMAND_INVALID") {
       throw new Error("CAPITALGUARD_TMA_INITDATA_INVALID");
     }
+    // Only the verify endpoint's own auth denials become an auth rejection; a
+    // rejected service key, outage, timeout or any other status stays a server
+    // error so an upstream problem is never disguised as a user auth failure.
+    const denial = error as CoreCommandError;
+    if (denial?.status === 403 && (denial.code === "Authentication Failed" || denial.code === "Telegram identity is invalid")) {
+      throw new Error("CAPITALGUARD_TMA_AUTH_DENIED");
+    }
     throw error;
   }
   if (typeof payload.telegram_id !== "number" || !Number.isSafeInteger(payload.telegram_id) || payload.telegram_id <= 0) {
