@@ -10,16 +10,24 @@ async def _run(http_request, callback, args, kwargs, lane, capacity):
     call = partial(callback, *args, **kwargs)
     if state is None:
         return await to_thread.run_sync(call)
+    return await to_thread.run_sync(call, limiter=_lane_limiter(state, lane, capacity))
+
+
+def _lane_limiter(state, lane, capacity):
     limiter = getattr(state, lane, None)
     if limiter is None:
         limiter = CapacityLimiter(capacity)
         setattr(state, lane, limiter)
-    return await to_thread.run_sync(call, limiter=limiter)
+    return limiter
+
+
+READ_LANE = "workspace_db_read_limiter"
+READ_SLOTS = 4
 
 
 async def run_workspace_db_read(http_request, read, /, *args, **kwargs):
     """Isolate a complete read from ASGI and the default health worker lane."""
-    return await _run(http_request, read, args, kwargs, "workspace_db_read_limiter", 4)
+    return await _run(http_request, read, args, kwargs, READ_LANE, READ_SLOTS)
 
 
 class WorkspaceReadBusy(RuntimeError):
@@ -38,11 +46,19 @@ async def run_historical_outcome_db_read(http_request, read, /):
     except WouldBlock:
         raise WorkspaceReadBusy() from None
     try:
-        # The common worker does not abandon an already running SQL thread on
-        # cancellation. This budget applies only while waiting for a read slot.
-        with move_on_after(0.25):
-            return await run_workspace_db_read(http_request, read)
-        raise WorkspaceReadBusy()
+        lane = _lane_limiter(state, READ_LANE, READ_SLOTS)
+        with move_on_after(0.25) as queued:
+            await lane.acquire()
+        if queued.cancelled_caught:
+            raise WorkspaceReadBusy()
+        try:
+            # The shared admission token is already held for the whole DB unit
+            # of work. A per-call dispatch limiter avoids acquiring it twice or
+            # waiting on the default health-worker capacity. The queue timeout
+            # ended before dispatch, so it cannot cancel a started SQL read.
+            return await to_thread.run_sync(read, limiter=CapacityLimiter(1))
+        finally:
+            lane.release()
     finally:
         admission.release()
 

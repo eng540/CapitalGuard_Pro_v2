@@ -124,3 +124,46 @@ async def test_outcome_does_not_open_session_while_workspace_lane_is_full(app, m
     finally:
         for borrower in borrowers:
             limiter.release_on_behalf_of(borrower)
+
+
+@pytest.mark.asyncio
+async def test_started_outcome_keeps_success_past_queue_deadline(app, monkeypatch):
+    from math import isinf
+    from time import perf_counter
+    from anyio import current_effective_deadline
+    from capitalguard.interfaces.api import workspace_worker
+
+    dispatch_deadlines = []
+    entered, unblock = Event(), Event()
+    original_dispatch = workspace_worker.to_thread.run_sync
+
+    async def observe_dispatch(*args, **kwargs):
+        dispatch_deadlines.append(current_effective_deadline())
+        return await original_dispatch(*args, **kwargs)
+
+    @contextmanager
+    def sql():
+        entered.set()
+        assert unblock.wait(2)
+        yield SimpleNamespace(get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="sqlite")))
+
+    monkeypatch.setattr(workspace_worker.to_thread, "run_sync", observe_dispatch)
+    monkeypatch.setattr(webapp, "independent_read_session", sql)
+    monkeypatch.setattr(webapp, "_require_workspace_actor", lambda *_args, **_kwargs: SimpleNamespace(id=17))
+    saved = {"ok": True, "state": "SAVED", "batch_id": 89, "batch_ref": "FIXTURE-89"}
+    monkeypatch.setattr(webapp.HistoricalWebIntakeService, "read_intake_outcome", lambda *_args, **_kwargs: saved)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://synthetic.invalid") as client:
+        task = asyncio.create_task(client.post(POST, json=BODY, headers=AUTH))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            started = perf_counter()
+            await asyncio.sleep(0.35)
+            assert perf_counter() - started > 0.25 and not task.done()
+        finally:
+            unblock.set()
+            response = await task
+        assert response.status_code == 200 and response.json() == saved
+        assert len(dispatch_deadlines) == 1 and isinf(dispatch_deadlines[0]), "queue deadline was still active at worker dispatch"
+        assert app.state.workspace_db_read_limiter.borrowed_tokens == 0
+        assert app.state.historical_outcome_db_admission.borrowed_tokens == 0
