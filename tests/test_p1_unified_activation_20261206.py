@@ -464,3 +464,33 @@ async def test_paper_commit_and_arm_never_wait_on_a_hung_notification(registry, 
     assert session.get(Recommendation, rec.id) is not None
     edit_release.set()
     await asyncio.wait_for(pending, 2)
+
+
+async def test_tradingview_numeric_market_is_explicitly_rejected_before_any_effect(registry, monkeypatch):
+    from fastapi import HTTPException
+    from capitalguard.infrastructure.db.models import RecommendationEvent
+    import capitalguard.interfaces.webhook.tradingview as tv
+    from capitalguard.application.services.trade_service import TradeService
+
+    s = registry()
+    svc, announced = _service(monkeypatch)
+    analyst, _ = _analyst(s, 880107)
+    registry.remove()
+    monkeypatch.setattr(tv, 'TRADINGVIEW_ANALYST_TELEGRAM_ID', analyst.telegram_user_id)
+    monkeypatch.setattr(tv.settings, 'TV_WEBHOOK_SECRET', 'isolated-webhook-fixture', raising=False)
+    svc.price_service.get_cached_price.return_value = None
+    svc.schedule_activation_after_commit = MagicMock()
+    ts = TradeService(repo=MagicMock(), notifier=MagicMock(), market_data_service=MagicMock(),
+                      price_service=MagicMock(), creation_service=svc, lifecycle_service=MagicMock())
+    payload = tv.TVSignal(symbol='BTCUSDT', side='LONG', entry=Decimal('100'), sl=Decimal('95'),
+                          targets=[Decimal('110')], order_type='MARKET')
+    request = types.SimpleNamespace(headers={'X-TV-Secret':'isolated-webhook-fixture'})
+    with pytest.raises(HTTPException, match='signed.*MARKET|MARKET.*signed') as exc:
+        await tv.tradingview_webhook(payload, request, trade_service=ts)
+    assert exc.value.status_code == 400
+    s = registry()
+    assert not s.query(Recommendation).count()
+    assert not s.query(RecommendationEvent).count()
+    assert not s.query(PublicationDelivery).count()
+    svc.schedule_activation_after_commit.assert_not_called()
+    announced.assert_not_awaited()

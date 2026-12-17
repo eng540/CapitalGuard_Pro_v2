@@ -258,11 +258,14 @@ async def test_existing_web_endpoints_reject_numeric_only_market_without_venue_e
     _bind(monkeypatch)
     body=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=99,
               stop_loss=95, targets_raw='115@100', idempotency_key='old-numeric-fixture-12345',
-              reviewed_market_entry='104', venue_market_quote={'price':99})
+              reviewed_market_entry='104', venue_market_quote={'price':99}, market_entry_band={'min':'103','max':'105'})
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
-        if not path.endswith('/preview'):
-            from tests.test_webapp_preview_binding_20261217 import with_bound_confirm_token
-            body = with_bound_confirm_token(body, actor.telegram_user_id)
+        if not path.endswith('/preview') and case != 'unauthenticated':
+            svc.alert_service.observed_card_quote.return_value=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal('104'),now)
+            start=(await client.post('/api/webapp/recommendations/preview',json=body)).json()
+            assert start['ok']
+            body['preview_token']=start['preview_token']
+            svc.alert_service.observed_card_quote.return_value=quote
         response=await client.post(path,json=body)
     if case=='fresh':
         assert response.json()['ok'] is True
@@ -270,13 +273,13 @@ async def test_existing_web_endpoints_reject_numeric_only_market_without_venue_e
             assert response.json()['preview']['entry']=='104' and session.query(Recommendation).count()==0
         else:
             assert session.query(Recommendation).one().entry==Decimal('104')
-            assert session.query(RecommendationEvent).one().event_data['venue_observed_at']==stamp.isoformat()
-        svc.alert_service.observed_card_quote.assert_called_once_with('BTCUSDT','Spot')
+            assert session.query(RecommendationEvent).one().event_data['venue_observed_at']==now.isoformat()
+        assert svc.alert_service.observed_card_quote.call_count == (1 if path.endswith('/preview') else 2)
     else:
         if case=='unauthenticated':
             assert response.status_code==401
         else:
-            assert 'fresh venue-timed price' in response.json()['error']['message']
+            assert ('fresh venue-timed price' if path.endswith('/preview') else 'Fresh venue price') in response.json()['error']['message']
         assert session.query(Recommendation).count()==0
     svc.price_service.get_cached_price.assert_not_awaited()
     announced.assert_not_awaited()
@@ -298,9 +301,16 @@ async def test_actual_creator_uses_timed_quote_or_never_allocates(monkeypatch,ca
     rec_args=dict(asset='BTCUSDT',market='Spot',side='LONG', order_type='MARKET',
                   entry=Decimal('98') if case=='spoofed_entry' else Decimal('0'), stop_loss=Decimal('95'),
                   targets=[{'price':Decimal('102' if case=='bad_targets' else '115'), 'close_percent':100}])
+    from capitalguard.config import settings
+    from capitalguard.domain.preview_binding import issue_preview_token, recommendation_content_hash
+    monkeypatch.setattr(settings, 'API_KEY', 'writer-signed-fixture')
+    rec_args['market_entry_band']={'min':'103','max':'105'}
+    token=issue_preview_token(settings.API_KEY, fixture.actor.id, recommendation_content_hash(rec_args, '104'),
+        market_observation={'source':quote.source,'observed_at':quote.observed_at.isoformat(),'band':rec_args['market_entry_band']})
+    proof={'_web_venue_market_quote':quote,'_web_market_confirmation_quote':quote,'_signed_market_preview_token':token}
     if case=='fresh':
         await fixture.creator.create_and_publish_recommendation_async(str(fixture.actor.id),fixture.db,
-                    _web_venue_market_quote=quote,**rec_args)
+                    **proof,**rec_args)
         assert fixture.db.add.call_args_list[0].args[0].entry==Decimal('104')
         event=event_data(fixture)
         assert event['observed_price']=='104' and event['venue_observed_at']==quote.observed_at.isoformat()
@@ -308,7 +318,7 @@ async def test_actual_creator_uses_timed_quote_or_never_allocates(monkeypatch,ca
     else:
         with pytest.raises(core.RecommendationValidationError):
             await fixture.creator.create_and_publish_recommendation_async(str(fixture.actor.id),fixture.db,
-                        _web_venue_market_quote=quote,**rec_args)
+                        **proof,**rec_args)
         fixture.db.add.assert_not_called()
     fixture.price.get_cached_price.assert_not_awaited()
 
@@ -326,11 +336,15 @@ async def test_web_market_runs_through_the_real_admission_creator_and_idempotenc
     quote = CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',Decimal('104'),datetime.now(timezone.utc))
     from capitalguard.config import settings as _settings
     monkeypatch.setattr(_settings, "API_KEY", "test-preview-binding-key")
-    from tests.test_webapp_preview_binding_20261217 import issue_bound_token
+    from capitalguard.domain.preview_binding import issue_preview_token, recommendation_content_hash
+    from capitalguard.application.services.web_command_service import WebMarketPreviewAlreadyUsed
+    recommendation['market_entry_band']={'min':'103','max':'105'}
+    svc.alert_service.observed_card_quote.return_value=quote
     kwargs=dict(actor_telegram_id=actor.telegram_user_id, idempotency_key='web-venue-canonical-1',
                 creation_service=svc,recommendation=recommendation,
-                preview_token=issue_bound_token(actor.telegram_user_id, recommendation, "104"))
-    svc.alert_service.observed_card_quote.return_value=quote
+                preview_token=issue_preview_token(_settings.API_KEY, actor.telegram_user_id,
+                    recommendation_content_hash(recommendation, '104'), market_observation={
+                        'source':quote.source,'observed_at':quote.observed_at.isoformat(),'band':recommendation['market_entry_band']}))
     svc.schedule_activation_after_commit=Mock()  # isolated evidence commit, no activation
     first=await route.confirm_analyst_recommendation(session,reviewed_market_entry='104',**kwargs)
     session.commit()
@@ -338,8 +352,8 @@ async def test_web_market_runs_through_the_real_admission_creator_and_idempotenc
     assert session.query(Recommendation).one().entry==Decimal('104')
     assert session.query(RecommendationEvent).one().event_data['venue_observed_at']==quote.observed_at.isoformat()
     svc.alert_service.observed_card_quote.return_value=None
-    repeated=await route.confirm_analyst_recommendation(session,reviewed_market_entry='104',**kwargs)
-    assert repeated == first  # keep the existing idempotent response schema
+    with pytest.raises(WebMarketPreviewAlreadyUsed):
+        await route.confirm_analyst_recommendation(session,reviewed_market_entry='104',**kwargs)
     assert session.query(Recommendation).count()==1
     svc.price_service.get_cached_price.assert_not_awaited()
     announced.assert_not_awaited()
@@ -384,12 +398,11 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
     monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
     _bind(monkeypatch)
     order=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
-               stop_loss=90, targets_raw='120@100', idempotency_key='market-review-move-fixture')
+               stop_loss=90, targets_raw='120@100', idempotency_key='market-review-move-fixture', market_entry_band={'min':'99','max':'101'})
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
-        if path.endswith('/create'):
-            price=(await client.get('/api/webapp/price?symbol=BTCUSDT&market=Spot&quote_scope=venue')).json()['price_exact']
-        else:
-            price=(await client.post('/api/webapp/recommendations/preview',json=order)).json()['preview']['entry']
+        pre=(await client.post('/api/webapp/recommendations/preview',json=order)).json()
+        price=pre['preview']['entry']
+        order['preview_token']=pre['preview_token']
         assert price=='100'
         if case=='missing_review':
             order['entry']=99  # an old fixed-target client cannot use absence as permission
@@ -398,8 +411,6 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
         b=Decimal('110' if case=='price_moved' else '100')
         stamp=now-timedelta(seconds=11) if case=='expired' else now
         current[0]=CardObservedQuote('BTCUSDT','Spot','BINANCE_WS',b,stamp)
-        from tests.test_webapp_preview_binding_20261217 import with_bound_confirm_token
-        order = with_bound_confirm_token(order, analyst.telegram_user_id)
         if case == 'bad_review':
             # Core issues only valid preview prices. Corrupt the signed payload on the wire.
             order['reviewed_market_entry'] = 'bad'
@@ -409,7 +420,7 @@ async def test_reviewed_market_basis_is_checked_before_any_create(monkeypatch, a
         if case in {'missing_review','bad_review'}:
             assert svc.alert_service.observed_card_quote.call_count == 1  # only the earlier display/preview
     elif case=='expired':
-        assert 'fresh venue-timed price' in result['error']['message']
+        assert 'Fresh venue price' in result['error']['message']
     else:
         assert result['ok'] and session.query(Recommendation).one().entry==b
         assert Decimal(session.query(Recommendation).one().targets[0]['price'])==120
@@ -437,7 +448,8 @@ async def test_small_exact_venue_price_review_matches_database(monkeypatch, app,
     monkeypatch.setattr(webapp,'session_scope',lambda:nullcontext(session))
     _bind(monkeypatch)
     body=dict(asset='BTCUSDT',market='SPOT',side='LONG',order_type='MARKET',entry=0,
-              stop_loss=0.0001, targets_raw='0.00015@100', idempotency_key='small-venue-price-fixture')
+              stop_loss=0.0001, targets_raw='0.00015@100', idempotency_key='small-venue-price-fixture',
+              market_entry_band={'min':'0.000123','max':'0.000124'})
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://synthetic.invalid') as client:
         price=(await client.get('/api/webapp/price?symbol=BTCUSDT&market=Spot&quote_scope=venue')).json()['price_exact']
         preview_response=(await client.post('/api/webapp/recommendations/preview',json=body)).json()

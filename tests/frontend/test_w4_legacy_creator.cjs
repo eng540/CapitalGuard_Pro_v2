@@ -15,7 +15,7 @@ const preview = {attempt_ref: ref, preview_token: 'signed-preview', ok: true, pr
 function mount(request) {
     const dom = Object.fromEntries(['submissionStatus','submitBtn','recoveryRetry'].map(id => [id, {}]));
     const context = createContext({window: {Telegram: {WebApp: {}}, sessionStorage: {getItem: () => ref}},
-        document: {getElementById: id => dom[id]}, fetch: request});
+        document: {getElementById: id => dom[id]}, fetch: request, setTimeout: () => 1, clearTimeout: () => {}});
     runInContext(script, context);
     runInContext(`tg.initData = 'fixture';
         validateLogic = () => true;
@@ -50,3 +50,27 @@ test('mounted legacy composer blocks preview until the actor-owned previous resu
     await app.evaluate('publish()');
     assert.deepEqual(calls, ['/api/webapp/recommendations/attempt', '/api/webapp/recommendations/preview']);
 });
+
+
+for (const venue of ['SPOT','FUTURES']) {
+    test(`Telegram Mini App ${venue} sends signed MARKET entry even when indicative price differs`, async () => {
+        const calls = [];
+        const response = {...preview, preview: {...preview.preview, market: venue, side:'LONG', order_type:'MARKET',
+            entry:'100.01', stop_loss:'90', targets:[{price:'120',close_percent:100}], notes:'', leverage_x:null,
+            market_entry_band:{min:'99',max:'101'}, market_review_expires_at:new Date(Date.now()+600_000).toISOString(),
+            market_entry_band_width_pct:'1.9998', publication:{eligible_channel_count:1,channels:[{id:5,title:'Fixture channel'}]}}};
+        const app = mount(async (url, init) => {
+            calls.push({url, body:JSON.parse(init.body)});
+            return {ok:true, json:async()=>url.endsWith('/preview') ? response : {ok:true,public_ref:'REC-FIXTURE'}};
+        });
+        app.evaluate(`w4RecoveryBlocked=false; currentType='MARKET'; currentMarket='${venue}';
+            activeVenueQuote=()=>({price:100,priceExact:'100'});
+            collectSubmission=()=>({asset:'ETHUSDT', market:'${venue}',side:'LONG',order_type:'MARKET',entry:0,stop_loss:90,
+                targets_raw:'120@100',notes:'',channel_ids:[5],market_entry_band:{min:'99',max:'101'}});`);
+        await app.evaluate('publish()');
+        await app.evaluate('publish()');
+        assert.equal(calls[1].url, '/api/webapp/recommendations/confirm');
+        assert.equal(calls[1].body.reviewed_market_entry, '100.01');
+        assert.deepEqual(calls[1].body.market_entry_band, {min:'99',max:'101'});
+    });
+}

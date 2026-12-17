@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   quote: undefined as undefined | Record<string, unknown>, updated: 0, options: {} as Record<string, any>,
-  refresh: vi.fn(), noop: vi.fn(),
+  refresh: vi.fn(), noop: vi.fn(), preview: {} as Record<string, unknown>,
 }));
 vi.mock("@/components/DashboardLayout", () => ({default: ({children}: {children: React.ReactNode}) => <div>{children}</div>}));
 vi.mock("@/lib/trpc", () => ({trpc: {
@@ -17,10 +17,13 @@ vi.mock("@/lib/trpc", () => ({trpc: {
     analyst: {
       dashboard:{useQuery: () => ({})}, assets:{useQuery: () => ({})}, publicationChannels:{useQuery: () => ({})},
       recommendationAttempt:{useQuery: () => ({})}, recommendationPublication:{useQuery: () => ({})},
-      previewRecommendation:{useMutation: ({onSuccess}: {onSuccess:(result:unknown,input:unknown)=>void}) => ({mutate:(input:unknown) => {
+      previewRecommendation:{useMutation: ({onSuccess,onSettled}: {onSuccess:(result:unknown,input:unknown)=>void;onSettled:()=>void}) => ({mutate:(input:unknown) => {
         h.noop(input);
-        onSuccess({preview_token:"fixture-preview",asset:"BTCUSDT",market:"Futures",side:"LONG",order_type:"MARKET",
-          entry:"104",stop_loss:"90",targets:[{price:"110",close_percent:100}],publication:{eligible_channel_count:0}},input);
+        onSuccess({preview_token:"fixture-preview",asset:"BTCUSDT",market:h.quote?.market,side:"LONG",order_type:"MARKET",
+          entry:"104",stop_loss:"90",targets:[{price:"110",close_percent:100}],leverage_x:null,notes:"",
+          market_entry_band:{min:"103.90",max:"104.10"},market_review_expires_at:new Date(Date.now()+10_000).toISOString(),
+          publication:{eligible_channel_count:0,channels:[]},...h.preview},input);
+        onSettled();
       }})},
       confirmRecommendation:{useMutation: () => ({mutate:h.noop})},
     },
@@ -29,14 +32,19 @@ vi.mock("@/lib/trpc", () => ({trpc: {
 import AnalystWorkspace from "./AnalystWorkspace";
 
 const start = Date.parse("2026-12-17T11:00:00Z");
-function quote(stamp: number, fetched: number, remaining: number) {
-  h.quote = {symbol:"BTCUSDT",market:"Futures",source:"venue_only",status:"available",clock_basis:"venue",
+function quote(stamp: number, fetched: number, remaining: number, market = "Futures") {
+  h.quote = {symbol:"BTCUSDT",market,source:"venue_only",status:"available",clock_basis:"venue",
     price:104,price_exact:"104",observed_at:new Date(stamp).toISOString(),remaining_ms:remaining};
   h.updated=fetched;
 }
-function openMarket() {
+function openMarket(market = "Futures") {
   const view = render(<AnalystWorkspace/>);
+  if (market === "Spot") fireEvent.click(screen.getByRole("button", {name:/^Spot شراء/}));
   fireEvent.click(screen.getByRole("button", {name:/^Market يحتاج/}));
+  for (const [label, value] of [["أدنى دخول MARKET", "103.90"], ["أعلى دخول MARKET", "104.10"]]) {
+    const field = screen.queryByLabelText(label);
+    if (field) fireEvent.change(field, {target:{value}});
+  }
   fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"90"}});
   fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:"110"}});
   return view;
@@ -45,7 +53,7 @@ function delay() {
   const policy=h.options.refetchInterval;
   return typeof policy === "function" ? policy({state:{data:h.quote,dataUpdatedAt:h.updated}}) : policy;
 }
-beforeEach(() => {vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
+beforeEach(() => {h.preview={}; vi.stubGlobal("React", React); vi.useFakeTimers(); vi.setSystemTime(start); quote(start,start,10_000);});
 afterEach(() => {cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); h.refresh.mockClear(); h.noop.mockClear();});
 
 it("refreshes a visible MARKET workspace well before the hard expiry on each healthy polling cycle", () => {
@@ -95,3 +103,29 @@ it("does not poll hidden MARKET tabs and requests one fresh sample immediately o
   view.rerender(<AnalystWorkspace/>);
   expect(screen.getByText("104")).toBeTruthy();
 });
+
+
+it.each(["Spot", "Futures"])("%s confirms a signed entry one cent above the older displayed quote", market => {
+  quote(start,start,10_000,market);
+  h.preview={entry:"104.01"};
+  openMarket(market);
+  fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+  const confirm=screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement;
+  expect(confirm.disabled).toBe(false);
+  expect(screen.getByText("+0.01")).toBeTruthy();
+  h.noop.mockClear();
+  fireEvent.click(confirm);
+  expect(h.noop).toHaveBeenCalledOnce();
+  expect(h.noop.mock.calls[0][0]).toMatchObject({reviewedMarketEntry:"104.01",marketEntryBand:{min:"103.90",max:"104.10"},previewToken:"fixture-preview"});
+});
+
+it.each(["Spot", "Futures"].flatMap(market => ["expired", "outside", "stop", "target", "share", "channel"].map(reason => [market, reason])))
+  ("%s blocks confirmation for %s", (market, reason) => {
+    quote(start,start,10_000,market);
+    h.preview={...({expired:{market_review_expires_at:new Date(start-1).toISOString()},outside:{entry:"104.11"},
+      stop:{stop_loss:"91"}, target:{targets:[{price:"111",close_percent:100}]}, share:{targets:[{price:"110",close_percent:99}]},
+      channel:{publication:{eligible_channel_count:1,channels:[{id:99,title:"Incorrect channel"}]}}} as const)[reason as "expired"]};
+    openMarket(market);
+    fireEvent.click(screen.getByRole("button", {name:"معاينة آمنة"}));
+    expect((screen.getByRole("button", {name:"تأكيد وإنشاء"}) as HTMLButtonElement).disabled).toBe(true);
+  });

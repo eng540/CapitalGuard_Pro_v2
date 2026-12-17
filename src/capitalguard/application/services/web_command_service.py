@@ -39,6 +39,10 @@ class WebMarketReviewChanged(WebCommandError):
     """The latest eligible quote no longer matches the interactive review basis."""
 
 
+class WebMarketPreviewAlreadyUsed(WebCommandError):
+    """A new MARKET write is refused; recover the existing outcome with the read route."""
+
+
 class WebConfirmationPending(WebCommandError):
     """Another request owns this same preview command; retry it, never start a new one."""
 
@@ -1214,21 +1218,30 @@ class WebCommandService:
         recommendation: dict,
         reviewed_market_entry: str | None = None,
         preview_token: str | None = None,
+        creation_surface: str = "web",
     ) -> dict:
         """Persist a reviewed order once across equivalent previews and retries."""
+        if creation_surface not in ("web", "telegram"):
+            raise WebCommandError("Unsupported analyst confirmation surface.")
         actor = self.require_analyst(session, actor_telegram_id)
         from capitalguard.domain.preview_binding import (
-            PreviewBindingError, preview_attempt_ref, recommendation_content_hash, verify_preview_token,
+            PreviewBindingError, exact_price_delta, market_entry_band, preview_attempt_ref, recommendation_content_hash,
+            validated_market_entry_band, verify_preview_token,
         )
         from capitalguard.config import settings as _settings
 
+        is_market = str(recommendation["order_type"]).strip().upper() == "MARKET"
         if not preview_token:
             raise WebCommandError("A fresh recommendation preview is required. Nothing was saved.")
         if str(recommendation["order_type"]).strip().upper() == "MARKET" and (
             not isinstance(reviewed_market_entry, str) or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,24})?", reviewed_market_entry)
         ):
             raise WebMarketReviewChanged('Review the venue entry and targets again before confirming. Nothing was saved.')
-        if str(recommendation["order_type"]).strip().upper() != "MARKET" and reviewed_market_entry is not None:
+        if is_market and recommendation.get("market_entry_band") is None:
+            raise WebCommandError("An approved signed MARKET entry band is required. Nothing was saved.")
+        if not is_market and (
+            reviewed_market_entry is not None or recommendation.get("market_entry_band") is not None
+        ):
             raise WebCommandError("Unexpected venue review for this order type. Nothing was saved.")
         signing_key = _settings.API_KEY or _settings.TELEGRAM_BOT_TOKEN
         try:
@@ -1259,9 +1272,11 @@ class WebCommandService:
                                          "RECOMMENDATION_CREATE", 0, {"reviewed_content": content_hash})
         existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
         if existing is not None:
+            if is_market:
+                raise WebMarketPreviewAlreadyUsed("This MARKET preview was already used. Read the prior outcome; nothing was saved again.")
             return existing
         try:
-            verify_preview_token(signing_key, preview_token, actor_telegram_id, content_hash)
+            claims = verify_preview_token(signing_key, preview_token, actor_telegram_id, content_hash)
         except PreviewBindingError as exc:
             raise WebCommandError("Preview binding invalid: re-preview the exact values before confirming. Nothing was saved.") from exc
 
@@ -1274,6 +1289,8 @@ class WebCommandService:
                 raise WebConfirmationPending("Confirmation is already in progress. Retry the same preview.")
             existing = self._replay_or_reject(session, idempotency_key=idempotency_key, request_hash=request_hash)
             if existing is not None:
+                if is_market:
+                    raise WebMarketPreviewAlreadyUsed("This MARKET preview was already used. Read the prior outcome; nothing was saved again.")
                 return existing
 
         canonical = {
@@ -1285,30 +1302,53 @@ class WebCommandService:
             "targets": [item["price"] for item in fingerprint_payload["targets"]],
         }
         venue_market_quote = None
+        market_confirmation_quote = None
+        market_confirmation = None
         if fingerprint_payload['order_type'] == 'MARKET':
             from capitalguard.application.services.price_service import PriceService
             from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
+            from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
             symbol = PriceService()._normalize_symbol(canonical['asset'])
             market = {'SPOT': 'Spot', 'FUTURES': 'Futures'}.get(canonical['market'].strip().upper())
             if market not in ('Spot', 'Futures'):
                 raise WebCommandError('Invalid MARKET venue.')
-            venue_market_quote, remaining = await resolve_web_venue_quote(
+            band = recommendation['market_entry_band']
+            signed_observation = claims.get('market_observation')
+            reviewed_entry = Decimal(reviewed_market_entry)
+            try:
+                first_target = Decimal(str(recommendation['targets'][0]['price']))
+                lower, upper = validated_market_entry_band(band, reviewed_entry, recommendation['side'],
+                                                           Decimal(str(recommendation['stop_loss'])), first_target)
+                if market_entry_band(signed_observation['band']) != (lower, upper):
+                    raise PreviewBindingError('signed band')
+                original_stamp = datetime.fromisoformat(signed_observation['observed_at'])
+                permitted_sources = ('BINANCE_WS', 'BINANCE_REST') if market == 'Futures' else ('BINANCE_WS',)
+                if signed_observation['source'] not in permitted_sources or original_stamp.utcoffset() is None:
+                    raise PreviewBindingError('signed venue observation')
+                venue_market_quote = CardObservedQuote(symbol, market, signed_observation['source'], reviewed_entry, original_stamp)
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                raise WebCommandError('A valid signed MARKET preview and entry band are required. Nothing was saved.') from exc
+            market_confirmation_quote, remaining = await resolve_web_venue_quote(
                 getattr(creation_service, 'price_service', None), getattr(creation_service, 'alert_service', None),
                 symbol, market, cached_only=True)
-            if not remaining:
-                raise WebCommandError('A fresh venue-timed price is required. Refresh the form price.')
-            if Decimal(reviewed_market_entry) != venue_market_quote.price:
-                raise WebMarketReviewChanged('Venue price changed. Refresh the quote and review the targets again. Nothing was saved.')
+            if not remaining or not lower < market_confirmation_quote.price < upper:
+                raise WebMarketReviewChanged('Fresh venue price is unavailable or outside the approved band. Re-preview. Nothing was saved.')
+            market_confirmation = {
+                'reviewed_entry': reviewed_market_entry,
+                'venue_price': format(market_confirmation_quote.price, 'f'),
+                'delta_from_reviewed_entry': exact_price_delta(market_confirmation_quote.price, reviewed_entry),
+                'venue_observed_at': market_confirmation_quote.observed_at.isoformat(),
+            }
             canonical.update(asset=symbol, market=market, entry=str(venue_market_quote.price))
             # A wire entry still identifies an old client's request, but never supplies entry evidence.
-            recommendation = {**recommendation, 'asset': symbol, 'market': market, 'entry': Decimal('0')}
+            recommendation = {**recommendation, 'market': market, 'entry': Decimal('0')}
 
         decision = OperationalDecisionService().prepare_recommendation(
             canonical,
             actor_ref=str(actor.telegram_user_id),
             command_id=idempotency_key,
             evidence={
-                "source_ref": f"web:analyst-recommendation:{idempotency_key}",
+                "source_ref": f"{creation_surface}:analyst-recommendation:{idempotency_key}",
                 "correlation_id": idempotency_key,
                 "causation_id": str(actor.id),
             },
@@ -1323,7 +1363,8 @@ class WebCommandService:
         rec, report = await creation_service.create_and_publish_recommendation_async(
             user_id=str(actor_telegram_id),
             db_session=session,
-            **({"_web_venue_market_quote": venue_market_quote} if venue_market_quote is not None else {}),
+            **({"_web_venue_market_quote": venue_market_quote, "_web_market_confirmation_quote": market_confirmation_quote,
+                "_signed_market_preview_token": preview_token} if venue_market_quote is not None else {}),
             **recommendation,
         )
         if rec is None:
@@ -1336,6 +1377,7 @@ class WebCommandService:
             "ok": True,
             "entity_type": "RECOMMENDATION",
             "public_ref": rec.public_ref,
+            **({"market_confirmation": market_confirmation} if market_confirmation is not None else {}),
             "publication": {
                 "state": "QUEUED" if normalized_channels else "SAVED",
                 "queued_delivery_count": len(normalized_channels),

@@ -135,6 +135,10 @@
             <label class="input-label" id="entryLabel">ENTRY PRICE</label>
             <input type="number" id="entry" placeholder="0.00" oninput="runFullValidation()">
         </div>
+        <div id="marketBandFields" hidden>
+            <div class="input-wrapper"><label class="input-label" for="marketMin">أدنى دخول MARKET</label><input inputmode="decimal" id="marketMin" oninput="runFullValidation()"></div>
+            <div class="input-wrapper"><label class="input-label" for="marketMax">أعلى دخول MARKET</label><input inputmode="decimal" id="marketMax" oninput="runFullValidation()"></div>
+        </div>
         <div class="input-wrapper" style="margin-bottom: 0;">
             <div style="display: flex; justify-content: space-between;">
                 <label class="input-label">STOP LOSS</label>
@@ -208,6 +212,7 @@
         let quoteRequest = 0;
         let fetchTimeout;
         let w4Preview = null;
+        let w4PreviewExpiryTimer;
         let w4Busy = false;
         let w4Pending = null;
         let w4SavedSnapshot = null;
@@ -416,6 +421,7 @@
             });
             const entryInput = document.getElementById('entry');
             const entryLabel = document.getElementById('entryLabel');
+            document.getElementById('marketBandFields').hidden = type !== 'MARKET';
             if(type === 'MARKET') {
                 entryInput.disabled = true;
                 entryInput.value = "";
@@ -434,27 +440,67 @@
             return parseFloat(document.getElementById('entry').value) || 0;
         }
 
+        function marketUnits(value) {
+            const text = String(value);
+            if (!/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/.test(text)) return null;
+            const [i, f = ''] = text.split('.');
+            return BigInt(i + f.padEnd(24,'0'));
+        }
+        function validEntryBand(band) {
+            const lower=marketUnits(band?.min), upper=marketUnits(band?.max);
+            return lower !== null && upper !== null && lower > 0n && upper > lower;
+        }
+        function signedReviewProblem(review, body, now = Date.now()) {
+            const p=review?.card, band=body.market_entry_band;
+            if (!(Date.parse(p?.market_review_expires_at) > now)) return 'انتهت صلاحية المعاينة الموقعة.';
+            const entry=marketUnits(p.entry), lower=marketUnits(band?.min), upper=marketUnits(band?.max);
+            if (!validEntryBand(band) || entry === null || entry <= lower || entry >= upper) return 'دخول المعاينة خارج النطاق.';
+            const eq=(a,b)=>marketUnits(a)!==null && marketUnits(a)===marketUnits(b);
+            const targets=body.targets_raw.split(/\s+/).map(t=>t.split('@'));
+            const channels=p.publication?.channels;
+            if (p.asset !== body.asset || p.side !== body.side || String(p.market).toUpperCase() !== String(body.market).toUpperCase() ||
+                p.order_type !== 'MARKET' || !eq(p.market_entry_band?.min,band.min) || !eq(p.market_entry_band?.max,band.max) ||
+                !eq(p.stop_loss,body.stop_loss) || !Array.isArray(p.targets) || targets.length !== p.targets.length ||
+                targets.some(([price,share],i)=>!eq(price,p.targets[i].price)||!eq(share,p.targets[i].close_percent)) ||
+                !Array.isArray(channels) || p.publication.eligible_channel_count !== channels.length ||
+                channels.length !== body.channel_ids.length || new Set(channels.map(c=>c.id)).size !== channels.length ||
+                channels.some(c=>!body.channel_ids.includes(c.id)) || (p.notes || '').trim() !== (body.notes || '').trim() ||
+                (p.leverage_x ?? null) !== (body.leverage ? Number(body.leverage) : null)) return 'اختلفت الشروط أو القنوات.';
+            return null;
+        }
+        function reviewPriceDelta(entry, indicative) {
+            const a=marketUnits(entry), b=marketUnits(indicative);
+            if (a === null || b === null) return 'غير متاح';
+            const d=a-b, s=(d<0n?-d:d).toString().padStart(25,'0'), f=s.slice(-24).replace(/0+$/,'');
+            return (d<0n?'-':d>0n?'+':'') + s.slice(0,-24) + (f?'.'+f:'');
+        }
+
         // --- 🧠 THE BRAIN: Full Logic Validation ---
         
         function runFullValidation() {
             updateTotalPercent();
             const isValid = validateLogic();
-            const unavailable = currentType === 'MARKET' && !getBasePrice();
+            const payload = collectSubmission();
+            const snapshot = JSON.stringify(payload);
+            const matching = Boolean(w4Preview && w4Preview.snapshot === snapshot);
+            const market = currentType === 'MARKET';
+            const marketCanPreview = !market || validEntryBand(payload.market_entry_band);
+            const problem = matching && market ? signedReviewProblem(w4Preview, payload) : null;
+            const unavailable = market && !getBasePrice();
             const btn = document.getElementById('submitBtn');
             btn.classList.toggle('is-market-unavailable', unavailable);
             if (w4Busy) return;
             if (w4RecoveryBlocked) { btn.disabled = true; btn.innerText = "جارٍ التحقق من المحاولة السابقة"; return; }
-            if (w4Pending) { btn.disabled = false; btn.style.opacity = "1"; btn.innerText = "أعد المحاولة بنفس التأكيد"; return; }
-            const snapshot = JSON.stringify(collectSubmission());
+            if (w4Pending) { btn.disabled = false; btn.style.opacity = "1"; btn.innerText = w4Pending.expiresAt && !(Date.parse(w4Pending.expiresAt) > Date.now()) ? "تحقق من نتيجة التأكيد السابق" : "أعد المحاولة بنفس التأكيد"; return; }
             if (isValid && snapshot === w4SavedSnapshot) { btn.disabled = true; btn.innerText = "تم الحفظ"; return; }
-            if (isValid) {
+            if ((market && matching && !problem) || (isValid && marketCanPreview)) {
                 btn.disabled = false;
                 btn.style.opacity = "1";
-                btn.innerText = w4Preview?.snapshot === snapshot && (currentType !== "MARKET" || activeVenueQuote()?.priceExact === w4Preview.entry) ? "تأكيد التوصية" : "معاينة آمنة";
+                btn.innerText = matching && !problem ? "تأكيد التوصية" : "معاينة آمنة";
             } else {
                 btn.disabled = true;
                 btn.style.opacity = "0.5";
-                btn.innerText = currentType === 'MARKET' && !getBasePrice() ? "⚠️ Market price unavailable" : "⚠️ Invalid Logic";
+                btn.innerText = !marketCanPreview ? "أدخل حدود MARKET المعتمدة" : unavailable ? "⚠️ Market price unavailable" : "⚠️ Invalid Logic";
             }
         }
 
@@ -596,6 +642,8 @@
                 stop_loss: parseFloat(document.getElementById('sl').value) || 0,
                 targets_raw: targets.join(' '),
                 notes: document.getElementById('notes').value,
+                ...(currentType === 'MARKET' ? {market_entry_band: {
+                    min:document.getElementById('marketMin').value.trim(), max:document.getElementById('marketMax').value.trim()}} : {}),
                 ...(currentMarket === 'FUTURES' && document.getElementById('leverageToggle').checked ? { leverage: document.getElementById('leverage').value } : {}),
                 channel_ids: selectedChannels
             };
@@ -605,19 +653,32 @@
         async function publish() {
             if (w4Busy || w4RecoveryBlocked || !tg?.initData) return;
             const btn = document.getElementById('submitBtn');
-            if (!w4Pending && !validateLogic()) { runFullValidation(); return; }
             const payload = collectSubmission();
             const snapshot = JSON.stringify(payload);
             const status = document.getElementById('submissionStatus');
             if (!w4Pending && snapshot === w4SavedSnapshot) return;
-            const review = currentType === 'MARKET' ? activeVenueQuote() : null;
-            if (!w4Pending && currentType === 'MARKET' && !review) { runFullValidation(); return; }
-            const confirming = Boolean(w4Pending || (w4Preview && w4Preview.snapshot === snapshot &&
-                (!review || review.priceExact === w4Preview.entry)));
+            if (w4Pending?.expiresAt && !(Date.parse(w4Pending.expiresAt) > Date.now())) {
+                w4Pending = null;
+                await recoverPriorAttempt();
+                return;
+            }
+            const market = currentType === 'MARKET';
+            const indicative = market ? activeVenueQuote() : null;
+            const matching = Boolean(w4Preview && w4Preview.snapshot === snapshot);
+            const problem = market && matching ? signedReviewProblem(w4Preview,payload) : null;
+            if (problem && !w4Pending) {
+                w4Preview=null;
+                status.textContent = `${problem} اطلب معاينة جديدة؛ لم تُحفظ توصية.`;
+                runFullValidation();
+                return;
+            }
+            const confirming = Boolean(w4Pending || (matching && !problem));
+            if (!w4Pending && !(market && confirming) && (!validateLogic() || (market && (!indicative || !validEntryBand(payload.market_entry_band))))) { runFullValidation(); return; }
             if (confirming && !w4Pending) {
                 if (w4RecoveryKey) { try { window.sessionStorage.setItem(w4RecoveryKey, w4Preview.attemptRef); } catch {} }
                 w4Pending = { payload: { ...payload, preview_token: w4Preview.token,
-                ...(review ? { reviewed_market_entry: w4Preview.entry } : {}) }, snapshot };
+                ...(market ? { reviewed_market_entry: w4Preview.card.entry } : {}) }, snapshot,
+                expiresAt: market ? w4Preview.card.market_review_expires_at : null };
             }
             w4Busy = true;
             btn.disabled = true;
@@ -629,6 +690,12 @@
                 });
                 const data = await res.json();
                 if (!data.ok) {
+                    if (confirming && data.error?.code === 'MARKET_PREVIEW_ALREADY_USED') {
+                        w4Pending = null;
+                        w4Preview = null;
+                        await recoverPriorAttempt();
+                        return;
+                    }
                     if (confirming && !["MARKET_REVIEW_CHANGED", "PREVIEW_REQUIRED", "COMMAND_REJECTED", "VALIDATION_ERROR", "INVALID_TARGETS"].includes(data.error?.code)) throw new Error("Confirmation outcome is not known");
                     w4Pending = null;
                     if (data.error?.code === 'MARKET_REVIEW_CHANGED') invalidateVenueQuote();
@@ -638,10 +705,14 @@
                     w4SavedSnapshot = w4Pending.snapshot;
                     w4Pending = null;
                     w4Preview = null;
-                    status.textContent = `تم حفظ التوصية: ${data.public_ref}`;
+                    const fill = data.market_confirmation;
+                    status.textContent = `تم حفظ التوصية: ${data.public_ref}${fill ? ` · الدخول المراجع ${fill.reviewed_entry} · سعر المنصة عند التأكيد ${fill.venue_price} · الفرق ${fill.delta_from_reviewed_entry}` : ''}`;
                 } else if (!confirming && data.preview_token && data.attempt_ref && data.preview) {
-                    w4Preview = { snapshot, token: data.preview_token, attemptRef: data.attempt_ref, entry: data.preview.entry };
-                    status.textContent = `معاينة فقط: ${data.preview.asset} · ${data.preview.market} · ${data.preview.side} · ${data.preview.order_type} · الدخول ${data.preview.entry} · الوقف ${data.preview.stop_loss} · الأهداف ${data.preview.targets.map(t => `${t.price} (${t.close_percent}%)`).join('، ')} · القنوات ${data.preview.publication.channels?.map(ch => ch.title).join("، ") || "لا توجد"} · الرافعة ${data.preview.leverage_x ?? "غير محددة"}${data.preview.notes ? ` · ${data.preview.notes}` : ""}`;
+                    w4Preview = { snapshot, token: data.preview_token, attemptRef: data.attempt_ref, card: data.preview };
+                    clearTimeout(w4PreviewExpiryTimer);
+                    const expiry = Date.parse(data.preview.market_review_expires_at);
+                    if (market && Number.isFinite(expiry)) w4PreviewExpiryTimer = setTimeout(runFullValidation, Math.max(0,expiry-Date.now()));
+                    status.textContent = `معاينة فقط: ${data.preview.asset} · ${data.preview.market} · ${data.preview.side} · ${data.preview.order_type} · الدخول ${data.preview.entry} · الوقف ${data.preview.stop_loss} · الأهداف ${data.preview.targets.map(t => `${t.price} (${t.close_percent}%)`).join('، ')} · القنوات ${data.preview.publication.channels?.map(ch => ch.title).join("، ") || "لا توجد"} · الرافعة ${data.preview.leverage_x ?? "غير محددة"}${data.preview.notes ? ` · ${data.preview.notes}` : ""}${market ? ` · الدخول الموقع هو السعر المسجّل · آخر سعر مُعلن عند طلب المعاينة ${indicative?.priceExact ?? 'غير متاح'} · الفرق ${reviewPriceDelta(data.preview.entry,indicative?.priceExact)} · عرض النطاق ${data.preview.market_entry_band_width_pct ?? 'غير متاح'}%` : ''}`;
                 }
                 else { throw new Error("Core did not return the expected result"); }
             } catch (error) {
