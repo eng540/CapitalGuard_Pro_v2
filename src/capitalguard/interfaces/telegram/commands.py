@@ -29,6 +29,7 @@ from .auth import require_active_user, require_analyst_user
 from . import role_menu
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.plan_source_access import authorize_plan_source
+from capitalguard.application.services.scalar_source_access import authorize_scalar_source
 from capitalguard.application.services.audit_service import AuditService
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
 from capitalguard.application.services.analyst_profile_service import AnalystProfileService
@@ -224,34 +225,40 @@ _SCALAR_TRACK_UNAVAILABLE = "⚠️ تعذر التحقق من المنشور ا
 
 
 async def _start_linked_scalar_monitor(update, context, db_session, token, account):
-    from capitalguard.application.services.scalar_source_access import authorize_scalar_source
-
     match = _SCALAR_TRACK_LINK.fullmatch(token)
     actor_id = getattr(getattr(update, "effective_user", None), "id", None)
     chat = getattr(update, "effective_chat", None)
-    if (match is None or type(actor_id) is not int or getattr(chat, "type", None) != "private"
-            or getattr(chat, "id", None) != actor_id):
+    if (type(actor_id) is not int or getattr(chat, "type", None) != "private"
+            or getattr(chat, "id", None) != actor_id or account.telegram_user_id != actor_id or not account.is_active):
         await update.effective_message.reply_text(_SCALAR_TRACK_UNAVAILABLE)
         return
-    if account.telegram_user_id != actor_id or not account.is_active:
-        await update.effective_message.reply_text(_SCALAR_TRACK_UNAVAILABLE)
-        return
-    identifier = int(match.group(2))
-    grant = await authorize_scalar_source(db_session, context.bot, actor_telegram_id=actor_id,
-                                           delivery_id=identifier if match.group(1) else None,
-                                           rec_id=None if match.group(1) else identifier)
-    if grant is None:
-        await update.effective_message.reply_text(_SCALAR_TRACK_UNAVAILABLE)
-        return
-    trade = get_service(context, "trade_service", TradeService)
-    rid = grant.source.recommendation_id
-    result = await trade.create_trade_from_recommendation(str(actor_id), rid, db_session=db_session, scalar_source_grant=grant)
-    if result.get("success"):
-        ref = result.get("display_ref") or result.get("public_ref")
-        safe_ref = _h(ref if ref else f"REC-{rid}")
-        reply = f"✅ بدأت متابعة الإشارة. مرجع السجل: <code>{safe_ref}</code>"
+    if match is None:
+        reply = "❌ Invalid link."
     else:
-        reply = f"⚠️ {_h(result.get('error') or _SCALAR_TRACK_UNAVAILABLE)}"
+        identifier = int(match.group(2))
+        grant = await authorize_scalar_source(db_session, context.bot, actor_telegram_id=actor_id,
+                                               delivery_id=identifier if match.group(1) else None,
+                                               rec_id=None if match.group(1) else identifier)
+        if grant is None:
+            reply = _SCALAR_TRACK_UNAVAILABLE
+        else:
+            trade = get_service(context, "trade_service", TradeService)
+            rid = grant.source.recommendation_id
+            result = await trade.create_trade_from_recommendation(str(actor_id), rid, db_session=db_session, scalar_source_grant=grant)
+            if result.get("success"):
+                source_ref = result.get("source_public_ref") or f"REC-{result.get('source_recommendation_id', rid)}"
+                source_label = result.get("source_analyst_code") or "Analyst Signal"
+                channel_label = result.get("channel_code") or "Channel not resolved"
+                status_label = result.get("status") or "WATCHLIST"
+                reply = (
+                    "✅ <b>Tracking Started</b>\n"
+                    f"📡 <b>Source:</b> {_h(source_label)} · {_h(channel_label)}\n"
+                    f"🆔 <b>UserTrade:</b> <code>{_h(result.get('display_ref') or result.get('public_ref'))}</code>\n"
+                    f"🔗 <b>Recommendation:</b> <code>{_h(source_ref)}</code>\n"
+                    f"📌 <b>Asset:</b> #{_h(result['asset'])} · <b>Status:</b> {_h(status_label)}"
+                )
+            else:
+                reply = f"⚠️ {_h(result.get('error') or _SCALAR_TRACK_UNAVAILABLE)}"
     await _reply_with_menu(update, context, reply, account=account,
                            baseline_markup=get_main_menu_keyboard(account.user_type == UserType.ANALYST))
 

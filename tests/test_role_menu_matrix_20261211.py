@@ -93,10 +93,12 @@ async def test_admin_renders_separate_actual_role_section(monkeypatch, role, hea
 async def test_track_preserves_outcome_and_renders_owner_role(monkeypatch, entry, result):
     monkeypatch.setattr(settings,'TELEGRAM_ADMIN_CHAT_ID','777')
     monkeypatch.setattr(cmd,'_check_channel_membership',AsyncMock(return_value=True))
-    monkeypatch.setattr(cmd,'UserRepository',lambda _:NS(find_or_create=lambda **__:NS(is_active=True,user_type='TRADER')))
+    monkeypatch.setattr(cmd,'UserRepository',lambda _:NS(find_or_create=lambda **__:NS(is_active=True,user_type='TRADER',telegram_user_id=777)))
     monkeypatch.setattr(menu,'read_committed_account',lambda _:NS(is_active=True,user_type='TRADER'))
     track = AsyncMock(return_value=result)
     monkeypatch.setattr(cmd,'get_service',lambda *_:NS(create_trade_from_recommendation=track))
+    grant = AsyncMock(return_value=NS(source=NS(recommendation_id=21)))
+    monkeypatch.setattr(cmd, 'authorize_scalar_source', grant)
     update = _update()
     ctx = NS(args=[entry],bot=NS(set_my_commands=AsyncMock(),get_my_commands=AsyncMock(return_value=[])))
     await inspect.unwrap(cmd.start_cmd)(update,ctx,db_session=None)
@@ -105,6 +107,7 @@ async def test_track_preserves_outcome_and_renders_owner_role(monkeypatch, entry
     keys = _keys(update.message.reply_html.await_args.kwargs['reply_markup'])
     assert {'/admin','/mytrades','/log'} <= keys and '/channels' not in keys
     assert track.await_count == int(result is not None)
+    assert grant.await_count == int(result is not None)
 
 
 @pytest.mark.asyncio

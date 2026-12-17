@@ -164,7 +164,7 @@ async def test_start_track_deeplink_escapes_service_labels(monkeypatch):
             pass
 
         def find_or_create(self, **k):
-            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER)
+            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER, telegram_user_id=5)
 
     async def yes(*a, **k):
         return True
@@ -177,9 +177,12 @@ async def test_start_track_deeplink_escapes_service_labels(monkeypatch):
     monkeypatch.setattr(c, "UserRepository", _UR)
     monkeypatch.setattr(c, "_check_channel_membership", yes)
     monkeypatch.setattr(c, "get_service", lambda *a, **k: _TS())
+    async def authorized(*_args, **_kwargs):
+        return types.SimpleNamespace(source=types.SimpleNamespace(recommendation_id=7))
+    monkeypatch.setattr(c, "authorize_scalar_source", authorized)
     msg = _Msg()
-    await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
-                               types.SimpleNamespace(args=["track_7"], user_data={}), db_session=None)
+    await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_message=msg, effective_chat=types.SimpleNamespace(id=5, type="private"), effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
+                               types.SimpleNamespace(args=["track_7"], user_data={}, bot=types.SimpleNamespace()), db_session=None)
     _assert_escaped(msg.sent)
     assert "\n".join(msg.sent).count(E) >= 5
 
@@ -193,7 +196,7 @@ async def test_start_track_deeplink_error_text_is_escaped(monkeypatch):
             pass
 
         def find_or_create(self, **k):
-            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER)
+            return types.SimpleNamespace(is_active=True, user_type=c.UserType.TRADER, telegram_user_id=5)
 
     async def yes(*a, **k):
         return True
@@ -205,9 +208,12 @@ async def test_start_track_deeplink_error_text_is_escaped(monkeypatch):
     monkeypatch.setattr(c, "UserRepository", _UR)
     monkeypatch.setattr(c, "_check_channel_membership", yes)
     monkeypatch.setattr(c, "get_service", lambda *a, **k: _TS())
+    async def authorized(*_args, **_kwargs):
+        return types.SimpleNamespace(source=types.SimpleNamespace(recommendation_id=7))
+    monkeypatch.setattr(c, "authorize_scalar_source", authorized)
     msg = _Msg()
-    await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
-                               types.SimpleNamespace(args=["track_7"], user_data={}), db_session=None)
+    await _unwrap(c.start_cmd)(types.SimpleNamespace(message=msg, effective_message=msg, effective_chat=types.SimpleNamespace(id=5, type="private"), effective_user=types.SimpleNamespace(id=5, first_name="x", username="u")),
+                               types.SimpleNamespace(args=["track_7"], user_data={}, bot=types.SimpleNamespace()), db_session=None)
     _assert_escaped(msg.sent)
 
 

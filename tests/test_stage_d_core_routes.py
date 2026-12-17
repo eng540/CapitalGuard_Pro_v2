@@ -197,11 +197,11 @@ async def test_registered_scalar_start_binds_crosspost_and_honors_actual_channel
     # Existing onboarding remains: joining the general channel activates the
     # account, but that never confers membership of the publication channel.
     assert actor.is_active and db_session.query(UserTrade).count() == 0
-    assert message.reply_text.call_args.args == (commands._SCALAR_TRACK_UNAVAILABLE,)
+    assert answered.call_args.args[2] == commands._SCALAR_TRACK_UNAVAILABLE
     await start(f"track_{rec.id}")
     assert bot.get_chat_member.await_args_list == [general]
     assert db_session.query(UserTrade).count() == 0, "a legacy cross-post must not silently track its primary channel"
-    assert message.reply_text.call_args.args == (commands._SCALAR_TRACK_UNAVAILABLE,)
+    assert answered.call_args.args[2] == commands._SCALAR_TRACK_UNAVAILABLE
     statuses[alternate] = "member"
     await start(token)
     assert bot.get_chat_member.await_args_list == [general, exact]
