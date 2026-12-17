@@ -8,11 +8,12 @@ import asyncio
 from typing import Optional, Union, Tuple, Dict, Any
 from telegram import Bot, InlineKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, RetryAfter, TimedOut, NetworkError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut, NetworkError
 from telegram.request import HTTPXRequest
 
 from capitalguard.config import settings
 from capitalguard.domain.entities import Recommendation, RecommendationStatus
+from capitalguard.domain.ports import NotificationReplyAnchorUnavailable
 from capitalguard.interfaces.telegram.ui_texts import build_trade_card_text
 from capitalguard.application.services.plan_source_access import carries_plan
 from capitalguard.interfaces.telegram.keyboards import public_channel_keyboard
@@ -189,6 +190,12 @@ class TelegramNotifier:
             await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, **options)
             return True
         except Exception as e:
+            # Only an explicit Telegram rejection proves the anchor is unavailable.
+            # Timeouts and other ambiguous transport outcomes remain unconfirmed.
+            if require_reply and isinstance(e, BadRequest) and str(e).casefold() in {
+                "message to be replied not found", "reply message not found", "replied message not found",
+            }:
+                raise NotificationReplyAnchorUnavailable() from None
             log.error("Reply failed %s/%s (%s)", chat_id, message_id, type(e).__name__)
             return False
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

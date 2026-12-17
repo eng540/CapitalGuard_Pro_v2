@@ -66,11 +66,17 @@ async def test_failed_telegram_edit_or_reply_is_never_marked_sent(db_session, mo
     setattr(n, attr, AsyncMock(return_value=False))
     rec, repo, svc, d = _setup(db_session, monkeypatch, op, n, max_attempts=2, payload=payload)
     r1 = await svc._deliver_one(d.id, repo._to_entity(rec))
-    assert r1["bucket"] == "retry"
     row = _status(db_session, d)
-    assert row.status == St.RETRY.value and row.sent_at is None and row.last_error
-    r2 = await svc._deliver_one(d.id, repo._to_entity(rec))
-    assert r2["bucket"] == "failed" and _status(db_session, d).status == St.FAILED.value
+    assert row.sent_at is None and row.last_error
+    if op == "UPDATE":  # edits remain retriable; a notification send does not
+        assert (r1["bucket"], row.status) == ("retry", St.RETRY.value)
+        assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "failed"
+    else:
+        assert (r1["bucket"], row.status) == ("failed", St.FAILED.value)
+        assert row.last_error == "LIVE_LIFECYCLE_REPLY_UNCONFIRMED"
+        assert (await svc._deliver_one(d.id, repo._to_entity(rec), allow_failed_retry=True))["bucket"] == "skipped"
+        getattr(n, attr).assert_awaited_once()
+    assert _status(db_session, d).status == St.FAILED.value
 
 
 @pytest.mark.asyncio
@@ -84,7 +90,8 @@ async def test_edit_without_a_true_result_is_not_success(db_session, monkeypatch
 async def test_notifier_without_a_true_result_is_not_success(db_session, monkeypatch):
     n = MagicMock(); n.bot_username = "B"; n.post_notification_reply = AsyncMock(return_value=None)
     rec, repo, svc, d = _setup(db_session, monkeypatch, "REPLY", n, payload={"text": "t"})
-    assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "retry"
+    assert (await svc._deliver_one(d.id, repo._to_entity(rec)))["bucket"] == "failed"
+    assert _status(db_session, d).last_error == "LIVE_LIFECYCLE_REPLY_UNCONFIRMED"
 
 
 @pytest.mark.asyncio

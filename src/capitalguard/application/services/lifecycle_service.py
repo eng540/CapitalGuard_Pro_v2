@@ -5,7 +5,6 @@
 #    1. ✅ All critical fixes from v106.0.0 maintained
 #    2. ✅ Added 'await' to ALL notify_reply calls (from v106)
 #    3. ✅ Fixed _commit_and_dispatch to re-raise exceptions after rollback (from v106)
-#    4. ✅ Added proper error logging in _send_reply (from v106)
 #    5. ✅ Restored validation in update_targets_for_user_async (from v106)
 #    6. ✅ Added exit_price validation in close_recommendation_async (from v106)
 #    7. ✅ Fixed Decimal comparison and actual_close logic in partial_close_async (from v106)
@@ -30,6 +29,7 @@ from sqlalchemy.orm import selectinload
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.models import (
     Recommendation, RecommendationEvent, User,
+    PublicationDelivery, PublicationDeliveryOperation, PublicationDeliveryStatus,
     RecommendationStatusEnum, UserTrade,
     ExitStrategyEnum,
     UserTradeStatusEnum, 
@@ -370,7 +370,7 @@ class LifecycleService:
         db_session: Session,
         operation: str = "REPLY",
     ):
-        """Queue or send a lifecycle reply with durable idempotency."""
+        """Queue a channel reply; the financial event never waits on Telegram."""
         rec = self.repo.get(db_session, rec_id)
         if rec and "Recommendation:" not in text and "🆔" not in text:
             rec_ref = rec.public_ref or f"REC-{rec.id}"
@@ -383,10 +383,17 @@ class LifecycleService:
         if self.outbox_service:
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
             event_key = self._event_key(db_session, rec_id, fallback=f"text:{digest}")
+            # A removed mapping must be a named blocked notice, not a silent drop.
+            # A confirmed CREATE identifies the destination but cannot authorize a send by itself.
+            prior_channels = db_session.query(PublicationDelivery.telegram_channel_id).filter_by(
+                recommendation_id=rec_id, operation=PublicationDeliveryOperation.CREATE.value,
+                status=PublicationDeliveryStatus.SENT.value,
+            ).all()
+            channels = {m.telegram_channel_id for m in msgs} | {channel_id for channel_id, in prior_channels}
             self.outbox_service.enqueue_operation(
                 db_session,
                 rec_id,
-                [m.telegram_channel_id for m in msgs],
+                sorted(channels),
                 operation,
                 event_key,
                 payload={"text": text},
@@ -394,26 +401,9 @@ class LifecycleService:
             db_session.commit()
             return
         
-        # Await direct notifications instead of leaving untracked tasks behind.
-        # The outbox path above remains the preferred durable path in production.
-        await asyncio.gather(
-            *(
-                self._send_reply(m.telegram_channel_id, m.telegram_message_id, text)
-                for m in msgs
-            ),
-            return_exceptions=True,
-        )
-
-    async def _send_reply(self, ch, msg, text):
-        """✅ FIXED: Now logs errors instead of silently ignoring them."""
-        try:
-            if inspect.iscoroutinefunction(self.notifier.post_notification_reply):
-                await self.notifier.post_notification_reply(ch, msg, text)
-            else:
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self.notifier.post_notification_reply, ch, msg, text)
-        except Exception as e:
-            logger.error("Failed to send reply to channel %s, message %s (%s)", ch, msg, type(e).__name__)
+        if msgs:
+            # Do not bypass a durable claim when the outbox is missing; the event is independent.
+            logger.error("LIVE_LIFECYCLE_REPLY_OUTBOX_UNAVAILABLE recommendation_id=%s", rec_id)
 
     async def _notify_user_trade_update(self, user_id: int, text: str, session: Optional[Session] = None):
         try:

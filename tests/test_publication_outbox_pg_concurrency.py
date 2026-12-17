@@ -18,10 +18,9 @@ Status: atomic-claim and stale PROCESSING recovery invariants are enforced as no
 (the stale-PROCESSING test was a strict-xfail baseline until the sweep recovered such rows; the first
 real-PostgreSQL CI run found it passing, so the marker was removed).
 
-NOT covered (owner decision O1, ambiguous outcome after a crash between the
-Telegram send and the SENT commit): whether a stale PROCESSING row is re-sent,
-marked failed or sent to manual review. The stale-lease test only requires that
-such a row is not left stranded in PROCESSING forever.
+Ordinary channel lifecycle notices now cover the ambiguous send boundary too:
+a fresh worker may never resend the attempted notice, even with explicit retry.
+The general stale-lease recovery test still covers unrelated CREATE behavior.
 """
 import asyncio
 import os
@@ -515,3 +514,53 @@ def test_cancel_mid_send_strands_processing_and_snapshot_makes_it_visible(pg):
     with pg.scope() as s:
         snap = PublicationOutboxService.queue_snapshot(s, processing_older_than_seconds=3600)
     assert snap["processing_older_than_count"] == 1
+
+
+@pytest.mark.parametrize('market', ['Spot', 'Futures'])
+def test_pg_live_notice_claim_survives_worker_restart_without_resending(pg, market):
+    rec_id, create_id = _seed(pg, status='SENT')
+    notifier = Notifier()
+    entered, release = threading.Event(), threading.Event()
+
+    class WorkerInterrupted(BaseException):
+        pass
+
+    def lose_ack(channel_id, message_id, text, *, require_reply=False):
+        notifier.calls.append((channel_id, message_id, require_reply))
+        entered.set()
+        if len(notifier.calls) == 1:
+            assert release.wait(10)
+            raise WorkerInterrupted()
+        return True
+
+    notifier.post_notification_reply = lose_ack
+    worker = PublicationOutboxService(StubRepo(), notifier)
+    with pg.scope() as s:
+        s.get(Recommendation, rec_id).market = market
+        s.add(PublishedMessage(recommendation_id=rec_id, telegram_channel_id=CHANNEL, telegram_message_id=20))
+        s.get(PublicationDelivery, create_id).telegram_message_id = 20
+        did = worker.enqueue_operation(s, rec_id, [CHANNEL], 'CLOSE', 'one-tick', {'text': 'stop'})[0].id
+
+    entity = SimpleNamespace(id=rec_id)
+    results = {}
+    first = _in_thread('sending', lambda: worker._deliver_one(did, entity), results)
+    try:
+        assert entered.wait(10)
+        assert _row(pg, did).status == 'PROCESSING' and _row(pg, did).attempts == 1
+        parallel = asyncio.run(PublicationOutboxService(StubRepo(), notifier)._deliver_one(did, entity))
+        assert parallel['bucket'] == 'skipped'
+    finally:
+        release.set()
+        first.join(10)
+    assert isinstance(results.get('sending'), WorkerInterrupted)
+    with pg.scope() as s:
+        s.get(PublicationDelivery, did).updated_at = datetime.now(timezone.utc) - timedelta(minutes=20)
+
+    restarted = PublicationOutboxService(StubRepo(), notifier)
+    asyncio.run(restarted.process_due_once())
+    asyncio.run(restarted._deliver_one(did, entity, allow_failed_retry=True))
+    with pg.scope() as s:
+        notice = s.get(PublicationDelivery, did)
+        assert (notice.status, notice.last_error, notice.attempts, notice.sent_at) == (
+            'FAILED', 'LIVE_LIFECYCLE_REPLY_UNCONFIRMED', 1, None)
+    assert notifier.calls == [(CHANNEL, 20, True)]
