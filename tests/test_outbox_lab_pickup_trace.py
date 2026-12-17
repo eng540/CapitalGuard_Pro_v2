@@ -191,10 +191,19 @@ def test_scope_and_rollback_cannot_consume_one_shot(pg):
 
 
 @pytest.mark.asyncio
-async def test_probe_has_identical_sql_and_notice_effects(pg, caplog):
+@pytest.mark.parametrize('sink_fails', [False, True])
+async def test_probe_has_identical_sql_and_notice_effects(pg, caplog, monkeypatch, sink_fails):
     from sqlalchemy import event
+    from capitalguard.application.services import publication_outbox_service as module
 
     caplog.set_level(logging.INFO)
+    original_info=module.logger.info
+    if sink_fails:
+        def reject_probe(message, *args, **kwargs):
+            if message == 'PublicationPickupTrace %s':
+                raise RuntimeError('SYNTHETIC_VALUE_MUST_NOT_APPEAR')
+            original_info(message, *args, **kwargs)
+        monkeypatch.setattr(module.logger, 'info', reject_probe)
     statements=[]
     def before(_conn,_cursor,statement,_parameters,_context,_executemany):
         statements.append(statement)
@@ -225,6 +234,9 @@ async def test_probe_has_identical_sql_and_notice_effects(pg, caplog):
     off, off_calls=await run(None, 'event:205')
     assert not _samples(caplog.records)
     on, on_calls=await run(CHANNEL, 'event:206')
-    assert len(_samples(caplog.records))==1
+    assert len(_samples(caplog.records))==(0 if sink_fails else 1)
+    if sink_fails:
+        assert 'publication_outbox:pickup_trace_sink: RuntimeError' in caplog.text
+        assert 'SYNTHETIC_VALUE_MUST_NOT_APPEAR' not in caplog.text
     assert off and on==off
     assert off_calls==on_calls==[(CHANNEL,20,'exact',True)]

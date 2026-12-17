@@ -906,9 +906,9 @@ class PublicationOutboxService:
                     try:
                         if sample := probe.result(delivery_id):
                             logger.info('PublicationPickupTrace %s', json.dumps(sample, separators=(',', ':')))
-                    except Exception:
-                        # A diagnostic sink is not part of the delivery outcome.
-                        pass
+                    except Exception as exc:
+                        # Record only the exception type; diagnostic errors cannot change delivery.
+                        _log_swallowed(logger, 'publication_outbox:pickup_trace_sink', exc)
         return processed
 
     async def run_worker(self, interval_seconds: float = 15.0) -> None:
