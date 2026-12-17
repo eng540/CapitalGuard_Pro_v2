@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import logging
+import pytest
 
 from sqlalchemy import select
 
@@ -718,3 +719,126 @@ def test_admitted_claim_compares_only_to_its_same_study_owner_reviewed_original(
     claim.raw_text = "Trade closed.\nNet result: +11%"
     db_session.flush()
     assert compare_claim_to_reviewed_original(db_session, **args) == {"status": "ORIGINAL_COMPARISON_UNAVAILABLE"}
+
+
+def test_c_batch_summary_through_the_real_finalizer_counts_a_duplicate_once(db_session):
+    """The C batch contract consumes the real finalizer's items: a duplicate receipt enters the
+    duplicate bucket exactly once, and the canonical batch's replayed item is measured."""
+    from capitalguard.application.services.summary_contract import summarize_batch
+
+    batch, _, _, _ = _auto_batch(db_session, raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures")
+    first = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10),
+        limit=3, provider=FakeProvider(_candles(high=111)))
+    assert first["status"] == "COMPLETED"
+
+    duplicate_batch = HistoricalForwardingService().start_batch(
+        db_session, channel_catalog_id=batch.channel_catalog_id, requested_by_user_id=77,
+        expected_source_chat_id=-1007001, mode="SINGLE", max_records=1)
+    duplicate = HistoricalForwardingService().stage_message(
+        db_session,
+        batch_id=duplicate_batch.id,
+        message=ForwardedMessageInput(
+            receiver_chat_id=701, receiver_message_id=8001, forwarding_user_id=77,
+            source_chat_id=-1007001, source_message_id=7001, source_origin_type="CHANNEL",
+            source_message_timestamp=SOURCE_TIME,
+            raw_text="#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures",
+            metadata={"source_title": "Canonical historical source"}),
+    )
+    assert duplicate.validation_status == "DUPLICATE"
+    result = HistoricalForwardingService().auto_progress_canonical_batch(
+        db_session, batch_id=duplicate_batch.id, replay_end=SOURCE_TIME + timedelta(minutes=10),
+        limit=3, provider=FakeProvider(_candles(high=111)))
+    assert result["items"][0]["status"] == "ALREADY_REGISTERED"
+
+    dup_contract = summarize_batch(db_session, duplicate_batch.id, items=result["items"])
+    b = dup_contract["inputs"]["breakdown"]
+    assert b["duplicate"] == 1
+    assert dup_contract["inputs"]["received"] == 1
+    assert dup_contract["inputs"]["accounted"] == 1  # one receipt, exactly one bucket
+    assert dup_contract["inputs"]["reconciled"] is True
+    assert dup_contract["outcome"]["measurable"]["count"] == 0
+
+    canonical = summarize_batch(db_session, batch.id, items=first["items"])
+    cb = canonical["inputs"]["breakdown"]
+    assert cb["closed_targets"] == 1
+    # this signal states no close shares: the canonical measurement is SHARES_INVALID, named as
+    # a not-measurable exclusion - never silently counted, never turned into a measured result
+    assert canonical["outcome"]["not_measurable"] == {"SHARES_INVALID": 1}
+    assert canonical["outcome"]["measurable"]["count"] == 0
+    assert canonical["inputs"]["received"] == 1 and canonical["inputs"]["reconciled"] is True
+
+    # The real card render over the real finalizer's contract: the duplicate batch's ledger
+    # shows the duplicate bucket once and the displayed buckets sum to the displayed received.
+    from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary
+    view = build_batch_summary({"total_records": 1}, contract=dup_contract)
+    assert "مكررة (سبق تسجيلها) 1" in view.text
+    shown = {k: v for k, v in dup_contract["inputs"]["breakdown"].items() if v}
+    assert sum(shown.values()) == dup_contract["inputs"]["received"]
+
+
+@pytest.mark.anyio
+async def test_c_batch_card_via_real_telegram_finalizer_dispatch(db_session, monkeypatch):
+    """The C ledger reaches the user through the real Telegram finalizer: the actual
+    _finalize_auto_batch_job dispatch, its real progression call, real summarize_batch wiring
+    and the real card render - not a direct service/renderer invocation."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace as NS
+
+    from capitalguard.application.services.historical_signal_service import HistoricalSignalService
+    from capitalguard.infrastructure.db.models import ChannelCatalog, HistoricalForwardReceipt
+    from capitalguard.interfaces.telegram import historical_forwarding_handler as hfh
+
+    catalog = ChannelCatalog(telegram_channel_id=-1007001, channel_code="AUTO-PROGRESSION",
+                             public_ref="AUTO-PROGRESSION", title="Canonical historical source", is_active=True)
+    db_session.add(catalog)
+    db_session.flush()
+    batch = HistoricalSignalService().create_import_batch(
+        db_session, source_kind="TELEGRAM_FORWARD",
+        manifest=[{"message_id": 7001}, {"message_id": 7002}],
+        channel_catalog_id=catalog.id,
+        metadata={"mode": "AUTO", "source_chat_id": catalog.telegram_channel_id,
+                  "claim_status": "CANONICAL", "canonical_channel_catalog_id": catalog.id,
+                  "discovery_source": "DIRECT_FORWARD"})
+    batch.status = "STAGING"
+    batch.requested_by_user_id = 77
+    batch.total_records = 2
+    batch.accepted_records = 2
+    for mid, text in ((7001, "#BTCUSDT LONG Entry 100 Stop 90 TP1 110 Futures"),
+                      (7002, "#ETHUSDT LONG Entry 200 Stop 190 TP1 220 Futures")):
+        receipt = HistoricalForwardReceipt(
+            batch_id=batch.id, forwarding_user_id=77, receiver_chat_id=700, receiver_message_id=mid,
+            source_chat_id=catalog.telegram_channel_id, source_message_id=mid, source_message_revision=0,
+            source_origin_type="CHANNEL", source_message_timestamp=SOURCE_TIME, raw_text=text,
+            content_hash=HistoricalForwardingService._source_content_hash(text, {}),
+            validation_status="STAGED", metadata_json={"event_kind": "INITIAL_SIGNAL"})
+        db_session.add(receipt)
+        db_session.flush()
+        revision = HistoricalMessageFoundationService().record_receipt(db_session, receipt=receipt)
+        HistoricalSemanticMaterializationService().materialize_revision(db_session, revision_id=revision.id)
+        db_session.flush()
+
+    # The finalizer runs the progression itself; only its market-data provider is substituted
+    # (the sandbox has no network), exactly the seam production injects a real provider through.
+    monkeypatch.setattr(
+        "capitalguard.infrastructure.market.historical_ohlcv_provider.BinanceHistoricalOhlcvProvider",
+        lambda **kw: FakeProvider(_candles(high=111)))
+
+    @contextmanager
+    def scope():
+        yield db_session
+
+    monkeypatch.setattr(hfh, "session_scope", scope)
+
+    sent = []
+
+    class _Bot:
+        async def send_message(self, chat_id, text, **kw):
+            sent.append(text)
+            return NS(message_id=1)
+
+    context = NS(job=NS(data={"batch_id": batch.id, "chat_id": 555001}), bot=_Bot(), bot_data={}, user_data={})
+    await hfh._finalize_auto_batch_job(context)
+    text = "\n".join(sent)
+    assert "أُغلقت بالأهداف" in text  # the real card carries the real contract's ledger
+    assert "SHARES" not in text  # internal reason codes never leak to the user card

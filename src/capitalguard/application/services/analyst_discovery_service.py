@@ -251,4 +251,8 @@ class AnalystDiscoveryService:
             ),
             reverse=True,
         )
-        return results[: max(1, min(int(limit or 20), 50))]
+        if limit is None:
+            # A caller that ranks by its own contract asks for the uncapped candidate set;
+            # the default keeps the legacy cap for every other caller.
+            return results
+        return results[: max(1, min(int(limit), 50))]
