@@ -436,14 +436,23 @@ class AlertService:
             )
 
     def spot_cutover_inventory(self):
-        """Exact current worker-index roster, for the existing private admin review only."""
+        """Private roster from a fresh index, or None when completeness can't be verified.
+
+        Cap symbol-key work and total Spot rows before inspecting or projecting a
+        single row. Sort the bounded copy after releasing the live diagnostic lock.
+        """
         with self._diag_lock:
             if not self._index_coverage_current_locked(time.monotonic()):
                 return None
+            index = self.active_triggers
+            if len(index) > 64:
+                return None
+            buckets = [bucket for key, bucket in index.items() if key.endswith(':Spot')]
+            if sum(len(bucket) for bucket in buckets) > 256:
+                return None
+            generation = self._index_generation
             rows = []
-            for key, triggers in self.active_triggers.items():
-                if not key.endswith(':Spot'):
-                    continue
+            for triggers in buckets:
                 for row in triggers:
                     cohort = self._spot_cutover_cohort(row)
                     if cohort is None:
@@ -454,7 +463,7 @@ class AlertService:
                         str(getattr(row_kind, 'value', row_kind)))
                     rows.append({'cohort': cohort, 'id': row['id'], 'market': 'Spot',
                                  'status': str(getattr(state, 'value', state)), 'kind': kind})
-            return sorted(rows, key=lambda row: (row['cohort'], row['id']))
+        return generation, sorted(rows, key=lambda row: (row['cohort'], row['id']))
 
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""

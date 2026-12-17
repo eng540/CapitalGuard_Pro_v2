@@ -1004,9 +1004,9 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
             alert = get_service(context, 'lifecycle_service', LifecycleService).alert_service
             inventory = alert.spot_cutover_inventory() if alert is not None else None
             if inventory is None:
-                await update.effective_message.reply_text('جرد Spot: COVERAGE_UNVERIFIABLE')
+                await update.effective_message.reply_text('جرد Spot: INVENTORY_UNVERIFIABLE')
                 return
-            rows = inventory
+            _, rows = inventory
             from collections import Counter
             counts = Counter(row['cohort'] for row in rows)
             counts.update(row['kind'] for row in rows if row['cohort'] == 'PLAN')
