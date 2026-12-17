@@ -491,6 +491,7 @@ class PublicationOutboxService:
                 attempt,
             )
 
+        reply_message_id = None
         try:
             with session_scope() as session:
                 if live_notice:
@@ -591,8 +592,9 @@ class PublicationOutboxService:
                     confirmed = await fn(*args, **reply_options)
                 else:
                     confirmed = await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args, **reply_options))
-                if confirmed is not True:
-                    raise TelegramNotConfirmed("reply not confirmed")
+                if not _valid_post_id(confirmed) or confirmed == target_message_id:
+                    raise TelegramNotConfirmed("reply receipt unavailable")
+                reply_message_id = confirmed
             else:
                 raise RuntimeError(f"Unsupported publication operation: {operation}")
 
@@ -624,6 +626,9 @@ class PublicationOutboxService:
                                 ))
                         delivery.status = PublicationDeliveryStatus.SENT.value
                         delivery.telegram_message_id = target_message_id
+                        if reply_message_id is not None:
+                            delivery.payload_json = {**(delivery.payload_json or {}),
+                                                     'telegram_reply_message_id': reply_message_id}
                         delivery.sent_at = datetime.now(timezone.utc)
                         delivery.last_error = None
                         session.commit()
@@ -640,12 +645,13 @@ class PublicationOutboxService:
             OUTBOX_DELIVERIES_TOTAL.labels(operation=operation, status="SENT").inc()
             logger.info(
                 "PublicationOutbox delivery sent delivery_id=%s recommendation_id=%s "
-                "channel_id=%s operation=%s message_id=%s attempt=%s",
+                "channel_id=%s operation=%s message_id=%s reply_message_id=%s attempt=%s",
                 delivery_id,
                 recommendation_id,
                 channel_id,
                 operation,
                 target_message_id,
+                reply_message_id,
                 attempt,
             )
             return {"bucket": "success", "item": {"channel_id": channel_id, "attempt": attempt}}

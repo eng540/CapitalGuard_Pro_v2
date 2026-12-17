@@ -1021,6 +1021,23 @@ async def close_stale_recommendations_cmd(update: Update, context: ContextTypes.
                 lines.append(f'INVENTORY_TRUNCATED: 20/{len(rows)}؛ الجرد التفصيلي غير مكتمل.')
             await update.effective_message.reply_text('\n'.join(lines))
             return
+        receipts = re.fullmatch(r'spot_admin_receipts:([1-9][0-9]{0,8}(?:,[1-9][0-9]{0,8}){0,7}):([0-9a-f]{64})', arg)
+        if receipts:
+            from capitalguard.application.services.spot_administrative_closure import administrative_receipts
+            raw_ids, key = receipts.groups()
+            rows = await asyncio.to_thread(administrative_receipts, tuple(map(int, raw_ids.split(','))),
+                                           actor=update.effective_user.id, key=key)
+            if rows is None:
+                await update.effective_message.reply_text('إيصالات الإغلاق الإداري: النطاق غير مطابق أو غير قابل للتحقق.')
+                return
+            lines = ['صادر الإغلاق الإداري، قراءة فقط (UTC):']
+            for row in rows:
+                reply = row['reply_message_id'] or 'غير مخزّن'
+                lines.append(f'#{row["rec_id"]} · {row["channel_id"]}/{row["original_post_id"]} '
+                             f'· {row["delivery_status"]} · محاولات {row["attempts"]} '
+                             f'· وقت الإقرار {row["sent_at"] or "غير متاح"} · معرف الرد {reply}')
+            await update.effective_message.reply_text('\n'.join(lines))
+            return
         admin = re.fullmatch(r'spot_admin_(review|apply):([1-9][0-9]{0,8}(?:,[1-9][0-9]{0,8}){0,7})(?::([0-9a-f]{64}))?', arg)
         if admin:
             action, raw_ids, key = admin.groups()

@@ -129,3 +129,40 @@ def pending_notice_ids(db):
             raise ValueError('Invalid administrative notice scope')
         ids.update(batch)
     return frozenset(ids)
+
+
+def administrative_receipts(ids, *, actor, key):
+    """Private readback for an already committed exact batch. Never contact Telegram."""
+    from capitalguard.infrastructure.db.models import RecommendationEvent
+
+    ids = sorted(ids)
+    if not 1 <= len(ids) <= 8 or len(ids) != len(set(ids)):
+        return None
+    with independent_read_session() as db:
+        events = db.query(RecommendationEvent).filter(
+            RecommendationEvent.recommendation_id.in_(ids), RecommendationEvent.event_type == EVENT,
+        ).order_by(RecommendationEvent.recommendation_id).all()
+        if [e.recommendation_id for e in events] != ids or any(
+                (e.event_data or {}).get('owner_admin_id') != actor or e.event_data.get('scope_key') != key
+                or e.event_data.get('scope_ids') != ids for e in events):
+            return None
+        pairs = []
+        for event in events:
+            matches = db.query(PublicationDelivery).filter(
+                PublicationDelivery.recommendation_id == event.recommendation_id,
+                PublicationDelivery.operation == 'CLOSE',
+                PublicationDelivery.idempotency_key.endswith(f':event:event:{event.id}'),
+            ).order_by(PublicationDelivery.telegram_channel_id).all()
+            exact = [d for d in matches if (d.payload_json or {}).get('administrative_scope_ids') == ids]
+            if not exact or len({d.telegram_channel_id for d in exact}) != len(exact):
+                return None
+            for d in exact:
+                p = d.payload_json
+                reply = p.get('telegram_reply_message_id')
+                if d.status != 'SENT' or type(reply) is not int or reply <= 0 or reply == p.get('lifecycle_reply_to'):
+                    reply = None
+                pairs.append({'rec_id': event.recommendation_id, 'channel_id': d.telegram_channel_id,
+                              'original_post_id': p.get('lifecycle_reply_to'), 'reply_message_id': reply,
+                              'delivery_status': d.status, 'attempts': d.attempts,
+                              'sent_at': _utc(d.sent_at).isoformat() if d.sent_at is not None else None})
+        return pairs

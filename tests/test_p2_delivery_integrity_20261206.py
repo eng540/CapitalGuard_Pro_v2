@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 """P2 delivery integrity: no SENT unless Telegram succeeded (E-H1), stuck PROCESSING recovery and no
 duplicate send from a failed SENT write (E-H4), no delivery of a shadow recommendation (E-M1)."""
 from contextlib import contextmanager
@@ -101,9 +102,9 @@ async def test_notifier_without_a_true_result_is_not_success(db_session, monkeyp
 async def test_real_notifier_reply_reports_success_and_failure():
     from capitalguard.infrastructure.notify.telegram import TelegramNotifier
     notifier = TelegramNotifier.__new__(TelegramNotifier)
-    ok = MagicMock(); ok.send_message = AsyncMock()
+    ok = MagicMock(); ok.send_message = AsyncMock(return_value=SimpleNamespace(message_id=601, chat=SimpleNamespace(id=-1)))
     notifier.bot = ok
-    assert await notifier.post_notification_reply(-1, 5, "x") is True
+    assert await notifier.post_notification_reply(-1, 5, "x") == 601
     bad = MagicMock(); bad.send_message = AsyncMock(side_effect=RuntimeError("blocked"))
     notifier.bot = bad
     assert await notifier.post_notification_reply(-1, 5, "x") is False
@@ -182,7 +183,7 @@ async def test_stale_processing_row_out_of_attempts_goes_to_failed_visibly(db_se
 async def test_shadow_recommendation_is_not_delivered_and_attempt_not_consumed(db_session, monkeypatch, op, payload):
     n = MagicMock(); n.bot_username = "B"
     n.post_to_channel = AsyncMock(return_value=(-1001, 1)); n.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
-    n.post_notification_reply = AsyncMock(return_value=True)
+    n.post_notification_reply = AsyncMock(return_value=601)
     rec, repo, svc, d = _setup(db_session, monkeypatch, op, n, shadow=True, payload=payload)
     r = await svc._deliver_one(d.id, repo._to_entity(rec))
     assert r["bucket"] == "skipped"

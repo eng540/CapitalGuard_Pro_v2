@@ -174,7 +174,7 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
     recommendation = _recommendation(db_session)
     repo = RecommendationRepository()
     notifier = MagicMock()
-    notifier.post_notification_reply = AsyncMock(return_value=True)
+    notifier.post_notification_reply = AsyncMock(return_value=601)
     service = PublicationOutboxService(repo, notifier)
     db_session.add(PublishedMessage(
         recommendation_id=recommendation.id,
@@ -201,7 +201,10 @@ async def test_outbox_reply_and_close_delivery_use_payload(db_session, monkeypat
 
     assert result["bucket"] == "success"
     notifier.post_notification_reply.assert_awaited_once_with(-1001, 501, f"{operation} update", require_reply=True)
-    assert db_session.query(PublicationDelivery).filter_by(id=delivery.id).one().status == PublicationDeliveryStatus.SENT.value
+    saved = db_session.query(PublicationDelivery).filter_by(id=delivery.id).one()
+    assert saved.status == PublicationDeliveryStatus.SENT.value
+    assert saved.telegram_message_id == 501  # original, for existing consumers
+    assert saved.payload_json["telegram_reply_message_id"] == 601
 
 
 def test_outbox_allows_multiple_update_events_for_same_channel(db_session):

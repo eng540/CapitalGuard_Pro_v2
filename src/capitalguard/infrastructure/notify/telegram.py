@@ -178,8 +178,8 @@ class TelegramNotifier:
             
         return await self._edit_text(channel_id, message_id, text, keyboard)
 
-    async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False) -> bool:
-        """Reconciliation requires the original attachment; ordinary replies keep their fallback."""
+    async def post_notification_reply(self, chat_id: int, message_id: int, text: str, *, require_reply: bool = False) -> int | bool:
+        """Return the actual Telegram reply ID, not the original anchor or a bool ACK."""
         from telegram import ReplyParameters
 
         if require_reply and (type(message_id) is not int or message_id <= 0):
@@ -187,8 +187,10 @@ class TelegramNotifier:
         options = ({'reply_parameters': ReplyParameters(message_id=message_id, allow_sending_without_reply=False)}
                    if require_reply else {'reply_to_message_id': message_id, 'allow_sending_without_reply': True})
         try:
-            await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, **options)
-            return True
+            sent = await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, **options)
+            reply_id = getattr(sent, 'message_id', None)
+            same_chat = getattr(getattr(sent, 'chat', None), 'id', None) == chat_id
+            return reply_id if same_chat and type(reply_id) is int and reply_id > 0 and reply_id != message_id else False
         except Exception as e:
             # Only an explicit Telegram rejection proves the anchor is unavailable.
             # Timeouts and other ambiguous transport outcomes remain unconfirmed.

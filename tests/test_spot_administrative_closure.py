@@ -140,3 +140,30 @@ def test_pending_notice_preserves_entire_batch_readiness_until_ack(registry, mon
     env.s.commit()
     snapshot.pending_administrative_notice_ids = pending_notice_ids(env.s)
     assert env.svc.scalar_spot_reconciliation_held_count() == 0
+
+
+def test_closed_batch_receipt_read_uses_committed_actor_scope_and_keeps_legacy_ids_missing(registry, monkeypatch):
+    from capitalguard.application.services.spot_administrative_closure import administrative_receipts
+    monkeypatch.setenv('ALERT_SPOT_FEED_ENABLED', '1')
+    monkeypatch.setenv('ALERT_SCALAR_SPOT_CUTOVER_UTC', '2020-01-02T00:00:00Z')
+    env = _Env(registry, 'LONG', S.ACTIVE, '100', '90', TP2, True, market='Spot', created_active=True)
+    monkeypatch.setattr(env.svc, 'schedule_administrative_index_refresh', MagicMock())
+    rec = env.rec(); rec.created_at = START - timedelta(seconds=1)
+    env.s.add(PublicationDelivery(recommendation_id=rec.id, telegram_channel_id=CHANNEL, telegram_message_id=20,
+                                  operation='CREATE', status='SENT', idempotency_key='receipt-create'))
+    env.s.commit(); ids = (rec.id,)
+    key = env.life.administrative_spot(ids, actor=1)['key']
+    assert env.life.administrative_spot(ids, actor=1, apply_key=key)['status'] == 'CLOSED'
+    sentinel = env.s.query(PublicationDelivery).filter_by(operation='CLOSE').one()
+    sentinel.status = 'SENT'; sentinel.sent_at = START; sentinel.attempts = 1; sentinel.telegram_message_id = 20
+    env.s.commit()
+    assert administrative_receipts(ids, actor=2, key=key) is None
+    assert administrative_receipts(ids, actor=1, key='0'*64) is None
+    legacy, = administrative_receipts(ids, actor=1, key=key)
+    assert legacy['delivery_status'] == 'SENT' and legacy['attempts'] == 1 and legacy['sent_at'] == START.isoformat()
+    assert legacy['original_post_id'] == 20 and legacy['reply_message_id'] is None
+    sentinel.payload_json = dict(sentinel.payload_json, telegram_reply_message_id=601)
+    env.s.commit()
+    current, = administrative_receipts(ids, actor=1, key=key)
+    assert current['original_post_id'] == 20 and current['reply_message_id'] == 601
+    assert env.s.query(PublicationDelivery).filter_by(operation='CLOSE').count() == 1
