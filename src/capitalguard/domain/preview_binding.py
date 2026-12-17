@@ -165,6 +165,10 @@ def bind_analyst_preview(secret: str | None, actor: int, recommendation: dict, p
         if observation is None:
             raise PreviewBindingError("unavailable MARKET observation")
         visible["market_review_expires_at"] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
+    if visible['order_type'] == 'LIMIT':
+        visible['preview_expires_at'] = datetime.fromtimestamp(issued + PREVIEW_TOKEN_TTL_SECONDS, timezone.utc).isoformat()
+        # This is the prescribed starting state after a valid LIMIT confirmation, not a row read.
+        visible['initial_lifecycle_status'] = 'PENDING'
     content_hash = recommendation_content_hash(recommendation, market_entry)
     return {
         "preview": visible,
